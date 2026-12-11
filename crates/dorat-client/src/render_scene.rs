@@ -1,0 +1,923 @@
+//! Shared GPU scene builder turning `dorat_vt::RenderFrame` + `ChromeLayout` into
+//! platform-independent quad and glyph primitives consumed by macOS Metal and Windows D3D11.
+
+use dorat_core::Rgb;
+use dorat_core::grid::{MIN_COLS, MIN_ROWS, ViewportTransform, compute_viewport_transform};
+use dorat_core::theme::{ChromePalette, GhosttyTheme, SelectionColor};
+use dorat_vt::{CursorStyle, RenderFrame, UnderlineStyle};
+use smallvec::SmallVec;
+
+use crate::box_drawing::box_drawing_rects;
+use crate::chrome::{ChromeButton, ChromeLayout, RectF};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QuadInstance {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub color: [f32; 4],
+    pub radius: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlyphRequest {
+    pub x: f32,
+    pub y: f32,
+    pub grapheme: SmallVec<[char; 4]>,
+    pub cell_span: u8,
+    pub color: [f32; 4],
+    pub bold: bool,
+    pub italic: bool,
+    pub scale: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneFrame {
+    pub win_w: f32,
+    pub win_h: f32,
+    pub clear_color: [f32; 4],
+    pub bg_quads: Vec<QuadInstance>,
+    pub glyphs: Vec<GlyphRequest>,
+    pub overlay_quads: Vec<QuadInstance>,
+    pub overlay_glyphs: Vec<GlyphRequest>,
+    pub terminal_viewport_transform: ViewportTransform,
+    pub chrome: ChromeLayout,
+}
+
+#[inline]
+fn vt_to_core_rgb(c: dorat_vt::Rgb) -> Rgb {
+    Rgb::new(c.r, c.g, c.b)
+}
+
+#[inline]
+fn blend_50(fg: Rgb, bg: Rgb) -> Rgb {
+    Rgb::new(
+        ((u16::from(fg.r) + u16::from(bg.r)) / 2) as u8,
+        ((u16::from(fg.g) + u16::from(bg.g)) / 2) as u8,
+        ((u16::from(fg.b) + u16::from(bg.b)) / 2) as u8,
+    )
+}
+
+/// Builds a complete GPU `SceneFrame` for the active terminal grid, cursor, IME preedit,
+/// top bar, exit banner, empty workspace state, and open popovers.
+#[allow(clippy::too_many_arguments)]
+pub fn build_scene(
+    render_frame: Option<&RenderFrame>,
+    chrome: ChromeLayout,
+    theme: &GhosttyTheme,
+    palette: &ChromePalette,
+    cell_w: f32,
+    cell_h: f32,
+    opacity: f32,
+    focused: bool,
+    preedit: Option<&str>,
+) -> SceneFrame {
+    let opacity = if opacity.is_finite() {
+        opacity.clamp(0.1, 1.0)
+    } else {
+        1.0
+    };
+    let vp = chrome.terminal_viewport;
+    let (pty_cols, pty_rows) = render_frame
+        .map(|f| (f.cols.max(1), f.rows.max(1)))
+        .unwrap_or((MIN_COLS, MIN_ROWS));
+    let tf = compute_viewport_transform(pty_cols, pty_rows, vp.w, vp.h, cell_w, cell_h);
+
+    let default_bg = render_frame
+        .map(|f| vt_to_core_rgb(f.default_bg))
+        .unwrap_or(theme.background);
+    let default_fg = render_frame
+        .map(|f| vt_to_core_rgb(f.default_fg))
+        .unwrap_or(theme.foreground);
+    let clear_color = default_bg.to_f32_rgba(opacity);
+
+    let mut bg_quads = Vec::with_capacity(256);
+    let mut glyphs = Vec::with_capacity(512);
+    let mut overlay_quads = Vec::with_capacity(64);
+    let mut overlay_glyphs = Vec::with_capacity(128);
+
+    if let Some(frame) = render_frame {
+        emit_terminal_grid(
+            frame,
+            vp,
+            &tf,
+            theme,
+            default_fg,
+            default_bg,
+            focused,
+            preedit,
+            &mut bg_quads,
+            &mut glyphs,
+            &mut overlay_quads,
+            &mut overlay_glyphs,
+        );
+    }
+
+    emit_chrome(
+        &chrome,
+        palette,
+        &mut overlay_quads,
+        &mut overlay_glyphs,
+    );
+
+    SceneFrame {
+        win_w: chrome.win_w,
+        win_h: chrome.win_h,
+        clear_color,
+        bg_quads,
+        glyphs,
+        overlay_quads,
+        overlay_glyphs,
+        terminal_viewport_transform: tf,
+        chrome,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_terminal_grid(
+    frame: &RenderFrame,
+    vp: RectF,
+    tf: &ViewportTransform,
+    theme: &GhosttyTheme,
+    default_fg: Rgb,
+    default_bg: Rgb,
+    focused: bool,
+    preedit: Option<&str>,
+    bg_quads: &mut Vec<QuadInstance>,
+    glyphs: &mut Vec<GlyphRequest>,
+    overlay_quads: &mut Vec<QuadInstance>,
+    overlay_glyphs: &mut Vec<GlyphRequest>,
+) {
+    let scaled_cw = tf.cell_w * tf.scale;
+    let scaled_ch = tf.cell_h * tf.scale;
+    if scaled_cw <= 0.0 || scaled_ch <= 0.0 {
+        return;
+    }
+
+    let origin_x = vp.x + tf.offset_x;
+    let origin_y = vp.y + tf.offset_y;
+
+    let cursor = frame.cursor;
+    let show_cursor = cursor.visible
+        && cursor.viewport_visible
+        && cursor.col < frame.cols
+        && cursor.row < frame.rows;
+    let cursor_rgb = frame
+        .cursor_color
+        .map(vt_to_core_rgb)
+        .or(theme.cursor_color)
+        .unwrap_or(default_fg);
+    let cursor_text_rgb = theme.cursor_text.unwrap_or(default_bg);
+    let solid_block_cursor = show_cursor && focused && cursor.style == CursorStyle::Block;
+
+    for row in &frame.rows_data {
+        let cy = origin_y + f32::from(row.y) * scaled_ch;
+        for (col_idx, cell) in row.cells.iter().enumerate() {
+            let col = col_idx as u16;
+            let cx = origin_x + f32::from(col) * scaled_cw;
+            let span_u8 = cell.cell_span;
+            let span_f = f32::from(span_u8.max(1));
+            let cell_span_w = scaled_cw * span_f;
+
+            let raw_fg = vt_to_core_rgb(cell.fg);
+            let raw_bg_opt = cell.bg.map(vt_to_core_rgb);
+            let raw_bg = raw_bg_opt.unwrap_or(default_bg);
+
+            // Step 1: SGR 7 inverse swap
+            let (mut eff_fg, mut eff_bg, mut has_explicit_bg) = if cell.flags.inverse {
+                (raw_bg, raw_fg, true)
+            } else {
+                (raw_fg, raw_bg, raw_bg_opt.is_some())
+            };
+
+            // Step 2: Selection overlay supporting Default / CellForeground / CellBackground / Rgb
+            if cell.flags.selected {
+                let base_fg = eff_fg;
+                let base_bg = eff_bg;
+                let both_default = theme.selection_background == SelectionColor::Default
+                    && theme.selection_foreground == SelectionColor::Default;
+                eff_bg = match theme.selection_background {
+                    SelectionColor::Default | SelectionColor::CellForeground => base_fg,
+                    SelectionColor::CellBackground => base_bg,
+                    SelectionColor::Rgb(c) => c,
+                };
+                eff_fg = match theme.selection_foreground {
+                    SelectionColor::Default if both_default => base_bg,
+                    SelectionColor::Default | SelectionColor::CellForeground => base_fg,
+                    SelectionColor::CellBackground => base_bg,
+                    SelectionColor::Rgb(c) => c,
+                };
+                has_explicit_bg = true;
+            }
+
+            // Step 3: SGR 2 faint
+            if cell.flags.faint && !cell.flags.selected {
+                eff_fg = blend_50(eff_fg, eff_bg);
+            }
+
+            // Cell background quad (only emit if non-default or selected/inverse)
+            if has_explicit_bg && eff_bg != default_bg {
+                bg_quads.push(QuadInstance {
+                    x: cx,
+                    y: cy,
+                    w: scaled_cw,
+                    h: scaled_ch,
+                    color: eff_bg.to_f32_rgba(1.0),
+                    radius: 0.0,
+                });
+            }
+
+            // Solid block cursor background goes underneath the glyph so text stays sharp.
+            let is_cursor_cell = show_cursor && cursor.row == row.y && cursor.col == col;
+            if is_cursor_cell && solid_block_cursor {
+                let cur_w = if cursor.wide_tail {
+                    scaled_cw
+                } else {
+                    cell_span_w
+                };
+                bg_quads.push(QuadInstance {
+                    x: cx,
+                    y: cy,
+                    w: cur_w,
+                    h: scaled_ch,
+                    color: cursor_rgb.to_f32_rgba(1.0),
+                    radius: 0.0,
+                });
+                eff_fg = cursor_text_rgb;
+            }
+
+            // Skip spacer tail and invisible cells for decorations / glyphs.
+            if span_u8 == 0 || cell.flags.invisible {
+                continue;
+            }
+
+            // Decorations (drawn underneath glyphs so descenders are not clipped).
+            emit_cell_decorations(
+                cell,
+                cx,
+                cy,
+                cell_span_w,
+                scaled_ch,
+                span_u8,
+                eff_fg,
+                bg_quads,
+            );
+
+            // Glyph or procedural Box Drawing / Block Element / Powerline.
+            if cell.grapheme.is_empty() {
+                continue;
+            }
+            if cell.grapheme.len() == 1 {
+                let ch = cell.grapheme[0];
+                if ch == ' ' || ch == '\0' {
+                    continue;
+                }
+                if let Some(rects) = box_drawing_rects(ch, cell_span_w, scaled_ch) {
+                    for r in rects {
+                        bg_quads.push(QuadInstance {
+                            x: cx + r.x,
+                            y: cy + r.y,
+                            w: r.w,
+                            h: r.h,
+                            color: eff_fg.to_f32_rgba(r.alpha),
+                            radius: 0.0,
+                        });
+                    }
+                    continue;
+                }
+            }
+
+            glyphs.push(GlyphRequest {
+                x: cx,
+                y: cy,
+                grapheme: cell.grapheme.clone(),
+                cell_span: span_u8,
+                color: eff_fg.to_f32_rgba(1.0),
+                bold: cell.flags.bold,
+                italic: cell.flags.italic,
+                scale: tf.scale,
+            });
+        }
+    }
+
+    // Non-block or unfocused cursor overlays (Bar / Underline / Hollow Block).
+    if show_cursor && !solid_block_cursor {
+        let cx = origin_x + f32::from(cursor.col) * scaled_cw;
+        let cy = origin_y + f32::from(cursor.row) * scaled_ch;
+        let cursor_span = frame
+            .rows_data
+            .get(usize::from(cursor.row))
+            .and_then(|r| r.cells.get(usize::from(cursor.col)))
+            .map(|c| c.cell_span.max(1))
+            .unwrap_or(1);
+        let cur_w = if cursor.wide_tail {
+            scaled_cw
+        } else {
+            scaled_cw * f32::from(cursor_span)
+        };
+        let color = cursor_rgb.to_f32_rgba(1.0);
+        let stroke = tf.scale.round().max(1.0);
+
+        let effective_style = if !focused {
+            CursorStyle::BlockHollow
+        } else {
+            cursor.style
+        };
+
+        match effective_style {
+            CursorStyle::BlockHollow | CursorStyle::Block => {
+                // Top, bottom, left, right border quads
+                overlay_quads.push(QuadInstance {
+                    x: cx,
+                    y: cy,
+                    w: cur_w,
+                    h: stroke,
+                    color,
+                    radius: 0.0,
+                });
+                overlay_quads.push(QuadInstance {
+                    x: cx,
+                    y: cy + (scaled_ch - stroke).max(0.0),
+                    w: cur_w,
+                    h: stroke,
+                    color,
+                    radius: 0.0,
+                });
+                overlay_quads.push(QuadInstance {
+                    x: cx,
+                    y: cy,
+                    w: stroke,
+                    h: scaled_ch,
+                    color,
+                    radius: 0.0,
+                });
+                overlay_quads.push(QuadInstance {
+                    x: cx + (cur_w - stroke).max(0.0),
+                    y: cy,
+                    w: stroke,
+                    h: scaled_ch,
+                    color,
+                    radius: 0.0,
+                });
+            }
+            CursorStyle::Bar => {
+                let bar_w = (2.0 * tf.scale).max(1.5);
+                overlay_quads.push(QuadInstance {
+                    x: cx,
+                    y: cy,
+                    w: bar_w,
+                    h: scaled_ch,
+                    color,
+                    radius: 0.0,
+                });
+            }
+            CursorStyle::Underline => {
+                let ul_h = (2.0 * tf.scale).max(1.5);
+                overlay_quads.push(QuadInstance {
+                    x: cx,
+                    y: cy + (scaled_ch - ul_h).max(0.0),
+                    w: cur_w,
+                    h: ul_h,
+                    color,
+                    radius: 0.0,
+                });
+            }
+        }
+    }
+
+    // IME preedit overlay at cursor position
+    if let Some(text) = preedit
+        && !text.is_empty()
+    {
+        let base_col = if show_cursor { cursor.col } else { 0 };
+        let base_row = if show_cursor { cursor.row } else { 0 };
+        let mut total_span = 0usize;
+        for ch in text.chars() {
+            total_span += if is_wide_preedit_char(ch) { 2 } else { 1 };
+        }
+        let box_w = (total_span.max(1) as f32) * scaled_cw;
+        let max_x = (vp.right() - box_w).max(origin_x);
+        let px = (origin_x + f32::from(base_col) * scaled_cw).min(max_x);
+        let py = origin_y + f32::from(base_row) * scaled_ch;
+
+        overlay_quads.push(QuadInstance {
+            x: px,
+            y: py,
+            w: box_w,
+            h: scaled_ch,
+            color: default_bg.to_f32_rgba(0.96),
+            radius: 2.0,
+        });
+        let ul_h = (1.5 * tf.scale).max(1.0);
+        overlay_quads.push(QuadInstance {
+            x: px,
+            y: py + (scaled_ch - ul_h).max(0.0),
+            w: box_w,
+            h: ul_h,
+            color: default_fg.to_f32_rgba(0.9),
+            radius: 0.0,
+        });
+
+        let mut gx = px;
+        for ch in text.chars() {
+            let span = if is_wide_preedit_char(ch) { 2u8 } else { 1u8 };
+            let mut g = SmallVec::new();
+            g.push(ch);
+            overlay_glyphs.push(GlyphRequest {
+                x: gx,
+                y: py,
+                grapheme: g,
+                cell_span: span,
+                color: default_fg.to_f32_rgba(1.0),
+                bold: false,
+                italic: false,
+                scale: tf.scale,
+            });
+            gx += f32::from(span) * scaled_cw;
+        }
+    }
+}
+
+fn is_wide_preedit_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_cell_decorations(
+    cell: &dorat_vt::RenderCell,
+    cx: f32,
+    cy: f32,
+    cell_span_w: f32,
+    scaled_ch: f32,
+    span_u8: u8,
+    eff_fg: Rgb,
+    bg_quads: &mut Vec<QuadInstance>,
+) {
+    let thickness = (scaled_ch / 14.0).round().max(1.0);
+
+    if cell.flags.overline {
+        bg_quads.push(QuadInstance {
+            x: cx,
+            y: cy,
+            w: cell_span_w,
+            h: thickness,
+            color: eff_fg.to_f32_rgba(1.0),
+            radius: 0.0,
+        });
+    }
+
+    if cell.flags.strikethrough {
+        let strike_y = cy + (scaled_ch * 0.48).round();
+        bg_quads.push(QuadInstance {
+            x: cx,
+            y: strike_y.min(cy + scaled_ch - thickness),
+            w: cell_span_w,
+            h: thickness,
+            color: eff_fg.to_f32_rgba(1.0),
+            radius: 0.0,
+        });
+    }
+
+    if cell.flags.underline != UnderlineStyle::None {
+        let ul_rgb = cell.underline_color.map(vt_to_core_rgb).unwrap_or(eff_fg);
+        let ul_color = ul_rgb.to_f32_rgba(1.0);
+        let base_y = cy + (scaled_ch - thickness - 1.0).max(0.0);
+
+        match cell.flags.underline {
+            UnderlineStyle::None => {}
+            UnderlineStyle::Single => {
+                bg_quads.push(QuadInstance {
+                    x: cx,
+                    y: base_y,
+                    w: cell_span_w,
+                    h: thickness,
+                    color: ul_color,
+                    radius: 0.0,
+                });
+            }
+            UnderlineStyle::Double => {
+                let y1 = (base_y - thickness).max(cy);
+                let y2 = (y1 + thickness * 2.0).min(cy + scaled_ch - thickness);
+                bg_quads.push(QuadInstance {
+                    x: cx,
+                    y: y1,
+                    w: cell_span_w,
+                    h: thickness,
+                    color: ul_color,
+                    radius: 0.0,
+                });
+                bg_quads.push(QuadInstance {
+                    x: cx,
+                    y: y2,
+                    w: cell_span_w,
+                    h: thickness,
+                    color: ul_color,
+                    radius: 0.0,
+                });
+            }
+            UnderlineStyle::Dotted => {
+                let pitch = (thickness * 2.0).max(2.0);
+                let mut ox = 0.0;
+                while ox + thickness <= cell_span_w {
+                    bg_quads.push(QuadInstance {
+                        x: cx + ox,
+                        y: base_y,
+                        w: thickness,
+                        h: thickness,
+                        color: ul_color,
+                        radius: 0.0,
+                    });
+                    ox += pitch;
+                }
+            }
+            UnderlineStyle::Dashed => {
+                let sp = usize::from(span_u8.max(1));
+                let seg_w = cell_span_w / sp as f32;
+                let dash_w = (seg_w * 0.6).max(1.0);
+                for k in 0..sp {
+                    bg_quads.push(QuadInstance {
+                        x: cx + k as f32 * seg_w,
+                        y: base_y,
+                        w: dash_w,
+                        h: thickness,
+                        color: ul_color,
+                        radius: 0.0,
+                    });
+                }
+            }
+            UnderlineStyle::Curly => {
+                let cycles = f32::from(span_u8.max(1));
+                let steps = (cell_span_w.round() as usize).clamp(4, 32);
+                let step_w = cell_span_w / steps as f32;
+                let amp = (thickness * 1.1).min(scaled_ch * 0.12);
+                let center_y = (base_y - amp * 0.5).max(cy);
+                for i in 0..steps {
+                    let phase =
+                        (i as f32 + 0.5) / (steps as f32) * cycles * std::f32::consts::TAU;
+                    let wy = (center_y + phase.sin() * amp)
+                        .clamp(cy, (cy + scaled_ch - thickness).max(cy));
+                    bg_quads.push(QuadInstance {
+                        x: cx + i as f32 * step_w,
+                        y: wy,
+                        w: step_w.max(1.0),
+                        h: thickness,
+                        color: ul_color,
+                        radius: 0.0,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn emit_chrome(
+    chrome: &ChromeLayout,
+    palette: &ChromePalette,
+    overlay_quads: &mut Vec<QuadInstance>,
+    overlay_glyphs: &mut Vec<GlyphRequest>,
+) {
+    // Top bar background + bottom 1px divider
+    overlay_quads.push(QuadInstance {
+        x: chrome.topbar_rect.x,
+        y: chrome.topbar_rect.y,
+        w: chrome.topbar_rect.w,
+        h: chrome.topbar_rect.h,
+        color: palette.bar_bg.to_f32_rgba(1.0),
+        radius: 0.0,
+    });
+    overlay_quads.push(QuadInstance {
+        x: chrome.topbar_rect.x,
+        y: (chrome.topbar_rect.bottom() - 1.0).max(0.0),
+        w: chrome.topbar_rect.w,
+        h: 1.0,
+        color: palette.border.to_f32_rgba(0.7),
+        radius: 0.0,
+    });
+
+    emit_button(&chrome.workspace_button, palette, 5.0, overlay_quads, overlay_glyphs);
+    emit_button(&chrome.settings_button, palette, 5.0, overlay_quads, overlay_glyphs);
+
+    for tab in &chrome.tabs {
+        let tab_bg = if tab.active {
+            palette.tab_active_bg.to_f32_rgba(1.0)
+        } else {
+            palette.tab_hover_bg.to_f32_rgba(0.35)
+        };
+        overlay_quads.push(QuadInstance {
+            x: tab.rect.x,
+            y: tab.rect.y,
+            w: tab.rect.w,
+            h: tab.rect.h,
+            color: tab_bg,
+            radius: 5.0,
+        });
+        if tab.active {
+            overlay_quads.push(QuadInstance {
+                x: tab.rect.x + 6.0,
+                y: (tab.rect.bottom() - 2.0).max(tab.rect.y),
+                w: (tab.rect.w - 12.0).max(0.0),
+                h: 2.0,
+                color: palette.accent.to_f32_rgba(1.0),
+                radius: 1.0,
+            });
+        }
+
+        let mut text_x = tab.rect.x + 8.0;
+        if tab.exited_abnormal || tab.attention {
+            let dot_color = if tab.exited_abnormal {
+                palette.danger
+            } else {
+                palette.accent
+            };
+            overlay_quads.push(QuadInstance {
+                x: text_x,
+                y: tab.rect.y + (tab.rect.h - 6.0) * 0.5,
+                w: 6.0,
+                h: 6.0,
+                color: dot_color.to_f32_rgba(1.0),
+                radius: 3.0,
+            });
+            text_x += 10.0;
+        }
+
+        let text_max_w = (tab.close_rect.x - text_x - 4.0).max(0.0);
+        let text_color = if tab.active {
+            palette.fg
+        } else {
+            palette.fg_muted
+        };
+        emit_ui_text(
+            &tab.title,
+            text_x,
+            tab.rect.y + 5.0,
+            text_max_w,
+            text_color.to_f32_rgba(1.0),
+            tab.active,
+            0.9,
+            overlay_glyphs,
+        );
+
+        // Close button "×"
+        emit_ui_text(
+            "\u{00D7}",
+            tab.close_rect.x + 4.0,
+            tab.close_rect.y + 1.0,
+            tab.close_rect.w,
+            palette.fg_muted.to_f32_rgba(0.9),
+            false,
+            0.9,
+            overlay_glyphs,
+        );
+    }
+
+    emit_button(&chrome.new_tab_button, palette, 5.0, overlay_quads, overlay_glyphs);
+
+    if let Some(btn) = &chrome.caption_min {
+        emit_caption_button(btn, palette, overlay_quads, overlay_glyphs);
+    }
+    if let Some(btn) = &chrome.caption_max {
+        emit_caption_button(btn, palette, overlay_quads, overlay_glyphs);
+    }
+    if let Some(btn) = &chrome.caption_close {
+        emit_caption_button(btn, palette, overlay_quads, overlay_glyphs);
+    }
+
+    // Abnormal exit banner
+    if let Some(banner) = &chrome.exit_banner {
+        overlay_quads.push(QuadInstance {
+            x: banner.rect.x,
+            y: banner.rect.y,
+            w: banner.rect.w,
+            h: banner.rect.h,
+            color: palette.danger.to_f32_rgba(0.18),
+            radius: 0.0,
+        });
+        overlay_quads.push(QuadInstance {
+            x: banner.rect.x,
+            y: (banner.rect.bottom() - 1.0).max(banner.rect.y),
+            w: banner.rect.w,
+            h: 1.0,
+            color: palette.danger.to_f32_rgba(0.55),
+            radius: 0.0,
+        });
+        emit_ui_text(
+            &banner.message,
+            banner.rect.x + 12.0,
+            banner.rect.y + 9.0,
+            (banner.restart_button.rect.x - banner.rect.x - 20.0).max(0.0),
+            palette.fg.to_f32_rgba(1.0),
+            false,
+            0.9,
+            overlay_glyphs,
+        );
+        emit_button(&banner.restart_button, palette, 4.0, overlay_quads, overlay_glyphs);
+    }
+
+    // Empty workspace state
+    if let Some(empty) = &chrome.empty_state {
+        let msg_w = (empty.message.chars().count() as f32) * 7.5;
+        let msg_x = (chrome.terminal_viewport.x + (chrome.terminal_viewport.w - msg_w) * 0.5)
+            .max(12.0);
+        let msg_y = (empty.new_tab_button.rect.y - 26.0).max(chrome.terminal_viewport.y + 8.0);
+        emit_ui_text(
+            &empty.message,
+            msg_x,
+            msg_y,
+            (chrome.terminal_viewport.w - 24.0).max(0.0),
+            palette.fg_muted.to_f32_rgba(1.0),
+            false,
+            0.95,
+            overlay_glyphs,
+        );
+        emit_button(&empty.new_tab_button, palette, 6.0, overlay_quads, overlay_glyphs);
+    }
+
+    // Popover panel
+    if let Some(pop) = &chrome.popover {
+        // Subtle 1px border behind popover card
+        overlay_quads.push(QuadInstance {
+            x: pop.rect.x - 1.0,
+            y: pop.rect.y - 1.0,
+            w: pop.rect.w + 2.0,
+            h: pop.rect.h + 2.0,
+            color: palette.border.to_f32_rgba(0.85),
+            radius: 9.0,
+        });
+        overlay_quads.push(QuadInstance {
+            x: pop.rect.x,
+            y: pop.rect.y,
+            w: pop.rect.w,
+            h: pop.rect.h,
+            color: palette.popover_bg.to_f32_rgba(0.98),
+            radius: 8.0,
+        });
+        emit_ui_text(
+            &pop.title,
+            pop.rect.x + 12.0,
+            pop.rect.y + 8.0,
+            (pop.rect.w - 24.0).max(0.0),
+            palette.fg.to_f32_rgba(1.0),
+            true,
+            0.95,
+            overlay_glyphs,
+        );
+        let mut ny = pop.rect.y + 28.0;
+        for notice in &pop.notices {
+            emit_ui_text(
+                notice,
+                pop.rect.x + 12.0,
+                ny,
+                (pop.rect.w - 24.0).max(0.0),
+                palette.fg_muted.to_f32_rgba(1.0),
+                false,
+                0.82,
+                overlay_glyphs,
+            );
+            ny += 18.0;
+        }
+        for item in &pop.items {
+            emit_button(item, palette, 5.0, overlay_quads, overlay_glyphs);
+        }
+    }
+}
+
+fn emit_button(
+    btn: &ChromeButton,
+    palette: &ChromePalette,
+    radius: f32,
+    overlay_quads: &mut Vec<QuadInstance>,
+    overlay_glyphs: &mut Vec<GlyphRequest>,
+) {
+    let bg = if !btn.enabled {
+        palette.tab_hover_bg.to_f32_rgba(0.22)
+    } else if btn.danger {
+        palette.danger.to_f32_rgba(0.22)
+    } else if btn.active {
+        palette.accent.to_f32_rgba(0.25)
+    } else {
+        palette.tab_hover_bg.to_f32_rgba(0.5)
+    };
+    overlay_quads.push(QuadInstance {
+        x: btn.rect.x,
+        y: btn.rect.y,
+        w: btn.rect.w,
+        h: btn.rect.h,
+        color: bg,
+        radius,
+    });
+
+    let mut text_x = btn.rect.x + 8.0;
+    if let Some(dot) = btn.color_dot {
+        overlay_quads.push(QuadInstance {
+            x: text_x,
+            y: btn.rect.y + (btn.rect.h - 8.0) * 0.5,
+            w: 8.0,
+            h: 8.0,
+            color: dot.to_f32_rgba(1.0),
+            radius: 4.0,
+        });
+        text_x += 12.0;
+    }
+
+    let fg = if !btn.enabled {
+        palette.fg_muted.to_f32_rgba(0.65)
+    } else if btn.danger {
+        palette.danger.to_f32_rgba(1.0)
+    } else {
+        palette.fg.to_f32_rgba(1.0)
+    };
+    emit_ui_text(
+        &btn.label,
+        text_x,
+        btn.rect.y + ((btn.rect.h - 14.0) * 0.5).max(2.0),
+        (btn.rect.right() - text_x - 6.0).max(0.0),
+        fg,
+        btn.active,
+        0.9,
+        overlay_glyphs,
+    );
+}
+
+fn emit_caption_button(
+    btn: &ChromeButton,
+    palette: &ChromePalette,
+    overlay_quads: &mut Vec<QuadInstance>,
+    overlay_glyphs: &mut Vec<GlyphRequest>,
+) {
+    overlay_quads.push(QuadInstance {
+        x: btn.rect.x,
+        y: btn.rect.y,
+        w: btn.rect.w,
+        h: btn.rect.h,
+        color: palette.bar_bg.to_f32_rgba(1.0),
+        radius: 0.0,
+    });
+    let fg = if btn.danger {
+        palette.fg.to_f32_rgba(0.95)
+    } else {
+        palette.fg_muted.to_f32_rgba(0.95)
+    };
+    emit_ui_text(
+        &btn.label,
+        btn.rect.x + (btn.rect.w * 0.5 - 4.0).max(4.0),
+        btn.rect.y + ((btn.rect.h - 14.0) * 0.5).max(2.0),
+        btn.rect.w,
+        fg,
+        false,
+        0.95,
+        overlay_glyphs,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_ui_text(
+    text: &str,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    color: [f32; 4],
+    bold: bool,
+    scale: f32,
+    out: &mut Vec<GlyphRequest>,
+) {
+    if max_w <= 2.0 || text.is_empty() {
+        return;
+    }
+    let advance = 7.5 * scale;
+    let mut cx = x;
+    let limit = x + max_w;
+    for ch in text.chars() {
+        let span = if is_wide_preedit_char(ch) { 2u8 } else { 1u8 };
+        let w = advance * f32::from(span);
+        if cx + w > limit {
+            break;
+        }
+        if ch != ' ' {
+            let mut g = SmallVec::new();
+            g.push(ch);
+            out.push(GlyphRequest {
+                x: cx,
+                y,
+                grapheme: g,
+                cell_span: span,
+                color,
+                bold,
+                italic: false,
+                scale,
+            });
+        }
+        cx += w;
+    }
+}
