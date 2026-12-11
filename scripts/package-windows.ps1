@@ -19,15 +19,23 @@ if (-not (Test-Path $ConptyDll) -or -not (Test-Path $OpenConsoleExe)) {
     throw "Missing bundled ConPTY runtime files in $ConptySourceDir (expected conpty.dll and OpenConsole.exe)"
 }
 
+$GhosttyDir = Join-Path $RootDir "3rd\ghostty"
+$GhosttyTag = "vt-1.1.0"
+$ExpectedGhosttyCommit = "58deb5fb92503433c9da25047f9e7932b0ef1a2c"
+$ActualGhosttyCommit = (& git -C $GhosttyDir rev-parse "${GhosttyTag}^{commit}" | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $ActualGhosttyCommit -ne $ExpectedGhosttyCommit) {
+    throw "ERROR: ${GhosttyTag}^{commit} is '$ActualGhosttyCommit', expected '$ExpectedGhosttyCommit'"
+}
+
 $VtOutDir = Join-Path $RootDir "target\ghostty-vt\$RustTriple"
 if (-not (Test-Path (Join-Path $VtOutDir "lib\ghostty-vt-static.lib"))) {
-    Write-Host "Building libghostty-vt vt-1.1.0 for $ZigTarget..."
+    Write-Host "Building libghostty-vt $GhosttyTag ($ActualGhosttyCommit) for $ZigTarget..."
     $TmpWork = Join-Path $env:TEMP ("dorat-ghostty-vt-" + [guid]::NewGuid().ToString("N"))
     $EmptyCache = Join-Path $env:TEMP ("dorat-zig-empty-" + [guid]::NewGuid().ToString("N"))
     $DepsCache = Join-Path $RootDir "target\ghostty-vt\zig-deps-cache"
     New-Item -ItemType Directory -Force -Path $TmpWork, $EmptyCache, $VtOutDir, $DepsCache | Out-Null
     try {
-        git -C (Join-Path $RootDir "3rd\ghostty") archive vt-1.1.0 | tar -x -C $TmpWork
+        git -C $GhosttyDir archive $GhosttyTag | tar -x -C $TmpWork
         Push-Location $TmpWork
         try {
             $env:ZIG_GLOBAL_CACHE_DIR = $EmptyCache

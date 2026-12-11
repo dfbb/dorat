@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,7 +13,7 @@ use dorat_core::protocol::{
     WireFrame, read_ipc_frame, write_ipc_frame,
 };
 use dorat_core::security::{AuthGuard, TrustedProxy, parse_cidrs};
-use dorat_core::theme::resolve_theme_spec;
+use dorat_core::theme::{resolve_theme_spec, resolve_theme_watch_targets};
 use dorat_core::workspace::{
     TabId, TabMeta, Workspace, WorkspaceId, WorkspaceStore, parse_osc7_uri_to_local_path,
 };
@@ -111,6 +112,68 @@ struct ClientRecord {
     sender: ClientSender,
 }
 
+#[derive(Default)]
+struct WatchFilterState {
+    config_dir: PathBuf,
+    config_dir_canon: Option<PathBuf>,
+    config_file_name: Option<OsString>,
+    theme_dirs: HashSet<PathBuf>,
+    theme_files: HashSet<PathBuf>,
+    abs_theme_parents: HashSet<PathBuf>,
+    abs_theme_file_names: HashSet<OsString>,
+}
+
+impl WatchFilterState {
+    fn is_relevant(&self, event: &Event) -> bool {
+        if event.paths.is_empty() {
+            return true;
+        }
+        event.paths.iter().any(|p| {
+            // 1. config.toml, its parent directory, or a newly created themes/ dir beside it.
+            if p == &self.config_dir
+                || self.config_dir_canon.as_ref().is_some_and(|c| p == c)
+                || self
+                    .config_file_name
+                    .as_ref()
+                    .is_some_and(|fname| p.file_name().is_some_and(|n| n == fname))
+                || (p.parent().is_some_and(|par| {
+                    par == self.config_dir || self.config_dir_canon.as_deref() == Some(par)
+                }) && p.file_name().is_some_and(|n| n == "themes"))
+            {
+                return true;
+            }
+            // 2. Directly watched external theme file (required on macOS kqueue for in-place edits).
+            if self.theme_files.contains(p) {
+                return true;
+            }
+            // 3. Standard/extra theme search directories (matches kqueue dir event & child file events).
+            if self.theme_dirs.contains(p)
+                || p.parent().is_some_and(|par| self.theme_dirs.contains(par))
+            {
+                return true;
+            }
+            // 4. Parent directory of an absolute-path external theme file (atomic rename / creation).
+            if self.abs_theme_parents.contains(p) {
+                return true;
+            }
+            if p.parent()
+                .is_some_and(|par| self.abs_theme_parents.contains(par))
+                && p.file_name()
+                    .is_some_and(|n| self.abs_theme_file_names.contains(n))
+            {
+                return true;
+            }
+            false
+        })
+    }
+}
+
+struct ConfigWatcherHandle {
+    watcher: RecommendedWatcher,
+    watched_paths: HashSet<PathBuf>,
+    filter: Arc<Mutex<WatchFilterState>>,
+}
+
 /// Central daemon coordinator managing all `TabSession`s, `WorkspaceStore`,
 /// client connections, resize arbitration, side-effect routing, idle compression,
 /// config hot-reload, and remote HTTP handle.
@@ -130,7 +193,7 @@ pub struct ServerManager {
     focus_seq: AtomicU64,
     remote_http: TokioMutex<Option<RemoteHttpHandle>>,
     remote_listen_addr: Mutex<Option<String>>,
-    config_watcher: Mutex<Option<RecommendedWatcher>>,
+    config_watcher: Mutex<Option<ConfigWatcherHandle>>,
     shutdown_flag: AtomicBool,
     shutdown_notify: Arc<Notify>,
 }
@@ -246,10 +309,11 @@ impl ServerManager {
         }
     }
 
-    /// Starts the `notify` watcher on `config.toml` and its parent directory with 200ms debounce.
+    /// Starts the `notify` watcher on `config.toml`, its parent directory, and any external
+    /// theme directories/files resolved by the active configuration, with 200ms debounce.
     ///
-    /// Watches both the parent directory (to catch atomic temp-file renames and creation)
-    /// and `config.toml` directly (required on macOS `kqueue` for in-place writes).
+    /// Watches both parent directories (to catch atomic temp-file renames and creation) and
+    /// target files directly (required on macOS `kqueue` for in-place writes).
     pub fn start_config_watcher(self: &Arc<Self>) -> Result<(), ServerError> {
         let config_path = self.opts.config_path.clone();
         let watch_dir = config_path
@@ -262,23 +326,23 @@ impl ServerManager {
             return Err(ServerError::Io(e));
         }
 
-        let target_file_name = config_path.file_name().map(|n| n.to_os_string());
-        let watch_dir_match = watch_dir.clone();
-        let watch_dir_canon = std::fs::canonicalize(&watch_dir).ok();
+        let filter = Arc::new(Mutex::new(WatchFilterState {
+            config_dir: watch_dir.clone(),
+            config_dir_canon: std::fs::canonicalize(&watch_dir).ok(),
+            config_file_name: config_path.file_name().map(|n| n.to_os_string()),
+            ..WatchFilterState::default()
+        }));
+        let filter_cb = Arc::clone(&filter);
         let (tx, mut rx) = mpsc::unbounded_channel::<()>();
 
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             let Ok(event) = res else {
                 return;
             };
-            let relevant = event.paths.is_empty()
-                || event.paths.iter().any(|p| {
-                    p == &watch_dir_match
-                        || watch_dir_canon.as_ref().is_some_and(|c| p == c)
-                        || target_file_name
-                            .as_ref()
-                            .is_some_and(|fname| p.file_name().is_some_and(|n| n == fname))
-                });
+            let relevant = filter_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_relevant(&event);
             if relevant {
                 let _ = tx.send(());
             }
@@ -288,14 +352,21 @@ impl ServerManager {
         watcher
             .watch(&watch_dir, RecursiveMode::NonRecursive)
             .map_err(|e| ServerError::Io(io::Error::other(e.to_string())))?;
-        if config_path.exists() {
-            let _ = watcher.watch(&config_path, RecursiveMode::NonRecursive);
-        }
+
+        let mut watched_paths = HashSet::new();
+        watched_paths.insert(watch_dir);
 
         *self
             .config_watcher
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(watcher);
+            .unwrap_or_else(|e| e.into_inner()) = Some(ConfigWatcherHandle {
+            watcher,
+            watched_paths,
+            filter,
+        });
+
+        let initial_cfg = self.config();
+        self.sync_config_watches(&initial_cfg, false);
 
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
@@ -318,24 +389,135 @@ impl ServerManager {
                                 }
                             }
                         }
-                        // Re-attach direct file watch in case config.toml was atomically renamed to a new inode.
-                        if mgr.opts.config_path.exists()
-                            && let Some(w) = mgr
-                                .config_watcher
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .as_mut()
-                        {
-                            let _ = w.unwatch(&mgr.opts.config_path);
-                            let _ = w.watch(&mgr.opts.config_path, RecursiveMode::NonRecursive);
-                        }
                         mgr.reload_config().await;
+                        // Re-attach direct file watches (config.toml + external theme files)
+                        // in case an editor atomically replaced files with new inodes, and
+                        // synchronize theme directories if config.toml switched themes.
+                        let active_cfg = mgr.config();
+                        mgr.sync_config_watches(&active_cfg, true);
                     }
                 }
             }
         });
 
         Ok(())
+    }
+
+    fn sync_config_watches(&self, cfg: &Config, reattach_direct_files: bool) {
+        let mut watcher_guard = self
+            .config_watcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(handle) = watcher_guard.as_mut() else {
+            return;
+        };
+
+        let config_path = &self.opts.config_path;
+        let config_dir = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+
+        let extra_dirs = self.theme_extra_dirs();
+        let theme_targets = resolve_theme_watch_targets(&cfg.theme, &extra_dirs);
+
+        let mut desired_dirs: HashSet<PathBuf> = HashSet::new();
+        desired_dirs.insert(config_dir.clone());
+        for d in &theme_targets.search_dirs {
+            desired_dirs.insert(d.clone());
+        }
+        for d in &theme_targets.absolute_file_parents {
+            desired_dirs.insert(d.clone());
+        }
+
+        let mut desired_files: HashSet<PathBuf> = HashSet::new();
+        if config_path.is_file() {
+            desired_files.insert(config_path.clone());
+        }
+        for f in &theme_targets.theme_files {
+            if f.is_file() {
+                desired_files.insert(f.clone());
+            }
+        }
+
+        let mut desired_all: HashSet<PathBuf> = HashSet::new();
+        desired_all.extend(desired_dirs.iter().cloned());
+        desired_all.extend(desired_files.iter().cloned());
+
+        {
+            let mut filter = handle.filter.lock().unwrap_or_else(|e| e.into_inner());
+            filter.config_dir = config_dir.clone();
+            filter.config_dir_canon = std::fs::canonicalize(&config_dir).ok();
+            filter.config_file_name = config_path.file_name().map(|n| n.to_os_string());
+
+            filter.theme_dirs.clear();
+            for d in &theme_targets.search_dirs {
+                filter.theme_dirs.insert(d.clone());
+                if let Ok(c) = std::fs::canonicalize(d) {
+                    filter.theme_dirs.insert(c);
+                }
+            }
+
+            filter.theme_files.clear();
+            for f in &theme_targets.theme_files {
+                filter.theme_files.insert(f.clone());
+                if let Ok(c) = std::fs::canonicalize(f) {
+                    filter.theme_files.insert(c);
+                }
+            }
+
+            filter.abs_theme_parents.clear();
+            for d in &theme_targets.absolute_file_parents {
+                filter.abs_theme_parents.insert(d.clone());
+                if let Ok(c) = std::fs::canonicalize(d) {
+                    filter.abs_theme_parents.insert(c);
+                }
+            }
+
+            filter.abs_theme_file_names = theme_targets.absolute_file_names.into_iter().collect();
+        }
+
+        let to_remove: Vec<PathBuf> = handle
+            .watched_paths
+            .iter()
+            .filter(|p| !desired_all.contains(*p))
+            .cloned()
+            .collect();
+        for path in to_remove {
+            let _ = handle.watcher.unwatch(&path);
+            handle.watched_paths.remove(&path);
+        }
+
+        for dir in &desired_dirs {
+            if !handle.watched_paths.contains(dir) {
+                match handle.watcher.watch(dir, RecursiveMode::NonRecursive) {
+                    Ok(()) => {
+                        handle.watched_paths.insert(dir.clone());
+                    }
+                    Err(e) => {
+                        tracing::debug!(dir = %dir.display(), error = %e, "could not watch theme/config directory");
+                    }
+                }
+            }
+        }
+
+        for file in &desired_files {
+            if reattach_direct_files && handle.watched_paths.contains(file) {
+                let _ = handle.watcher.unwatch(file);
+                handle.watched_paths.remove(file);
+            }
+            if !handle.watched_paths.contains(file) {
+                match handle.watcher.watch(file, RecursiveMode::NonRecursive) {
+                    Ok(()) => {
+                        handle.watched_paths.insert(file.clone());
+                    }
+                    Err(e) => {
+                        tracing::debug!(file = %file.display(), error = %e, "could not watch theme/config file");
+                    }
+                }
+            }
+        }
     }
 
     /// Hot-reloads `config.toml`, updating all terminal themes, password/auth guard
@@ -405,6 +587,9 @@ impl ServerManager {
         if self.opts.enable_remote_http && listener_changed {
             self.rebind_remote_http(&new_cfg.remote).await;
         }
+
+        // 5. Keep external theme directory/file watches synchronized with the latest config.
+        self.sync_config_watches(&new_cfg, false);
     }
 
     /// Rebinds (or shuts down) the remote HTTP/WS listener according to `cfg`.
@@ -560,7 +745,7 @@ impl ServerManager {
             let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
             let mut local = 0usize;
             let mut remote = 0usize;
-            for c in clients.values() {
+            for c in clients.values().filter(|c| c.hello_done) {
                 if c.is_local {
                     local += 1;
                 } else {
@@ -774,6 +959,22 @@ impl ServerManager {
             .is_none_or(|c| c.sender.is_closed_or_evicted())
     }
 
+    fn is_client_hello_done(&self, client_id: u64) -> bool {
+        self.clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&client_id)
+            .is_some_and(|c| c.hello_done)
+    }
+
+    fn is_client_local(&self, client_id: u64) -> bool {
+        self.clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&client_id)
+            .is_some_and(|c| c.is_local)
+    }
+
     /// Processes a single decoded `WireFrame` received from `client_id`.
     pub async fn process_client_frame(
         self: &Arc<Self>,
@@ -782,6 +983,14 @@ impl ServerManager {
     ) -> Result<(), ServerError> {
         match frame {
             WireFrame::PtyInput { tab_id, data } => {
+                if !self.is_client_hello_done(client_id) {
+                    self.send_error_to(
+                        client_id,
+                        "hello_required",
+                        "must complete Hello handshake before sending PtyInput",
+                    );
+                    return Ok(());
+                }
                 if let Some(tab) = self.tab_session(&tab_id) {
                     tab.enqueue_pty_write(data.to_vec());
                 }
@@ -802,6 +1011,14 @@ impl ServerManager {
                 self.process_client_control(client_id, ctrl).await
             }
             _ => {
+                if !self.is_client_hello_done(client_id) {
+                    self.send_error_to(
+                        client_id,
+                        "hello_required",
+                        "must complete Hello handshake before sending session frames",
+                    );
+                    return Ok(());
+                }
                 self.send_error_to(
                     client_id,
                     "unexpected_frame",
@@ -818,6 +1035,22 @@ impl ServerManager {
         client_id: u64,
         ctrl: ClientControl,
     ) -> Result<(), ServerError> {
+        let allowed_before_hello = match &ctrl {
+            ClientControl::Hello { .. } | ClientControl::Ping { .. } => true,
+            ClientControl::QueryServerStatus
+            | ClientControl::RequestNewLocalWindow
+            | ClientControl::ShutdownServer => self.is_client_local(client_id),
+            _ => false,
+        };
+        if !allowed_before_hello && !self.is_client_hello_done(client_id) {
+            self.send_error_to(
+                client_id,
+                "hello_required",
+                "must complete Hello handshake before sending session control commands",
+            );
+            return Ok(());
+        }
+
         match ctrl {
             ClientControl::Hello {
                 protocol_version,
@@ -1308,7 +1541,8 @@ impl ServerManager {
                 return;
             };
             let focused_desktop = clients.values().any(|c| {
-                c.kind.is_desktop()
+                c.hello_done
+                    && c.kind.is_desktop()
                     && c.focused
                     && c.viewed_tab_id.as_deref() == Some(tab_id)
             });
@@ -1780,7 +2014,11 @@ impl ServerManager {
                         let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
                         clients
                             .values()
-                            .filter(|c| c.focused && c.viewed_tab_id.as_deref() == Some(tab_id))
+                            .filter(|c| {
+                                c.hello_done
+                                    && c.focused
+                                    && c.viewed_tab_id.as_deref() == Some(tab_id)
+                            })
                             .map(|c| c.sender.clone())
                             .collect()
                     };
@@ -1844,7 +2082,7 @@ impl ServerManager {
         let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
         clients
             .values()
-            .filter(|c| !c.sender.is_closed_or_evicted())
+            .filter(|c| c.hello_done && !c.sender.is_closed_or_evicted())
             .max_by_key(|c| (c.focused, c.last_focus_seq, c.is_local, c.id))
             .map(|c| c.sender.clone())
     }
@@ -1910,14 +2148,18 @@ impl ServerManager {
         }
     }
 
-    fn resolve_vt_theme(&self, cfg: &Config) -> ThemeColors {
-        let is_dark = self.is_dark.load(Ordering::Acquire);
-        let extra_dirs = self
-            .opts
+    fn theme_extra_dirs(&self) -> Vec<PathBuf> {
+        self.opts
             .config_path
             .parent()
+            .filter(|p| !p.as_os_str().is_empty())
             .map(|p| vec![p.join("themes")])
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    fn resolve_vt_theme(&self, cfg: &Config) -> ThemeColors {
+        let is_dark = self.is_dark.load(Ordering::Acquire);
+        let extra_dirs = self.theme_extra_dirs();
         let theme = resolve_theme_spec(&cfg.theme, is_dark, &extra_dirs);
         ghostty_theme_to_vt(&theme)
     }
@@ -1972,6 +2214,7 @@ impl ServerManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
+            .filter(|c| c.hello_done)
             .map(|c| c.sender.clone())
             .collect();
         for sender in senders {

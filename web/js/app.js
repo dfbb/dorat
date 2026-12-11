@@ -497,7 +497,6 @@ function handleServerControl(msg, { isReconnect }) {
             if (!isReconnect) {
                 state.attachedTabId = null;
             }
-            wsClient?.sendControl({ type: "list_state" });
             break;
         }
         case "state_snapshot": {
@@ -659,7 +658,7 @@ async function handlePasteRequest() {
         if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
             const text = await navigator.clipboard.readText();
             if (text) {
-                terminalPane?.sendInput(text);
+                terminalPane?.paste(text);
                 terminalPane?.focus();
                 return;
             }
@@ -884,7 +883,7 @@ dom.pasteForm.addEventListener("submit", (e) => {
     const text = dom.pasteTextarea.value;
     closePasteModal();
     if (text) {
-        terminalPane?.sendInput(text);
+        terminalPane?.paste(text);
     }
 });
 

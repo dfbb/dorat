@@ -15,7 +15,8 @@ pub use box_drawing::{
 };
 pub use chrome::{
     ChromeButton, ChromeLayout, ChromeViewState, EmptyStateLayout, ExitBannerLayout, HitTarget,
-    PlatformChrome, PopoverAction, PopoverKind, PopoverLayout, RectF, TabChromeItem, TopBarMetrics,
+    PlatformChrome, PopoverAction, PopoverKind, PopoverLayout, RectF, TERMINAL_TOP_PADDING_PT,
+    TabChromeItem, TopBarMetrics,
 };
 pub use render_scene::{GlyphRequest, QuadInstance, SceneFrame, build_scene};
 pub use runtime::{ClientAction, ClientError, ClientRuntime};

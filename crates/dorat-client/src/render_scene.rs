@@ -114,9 +114,22 @@ pub fn build_scene(
         );
     }
 
+    let safe_cell_w = if cell_w.is_finite() {
+        cell_w.max(1.0)
+    } else {
+        7.5
+    };
+    let safe_cell_h = if cell_h.is_finite() {
+        cell_h.max(1.0)
+    } else {
+        15.5
+    };
+    let ui_scale = (7.5 / safe_cell_w).min(15.5 / safe_cell_h);
+
     emit_chrome(
         &chrome,
         palette,
+        ui_scale,
         &mut overlay_quads,
         &mut overlay_glyphs,
     );
@@ -585,6 +598,7 @@ fn emit_cell_decorations(
 fn emit_chrome(
     chrome: &ChromeLayout,
     palette: &ChromePalette,
+    ui_scale: f32,
     overlay_quads: &mut Vec<QuadInstance>,
     overlay_glyphs: &mut Vec<GlyphRequest>,
 ) {
@@ -606,24 +620,42 @@ fn emit_chrome(
         radius: 0.0,
     });
 
-    emit_button(&chrome.workspace_button, palette, 5.0, overlay_quads, overlay_glyphs);
-    emit_button(&chrome.settings_button, palette, 5.0, overlay_quads, overlay_glyphs);
+    emit_workspace_button(
+        &chrome.workspace_button,
+        palette,
+        5.0,
+        ui_scale,
+        overlay_quads,
+        overlay_glyphs,
+    );
+    emit_topbar_icon_button(
+        &chrome.settings_button,
+        palette,
+        5.0,
+        ui_scale,
+        overlay_quads,
+        overlay_glyphs,
+    );
 
     for tab in &chrome.tabs {
-        let tab_bg = if tab.active {
-            palette.tab_active_bg.to_f32_rgba(1.0)
-        } else {
-            palette.tab_hover_bg.to_f32_rgba(0.35)
-        };
-        overlay_quads.push(QuadInstance {
-            x: tab.rect.x,
-            y: tab.rect.y,
-            w: tab.rect.w,
-            h: tab.rect.h,
-            color: tab_bg,
-            radius: 5.0,
-        });
         if tab.active {
+            // Subtle 1px border halo behind the active tab pill for crisp separation on all themes.
+            overlay_quads.push(QuadInstance {
+                x: tab.rect.x - 1.0,
+                y: tab.rect.y - 1.0,
+                w: tab.rect.w + 2.0,
+                h: tab.rect.h + 2.0,
+                color: palette.border.to_f32_rgba(0.45),
+                radius: 6.5,
+            });
+            overlay_quads.push(QuadInstance {
+                x: tab.rect.x,
+                y: tab.rect.y,
+                w: tab.rect.w,
+                h: tab.rect.h,
+                color: palette.tab_active_bg.to_f32_rgba(1.0),
+                radius: 5.5,
+            });
             overlay_quads.push(QuadInstance {
                 x: tab.rect.x + 6.0,
                 y: (tab.rect.bottom() - 2.0).max(tab.rect.y),
@@ -631,6 +663,15 @@ fn emit_chrome(
                 h: 2.0,
                 color: palette.accent.to_f32_rgba(1.0),
                 radius: 1.0,
+            });
+        } else {
+            overlay_quads.push(QuadInstance {
+                x: tab.rect.x,
+                y: tab.rect.y,
+                w: tab.rect.w,
+                h: tab.rect.h,
+                color: palette.tab_hover_bg.to_f32_rgba(0.14),
+                radius: 5.5,
             });
         }
 
@@ -666,6 +707,7 @@ fn emit_chrome(
             text_color.to_f32_rgba(1.0),
             tab.active,
             0.9,
+            ui_scale,
             overlay_glyphs,
         );
 
@@ -678,20 +720,28 @@ fn emit_chrome(
             palette.fg_muted.to_f32_rgba(0.9),
             false,
             0.9,
+            ui_scale,
             overlay_glyphs,
         );
     }
 
-    emit_button(&chrome.new_tab_button, palette, 5.0, overlay_quads, overlay_glyphs);
+    emit_topbar_icon_button(
+        &chrome.new_tab_button,
+        palette,
+        5.0,
+        ui_scale,
+        overlay_quads,
+        overlay_glyphs,
+    );
 
     if let Some(btn) = &chrome.caption_min {
-        emit_caption_button(btn, palette, overlay_quads, overlay_glyphs);
+        emit_caption_button(btn, palette, ui_scale, overlay_quads, overlay_glyphs);
     }
     if let Some(btn) = &chrome.caption_max {
-        emit_caption_button(btn, palette, overlay_quads, overlay_glyphs);
+        emit_caption_button(btn, palette, ui_scale, overlay_quads, overlay_glyphs);
     }
     if let Some(btn) = &chrome.caption_close {
-        emit_caption_button(btn, palette, overlay_quads, overlay_glyphs);
+        emit_caption_button(btn, palette, ui_scale, overlay_quads, overlay_glyphs);
     }
 
     // Abnormal exit banner
@@ -720,9 +770,17 @@ fn emit_chrome(
             palette.fg.to_f32_rgba(1.0),
             false,
             0.9,
+            ui_scale,
             overlay_glyphs,
         );
-        emit_button(&banner.restart_button, palette, 4.0, overlay_quads, overlay_glyphs);
+        emit_button(
+            &banner.restart_button,
+            palette,
+            4.0,
+            ui_scale,
+            overlay_quads,
+            overlay_glyphs,
+        );
     }
 
     // Empty workspace state
@@ -739,9 +797,17 @@ fn emit_chrome(
             palette.fg_muted.to_f32_rgba(1.0),
             false,
             0.95,
+            ui_scale,
             overlay_glyphs,
         );
-        emit_button(&empty.new_tab_button, palette, 6.0, overlay_quads, overlay_glyphs);
+        emit_button(
+            &empty.new_tab_button,
+            palette,
+            6.0,
+            ui_scale,
+            overlay_quads,
+            overlay_glyphs,
+        );
     }
 
     // Popover panel
@@ -771,6 +837,7 @@ fn emit_chrome(
             palette.fg.to_f32_rgba(1.0),
             true,
             0.95,
+            ui_scale,
             overlay_glyphs,
         );
         let mut ny = pop.rect.y + 28.0;
@@ -783,20 +850,124 @@ fn emit_chrome(
                 palette.fg_muted.to_f32_rgba(1.0),
                 false,
                 0.82,
+                ui_scale,
                 overlay_glyphs,
             );
             ny += 18.0;
         }
         for item in &pop.items {
-            emit_button(item, palette, 5.0, overlay_quads, overlay_glyphs);
+            emit_button(item, palette, 5.0, ui_scale, overlay_quads, overlay_glyphs);
         }
     }
+}
+
+fn emit_workspace_button(
+    btn: &ChromeButton,
+    palette: &ChromePalette,
+    radius: f32,
+    ui_scale: f32,
+    overlay_quads: &mut Vec<QuadInstance>,
+    overlay_glyphs: &mut Vec<GlyphRequest>,
+) {
+    let bg = if btn.active {
+        Some(palette.accent.to_f32_rgba(0.25))
+    } else if btn.hovered {
+        Some(palette.tab_hover_bg.to_f32_rgba(0.45))
+    } else {
+        Some(palette.tab_hover_bg.to_f32_rgba(0.22))
+    };
+    if let Some(color) = bg {
+        overlay_quads.push(QuadInstance {
+            x: btn.rect.x,
+            y: btn.rect.y,
+            w: btn.rect.w,
+            h: btn.rect.h,
+            color,
+            radius,
+        });
+    }
+
+    let mut text_x = btn.rect.x + 8.0;
+    if let Some(dot) = btn.color_dot {
+        overlay_quads.push(QuadInstance {
+            x: text_x,
+            y: btn.rect.y + (btn.rect.h - 8.0) * 0.5,
+            w: 8.0,
+            h: 8.0,
+            color: dot.to_f32_rgba(1.0),
+            radius: 4.0,
+        });
+        text_x += 12.0;
+    }
+
+    emit_ui_text(
+        &btn.label,
+        text_x,
+        btn.rect.y + ((btn.rect.h - 14.0) * 0.5).max(2.0),
+        (btn.rect.right() - text_x - 6.0).max(0.0),
+        palette.fg.to_f32_rgba(1.0),
+        btn.active,
+        0.9,
+        ui_scale,
+        overlay_glyphs,
+    );
+}
+
+fn emit_topbar_icon_button(
+    btn: &ChromeButton,
+    palette: &ChromePalette,
+    radius: f32,
+    ui_scale: f32,
+    overlay_quads: &mut Vec<QuadInstance>,
+    overlay_glyphs: &mut Vec<GlyphRequest>,
+) {
+    // Ghost icon button: no heavy fill when inactive & unhovered; highlight only when active or hovered.
+    if btn.active {
+        overlay_quads.push(QuadInstance {
+            x: btn.rect.x,
+            y: btn.rect.y,
+            w: btn.rect.w,
+            h: btn.rect.h,
+            color: palette.accent.to_f32_rgba(0.25),
+            radius,
+        });
+    } else if btn.hovered {
+        overlay_quads.push(QuadInstance {
+            x: btn.rect.x,
+            y: btn.rect.y,
+            w: btn.rect.w,
+            h: btn.rect.h,
+            color: palette.tab_hover_bg.to_f32_rgba(0.45),
+            radius,
+        });
+    }
+
+    let fg = if btn.active || btn.hovered {
+        palette.fg.to_f32_rgba(1.0)
+    } else {
+        palette.fg_muted.to_f32_rgba(0.95)
+    };
+    let logical_scale = 0.9;
+    let glyph_w = (btn.label.chars().count().max(1) as f32) * 7.5 * logical_scale;
+    let text_x = btn.rect.x + ((btn.rect.w - glyph_w) * 0.5).max(4.0);
+    emit_ui_text(
+        &btn.label,
+        text_x,
+        btn.rect.y + ((btn.rect.h - 14.0) * 0.5).max(2.0),
+        (btn.rect.right() - text_x - 2.0).max(0.0),
+        fg,
+        btn.active,
+        logical_scale,
+        ui_scale,
+        overlay_glyphs,
+    );
 }
 
 fn emit_button(
     btn: &ChromeButton,
     palette: &ChromePalette,
     radius: f32,
+    ui_scale: f32,
     overlay_quads: &mut Vec<QuadInstance>,
     overlay_glyphs: &mut Vec<GlyphRequest>,
 ) {
@@ -806,6 +977,8 @@ fn emit_button(
         palette.danger.to_f32_rgba(0.22)
     } else if btn.active {
         palette.accent.to_f32_rgba(0.25)
+    } else if btn.hovered {
+        palette.tab_hover_bg.to_f32_rgba(0.65)
     } else {
         palette.tab_hover_bg.to_f32_rgba(0.5)
     };
@@ -846,6 +1019,7 @@ fn emit_button(
         fg,
         btn.active,
         0.9,
+        ui_scale,
         overlay_glyphs,
     );
 }
@@ -853,6 +1027,7 @@ fn emit_button(
 fn emit_caption_button(
     btn: &ChromeButton,
     palette: &ChromePalette,
+    ui_scale: f32,
     overlay_quads: &mut Vec<QuadInstance>,
     overlay_glyphs: &mut Vec<GlyphRequest>,
 ) {
@@ -877,6 +1052,7 @@ fn emit_caption_button(
         fg,
         false,
         0.95,
+        ui_scale,
         overlay_glyphs,
     );
 }
@@ -889,13 +1065,15 @@ fn emit_ui_text(
     max_w: f32,
     color: [f32; 4],
     bold: bool,
-    scale: f32,
+    logical_scale: f32,
+    ui_scale: f32,
     out: &mut Vec<GlyphRequest>,
 ) {
     if max_w <= 2.0 || text.is_empty() {
         return;
     }
-    let advance = 7.5 * scale;
+    let advance = 7.5 * logical_scale;
+    let glyph_scale = logical_scale * ui_scale;
     let mut cx = x;
     let limit = x + max_w;
     for ch in text.chars() {
@@ -915,7 +1093,7 @@ fn emit_ui_text(
                 color,
                 bold,
                 italic: false,
-                scale,
+                scale: glyph_scale,
             });
         }
         cx += w;

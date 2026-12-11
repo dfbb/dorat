@@ -7,6 +7,7 @@
 //! and inverse-scaled mouse/key/paste encoding.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use dorat_core::config::Config;
@@ -224,6 +225,7 @@ pub struct WindowSessionView {
     pub status_message: Option<String>,
     pub metrics: TopBarMetrics,
 
+    extra_theme_dirs: Vec<PathBuf>,
     last_view_px: (f32, f32),
     last_cell_px: (f32, f32),
     had_any_workspace: bool,
@@ -276,6 +278,7 @@ impl WindowSessionView {
             pending_stop_server_confirm: false,
             status_message: None,
             metrics: TopBarMetrics::default(),
+            extra_theme_dirs: Vec::new(),
             last_view_px: (1024.0, 720.0),
             last_cell_px: (8.0, 16.0),
             had_any_workspace: false,
@@ -284,6 +287,30 @@ impl WindowSessionView {
             background_lru: VecDeque::new(),
             dirty: true,
         }
+    }
+
+    /// Registers `config_path.parent()/themes` as an extra theme search directory
+    /// and immediately re-resolves the active theme and available themes list.
+    pub fn with_config_path(mut self, config_path: &Path) -> Self {
+        self.set_config_path(config_path);
+        self
+    }
+
+    /// Updates extra theme directories from `config_path` (`config_path.parent()/themes`)
+    /// and re-applies the local theme.
+    pub fn set_config_path(&mut self, config_path: &Path) {
+        self.extra_theme_dirs.clear();
+        if let Some(parent) = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            self.extra_theme_dirs.push(parent.join("themes"));
+        }
+        self.reapply_local_theme();
+    }
+
+    pub fn extra_theme_dirs(&self) -> &[PathBuf] {
+        &self.extra_theme_dirs
     }
 
     pub fn hello_frame(&self) -> WireFrame {
@@ -515,7 +542,6 @@ impl WindowSessionView {
                     let _ = term.set_continuation_max_bytes(self.continuation_max_bytes);
                 }
 
-                effects.push_control(&ClientControl::ListState);
                 effects.push_control(&ClientControl::QueryServerStatus);
                 effects.actions.push(ClientAction::Redraw);
             }
@@ -623,21 +649,32 @@ impl WindowSessionView {
                         cell_h_px,
                     },
                 );
+                // Control-plane `TabResized` broadcasts must NEVER advance `replica.last_seq`:
+                // only ordered data-plane frames (`PtyOutput`, `PtyResizeEvent`,
+                // `SnapshotChunk::Ready`, `FormatterSync`) advance the replay cursor.
                 if let Some(replica) = self.replicas.get_mut(&tab_id)
-                    && seq > replica.last_seq
+                    && (seq > replica.last_seq
+                        || (seq == 0 && (replica.cols != cols || replica.rows != rows)))
                 {
-                    let _ = replica.vt.terminal_mut().resize(
-                        cols.max(1),
-                        rows.max(1),
-                        cell_w_px.max(1),
-                        cell_h_px.max(1),
-                    );
-                    replica.cols = cols;
-                    replica.rows = rows;
-                    replica.cell_w_px = cell_w_px.max(1);
-                    replica.cell_h_px = cell_h_px.max(1);
-                    replica.last_seq = seq;
-                    replica.render_dirty = true;
+                    let cw = cell_w_px.max(1);
+                    let ch = cell_h_px.max(1);
+                    if replica.cols != cols
+                        || replica.rows != rows
+                        || replica.cell_w_px != cw
+                        || replica.cell_h_px != ch
+                    {
+                        let _ = replica.vt.terminal_mut().resize(
+                            cols.max(1),
+                            rows.max(1),
+                            cw,
+                            ch,
+                        );
+                        replica.cols = cols;
+                        replica.rows = rows;
+                        replica.cell_w_px = cw;
+                        replica.cell_h_px = ch;
+                        replica.render_dirty = true;
+                    }
                 }
                 if self.viewed_tab_id.as_deref() == Some(tab_id.as_str()) {
                     self.dirty = true;
@@ -1023,8 +1060,8 @@ impl WindowSessionView {
     }
 
     /// Switches the window's active tab, updating the bounded LRU (evicting & emitting
-    /// `DetachTab` if live replicas exceed 3), attaching the new tab, and when focused on
-    /// desktop emitting `ResizeTab(..., ResizeReason::DesktopTabSwitch)`.
+    /// `DetachTab` if live replicas exceed 3), attaching the new tab with embedded
+    /// `ResizeReason::DesktopTabSwitch` dimensions when focused on desktop, and updating focus.
     pub fn select_tab(
         &mut self,
         tab_id: TabId,
@@ -1058,27 +1095,13 @@ impl WindowSessionView {
         self.emit_attach_for_tab(&tab_id, attach_reason, &mut outbound);
         self.attached_tab_id = Some(tab_id.clone());
 
-        if self.focused {
-            if let Ok(frame) = WireFrame::client_control(&ClientControl::SetFocus {
-                tab_id: Some(tab_id.clone()),
+        if self.focused
+            && let Ok(frame) = WireFrame::client_control(&ClientControl::SetFocus {
+                tab_id: Some(tab_id),
                 focused: true,
-            }) {
-                outbound.push(frame);
-            }
-            if self.client_kind.is_desktop() {
-                let (cols, rows, cell_w_px, cell_h_px) =
-                    self.compute_desktop_resize(view_px, cell_px);
-                if let Ok(frame) = WireFrame::client_control(&ClientControl::ResizeTab {
-                    tab_id,
-                    cols,
-                    rows,
-                    cell_w_px,
-                    cell_h_px,
-                    reason: ResizeReason::DesktopTabSwitch,
-                }) {
-                    outbound.push(frame);
-                }
-            }
+            })
+        {
+            outbound.push(frame);
         }
 
         outbound
@@ -1379,11 +1402,32 @@ impl WindowSessionView {
         self.reapply_local_theme();
     }
 
+    /// Hot-reloads local configuration and external themes, returning `true` iff configuration,
+    /// resolved theme, or available themes actually changed.
+    pub fn reload_local_config(&mut self, config: Config) -> bool {
+        let prev_dirty = self.dirty;
+        let old_cfg = self.local_config.clone();
+        let old_theme = self.resolved_theme.clone();
+        let old_available = self.available_themes.clone();
+        self.local_config = config;
+        self.reapply_local_theme();
+        let changed = self.local_config != old_cfg
+            || self.resolved_theme != old_theme
+            || self.available_themes != old_available;
+        if !changed {
+            self.dirty = prev_dirty;
+        }
+        changed
+    }
+
     fn reapply_local_theme(&mut self) {
-        self.resolved_theme =
-            resolve_theme_spec(&self.local_config.theme, self.dark_appearance, &[]);
+        self.resolved_theme = resolve_theme_spec(
+            &self.local_config.theme,
+            self.dark_appearance,
+            &self.extra_theme_dirs,
+        );
         self.chrome_palette = derive_chrome_palette(&self.resolved_theme);
-        self.available_themes = list_available_themes(&[]);
+        self.available_themes = list_available_themes(&self.extra_theme_dirs);
         let vt_colors = self.vt_theme_colors();
         for replica in self.replicas.values_mut() {
             let _ = replica.vt.terminal_mut().apply_default_theme(&vt_colors);
@@ -1453,6 +1497,7 @@ impl WindowSessionView {
             pending_delete_workspace: self.pending_delete_workspace.clone(),
             pending_stop_server_confirm: self.pending_stop_server_confirm,
             status_message: self.status_message.clone(),
+            hovered_target: None,
             metrics: self.metrics,
         }
     }

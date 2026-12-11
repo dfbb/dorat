@@ -1,7 +1,8 @@
 //! Background-threaded `ClientRuntime` bridging async `ClientTransport` + `dorat_vt`
 //! processing with thread-safe, non-blocking GUI main-thread access.
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -9,13 +10,14 @@ use std::time::Duration;
 
 use dorat_core::config::{
     Config, ConfigPatch, ConfigWriteError, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MAX_OPACITY,
-    MIN_FONT_SIZE, MIN_OPACITY, update_config_in_place,
+    MIN_FONT_SIZE, MIN_OPACITY, load_config_lenient, update_config_in_place,
 };
 use dorat_core::grid::compute_target_grid;
 use dorat_core::protocol::{ClientControl, ClientKind, ProtocolError, WireFrame};
 use dorat_core::security::MIN_REMOTE_PASSWORD_LEN;
 use dorat_core::workspace::{TabId, WorkspaceId};
 use dorat_vt::{KeyInput, MouseInput, VtError};
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 
@@ -27,6 +29,8 @@ use crate::transport::{ClientTransport, Endpoint, ReconnectPolicy, TransportErro
 const WORKSPACE_COLOR_CYCLE: &[&str] = &[
     "#89b4fa", "#a6e3a1", "#f9e2af", "#f38ba8", "#cba6f7", "#94e2d5", "#fab387",
 ];
+const CONFIG_RELOAD_DEBOUNCE: Duration = Duration::from_millis(200);
+const MAX_DIRECT_THEME_FILE_WATCHES: usize = 64;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientAction {
@@ -36,6 +40,10 @@ pub enum ClientAction {
     Notify { title: String, body: String },
     Bell,
     OpenConfigFile(PathBuf),
+    PromptRenameWorkspace {
+        workspace_id: String,
+        current_name: String,
+    },
     CloseWindow,
     QuitGuiOnly,
     QuitAllDone,
@@ -151,7 +159,9 @@ impl ClientRuntime {
         } else {
             None
         };
-        let view = WindowSessionView::new(client_kind, local_config, true, remote_label);
+        let initial_theme_spec = local_config.theme.clone();
+        let view = WindowSessionView::new(client_kind, local_config, true, remote_label)
+            .with_config_path(&config_path);
         let shared = Arc::new(RuntimeShared {
             view: Mutex::new(view),
             actions: Mutex::new(Vec::new()),
@@ -162,6 +172,10 @@ impl ClientRuntime {
 
         let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        // Register filesystem watches synchronously before returning so external edits
+        // immediately after `ClientRuntime::spawn` are never missed.
+        let config_watcher = start_config_watcher(&config_path, &initial_theme_spec);
 
         let bg_shared = Arc::clone(&shared);
         let bg_outbound_tx = outbound_tx.clone();
@@ -178,13 +192,29 @@ impl ClientRuntime {
                         return;
                     }
                 };
-                rt.block_on(run_transport_loop(
-                    endpoint,
-                    bg_shared,
-                    bg_outbound_tx,
-                    outbound_rx,
-                    shutdown_rx,
-                ));
+                rt.block_on(async move {
+                    let watcher_handle = config_watcher.map(|cw| {
+                        let watcher_shared = Arc::clone(&bg_shared);
+                        let watcher_shutdown = shutdown_rx.clone();
+                        tokio::spawn(run_config_watcher_loop(
+                            cw,
+                            watcher_shared,
+                            watcher_shutdown,
+                        ))
+                    });
+                    run_transport_loop(
+                        endpoint,
+                        bg_shared,
+                        bg_outbound_tx,
+                        outbound_rx,
+                        shutdown_rx,
+                    )
+                    .await;
+                    if let Some(h) = watcher_handle {
+                        h.abort();
+                        let _ = h.await;
+                    }
+                });
             })
             .map_err(|e| ClientError::RuntimeSpawn(e.to_string()))?;
 
@@ -407,21 +437,20 @@ impl ClientRuntime {
                 view.mark_dirty();
             }
             PopoverAction::RenameWorkspace(ws_id) => {
-                // Default quick-name transition if invoked directly from popover click;
-                // native GUI inline rename editors can also call `rename_workspace(...)`.
                 if let Some(ws) = view.workspaces.iter().find(|w| w.id == ws_id) {
-                    let next_name = match ws.name.as_deref() {
-                        Some(n) if !n.trim().is_empty() => format!("{n}*"),
-                        _ => format!("Workspace {}", view.workspaces.len()),
-                    };
-                    if let Ok(f) = WireFrame::client_control(&ClientControl::UpdateWorkspace {
+                    let current_name = ws
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or("")
+                        .to_string();
+                    view.active_popover = PopoverKind::None;
+                    view.pending_delete_workspace = None;
+                    actions.push(ClientAction::PromptRenameWorkspace {
                         workspace_id: ws_id,
-                        name: Some(Some(next_name)),
-                        color: None,
-                        icon: None,
-                    }) {
-                        outbound.push(f);
-                    }
+                        current_name,
+                    });
                 }
                 view.mark_dirty();
             }
@@ -610,19 +639,26 @@ impl ClientRuntime {
         }
     }
 
-    pub fn send_mouse(&self, input: MouseInput, view_px: (f32, f32), cell_px: (f32, f32)) {
+    /// Encodes and sends a mouse event if terminal mouse reporting consumes it.
+    ///
+    /// Returns `true` when the active terminal's mouse protocol encoded and sent a frame,
+    /// or `false` otherwise (allowing GUI shells to fall back to local scrollback scrolling).
+    pub fn send_mouse(&self, input: MouseInput, view_px: (f32, f32), cell_px: (f32, f32)) -> bool {
         let (frame, dirty) = {
             let mut view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
             let f = view.encode_mouse(input, view_px, cell_px);
             (f, view.is_dirty())
         };
-        if let Some(f) = frame {
-            let _ = self.outbound_tx.send(f);
-        }
+        let sent = if let Some(f) = frame {
+            self.outbound_tx.send(f).is_ok()
+        } else {
+            false
+        };
         if dirty {
             self.shared.push_action(ClientAction::Redraw);
             self.shared.wake();
         }
+        sent
     }
 
     pub fn send_paste(&self, text: &str) {
@@ -731,10 +767,23 @@ impl ClientRuntime {
         }
     }
 
-    pub fn rename_tab(&self, tab_id: TabId, custom_title: Option<String>) {
+    pub fn active_workspace_id(&self) -> Option<String> {
+        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.viewed_workspace_id.clone()
+    }
+
+    pub fn rename_tab(&self, tab_id: impl AsRef<str>, custom_title: Option<String>) {
+        let normalized = custom_title.and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        });
         if let Ok(f) = WireFrame::client_control(&ClientControl::RenameTab {
-            tab_id,
-            custom_title,
+            tab_id: tab_id.as_ref().to_string(),
+            custom_title: normalized,
         }) {
             let _ = self.outbound_tx.send(f);
         }
@@ -750,10 +799,18 @@ impl ClientRuntime {
         }
     }
 
-    pub fn rename_workspace(&self, workspace_id: WorkspaceId, name: Option<String>) {
+    pub fn rename_workspace(&self, workspace_id: impl AsRef<str>, name: Option<String>) {
+        let normalized = name.and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        });
         if let Ok(f) = WireFrame::client_control(&ClientControl::UpdateWorkspace {
-            workspace_id,
-            name: Some(name),
+            workspace_id: workspace_id.as_ref().to_string(),
+            name: Some(normalized),
             color: None,
             icon: None,
         }) {
@@ -1049,6 +1106,370 @@ async fn run_transport_loop(
                 }
             }
             _ = tokio::time::sleep(delay) => {}
+        }
+    }
+}
+
+struct ConfigWatcherState {
+    config_path: PathBuf,
+    config_themes_dir: PathBuf,
+    extra_theme_dirs: Vec<PathBuf>,
+    abs_theme_paths: Arc<Mutex<Vec<PathBuf>>>,
+    watcher: RecommendedWatcher,
+    watched_dirs: HashSet<PathBuf>,
+    watched_files: HashSet<PathBuf>,
+    rx: mpsc::UnboundedReceiver<()>,
+}
+
+fn start_config_watcher(config_path: &Path, initial_theme_spec: &str) -> Option<ConfigWatcherState> {
+    let watch_dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    if let Err(e) = std::fs::create_dir_all(&watch_dir) {
+        tracing::debug!(
+            error = %e,
+            dir = %watch_dir.display(),
+            "could not ensure client config dir for watcher"
+        );
+        return None;
+    }
+
+    let config_themes_dir = watch_dir.join("themes");
+    let extra_theme_dirs = collect_theme_watch_dirs(&config_themes_dir);
+    let target_file_name = config_path.file_name().map(|n| n.to_os_string());
+    let watch_dir_match = watch_dir.clone();
+    let watch_dir_canon = std::fs::canonicalize(&watch_dir).ok();
+
+    let mut theme_dir_matches = Vec::new();
+    for dir in &extra_theme_dirs {
+        theme_dir_matches.push(dir.clone());
+        if let Ok(canon) = std::fs::canonicalize(dir)
+            && !theme_dir_matches.contains(&canon)
+        {
+            theme_dir_matches.push(canon);
+        }
+    }
+    if let Some(ref canon_parent) = watch_dir_canon {
+        let canon_themes = canon_parent.join("themes");
+        if !theme_dir_matches.contains(&canon_themes) {
+            theme_dir_matches.push(canon_themes);
+        }
+    }
+
+    let initial_abs = extract_absolute_theme_paths(initial_theme_spec);
+    let abs_theme_paths = Arc::new(Mutex::new(initial_abs.clone()));
+    let abs_for_cb = Arc::clone(&abs_theme_paths);
+    let (tx, rx) = mpsc::unbounded_channel::<()>();
+
+    let mut watcher = match notify::recommended_watcher(move |res: notify::Result<Event>| {
+        let Ok(event) = res else {
+            return;
+        };
+        let relevant = event.paths.is_empty()
+            || event.paths.iter().any(|p| {
+                p == &watch_dir_match
+                    || watch_dir_canon.as_ref().is_some_and(|c| p == c)
+                    || target_file_name
+                        .as_ref()
+                        .is_some_and(|fname| p.file_name().is_some_and(|n| n == fname))
+                    || theme_dir_matches
+                        .iter()
+                        .any(|d| p == d || p.starts_with(d))
+                    || abs_for_cb
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .any(|ap| {
+                            p == ap
+                                || p.file_name().is_some_and(|n| ap.file_name() == Some(n))
+                                || ap.parent().is_some_and(|par| p == par)
+                        })
+            });
+        if relevant {
+            let _ = tx.send(());
+        }
+    }) {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to create client config/theme file watcher");
+            return None;
+        }
+    };
+
+    if let Err(e) = watcher.watch(&watch_dir, RecursiveMode::NonRecursive) {
+        tracing::warn!(
+            error = %e,
+            dir = %watch_dir.display(),
+            "failed to watch client config directory"
+        );
+        return None;
+    }
+
+    let mut watched_dirs = HashSet::new();
+    watched_dirs.insert(watch_dir);
+    let mut watched_files = HashSet::new();
+    sync_watcher_targets(
+        &mut watcher,
+        config_path,
+        &config_themes_dir,
+        &extra_theme_dirs,
+        &initial_abs,
+        &mut watched_dirs,
+        &mut watched_files,
+    );
+
+    Some(ConfigWatcherState {
+        config_path: config_path.to_path_buf(),
+        config_themes_dir,
+        extra_theme_dirs,
+        abs_theme_paths,
+        watcher,
+        watched_dirs,
+        watched_files,
+        rx,
+    })
+}
+
+async fn run_config_watcher_loop(
+    mut cw: ConfigWatcherState,
+    shared: Arc<RuntimeShared>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            maybe = cw.rx.recv() => {
+                if maybe.is_none() {
+                    break;
+                }
+                // 200ms trailing debounce to coalesce editor write+rename bursts.
+                loop {
+                    if *shutdown_rx.borrow() {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                return;
+                            }
+                        }
+                        _ = tokio::time::sleep(CONFIG_RELOAD_DEBOUNCE) => break,
+                        more = cw.rx.recv() => {
+                            if more.is_none() {
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                let active_theme_spec = reload_client_config_and_themes(&cw.config_path, &shared);
+                let abs_paths = active_theme_spec
+                    .as_deref()
+                    .map(extract_absolute_theme_paths)
+                    .unwrap_or_else(|| {
+                        cw.abs_theme_paths
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone()
+                    });
+                *cw.abs_theme_paths
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = abs_paths.clone();
+                sync_watcher_targets(
+                    &mut cw.watcher,
+                    &cw.config_path,
+                    &cw.config_themes_dir,
+                    &cw.extra_theme_dirs,
+                    &abs_paths,
+                    &mut cw.watched_dirs,
+                    &mut cw.watched_files,
+                );
+            }
+        }
+    }
+}
+
+fn reload_client_config_and_themes(
+    config_path: &Path,
+    shared: &Arc<RuntimeShared>,
+) -> Option<String> {
+    let (new_cfg, warnings) = load_config_lenient(config_path);
+    let has_fatal_parse_error = warnings
+        .iter()
+        .any(|w| w.key == "<syntax>" || w.key == "<file>");
+    for w in &warnings {
+        tracing::warn!(key = %w.key, message = %w.message, "client config reload warning");
+    }
+    if has_fatal_parse_error {
+        tracing::warn!("skipping client hot-reload while config.toml has syntax/read errors");
+        return None;
+    }
+
+    let theme_spec = new_cfg.theme.clone();
+    let changed = {
+        let mut view = shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        let did_change = view.reload_local_config(new_cfg.clone());
+        if did_change
+            && view
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("Config save failed:"))
+        {
+            view.status_message = None;
+        }
+        did_change
+    };
+
+    if changed {
+        shared.push_action(ClientAction::ConfigChanged(new_cfg));
+        shared.push_action(ClientAction::Redraw);
+        shared.wake();
+    }
+
+    Some(theme_spec)
+}
+
+fn collect_theme_watch_dirs(config_themes_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+
+    push_unique(config_themes_dir.to_path_buf());
+    push_unique(dorat_core::config_dir().join("themes"));
+
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            push_unique(PathBuf::from(trimmed).join("ghostty").join("themes"));
+        }
+    }
+
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            push_unique(
+                PathBuf::from(trimmed)
+                    .join(".config")
+                    .join("ghostty")
+                    .join("themes"),
+            );
+            #[cfg(target_os = "macos")]
+            {
+                push_unique(
+                    PathBuf::from(trimmed)
+                        .join("Library")
+                        .join("Application Support")
+                        .join("com.mitchellh.ghostty")
+                        .join("themes"),
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let trimmed = profile.trim();
+        if !trimmed.is_empty() {
+            push_unique(
+                PathBuf::from(trimmed)
+                    .join(".config")
+                    .join("ghostty")
+                    .join("themes"),
+            );
+        }
+    }
+
+    dirs
+}
+
+fn extract_absolute_theme_paths(spec: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let trimmed = part.trim();
+        let candidate = if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("light:") {
+            trimmed[6..].trim()
+        } else if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("dark:") {
+            trimmed[5..].trim()
+        } else {
+            trimmed
+        };
+        if !candidate.is_empty() {
+            let p = PathBuf::from(candidate);
+            if p.is_absolute() && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+fn sync_watcher_targets(
+    watcher: &mut RecommendedWatcher,
+    config_path: &Path,
+    config_themes_dir: &Path,
+    extra_theme_dirs: &[PathBuf],
+    abs_theme_paths: &[PathBuf],
+    watched_dirs: &mut HashSet<PathBuf>,
+    watched_files: &mut HashSet<PathBuf>,
+) {
+    // Re-attach direct watch on config.toml (handles atomic rename to a new inode on kqueue).
+    if config_path.exists() {
+        let _ = watcher.unwatch(config_path);
+        let _ = watcher.watch(config_path, RecursiveMode::NonRecursive);
+    }
+
+    for dir in extra_theme_dirs {
+        if dir.is_dir() && !watched_dirs.contains(dir) && watcher.watch(dir, RecursiveMode::NonRecursive).is_ok() {
+            watched_dirs.insert(dir.clone());
+        }
+    }
+
+    let mut desired_files = HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(config_themes_dir) {
+        for entry in entries.flatten().take(MAX_DIRECT_THEME_FILE_WATCHES) {
+            let p = entry.path();
+            if p.is_file() {
+                desired_files.insert(p);
+            }
+        }
+    }
+    for abs_path in abs_theme_paths {
+        if let Some(parent) = abs_path.parent()
+            && parent.is_dir()
+            && !watched_dirs.contains(parent)
+            && watcher.watch(parent, RecursiveMode::NonRecursive).is_ok()
+        {
+            watched_dirs.insert(parent.to_path_buf());
+        }
+        if abs_path.is_file() {
+            desired_files.insert(abs_path.clone());
+        }
+    }
+
+    watched_files.retain(|old| {
+        if !desired_files.contains(old) {
+            let _ = watcher.unwatch(old);
+            false
+        } else {
+            true
+        }
+    });
+    for file in desired_files {
+        let _ = watcher.unwatch(&file);
+        if watcher.watch(&file, RecursiveMode::NonRecursive).is_ok() {
+            watched_files.insert(file);
         }
     }
 }

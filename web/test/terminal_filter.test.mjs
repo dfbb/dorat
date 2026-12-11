@@ -628,6 +628,224 @@ test("keypad sticky modifiers transform Ctrl/Alt inputs and toggle once/lock/off
     assert.equal(passthrough.output, "\x1b[1;5R");
 });
 
+test("compound DECSET ?1049;1004h applies alt-screen synchronously without reordering subsequent output", async () => {
+    const term = new Terminal({ cols: 80, rows: 25 });
+    const replies = [];
+    term.onData((d) => replies.push(d));
+    const handle = installAutoReplySuppressors(term);
+
+    await writeSync(term, "MAIN\r\n\x1b[?1049;1004hX\x1b[?1049l");
+
+    const normalLines = [];
+    for (let i = 0; i < term.buffer.normal.length; i++) {
+        const line = term.buffer.normal.getLine(i)?.translateToString(true) ?? "";
+        if (line.length > 0) {
+            normalLines.push(line);
+        }
+    }
+    const normalText = normalLines.join("\n");
+    assert.ok(normalText.includes("MAIN"), `expected MAIN on normal screen, got: ${normalText}`);
+    assert.ok(
+        !normalText.includes("X"),
+        `expected X to be written into alt screen (no CSI reordering), got normal screen: ${normalText}`,
+    );
+    assert.equal(term.buffer.active.type, "normal");
+    assert.equal(term._core.coreService.decPrivateModes.sendFocus, false);
+    assert.deepEqual(replies, []);
+
+    handle.dispose();
+    term.dispose();
+});
+
+test("createTerminalPane.paste respects ?2004h bracketed paste, strips ESC[201~ injection, and bypasses sticky Ctrl/Alt", async () => {
+    const sentInputs = [];
+    const wsStub = {
+        isConnected: () => true,
+        attachTab() {},
+        detachTab() {},
+        resizeTab() {},
+        setFocus() {},
+        sendPtyInput(tabId, data) {
+            sentInputs.push({ tabId, data });
+        },
+    };
+    const stageEl = {
+        clientWidth: 800,
+        clientHeight: 600,
+        getBoundingClientRect: () => ({ width: 800, height: 600 }),
+    };
+    const mountEl = { style: {} };
+
+    let createdTerminal = null;
+    class HeadlessXterm extends Terminal {
+        constructor(opts) {
+            super(opts);
+            createdTerminal = this;
+        }
+        open() {
+            // Headless Node test: skip DOM mounting while keeping real xterm.js parser & modes.
+        }
+    }
+
+    let modState = { ctrl: "once", alt: "off" };
+    const pane = createTerminalPane({
+        stageEl,
+        mountEl,
+        wsClient: wsStub,
+        TerminalImpl: HeadlessXterm,
+        FitAddonImpl: class {
+            activate() {}
+            dispose() {}
+        },
+        onInputTransform(str) {
+            const res = applyStickyModifiers(str, modState);
+            modState = res.nextState;
+            return res.output;
+        },
+    });
+
+    pane.attachTab("tab-paste", { isReconnect: false });
+    assert.ok(createdTerminal, "expected real xterm Terminal instance");
+
+    // Enable bracketed paste (?2004h) via data-plane PtyOutput and wait for parser flush.
+    pane.handleWireFrame({
+        kind: "pty_output",
+        tab_id: "tab-paste",
+        seq: 1,
+        data: new TextEncoder().encode("\x1b[?2004h"),
+    });
+    await writeSync(createdTerminal, "");
+    assert.equal(createdTerminal._core.coreService.decPrivateModes.bracketedPasteMode, true);
+
+    // 1. Multi-line paste while sticky Ctrl is active -> bracketed, LF->CR, sticky Ctrl untouched!
+    pane.paste("line1\nline2");
+    assert.equal(sentInputs.length, 1);
+    assert.equal(sentInputs[0].tabId, "tab-paste");
+    assert.equal(sentInputs[0].data, "\x1b[200~line1\rline2\x1b[201~");
+    assert.deepEqual(modState, { ctrl: "once", alt: "off" });
+
+    // 2. Injection attempt containing ESC[201~ (including nested reconstruction) is stripped.
+    pane.paste("before\x1b[201~after\x1b[\x1b[201~201~end");
+    assert.equal(sentInputs.length, 2);
+    assert.equal(sentInputs[1].data, "\x1b[200~beforeafterend\x1b[201~");
+
+    // 3. With ?2004l disabled and sticky Ctrl locked, paste("c") sends literal "c" (NOT Ctrl+C),
+    // while normal sendInput("c") still applies sticky Ctrl -> \x03.
+    pane.handleWireFrame({
+        kind: "pty_output",
+        tab_id: "tab-paste",
+        seq: 2,
+        data: new TextEncoder().encode("\x1b[?2004l"),
+    });
+    await writeSync(createdTerminal, "");
+    modState = { ctrl: "lock", alt: "off" };
+    pane.paste("c");
+    assert.equal(sentInputs.length, 3);
+    assert.equal(sentInputs[2].data, "c");
+    assert.deepEqual(modState, { ctrl: "lock", alt: "off" });
+
+    pane.sendInput("c");
+    assert.equal(sentInputs.length, 4);
+    assert.equal(sentInputs[3].data, "\x03");
+
+    pane.dispose();
+});
+
+test("createTerminalPane.handleTabResized does not advance lastSeqByTab or drop PtyOutput on reconnect", () => {
+    const calls = { attach: [], written: [] };
+    const wsStub = {
+        isConnected: () => true,
+        attachTab(tabId, opts) {
+            calls.attach.push({ tabId, ...opts });
+        },
+        detachTab() {},
+        resizeTab() {},
+        setFocus() {},
+        sendPtyInput() {},
+    };
+    const stageEl = {
+        clientWidth: 800,
+        clientHeight: 600,
+        getBoundingClientRect: () => ({ width: 800, height: 600 }),
+    };
+    const mountEl = { style: {} };
+
+    class StubTerminal {
+        constructor(opts) {
+            this.cols = opts.cols;
+            this.rows = opts.rows;
+            this.options = { ...opts };
+            this._core = { _renderService: { dimensions: { css: { cell: { width: 8, height: 16 } } } } };
+            this.parser = {
+                registerCsiHandler: () => ({ dispose() {} }),
+                registerOscHandler: () => ({ dispose() {} }),
+                registerDcsHandler: () => ({ dispose() {} }),
+            };
+        }
+        loadAddon() {}
+        open() {}
+        onData() {}
+        onBinary() {}
+        resize(c, r) {
+            this.cols = c;
+            this.rows = r;
+        }
+        reset() {}
+        write(data) {
+            calls.written.push(new TextDecoder().decode(data));
+        }
+        focus() {}
+        dispose() {}
+    }
+
+    const pane = createTerminalPane({
+        stageEl,
+        mountEl,
+        wsClient: wsStub,
+        TerminalImpl: StubTerminal,
+        FitAddonImpl: class {
+            activate() {}
+            dispose() {}
+        },
+    });
+
+    pane.attachTab("tab-1", { isReconnect: false });
+    pane.handleWireFrame({
+        kind: "formatter_sync",
+        tab_id: "tab-1",
+        sync_id: 1,
+        seq: 100,
+        cols: 80,
+        rows: 25,
+        data: new TextEncoder().encode("init"),
+    });
+
+    // Control-plane TabResized arrives at seq=103 before reconnect AttachTab
+    pane.handleTabResized({ tab_id: "tab-1", cols: 120, rows: 40, seq: 103 });
+    assert.deepEqual(pane.getAuthoritativeSize(), { cols: 120, rows: 40 });
+
+    // Reconnect AttachTab MUST still carry lastSeq=100 (NOT 103!)
+    pane.attachTab("tab-1", { isReconnect: true, authoritativeSize: { cols: 120, rows: 40 } });
+    assert.equal(calls.attach[1].lastSeq, 100);
+
+    // Subsequent PtyOutput 101..102 must NOT be dropped!
+    pane.handleWireFrame({
+        kind: "pty_output",
+        tab_id: "tab-1",
+        seq: 101,
+        data: new TextEncoder().encode("AAA"),
+    });
+    pane.handleWireFrame({
+        kind: "pty_output",
+        tab_id: "tab-1",
+        seq: 102,
+        data: new TextEncoder().encode("BBB"),
+    });
+    assert.deepEqual(calls.written, ["init", "AAA", "BBB"]);
+
+    pane.dispose();
+});
+
 test("web/index.html is 100% offline with zero external CDN URLs", () => {
     const dir = path.dirname(fileURLToPath(import.meta.url));
     const html = fs.readFileSync(path.join(dir, "..", "index.html"), "utf8");

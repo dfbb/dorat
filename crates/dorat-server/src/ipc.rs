@@ -203,10 +203,10 @@ async fn drain_connection_tasks(tasks: &mut JoinSet<()>) {
 
 #[cfg(unix)]
 mod unix_impl {
-    use std::fs::{self, File, OpenOptions, Permissions};
+    use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
     use std::io::Write;
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::os::unix::net::UnixStream as StdUnixStream;
     use std::path::{Path, PathBuf};
 
@@ -225,6 +225,65 @@ mod unix_impl {
         }
     }
 
+    fn ensure_secure_ipc_parent_dir(parent: &Path) -> Result<(), ServerError> {
+        // Pre-check before DirBuilder so a pre-existing symlink is never followed.
+        if let Ok(existing) = fs::symlink_metadata(parent) {
+            let ft = existing.file_type();
+            if ft.is_symlink() || !ft.is_dir() {
+                return Err(ServerError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to use unsafe IPC parent path (not a real directory): {}",
+                        parent.display()
+                    ),
+                )));
+            }
+        }
+
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+
+        let meta = fs::symlink_metadata(parent)?;
+        let ft = meta.file_type();
+        let euid = unsafe { libc::geteuid() };
+        if ft.is_symlink() || !ft.is_dir() || meta.uid() != euid {
+            return Err(ServerError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "IPC parent directory failed security check (symlink={}, is_dir={}, owner_uid={}, expected_uid={}): {}",
+                    ft.is_symlink(),
+                    ft.is_dir(),
+                    meta.uid(),
+                    euid,
+                    parent.display()
+                ),
+            )));
+        }
+
+        if (meta.mode() & 0o777) != 0o700 {
+            fs::set_permissions(parent, Permissions::from_mode(0o700))?;
+            let post_meta = fs::symlink_metadata(parent)?;
+            let post_ft = post_meta.file_type();
+            if post_ft.is_symlink()
+                || !post_ft.is_dir()
+                || post_meta.uid() != euid
+                || (post_meta.mode() & 0o777) != 0o700
+            {
+                return Err(ServerError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "IPC parent directory failed post-chmod security check: {}",
+                        parent.display()
+                    ),
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
     fn acquire_unix_lock_and_bind(state_dir: &Path) -> Result<(UnixListener, UnixIpcGuard), ServerError> {
         let sock_path = local_ipc_endpoint(state_dir);
         let parent = sock_path.parent().ok_or_else(|| {
@@ -234,8 +293,7 @@ mod unix_impl {
             ))
         })?;
 
-        fs::create_dir_all(parent)?;
-        fs::set_permissions(parent, Permissions::from_mode(0o700))?;
+        ensure_secure_ipc_parent_dir(parent)?;
 
         let lock_path = parent.join("server.lock");
         let mut lock_file = OpenOptions::new()
@@ -244,6 +302,7 @@ mod unix_impl {
             .write(true)
             .truncate(false)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&lock_path)?;
 
         let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -397,6 +456,7 @@ mod unix_impl {
 mod windows_impl {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
     use std::path::Path;
     use std::ptr;
 
@@ -410,11 +470,13 @@ mod windows_impl {
         SDDL_REVISION_1,
     };
     use windows::Win32::Security::{
-        GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-        TokenUser,
+        EqualSid, GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER, TokenUser,
     };
-    use windows::Win32::System::Pipes::WaitNamedPipeW;
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     use windows::core::{PCWSTR, PWSTR};
 
     use super::*;
@@ -422,6 +484,12 @@ mod windows_impl {
     struct OwnedSecurityDescriptor {
         sd: PSECURITY_DESCRIPTOR,
     }
+
+    // SAFETY: `sd` points to an immutable Win32 self-relative `SECURITY_DESCRIPTOR`
+    // allocated via `ConvertStringSecurityDescriptorToSecurityDescriptorW` and freed
+    // exclusively in `Drop`; transferring it across async worker threads is safe.
+    unsafe impl Send for OwnedSecurityDescriptor {}
+    unsafe impl Sync for OwnedSecurityDescriptor {}
 
     impl OwnedSecurityDescriptor {
         fn current_user_only() -> io::Result<Self> {
@@ -605,6 +673,103 @@ mod windows_impl {
         }
     }
 
+    fn verify_named_pipe_server_same_user(raw_pipe_handle: *mut c_void) -> io::Result<()> {
+        struct OwnedHandle(HANDLE);
+        impl Drop for OwnedHandle {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    unsafe {
+                        let _ = CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        fn read_token_user_buf(token: HANDLE) -> io::Result<Vec<u8>> {
+            let mut needed: u32 = 0;
+            let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+            if needed == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "failed to query token user buffer length",
+                ));
+            }
+            let mut buf = vec![0u8; needed as usize];
+            unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    Some(buf.as_mut_ptr().cast::<c_void>()),
+                    needed,
+                    &mut needed,
+                )
+            }
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("GetTokenInformation failed: {e}"),
+                )
+            })?;
+            Ok(buf)
+        }
+
+        unsafe {
+            let mut server_pid: u32 = 0;
+            GetNamedPipeServerProcessId(HANDLE(raw_pipe_handle), &mut server_pid).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("GetNamedPipeServerProcessId failed: {e}"),
+                )
+            })?;
+
+            let server_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, server_pid)
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("OpenProcess({server_pid}) failed: {e}"),
+                    )
+                })?;
+            let server_proc = OwnedHandle(server_proc);
+
+            let mut server_token_raw = HANDLE::default();
+            OpenProcessToken(server_proc.0, TOKEN_QUERY, &mut server_token_raw).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("OpenProcessToken(server) failed: {e}"),
+                )
+            })?;
+            let server_token = OwnedHandle(server_token_raw);
+
+            let mut self_token_raw = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut self_token_raw).map_err(
+                |e| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("OpenProcessToken(current) failed: {e}"),
+                    )
+                },
+            )?;
+            let self_token = OwnedHandle(self_token_raw);
+
+            let server_buf = read_token_user_buf(server_token.0)?;
+            let self_buf = read_token_user_buf(self_token.0)?;
+
+            let server_sid = (*(server_buf.as_ptr().cast::<TOKEN_USER>())).User.Sid;
+            let self_sid = (*(self_buf.as_ptr().cast::<TOKEN_USER>())).User.Sid;
+
+            EqualSid(server_sid, self_sid).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "named pipe server PID {server_pid} does not run under current user SID"
+                    ),
+                )
+            })?;
+        }
+
+        Ok(())
+    }
+
     pub async fn send_admin_cmd(
         state_dir: &Path,
         cmd: ClientControl,
@@ -626,6 +791,8 @@ mod windows_impl {
                 Err(e) => return Err(ServerError::Io(e)),
             }
         };
+
+        verify_named_pipe_server_same_user(client.as_raw_handle())?;
 
         let frame = WireFrame::client_control(&cmd)?;
         tokio::time::timeout(ADMIN_CMD_TIMEOUT, write_ipc_frame(&mut client, &frame))

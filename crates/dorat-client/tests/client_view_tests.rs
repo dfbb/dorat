@@ -7,8 +7,8 @@ use bytes::Bytes;
 use dorat_client::{
     ChromeLayout, ChromeViewState, ClientAction, ClientRuntime, ClientViewError, Endpoint,
     HitTarget, MAX_BACKGROUND_LRU_REPLICAS, MAX_LIVE_REPLICAS, PlatformChrome, PopoverAction,
-    PopoverKind, WindowSessionView, box_drawing_rects, build_scene, is_box_drawing_or_block,
-    is_powerline,
+    PopoverKind, TERMINAL_TOP_PADDING_PT, WindowSessionView, box_drawing_rects, build_scene,
+    is_box_drawing_or_block, is_powerline,
 };
 use dorat_core::Rgb;
 use dorat_core::config::Config;
@@ -1087,4 +1087,748 @@ fn test_remote_ws_transport_header_and_binary_frame_roundtrip() {
         assert!(rx.recv().await.unwrap().is_none(), "clean EOF after WS Close");
         server_task.await.unwrap();
     });
+}
+
+#[test]
+fn test_tab_resized_before_attach_does_not_skip_pty_output() {
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+
+    let make_welcome = |client_id: u64| {
+        WireFrame::server_control(&ServerControl::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            vt_build_id: vt_build_id().to_string(),
+            server_version: "0.1.0".to_string(),
+            server_pid: 42,
+            resize_pull_scrollback: true,
+            scrollback_max_bytes: 8 * 1024 * 1024,
+            continuation_max_bytes: 65536,
+            is_local: true,
+            conpty_fallback: false,
+            client_id,
+        })
+        .unwrap()
+    };
+
+    // 1. Initial connection: Welcome must NOT emit redundant ListState.
+    let welcome_eff = view.handle_server_frame(make_welcome(1)).unwrap();
+    assert!(
+        !welcome_eff.outbound.iter().any(|f| matches!(
+            f.parse_client_control().ok().flatten(),
+            Some(ClientControl::ListState)
+        )),
+        "Welcome must not emit redundant ListState"
+    );
+
+    let state = || {
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
+            tabs: vec![make_tab("t1", "ws1", "Shell")],
+            tab_sizes: BTreeMap::from([(
+                "t1".to_string(),
+                TabGridSize {
+                    cols: 80,
+                    rows: 25,
+                    cell_w_px: 8,
+                    cell_h_px: 16,
+                },
+            )]),
+        })
+        .unwrap()
+    };
+    view.handle_server_frame(state()).unwrap();
+
+    // Populate warm replica at last_seq = 100.
+    view.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 1,
+        seq: 100,
+        cols: 80,
+        rows: 25,
+        data: Bytes::from_static(b"INIT:"),
+    })
+    .unwrap();
+    assert_eq!(view.replica_last_seq("t1"), Some(100));
+
+    // 2. Simulate disconnect & reconnect.
+    view.on_disconnected();
+    view.handle_server_frame(make_welcome(2)).unwrap();
+
+    // Before StateSnapshot triggers AttachTab, another client resizes t1 -> broadcast TabResized(seq=103).
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::TabResized {
+            tab_id: "t1".to_string(),
+            cols: 110,
+            rows: 32,
+            cell_w_px: 8,
+            cell_h_px: 16,
+            seq: 103,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    // TabResized MUST update tab_sizes & local replica dimensions WITHOUT advancing last_seq!
+    assert_eq!(view.replica_last_seq("t1"), Some(100));
+    assert_eq!(view.tab_sizes.get("t1").map(|s| (s.cols, s.rows)), Some((110, 32)));
+
+    // 3. StateSnapshot arrives -> subsequent AttachTab MUST carry last_seq = Some(100)!
+    let reattach_eff = view.handle_server_frame(state()).unwrap();
+    let attach_seq = reattach_eff
+        .outbound
+        .iter()
+        .find_map(|f| match f.parse_client_control().ok().flatten() {
+            Some(ClientControl::AttachTab {
+                tab_id, last_seq, ..
+            }) if tab_id == "t1" => Some(last_seq),
+            _ => None,
+        })
+        .expect("expected AttachTab for t1 on reconnect");
+    assert_eq!(
+        attach_seq,
+        Some(100),
+        "AttachTab must still carry last_seq=100 after control-plane TabResized(103)"
+    );
+
+    // 4. Subsequent PtyOutput(101..102) MUST be applied and not dropped!
+    view.handle_server_frame(WireFrame::PtyOutput {
+        tab_id: "t1".to_string(),
+        seq: 101,
+        data: Bytes::from_static(b"ALPHA"),
+    })
+    .unwrap();
+    view.handle_server_frame(WireFrame::PtyOutput {
+        tab_id: "t1".to_string(),
+        seq: 102,
+        data: Bytes::from_static(b"BETA"),
+    })
+    .unwrap();
+    assert_eq!(view.replica_last_seq("t1"), Some(102));
+
+    let rf = view.active_render_frame().unwrap().unwrap();
+    let line0: String = rf.rows_data[0]
+        .cells
+        .iter()
+        .flat_map(|c| c.grapheme.iter().copied())
+        .collect();
+    assert!(
+        line0.contains("INIT:ALPHABETA"),
+        "expected INIT:ALPHABETA without dropped PtyOutput, got: {line0:?}"
+    );
+}
+
+#[test]
+fn test_client_runtime_hot_reloads_config_and_unlocks_remote_toggle() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "dorat-client-hotreload-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(tmp_dir.join("themes")).unwrap();
+
+    // Custom theme in config_path.parent()/themes (also verifies Minor #13 extra_dirs).
+    let custom_theme_path = tmp_dir.join("themes").join("DoratCustomHotTheme");
+    std::fs::write(
+        &custom_theme_path,
+        "background = #123456\nforeground = #eeeeee\n",
+    )
+    .unwrap();
+
+    let config_path = tmp_dir.join("config.toml");
+    std::fs::write(&config_path, "font_size = 13\n").unwrap();
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_clone = Arc::clone(&wakes);
+    let runtime = ClientRuntime::spawn(
+        Endpoint::Local {
+            state_dir: tmp_dir.clone(),
+        },
+        ClientKind::LocalDesktop,
+        config_path.clone(),
+        Config::default(),
+        Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::SeqCst);
+        }),
+    )
+    .expect("spawn ClientRuntime");
+
+    // Open Settings popover and verify Remote Access toggle is initially DISABLED (locked).
+    runtime.handle_hit_target(HitTarget::SettingsButton, (1024.0, 684.0), (8.0, 16.0));
+    let scene_before = runtime
+        .render_scene_force(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .expect("scene before hot reload");
+    let pop_before = scene_before
+        .chrome
+        .popover
+        .as_ref()
+        .expect("settings popover open");
+    let toggle_before = pop_before
+        .items
+        .iter()
+        .find(|i| i.target == HitTarget::PopoverItem(PopoverAction::ToggleRemoteServer))
+        .expect("remote toggle button present");
+    assert!(
+        !toggle_before.enabled,
+        "remote toggle must be locked when remote.password is empty"
+    );
+
+    // Drain initial actions and reset wake counter before external config save.
+    let _ = runtime.poll_actions();
+    wakes.store(0, Ordering::SeqCst);
+
+    // Externally atomically overwrite config.toml with a 16-char password & custom theme.
+    let tmp_cfg = tmp_dir.join(".config.toml.atomic-tmp");
+    std::fs::write(
+        &tmp_cfg,
+        "theme = \"DoratCustomHotTheme\"\nfont_size = 15\n\n[remote]\npassword = \"super-secret-16c\"\n",
+    )
+    .unwrap();
+    std::fs::rename(&tmp_cfg, &config_path).unwrap();
+
+    // Within 2 seconds, ClientRuntime must emit ClientAction::ConfigChanged with the new password.
+    let mut reloaded_cfg: Option<Config> = None;
+    for _ in 0..100 {
+        for act in runtime.poll_actions() {
+            if let ClientAction::ConfigChanged(cfg) = act
+                && cfg.remote.password == "super-secret-16c"
+            {
+                reloaded_cfg = Some(cfg);
+                break;
+            }
+        }
+        if reloaded_cfg.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let cfg = reloaded_cfg.expect("expected ClientAction::ConfigChanged within 2s after external config save");
+    assert!((cfg.font_size - 15.0).abs() < 0.01);
+    assert_eq!(cfg.theme, "DoratCustomHotTheme");
+    assert!(wakes.load(Ordering::SeqCst) > 0, "waker must fire on hot-reload");
+    assert_eq!(runtime.current_config().remote.password, "super-secret-16c");
+
+    // Verify Remote Access toggle is now UNLOCKED and custom theme from config_dir/themes applied!
+    let scene_after = runtime
+        .render_scene_force(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .expect("scene after hot reload");
+    let pop_after = scene_after
+        .chrome
+        .popover
+        .as_ref()
+        .expect("settings popover remains open");
+    let toggle_after = pop_after
+        .items
+        .iter()
+        .find(|i| i.target == HitTarget::PopoverItem(PopoverAction::ToggleRemoteServer))
+        .expect("remote toggle button present");
+    assert!(
+        toggle_after.enabled,
+        "remote toggle must unlock after hot-reloading >= 12-char password"
+    );
+    let expected_bg = Rgb::new(0x12, 0x34, 0x56).to_f32_rgba(1.0);
+    assert!(
+        (scene_after.clear_color[0] - expected_bg[0]).abs() < 0.01
+            && (scene_after.clear_color[1] - expected_bg[1]).abs() < 0.01
+            && (scene_after.clear_color[2] - expected_bg[2]).abs() < 0.01,
+        "expected custom theme background #123456 from config_path.parent()/themes, got {:?}",
+        scene_after.clear_color
+    );
+
+    // Also verify editing the external theme file itself triggers hot-reload + ConfigChanged!
+    let _ = runtime.poll_actions();
+    std::fs::write(
+        &custom_theme_path,
+        "background = #654321\nforeground = #ffffff\n",
+    )
+    .unwrap();
+    let mut saw_theme_reload = false;
+    for _ in 0..100 {
+        if runtime
+            .poll_actions()
+            .into_iter()
+            .any(|a| matches!(a, ClientAction::ConfigChanged(_)))
+        {
+            saw_theme_reload = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        saw_theme_reload,
+        "expected ConfigChanged within 2s after external theme file edit"
+    );
+    let scene_theme = runtime
+        .render_scene_force(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .expect("scene after theme file edit");
+    let expected_bg2 = Rgb::new(0x65, 0x43, 0x21).to_f32_rgba(1.0);
+    assert!(
+        (scene_theme.clear_color[0] - expected_bg2[0]).abs() < 0.01
+            && (scene_theme.clear_color[1] - expected_bg2[1]).abs() < 0.01
+            && (scene_theme.clear_color[2] - expected_bg2[2]).abs() < 0.01,
+        "expected hot-reloaded theme background #654321, got {:?}",
+        scene_theme.clear_color
+    );
+
+    drop(runtime);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_ui_scale_independence_topbar_hierarchy_and_terminal_top_padding() {
+    let ws = make_workspace("ws-1", Some("Work"), &["t1", "t2"]);
+    let mut state = ChromeViewState {
+        workspaces: vec![ws],
+        active_workspace_id: Some("ws-1".to_string()),
+        tabs: vec![
+            make_tab("t1", "ws-1", "ActiveTab"),
+            make_tab("t2", "ws-1", "OtherTab"),
+        ],
+        active_tab_id: Some("t1".to_string()),
+        popover: PopoverKind::None,
+        ..ChromeViewState::default()
+    };
+
+    let theme = resolve_theme_spec("Catppuccin Mocha", true, &[]);
+    let palette = derive_chrome_palette(&theme);
+
+    let chrome_closed = ChromeLayout::compute(PlatformChrome::MacOs, 1024.0, 720.0, &state);
+    assert_eq!(
+        chrome_closed.terminal_viewport.y,
+        chrome_closed.topbar_rect.bottom() + TERMINAL_TOP_PADDING_PT
+    );
+    assert_eq!(chrome_closed.terminal_rect(), chrome_closed.terminal_viewport);
+    assert_eq!(TERMINAL_TOP_PADDING_PT, 6.0);
+    // Padding strip right below topbar divider is not Terminal and not WindowDrag.
+    assert_eq!(
+        chrome_closed.hit_test(120.0, chrome_closed.topbar_rect.bottom() + 3.0),
+        HitTarget::None
+    );
+
+    // 1. UI text scale normalization when zooming terminal from ~13pt (7.5x15.5) to ~24pt (15x31).
+    let scene_13 = build_scene(
+        None,
+        chrome_closed.clone(),
+        &theme,
+        &palette,
+        7.5,
+        15.5,
+        1.0,
+        true,
+        None,
+    );
+    let scene_24 = build_scene(
+        None,
+        chrome_closed.clone(),
+        &theme,
+        &palette,
+        15.0,
+        31.0,
+        1.0,
+        true,
+        None,
+    );
+    assert_eq!(scene_13.overlay_glyphs.len(), scene_24.overlay_glyphs.len());
+    assert!(!scene_13.overlay_glyphs.is_empty());
+    for (g13, g24) in scene_13
+        .overlay_glyphs
+        .iter()
+        .zip(scene_24.overlay_glyphs.iter())
+    {
+        assert!(
+            (g13.x - g24.x).abs() < 0.01,
+            "logical advance x must stay invariant across terminal font zoom"
+        );
+        assert!(
+            (g24.scale - g13.scale * 0.5).abs() < 0.001,
+            "24pt terminal cell must scale UI glyphs by ui_scale=0.5 (13pt={}, 24pt={})",
+            g13.scale,
+            g24.scale
+        );
+    }
+
+    // 2. Topbar visual hierarchy:
+    // - Active tab explicitly renders rounded `palette.tab_active_bg` quad.
+    // - Inactive/unhovered `⚙` settings button has NO heavy background quad.
+    let active_tab_rect = chrome_closed.tabs[0].rect;
+    let active_tab_bg = palette.tab_active_bg.to_f32_rgba(1.0);
+    assert!(
+        scene_13.overlay_quads.iter().any(|q| {
+            (q.x - active_tab_rect.x).abs() < 0.01
+                && (q.y - active_tab_rect.y).abs() < 0.01
+                && (q.w - active_tab_rect.w).abs() < 0.01
+                && (q.h - active_tab_rect.h).abs() < 0.01
+                && q.color == active_tab_bg
+                && q.radius > 0.0
+        }),
+        "active tab must draw rounded palette.tab_active_bg quad"
+    );
+
+    let gear_rect = chrome_closed.settings_button.rect;
+    let has_gear_bg = |quads: &[dorat_client::QuadInstance]| {
+        quads.iter().any(|q| {
+            (q.x - gear_rect.x).abs() < 0.01
+                && (q.y - gear_rect.y).abs() < 0.01
+                && (q.w - gear_rect.w).abs() < 0.01
+                && (q.h - gear_rect.h).abs() < 0.01
+        })
+    };
+    assert!(
+        !has_gear_bg(&scene_13.overlay_quads),
+        "closed/unhovered settings gear button must not render a heavy background pill"
+    );
+
+    state.popover = PopoverKind::Settings;
+    let chrome_open = ChromeLayout::compute(PlatformChrome::MacOs, 1024.0, 720.0, &state);
+    let scene_open = build_scene(None, chrome_open, &theme, &palette, 7.5, 15.5, 1.0, true, None);
+    assert!(
+        has_gear_bg(&scene_open.overlay_quads),
+        "settings gear button must highlight when Settings popover is open"
+    );
+
+    // 3. Terminal top padding aligns build_scene glyph placement with inverse mouse mapping.
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("w1", Some("Work"), &["t1"])],
+            tabs: vec![make_tab("t1", "w1", "Shell")],
+            tab_sizes: BTreeMap::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    view.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 1,
+        seq: 1,
+        cols: 80,
+        rows: 25,
+        data: Bytes::from_static(b"A\x1b[?1000h\x1b[?1006h"),
+    })
+    .unwrap();
+
+    let scene = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .unwrap();
+    let vp = scene.chrome.terminal_viewport;
+    assert_eq!(vp.y, 42.0);
+    let glyph_a = scene
+        .glyphs
+        .iter()
+        .find(|g| g.grapheme.as_slice() == ['A'])
+        .expect("glyph A rendered");
+    assert_eq!(glyph_a.y, vp.y + scene.terminal_viewport_transform.offset_y);
+    assert_eq!(scene.chrome.hit_test(glyph_a.x + 1.0, glyph_a.y + 1.0), HitTarget::Terminal);
+
+    let click_frame = view
+        .encode_mouse(
+            MouseInput {
+                action: MouseAction::Press,
+                button: Some(MouseButton::Left),
+                mods: Mods::default(),
+                x_px: (glyph_a.x + 1.0) - vp.x,
+                y_px: (glyph_a.y + 1.0) - vp.y,
+                screen_w_px: vp.w as u32,
+                screen_h_px: vp.h as u32,
+                cell_w_px: 8,
+                cell_h_px: 16,
+                any_button_pressed: true,
+            },
+            (vp.w, vp.h),
+            (8.0, 16.0),
+        )
+        .expect("SGR mouse press encoded");
+    assert_eq!(
+        click_frame,
+        WireFrame::PtyInput {
+            tab_id: "t1".to_string(),
+            data: Bytes::from_static(b"\x1b[<0;1;1M"),
+        }
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize() {
+    use dorat_core::local_ipc_endpoint;
+    use dorat_core::protocol::{read_ipc_frame, write_ipc_frame};
+
+    // 1. select_tab must NOT send a redundant ResizeTab after AttachTab with DesktopTabSwitch.
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &["t1", "t2"])],
+            tabs: vec![make_tab("t1", "ws1", "One"), make_tab("t2", "ws1", "Two")],
+            tab_sizes: BTreeMap::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let switch_frames = view.select_tab("t2".to_string(), (960.0, 600.0), (8.0, 16.0));
+    assert!(
+        switch_frames.iter().any(|f| matches!(
+            f.parse_client_control().ok().flatten(),
+            Some(ClientControl::AttachTab {
+                ref tab_id,
+                reason: Some(ResizeReason::DesktopTabSwitch),
+                ..
+            }) if tab_id == "t2"
+        )),
+        "select_tab must embed DesktopTabSwitch in AttachTab"
+    );
+    assert!(
+        !switch_frames.iter().any(|f| matches!(
+            f.parse_client_control().ok().flatten(),
+            Some(ClientControl::ResizeTab { .. })
+        )),
+        "select_tab must not send a redundant ResizeTab right after AttachTab"
+    );
+
+    // 2. ClientRuntime: active_workspace_id(), PromptRenameWorkspace, rename_workspace(&str),
+    // rename_tab(&str), and send_mouse(...) -> bool.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "dorat-client-rename-mouse-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let sock_path = local_ipc_endpoint(&tmp_dir);
+    std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
+    let config_path = tmp_dir.join("config.toml");
+    std::fs::write(&config_path, "font_size = 13\n").unwrap();
+
+    let server_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = server_rt.block_on(async {
+        tokio::net::UnixListener::bind(&sock_path).expect("bind test uds")
+    });
+
+    let received_controls = Arc::new(std::sync::Mutex::new(Vec::<ClientControl>::new()));
+    let recv_ctrl_clone = Arc::clone(&received_controls);
+    let (enable_mouse_tx, enable_mouse_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server_thread = std::thread::spawn(move || {
+        server_rt.block_on(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _hello = read_ipc_frame(&mut stream).await.unwrap().unwrap();
+            let welcome = WireFrame::server_control(&ServerControl::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                vt_build_id: vt_build_id().to_string(),
+                server_version: "0.1.0".to_string(),
+                server_pid: 999,
+                resize_pull_scrollback: true,
+                scrollback_max_bytes: 8 * 1024 * 1024,
+                continuation_max_bytes: 65536,
+                is_local: true,
+                conpty_fallback: false,
+                client_id: 1,
+            })
+            .unwrap();
+            write_ipc_frame(&mut stream, &welcome).await.unwrap();
+
+            let snap = WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws-a", Some("Alpha"), &["tab-a"])],
+                tabs: vec![make_tab("tab-a", "ws-a", "Shell")],
+                tab_sizes: BTreeMap::new(),
+            })
+            .unwrap();
+            write_ipc_frame(&mut stream, &snap).await.unwrap();
+
+            write_ipc_frame(
+                &mut stream,
+                &WireFrame::FormatterSync {
+                    tab_id: "tab-a".to_string(),
+                    sync_id: 1,
+                    seq: 1,
+                    cols: 80,
+                    rows: 25,
+                    data: Bytes::from_static(b"PLAIN"),
+                },
+            )
+            .await
+            .unwrap();
+
+            let mut mouse_rx = Some(enable_mouse_rx);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = async {
+                        match mouse_rx.as_mut() {
+                            Some(rx) => rx.await.ok(),
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        mouse_rx = None;
+                        if res.is_some() {
+                            let _ = write_ipc_frame(
+                                &mut stream,
+                                &WireFrame::PtyOutput {
+                                    tab_id: "tab-a".to_string(),
+                                    seq: 2,
+                                    data: Bytes::from_static(b"\x1b[?1000h\x1b[?1006hMOUSE"),
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                    frame = read_ipc_frame(&mut stream) => {
+                        match frame {
+                            Ok(Some(f)) => {
+                                if let Ok(Some(ctrl)) = f.parse_client_control() {
+                                    let stop = matches!(ctrl, ClientControl::ShutdownServer);
+                                    recv_ctrl_clone.lock().unwrap().push(ctrl);
+                                    if stop {
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        });
+    });
+
+    let runtime = ClientRuntime::spawn(
+        Endpoint::Local {
+            state_dir: tmp_dir.clone(),
+        },
+        ClientKind::LocalDesktop,
+        config_path,
+        Config::default(),
+        Arc::new(|| {}),
+    )
+    .expect("spawn runtime");
+
+    // Wait for initial render.
+    let mut ready = false;
+    for _ in 0..100 {
+        if let Some(scene) =
+            runtime.poll_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        {
+            let txt: String = scene
+                .glyphs
+                .iter()
+                .flat_map(|g| g.grapheme.iter().copied())
+                .collect();
+            if txt.contains("PLAIN") {
+                ready = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ready, "runtime did not reach PLAIN state");
+    assert_eq!(runtime.active_workspace_id().as_deref(), Some("ws-a"));
+
+    // Mouse wheel when terminal mouse reporting is OFF -> send_mouse returns false!
+    let wheel_input = MouseInput {
+        action: MouseAction::Press,
+        button: Some(MouseButton::WheelUp),
+        mods: Mods::default(),
+        x_px: 40.0,
+        y_px: 40.0,
+        screen_w_px: 640,
+        screen_h_px: 400,
+        cell_w_px: 8,
+        cell_h_px: 16,
+        any_button_pressed: false,
+    };
+    assert!(
+        !runtime.send_mouse(wheel_input, (640.0, 400.0), (8.0, 16.0)),
+        "send_mouse must return false when mouse reporting is inactive"
+    );
+
+    // Enable SGR mouse reporting on the tab and wait for frame.
+    let _ = enable_mouse_tx.send(());
+    let mut mouse_enabled = false;
+    for _ in 0..100 {
+        if let Some(scene) =
+            runtime.poll_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        {
+            let txt: String = scene
+                .glyphs
+                .iter()
+                .flat_map(|g| g.grapheme.iter().copied())
+                .collect();
+            if txt.contains("MOUSE") {
+                mouse_enabled = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(mouse_enabled, "runtime did not apply ?1000h/?1006h");
+
+    // Now send_mouse(WheelUp) MUST return true!
+    assert!(
+        runtime.send_mouse(wheel_input, (640.0, 400.0), (8.0, 16.0)),
+        "send_mouse must return true when terminal mouse reporting encodes a frame"
+    );
+
+    // Click Workspace popover rename button -> emits PromptRenameWorkspace (NO "*" rename sent).
+    let _ = runtime.poll_actions();
+    runtime.handle_hit_target(
+        HitTarget::PopoverItem(PopoverAction::RenameWorkspace("ws-a".to_string())),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    let actions = runtime.poll_actions();
+    assert!(
+        actions.contains(&ClientAction::PromptRenameWorkspace {
+            workspace_id: "ws-a".to_string(),
+            current_name: "Alpha".to_string(),
+        }),
+        "expected PromptRenameWorkspace action, got: {actions:?}"
+    );
+
+    // Call rename_workspace(&str, ...) and rename_tab(&str, ...).
+    runtime.rename_workspace("ws-a", Some("Backend".to_string()));
+    runtime.rename_tab("tab-a", Some("Editor".to_string()));
+
+    let mut saw_both = false;
+    for _ in 0..100 {
+        let ctrls = received_controls.lock().unwrap();
+        let has_ws = ctrls.iter().any(|c| {
+            matches!(
+                c,
+                ClientControl::UpdateWorkspace {
+                    workspace_id,
+                    name: Some(Some(n)),
+                    ..
+                } if workspace_id == "ws-a" && n == "Backend"
+            )
+        });
+        let has_tab = ctrls.iter().any(|c| {
+            matches!(
+                c,
+                ClientControl::RenameTab {
+                    tab_id,
+                    custom_title: Some(t),
+                } if tab_id == "tab-a" && t == "Editor"
+            )
+        });
+        let has_bogus_star = ctrls.iter().any(|c| {
+            matches!(
+                c,
+                ClientControl::UpdateWorkspace {
+                    name: Some(Some(n)),
+                    ..
+                } if n.ends_with('*')
+            )
+        });
+        assert!(!has_bogus_star, "must never emit mechanical '*' workspace rename");
+        if has_ws && has_tab {
+            saw_both = true;
+            break;
+        }
+        drop(ctrls);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw_both, "expected UpdateWorkspace(Backend) and RenameTab(Editor)");
+
+    runtime.request_shutdown_server();
+    drop(runtime);
+    server_thread.join().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
