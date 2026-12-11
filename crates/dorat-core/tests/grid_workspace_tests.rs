@@ -1,0 +1,546 @@
+use std::path::PathBuf;
+
+use dorat_core::grid::{
+    MIN_COLS, MIN_ROWS, compute_target_grid, compute_viewport_transform, inverse_map_point,
+};
+use dorat_core::workspace::{
+    CloseTabOutcome, StoreError, TabExitState, WorkspaceStore, parse_osc7_uri_to_local_path,
+};
+
+#[test]
+fn test_aspect_fit_inverse_hit_test_and_portrait_fill() {
+    assert_eq!(MIN_COLS, 80);
+    assert_eq!(MIN_ROWS, 25);
+
+    // 1. Portrait mobile viewport 390x700 with 8x16 cells -> exact 80x71 and scale = 390/640.
+    let portrait = compute_target_grid(390.0, 700.0, 8.0, 16.0);
+    assert_eq!(portrait.cols, 80);
+    assert_eq!(portrait.rows, 71);
+    assert_eq!(portrait.scale, 390.0 / 640.0);
+
+    // Verify rendering that portrait grid back into 390x700 preserves scale and maps cells accurately.
+    let portrait_tf =
+        compute_viewport_transform(portrait.cols, portrait.rows, 390.0, 700.0, 8.0, 16.0);
+    assert!((portrait_tf.scale - 390.0 / 640.0).abs() < 1e-6);
+    assert!((portrait_tf.scaled_w - 390.0).abs() < 1e-4);
+    assert!(portrait_tf.scaled_h <= 700.0 + 1e-4);
+    assert_eq!(portrait_tf.offset_x, 0.0);
+    assert_eq!(
+        inverse_map_point(0.0, portrait_tf.offset_y, &portrait_tf),
+        Some((0, 0))
+    );
+    assert_eq!(
+        inverse_map_point(
+            portrait_tf.scaled_w - 0.1,
+            portrait_tf.offset_y + portrait_tf.scaled_h - 0.1,
+            &portrait_tf
+        ),
+        Some((79, 70))
+    );
+
+    // 2. Normal desktop 1200x800 with 8x16 cells -> exact 150x50 at 1.0 scale.
+    let desktop = compute_target_grid(1200.0, 800.0, 8.0, 16.0);
+    assert_eq!(desktop.cols, 150);
+    assert_eq!(desktop.rows, 50);
+    assert_eq!(desktop.scale, 1.0);
+
+    // 3. Exact minimum 640x400 with 8x16 cells -> 80x25 at 1.0 scale.
+    let exact_min = compute_target_grid(640.0, 400.0, 8.0, 16.0);
+    assert_eq!(exact_min.cols, 80);
+    assert_eq!(exact_min.rows, 25);
+    assert_eq!(exact_min.scale, 1.0);
+
+    // 4. Very short wide viewport 1200x300 with 8x16 cells -> rows clamped to 25 (scale 0.75), cols expanded to 200.
+    let short_wide = compute_target_grid(1200.0, 300.0, 8.0, 16.0);
+    assert_eq!(short_wide.cols, 200);
+    assert_eq!(short_wide.rows, 25);
+    assert_eq!(short_wide.scale, 0.75);
+
+    // 5. Both axes below minimum: 400x300 with 8x16 cells -> scale = min(400/640, 300/400) = 0.625 -> 80x30.
+    let tiny = compute_target_grid(400.0, 300.0, 8.0, 16.0);
+    assert_eq!(tiny.cols, 80);
+    assert_eq!(tiny.rows, 30);
+    assert_eq!(tiny.scale, 0.625);
+
+    // 6. Larger PTY 160x45 (1280x720 px) rendered inside 800x600 -> centered scale 0.625, offset (0, 75).
+    let tf = compute_viewport_transform(160, 45, 800.0, 600.0, 8.0, 16.0);
+    assert_eq!(tf.scale, 0.625);
+    assert_eq!(tf.scaled_w, 800.0);
+    assert_eq!(tf.scaled_h, 450.0);
+    assert_eq!(tf.offset_x, 0.0);
+    assert_eq!(tf.offset_y, 75.0);
+    assert_eq!(tf.cols, 160);
+    assert_eq!(tf.rows, 45);
+
+    // Inverse hit-testing: letterbox margins return None.
+    assert_eq!(inverse_map_point(100.0, 74.99, &tf), None);
+    assert_eq!(inverse_map_point(100.0, 525.0, &tf), None);
+    assert_eq!(inverse_map_point(-0.1, 100.0, &tf), None);
+    assert_eq!(inverse_map_point(800.0, 100.0, &tf), None);
+
+    // Scaled cell size is (8 * 0.625, 16 * 0.625) = (5.0, 10.0).
+    assert_eq!(inverse_map_point(0.0, 75.0, &tf), Some((0, 0)));
+    assert_eq!(inverse_map_point(4.99, 84.99, &tf), Some((0, 0)));
+    assert_eq!(inverse_map_point(5.0, 75.0, &tf), Some((1, 0)));
+    assert_eq!(inverse_map_point(0.0, 85.0, &tf), Some((0, 1)));
+    assert_eq!(inverse_map_point(799.9, 524.9, &tf), Some((159, 44)));
+
+    // Round-trip every sampled cell center.
+    for &(col, row) in &[(0u16, 0u16), (42, 17), (79, 24), (159, 44)] {
+        let cx = tf.offset_x + (col as f32 + 0.5) * tf.cell_w * tf.scale;
+        let cy = tf.offset_y + (row as f32 + 0.5) * tf.cell_h * tf.scale;
+        assert_eq!(inverse_map_point(cx, cy, &tf), Some((col, row)));
+    }
+
+    // 7. Tall portrait PTY 80x71 (640x1136 px) inside landscape 1200x800 -> horizontally pillarboxed.
+    let pillar = compute_viewport_transform(80, 71, 1200.0, 800.0, 8.0, 16.0);
+    let expected_pillar_scale = 800.0_f32 / (71.0 * 16.0);
+    assert!((pillar.scale - expected_pillar_scale).abs() < 1e-6);
+    assert_eq!(pillar.offset_y, 0.0);
+    assert!(pillar.offset_x > 300.0);
+    assert!((pillar.scaled_h - 800.0).abs() < 1e-3);
+    assert_eq!(
+        inverse_map_point(pillar.offset_x - 0.5, 400.0, &pillar),
+        None
+    );
+    assert_eq!(
+        inverse_map_point(pillar.offset_x + pillar.scaled_w + 0.5, 400.0, &pillar),
+        None
+    );
+    assert_eq!(
+        inverse_map_point(pillar.offset_x + 0.1, 0.1, &pillar),
+        Some((0, 0))
+    );
+    assert_eq!(
+        inverse_map_point(pillar.offset_x + pillar.scaled_w - 0.1, 799.9, &pillar),
+        Some((79, 70))
+    );
+
+    // 8. Smaller PTY 80x25 (640x400 px) inside 1200x800 -> strict 1:1 top-left, no upscaling.
+    let no_upscale = compute_viewport_transform(80, 25, 1200.0, 800.0, 8.0, 16.0);
+    assert_eq!(no_upscale.scale, 1.0);
+    assert_eq!(no_upscale.offset_x, 0.0);
+    assert_eq!(no_upscale.offset_y, 0.0);
+    assert_eq!(no_upscale.scaled_w, 640.0);
+    assert_eq!(no_upscale.scaled_h, 400.0);
+    assert_eq!(inverse_map_point(0.0, 0.0, &no_upscale), Some((0, 0)));
+    assert_eq!(inverse_map_point(639.9, 399.9, &no_upscale), Some((79, 24)));
+    assert_eq!(inverse_map_point(640.0, 100.0, &no_upscale), None);
+    assert_eq!(inverse_map_point(100.0, 400.0, &no_upscale), None);
+
+    // 8. Guard against invalid / zero / NaN inputs without panicking.
+    let invalid = compute_target_grid(0.0, 500.0, 8.0, 16.0);
+    assert_eq!(invalid.cols, MIN_COLS);
+    assert_eq!(invalid.rows, MIN_ROWS);
+    let invalid_nan = compute_target_grid(f32::NAN, 500.0, 8.0, 16.0);
+    assert_eq!(invalid_nan.cols, MIN_COLS);
+    assert_eq!(invalid_nan.rows, MIN_ROWS);
+    assert_eq!(inverse_map_point(f32::NAN, 100.0, &tf), None);
+}
+
+#[test]
+fn test_workspace_lifecycle_1a_and_named_json_persistence() {
+    // Initial unnamed workspace with 1 tab.
+    let (mut store, unnamed_ws, tab1) = WorkspaceStore::new_with_initial_unnamed();
+    assert_eq!(store.workspaces().len(), 1);
+    assert_eq!(store.tabs().len(), 1);
+    assert_eq!(store.workspace(&unnamed_ws).unwrap().name, None);
+
+    // Add a second tab to the unnamed workspace; closing one must keep the unnamed workspace alive.
+    let tab2 = store
+        .create_tab(&unnamed_ws, Some("/tmp/scratch".into()))
+        .unwrap();
+    assert_eq!(
+        store.workspace(&unnamed_ws).unwrap().tab_ids,
+        vec![tab1.clone(), tab2.clone()]
+    );
+
+    let close_first = store.close_tab(&tab1).unwrap();
+    assert_eq!(
+        close_first,
+        CloseTabOutcome::KeptWorkspace {
+            workspace_id: unnamed_ws.clone(),
+            next_tab_id: Some(tab2.clone()),
+        }
+    );
+    assert!(store.workspace(&unnamed_ws).is_some());
+
+    // Create two named workspaces; touch work_ws last so it becomes the most recently active fallback.
+    let (empty_named_ws, empty_named_tab) =
+        store.create_workspace(Some("Docs".into()), "#a6e3a1".into(), "book".into());
+    let (work_ws, work_tab1) =
+        store.create_workspace(Some("Work".into()), "#89b4fa".into(), "code".into());
+
+    // Non-zero exit and SIGKILL (137) keep tab with ExitedAbnormal banner state.
+    let abnormal_nonzero = store.on_tab_process_exit(&work_tab1, 2, None).unwrap();
+    assert_eq!(abnormal_nonzero, None);
+    assert_eq!(
+        store.tab(&work_tab1).unwrap().exit_state,
+        TabExitState::ExitedAbnormal {
+            code: 2,
+            signal: None,
+        }
+    );
+
+    let abnormal_sigkill = store
+        .on_tab_process_exit(&work_tab1, 137, Some("SIGKILL".into()))
+        .unwrap();
+    assert_eq!(abnormal_sigkill, None);
+    assert_eq!(
+        store.tab(&work_tab1).unwrap().exit_state,
+        TabExitState::ExitedAbnormal {
+            code: 137,
+            signal: Some("SIGKILL".into()),
+        }
+    );
+
+    // Metadata updates and RestartTab preserve cwd/custom_title and reset exit_state to Running.
+    store.set_tab_title(&work_tab1, "claude".into()).unwrap();
+    store
+        .set_tab_custom_title(&work_tab1, Some("Agent 1".into()))
+        .unwrap();
+    store
+        .set_tab_cwd(&work_tab1, Some("/Users/dev/project".into()))
+        .unwrap();
+    store.set_tab_attention(&work_tab1, true).unwrap();
+    assert!(store.tab(&work_tab1).unwrap().attention);
+
+    store.mark_tab_restarted(&work_tab1).unwrap();
+    let restarted = store.tab(&work_tab1).unwrap();
+    assert_eq!(restarted.exit_state, TabExitState::Running);
+    assert_eq!(restarted.cwd.as_deref(), Some("/Users/dev/project"));
+    assert_eq!(restarted.custom_title.as_deref(), Some("Agent 1"));
+    assert!(!restarted.attention);
+
+    // Clean exit 0 on the last tab of a named workspace keeps it alive with empty tab_ids (Decision 1A).
+    let named_exit = store
+        .on_tab_process_exit(&empty_named_tab, 0, None)
+        .unwrap();
+    assert_eq!(
+        named_exit,
+        Some(CloseTabOutcome::KeptWorkspace {
+            workspace_id: empty_named_ws.clone(),
+            next_tab_id: None,
+        })
+    );
+    let empty_ws_ref = store.workspace(&empty_named_ws).unwrap();
+    assert!(empty_ws_ref.tab_ids.is_empty());
+    assert_eq!(empty_ws_ref.last_active_tab_id, None);
+
+    // Add a second tab to Work and reorder tabs.
+    let work_tab2 = store
+        .create_tab(&work_ws, Some("/Users/dev/api".into()))
+        .unwrap();
+    store
+        .set_tab_custom_title(&work_tab2, Some("API".into()))
+        .unwrap();
+    store.reorder_tab(&work_ws, &work_tab2, 0).unwrap();
+    assert_eq!(
+        store.workspace(&work_ws).unwrap().tab_ids,
+        vec![work_tab2.clone(), work_tab1.clone()]
+    );
+    assert_eq!(
+        store.reorder_tab(&work_ws, &work_tab2, 5),
+        Err(StoreError::InvalidIndex)
+    );
+    assert_eq!(
+        store.reorder_tab(&work_ws, "missing-tab", 0),
+        Err(StoreError::TabNotFound("missing-tab".into()))
+    );
+    assert_eq!(
+        store.reorder_tab("missing-ws", &work_tab2, 0),
+        Err(StoreError::WorkspaceNotFound("missing-ws".into()))
+    );
+
+    // Clean exit 0 on the last tab of the unnamed workspace auto-deletes it and falls back to Work (most recently active).
+    let unnamed_exit = store.on_tab_process_exit(&tab2, 0, None).unwrap();
+    assert_eq!(
+        unnamed_exit,
+        Some(CloseTabOutcome::DeletedUnnamedWorkspace {
+            deleted_id: unnamed_ws.clone(),
+            fallback_workspace_id: Some(work_ws.clone()),
+        })
+    );
+    assert!(store.workspace(&unnamed_ws).is_none());
+    assert!(store.tab(&tab2).is_none());
+
+    // Create another temporary unnamed workspace so we can verify JSON excludes unnamed workspaces.
+    let (temp_unnamed_ws, _temp_tab) =
+        store.create_workspace(None, "#6c7086".into(), "terminal".into());
+    assert_eq!(store.workspaces().len(), 3);
+
+    // Update named workspace metadata.
+    store
+        .update_workspace(
+            &empty_named_ws,
+            Some(Some("Notes".into())),
+            Some("#f9e2af".into()),
+            Some("note".into()),
+        )
+        .unwrap();
+    assert_eq!(
+        store.workspace(&empty_named_ws).unwrap().name.as_deref(),
+        Some("Notes")
+    );
+
+    // Persist to a unique temp JSON file and reload.
+    let tmp_dir = std::env::temp_dir().join(format!("dorat-ws-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let json_path = tmp_dir.join("workspaces.json");
+
+    store.save_named_workspaces(&json_path).unwrap();
+
+    // Ensure atomic write left no temporary sibling files behind.
+    let entries: Vec<_> = std::fs::read_dir(&tmp_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(entries, vec!["workspaces.json".to_string()]);
+
+    let loaded = WorkspaceStore::load_named_workspaces(&json_path).unwrap();
+
+    // Only the 2 named workspaces must be present; temp_unnamed_ws must NOT be persisted.
+    assert_eq!(loaded.workspaces().len(), 2);
+    assert!(loaded.workspace(&temp_unnamed_ws).is_none());
+
+    // Empty named workspace "Notes" persists empty (no zombie tab created).
+    let loaded_notes = loaded.workspace(&empty_named_ws).unwrap();
+    assert_eq!(loaded_notes.name.as_deref(), Some("Notes"));
+    assert_eq!(loaded_notes.color, "#f9e2af");
+    assert_eq!(loaded_notes.icon, "note");
+    assert!(loaded_notes.tab_ids.is_empty());
+
+    // "Work" preserves exact reordered tab order, custom titles, and cwds.
+    let loaded_work = loaded.workspace(&work_ws).unwrap();
+    assert_eq!(loaded_work.name.as_deref(), Some("Work"));
+    assert_eq!(
+        loaded_work.tab_ids,
+        vec![work_tab2.clone(), work_tab1.clone()]
+    );
+    let lt2 = loaded.tab(&work_tab2).unwrap();
+    assert_eq!(lt2.custom_title.as_deref(), Some("API"));
+    assert_eq!(lt2.cwd.as_deref(), Some("/Users/dev/api"));
+    assert_eq!(lt2.exit_state, TabExitState::Running);
+
+    let lt1 = loaded.tab(&work_tab1).unwrap();
+    assert_eq!(lt1.custom_title.as_deref(), Some("Agent 1"));
+    assert_eq!(lt1.cwd.as_deref(), Some("/Users/dev/project"));
+    assert_eq!(lt1.exit_state, TabExitState::Running);
+
+    // Deleting the last global unnamed workspace returns fallback_workspace_id: None.
+    let mut solo = WorkspaceStore::new_empty();
+    let (solo_ws, solo_tab) = solo.create_workspace(None, "#89b4fa".into(), "terminal".into());
+    let solo_close = solo.close_tab(&solo_tab).unwrap();
+    assert_eq!(
+        solo_close,
+        CloseTabOutcome::DeletedUnnamedWorkspace {
+            deleted_id: solo_ws,
+            fallback_workspace_id: None,
+        }
+    );
+    assert!(solo.workspaces().is_empty());
+
+    // delete_workspace returns removed tab IDs.
+    let removed_ids = store.delete_workspace(&work_ws).unwrap();
+    assert_eq!(removed_ids, vec![work_tab2, work_tab1]);
+    assert!(store.workspace(&work_ws).is_none());
+
+    // Promote an unnamed workspace to named via update_workspace; closing its last tab must keep it.
+    let (promoted_ws, promoted_tab) = store.create_workspace(None, "#cba6f7".into(), "star".into());
+    store
+        .update_workspace(&promoted_ws, Some(Some("Promoted".into())), None, None)
+        .unwrap();
+    assert_eq!(
+        store.close_tab(&promoted_tab).unwrap(),
+        CloseTabOutcome::KeptWorkspace {
+            workspace_id: promoted_ws.clone(),
+            next_tab_id: None,
+        }
+    );
+    assert!(store.workspace(&promoted_ws).is_some());
+
+    // Demote a named workspace to unnamed via update_workspace(Some(None)); closing its last tab auto-deletes it.
+    let demoted_tab = store.create_tab(&promoted_ws, None).unwrap();
+    store
+        .update_workspace(&promoted_ws, Some(None), None, None)
+        .unwrap();
+    // Touch empty_named_ws so it becomes the most recently active fallback target.
+    store.touch_workspace(&empty_named_ws);
+    assert_eq!(
+        store.close_tab(&demoted_tab).unwrap(),
+        CloseTabOutcome::DeletedUnnamedWorkspace {
+            deleted_id: promoted_ws.clone(),
+            fallback_workspace_id: Some(empty_named_ws.clone()),
+        }
+    );
+    assert!(store.workspace(&promoted_ws).is_none());
+
+    // Overwriting an existing JSON persistence file succeeds atomically with no leftover temp files.
+    store.save_named_workspaces(&json_path).unwrap();
+    let entries_after_overwrite: Vec<_> = std::fs::read_dir(&tmp_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(entries_after_overwrite, vec!["workspaces.json".to_string()]);
+    let reloaded_after_delete = WorkspaceStore::load_named_workspaces(&json_path).unwrap();
+    assert_eq!(reloaded_after_delete.workspaces().len(), 1);
+    assert_eq!(reloaded_after_delete.workspaces()[0].id, empty_named_ws);
+
+    // Loading non-existent file returns empty store; corrupt JSON returns Err.
+    let missing_loaded =
+        WorkspaceStore::load_named_workspaces(&tmp_dir.join("does-not-exist.json")).unwrap();
+    assert!(missing_loaded.workspaces().is_empty());
+
+    let corrupt_path = tmp_dir.join("corrupt.json");
+    std::fs::write(&corrupt_path, b"{not valid json").unwrap();
+    assert!(WorkspaceStore::load_named_workspaces(&corrupt_path).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_osc7_uri_decoding() {
+    // Standard localhost and empty host with percent-encoding.
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file://localhost/Users/a/my%20dir", None),
+        Some(PathBuf::from("/Users/a/my dir"))
+    );
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file:///Users/a/my%20dir", None),
+        Some(PathBuf::from("/Users/a/my dir"))
+    );
+    assert_eq!(
+        parse_osc7_uri_to_local_path("FILE://LOCALHOST/", None),
+        Some(PathBuf::from("/"))
+    );
+
+    // Local hostname matching (exact, case-insensitive, short <-> FQDN, percent-encoded host).
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file://myhost/home/me", Some("myhost")),
+        Some(PathBuf::from("/home/me"))
+    );
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file://MyHost/home/me", Some("myhost")),
+        Some(PathBuf::from("/home/me"))
+    );
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file://mymac/home/me", Some("mymac.local")),
+        Some(PathBuf::from("/home/me"))
+    );
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file://mymac.local/home/me", Some("mymac")),
+        Some(PathBuf::from("/home/me"))
+    );
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file://my%68ost/home/me", Some("myhost")),
+        Some(PathBuf::from("/home/me"))
+    );
+
+    // Remote hostname rejected (including unknown local hostname and different FQDN domains).
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file://remote-box/home/me", Some("myhost")),
+        None
+    );
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file://myhost/home/me", None),
+        None
+    );
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file://mymac.remote.example/home/me", Some("mymac.local")),
+        None
+    );
+
+    // Windows drive paths normalized /C:/... -> C:\...
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file:///C:/Users/a", None),
+        Some(PathBuf::from(r"C:\Users\a"))
+    );
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file://localhost/D:/work/my%20dir", None),
+        Some(PathBuf::from(r"D:\work\my dir"))
+    );
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file:///C:/", None),
+        Some(PathBuf::from(r"C:\"))
+    );
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file:///C:", None),
+        Some(PathBuf::from(r"C:\"))
+    );
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file://localhost/C%3A/Users/a", None),
+        Some(PathBuf::from(r"C:\Users\a"))
+    );
+
+    // Bare absolute paths (POSIX and Windows).
+    assert_eq!(
+        parse_osc7_uri_to_local_path("/Users/a/project", None),
+        Some(PathBuf::from("/Users/a/project"))
+    );
+    assert_eq!(
+        parse_osc7_uri_to_local_path(r"C:\Users\a\project", None),
+        Some(PathBuf::from(r"C:\Users\a\project"))
+    );
+    assert_eq!(
+        parse_osc7_uri_to_local_path("C:/Users/a/project", None),
+        Some(PathBuf::from(r"C:\Users\a\project"))
+    );
+
+    // Multi-byte UTF-8, literal broken percent, `?`/`#` preserved, leading slash squeeze.
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file://myhost/home/me/%ED%95%9C%EA%B8%80", Some("myhost")),
+        Some(PathBuf::from("/home/me/한글"))
+    );
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file://myhost/home/me/50%zz", Some("myhost")),
+        Some(PathBuf::from("/home/me/50%zz"))
+    );
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file://myhost/home/me/a?b#c", Some("myhost")),
+        Some(PathBuf::from("/home/me/a?b#c"))
+    );
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file://myhost///home//me", Some("myhost")),
+        Some(PathBuf::from("/home//me"))
+    );
+
+    // MAC-address hostname (macOS Private Wi-Fi address).
+    assert_eq!(
+        parse_osc7_uri_to_local_path(
+            "file://12:34:56:78:90:aa/home/me",
+            Some("12:34:56:78:90:aa")
+        ),
+        Some(PathBuf::from("/home/me"))
+    );
+
+    // kitty-shell-cwd scheme does not percent-decode.
+    assert_eq!(
+        parse_osc7_uri_to_local_path("kitty-shell-cwd://myhost/home/me/a%20b", Some("myhost")),
+        Some(PathBuf::from("/home/me/a%20b"))
+    );
+
+    // Reject invalid / dangerous inputs.
+    assert_eq!(parse_osc7_uri_to_local_path("", Some("myhost")), None);
+    assert_eq!(
+        parse_osc7_uri_to_local_path("relative/path", Some("myhost")),
+        None
+    );
+    assert_eq!(
+        parse_osc7_uri_to_local_path("http://localhost/home/me", Some("localhost")),
+        None
+    );
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file://myhost", Some("myhost")),
+        None
+    );
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file://myhost/home/%00me", Some("myhost")),
+        None
+    );
+    assert_eq!(parse_osc7_uri_to_local_path("/home/\0me", None), None);
+    assert_eq!(
+        parse_osc7_uri_to_local_path("file:///Users/%FF/bad-utf8", None),
+        None
+    );
+    assert_eq!(parse_osc7_uri_to_local_path("C:relative", None), None);
+}
