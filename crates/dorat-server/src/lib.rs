@@ -3,3 +3,39 @@ pub mod ipc;
 pub mod manager;
 pub mod session;
 pub mod web_assets;
+
+pub use http::{HttpError, RemoteHttpHandle, spawn_remote_http};
+pub use ipc::{
+    ensure_local_server_running, is_local_server_running, run_server, run_server_with_manager,
+    send_server_admin_cmd,
+};
+pub use manager::{ServerManager, ServerOpts, ServerStatus};
+pub use session::{
+    CONTINUATION_GROUND_WAIT, CONTINUATION_MAX_BYTES, ClientOutbound, ClientSender,
+    DEFAULT_EVENT_RING_BYTES, FORMATTER_MAX_SCROLLBACK_ROWS, HistoryCursor, IDLE_COMPRESS_AFTER,
+    MAX_GLOBAL_SNAPSHOT_BYTES, MAX_OUTBOUND_BYTES, MAX_OUTBOUND_FRAMES, SnapshotBudget,
+    SnapshotBudgetLease, TabSession, create_client_outbound, create_client_outbound_with_limits,
+    ghostty_theme_to_vt,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServerError {
+    #[error("local server is already running for this state directory")]
+    AlreadyRunning,
+    #[error("local server is not running")]
+    NotRunning,
+    #[error("failed to spawn background server: {0}")]
+    SpawnFailed(String),
+    #[error("timed out waiting for background server to become ready")]
+    StartupTimeout,
+    #[error("protocol error: {0}")]
+    Protocol(#[from] dorat_core::protocol::ProtocolError),
+    #[error("vt error: {0}")]
+    Vt(#[from] dorat_vt::VtError),
+    #[error("http error: {0}")]
+    Http(#[from] crate::http::HttpError),
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("unexpected response from server: {0}")]
+    UnexpectedResponse(String),
+}

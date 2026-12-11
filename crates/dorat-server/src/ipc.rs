@@ -1,1 +1,656 @@
-// Wave 2 Task 6
+use std::io;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dorat_core::local_ipc_endpoint;
+use dorat_core::protocol::{
+    ClientControl, ServerControl, WireFrame, read_ipc_frame, write_ipc_frame,
+};
+use tokio::task::JoinSet;
+
+use crate::ServerError;
+use crate::manager::{ServerManager, ServerOpts};
+
+const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+const ADMIN_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Starts the full `dorat server` daemon (local IPC listener, background compression,
+/// config hot-reload watcher, and optional remote HTTP/WS listener) and runs until shutdown.
+pub async fn run_server(opts: ServerOpts) -> Result<(), ServerError> {
+    let manager = ServerManager::new(opts.clone())?;
+    run_server_with_manager(manager, opts).await
+}
+
+/// Runs the local IPC listener and background services using a pre-constructed `ServerManager`.
+pub async fn run_server_with_manager(
+    manager: Arc<ServerManager>,
+    opts: ServerOpts,
+) -> Result<(), ServerError> {
+    #[cfg(unix)]
+    {
+        unix_impl::run_unix_server(manager, opts).await
+    }
+    #[cfg(windows)]
+    {
+        windows_impl::run_windows_server(manager, opts).await
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (manager, opts);
+        Err(ServerError::Io(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "local IPC server is only supported on Unix and Windows",
+        )))
+    }
+}
+
+/// Checks whether a local `dorat server` instance is currently listening for `state_dir`.
+pub fn is_local_server_running(state_dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        unix_impl::is_running(state_dir)
+    }
+    #[cfg(windows)]
+    {
+        windows_impl::is_running(state_dir)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = state_dir;
+        false
+    }
+}
+
+/// Ensures a background `dorat server` is running for `state_dir`.
+///
+/// If no server is currently reachable, spawns `<exe> server` detached from the
+/// current terminal/session (`setsid` on Unix; `DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB`
+/// on Windows) and polls until the local IPC endpoint accepts connections.
+pub fn ensure_local_server_running(state_dir: &Path, exe: &Path) -> Result<(), ServerError> {
+    if is_local_server_running(state_dir) {
+        return Ok(());
+    }
+
+    std::fs::create_dir_all(state_dir)?;
+    let mut child = spawn_detached_server(state_dir, exe)?;
+
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    while Instant::now() < deadline {
+        if is_local_server_running(state_dir) {
+            return Ok(());
+        }
+        if let Some(status) = child.try_wait()? {
+            // Another instance may have won the startup race.
+            if is_local_server_running(state_dir) {
+                return Ok(());
+            }
+            return Err(ServerError::SpawnFailed(format!(
+                "background server exited prematurely with status {status}"
+            )));
+        }
+        std::thread::sleep(STARTUP_POLL_INTERVAL);
+    }
+
+    if is_local_server_running(state_dir) {
+        return Ok(());
+    }
+    Err(ServerError::StartupTimeout)
+}
+
+/// Sends a single local IPC admin control command (`QueryServerStatus`, `ShutdownServer`,
+/// `RequestNewLocalWindow`, etc.) to the running daemon and awaits its `ServerControl` reply.
+pub async fn send_server_admin_cmd(
+    state_dir: &Path,
+    cmd: ClientControl,
+) -> Result<ServerControl, ServerError> {
+    #[cfg(unix)]
+    {
+        unix_impl::send_admin_cmd(state_dir, cmd).await
+    }
+    #[cfg(windows)]
+    {
+        windows_impl::send_admin_cmd(state_dir, cmd).await
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (state_dir, cmd);
+        Err(ServerError::Io(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "local IPC client is only supported on Unix and Windows",
+        )))
+    }
+}
+
+fn spawn_detached_server(state_dir: &Path, exe: &Path) -> Result<std::process::Child, ServerError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+
+        let mut cmd = Command::new(exe);
+        cmd.arg("server")
+            .env("DORAT_STATE_DIR", state_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `setsid()` is async-signal-safe and detaches the daemon into its own session.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        cmd.spawn()
+            .map_err(|e| ServerError::SpawnFailed(e.to_string()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+        let build_cmd = |flags: u32| {
+            let mut cmd = Command::new(exe);
+            cmd.arg("server")
+                .env("DORAT_STATE_DIR", state_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(flags);
+            cmd
+        };
+
+        match build_cmd(DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB).spawn() {
+            Ok(child) => Ok(child),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => build_cmd(DETACHED_PROCESS)
+                .spawn()
+                .map_err(|err| ServerError::SpawnFailed(err.to_string())),
+            Err(e) => Err(ServerError::SpawnFailed(e.to_string())),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (state_dir, exe);
+        Err(ServerError::SpawnFailed(
+            "unsupported platform for detached server spawn".to_string(),
+        ))
+    }
+}
+
+async fn drain_connection_tasks(tasks: &mut JoinSet<()>) {
+    let deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
+    while !tasks.is_empty() {
+        let now = Instant::now();
+        if now >= deadline {
+            tasks.abort_all();
+            break;
+        }
+        if tokio::time::timeout(deadline - now, tasks.join_next())
+            .await
+            .is_err()
+        {
+            tasks.abort_all();
+            break;
+        }
+    }
+}
+
+#[cfg(unix)]
+mod unix_impl {
+    use std::fs::{self, File, OpenOptions, Permissions};
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::net::UnixStream as StdUnixStream;
+    use std::path::{Path, PathBuf};
+
+    use tokio::net::{UnixListener, UnixStream};
+
+    use super::*;
+
+    struct UnixIpcGuard {
+        sock_path: PathBuf,
+        _lock_file: File,
+    }
+
+    impl Drop for UnixIpcGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.sock_path);
+        }
+    }
+
+    fn acquire_unix_lock_and_bind(state_dir: &Path) -> Result<(UnixListener, UnixIpcGuard), ServerError> {
+        let sock_path = local_ipc_endpoint(state_dir);
+        let parent = sock_path.parent().ok_or_else(|| {
+            ServerError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPC socket path has no parent directory",
+            ))
+        })?;
+
+        fs::create_dir_all(parent)?;
+        fs::set_permissions(parent, Permissions::from_mode(0o700))?;
+
+        let lock_path = parent.join("server.lock");
+        let mut lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)?;
+
+        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN) {
+                return Err(ServerError::AlreadyRunning);
+            }
+            return Err(ServerError::Io(err));
+        }
+
+        // Write PID into lock file for diagnostics while holding the exclusive flock.
+        let _ = lock_file.set_len(0);
+        let _ = writeln!(lock_file, "{}", std::process::id());
+        let _ = lock_file.flush();
+
+        // Safe to unlink stale socket now that we hold LOCK_EX on server.lock.
+        if sock_path.exists() {
+            let _ = fs::remove_file(&sock_path);
+        }
+
+        let listener = UnixListener::bind(&sock_path)?;
+        fs::set_permissions(&sock_path, Permissions::from_mode(0o600))?;
+
+        Ok((
+            listener,
+            UnixIpcGuard {
+                sock_path,
+                _lock_file: lock_file,
+            },
+        ))
+    }
+
+    pub async fn run_unix_server(
+        manager: Arc<ServerManager>,
+        opts: ServerOpts,
+    ) -> Result<(), ServerError> {
+        let (listener, _ipc_guard) = acquire_unix_lock_and_bind(&opts.state_dir)?;
+        manager.start_background_services().await;
+
+        let mut sigterm = if opts.install_signal_handlers {
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok()
+        } else {
+            None
+        };
+
+        let mut conn_tasks: JoinSet<()> = JoinSet::new();
+
+        loop {
+            let sigterm_fut = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let ctrl_c_fut = async {
+                if opts.install_signal_handlers {
+                    let _ = tokio::signal::ctrl_c().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+
+            tokio::select! {
+                _ = manager.shutdown_notified() => {
+                    break;
+                }
+                _ = sigterm_fut => {
+                    tracing::info!("received SIGTERM; shutting down dorat server");
+                    manager.shutdown();
+                    break;
+                }
+                _ = ctrl_c_fut => {
+                    tracing::info!("received SIGINT; shutting down dorat server");
+                    manager.shutdown();
+                    break;
+                }
+                accept_res = listener.accept() => {
+                    match accept_res {
+                        Ok((stream, _addr)) => {
+                            let mgr = Arc::clone(&manager);
+                            conn_tasks.spawn(async move {
+                                mgr.handle_client_connection(stream, true, None).await;
+                            });
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "UDS accept error");
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    }
+                }
+            }
+            // Reap finished connection tasks opportunistically.
+            while conn_tasks.try_join_next().is_some() {}
+        }
+
+        manager.shutdown_async().await;
+        drain_connection_tasks(&mut conn_tasks).await;
+        drop(listener);
+        Ok(())
+    }
+
+    pub fn is_running(state_dir: &Path) -> bool {
+        let sock_path = local_ipc_endpoint(state_dir);
+        if !sock_path.exists() {
+            return false;
+        }
+        StdUnixStream::connect(&sock_path).is_ok()
+    }
+
+    pub async fn send_admin_cmd(
+        state_dir: &Path,
+        cmd: ClientControl,
+    ) -> Result<ServerControl, ServerError> {
+        let sock_path = local_ipc_endpoint(state_dir);
+        let mut stream = UnixStream::connect(&sock_path).await.map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ServerError::NotRunning,
+            _ => ServerError::Io(e),
+        })?;
+
+        let frame = WireFrame::client_control(&cmd)?;
+        tokio::time::timeout(ADMIN_CMD_TIMEOUT, write_ipc_frame(&mut stream, &frame))
+            .await
+            .map_err(|_| {
+                ServerError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out writing admin command",
+                ))
+            })??;
+
+        let reply_frame = tokio::time::timeout(ADMIN_CMD_TIMEOUT, read_ipc_frame(&mut stream))
+            .await
+            .map_err(|_| {
+                ServerError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out reading admin reply",
+                ))
+            })??
+            .ok_or_else(|| {
+                ServerError::UnexpectedResponse("server closed connection without reply".to_string())
+            })?;
+
+        reply_frame
+            .parse_server_control()?
+            .ok_or_else(|| ServerError::UnexpectedResponse("expected ControlJson frame".to_string()))
+    }
+}
+
+#[cfg(windows)]
+mod windows_impl {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr;
+
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT, FALSE,
+        GetLastError, HANDLE, HLOCAL, LocalFree,
+    };
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{
+        GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
+    };
+    use windows::Win32::System::Pipes::WaitNamedPipeW;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::core::{PCWSTR, PWSTR};
+
+    use super::*;
+
+    struct OwnedSecurityDescriptor {
+        sd: PSECURITY_DESCRIPTOR,
+    }
+
+    impl OwnedSecurityDescriptor {
+        fn current_user_only() -> io::Result<Self> {
+            unsafe {
+                let mut token = HANDLE::default();
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+                    .map_err(|e| io::Error::other(format!("OpenProcessToken failed: {e}")))?;
+
+                struct TokenGuard(HANDLE);
+                impl Drop for TokenGuard {
+                    fn drop(&mut self) {
+                        unsafe {
+                            let _ = CloseHandle(self.0);
+                        }
+                    }
+                }
+                let _token_guard = TokenGuard(token);
+
+                let mut needed: u32 = 0;
+                let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+                if needed == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let mut buf = vec![0u8; needed as usize];
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    Some(buf.as_mut_ptr().cast::<c_void>()),
+                    needed,
+                    &mut needed,
+                )
+                .map_err(|e| io::Error::other(format!("GetTokenInformation failed: {e}")))?;
+
+                let token_user = &*(buf.as_ptr().cast::<TOKEN_USER>());
+                let mut sid_pwstr = PWSTR::null();
+                ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr)
+                    .map_err(|e| io::Error::other(format!("ConvertSidToStringSidW failed: {e}")))?;
+
+                let sid_str = sid_pwstr
+                    .to_string()
+                    .map_err(|e| io::Error::other(format!("SID UTF-16 decode failed: {e}")))?;
+                let _ = LocalFree(Some(HLOCAL(sid_pwstr.0.cast::<c_void>())));
+
+                // Protected DACL granting Generic All ONLY to the current user SID.
+                let sddl = format!("D:P(A;;GA;;;{sid_str})");
+                let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+                let mut sd = PSECURITY_DESCRIPTOR::default();
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    PCWSTR(sddl_wide.as_ptr()),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    None,
+                )
+                .map_err(|e| {
+                    io::Error::other(format!(
+                        "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {e}"
+                    ))
+                })?;
+
+                Ok(Self { sd })
+            }
+        }
+
+        fn security_attributes(&self) -> SECURITY_ATTRIBUTES {
+            SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: self.sd.0,
+                bInheritHandle: FALSE,
+            }
+        }
+    }
+
+    impl Drop for OwnedSecurityDescriptor {
+        fn drop(&mut self) {
+            if !self.sd.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(self.sd.0)));
+                }
+                self.sd.0 = ptr::null_mut();
+            }
+        }
+    }
+
+    fn create_pipe_instance(
+        pipe_name: &Path,
+        sd: &OwnedSecurityDescriptor,
+        first_instance: bool,
+    ) -> Result<NamedPipeServer, ServerError> {
+        let mut sa = sd.security_attributes();
+        let mut opts = ServerOptions::new();
+        opts.first_pipe_instance(first_instance)
+            .reject_remote_clients(true);
+        // SAFETY: `sa` points to a valid `SECURITY_ATTRIBUTES` + `SECURITY_DESCRIPTOR` for the duration of the syscall.
+        unsafe {
+            opts.create_with_security_attributes_raw(
+                pipe_name,
+                (&mut sa as *mut SECURITY_ATTRIBUTES).cast::<c_void>(),
+            )
+        }
+        .map_err(|e| {
+            if first_instance
+                && matches!(
+                    e.raw_os_error().map(|c| c as u32),
+                    Some(c) if c == ERROR_ACCESS_DENIED.0 || c == ERROR_PIPE_BUSY.0
+                )
+            {
+                ServerError::AlreadyRunning
+            } else {
+                ServerError::Io(e)
+            }
+        })
+    }
+
+    pub async fn run_windows_server(
+        manager: Arc<ServerManager>,
+        opts: ServerOpts,
+    ) -> Result<(), ServerError> {
+        let pipe_name = local_ipc_endpoint(&opts.state_dir);
+        let sd = OwnedSecurityDescriptor::current_user_only()?;
+        // First listener instance MUST specify FILE_FLAG_FIRST_PIPE_INSTANCE to prevent squatting.
+        let mut server = create_pipe_instance(&pipe_name, &sd, true)?;
+
+        manager.start_background_services().await;
+        let mut conn_tasks: JoinSet<()> = JoinSet::new();
+
+        loop {
+            let ctrl_c_fut = async {
+                if opts.install_signal_handlers {
+                    let _ = tokio::signal::ctrl_c().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+
+            tokio::select! {
+                _ = manager.shutdown_notified() => {
+                    break;
+                }
+                _ = ctrl_c_fut => {
+                    tracing::info!("received Ctrl-C; shutting down dorat server");
+                    manager.shutdown();
+                    break;
+                }
+                conn_res = server.connect() => {
+                    match conn_res {
+                        Ok(()) => {
+                            let connected = server;
+                            let mgr = Arc::clone(&manager);
+                            conn_tasks.spawn(async move {
+                                mgr.handle_client_connection(connected, true, None).await;
+                            });
+                            server = create_pipe_instance(&pipe_name, &sd, false)?;
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "Named Pipe connect error");
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    }
+                }
+            }
+            while conn_tasks.try_join_next().is_some() {}
+        }
+
+        manager.shutdown_async().await;
+        drain_connection_tasks(&mut conn_tasks).await;
+        Ok(())
+    }
+
+    pub fn is_running(state_dir: &Path) -> bool {
+        let pipe_name = local_ipc_endpoint(state_dir);
+        let wide: Vec<u16> = pipe_name
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            if WaitNamedPipeW(PCWSTR(wide.as_ptr()), 50).as_bool() {
+                return true;
+            }
+            GetLastError() == ERROR_SEM_TIMEOUT
+        }
+    }
+
+    pub async fn send_admin_cmd(
+        state_dir: &Path,
+        cmd: ClientControl,
+    ) -> Result<ServerControl, ServerError> {
+        let pipe_name = local_ipc_endpoint(state_dir);
+        let deadline = Instant::now() + ADMIN_CMD_TIMEOUT;
+        let mut client = loop {
+            match ClientOptions::new().open(&pipe_name) {
+                Ok(c) => break c,
+                Err(e)
+                    if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32)
+                        && Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(ServerError::NotRunning);
+                }
+                Err(e) => return Err(ServerError::Io(e)),
+            }
+        };
+
+        let frame = WireFrame::client_control(&cmd)?;
+        tokio::time::timeout(ADMIN_CMD_TIMEOUT, write_ipc_frame(&mut client, &frame))
+            .await
+            .map_err(|_| {
+                ServerError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out writing admin command",
+                ))
+            })??;
+
+        let reply_frame = tokio::time::timeout(ADMIN_CMD_TIMEOUT, read_ipc_frame(&mut client))
+            .await
+            .map_err(|_| {
+                ServerError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out reading admin reply",
+                ))
+            })??
+            .ok_or_else(|| {
+                ServerError::UnexpectedResponse("server closed connection without reply".to_string())
+            })?;
+
+        reply_frame
+            .parse_server_control()?
+            .ok_or_else(|| ServerError::UnexpectedResponse("expected ControlJson frame".to_string()))
+    }
+}
