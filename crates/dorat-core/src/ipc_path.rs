@@ -84,7 +84,41 @@ pub fn local_ipc_endpoint(state_dir: &Path) -> PathBuf {
         let mut h = Sha256::new();
         h.update(state_dir.to_string_lossy().as_bytes());
         let hex = format!("{:x}", h.finalize());
-        let uid = std::env::var("UID").unwrap_or_else(|_| "u".to_string());
+        #[cfg(unix)]
+        let uid = current_euid().to_string();
+        #[cfg(not(unix))]
+        let uid = "u".to_string();
         PathBuf::from(format!("/tmp/dorat-{}-{}", uid, &hex[..12])).join("ipc.sock")
+    }
+}
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: POSIX `geteuid(2)` is always safe to call and never fails.
+    unsafe { geteuid() }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_state_dir_uses_numeric_euid_fallback() {
+        let long_state_dir = PathBuf::from(format!("/tmp/{}/state", "a".repeat(120)));
+        let endpoint = local_ipc_endpoint(&long_state_dir);
+        let s = endpoint.to_string_lossy();
+        let expected_prefix = format!("/tmp/dorat-{}-", current_euid());
+        assert!(
+            s.starts_with(&expected_prefix) && s.ends_with("/ipc.sock"),
+            "expected fallback path starting with '{expected_prefix}', got '{s}'"
+        );
+        assert!(
+            endpoint.as_os_str().len() < 100,
+            "fallback sun_path must fit comfortably under 104 bytes, got {}",
+            endpoint.as_os_str().len()
+        );
     }
 }

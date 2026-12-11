@@ -387,17 +387,48 @@ fn test_ghostty_theme_parser_and_light_dark_resolution() {
         );
     }
 
-    // Extreme backgrounds (pure black, pure white, mid-gray) must also guarantee >= 4.5 contrast!
+    // Extreme backgrounds (pure black, pure white, mid-grays) must also guarantee >= 4.5 contrast
+    // across bar_bg, tab_active_bg, and popover_bg, with fg_muted matching fg's polarity!
     for (label, bg) in [
         ("PureBlack", "#000000"),
         ("PureWhite", "#ffffff"),
-        ("MidGray", "#808080"),
+        ("MidGray70", "#707070"),
+        ("MidGray7F", "#7f7f7f"),
+        ("MidGray80", "#808080"),
+        ("MidGray88", "#888888"),
     ] {
         let t = parse_ghostty_theme(label, &format!("background = {bg}\nforeground = #ffffff\n"))
             .expect("parse extreme theme");
         let chrome = derive_chrome_palette(&t);
-        let cr = wcag_contrast(chrome.bar_bg, chrome.fg);
-        assert!(cr >= 4.5, "extreme theme '{label}' contrast {cr:.2} < 4.5");
+        let cr_bar = wcag_contrast(chrome.bar_bg, chrome.fg);
+        let cr_tab = wcag_contrast(chrome.tab_active_bg, chrome.fg);
+        let cr_pop = wcag_contrast(chrome.popover_bg, chrome.fg);
+        let cr_muted = wcag_contrast(chrome.bar_bg, chrome.fg_muted);
+        assert!(cr_bar >= 4.5, "extreme theme '{label}' bar_bg/fg contrast {cr_bar:.2} < 4.5");
+        assert!(
+            cr_tab >= 4.5,
+            "extreme theme '{label}' tab_active_bg/fg contrast {cr_tab:.2} < 4.5 (tab={:?}, fg={:?})",
+            chrome.tab_active_bg,
+            chrome.fg
+        );
+        assert!(
+            cr_pop >= 4.5,
+            "extreme theme '{label}' popover_bg/fg contrast {cr_pop:.2} < 4.5 (pop={:?}, fg={:?})",
+            chrome.popover_bg,
+            chrome.fg
+        );
+        assert!(
+            cr_muted >= 3.0,
+            "extreme theme '{label}' bar_bg/fg_muted contrast {cr_muted:.2} < 3.0"
+        );
+        assert_eq!(
+            wcag_luminance(chrome.fg_muted) > wcag_luminance(chrome.bar_bg),
+            wcag_luminance(chrome.fg) > wcag_luminance(chrome.bar_bg),
+            "extreme theme '{label}' fg_muted polarity must match fg polarity (bar={:?}, fg={:?}, muted={:?})",
+            chrome.bar_bg,
+            chrome.fg,
+            chrome.fg_muted
+        );
     }
 
     // 5. light:...,dark:... resolution, extra_dirs override, absolute path, path traversal guard, list_available_themes.
@@ -593,12 +624,41 @@ fn test_chrome_palette_wcag_exhaustive_grays_and_color_parser() {
             palette: ghostty_default_palette_256(),
         };
         let chrome = derive_chrome_palette(&theme);
-        let cr = wcag_contrast(chrome.bar_bg, chrome.fg);
+        let cr_bar = wcag_contrast(chrome.bar_bg, chrome.fg);
+        let cr_tab = wcag_contrast(chrome.tab_active_bg, chrome.fg);
+        let cr_pop = wcag_contrast(chrome.popover_bg, chrome.fg);
+        let cr_muted = wcag_contrast(chrome.bar_bg, chrome.fg_muted);
         assert!(
-            cr >= 4.5,
-            "bar_bg/fg contrast {cr:.3} < 4.5 for bg={bg:?} (bar_bg={:?}, fg={:?})",
+            cr_bar >= 4.5,
+            "bar_bg/fg contrast {cr_bar:.3} < 4.5 for bg={bg:?} (bar_bg={:?}, fg={:?})",
             chrome.bar_bg,
             chrome.fg
+        );
+        assert!(
+            cr_tab >= 4.5,
+            "tab_active_bg/fg contrast {cr_tab:.3} < 4.5 for bg={bg:?} (tab_active_bg={:?}, fg={:?})",
+            chrome.tab_active_bg,
+            chrome.fg
+        );
+        assert!(
+            cr_pop >= 4.5,
+            "popover_bg/fg contrast {cr_pop:.3} < 4.5 for bg={bg:?} (popover_bg={:?}, fg={:?})",
+            chrome.popover_bg,
+            chrome.fg
+        );
+        assert!(
+            cr_muted >= 3.0,
+            "bar_bg/fg_muted contrast {cr_muted:.3} < 3.0 for bg={bg:?} (bar_bg={:?}, fg_muted={:?})",
+            chrome.bar_bg,
+            chrome.fg_muted
+        );
+        assert_eq!(
+            wcag_luminance(chrome.fg_muted) > wcag_luminance(chrome.bar_bg),
+            wcag_luminance(chrome.fg) > wcag_luminance(chrome.bar_bg),
+            "fg_muted polarity mismatch for bg={bg:?} (bar_bg={:?}, fg={:?}, fg_muted={:?})",
+            chrome.bar_bg,
+            chrome.fg,
+            chrome.fg_muted
         );
     }
 

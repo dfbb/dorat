@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -558,7 +559,71 @@ fn load_theme_file(path: &Path, explicit_name: Option<&str>) -> Option<GhosttyTh
     parse_ghostty_theme(&name, &content).ok()
 }
 
-fn theme_search_dirs(extra_dirs: &[PathBuf]) -> Vec<PathBuf> {
+/// External filesystem paths associated with a theme specification for hot-reload watching.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThemeWatchTargets {
+    /// Standard/extra theme search directories that currently exist on disk.
+    pub search_dirs: Vec<PathBuf>,
+    /// Specific external theme files referenced by `spec` (light or dark branch) that exist on disk.
+    pub theme_files: Vec<PathBuf>,
+    /// Parent directories of absolute-path themes referenced by `spec` that exist on disk.
+    pub absolute_file_parents: Vec<PathBuf>,
+    /// Basenames of absolute-path themes referenced by `spec`.
+    pub absolute_file_names: Vec<OsString>,
+}
+
+/// Resolves all existing external theme directories and files associated with `spec`
+/// across both light and dark branches for hot-reload file watching.
+pub fn resolve_theme_watch_targets(spec: &str, extra_dirs: &[PathBuf]) -> ThemeWatchTargets {
+    let mut targets = ThemeWatchTargets::default();
+    let all_dirs = theme_search_dirs(extra_dirs);
+
+    for dir in &all_dirs {
+        if dir.is_dir() {
+            push_unique_dir(&mut targets.search_dirs, dir.clone());
+        }
+    }
+
+    let mut selected_entries = Vec::new();
+    for is_dark in [false, true] {
+        let sel = select_theme_from_spec(spec, is_dark);
+        if !sel.is_empty() && !selected_entries.contains(&sel) {
+            selected_entries.push(sel);
+        }
+    }
+
+    for selected in selected_entries {
+        let candidate_path = Path::new(selected);
+        if candidate_path.is_absolute() {
+            if candidate_path.is_file() {
+                push_unique_dir(&mut targets.theme_files, candidate_path.to_path_buf());
+            }
+            if let Some(parent) = candidate_path.parent()
+                && !parent.as_os_str().is_empty()
+                && parent.is_dir()
+            {
+                push_unique_dir(&mut targets.absolute_file_parents, parent.to_path_buf());
+            }
+            if let Some(fname) = candidate_path.file_name()
+                && !targets.absolute_file_names.iter().any(|n| n == fname)
+            {
+                targets.absolute_file_names.push(fname.to_os_string());
+            }
+        } else if is_safe_theme_name(selected) {
+            for dir in &all_dirs {
+                let path = dir.join(selected);
+                if path.is_file() {
+                    push_unique_dir(&mut targets.theme_files, path);
+                }
+            }
+        }
+    }
+
+    targets
+}
+
+/// Returns ordered directories searched when resolving a named Ghostty theme.
+pub fn theme_search_dirs(extra_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
 
     for dir in extra_dirs {
@@ -597,6 +662,31 @@ fn theme_search_dirs(extra_dirs: &[PathBuf]) -> Vec<PathBuf> {
                         .join("Application Support")
                         .join("com.mitchellh.ghostty")
                         .join("themes"),
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let trimmed = profile.trim();
+            if !trimmed.is_empty() {
+                push_unique_dir(
+                    &mut dirs,
+                    PathBuf::from(trimmed)
+                        .join(".config")
+                        .join("ghostty")
+                        .join("themes"),
+                );
+            }
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let trimmed = appdata.trim();
+            if !trimmed.is_empty() {
+                push_unique_dir(
+                    &mut dirs,
+                    PathBuf::from(trimmed).join("ghostty").join("themes"),
                 );
             }
         }
@@ -661,25 +751,56 @@ pub fn derive_chrome_palette(theme: &GhosttyTheme) -> ChromePalette {
     };
 
     let bar_bg = linear_to_rgb(bar_lin);
-    let tab_active_bg = theme.background;
+    let mut tab_active_bg = theme.background;
     let tab_hover_bg = on_chrome(ANCHOR_HOVER_BG);
-    let popover_bg = on_chrome(ANCHOR_POPOVER_BG);
+    let mut popover_bg = on_chrome(ANCHOR_POPOVER_BG);
     let border = on_chrome(ANCHOR_BORDER);
 
+    let white = Rgb::new(255, 255, 255);
+    let black = Rgb::new(0, 0, 0);
+
     let mut fg = on_chrome(ANCHOR_FG);
-    if wcag_contrast(bar_bg, fg) < 4.5 {
-        let white = Rgb::new(255, 255, 255);
-        let black = Rgb::new(0, 0, 0);
-        fg = if wcag_contrast(bar_bg, white) >= wcag_contrast(bar_bg, black) {
-            white
-        } else {
-            black
+    if wcag_contrast(bar_bg, fg) < 4.5
+        || wcag_contrast(tab_active_bg, fg) < 4.5
+        || wcag_contrast(popover_bg, fg) < 4.5
+    {
+        let white_bar = wcag_contrast(bar_bg, white);
+        let black_bar = wcag_contrast(bar_bg, black);
+        let white_ok_all = white_bar >= 4.5
+            && wcag_contrast(tab_active_bg, white) >= 4.5
+            && wcag_contrast(popover_bg, white) >= 4.5;
+        let black_ok_all = black_bar >= 4.5
+            && wcag_contrast(tab_active_bg, black) >= 4.5
+            && wcag_contrast(popover_bg, black) >= 4.5;
+
+        fg = match (white_ok_all, black_ok_all) {
+            (true, false) => white,
+            (false, true) => black,
+            _ if white_bar >= black_bar => white,
+            _ => black,
         };
     }
 
-    let fg_muted = ensure_min_contrast(bar_bg, on_chrome(ANCHOR_FG_MUTED), 3.0, dark);
-    let accent = ensure_min_contrast(bar_bg, theme.palette[4], 3.5, dark);
-    let danger = ensure_min_contrast(bar_bg, theme.palette[1], 3.5, dark);
+    // Derive polarity from `fg`'s actual luminance relative to `bar_bg`, not `theme.background`.
+    let fg_is_light = wcag_luminance(fg) > wcag_luminance(bar_bg);
+
+    if wcag_contrast(tab_active_bg, fg) < 4.5 {
+        tab_active_bg = ensure_min_contrast(fg, tab_active_bg, 4.5, !fg_is_light);
+    }
+    if wcag_contrast(popover_bg, fg) < 4.5 {
+        popover_bg = ensure_min_contrast(fg, popover_bg, 4.5, !fg_is_light);
+    }
+
+    let raw_muted = on_chrome(ANCHOR_FG_MUTED);
+    let muted_same_polarity = (wcag_luminance(raw_muted) > wcag_luminance(bar_bg)) == fg_is_light;
+    let muted_seed = if muted_same_polarity {
+        raw_muted
+    } else {
+        blend_rgb(bar_bg, fg, 0.65)
+    };
+    let fg_muted = ensure_min_contrast(bar_bg, muted_seed, 3.0, fg_is_light);
+    let accent = ensure_min_contrast(bar_bg, theme.palette[4], 3.5, fg_is_light);
+    let danger = ensure_min_contrast(bar_bg, theme.palette[1], 3.5, fg_is_light);
 
     ChromePalette {
         bar_bg,
@@ -782,6 +903,21 @@ fn clamp_channels(v: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+fn blend_rgb(a: Rgb, b: Rgb, t: f64) -> Rgb {
+    let t = t.clamp(0.0, 1.0);
+    Rgb::new(
+        (f64::from(a.r) * (1.0 - t) + f64::from(b.r) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (f64::from(a.g) * (1.0 - t) + f64::from(b.g) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (f64::from(a.b) * (1.0 - t) + f64::from(b.b) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+    )
+}
+
 fn ensure_min_contrast(bg: Rgb, candidate: Rgb, min_contrast: f64, prefer_light: bool) -> Rgb {
     if wcag_contrast(bg, candidate) >= min_contrast {
         return candidate;
@@ -803,17 +939,7 @@ fn ensure_min_contrast(bg: Rgb, candidate: Rgb, min_contrast: f64, prefer_light:
     let mut best = goal;
     for _ in 0..16 {
         let mid = 0.5 * (lo + hi);
-        let blended = Rgb::new(
-            (f64::from(candidate.r) * (1.0 - mid) + f64::from(goal.r) * mid)
-                .round()
-                .clamp(0.0, 255.0) as u8,
-            (f64::from(candidate.g) * (1.0 - mid) + f64::from(goal.g) * mid)
-                .round()
-                .clamp(0.0, 255.0) as u8,
-            (f64::from(candidate.b) * (1.0 - mid) + f64::from(goal.b) * mid)
-                .round()
-                .clamp(0.0, 255.0) as u8,
-        );
+        let blended = blend_rgb(candidate, goal, mid);
         if wcag_contrast(bg, blended) >= min_contrast {
             best = blended;
             hi = mid;

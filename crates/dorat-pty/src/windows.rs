@@ -9,12 +9,21 @@ use std::thread::{self, JoinHandle};
 
 use crate::{PtyExitStatus, PtyOutputMsg, PtySize, PtySpawnOpts};
 
+#[allow(clippy::upper_case_acronyms)]
 type HANDLE = *mut c_void;
+#[allow(clippy::upper_case_acronyms)]
 type HMODULE = *mut c_void;
+#[allow(clippy::upper_case_acronyms)]
 type HPCON = *mut c_void;
+#[allow(clippy::upper_case_acronyms)]
 type BOOL = i32;
+#[allow(clippy::upper_case_acronyms)]
 type DWORD = u32;
+#[allow(clippy::upper_case_acronyms)]
 type HRESULT = i32;
+#[allow(clippy::upper_case_acronyms)]
+type NTSTATUS = i32;
+#[allow(clippy::upper_case_acronyms)]
 type WCHAR = u16;
 
 const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
@@ -28,9 +37,12 @@ const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
 const PSEUDOCONSOLE_GLYPH_WIDTH_GRAPHEMES: DWORD = 0x0000_0008;
 
 const PIPE_ACCESS_INBOUND: DWORD = 0x0000_0001;
+const FILE_FLAG_FIRST_PIPE_INSTANCE: DWORD = 0x0008_0000;
 const FILE_FLAG_OVERLAPPED: DWORD = 0x4000_0000;
 const PIPE_TYPE_BYTE: DWORD = 0x0000_0000;
 const PIPE_WAIT: DWORD = 0x0000_0000;
+const PIPE_REJECT_REMOTE_CLIENTS: DWORD = 0x0000_0008;
+const BCRYPT_USE_SYSTEM_PREFERRED_RNG: DWORD = 0x0000_0002;
 const GENERIC_WRITE: DWORD = 0x4000_0000;
 const OPEN_EXISTING: DWORD = 3;
 
@@ -223,13 +235,142 @@ unsafe extern "system" {
     fn GetLastError() -> DWORD;
 }
 
-#[derive(Clone, Copy)]
-struct SendHandle(HANDLE);
-impl SendHandle {
-    fn raw(self) -> HANDLE {
-        self.0
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    fn BCryptGenRandom(
+        hAlgorithm: *mut c_void,
+        pbBuffer: *mut u8,
+        cbBuffer: DWORD,
+        dwFlags: DWORD,
+    ) -> NTSTATUS;
+}
+
+fn random_hex_128bit() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as DWORD,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::other(format!(
+            "BCryptGenRandom failed with NTSTATUS 0x{:08x}",
+            status as u32
+        )));
+    }
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+struct OwnedSecurityDescriptor {
+    sd: windows::Win32::Security::PSECURITY_DESCRIPTOR,
+}
+
+impl OwnedSecurityDescriptor {
+    fn current_user_only() -> io::Result<Self> {
+        use windows::Win32::Foundation::{
+            CloseHandle as WinCloseHandle, HANDLE as WinHandle, HLOCAL, LocalFree,
+        };
+        use windows::Win32::Security::Authorization::{
+            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::{
+            GetTokenInformation, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        use windows::core::{PCWSTR, PWSTR};
+
+        unsafe {
+            let mut token = WinHandle::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+                .map_err(|e| io::Error::other(format!("OpenProcessToken failed: {e}")))?;
+
+            struct TokenGuard(WinHandle);
+            impl Drop for TokenGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = WinCloseHandle(self.0);
+                    }
+                }
+            }
+            let _token_guard = TokenGuard(token);
+
+            let mut needed: u32 = 0;
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+            if needed == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut buf = vec![0u8; needed as usize];
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast::<c_void>()),
+                needed,
+                &mut needed,
+            )
+            .map_err(|e| io::Error::other(format!("GetTokenInformation failed: {e}")))?;
+
+            let token_user = &*(buf.as_ptr().cast::<TOKEN_USER>());
+            let mut sid_pwstr = PWSTR::null();
+            ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr)
+                .map_err(|e| io::Error::other(format!("ConvertSidToStringSidW failed: {e}")))?;
+
+            let sid_res = sid_pwstr.to_string();
+            let _ = LocalFree(Some(HLOCAL(sid_pwstr.0.cast::<c_void>())));
+            let sid_str =
+                sid_res.map_err(|e| io::Error::other(format!("SID UTF-16 decode failed: {e}")))?;
+
+            // Protected DACL granting Generic All ONLY to the current user SID.
+            let sddl = format!("D:P(A;;GA;;;{sid_str})");
+            let sddl_wide = encode_wide_nul(&sddl);
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl_wide.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .map_err(|e| {
+                io::Error::other(format!(
+                    "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {e}"
+                ))
+            })?;
+
+            Ok(Self { sd })
+        }
+    }
+
+    fn security_attributes(&self) -> SecurityAttributes {
+        SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as DWORD,
+            lp_security_descriptor: self.sd.0,
+            b_inherit_handle: 0, // FALSE
+        }
     }
 }
+
+impl Drop for OwnedSecurityDescriptor {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        if !self.sd.0.is_null() {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.sd.0)));
+            }
+            self.sd.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SendHandle(HANDLE);
 unsafe impl Send for SendHandle {}
 unsafe impl Sync for SendHandle {}
 
@@ -370,20 +511,25 @@ impl WindowsPty {
         let pipe_in_write = OwnedHandle(pipe_in_write_raw);
 
         // 2. Output pipe (named, overlapped read on host side; sync write on ConPTY side).
+        //    Mix 128-bit CSPRNG entropy into the pipe name, require first pipe instance,
+        //    reject remote clients, and attach a current-user-only DACL to prevent squatting.
         let pid = unsafe { GetCurrentProcessId() };
         let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pipe_name = encode_wide_nul(&format!("\\\\.\\pipe\\dorat_pty_{pid}_{seq}"));
+        let rand_hex = random_hex_128bit()?;
+        let pipe_name = encode_wide_nul(&format!("\\\\.\\pipe\\dorat_pty_{pid}_{seq}_{rand_hex}"));
+        let sd = OwnedSecurityDescriptor::current_user_only()?;
+        let sa = sd.security_attributes();
 
         let pipe_out_read_raw = unsafe {
             CreateNamedPipeW(
                 pipe_name.as_ptr(),
-                PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
-                PIPE_TYPE_BYTE | PIPE_WAIT,
+                PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 READ_BUF_SIZE as DWORD,
                 READ_BUF_SIZE as DWORD,
                 0,
-                std::ptr::null(),
+                &sa,
             )
         };
         if pipe_out_read_raw == INVALID_HANDLE_VALUE {
@@ -1054,16 +1200,23 @@ fn build_command_line(opts: &PtySpawnOpts) -> Vec<WCHAR> {
     let shell = opts
         .shell
         .as_deref()
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| {
             std::env::var("COMSPEC")
                 .ok()
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "cmd.exe".to_string())
         });
 
     if opts.args.is_empty() {
+        let trimmed = shell.trim();
+        if !trimmed.starts_with('"')
+            && trimmed.bytes().any(|b| matches!(b, b' ' | b'\t'))
+            && Path::new(trimmed).is_file()
+        {
+            return encode_wide_nul(&quote_windows_arg(trimmed));
+        }
         return encode_wide_nul(&shell);
     }
 
@@ -1162,4 +1315,56 @@ fn uppercase_wide(input: &[u16]) -> Vec<u16> {
         .to_uppercase()
         .encode_utf16()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_wide_nul(buf: &[WCHAR]) -> String {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    }
+
+    #[test]
+    fn build_command_line_quotes_unquoted_existing_file_with_spaces() {
+        let dir = std::env::temp_dir().join(format!(
+            "dorat pty test {}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let exe = dir.join("my shell.exe");
+        std::fs::write(&exe, b"").expect("create temp file");
+        let exe_str = exe.to_string_lossy().into_owned();
+
+        // 1. Unquoted existing file path with spaces + empty args -> must be quoted.
+        let opts = PtySpawnOpts {
+            shell: Some(exe_str.clone()),
+            ..PtySpawnOpts::default()
+        };
+        let cmd = decode_wide_nul(&build_command_line(&opts));
+        assert_eq!(cmd, format!("\"{exe_str}\""));
+
+        // 2. Already quoted path -> preserved as-is.
+        let opts_quoted = PtySpawnOpts {
+            shell: Some(format!("\"{exe_str}\"")),
+            ..PtySpawnOpts::default()
+        };
+        assert_eq!(
+            decode_wide_nul(&build_command_line(&opts_quoted)),
+            format!("\"{exe_str}\"")
+        );
+
+        // 3. Multi-token command line (not an existing file path) -> preserved verbatim.
+        let opts_cmdline = PtySpawnOpts {
+            shell: Some("pwsh.exe -NoLogo".to_string()),
+            ..PtySpawnOpts::default()
+        };
+        assert_eq!(
+            decode_wide_nul(&build_command_line(&opts_cmdline)),
+            "pwsh.exe -NoLogo"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

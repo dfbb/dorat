@@ -8,8 +8,10 @@ use dorat_core::protocol::{
     WireFrame,
 };
 use dorat_core::workspace::TabExitState;
+#[cfg(unix)]
+use dorat_server::ServerError;
 use dorat_server::{
-    CONTINUATION_MAX_BYTES, ClientOutbound, MAX_OUTBOUND_BYTES, MAX_OUTBOUND_FRAMES, ServerError,
+    CONTINUATION_MAX_BYTES, ClientOutbound, MAX_OUTBOUND_BYTES, MAX_OUTBOUND_FRAMES,
     ServerManager, ServerOpts, is_local_server_running, run_server_with_manager,
     send_server_admin_cmd,
 };
@@ -1051,7 +1053,7 @@ async fn test_remote_client_cannot_shutdown_or_spoof_desktop_focus() {
     assert!(status_ctrls.iter().any(|c| matches!(
         c,
         ServerControl::ServerStatusReport {
-            local_clients: 2,
+            local_clients: 1,
             remote_clients: 2,
             ..
         }
@@ -1392,8 +1394,21 @@ async fn test_local_ipc_security_admin_cmds_and_config_hot_reload() {
         ServerControl::ServerStatusReport { pid, .. } if pid == std::process::id()
     ));
 
-    // Register a remote client and verify config.toml password rotation hot-reload kicks it!
-    let (_remote_id, mut remote_out) = mgr.register_client(false, Some("sess-1".to_string()));
+    // Register a remote client (completing Hello) and verify config.toml password rotation hot-reload kicks it!
+    let (remote_id, mut remote_out) = mgr.register_client(false, Some("sess-1".to_string()));
+    mgr.process_client_control(
+        remote_id,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::Web,
+            vt_build_id: Some("web-xterm".to_string()),
+            supports_snapshot: false,
+            dark: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut remote_out);
     assert_eq!(mgr.status_snapshot().remote_clients, 1);
 
     std::fs::write(
@@ -1602,4 +1617,393 @@ async fn test_continuation_overflow_retry_write_pty_and_clean_exit_zero() {
     );
 
     mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_admin_cmd_immune_to_concurrent_broadcasts_and_requires_hello_for_session_ops() {
+    let tmp = TempDirGuard::new("admin-pre-hello");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+
+    let mgr = ServerManager::new(opts.clone()).expect("create server manager");
+    let server_mgr = Arc::clone(&mgr);
+    let server_opts = opts.clone();
+    let server_task =
+        tokio::spawn(async move { run_server_with_manager(server_mgr, server_opts).await });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !is_local_server_running(&opts.state_dir) {
+        assert!(Instant::now() < deadline, "local IPC server not ready");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Create one live tab via a temporary desktop client, then disconnect so NO GUI is connected.
+    let (seed_id, mut seed_out) = mgr.register_client(true, None);
+    mgr.process_client_control(
+        seed_id,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut seed_out);
+    let (_, tabs, _) = mgr.workspaces_snapshot();
+    assert_eq!(tabs.len(), 1);
+    let tab_id = tabs[0].id.clone();
+    mgr.disconnect_client(seed_id);
+
+    // Silence shell echo so we can verify rejected PtyInput writes nothing.
+    mgr.spawn_custom_command_in_tab(
+        &tab_id,
+        Some("/bin/sh".to_string()),
+        vec!["-c".to_string(), "stty -echo; sleep 30".to_string()],
+        None,
+    )
+    .expect("spawn silent sleep");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 1. Concurrent storm continuously triggering broadcast_state_snapshot (title changes) + TabAttention/Bell.
+    let storm_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let storm_stop_clone = Arc::clone(&storm_stop);
+    let storm_mgr = Arc::clone(&mgr);
+    let storm_tab_id = tab_id.clone();
+    let storm_task = tokio::spawn(async move {
+        let mut seq = 0u64;
+        while !storm_stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
+            seq = seq.wrapping_add(1);
+            storm_mgr.inject_tab_output(
+                &storm_tab_id,
+                format!("\x1b]2;storm-title-{seq}\x07\x07").into_bytes(),
+            );
+            tokio::task::yield_now().await;
+        }
+    });
+
+    // Execute 100 consecutive QueryServerStatus + RequestNewLocalWindow admin commands during storm.
+    for i in 0..100 {
+        let status = send_server_admin_cmd(&opts.state_dir, ClientControl::QueryServerStatus)
+            .await
+            .unwrap_or_else(|e| panic!("QueryServerStatus #{i} failed under broadcast storm: {e}"));
+        match status {
+            ServerControl::ServerStatusReport {
+                local_clients,
+                remote_clients,
+                ..
+            } => {
+                assert_eq!(
+                    local_clients, 0,
+                    "iteration {i}: transient admin connection must NOT inflate local_clients when no GUI is connected"
+                );
+                assert_eq!(remote_clients, 0);
+            }
+            other => panic!("iteration {i}: expected ServerStatusReport, got {other:?}"),
+        }
+
+        let new_win =
+            send_server_admin_cmd(&opts.state_dir, ClientControl::RequestNewLocalWindow)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("RequestNewLocalWindow #{i} failed under broadcast storm: {e}")
+                });
+        assert!(
+            matches!(new_win, ServerControl::Error { ref code, .. } if code == "no_local_gui"),
+            "iteration {i}: expected no_local_gui Error (never a leaked broadcast), got {new_win:?}"
+        );
+    }
+
+    storm_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    storm_task.await.unwrap();
+
+    // 2. Pre-Hello transient connection must NOT steal DesktopNotification from a real GUI client.
+    let (gui_id, mut gui_out) = mgr.register_client(true, None);
+    mgr.process_client_control(
+        gui_id,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut gui_out);
+
+    let (transient_id, mut transient_out) = mgr.register_client(true, None);
+    assert!(transient_id > gui_id);
+    mgr.inject_tab_output(&tab_id, b"\x1b]9;Build finished\x07".to_vec());
+    let gui_ctrls = extract_controls(&drain_available_frames(&mut gui_out));
+    let transient_ctrls = extract_controls(&drain_available_frames(&mut transient_out));
+    assert!(
+        gui_ctrls
+            .iter()
+            .any(|c| matches!(c, ServerControl::DesktopNotification { body, .. } if body.contains("Build finished"))),
+        "real GUI client must receive DesktopNotification; got {gui_ctrls:?}"
+    );
+    assert!(
+        transient_ctrls.is_empty(),
+        "pre-Hello transient connection must NOT receive broadcasts or notifications; got {transient_ctrls:?}"
+    );
+    mgr.disconnect_client(transient_id);
+    mgr.disconnect_client(gui_id);
+
+    // 3. Skipping Hello must reject session operations (CreateWorkspace, ListState, PtyInput) with hello_required!
+    let tab = mgr.tab_session(&tab_id).unwrap();
+    let mut tap = tab.install_pty_write_tap();
+    let (ws_before, _, _) = mgr.workspaces_snapshot();
+
+    let (unauthed_local, mut unauthed_local_out) = mgr.register_client(true, None);
+    mgr.process_client_control(
+        unauthed_local,
+        ClientControl::CreateWorkspace {
+            name: Some("Sneaky".to_string()),
+            color: String::new(),
+            icon: String::new(),
+            cwd: None,
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
+        },
+    )
+    .await
+    .unwrap();
+    mgr.process_client_frame(
+        unauthed_local,
+        WireFrame::PtyInput {
+            tab_id: tab_id.clone(),
+            data: Bytes::from_static(b"echo PWNED\n"),
+        },
+    )
+    .await
+    .unwrap();
+    mgr.process_client_control(unauthed_local, ClientControl::ListState)
+        .await
+        .unwrap();
+
+    let rejected_local = extract_controls(&drain_available_frames(&mut unauthed_local_out));
+    let hello_req_count = rejected_local
+        .iter()
+        .filter(|c| matches!(c, ServerControl::Error { code, .. } if code == "hello_required"))
+        .count();
+    assert_eq!(
+        hello_req_count, 3,
+        "CreateWorkspace, PtyInput, and ListState before Hello must all return hello_required; got {rejected_local:?}"
+    );
+    let (ws_after, _, _) = mgr.workspaces_snapshot();
+    assert_eq!(
+        ws_after.len(),
+        ws_before.len(),
+        "pre-Hello CreateWorkspace must not mutate workspaces"
+    );
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        tap.try_recv().is_err(),
+        "pre-Hello PtyInput must not reach PTY writer queue"
+    );
+
+    // Remote client skipping Hello is also rejected for admin commands like QueryServerStatus / ShutdownServer.
+    let (unauthed_remote, mut unauthed_remote_out) =
+        mgr.register_client(false, Some("tok-r".to_string()));
+    mgr.process_client_control(unauthed_remote, ClientControl::QueryServerStatus)
+        .await
+        .unwrap();
+    mgr.process_client_control(unauthed_remote, ClientControl::ShutdownServer)
+        .await
+        .unwrap();
+    let rejected_remote = extract_controls(&drain_available_frames(&mut unauthed_remote_out));
+    assert_eq!(
+        rejected_remote
+            .iter()
+            .filter(|c| matches!(c, ServerControl::Error { code, .. } if code == "hello_required"))
+            .count(),
+        2,
+        "pre-Hello remote admin commands must return hello_required; got {rejected_remote:?}"
+    );
+    assert!(!mgr.is_shutting_down());
+
+    mgr.disconnect_client(unauthed_local);
+    mgr.disconnect_client(unauthed_remote);
+
+    let stop = send_server_admin_cmd(&opts.state_dir, ClientControl::ShutdownServer)
+        .await
+        .expect("ShutdownServer");
+    assert!(matches!(stop, ServerControl::Pong { .. }));
+    let res = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("server exit timeout")
+        .expect("server join");
+    assert!(res.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_external_theme_file_hot_reload_updates_terminal_colors() {
+    let tmp = TempDirGuard::new("theme-hotreload");
+    let mut opts = tmp.opts();
+    opts.watch_config = true;
+
+    let themes_dir = tmp.path.join("themes");
+    std::fs::create_dir_all(&themes_dir).unwrap();
+    let named_theme_path = themes_dir.join("LiveCustom");
+    std::fs::write(
+        &named_theme_path,
+        "background = #112233\nforeground = #ddeeff\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &opts.config_path,
+        "shell = \"/bin/sh\"\ntheme = \"LiveCustom\"\n",
+    )
+    .unwrap();
+
+    let mgr = ServerManager::new(opts.clone()).expect("create server manager");
+    mgr.start_background_services().await;
+
+    let (cid, mut out) = mgr.register_client(true, None);
+    mgr.process_client_control(
+        cid,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut out);
+
+    let (_, tabs, _) = mgr.workspaces_snapshot();
+    let tab_id = tabs[0].id.clone();
+    let tab = mgr.tab_session(&tab_id).unwrap();
+
+    mgr.spawn_custom_command_in_tab(
+        &tab_id,
+        Some("/bin/sh".to_string()),
+        vec!["-c".to_string(), "stty -echo; sleep 30".to_string()],
+        None,
+    )
+    .expect("spawn silent sleep");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let mut tap = tab.install_pty_write_tap();
+
+    // Helper: query OSC 11 background color via libghostty-vt WRITE_PTY tap.
+    async fn query_bg(
+        mgr: &ServerManager,
+        tab_id: &str,
+        tap: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    ) -> String {
+        while tap.try_recv().is_ok() {}
+        mgr.inject_tab_output(tab_id, b"\x1b]11;?\x07".to_vec());
+        let reply = tokio::time::timeout(Duration::from_secs(1), tap.recv())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        String::from_utf8_lossy(&reply).into_owned()
+    }
+
+    // 1. Initial external theme loaded (#112233 -> rgb:1111/2222/3333).
+    let initial_bg = query_bg(&mgr, &tab_id, &mut tap).await;
+    assert!(
+        initial_bg.contains("1111/2222/3333"),
+        "expected initial OSC 11 bg rgb:1111/2222/3333, got {initial_bg:?}"
+    );
+
+    // 2. Edit named external theme file in place WITHOUT touching config.toml -> 200ms debounced hot-reload!
+    std::fs::write(
+        &named_theme_path,
+        "background = #445566\nforeground = #ffffff\n",
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut updated_bg = String::new();
+    while Instant::now() < deadline {
+        updated_bg = query_bg(&mgr, &tab_id, &mut tap).await;
+        if updated_bg.contains("4444/5555/6666") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        updated_bg.contains("4444/5555/6666"),
+        "editing external theme file must hot-reload server VT colors; last OSC 11 = {updated_bg:?}"
+    );
+
+    // 3. Switch config.toml to an absolute-path theme file, then atomically replace + edit it!
+    let abs_dir = tmp.path.join("external_themes");
+    std::fs::create_dir_all(&abs_dir).unwrap();
+    let abs_theme_path = abs_dir.join("abs.theme");
+    std::fs::write(&abs_theme_path, "background = #123456\nforeground = #eeeeee\n").unwrap();
+    let abs_theme_str = abs_theme_path.to_string_lossy().replace('\\', "\\\\");
+    std::fs::write(
+        &opts.config_path,
+        format!("shell = \"/bin/sh\"\ntheme = \"{abs_theme_str}\"\n"),
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut abs_bg = String::new();
+    while Instant::now() < deadline {
+        abs_bg = query_bg(&mgr, &tab_id, &mut tap).await;
+        if abs_bg.contains("1212/3434/5656") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        abs_bg.contains("1212/3434/5656"),
+        "switching to absolute theme file must reload VT colors; last OSC 11 = {abs_bg:?}"
+    );
+
+    // Atomically replace the absolute theme file (new inode!) -> watcher must reload and re-attach!
+    let tmp_swap = abs_dir.join("abs.theme.tmp");
+    std::fs::write(&tmp_swap, "background = #789abc\nforeground = #000000\n").unwrap();
+    std::fs::rename(&tmp_swap, &abs_theme_path).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut swapped_bg = String::new();
+    while Instant::now() < deadline {
+        swapped_bg = query_bg(&mgr, &tab_id, &mut tap).await;
+        if swapped_bg.contains("7878/9a9a/bcbc") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        swapped_bg.contains("7878/9a9a/bcbc"),
+        "atomic replacement of absolute external theme must hot-reload VT colors; last OSC 11 = {swapped_bg:?}"
+    );
+
+    mgr.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_unix_ipc_rejects_symlink_parent_dir() {
+    let tmp = TempDirGuard::new("symlink-ipc");
+    let opts = tmp.opts();
+    std::fs::create_dir_all(&opts.state_dir).unwrap();
+    let decoy = tmp.path.join("decoy_dir");
+    std::fs::create_dir_all(&decoy).unwrap();
+
+    let sock_path = dorat_core::local_ipc_endpoint(&opts.state_dir);
+    let sock_parent = sock_path.parent().unwrap();
+    std::os::unix::fs::symlink(&decoy, sock_parent).expect("create symlink IPC parent");
+
+    let mgr = ServerManager::new(opts.clone()).expect("create server manager");
+    let res = run_server_with_manager(mgr, opts).await;
+    assert!(
+        matches!(res, Err(ServerError::Io(ref e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
+        "Unix server must reject symlink IPC parent directory with PermissionDenied, got {res:?}"
+    );
 }
