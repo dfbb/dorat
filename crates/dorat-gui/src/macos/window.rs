@@ -1,0 +1,2081 @@
+//! Native macOS AppKit multi-window shell (`NSApplication` + `NSWindow` + `DoratView`
+//! implementing `NSTextInputClient`, keyboard/mouse/scroll/drag/appearance routing,
+//! and GCD main-queue event-driven rendering via `MetalRenderer`).
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use dispatch2::DispatchQueue;
+use dorat_client::{
+    ChromeLayout, ClientAction, ClientRuntime, Endpoint, HitTarget, PlatformChrome, PopoverAction,
+    RectF,
+};
+use dorat_core::config::{Config, load_config_lenient};
+use dorat_core::protocol::ClientKind;
+use dorat_core::security::{NormalizedRemoteUrl, is_loopback_host};
+use dorat_core::workspace::{TabId, WorkspaceId};
+use dorat_vt::{KeyAction, KeyInput, Mods, MouseAction, MouseButton, MouseInput};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAppearanceCustomization, NSApplication,
+    NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType, NSBeep, NSColor,
+    NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString,
+    NSTextField, NSTextInputClient, NSView, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask, NSWindowTitleVisibility,
+};
+use objc2_foundation::{
+    MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSInteger,
+    NSNotification, NSNotFound, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRangePointer,
+    NSRect, NSSize, NSString, NSUInteger, NSUserDefaults,
+};
+use objc2_quartz_core::CALayer;
+
+use crate::macos::metal::MetalRenderer;
+use crate::{GuiEndpoint, GuiError, GuiLaunchOpts};
+
+const DEFAULT_WINDOW_W: f64 = 1040.0;
+const DEFAULT_WINDOW_H: f64 = 680.0;
+
+// ---------------------------------------------------------------------------
+// Global Main-Thread Application & Window State
+// ---------------------------------------------------------------------------
+
+struct WindowEntry {
+    id: u64,
+    window: Retained<NSWindow>,
+    view: Retained<DoratView>,
+    _delegate: Retained<DoratWindowDelegate>,
+    layer: Retained<CALayer>,
+    runtime: Arc<ClientRuntime>,
+    renderer: MetalRenderer,
+    wake_pending: Arc<AtomicBool>,
+    config: Config,
+    preedit: String,
+    marked_selected: NSRange,
+    ime_handled_keydown: bool,
+    last_chrome: Option<ChromeLayout>,
+    last_active_workspace_id: Option<WorkspaceId>,
+    last_preedit_rect: Option<RectF>,
+    scroll_accum_px: f64,
+    drag_tab: Option<(WorkspaceId, TabId)>,
+    mouse_in_terminal: bool,
+    any_mouse_button_down: bool,
+}
+
+struct AppState {
+    opts: GuiLaunchOpts,
+    endpoint: Endpoint,
+    client_kind: ClientKind,
+    next_window_id: u64,
+    cascade_point: NSPoint,
+    windows: HashMap<u64, WindowEntry>,
+    active_window_id: Option<u64>,
+    _menu_handler: Option<Retained<DoratMenuHandler>>,
+    _app_delegate: Option<Retained<DoratAppDelegate>>,
+}
+
+thread_local! {
+    static APP_STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
+}
+
+fn with_app_state<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
+    APP_STATE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        borrow.as_mut().map(f)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Entry Point
+// ---------------------------------------------------------------------------
+
+pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
+    let mtm = MainThreadMarker::new().ok_or_else(|| {
+        GuiError::Platform("macOS AppKit GUI must run on the main thread".to_string())
+    })?;
+
+    // Disable macOS Press-and-Hold accent picker so holding keys repeats properly in Vim/TUIs.
+    disable_press_and_hold();
+
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+
+    let (endpoint, client_kind) = convert_endpoint(&opts.endpoint);
+    let is_remote = client_kind != ClientKind::LocalDesktop;
+
+    let app_delegate = DoratAppDelegate::new(mtm);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*app_delegate)));
+
+    let menu_handler = DoratMenuHandler::new(mtm);
+    install_native_menus(&app, &menu_handler, !is_remote, mtm);
+
+    APP_STATE.with(|cell| {
+        *cell.borrow_mut() = Some(AppState {
+            opts,
+            endpoint,
+            client_kind,
+            next_window_id: 1,
+            cascade_point: NSPoint::new(0.0, 0.0),
+            windows: HashMap::new(),
+            active_window_id: None,
+            _menu_handler: Some(menu_handler),
+            _app_delegate: Some(app_delegate),
+        });
+    });
+
+    if let Err(e) = open_new_window(mtm) {
+        APP_STATE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        return Err(e);
+    }
+
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+    app.run();
+
+    // Cleanly tear down remaining window runtimes if AppKit returns from run().
+    APP_STATE.with(|cell| {
+        if let Some(mut state) = cell.borrow_mut().take() {
+            for (_, entry) in state.windows.drain() {
+                entry.runtime.close();
+            }
+        }
+    });
+
+    Ok(())
+}
+
+fn disable_press_and_hold() {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let key = NSString::from_str("ApplePressAndHoldEnabled");
+    defaults.setBool_forKey(false, &key);
+}
+
+fn convert_endpoint(ep: &GuiEndpoint) -> (Endpoint, ClientKind) {
+    match ep {
+        GuiEndpoint::Local { state_dir } => (
+            Endpoint::Local {
+                state_dir: state_dir.clone(),
+            },
+            ClientKind::LocalDesktop,
+        ),
+        GuiEndpoint::Remote {
+            http_base,
+            ws_url,
+            password,
+        } => {
+            let is_tls = ws_url.starts_with("wss://") || http_base.starts_with("https://");
+            let host = http_base
+                .split("://")
+                .nth(1)
+                .unwrap_or(http_base)
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .split(':')
+                .next()
+                .unwrap_or("");
+            let url = NormalizedRemoteUrl {
+                http_base: http_base.clone(),
+                ws_url: ws_url.clone(),
+                is_loopback: is_loopback_host(host),
+                is_tls,
+            };
+            (
+                Endpoint::Remote {
+                    url,
+                    password: password.clone(),
+                },
+                ClientKind::RemoteDesktop,
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native Minimal NSMenu Setup
+// ---------------------------------------------------------------------------
+
+fn install_native_menus(
+    app: &NSApplication,
+    handler: &DoratMenuHandler,
+    allow_stop_server: bool,
+    mtm: MainThreadMarker,
+) {
+    let main_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("MainMenu"));
+    let target: &AnyObject = handler;
+
+    // 1. App menu (dorat)
+    let app_item = NSMenuItem::new(mtm);
+    let app_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("dorat"));
+    add_menu_item(
+        &app_menu,
+        "Quit dorat (Keep Background Sessions)",
+        sel!(quitGuiOnly:),
+        "q",
+        NSEventModifierFlags::Command,
+        Some(target),
+        0,
+        true,
+        mtm,
+    );
+    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_menu_item(
+        &app_menu,
+        "退出并结束全部后台会话 (Quit & Stop Server)",
+        sel!(quitAndStopServer:),
+        "Q",
+        NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+        Some(target),
+        0,
+        allow_stop_server,
+        mtm,
+    );
+    app_item.setSubmenu(Some(&app_menu));
+    main_menu.addItem(&app_item);
+
+    // 2. Shell / Tab menu
+    let shell_item = NSMenuItem::new(mtm);
+    let shell_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Shell"));
+    add_menu_item(
+        &shell_menu,
+        "New Window",
+        sel!(newWindow:),
+        "n",
+        NSEventModifierFlags::Command,
+        Some(target),
+        0,
+        true,
+        mtm,
+    );
+    add_menu_item(
+        &shell_menu,
+        "New Tab",
+        sel!(newTab:),
+        "t",
+        NSEventModifierFlags::Command,
+        Some(target),
+        0,
+        true,
+        mtm,
+    );
+    add_menu_item(
+        &shell_menu,
+        "Close Tab",
+        sel!(closeActiveTab:),
+        "w",
+        NSEventModifierFlags::Command,
+        Some(target),
+        0,
+        true,
+        mtm,
+    );
+    shell_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    for idx in 1..=9usize {
+        add_menu_item(
+            &shell_menu,
+            &format!("Select Tab {idx}"),
+            sel!(selectTabByTag:),
+            &idx.to_string(),
+            NSEventModifierFlags::Command,
+            Some(target),
+            (idx - 1) as NSInteger,
+            true,
+            mtm,
+        );
+    }
+    shell_item.setSubmenu(Some(&shell_menu));
+    main_menu.addItem(&shell_item);
+
+    // 3. Edit menu
+    let edit_item = NSMenuItem::new(mtm);
+    let edit_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Edit"));
+    add_menu_item(
+        &edit_menu,
+        "Copy",
+        sel!(copySelection:),
+        "c",
+        NSEventModifierFlags::Command,
+        Some(target),
+        0,
+        true,
+        mtm,
+    );
+    add_menu_item(
+        &edit_menu,
+        "Paste",
+        sel!(pasteClipboard:),
+        "v",
+        NSEventModifierFlags::Command,
+        Some(target),
+        0,
+        true,
+        mtm,
+    );
+    edit_item.setSubmenu(Some(&edit_menu));
+    main_menu.addItem(&edit_item);
+
+    // 4. View menu (Font Size)
+    let view_item = NSMenuItem::new(mtm);
+    let view_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("View"));
+    add_menu_item(
+        &view_menu,
+        "Increase Font Size",
+        sel!(increaseFontSize:),
+        "+",
+        NSEventModifierFlags::Command,
+        Some(target),
+        0,
+        true,
+        mtm,
+    );
+    add_menu_item(
+        &view_menu,
+        "Increase Font Size (=)",
+        sel!(increaseFontSize:),
+        "=",
+        NSEventModifierFlags::Command,
+        Some(target),
+        0,
+        true,
+        mtm,
+    );
+    add_menu_item(
+        &view_menu,
+        "Decrease Font Size",
+        sel!(decreaseFontSize:),
+        "-",
+        NSEventModifierFlags::Command,
+        Some(target),
+        0,
+        true,
+        mtm,
+    );
+    add_menu_item(
+        &view_menu,
+        "Reset Font Size",
+        sel!(resetFontSize:),
+        "0",
+        NSEventModifierFlags::Command,
+        Some(target),
+        0,
+        true,
+        mtm,
+    );
+    view_item.setSubmenu(Some(&view_menu));
+    main_menu.addItem(&view_item);
+
+    // 5. Window menu
+    let window_item = NSMenuItem::new(mtm);
+    let window_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Window"));
+    add_menu_item(
+        &window_menu,
+        "Minimize",
+        sel!(performMiniaturize:),
+        "m",
+        NSEventModifierFlags::Command,
+        None,
+        0,
+        true,
+        mtm,
+    );
+    add_menu_item(
+        &window_menu,
+        "Zoom",
+        sel!(performZoom:),
+        "",
+        NSEventModifierFlags::empty(),
+        None,
+        0,
+        true,
+        mtm,
+    );
+    window_item.setSubmenu(Some(&window_menu));
+    main_menu.addItem(&window_item);
+
+    app.setMainMenu(Some(&main_menu));
+    app.setWindowsMenu(Some(&window_menu));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_menu_item(
+    menu: &NSMenu,
+    title: &str,
+    action: objc2::runtime::Sel,
+    key_equiv: &str,
+    modifiers: NSEventModifierFlags,
+    target: Option<&AnyObject>,
+    tag: NSInteger,
+    enabled: bool,
+    mtm: MainThreadMarker,
+) {
+    let item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &NSString::from_str(title),
+            Some(action),
+            &NSString::from_str(key_equiv),
+        )
+    };
+    item.setKeyEquivalentModifierMask(modifiers);
+    if let Some(t) = target {
+        unsafe {
+            item.setTarget(Some(t));
+        }
+    }
+    item.setTag(tag);
+    item.setEnabled(enabled);
+    menu.addItem(&item);
+}
+
+// ---------------------------------------------------------------------------
+// Window Creation, Wake & Rendering
+// ---------------------------------------------------------------------------
+
+fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
+    let (window_id, endpoint, client_kind, config_path, cascade_pt) = with_app_state(|state| {
+        let id = state.next_window_id;
+        state.next_window_id += 1;
+        (
+            id,
+            state.endpoint.clone(),
+            state.client_kind,
+            state.opts.config_path.clone(),
+            state.cascade_point,
+        )
+    })
+    .ok_or_else(|| GuiError::Platform("AppState not initialized".to_string()))?;
+
+    let (local_config, _warnings) = load_config_lenient(&config_path);
+
+    let frame = NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(DEFAULT_WINDOW_W, DEFAULT_WINDOW_H),
+    );
+    let style = NSWindowStyleMask::Titled
+        | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::Miniaturizable
+        | NSWindowStyleMask::Resizable
+        | NSWindowStyleMask::FullSizeContentView;
+
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            mtm.alloc(),
+            frame,
+            style,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    window.setTitle(&NSString::from_str("dorat"));
+    window.setTitlebarAppearsTransparent(true);
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    window.setMovableByWindowBackground(false);
+    window.setAcceptsMouseMovedEvents(true);
+    window.setMinSize(NSSize::new(320.0, 200.0));
+    unsafe {
+        window.setReleasedWhenClosed(false);
+    }
+    apply_window_opacity(&window, local_config.opacity);
+
+    if cascade_pt.x == 0.0 && cascade_pt.y == 0.0 {
+        window.center();
+        let next_pt = window.cascadeTopLeftFromPoint(NSPoint::new(20.0, 20.0));
+        with_app_state(|s| s.cascade_point = next_pt);
+    } else {
+        let next_pt = window.cascadeTopLeftFromPoint(cascade_pt);
+        with_app_state(|s| s.cascade_point = next_pt);
+    }
+
+    let scale_factor = (window.backingScaleFactor() as f32).max(1.0);
+    let renderer = MetalRenderer::new(
+        &local_config.font_family,
+        local_config.font_size,
+        scale_factor,
+    )?;
+
+    // Layer-hosting NSView flush to (0,0) covering full window including transparent titlebar.
+    let layer = CALayer::layer();
+    layer.setContentsScale(f64::from(scale_factor));
+    layer.setOpaque(local_config.opacity >= 1.0);
+
+    let view = DoratView::new(mtm, window_id, frame);
+    view.setLayer(Some(&layer));
+    view.setWantsLayer(true);
+
+    let delegate = DoratWindowDelegate::new(mtm, window_id);
+    window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    window.setContentView(Some(&view));
+    window.makeFirstResponder(Some(&view));
+
+    let wake_pending = Arc::new(AtomicBool::new(false));
+    let waker = make_window_waker(window_id, Arc::clone(&wake_pending));
+
+    let runtime = Arc::new(
+        ClientRuntime::spawn(
+            endpoint,
+            client_kind,
+            config_path,
+            local_config.clone(),
+            waker,
+        )
+        .map_err(|e| GuiError::Client(e.to_string()))?,
+    );
+
+    let is_dark = detect_dark_appearance(&view);
+    runtime.set_appearance(is_dark);
+
+    let metrics = renderer.font_metrics();
+    let bounds = view.bounds();
+    let vp_pt = (
+        bounds.size.width as f32,
+        (bounds.size.height as f32 - 36.0).max(1.0),
+    );
+    let cell_pt = (metrics.cell_w_pt(), metrics.cell_h_pt());
+    runtime.on_focus_change(true, vp_pt, cell_pt);
+
+    let entry = WindowEntry {
+        id: window_id,
+        window: window.clone(),
+        view,
+        _delegate: delegate,
+        layer,
+        runtime,
+        renderer,
+        wake_pending,
+        config: local_config,
+        preedit: String::new(),
+        marked_selected: NSRange::new(0, 0),
+        ime_handled_keydown: false,
+        last_chrome: None,
+        last_active_workspace_id: None,
+        last_preedit_rect: None,
+        scroll_accum_px: 0.0,
+        drag_tab: None,
+        mouse_in_terminal: false,
+        any_mouse_button_down: false,
+    };
+
+    with_app_state(|state| {
+        state.windows.insert(window_id, entry);
+        state.active_window_id = Some(window_id);
+    });
+
+    window.makeKeyAndOrderFront(None);
+    render_window(window_id, true);
+
+    Ok(window_id)
+}
+
+fn make_window_waker(window_id: u64, wake_pending: Arc<AtomicBool>) -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(move || {
+        if !wake_pending.swap(true, Ordering::AcqRel) {
+            DispatchQueue::main().exec_async(move || {
+                process_window_wake(window_id);
+            });
+        }
+    })
+}
+
+fn apply_window_opacity(window: &NSWindow, opacity: f32) {
+    if opacity < 0.999 {
+        window.setOpaque(false);
+        window.setBackgroundColor(Some(&NSColor::clearColor()));
+    } else {
+        window.setOpaque(true);
+    }
+}
+
+fn detect_dark_appearance(view: &NSView) -> bool {
+    let appearance = view.effectiveAppearance();
+    let name = appearance.name().to_string();
+    name.contains("Dark")
+}
+
+fn process_window_wake(window_id: u64) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+
+    let actions = with_app_state(|state| {
+        let entry = state.windows.get_mut(&window_id)?;
+        entry.wake_pending.store(false, Ordering::Release);
+        Some(entry.runtime.poll_actions())
+    })
+    .flatten();
+
+    let Some(actions) = actions else {
+        return;
+    };
+
+    let mut need_redraw = false;
+    let mut force_redraw = false;
+    let mut open_windows = 0usize;
+    let mut close_this = false;
+    let mut terminate_app = false;
+    let mut open_config_paths: Vec<PathBuf> = Vec::new();
+    let mut copy_texts: Vec<String> = Vec::new();
+    let mut ring_bell = false;
+    let mut new_config: Option<Config> = None;
+
+    for action in actions {
+        match action {
+            ClientAction::Redraw => need_redraw = true,
+            ClientAction::OpenNewWindow => open_windows += 1,
+            ClientAction::CopyClipboard(text) => copy_texts.push(text),
+            ClientAction::Notify { title, body } => {
+                tracing::info!(%title, %body, "terminal desktop notification");
+            }
+            ClientAction::Bell => ring_bell = true,
+            ClientAction::OpenConfigFile(path) => open_config_paths.push(path),
+            ClientAction::CloseWindow => close_this = true,
+            ClientAction::QuitGuiOnly | ClientAction::QuitAllDone => terminate_app = true,
+            ClientAction::ConfigChanged(cfg) => {
+                new_config = Some(cfg);
+                force_redraw = true;
+            }
+        }
+    }
+
+    for text in copy_texts {
+        write_clipboard(&text);
+    }
+    if ring_bell {
+        NSBeep();
+    }
+    for path in open_config_paths {
+        let _ = Command::new("open").arg(path).spawn();
+    }
+    if let Some(cfg) = new_config {
+        apply_config_change(window_id, cfg);
+    }
+    for _ in 0..open_windows {
+        if let Err(e) = open_new_window(mtm) {
+            tracing::error!(error = %e, "failed to open new window");
+        }
+    }
+    if terminate_app {
+        terminate_application(mtm);
+        return;
+    }
+    if close_this {
+        let win = with_app_state(|s| s.windows.get(&window_id).map(|e| e.window.clone())).flatten();
+        if let Some(w) = win {
+            w.close();
+        }
+        return;
+    }
+
+    if force_redraw || need_redraw {
+        render_window(window_id, force_redraw);
+    }
+}
+
+fn apply_config_change(window_id: u64, cfg: Config) {
+    with_app_state(|state| {
+        let Some(entry) = state.windows.get_mut(&window_id) else {
+            return;
+        };
+        let font_changed = entry.config.font_family != cfg.font_family
+            || (entry.config.font_size - cfg.font_size).abs() > 0.01;
+        apply_window_opacity(&entry.window, cfg.opacity);
+        entry.layer.setOpaque(cfg.opacity >= 0.999);
+        entry.config = cfg.clone();
+
+        if font_changed {
+            let scale = (entry.window.backingScaleFactor() as f32).max(1.0);
+            if let Err(e) = entry
+                .renderer
+                .rebuild_font(&cfg.font_family, cfg.font_size, scale)
+            {
+                tracing::warn!(error = %e, "failed to rebuild CoreText font atlas");
+                return;
+            }
+            let metrics = entry.renderer.font_metrics();
+            let bounds = entry.view.bounds();
+            let vp = entry
+                .last_chrome
+                .as_ref()
+                .map(|c| (c.terminal_viewport.w, c.terminal_viewport.h))
+                .unwrap_or((
+                    bounds.size.width as f32,
+                    (bounds.size.height as f32 - 36.0).max(1.0),
+                ));
+            entry
+                .runtime
+                .on_window_resize(vp, (metrics.cell_w_pt(), metrics.cell_h_pt()));
+        }
+    });
+}
+
+fn render_window(window_id: u64, force: bool) {
+    with_app_state(|state| {
+        let Some(entry) = state.windows.get_mut(&window_id) else {
+            return;
+        };
+        let bounds = entry.view.bounds();
+        let win_w = (bounds.size.width as f32).max(1.0);
+        let win_h = (bounds.size.height as f32).max(1.0);
+        let metrics = entry.renderer.font_metrics();
+        let cell_w_pt = metrics.cell_w_pt();
+        let cell_h_pt = metrics.cell_h_pt();
+        let preedit = if entry.preedit.is_empty() {
+            None
+        } else {
+            Some(entry.preedit.as_str())
+        };
+
+        let scene = if force {
+            entry.runtime.render_scene_force(
+                PlatformChrome::MacOs,
+                win_w,
+                win_h,
+                cell_w_pt,
+                cell_h_pt,
+                preedit,
+            )
+        } else {
+            entry.runtime.poll_scene(
+                PlatformChrome::MacOs,
+                win_w,
+                win_h,
+                cell_w_pt,
+                cell_h_pt,
+                preedit,
+            )
+        };
+
+        let Some(scene) = scene else {
+            return;
+        };
+
+        // Track preedit box rect if present for IME candidate popup placement.
+        entry.last_preedit_rect = if preedit.is_some() {
+            scene
+                .overlay_quads
+                .iter()
+                .find(|q| (q.radius - 2.0).abs() < 0.01)
+                .map(|q| RectF::new(q.x, q.y, q.w, q.h))
+        } else {
+            None
+        };
+        if let Some(ws_id) = active_workspace_id_from_chrome(&scene.chrome) {
+            entry.last_active_workspace_id = Some(ws_id);
+        }
+        entry.last_chrome = Some(scene.chrome.clone());
+
+        let opaque = entry.config.opacity >= 0.999;
+        let deferred_wake = make_window_waker(entry.id, Arc::clone(&entry.wake_pending));
+        if let Err(e) =
+            entry
+                .renderer
+                .render_to_layer(&scene, &entry.layer, opaque, Some(deferred_wake))
+        {
+            tracing::warn!(error = %e, "Metal render_to_layer failed");
+        }
+    });
+}
+
+fn terminate_application(mtm: MainThreadMarker) {
+    let app = NSApplication::sharedApplication(mtm);
+    app.terminate(None);
+}
+
+fn write_clipboard(text: &str) {
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    let ns = NSString::from_str(text);
+    unsafe {
+        let _ = pb.setString_forType(&ns, NSPasteboardTypeString);
+    }
+}
+
+fn read_clipboard() -> Option<String> {
+    let pb = NSPasteboard::generalPasteboard();
+    let ns = unsafe { pb.stringForType(NSPasteboardTypeString) }?;
+    Some(ns.to_string())
+}
+
+fn prompt_rename_tab(mtm: MainThreadMarker, current_title: &str) -> Option<Option<String>> {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str("Rename Tab"));
+    alert.setInformativeText(&NSString::from_str(
+        "Enter a custom title for this tab (leave empty to reset):",
+    ));
+    alert.addButtonWithTitle(&NSString::from_str("OK"));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+
+    let input = NSTextField::initWithFrame(
+        mtm.alloc(),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(260.0, 24.0)),
+    );
+    input.setStringValue(&NSString::from_str(current_title));
+    alert.setAccessoryView(Some(&input));
+
+    let resp = alert.runModal();
+    if resp == NSAlertFirstButtonReturn {
+        let val = input.stringValue().to_string();
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            Some(None)
+        } else {
+            Some(Some(trimmed.to_string()))
+        }
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DoratAppDelegate (NSApplicationDelegate)
+// ---------------------------------------------------------------------------
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "DoratAppDelegate"]
+    struct DoratAppDelegate;
+
+    unsafe impl NSObjectProtocol for DoratAppDelegate {}
+
+    unsafe impl NSApplicationDelegate for DoratAppDelegate {
+        #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
+        fn should_terminate_after_last_window_closed(&self, _sender: &NSApplication) -> bool {
+            true
+        }
+
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn should_handle_reopen(&self, _sender: &NSApplication, has_visible: bool) -> bool {
+            if !has_visible && let Some(mtm) = MainThreadMarker::new() {
+                let _ = open_new_window(mtm);
+            }
+            true
+        }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _notification: &NSNotification) {
+            with_app_state(|state| {
+                for (_, entry) in state.windows.drain() {
+                    entry.runtime.close();
+                }
+            });
+        }
+    }
+);
+
+impl DoratAppDelegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DoratMenuHandler (App / Shell / Edit / View menu actions)
+// ---------------------------------------------------------------------------
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "DoratMenuHandler"]
+    struct DoratMenuHandler;
+
+    unsafe impl NSObjectProtocol for DoratMenuHandler {}
+
+    impl DoratMenuHandler {
+        /// Cmd+Q: closes GUI only — background `dorat server` & sessions remain alive!
+        #[unsafe(method(quitGuiOnly:))]
+        fn quit_gui_only(&self, _sender: Option<&AnyObject>) {
+            if let Some(mtm) = MainThreadMarker::new() {
+                terminate_application(mtm);
+            }
+        }
+
+        /// Separate destructive menu item: confirms via NSAlert then shuts down local server.
+        #[unsafe(method(quitAndStopServer:))]
+        fn quit_and_stop_server(&self, _sender: Option<&AnyObject>) {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let runtime = active_runtime();
+            if runtime.as_ref().is_some_and(|r| r.is_remote()) {
+                return;
+            }
+
+            let alert = NSAlert::new(mtm);
+            alert.setAlertStyle(NSAlertStyle::Critical);
+            alert.setMessageText(&NSString::from_str("退出并结束全部后台会话？"));
+            alert.setInformativeText(&NSString::from_str(
+                "此操作将停止本地 dorat server 并终止全部后台终端进程（含运行中的任务）。如仅需关闭窗口而保持后台运行，请使用 Cmd+Q。",
+            ));
+            alert.addButtonWithTitle(&NSString::from_str("结束全部会话并退出"));
+            alert.addButtonWithTitle(&NSString::from_str("取消"));
+
+            if alert.runModal() == NSAlertFirstButtonReturn {
+                if let Some(rt) = runtime {
+                    rt.request_shutdown_server();
+                    if !rt.is_connected() {
+                        terminate_application(mtm);
+                    }
+                } else {
+                    terminate_application(mtm);
+                }
+            }
+        }
+
+        #[unsafe(method(newWindow:))]
+        fn new_window(&self, _sender: Option<&AnyObject>) {
+            if let Some(mtm) = MainThreadMarker::new()
+                && let Err(e) = open_new_window(mtm)
+            {
+                tracing::error!(error = %e, "Cmd+N open_new_window failed");
+            }
+        }
+
+        #[unsafe(method(newTab:))]
+        fn new_tab(&self, _sender: Option<&AnyObject>) {
+            if let Some(rt) = active_runtime() {
+                rt.create_tab();
+            }
+        }
+
+        #[unsafe(method(closeActiveTab:))]
+        fn close_active_tab(&self, _sender: Option<&AnyObject>) {
+            let close_window = with_app_state(|state| {
+                let id = state.active_window_id?;
+                let entry = state.windows.get(&id)?;
+                let has_tabs = entry
+                    .last_chrome
+                    .as_ref()
+                    .is_some_and(|c| !c.tabs.is_empty());
+                if has_tabs {
+                    entry.runtime.close_active_tab();
+                    None
+                } else {
+                    Some(entry.window.clone())
+                }
+            })
+            .flatten();
+
+            if let Some(w) = close_window {
+                w.close();
+            }
+        }
+
+        #[unsafe(method(selectTabByTag:))]
+        fn select_tab_by_tag(&self, sender: Option<&NSMenuItem>) {
+            let Some(item) = sender else {
+                return;
+            };
+            let idx = item.tag();
+            if idx >= 0
+                && let Some(rt) = active_runtime()
+            {
+                rt.select_tab_index(idx as usize);
+            }
+        }
+
+        #[unsafe(method(copySelection:))]
+        fn copy_selection(&self, _sender: Option<&AnyObject>) {
+            if let Some(rt) = active_runtime()
+                && let Some(text) = rt.copy_selection()
+            {
+                write_clipboard(&text);
+            }
+        }
+
+        #[unsafe(method(pasteClipboard:))]
+        fn paste_clipboard(&self, _sender: Option<&AnyObject>) {
+            if let Some(rt) = active_runtime()
+                && let Some(text) = read_clipboard()
+            {
+                rt.send_paste(&text);
+            }
+        }
+
+        #[unsafe(method(increaseFontSize:))]
+        fn increase_font_size(&self, _sender: Option<&AnyObject>) {
+            trigger_active_popover_action(PopoverAction::FontSizeIncrease);
+        }
+
+        #[unsafe(method(decreaseFontSize:))]
+        fn decrease_font_size(&self, _sender: Option<&AnyObject>) {
+            trigger_active_popover_action(PopoverAction::FontSizeDecrease);
+        }
+
+        #[unsafe(method(resetFontSize:))]
+        fn reset_font_size(&self, _sender: Option<&AnyObject>) {
+            trigger_active_popover_action(PopoverAction::FontSizeReset);
+        }
+    }
+);
+
+impl DoratMenuHandler {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+fn active_runtime() -> Option<Arc<ClientRuntime>> {
+    with_app_state(|state| {
+        let id = state
+            .active_window_id
+            .or_else(|| state.windows.keys().next().copied())?;
+        state.windows.get(&id).map(|e| Arc::clone(&e.runtime))
+    })
+    .flatten()
+}
+
+fn trigger_active_popover_action(action: PopoverAction) {
+    with_app_state(|state| {
+        let id = state
+            .active_window_id
+            .or_else(|| state.windows.keys().next().copied())?;
+        let entry = state.windows.get(&id)?;
+        let (vp, cell) = entry_viewport_and_cell(entry);
+        entry
+            .runtime
+            .handle_hit_target(HitTarget::PopoverItem(action), vp, cell);
+        Some(())
+    });
+}
+
+fn entry_viewport_and_cell(entry: &WindowEntry) -> ((f32, f32), (f32, f32)) {
+    let bounds = entry.view.bounds();
+    let vp = entry
+        .last_chrome
+        .as_ref()
+        .map(|c| (c.terminal_viewport.w, c.terminal_viewport.h))
+        .unwrap_or((
+            (bounds.size.width as f32).max(1.0),
+            (bounds.size.height as f32 - 36.0).max(1.0),
+        ));
+    let m = entry.renderer.font_metrics();
+    (vp, (m.cell_w_pt(), m.cell_h_pt()))
+}
+
+// ---------------------------------------------------------------------------
+// DoratWindowDelegate (NSWindowDelegate)
+// ---------------------------------------------------------------------------
+
+struct WindowIdIvar {
+    window_id: Cell<u64>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "DoratWindowDelegate"]
+    #[ivars = WindowIdIvar]
+    struct DoratWindowDelegate;
+
+    unsafe impl NSObjectProtocol for DoratWindowDelegate {}
+
+    unsafe impl NSWindowDelegate for DoratWindowDelegate {
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, _notification: &NSNotification) {
+            let wid = self.ivars().window_id.get();
+            with_app_state(|state| {
+                state.active_window_id = Some(wid);
+                if let Some(entry) = state.windows.get(&wid) {
+                    let (vp, cell) = entry_viewport_and_cell(entry);
+                    entry.runtime.on_focus_change(true, vp, cell);
+                }
+            });
+            render_window(wid, false);
+        }
+
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, _notification: &NSNotification) {
+            let wid = self.ivars().window_id.get();
+            with_app_state(|state| {
+                if let Some(entry) = state.windows.get(&wid) {
+                    let (vp, cell) = entry_viewport_and_cell(entry);
+                    entry.runtime.on_focus_change(false, vp, cell);
+                }
+            });
+            render_window(wid, false);
+        }
+
+        #[unsafe(method(windowDidResize:))]
+        fn window_did_resize(&self, _notification: &NSNotification) {
+            let wid = self.ivars().window_id.get();
+            with_app_state(|state| {
+                if let Some(entry) = state.windows.get(&wid) {
+                    let bounds = entry.view.bounds();
+                    let vp = (
+                        (bounds.size.width as f32).max(1.0),
+                        (bounds.size.height as f32 - 36.0).max(1.0),
+                    );
+                    let m = entry.renderer.font_metrics();
+                    entry.runtime.on_window_resize(vp, (m.cell_w_pt(), m.cell_h_pt()));
+                }
+            });
+            render_window(wid, true);
+        }
+
+        #[unsafe(method(windowDidChangeBackingProperties:))]
+        fn window_did_change_backing_properties(&self, _notification: &NSNotification) {
+            let wid = self.ivars().window_id.get();
+            with_app_state(|state| {
+                let Some(entry) = state.windows.get_mut(&wid) else {
+                    return;
+                };
+                let new_scale = (entry.window.backingScaleFactor() as f32).max(1.0);
+                let old_scale = entry.renderer.font_metrics().scale_factor;
+                if (new_scale - old_scale).abs() > 0.01 {
+                    if let Err(e) = entry.renderer.rebuild_font(
+                        &entry.config.font_family,
+                        entry.config.font_size,
+                        new_scale,
+                    ) {
+                        tracing::warn!(error = %e, "failed to rebuild font atlas on DPI change");
+                        return;
+                    }
+                    entry.layer.setContentsScale(f64::from(new_scale));
+                    let (vp, cell) = entry_viewport_and_cell(entry);
+                    entry.runtime.on_window_resize(vp, cell);
+                }
+            });
+            render_window(wid, true);
+        }
+
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _notification: &NSNotification) {
+            let wid = self.ivars().window_id.get();
+            let removed = with_app_state(|state| {
+                if state.active_window_id == Some(wid) {
+                    state.active_window_id = None;
+                }
+                let entry = state.windows.remove(&wid);
+                if state.active_window_id.is_none() {
+                    state.active_window_id = state.windows.keys().next().copied();
+                }
+                entry
+            })
+            .flatten();
+            if let Some(entry) = removed {
+                entry.runtime.close();
+            }
+        }
+    }
+);
+
+impl DoratWindowDelegate {
+    fn new(mtm: MainThreadMarker, window_id: u64) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(WindowIdIvar {
+            window_id: Cell::new(window_id),
+        });
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DoratView (NSView + NSTextInputClient)
+// ---------------------------------------------------------------------------
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "DoratView"]
+    #[ivars = WindowIdIvar]
+    struct DoratView;
+
+    unsafe impl NSObjectProtocol for DoratView {}
+
+    impl DoratView {
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let wid = self.ivars().window_id.get();
+            let dark = detect_dark_appearance(self);
+            with_app_state(|state| {
+                if let Some(entry) = state.windows.get(&wid) {
+                    entry.runtime.set_appearance(dark);
+                }
+            });
+            render_window(wid, false);
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            let wid = self.ivars().window_id.get();
+            let flags = event.modifierFlags();
+            let mods = nsevent_mods_to_ghostty(flags);
+            let key_code = event.keyCode();
+            let ghostty_key = macos_keycode_to_ghostty_key(key_code);
+            let action = if event.isARepeat() {
+                KeyAction::Repeat
+            } else {
+                KeyAction::Press
+            };
+
+            let has_marked = with_app_state(|s| {
+                s.windows.get(&wid).is_some_and(|e| !e.preedit.is_empty())
+            })
+            .unwrap_or(false);
+
+            let has_ctrl_or_cmd = flags.contains(NSEventModifierFlags::Control)
+                || flags.contains(NSEventModifierFlags::Command);
+            let is_functional = is_non_ime_functional_key(ghostty_key);
+
+            if !has_marked && (has_ctrl_or_cmd || is_functional) {
+                let key_input = build_key_input(event, action, ghostty_key, mods);
+                with_app_state(|s| {
+                    if let Some(entry) = s.windows.get(&wid) {
+                        entry.runtime.send_key(key_input);
+                    }
+                });
+                return;
+            }
+
+            // Route through Cocoa NSTextInputClient for CJK IME composition & normal typing.
+            with_app_state(|s| {
+                if let Some(entry) = s.windows.get_mut(&wid) {
+                    entry.ime_handled_keydown = false;
+                }
+            });
+
+            let events = NSArray::from_slice(&[event]);
+            self.interpretKeyEvents(&events);
+
+            let handled = with_app_state(|s| {
+                s.windows.get(&wid).is_some_and(|e| e.ime_handled_keydown)
+            })
+            .unwrap_or(false);
+
+            if !handled {
+                let key_input = build_key_input(event, action, ghostty_key, mods);
+                with_app_state(|s| {
+                    if let Some(entry) = s.windows.get(&wid) {
+                        entry.runtime.send_key(key_input);
+                    }
+                });
+            }
+        }
+
+        #[unsafe(method(keyUp:))]
+        fn key_up(&self, event: &NSEvent) {
+            let wid = self.ivars().window_id.get();
+            let has_marked = with_app_state(|s| {
+                s.windows.get(&wid).is_some_and(|e| !e.preedit.is_empty())
+            })
+            .unwrap_or(false);
+            if has_marked {
+                return;
+            }
+            let mods = nsevent_mods_to_ghostty(event.modifierFlags());
+            let ghostty_key = macos_keycode_to_ghostty_key(event.keyCode());
+            let key_input = build_key_input(event, KeyAction::Release, ghostty_key, mods);
+            with_app_state(|s| {
+                if let Some(entry) = s.windows.get(&wid) {
+                    entry.runtime.send_key(key_input);
+                }
+            });
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            let wid = self.ivars().window_id.get();
+            let (x, y) = self.event_point_top_left(event);
+            let click_count = event.clickCount();
+            let mods = nsevent_mods_to_ghostty(event.modifierFlags());
+
+            enum MouseDownOutcome {
+                None,
+                WindowDrag(Retained<NSWindow>),
+                Zoom(Retained<NSWindow>),
+                RenameTab {
+                    tab_id: TabId,
+                    current_title: String,
+                    runtime: Arc<ClientRuntime>,
+                },
+            }
+
+            let outcome = with_app_state(|state| {
+                let Some(entry) = state.windows.get_mut(&wid) else {
+                    return MouseDownOutcome::None;
+                };
+                entry.any_mouse_button_down = true;
+                entry.drag_tab = None;
+                entry.mouse_in_terminal = false;
+
+                let (vp_size, cell_pt) = entry_viewport_and_cell(entry);
+                let Some(chrome) = entry.last_chrome.clone() else {
+                    return MouseDownOutcome::None;
+                };
+                let hit = chrome.hit_test(x, y);
+
+                match hit {
+                    HitTarget::TrafficLights => MouseDownOutcome::None,
+                    HitTarget::WindowDrag => {
+                        entry
+                            .runtime
+                            .handle_hit_target(HitTarget::WindowDrag, vp_size, cell_pt);
+                        if click_count == 2 {
+                            MouseDownOutcome::Zoom(entry.window.clone())
+                        } else {
+                            MouseDownOutcome::WindowDrag(entry.window.clone())
+                        }
+                    }
+                    HitTarget::Terminal => {
+                        entry.mouse_in_terminal = true;
+                        if chrome.popover.is_some() {
+                            entry
+                                .runtime
+                                .handle_hit_target(HitTarget::Terminal, vp_size, cell_pt);
+                        }
+                        let vp = chrome.terminal_viewport;
+                        let input = make_mouse_input(
+                            MouseAction::Press,
+                            Some(MouseButton::Left),
+                            mods,
+                            x - vp.x,
+                            y - vp.y,
+                            vp,
+                            cell_pt,
+                            true,
+                        );
+                        entry.runtime.send_mouse(input, (vp.w, vp.h), cell_pt);
+                        MouseDownOutcome::None
+                    }
+                    HitTarget::Tab(tab_id) => {
+                        if click_count == 2 {
+                            let current_title = chrome
+                                .tabs
+                                .iter()
+                                .find(|t| t.tab_id == tab_id)
+                                .map(|t| t.title.clone())
+                                .unwrap_or_default();
+                            return MouseDownOutcome::RenameTab {
+                                tab_id,
+                                current_title,
+                                runtime: Arc::clone(&entry.runtime),
+                            };
+                        }
+                        // Track tab drag reordering if workspace id is known.
+                        if let Some(ws_id) = active_workspace_id_from_chrome(&chrome)
+                            .or_else(|| entry.last_active_workspace_id.clone())
+                        {
+                            entry.drag_tab = Some((ws_id, tab_id.clone()));
+                        }
+                        entry
+                            .runtime
+                            .handle_hit_target(HitTarget::Tab(tab_id), vp_size, cell_pt);
+                        MouseDownOutcome::None
+                    }
+                    other => {
+                        if let HitTarget::PopoverItem(PopoverAction::SelectWorkspace(ref ws_id)) =
+                            other
+                        {
+                            entry.last_active_workspace_id = Some(ws_id.clone());
+                        }
+                        entry.runtime.handle_hit_target(other, vp_size, cell_pt);
+                        MouseDownOutcome::None
+                    }
+                }
+            })
+            .unwrap_or(MouseDownOutcome::None);
+
+            match outcome {
+                MouseDownOutcome::None => {}
+                MouseDownOutcome::WindowDrag(win) => win.performWindowDragWithEvent(event),
+                MouseDownOutcome::Zoom(win) => win.zoom(None),
+                MouseDownOutcome::RenameTab {
+                    tab_id,
+                    current_title,
+                    runtime,
+                } => {
+                    if let Some(mtm) = MainThreadMarker::new()
+                        && let Some(new_title) = prompt_rename_tab(mtm, &current_title)
+                    {
+                        runtime.rename_tab(tab_id, new_title);
+                    }
+                }
+            }
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            let wid = self.ivars().window_id.get();
+            let (x, y) = self.event_point_top_left(event);
+            let mods = nsevent_mods_to_ghostty(event.modifierFlags());
+
+            with_app_state(|state| {
+                let Some(entry) = state.windows.get_mut(&wid) else {
+                    return;
+                };
+                if let Some((ref ws_id, ref tab_id)) = entry.drag_tab {
+                    if let Some(chrome) = &entry.last_chrome
+                        && let Some((new_idx, target_tab)) = chrome
+                            .tabs
+                            .iter()
+                            .enumerate()
+                            .find(|(_, t)| t.rect.contains(x, y))
+                        && target_tab.tab_id != *tab_id
+                    {
+                        entry
+                            .runtime
+                            .reorder_tab(ws_id.clone(), tab_id.clone(), new_idx);
+                    }
+                    return;
+                }
+                if entry.mouse_in_terminal {
+                    let (_, cell_pt) = entry_viewport_and_cell(entry);
+                    if let Some(chrome) = &entry.last_chrome {
+                        let vp = chrome.terminal_viewport;
+                        let input = make_mouse_input(
+                            MouseAction::Motion,
+                            Some(MouseButton::Left),
+                            mods,
+                            x - vp.x,
+                            y - vp.y,
+                            vp,
+                            cell_pt,
+                            true,
+                        );
+                        entry.runtime.send_mouse(input, (vp.w, vp.h), cell_pt);
+                    }
+                }
+            });
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            self.handle_mouse_event(event, MouseAction::Release, Some(MouseButton::Left), false);
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            self.handle_mouse_event(event, MouseAction::Press, Some(MouseButton::Right), true);
+        }
+
+        #[unsafe(method(rightMouseDragged:))]
+        fn right_mouse_dragged(&self, event: &NSEvent) {
+            self.handle_mouse_event(event, MouseAction::Motion, Some(MouseButton::Right), true);
+        }
+
+        #[unsafe(method(rightMouseUp:))]
+        fn right_mouse_up(&self, event: &NSEvent) {
+            self.handle_mouse_event(event, MouseAction::Release, Some(MouseButton::Right), false);
+        }
+
+        #[unsafe(method(otherMouseDown:))]
+        fn other_mouse_down(&self, event: &NSEvent) {
+            self.handle_mouse_event(event, MouseAction::Press, Some(MouseButton::Middle), true);
+        }
+
+        #[unsafe(method(otherMouseDragged:))]
+        fn other_mouse_dragged(&self, event: &NSEvent) {
+            self.handle_mouse_event(event, MouseAction::Motion, Some(MouseButton::Middle), true);
+        }
+
+        #[unsafe(method(otherMouseUp:))]
+        fn other_mouse_up(&self, event: &NSEvent) {
+            self.handle_mouse_event(event, MouseAction::Release, Some(MouseButton::Middle), false);
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            self.handle_mouse_event(event, MouseAction::Motion, None, false);
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            let wid = self.ivars().window_id.get();
+            let (x, y) = self.event_point_top_left(event);
+            let mods = nsevent_mods_to_ghostty(event.modifierFlags());
+            let dy = event.scrollingDeltaY();
+            let precise = event.hasPreciseScrollingDeltas();
+
+            with_app_state(|state| {
+                let Some(entry) = state.windows.get_mut(&wid) else {
+                    return;
+                };
+                let (_, cell_pt) = entry_viewport_and_cell(entry);
+                let Some(chrome) = &entry.last_chrome else {
+                    return;
+                };
+                if chrome.hit_test(x, y) != HitTarget::Terminal {
+                    return;
+                }
+
+                let lines: isize = if precise {
+                    entry.scroll_accum_px += dy;
+                    let step = f64::from(cell_pt.1).max(8.0);
+                    let whole = (entry.scroll_accum_px / step).trunc() as isize;
+                    entry.scroll_accum_px -= (whole as f64) * step;
+                    whole
+                } else if dy.abs() > 0.001 {
+                    let scaled = (dy * 3.0).round() as isize;
+                    if scaled == 0 {
+                        if dy > 0.0 { 1 } else { -1 }
+                    } else {
+                        scaled
+                    }
+                } else {
+                    0
+                };
+
+                if lines == 0 {
+                    return;
+                }
+
+                let vp = chrome.terminal_viewport;
+                let btn = if lines > 0 {
+                    MouseButton::WheelUp
+                } else {
+                    MouseButton::WheelDown
+                };
+                for _ in 0..lines.unsigned_abs().min(12) {
+                    let input = make_mouse_input(
+                        MouseAction::Press,
+                        Some(btn),
+                        mods,
+                        x - vp.x,
+                        y - vp.y,
+                        vp,
+                        cell_pt,
+                        entry.any_mouse_button_down,
+                    );
+                    entry.runtime.send_mouse(input, (vp.w, vp.h), cell_pt);
+                }
+                // Positive macOS scrollingDeltaY scrolls up into scrollback (negative VT delta).
+                entry.runtime.on_scroll(-lines);
+            });
+        }
+    }
+
+    unsafe impl NSTextInputClient for DoratView {
+        #[unsafe(method(insertText:replacementRange:))]
+        unsafe fn insert_text_replacement_range(
+            &self,
+            string: &AnyObject,
+            _replacement_range: NSRange,
+        ) {
+            let wid = self.ivars().window_id.get();
+            let committed = extract_ime_string(string);
+
+            with_app_state(|state| {
+                let Some(entry) = state.windows.get_mut(&wid) else {
+                    return;
+                };
+                entry.preedit.clear();
+                entry.marked_selected = NSRange::new(0, 0);
+                entry.ime_handled_keydown = true;
+
+                if !committed.is_empty() {
+                    // Send committed IME / typed UTF-8 directly without terminal-meaningless
+                    // committed-text reconversion.
+                    entry.runtime.send_key(KeyInput {
+                        action: KeyAction::Press,
+                        key: 0, // GHOSTTY_KEY_UNIDENTIFIED -> emits raw UTF-8 cleanly
+                        mods: Mods(0),
+                        consumed_mods: Mods(0),
+                        composing: false,
+                        utf8: committed,
+                        unshifted_codepoint: 0,
+                    });
+                }
+            });
+            render_window(wid, false);
+        }
+
+        #[unsafe(method(doCommandBySelector:))]
+        unsafe fn do_command_by_selector(&self, _selector: objc2::runtime::Sel) {
+            // Leave `ime_handled_keydown` false so `keyDown:` falls back to `KeyEncoder`.
+        }
+
+        #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
+        unsafe fn set_marked_text_selected_range_replacement_range(
+            &self,
+            string: &AnyObject,
+            selected_range: NSRange,
+            _replacement_range: NSRange,
+        ) {
+            let wid = self.ivars().window_id.get();
+            let marked = extract_ime_string(string);
+            with_app_state(|state| {
+                if let Some(entry) = state.windows.get_mut(&wid) {
+                    entry.preedit = marked;
+                    entry.marked_selected = selected_range;
+                    entry.ime_handled_keydown = true;
+                }
+            });
+            render_window(wid, false);
+        }
+
+        #[unsafe(method(unmarkText))]
+        fn unmark_text(&self) {
+            let wid = self.ivars().window_id.get();
+            let changed = with_app_state(|state| {
+                let Some(entry) = state.windows.get_mut(&wid) else {
+                    return false;
+                };
+                let had = !entry.preedit.is_empty();
+                entry.preedit.clear();
+                entry.marked_selected = NSRange::new(0, 0);
+                had
+            })
+            .unwrap_or(false);
+            if changed {
+                render_window(wid, false);
+            }
+        }
+
+        #[unsafe(method(selectedRange))]
+        fn selected_range(&self) -> NSRange {
+            let wid = self.ivars().window_id.get();
+            with_app_state(|state| {
+                let Some(entry) = state.windows.get(&wid) else {
+                    return NSRange::new(0, 0);
+                };
+                if entry.preedit.is_empty() {
+                    NSRange::new(0, 0)
+                } else {
+                    let utf16_len = entry.preedit.encode_utf16().count();
+                    let loc = entry.marked_selected.location.min(utf16_len);
+                    let len = entry.marked_selected.length.min(utf16_len - loc);
+                    NSRange::new(loc, len)
+                }
+            })
+            .unwrap_or_else(|| NSRange::new(0, 0))
+        }
+
+        #[unsafe(method(markedRange))]
+        fn marked_range(&self) -> NSRange {
+            let wid = self.ivars().window_id.get();
+            with_app_state(|state| {
+                let Some(entry) = state.windows.get(&wid) else {
+                    return NSRange::new(NSNotFound as usize, 0);
+                };
+                if entry.preedit.is_empty() {
+                    NSRange::new(NSNotFound as usize, 0)
+                } else {
+                    NSRange::new(0, entry.preedit.encode_utf16().count())
+                }
+            })
+            .unwrap_or_else(|| NSRange::new(NSNotFound as usize, 0))
+        }
+
+        #[unsafe(method(hasMarkedText))]
+        fn has_marked_text(&self) -> bool {
+            let wid = self.ivars().window_id.get();
+            with_app_state(|state| {
+                state
+                    .windows
+                    .get(&wid)
+                    .is_some_and(|e| !e.preedit.is_empty())
+            })
+            .unwrap_or(false)
+        }
+
+        #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
+        unsafe fn attributed_substring_for_proposed_range_actual_range(
+            &self,
+            _range: NSRange,
+            actual_range: NSRangePointer,
+        ) -> Option<Retained<NSAttributedString>> {
+            // Intentionally do not expose committed terminal scrollback for IME reconversion.
+            if !actual_range.is_null() {
+                unsafe {
+                    *actual_range = NSRange::new(NSNotFound as usize, 0);
+                }
+            }
+            None
+        }
+
+        #[unsafe(method_id(validAttributesForMarkedText))]
+        fn valid_attributes_for_marked_text(&self) -> Retained<NSArray<NSAttributedStringKey>> {
+            NSArray::new()
+        }
+
+        #[unsafe(method(firstRectForCharacterRange:actualRange:))]
+        unsafe fn first_rect_for_character_range_actual_range(
+            &self,
+            range: NSRange,
+            actual_range: NSRangePointer,
+        ) -> NSRect {
+            if !actual_range.is_null() {
+                unsafe {
+                    *actual_range = range;
+                }
+            }
+            let wid = self.ivars().window_id.get();
+            let bounds = self.bounds();
+            let rect_top_left = with_app_state(|state| {
+                let entry = state.windows.get(&wid)?;
+                if let Some(r) = entry.last_preedit_rect {
+                    return Some(r);
+                }
+                let vp = entry
+                    .last_chrome
+                    .as_ref()
+                    .map(|c| c.terminal_viewport)
+                    .unwrap_or(RectF::new(0.0, 36.0, bounds.size.width as f32, 20.0));
+                let m = entry.renderer.font_metrics();
+                Some(RectF::new(vp.x + 8.0, vp.y + 8.0, m.cell_w_pt(), m.cell_h_pt()))
+            })
+            .flatten()
+            .unwrap_or(RectF::new(8.0, 44.0, 10.0, 18.0));
+
+            let view_y = (bounds.size.height - f64::from(rect_top_left.y + rect_top_left.h)).max(0.0);
+            let view_rect = NSRect::new(
+                NSPoint::new(f64::from(rect_top_left.x), view_y),
+                NSSize::new(f64::from(rect_top_left.w), f64::from(rect_top_left.h)),
+            );
+
+            if let Some(window) = self.window() {
+                let win_rect = self.convertRect_toView(view_rect, None);
+                window.convertRectToScreen(win_rect)
+            } else {
+                view_rect
+            }
+        }
+
+        #[unsafe(method(characterIndexForPoint:))]
+        fn character_index_for_point(&self, _point: NSPoint) -> NSUInteger {
+            0
+        }
+    }
+);
+
+impl DoratView {
+    fn new(mtm: MainThreadMarker, window_id: u64, frame: NSRect) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(WindowIdIvar {
+            window_id: Cell::new(window_id),
+        });
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    fn event_point_top_left(&self, event: &NSEvent) -> (f32, f32) {
+        let pt = self.convertPoint_fromView(event.locationInWindow(), None);
+        let bounds = self.bounds();
+        (pt.x as f32, (bounds.size.height - pt.y) as f32)
+    }
+
+    fn handle_mouse_event(
+        &self,
+        event: &NSEvent,
+        action: MouseAction,
+        button: Option<MouseButton>,
+        button_down_state: bool,
+    ) {
+        let wid = self.ivars().window_id.get();
+        let (x, y) = self.event_point_top_left(event);
+        let mods = nsevent_mods_to_ghostty(event.modifierFlags());
+
+        with_app_state(|state| {
+            let Some(entry) = state.windows.get_mut(&wid) else {
+                return;
+            };
+            if action == MouseAction::Release {
+                entry.drag_tab = None;
+                entry.any_mouse_button_down = false;
+                entry.mouse_in_terminal = false;
+            } else if action == MouseAction::Press {
+                entry.any_mouse_button_down = button_down_state;
+            }
+
+            let (_, cell_pt) = entry_viewport_and_cell(entry);
+            let Some(chrome) = &entry.last_chrome else {
+                return;
+            };
+            let vp = chrome.terminal_viewport;
+            if action != MouseAction::Release && chrome.hit_test(x, y) != HitTarget::Terminal {
+                return;
+            }
+            let input = make_mouse_input(
+                action,
+                button,
+                mods,
+                x - vp.x,
+                y - vp.y,
+                vp,
+                cell_pt,
+                entry.any_mouse_button_down,
+            );
+            entry.runtime.send_mouse(input, (vp.w, vp.h), cell_pt);
+        });
+    }
+}
+
+fn active_workspace_id_from_chrome(chrome: &ChromeLayout) -> Option<WorkspaceId> {
+    if let Some(pop) = &chrome.popover {
+        for item in &pop.items {
+            if item.active
+                && let HitTarget::PopoverItem(PopoverAction::SelectWorkspace(ws_id)) = &item.target
+            {
+                return Some(ws_id.clone());
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_mouse_input(
+    action: MouseAction,
+    button: Option<MouseButton>,
+    mods: Mods,
+    x_vp: f32,
+    y_vp: f32,
+    vp: RectF,
+    cell_pt: (f32, f32),
+    any_button_pressed: bool,
+) -> MouseInput {
+    MouseInput {
+        action,
+        button,
+        mods,
+        x_px: x_vp,
+        y_px: y_vp,
+        screen_w_px: vp.w.round().max(1.0) as u32,
+        screen_h_px: vp.h.round().max(1.0) as u32,
+        cell_w_px: cell_pt.0.round().max(1.0) as u32,
+        cell_h_px: cell_pt.1.round().max(1.0) as u32,
+        any_button_pressed,
+    }
+}
+
+fn extract_ime_string(obj: &AnyObject) -> String {
+    if let Some(ns_str) = obj.downcast_ref::<NSString>() {
+        return ns_str.to_string();
+    }
+    if let Some(attr) = obj.downcast_ref::<NSAttributedString>() {
+        return attr.string().to_string();
+    }
+    String::new()
+}
+
+// ---------------------------------------------------------------------------
+// macOS KeyCode & Modifier -> Ghostty KeyInput Mapping
+// ---------------------------------------------------------------------------
+
+fn nsevent_mods_to_ghostty(flags: NSEventModifierFlags) -> Mods {
+    let mut bits: u16 = 0;
+    if flags.contains(NSEventModifierFlags::Shift) {
+        bits |= Mods::SHIFT;
+    }
+    if flags.contains(NSEventModifierFlags::Control) {
+        bits |= Mods::CTRL;
+    }
+    if flags.contains(NSEventModifierFlags::Option) {
+        bits |= Mods::ALT;
+    }
+    if flags.contains(NSEventModifierFlags::Command) {
+        bits |= Mods::SUPER;
+    }
+    if flags.contains(NSEventModifierFlags::CapsLock) {
+        bits |= Mods::CAPS_LOCK;
+    }
+    Mods(bits)
+}
+
+fn build_key_input(event: &NSEvent, action: KeyAction, key: i32, mods: Mods) -> KeyInput {
+    let raw_chars = event
+        .characters()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let utf8 = sanitize_ghostty_utf8(&raw_chars);
+
+    let unshifted_str = event
+        .charactersIgnoringModifiers()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let unshifted_codepoint = sanitize_ghostty_utf8(&unshifted_str)
+        .chars()
+        .next()
+        .map(|c| c.to_lowercase().next().unwrap_or(c) as u32)
+        .unwrap_or(0);
+
+    let mut consumed = 0u16;
+    if (mods.0 & Mods::SHIFT) != 0 && !utf8.is_empty() && unshifted_codepoint != 0 {
+        consumed |= Mods::SHIFT;
+    }
+
+    KeyInput {
+        action,
+        key,
+        mods,
+        consumed_mods: Mods(consumed),
+        composing: false,
+        utf8,
+        unshifted_codepoint,
+    }
+}
+
+/// Strips C0 control chars (`U+0000..=U+001F`, `U+007F`) and macOS PUA function keys
+/// (`U+F700..=U+F8FF`) per libghostty-vt `ghostty_key_event_set_utf8` contract.
+fn sanitize_ghostty_utf8(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if cp < 0x20 || cp == 0x7F || (0xF700..=0xF8FF).contains(&cp) {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn is_non_ime_functional_key(ghostty_key: i32) -> bool {
+    matches!(
+        ghostty_key,
+        53 // BACKSPACE
+            | 58 // ENTER
+            | 64 // TAB
+            | 68..=78 // DELETE, END, HELP, HOME, INSERT, PAGE_DOWN, PAGE_UP, ARROWS
+            | 97 // NUMPAD_ENTER
+            | 120..=145 // ESCAPE, F1..F25
+    )
+}
+
+/// Maps macOS Carbon hardware `keyCode` (`kVK_*`) to `GhosttyKey` W3C code values
+/// (`3rd/ghostty/include/ghostty/vt/key/event.h`).
+pub fn macos_keycode_to_ghostty_key(keycode: u16) -> i32 {
+    match keycode {
+        // Letters (A..Z = 20..45)
+        0x00 => 20, // A
+        0x0B => 21, // B
+        0x08 => 22, // C
+        0x02 => 23, // D
+        0x0E => 24, // E
+        0x03 => 25, // F
+        0x05 => 26, // G
+        0x04 => 27, // H
+        0x22 => 28, // I
+        0x26 => 29, // J
+        0x28 => 30, // K
+        0x25 => 31, // L
+        0x2E => 32, // M
+        0x2D => 33, // N
+        0x1F => 34, // O
+        0x23 => 35, // P
+        0x0C => 36, // Q
+        0x0F => 37, // R
+        0x01 => 38, // S
+        0x11 => 39, // T
+        0x20 => 40, // U
+        0x09 => 41, // V
+        0x0D => 42, // W
+        0x07 => 43, // X
+        0x10 => 44, // Y
+        0x06 => 45, // Z
+
+        // Digits (0..9 = 6..15)
+        0x1D => 6,  // Digit0
+        0x12 => 7,  // Digit1
+        0x13 => 8,  // Digit2
+        0x14 => 9,  // Digit3
+        0x15 => 10, // Digit4
+        0x17 => 11, // Digit5
+        0x16 => 12, // Digit6
+        0x1A => 13, // Digit7
+        0x1C => 14, // Digit8
+        0x19 => 15, // Digit9
+
+        // Punctuation & ISO/JIS
+        0x32 => 1,  // Backquote
+        0x2A => 2,  // Backslash
+        0x21 => 3,  // BracketLeft
+        0x1E => 4,  // BracketRight
+        0x2B => 5,  // Comma
+        0x18 => 16, // Equal
+        0x0A => 17, // IntlBackslash
+        0x5E => 18, // IntlRo
+        0x5D => 19, // IntlYen
+        0x1B => 46, // Minus
+        0x2F => 47, // Period
+        0x27 => 48, // Quote
+        0x29 => 49, // Semicolon
+        0x2C => 50, // Slash
+
+        // Functional
+        0x3A => 51, // AltLeft
+        0x3D => 52, // AltRight
+        0x33 => 53, // Backspace
+        0x39 => 54, // CapsLock
+        0x6E => 55, // ContextMenu
+        0x3B => 56, // ControlLeft
+        0x3E => 57, // ControlRight
+        0x24 => 58, // Enter
+        0x37 => 59, // MetaLeft
+        0x36 => 60, // MetaRight
+        0x38 => 61, // ShiftLeft
+        0x3C => 62, // ShiftRight
+        0x31 => 63, // Space
+        0x30 => 64, // Tab
+
+        // Control Pad
+        0x75 => 68, // Delete
+        0x77 => 69, // End
+        0x73 => 71, // Home
+        0x72 => 72, // Insert
+        0x79 => 73, // PageDown
+        0x74 => 74, // PageUp
+
+        // Arrows
+        0x7D => 75, // ArrowDown
+        0x7B => 76, // ArrowLeft
+        0x7C => 77, // ArrowRight
+        0x7E => 78, // ArrowUp
+
+        // Numpad
+        0x47 => 79,  // NumLock / Clear
+        0x52 => 80,  // Numpad0
+        0x53 => 81,  // Numpad1
+        0x54 => 82,  // Numpad2
+        0x55 => 83,  // Numpad3
+        0x56 => 84,  // Numpad4
+        0x57 => 85,  // Numpad5
+        0x58 => 86,  // Numpad6
+        0x59 => 87,  // Numpad7
+        0x5B => 88,  // Numpad8
+        0x5C => 89,  // Numpad9
+        0x45 => 90,  // NumpadAdd
+        0x41 => 95,  // NumpadDecimal
+        0x4B => 96,  // NumpadDivide
+        0x4C => 97,  // NumpadEnter
+        0x51 => 98,  // NumpadEqual
+        0x43 => 104, // NumpadMultiply
+        0x4E => 107, // NumpadSubtract
+
+        // Escape & Function Keys
+        0x35 => 120, // Escape
+        0x7A => 121, // F1
+        0x78 => 122, // F2
+        0x63 => 123, // F3
+        0x76 => 124, // F4
+        0x60 => 125, // F5
+        0x61 => 126, // F6
+        0x62 => 127, // F7
+        0x64 => 128, // F8
+        0x65 => 129, // F9
+        0x6D => 130, // F10
+        0x67 => 131, // F11
+        0x6F => 132, // F12
+        0x69 => 133, // F13
+        0x6B => 134, // F14
+        0x71 => 135, // F15
+        0x6A => 136, // F16
+        0x40 => 137, // F17
+        0x4F => 138, // F18
+        0x50 => 139, // F19
+        0x5A => 140, // F20
+
+        _ => 0, // GHOSTTY_KEY_UNIDENTIFIED
+    }
+}

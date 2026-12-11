@@ -1,0 +1,841 @@
+//! CoreText monospace font metrics, grapheme shaping (ASCII, CJK, multi-codepoint ZWJ Emoji),
+//! CGBitmapContext rasterization, and expandable 2D shelf atlas packing (`1024 -> 2048 -> 4096`).
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::ptr::{self, NonNull};
+
+use objc2_core_foundation::{
+    CFArray, CFAttributedString, CFDictionary, CFIndex, CFRange, CFRetained, CFString, CFType,
+    CGAffineTransform, CGPoint, CGRect, CGSize,
+};
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGColorSpace, CGContext, CGGlyph, CGImageAlphaInfo, CGImageByteOrderInfo,
+    CGTextDrawingMode,
+};
+use objc2_core_text::{
+    CTFont, CTFontOrientation, CTFontSymbolicTraits, CTLine, CTLineBoundsOptions, CTRun,
+    kCTFontAttributeName,
+};
+use smallvec::SmallVec;
+
+use crate::GuiError;
+
+pub const INITIAL_ATLAS_SIZE: u32 = 1024;
+pub const MAX_ATLAS_SIZE: u32 = 4096;
+/// Padding around every packed glyph in texels so bilinear filtering (`< 80x25` scaled mode)
+/// never bleeds adjacent glyph edges.
+const ATLAS_PADDING: u32 = 2;
+const MAX_GLYPH_BITMAP_DIM: u32 = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FontMetrics {
+    pub cell_w_px: u32,
+    pub cell_h_px: u32,
+    pub ascent_px: f32,
+    pub descent_px: f32,
+    pub leading_px: f32,
+    pub scale_factor: f32,
+    pub font_size_pt: f32,
+}
+
+impl FontMetrics {
+    #[inline]
+    pub fn cell_w_pt(self) -> f32 {
+        (self.cell_w_px as f32 / self.scale_factor).max(1.0)
+    }
+
+    #[inline]
+    pub fn cell_h_pt(self) -> f32 {
+        (self.cell_h_px as f32 / self.scale_factor).max(1.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtlasKind {
+    Gray,
+    Color,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AtlasEntry {
+    pub atlas_x: u32,
+    pub atlas_y: u32,
+    pub width_px: u32,
+    pub height_px: u32,
+    /// Offset from glyph origin to bitmap left edge in physical pixels.
+    pub bearing_x_px: f32,
+    /// Offset from baseline UP to bitmap bottom edge in physical pixels (CG coordinates).
+    pub bearing_y_px: f32,
+    /// Typographic advance in physical pixels.
+    pub advance_px: f32,
+    pub is_color: bool,
+}
+
+impl AtlasEntry {
+    pub fn is_empty(&self) -> bool {
+        self.width_px == 0 || self.height_px == 0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RasterizedGlyph {
+    pub width_px: u32,
+    pub height_px: u32,
+    pub bearing_x_px: f32,
+    pub bearing_y_px: f32,
+    pub advance_px: f32,
+    pub is_color: bool,
+    /// For `is_color == true`: BGRA8 premultiplied (`width * height * 4` bytes).
+    /// For `is_color == false`: single-channel coverage (`width * height` bytes).
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AtlasUpload {
+    pub kind: AtlasKind,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct GlyphKey {
+    grapheme: SmallVec<[char; 4]>,
+    bold: bool,
+    italic: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Shelf {
+    y: u32,
+    height: u32,
+    cursor_x: u32,
+}
+
+#[derive(Debug, Clone)]
+struct ShelfPacker {
+    size: u32,
+    shelves: Vec<Shelf>,
+    next_y: u32,
+}
+
+impl ShelfPacker {
+    fn new(size: u32) -> Self {
+        Self {
+            size,
+            shelves: Vec::new(),
+            next_y: ATLAS_PADDING,
+        }
+    }
+
+    fn rewind(&mut self) {
+        self.shelves.clear();
+        self.next_y = ATLAS_PADDING;
+    }
+
+    fn try_pack(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+        if w == 0 || h == 0 {
+            return Some((0, 0));
+        }
+        let need_w = w.checked_add(ATLAS_PADDING)?;
+        let need_h = h.checked_add(ATLAS_PADDING)?;
+        if need_w > self.size || need_h > self.size {
+            return None;
+        }
+
+        // Fit into an existing shelf with close height to minimize wasted area.
+        let mut best_idx: Option<usize> = None;
+        let mut best_waste = u32::MAX;
+        for (i, shelf) in self.shelves.iter().enumerate() {
+            if h <= shelf.height
+                && shelf.cursor_x.saturating_add(need_w) <= self.size
+            {
+                let waste = shelf.height - h;
+                if waste <= shelf.height / 2 + 8 && waste < best_waste {
+                    best_waste = waste;
+                    best_idx = Some(i);
+                }
+            }
+        }
+        if let Some(idx) = best_idx {
+            let shelf = &mut self.shelves[idx];
+            let x = shelf.cursor_x;
+            let y = shelf.y;
+            shelf.cursor_x += need_w;
+            return Some((x, y));
+        }
+
+        // Open a new shelf below existing shelves.
+        if self.next_y.saturating_add(need_h) <= self.size {
+            let y = self.next_y;
+            let x = ATLAS_PADDING;
+            self.shelves.push(Shelf {
+                y,
+                height: h,
+                cursor_x: x + need_w,
+            });
+            self.next_y += need_h;
+            return Some((x, y));
+        }
+
+        None
+    }
+
+    /// Doubles atlas dimension up to `MAX_ATLAS_SIZE`, preserving all existing `(x, y)` placements.
+    fn grow(&mut self) -> Option<u32> {
+        let next = self.size.checked_mul(2)?;
+        if next > MAX_ATLAS_SIZE {
+            return None;
+        }
+        self.size = next;
+        Some(next)
+    }
+}
+
+struct StyledFace {
+    font: CFRetained<CTFont>,
+    synthetic_bold: bool,
+}
+
+pub struct CoreTextFontAtlas {
+    family: String,
+    regular: StyledFace,
+    bold: StyledFace,
+    italic: StyledFace,
+    bold_italic: StyledFace,
+    metrics: FontMetrics,
+    cache: HashMap<GlyphKey, AtlasEntry>,
+    gray_packer: ShelfPacker,
+    color_packer: ShelfPacker,
+    pending_uploads: Vec<AtlasUpload>,
+    gray_grows: u32,
+    color_grows: u32,
+    atlas_generation: u64,
+}
+
+impl CoreTextFontAtlas {
+    pub fn new(family: &str, font_size_pt: f32, scale_factor: f32) -> Result<Self, GuiError> {
+        let font_size_pt = if font_size_pt.is_finite() {
+            font_size_pt.clamp(6.0, 96.0)
+        } else {
+            13.0
+        };
+        let scale_factor = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor.clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+
+        let (resolved_name, regular_font) = resolve_primary_font(family, font_size_pt)?;
+        let metrics = measure_metrics(&regular_font, font_size_pt, scale_factor);
+
+        let bold = make_styled_face(&regular_font, font_size_pt, true, false);
+        let italic = make_styled_face(&regular_font, font_size_pt, false, true);
+        let bold_italic = make_styled_face(&regular_font, font_size_pt, true, true);
+
+        Ok(Self {
+            family: resolved_name,
+            regular: StyledFace {
+                font: regular_font,
+                synthetic_bold: false,
+            },
+            bold,
+            italic,
+            bold_italic,
+            metrics,
+            cache: HashMap::with_capacity(512),
+            gray_packer: ShelfPacker::new(INITIAL_ATLAS_SIZE),
+            color_packer: ShelfPacker::new(INITIAL_ATLAS_SIZE),
+            pending_uploads: Vec::new(),
+            gray_grows: 0,
+            color_grows: 0,
+            atlas_generation: 1,
+        })
+    }
+
+    pub fn family(&self) -> &str {
+        &self.family
+    }
+
+    pub fn metrics(&self) -> FontMetrics {
+        self.metrics
+    }
+
+    pub fn gray_atlas_size(&self) -> u32 {
+        self.gray_packer.size
+    }
+
+    pub fn color_atlas_size(&self) -> u32 {
+        self.color_packer.size
+    }
+
+    pub fn gray_grows(&self) -> u32 {
+        self.gray_grows
+    }
+
+    pub fn color_grows(&self) -> u32 {
+        self.color_grows
+    }
+
+    pub fn atlas_generation(&self) -> u64 {
+        self.atlas_generation
+    }
+
+    pub fn take_pending_uploads(&mut self) -> Vec<AtlasUpload> {
+        std::mem::take(&mut self.pending_uploads)
+    }
+
+    fn face_for(&self, bold: bool, italic: bool) -> &StyledFace {
+        match (bold, italic) {
+            (false, false) => &self.regular,
+            (true, false) => &self.bold,
+            (false, true) => &self.italic,
+            (true, true) => &self.bold_italic,
+        }
+    }
+
+    /// Directly shapes and rasterizes an arbitrary grapheme cluster (`&[char]`), returning its
+    /// pixel buffer and metrics without mutating atlas packing state. Useful for unit testing
+    /// and diagnostics as well as internal atlas insertion.
+    pub fn rasterize_grapheme(
+        &self,
+        grapheme: &[char],
+        bold: bool,
+        italic: bool,
+    ) -> Option<RasterizedGlyph> {
+        if grapheme.is_empty() {
+            return None;
+        }
+        let face = self.face_for(bold, italic);
+        rasterize_grapheme_with_face(
+            &face.font,
+            face.synthetic_bold,
+            grapheme,
+            self.metrics.font_size_pt,
+            self.metrics.scale_factor,
+        )
+    }
+
+    /// Looks up or rasterizes and packs `grapheme` into the grayscale or color atlas.
+    /// Automatically expands the atlas (`1024 -> 2048 -> 4096`) when full to prevent dropped glyphs.
+    pub fn get_or_insert(
+        &mut self,
+        grapheme: &[char],
+        bold: bool,
+        italic: bool,
+    ) -> Option<AtlasEntry> {
+        if grapheme.is_empty() {
+            return None;
+        }
+        let key = GlyphKey {
+            grapheme: SmallVec::from_slice(grapheme),
+            bold,
+            italic,
+        };
+        if let Some(&entry) = self.cache.get(&key) {
+            return Some(entry);
+        }
+
+        let raster = self.rasterize_grapheme(grapheme, bold, italic)?;
+        if raster.width_px == 0 || raster.height_px == 0 {
+            let empty = AtlasEntry {
+                atlas_x: 0,
+                atlas_y: 0,
+                width_px: 0,
+                height_px: 0,
+                bearing_x_px: raster.bearing_x_px,
+                bearing_y_px: raster.bearing_y_px,
+                advance_px: raster.advance_px,
+                is_color: raster.is_color,
+            };
+            self.cache.insert(key, empty);
+            return Some(empty);
+        }
+
+        let kind = if raster.is_color {
+            AtlasKind::Color
+        } else {
+            AtlasKind::Gray
+        };
+
+        let (atlas_x, atlas_y) = self.pack_with_grow(kind, raster.width_px, raster.height_px)?;
+        self.pending_uploads.push(AtlasUpload {
+            kind,
+            x: atlas_x,
+            y: atlas_y,
+            w: raster.width_px,
+            h: raster.height_px,
+            bytes: raster.pixels,
+        });
+
+        let entry = AtlasEntry {
+            atlas_x,
+            atlas_y,
+            width_px: raster.width_px,
+            height_px: raster.height_px,
+            bearing_x_px: raster.bearing_x_px,
+            bearing_y_px: raster.bearing_y_px,
+            advance_px: raster.advance_px,
+            is_color: raster.is_color,
+        };
+        self.cache.insert(key, entry);
+        Some(entry)
+    }
+
+    fn pack_with_grow(&mut self, kind: AtlasKind, w: u32, h: u32) -> Option<(u32, u32)> {
+        loop {
+            let packer = match kind {
+                AtlasKind::Gray => &mut self.gray_packer,
+                AtlasKind::Color => &mut self.color_packer,
+            };
+            if let Some(pos) = packer.try_pack(w, h) {
+                return Some(pos);
+            }
+            if packer.grow().is_some() {
+                match kind {
+                    AtlasKind::Gray => self.gray_grows += 1,
+                    AtlasKind::Color => self.color_grows += 1,
+                }
+                continue;
+            }
+            // Reached MAX_ATLAS_SIZE (4096x4096): rewind only the saturated surface cleanly.
+            let is_color = kind == AtlasKind::Color;
+            self.cache.retain(|_, v| v.is_color != is_color);
+            self.pending_uploads.retain(|u| u.kind != kind);
+            let packer = match kind {
+                AtlasKind::Gray => &mut self.gray_packer,
+                AtlasKind::Color => &mut self.color_packer,
+            };
+            packer.rewind();
+            self.atlas_generation = self.atlas_generation.wrapping_add(1);
+            return packer.try_pack(w, h);
+        }
+    }
+}
+
+fn normalize_family_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '_'))
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn font_matches_request(font: &CTFont, requested: &str) -> bool {
+    let want = normalize_family_name(requested);
+    if want.is_empty() {
+        return false;
+    }
+    let family = unsafe { font.family_name() }.to_string();
+    if normalize_family_name(&family) == want {
+        return true;
+    }
+    let ps = unsafe { font.post_script_name() }.to_string();
+    normalize_family_name(&ps) == want
+}
+
+fn resolve_primary_font(
+    requested: &str,
+    size_pt: f32,
+) -> Result<(String, CFRetained<CTFont>), GuiError> {
+    let mut candidates: Vec<&str> = Vec::with_capacity(6);
+    let trimmed = requested.trim();
+    if !trimmed.is_empty() {
+        candidates.push(trimmed);
+    }
+    for fb in ["Menlo", "SF Mono", ".SFNSMono-Regular", "Monaco", "Courier New"] {
+        if !candidates.iter().any(|c| c.eq_ignore_ascii_case(fb)) {
+            candidates.push(fb);
+        }
+    }
+
+    for &name in &candidates {
+        let cf_name = CFString::from_str(name);
+        let font = unsafe { CTFont::with_name(&cf_name, f64::from(size_pt), ptr::null()) };
+        if font_matches_request(&font, name) {
+            let actual = unsafe { font.family_name() }.to_string();
+            return Ok((actual, font));
+        }
+    }
+
+    // Ultimate fallback: whatever CoreText returns for Menlo.
+    let cf_menlo = CFString::from_str("Menlo");
+    let font = unsafe { CTFont::with_name(&cf_menlo, f64::from(size_pt), ptr::null()) };
+    let actual = unsafe { font.family_name() }.to_string();
+    Ok((actual, font))
+}
+
+fn make_styled_face(base: &CTFont, size_pt: f32, bold: bool, italic: bool) -> StyledFace {
+    let mut traits = CTFontSymbolicTraits(0);
+    if bold {
+        traits |= CTFontSymbolicTraits::TraitBold;
+    }
+    if italic {
+        traits |= CTFontSymbolicTraits::TraitItalic;
+    }
+    let mask = CTFontSymbolicTraits::TraitBold | CTFontSymbolicTraits::TraitItalic;
+    if let Some(exact) = unsafe {
+        base.copy_with_symbolic_traits(f64::from(size_pt), ptr::null(), traits, mask)
+    } {
+        return StyledFace {
+            font: exact,
+            synthetic_bold: false,
+        };
+    }
+
+    let mut synth_bold = bold;
+    let mut synth_italic = italic;
+    let mut font = if bold && italic {
+        if let Some(b) = unsafe {
+            base.copy_with_symbolic_traits(
+                f64::from(size_pt),
+                ptr::null(),
+                CTFontSymbolicTraits::TraitBold,
+                mask,
+            )
+        } {
+            synth_bold = false;
+            b
+        } else if let Some(it) = unsafe {
+            base.copy_with_symbolic_traits(
+                f64::from(size_pt),
+                ptr::null(),
+                CTFontSymbolicTraits::TraitItalic,
+                mask,
+            )
+        } {
+            synth_italic = false;
+            it
+        } else {
+            CFRetained::from(base)
+        }
+    } else {
+        CFRetained::from(base)
+    };
+
+    if synth_italic {
+        let shear = CGAffineTransform {
+            a: 1.0,
+            b: 0.0,
+            c: 0.2,
+            d: 1.0,
+            tx: 0.0,
+            ty: 0.0,
+        };
+        let slanted = unsafe { font.copy_with_attributes(0.0, &shear, None) };
+        font = slanted;
+    }
+
+    StyledFace {
+        font,
+        synthetic_bold: synth_bold,
+    }
+}
+
+fn measure_metrics(font: &CTFont, font_size_pt: f32, scale_factor: f32) -> FontMetrics {
+    let ascent_pt = (unsafe { font.ascent() } as f32).max(1.0);
+    let descent_pt = (unsafe { font.descent() } as f32).max(0.0);
+    let leading_pt = (unsafe { font.leading() } as f32).max(0.0);
+
+    let probe: [u16; 1] = [b'M' as u16];
+    let mut glyph: [CGGlyph; 1] = [0];
+    let mut advance: [CGSize; 1] = [CGSize::ZERO];
+    let has_m = unsafe {
+        font.glyphs_for_characters(
+            NonNull::new_unchecked(probe.as_ptr() as *mut u16),
+            NonNull::new_unchecked(glyph.as_mut_ptr()),
+            1,
+        )
+    };
+    let advance_pt = if has_m && glyph[0] != 0 {
+        unsafe {
+            font.advances_for_glyphs(
+                CTFontOrientation::Horizontal,
+                NonNull::new_unchecked(glyph.as_ptr() as *mut CGGlyph),
+                advance.as_mut_ptr(),
+                1,
+            );
+        }
+        (advance[0].width as f32).max(font_size_pt * 0.5)
+    } else {
+        font_size_pt * 0.6
+    };
+
+    let cell_w_px = (advance_pt * scale_factor).ceil().max(1.0) as u32;
+    let line_h_pt = (ascent_pt + descent_pt + leading_pt).max(font_size_pt);
+    let cell_h_px = (line_h_pt * scale_factor).ceil().max(1.0) as u32;
+
+    FontMetrics {
+        cell_w_px,
+        cell_h_px,
+        ascent_px: ascent_pt * scale_factor,
+        descent_px: descent_pt * scale_factor,
+        leading_px: leading_pt * scale_factor,
+        scale_factor,
+        font_size_pt,
+    }
+}
+
+struct ShapedRun {
+    font: CFRetained<CTFont>,
+    glyphs: Vec<CGGlyph>,
+    positions: Vec<CGPoint>,
+}
+
+fn rasterize_grapheme_with_face(
+    base_font: &CTFont,
+    synthetic_bold: bool,
+    grapheme: &[char],
+    font_size_pt: f32,
+    scale_factor: f32,
+) -> Option<RasterizedGlyph> {
+    let text: String = grapheme.iter().copied().collect();
+    if text.is_empty() {
+        return None;
+    }
+    let utf16_len = text.encode_utf16().count() as CFIndex;
+    if utf16_len <= 0 {
+        return None;
+    }
+
+    let cf_str = CFString::from_str(&text);
+    // Automatic font fallback via CTFontCreateForString (handles ASCII, CJK, and multi-codepoint Emoji).
+    let fallback_font = unsafe {
+        base_font.for_string(
+            &cf_str,
+            CFRange {
+                location: 0,
+                length: utf16_len,
+            },
+        )
+    };
+
+    // Build CFAttributedString + CTLine so CoreText performs full GSUB/GPOS shaping (including ZWJ Emoji ligatures).
+    let font_key: &CFString = unsafe { kCTFontAttributeName };
+    let font_val: &CFType = fallback_font.as_ref();
+    let attrs: CFRetained<CFDictionary<CFString, CFType>> =
+        CFDictionary::from_slices(&[font_key], &[font_val]);
+    let attr_str = unsafe {
+        CFAttributedString::new(None, Some(&cf_str), Some(attrs.as_opaque()))
+    }?;
+    let line = unsafe { CTLine::with_attributed_string(&attr_str) };
+
+    let runs_array: CFRetained<CFArray> = unsafe { line.glyph_runs() };
+    let run_count = runs_array.count();
+    let mut shaped_runs: Vec<ShapedRun> = Vec::with_capacity(run_count.max(0) as usize);
+    let mut any_color = false;
+
+    for i in 0..run_count {
+        let raw_ptr = unsafe { runs_array.value_at_index(i) };
+        if raw_ptr.is_null() {
+            continue;
+        }
+        let run: &CTRun = unsafe { &*(raw_ptr.cast::<CTRun>()) };
+        let gcount = unsafe { run.glyph_count() };
+        if gcount <= 0 {
+            continue;
+        }
+        let count = gcount as usize;
+        let range = CFRange {
+            location: 0,
+            length: gcount,
+        };
+
+        let mut glyphs = vec![0 as CGGlyph; count];
+        let mut positions = vec![CGPoint::ZERO; count];
+        unsafe {
+            run.glyphs(range, NonNull::new_unchecked(glyphs.as_mut_ptr()));
+            run.positions(range, NonNull::new_unchecked(positions.as_mut_ptr()));
+        }
+
+        // Extract the exact per-run font chosen by CoreText (a multi-codepoint cluster may split runs).
+        let run_font: CFRetained<CTFont> = unsafe {
+            let run_attrs = run.attributes();
+            let raw_font = run_attrs.value(ptr::from_ref(font_key).cast::<c_void>());
+            if !raw_font.is_null() {
+                let cf_ty: &CFType = &*(raw_font.cast::<CFType>());
+                cf_ty
+                    .downcast_ref::<CTFont>()
+                    .map(CFRetained::from)
+                    .unwrap_or_else(|| fallback_font.clone())
+            } else {
+                fallback_font.clone()
+            }
+        };
+
+        let traits = unsafe { run_font.symbolic_traits() };
+        let is_color = traits.contains(CTFontSymbolicTraits::TraitColorGlyphs);
+        if is_color {
+            any_color = true;
+        }
+
+        shaped_runs.push(ShapedRun {
+            font: run_font,
+            glyphs,
+            positions,
+        });
+    }
+
+    if shaped_runs.is_empty() {
+        return None;
+    }
+
+    let line_advance_pt = unsafe {
+        line.typographic_bounds(ptr::null_mut(), ptr::null_mut(), ptr::null_mut())
+    } as f32;
+    let advance_px = line_advance_pt.max(0.0) * scale_factor;
+
+    // Compute union bounding rect of all shaped glyphs across all runs.
+    let stroke_pt = if synthetic_bold && !any_color {
+        f64::from(font_size_pt) * 0.02
+    } else {
+        0.0
+    };
+
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+
+    for run in &shaped_runs {
+        let n = run.glyphs.len();
+        let mut rects = vec![CGRect::ZERO; n];
+        unsafe {
+            run.font.bounding_rects_for_glyphs(
+                CTFontOrientation::Default,
+                NonNull::new_unchecked(run.glyphs.as_ptr() as *mut CGGlyph),
+                rects.as_mut_ptr(),
+                n as CFIndex,
+            );
+        }
+        for (rect, pos) in rects.iter().zip(run.positions.iter()) {
+            if rect.size.width <= 0.0 && rect.size.height <= 0.0 {
+                continue;
+            }
+            let rx0 = rect.origin.x + pos.x - stroke_pt * 0.5;
+            let ry0 = rect.origin.y + pos.y - stroke_pt * 0.5;
+            let rx1 = rx0 + rect.size.width + stroke_pt;
+            let ry1 = ry0 + rect.size.height + stroke_pt;
+            min_x = min_x.min(rx0);
+            min_y = min_y.min(ry0);
+            max_x = max_x.max(rx1);
+            max_y = max_y.max(ry1);
+        }
+    }
+
+    // Fallback to CTLine bounds if bounding_rects_for_glyphs returned empty for a visible glyph.
+    if !min_x.is_finite() || max_x <= min_x || max_y <= min_y {
+        let lb = unsafe { line.bounds_with_options(CTLineBoundsOptions::UseOpticalBounds) };
+        if lb.size.width > 0.0 && lb.size.height > 0.0 {
+            min_x = lb.origin.x;
+            min_y = lb.origin.y;
+            max_x = lb.origin.x + lb.size.width;
+            max_y = lb.origin.y + lb.size.height;
+        } else {
+            return Some(RasterizedGlyph {
+                width_px: 0,
+                height_px: 0,
+                bearing_x_px: 0.0,
+                bearing_y_px: 0.0,
+                advance_px,
+                is_color: any_color,
+                pixels: Vec::new(),
+            });
+        }
+    }
+
+    let s = f64::from(scale_factor);
+    let x0 = (min_x * s).floor();
+    let y0 = (min_y * s).floor();
+    let x1 = (max_x * s).ceil();
+    let y1 = (max_y * s).ceil();
+    let gw = (x1 - x0).max(0.0) as u32;
+    let gh = (y1 - y0).max(0.0) as u32;
+
+    if gw == 0 || gh == 0 || gw > MAX_GLYPH_BITMAP_DIM || gh > MAX_GLYPH_BITMAP_DIM {
+        return Some(RasterizedGlyph {
+            width_px: 0,
+            height_px: 0,
+            bearing_x_px: x0 as f32,
+            bearing_y_px: y0 as f32,
+            advance_px,
+            is_color: any_color,
+            pixels: Vec::new(),
+        });
+    }
+
+    let bytes_per_row = (gw as usize) * 4;
+    let mut bgra = vec![0u8; bytes_per_row * (gh as usize)];
+    let colorspace = CGColorSpace::new_device_rgb()?;
+    let bitmap_info =
+        CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+
+    let ctx = unsafe {
+        CGBitmapContextCreate(
+            bgra.as_mut_ptr().cast::<c_void>(),
+            gw as usize,
+            gh as usize,
+            8,
+            bytes_per_row,
+            Some(&colorspace),
+            bitmap_info,
+        )
+    }?;
+
+    CGContext::set_allows_antialiasing(Some(&ctx), true);
+    CGContext::set_should_antialias(Some(&ctx), true);
+    CGContext::set_allows_font_smoothing(Some(&ctx), true);
+    CGContext::set_should_smooth_fonts(Some(&ctx), false);
+    CGContext::set_rgb_fill_color(Some(&ctx), 1.0, 1.0, 1.0, 1.0);
+    if stroke_pt > 0.0 {
+        CGContext::set_rgb_stroke_color(Some(&ctx), 1.0, 1.0, 1.0, 1.0);
+        CGContext::set_text_drawing_mode(Some(&ctx), CGTextDrawingMode::FillStroke);
+        CGContext::set_line_width(Some(&ctx), stroke_pt);
+    }
+    CGContext::scale_ctm(Some(&ctx), s, s);
+
+    let origin_x_pt = -x0 / s;
+    let origin_y_pt = -y0 / s;
+    for run in &shaped_runs {
+        let draw_positions: Vec<CGPoint> = run
+            .positions
+            .iter()
+            .map(|p| CGPoint {
+                x: origin_x_pt + p.x,
+                y: origin_y_pt + p.y,
+            })
+            .collect();
+        unsafe {
+            run.font.draw_glyphs(
+                NonNull::new_unchecked(run.glyphs.as_ptr() as *mut CGGlyph),
+                NonNull::new_unchecked(draw_positions.as_ptr() as *mut CGPoint),
+                run.glyphs.len(),
+                &ctx,
+            );
+        }
+    }
+    drop(ctx);
+
+    let pixels = if any_color {
+        bgra
+    } else {
+        // White-filled antialiased bitmap has coverage in alpha channel (byte index 3 in BGRA).
+        let mut gray = Vec::with_capacity((gw as usize) * (gh as usize));
+        for px in bgra.as_chunks::<4>().0 {
+            gray.push(px[3]);
+        }
+        gray
+    };
+
+    Some(RasterizedGlyph {
+        width_px: gw,
+        height_px: gh,
+        bearing_x_px: x0 as f32,
+        bearing_y_px: y0 as f32,
+        advance_px,
+        is_color: any_color,
+        pixels,
+    })
+}

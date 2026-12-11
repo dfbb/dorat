@@ -1,7 +1,12 @@
-#[cfg(target_os = "macos")]
+//! macOS native AppKit multi-window shell, CoreText font/emoji atlas, and Metal `IOSurface`
+//! GPU renderer.
+
+pub mod font;
+pub mod metal;
+pub mod window;
+
 use crate::{GuiError, GuiLaunchOpts};
 
-#[cfg(target_os = "macos")]
-pub fn run_gui(_opts: GuiLaunchOpts) -> Result<(), GuiError> {
-    Err(GuiError::Platform("macos GUI not yet wired".to_string()))
+pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
+    window::run_gui(opts)
 }
