@@ -707,11 +707,11 @@ unsafe extern "C" fn on_clipboard_write(
         }
     }
 
-    if !userdata.is_null() {
-        if let Some(payload) = text_plain {
-            let st = unsafe { &mut *userdata.cast::<CallbackState>() };
-            st.emit(TerminalEvent::ClipboardWrite(payload));
-        }
+    if !userdata.is_null()
+        && let Some(payload) = text_plain
+    {
+        let st = unsafe { &mut *userdata.cast::<CallbackState>() };
+        st.emit(TerminalEvent::ClipboardWrite(payload));
     }
 
     if let Some(reply_fn) = w.reply {

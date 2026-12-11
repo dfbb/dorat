@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target-macos}"
+DIST_DIR="${ROOT_DIR}/dist/macos"
+APP_BUNDLE="${DIST_DIR}/dorat.app"
+VERSION="$(awk -F '"' '/^version =/{print $2; exit}' "${ROOT_DIR}/Cargo.toml")"
+
+ARCH="$(uname -m)"
+if [[ "${ARCH}" == "arm64" ]]; then
+  ARCH="aarch64"
+fi
+RUST_TRIPLE="${ARCH}-apple-darwin"
+ZIG_TARGET="${ARCH}-macos"
+
+"${ROOT_DIR}/scripts/build-libghostty-vt.sh" "${ZIG_TARGET}" "${RUST_TRIPLE}"
+
+echo "Building dorat release binary (${RUST_TRIPLE})..."
+(
+  cd "${ROOT_DIR}"
+  CARGO_TARGET_DIR="${TARGET_DIR}" \
+  DORAT_GHOSTTY_VT_LIB_DIR="${TARGET_DIR}/ghostty-vt/${RUST_TRIPLE}" \
+    cargo build --release -p dorat
+)
+
+BIN_PATH="${TARGET_DIR}/release/dorat"
+BIN_SIZE_BYTES="$(stat -f%z "${BIN_PATH}")"
+BIN_SIZE_MB="$(awk "BEGIN {printf \"%.2f\", ${BIN_SIZE_BYTES} / 1048576}")"
+echo "Release binary: ${BIN_PATH} (${BIN_SIZE_MB} MB)"
+otool -L "${BIN_PATH}"
+
+rm -rf "${APP_BUNDLE}"
+mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
+cp "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/dorat"
+chmod +x "${APP_BUNDLE}/Contents/MacOS/dorat"
+
+cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>dorat</string>
+  <key>CFBundleDisplayName</key>
+  <string>dorat</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.dorat.terminal</string>
+  <key>CFBundleVersion</key>
+  <string>${VERSION}</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${VERSION}</string>
+  <key>CFBundleExecutable</key>
+  <string>dorat</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>
+EOF
+
+SIGN_IDENTITY="${DORAT_CODESIGN_IDENTITY:--}"
+codesign --force --deep --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"
+echo "Packaged ${APP_BUNDLE} successfully (signed with: ${SIGN_IDENTITY})."

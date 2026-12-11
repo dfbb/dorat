@@ -40,11 +40,11 @@ pub fn attach_parent_console_if_cli() {
 pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
     #[cfg(target_os = "macos")]
     {
-        return macos::run_gui(opts);
+        macos::run_gui(opts)
     }
     #[cfg(target_os = "windows")]
     {
-        return windows::run_gui(opts);
+        windows::run_gui(opts)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {

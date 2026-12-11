@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  web-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test web/test/*.test.mjs
+
+  macos:
+    strategy:
+      matrix:
+        include:
+          - runner: macos-15
+            zig_target: aarch64-macos
+            rust_triple: aarch64-apple-darwin
+          - runner: macos-15-intel
+            zig_target: x86_64-macos
+            rust_triple: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Build libghostty-vt vt-1.1.0
+        run: ./scripts/build-libghostty-vt.sh ${{ matrix.zig_target }} ${{ matrix.rust_triple }}
+      - name: Clippy & Test Workspace
+        env:
+          DORAT_GHOSTTY_VT_LIB_DIR: ${{ github.workspace }}/target-macos/ghostty-vt/${{ matrix.rust_triple }}
+        run: |
+          cargo clippy --workspace --tests -- -D warnings
+          cargo test --workspace
+      - name: Package macOS App Bundle
+        run: ./scripts/package-macos.sh
+
+  windows:
+    strategy:
+      matrix:
+        include:
+          - runner: windows-2022
+            arch: x64
+            rust_triple: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            arch: arm64
+            rust_triple: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_triple }}
+          components: clippy
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Build, Test & Package Windows Release (with _internal ConPTY)
+        shell: pwsh
+        run: |
+          ./scripts/package-windows.ps1 -Arch ${{ matrix.arch }}
+          $env:DORAT_GHOSTTY_VT_LIB_DIR = "${{ github.workspace }}\target\ghostty-vt\${{ matrix.rust_triple }}"
+          cargo clippy --workspace --tests -- -D warnings
+          cargo test --workspace

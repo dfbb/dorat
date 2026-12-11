@@ -118,10 +118,10 @@ pub fn format_vt_replay(
 
     strip_disallowed_private_modes(&mut bytes);
 
-    if append_continuation {
-        if let Ok(cont) = term.continuation_bytes() {
-            bytes.extend_from_slice(&cont);
-        }
+    if append_continuation
+        && let Ok(cont) = term.continuation_bytes()
+    {
+        bytes.extend_from_slice(&cont);
     }
 
     Ok(bytes)

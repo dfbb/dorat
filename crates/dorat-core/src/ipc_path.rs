@@ -2,10 +2,10 @@ use std::path::{Path, PathBuf};
 
 /// Returns config directory, honoring `DORAT_CONFIG_DIR` override.
 pub fn config_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("DORAT_CONFIG_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
-        }
+    if let Ok(dir) = std::env::var("DORAT_CONFIG_DIR")
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir);
     }
     #[cfg(target_os = "windows")]
     {
@@ -16,10 +16,10 @@ pub fn config_dir() -> PathBuf {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-            if !xdg.trim().is_empty() {
-                return PathBuf::from(xdg).join("dorat");
-            }
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg).join("dorat");
         }
         if let Ok(home) = std::env::var("HOME") {
             return PathBuf::from(home).join(".config").join("dorat");
@@ -30,10 +30,10 @@ pub fn config_dir() -> PathBuf {
 
 /// Returns state/runtime directory, honoring `DORAT_STATE_DIR` override.
 pub fn state_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("DORAT_STATE_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
-        }
+    if let Ok(dir) = std::env::var("DORAT_STATE_DIR")
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir);
     }
     #[cfg(target_os = "windows")]
     {
@@ -44,10 +44,10 @@ pub fn state_dir() -> PathBuf {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
-            if !xdg.trim().is_empty() {
-                return PathBuf::from(xdg).join("dorat");
-            }
+        if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg).join("dorat");
         }
         if let Ok(home) = std::env::var("HOME") {
             return PathBuf::from(home)

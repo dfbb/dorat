@@ -1,5 +1,6 @@
 /target
 /target-macos
+/dist
 /3rd/
 /.agy-memory/
 /.worktrees/

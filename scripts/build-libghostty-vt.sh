@@ -7,6 +7,9 @@ TAG="vt-1.1.0"
 EXPECTED_COMMIT="58deb5fb92503433c9da25047f9e7932b0ef1a2c"
 
 HOST_ARCH="$(uname -m)"
+if [[ "${HOST_ARCH}" == "arm64" ]]; then
+  HOST_ARCH="aarch64"
+fi
 HOST_OS="$(uname -s)"
 case "${HOST_OS}" in
   Darwin)

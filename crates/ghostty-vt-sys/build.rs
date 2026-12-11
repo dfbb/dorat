@@ -77,10 +77,7 @@ fn find_lib_dir(workspace_root: &std::path::Path, target: &str) -> Option<PathBu
         "libghostty-vt.a"
     };
 
-    for dir in candidates {
-        if dir.join(expected_lib).exists() || dir.join("libghostty-vt.dylib").exists() {
-            return Some(dir);
-        }
-    }
-    None
+    candidates
+        .into_iter()
+        .find(|dir| dir.join(expected_lib).exists() || dir.join("libghostty-vt.dylib").exists())
 }
