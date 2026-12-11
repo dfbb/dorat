@@ -1,0 +1,1033 @@
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use dorat_core::protocol::{
+    ClientControl, ClientKind, DEFAULT_REMOTE_PORT, MAX_FRAME_LEN, PROTOCOL_VERSION,
+    ProtocolError, ResizeReason, ServerControl, SnapshotPhase, TabGridSize, WireFrame,
+    decode_frame, encode_frame, read_ipc_frame, write_ipc_frame,
+};
+use dorat_core::ring::{RingOverflow, SeqEventRing, SeqPayload};
+use dorat_core::security::{
+    AuthGuard, AuthResult, MAX_SESSIONS, MIN_REMOTE_PASSWORD_LEN, SESSION_COOKIE_NAME,
+    SESSION_TTL, SecurityError, TrustedProxy, extract_session_cookie, format_clear_session_cookie,
+    format_session_cookie, is_loopback_host, normalize_remote_host, validate_remote_bind_addr,
+};
+use dorat_core::workspace::{TabExitState, TabMeta, Workspace};
+use ipnet::IpNet;
+use tokio::io::AsyncWriteExt;
+
+#[tokio::test]
+async fn test_wire_frame_exact_binary_layout_and_seq_ring_overflow() {
+    assert_eq!(PROTOCOL_VERSION, 1);
+    assert_eq!(MAX_FRAME_LEN, 16 * 1024 * 1024);
+    assert_eq!(DEFAULT_REMOTE_PORT, 31577);
+
+    // 1. Tag 0x01: ControlJson -> [0x01][utf8_json_bytes...]
+    let f1 = WireFrame::ControlJson(r#"{"type":"ping","nonce":7}"#.to_string());
+    let b1 = encode_frame(&f1);
+    assert_eq!(b1[0], 0x01);
+    assert_eq!(&b1[1..], br#"{"type":"ping","nonce":7}"#);
+    assert_eq!(decode_frame(&b1).unwrap(), f1);
+
+    // 2. Tag 0x02: PtyInput -> [0x02][tab_id: u16 LE + utf8][raw_bytes...]
+    let f2 = WireFrame::PtyInput {
+        tab_id: "t1".to_string(),
+        data: Bytes::from_static(b"ls\r"),
+    };
+    let b2 = encode_frame(&f2);
+    let mut expected_b2 = vec![0x02];
+    expected_b2.extend_from_slice(&2u16.to_le_bytes());
+    expected_b2.extend_from_slice(b"t1");
+    expected_b2.extend_from_slice(b"ls\r");
+    assert_eq!(b2.as_ref(), expected_b2.as_slice());
+    assert_eq!(decode_frame(&b2).unwrap(), f2);
+
+    // 3. Tag 0x03: PtyOutput -> [0x03][tab_id: str][seq: u64 LE][raw_bytes...]
+    let f3 = WireFrame::PtyOutput {
+        tab_id: "tab-a".to_string(),
+        seq: 0x0102_0304_0506_0708,
+        data: Bytes::from_static(b"\x1b[32mhi\x1b[0m"),
+    };
+    let b3 = encode_frame(&f3);
+    let mut expected_b3 = vec![0x03];
+    expected_b3.extend_from_slice(&5u16.to_le_bytes());
+    expected_b3.extend_from_slice(b"tab-a");
+    expected_b3.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+    expected_b3.extend_from_slice(b"\x1b[32mhi\x1b[0m");
+    assert_eq!(b3.as_ref(), expected_b3.as_slice());
+    assert_eq!(decode_frame(&b3).unwrap(), f3);
+
+    // 4. Tag 0x04: PtyResizeEvent -> [0x04][tab_id: str][seq: u64 LE][cols: u16 LE][rows: u16 LE][cell_w_px: u32 LE][cell_h_px: u32 LE]
+    let f4 = WireFrame::PtyResizeEvent {
+        tab_id: "tab-a".to_string(),
+        seq: 42,
+        cols: 120,
+        rows: 40,
+        cell_w_px: 16,
+        cell_h_px: 32,
+    };
+    let b4 = encode_frame(&f4);
+    let mut expected_b4 = vec![0x04];
+    expected_b4.extend_from_slice(&5u16.to_le_bytes());
+    expected_b4.extend_from_slice(b"tab-a");
+    expected_b4.extend_from_slice(&42u64.to_le_bytes());
+    expected_b4.extend_from_slice(&120u16.to_le_bytes());
+    expected_b4.extend_from_slice(&40u16.to_le_bytes());
+    expected_b4.extend_from_slice(&16u32.to_le_bytes());
+    expected_b4.extend_from_slice(&32u32.to_le_bytes());
+    assert_eq!(b4.as_ref(), expected_b4.as_slice());
+    assert_eq!(decode_frame(&b4).unwrap(), f4);
+    // Trailing bytes on fixed-size PtyResizeEvent must be rejected
+    let mut bad_b4 = expected_b4.clone();
+    bad_b4.push(0x99);
+    assert!(matches!(
+        decode_frame(&bad_b4),
+        Err(ProtocolError::TrailingBytes(1))
+    ));
+
+    // 5. Tag 0x05: SnapshotChunk -> [0x05][tab_id: str][sync_id: u64 LE][snapshot_seq: u64 LE][phase: u8][raw_bytes...]
+    for (phase, phase_byte) in [
+        (SnapshotPhase::Ready, 0u8),
+        (SnapshotPhase::HistoryRecord, 1u8),
+        (SnapshotPhase::Finish, 2u8),
+    ] {
+        let f5 = WireFrame::SnapshotChunk {
+            tab_id: "t9".to_string(),
+            sync_id: 99,
+            snapshot_seq: 1000,
+            phase,
+            data: Bytes::from_static(b"snap"),
+        };
+        let b5 = encode_frame(&f5);
+        let mut expected_b5 = vec![0x05];
+        expected_b5.extend_from_slice(&2u16.to_le_bytes());
+        expected_b5.extend_from_slice(b"t9");
+        expected_b5.extend_from_slice(&99u64.to_le_bytes());
+        expected_b5.extend_from_slice(&1000u64.to_le_bytes());
+        expected_b5.push(phase_byte);
+        expected_b5.extend_from_slice(b"snap");
+        assert_eq!(b5.as_ref(), expected_b5.as_slice());
+        assert_eq!(decode_frame(&b5).unwrap(), f5);
+    }
+
+    // Invalid phase byte rejected
+    let mut bad_phase = vec![0x05];
+    bad_phase.extend_from_slice(&1u16.to_le_bytes());
+    bad_phase.extend_from_slice(b"t");
+    bad_phase.extend_from_slice(&1u64.to_le_bytes());
+    bad_phase.extend_from_slice(&2u64.to_le_bytes());
+    bad_phase.push(3u8);
+    assert!(matches!(
+        decode_frame(&bad_phase),
+        Err(ProtocolError::InvalidSnapshotPhase(3))
+    ));
+
+    // 6. Tag 0x06: FormatterSync -> [0x06][tab_id: str][sync_id: u64 LE][seq: u64 LE][cols: u16 LE][rows: u16 LE][raw_bytes...]
+    let f6 = WireFrame::FormatterSync {
+        tab_id: "web1".to_string(),
+        sync_id: 7,
+        seq: 88,
+        cols: 80,
+        rows: 25,
+        data: Bytes::from_static(b"\x1b[2Jhello"),
+    };
+    let b6 = encode_frame(&f6);
+    let mut expected_b6 = vec![0x06];
+    expected_b6.extend_from_slice(&4u16.to_le_bytes());
+    expected_b6.extend_from_slice(b"web1");
+    expected_b6.extend_from_slice(&7u64.to_le_bytes());
+    expected_b6.extend_from_slice(&88u64.to_le_bytes());
+    expected_b6.extend_from_slice(&80u16.to_le_bytes());
+    expected_b6.extend_from_slice(&25u16.to_le_bytes());
+    expected_b6.extend_from_slice(b"\x1b[2Jhello");
+    assert_eq!(b6.as_ref(), expected_b6.as_slice());
+    assert_eq!(decode_frame(&b6).unwrap(), f6);
+
+    // Error cases on decode_frame
+    assert!(matches!(decode_frame(&[]), Err(ProtocolError::EmptyFrame)));
+    assert!(matches!(
+        decode_frame(&[0x7f]),
+        Err(ProtocolError::UnknownTag(0x7f))
+    ));
+    assert!(matches!(
+        decode_frame(&[0x03, 0x05, 0x00, b'a']),
+        Err(ProtocolError::Truncated { .. })
+    ));
+
+    // Async IPC framing: u32 LE length prefix + roundtrip + MAX_FRAME_LEN rejection
+    let (mut client, mut server) = tokio::io::duplex(4096);
+    write_ipc_frame(&mut client, &f3).await.unwrap();
+    write_ipc_frame(&mut client, &f4).await.unwrap();
+    client.shutdown().await.unwrap();
+
+    assert_eq!(read_ipc_frame(&mut server).await.unwrap(), Some(f3.clone()));
+    assert_eq!(read_ipc_frame(&mut server).await.unwrap(), Some(f4.clone()));
+    assert_eq!(read_ipc_frame(&mut server).await.unwrap(), None);
+
+    // Verify raw wire prefix is exact u32 LE length
+    let mut raw_buf = Vec::new();
+    write_ipc_frame(&mut raw_buf, &f2).await.unwrap();
+    let expected_len = (b2.len() as u32).to_le_bytes();
+    assert_eq!(&raw_buf[..4], &expected_len);
+    assert_eq!(&raw_buf[4..], b2.as_ref());
+
+    // Reject oversized IPC frame IMMEDIATELY from header (without reading body)
+    let oversized_len = ((MAX_FRAME_LEN + 1) as u32).to_le_bytes();
+    let mut cursor = std::io::Cursor::new(oversized_len.to_vec());
+    assert!(matches!(
+        read_ipc_frame(&mut cursor).await,
+        Err(ProtocolError::FrameTooLarge { len }) if len == MAX_FRAME_LEN + 1
+    ));
+
+    // Reject oversized write_ipc_frame
+    let huge = WireFrame::PtyOutput {
+        tab_id: "t".to_string(),
+        seq: 1,
+        data: Bytes::from(vec![0u8; MAX_FRAME_LEN]),
+    };
+    let mut sink = Vec::new();
+    assert!(matches!(
+        write_ipc_frame(&mut sink, &huge).await,
+        Err(ProtocolError::FrameTooLarge { .. })
+    ));
+    assert!(matches!(
+        decode_frame(&encode_frame(&huge)),
+        Err(ProtocolError::FrameTooLarge { .. })
+    ));
+
+    // Reject 0-length IPC frame, partial length header EOF, truncated body EOF, invalid UTF-8
+    let mut zero_len = std::io::Cursor::new(0u32.to_le_bytes().to_vec());
+    assert!(matches!(
+        read_ipc_frame(&mut zero_len).await,
+        Err(ProtocolError::EmptyFrame)
+    ));
+    let mut partial_hdr = std::io::Cursor::new(vec![1u8, 0]);
+    assert!(matches!(
+        read_ipc_frame(&mut partial_hdr).await,
+        Err(ProtocolError::UnexpectedEof)
+    ));
+    let mut truncated_body = std::io::Cursor::new(vec![10, 0, 0, 0, 0x01, b'{']);
+    assert!(matches!(
+        read_ipc_frame(&mut truncated_body).await,
+        Err(ProtocolError::UnexpectedEof)
+    ));
+    assert!(matches!(
+        decode_frame(&[0x01, 0xff, 0xfe]),
+        Err(ProtocolError::InvalidUtf8(_))
+    ));
+    assert!(matches!(
+        decode_frame(&[0x02, 0x02, 0x00, 0xff, 0xfe]),
+        Err(ProtocolError::InvalidUtf8(_))
+    ));
+    // Empty Finish snapshot chunk round-trips cleanly
+    let finish_frame = WireFrame::SnapshotChunk {
+        tab_id: "t1".to_string(),
+        sync_id: 5,
+        snapshot_seq: 12,
+        phase: SnapshotPhase::Finish,
+        data: Bytes::new(),
+    };
+    assert_eq!(decode_frame(&encode_frame(&finish_frame)).unwrap(), finish_frame);
+
+    // SeqEventRing monotonic seq, ordered output+resize, and byte-capped eviction
+    let mut ring = SeqEventRing::new(32);
+    assert_eq!(ring.current_seq(), 0);
+    assert_eq!(ring.events_since(0).unwrap(), vec![]);
+
+    let s1 = ring.push_output(Bytes::from_static(b"0123456789")); // 10B, seq 1
+    let s2 = ring.push_resize(100, 30, 8, 16); // 12B, seq 2 (total 22B)
+    let s3 = ring.push_output(Bytes::from_static(b"abcdefghij")); // 10B, seq 3 (total 32B)
+    assert_eq!((s1, s2, s3), (1, 2, 3));
+    assert_eq!(ring.current_seq(), 3);
+
+    let all = ring.events_since(0).unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].seq, 1);
+    assert_eq!(all[0].payload, SeqPayload::Output(Bytes::from_static(b"0123456789")));
+    assert_eq!(all[1].seq, 2);
+    assert_eq!(
+        all[1].payload,
+        SeqPayload::Resize {
+            cols: 100,
+            rows: 30,
+            cell_w_px: 8,
+            cell_h_px: 16,
+        }
+    );
+    assert_eq!(all[2].seq, 3);
+    assert_eq!(ring.events_since(3).unwrap(), vec![]);
+
+    // Push 10B more -> total would be 42B > 32B, so seq 1 (10B) is evicted, leaving seq 2 + seq 3 + seq 4 (32B)
+    let s4 = ring.push_output(Bytes::from_static(b"KLMNOPQRST"));
+    assert_eq!(s4, 4);
+    assert_eq!(
+        ring.events_since(0),
+        Err(RingOverflow {
+            requested_after: 0,
+            oldest_available: 2,
+        })
+    );
+    let from_1 = ring.events_since(1).unwrap();
+    assert_eq!(from_1.len(), 3);
+    assert_eq!(from_1[0].seq, 2);
+    assert_eq!(from_1[2].seq, 4);
+
+    let from_2 = ring.events_since(2).unwrap();
+    assert_eq!(from_2.len(), 2);
+    assert_eq!(from_2[0].seq, 3);
+    assert_eq!(from_2[1].seq, 4);
+
+    // Asking for future seq returns overflow
+    assert_eq!(
+        ring.events_since(99),
+        Err(RingOverflow {
+            requested_after: 99,
+            oldest_available: 2,
+        })
+    );
+
+    // Single chunk larger than max_bytes clears ring and advances seq
+    let s5 = ring.push_output(Bytes::from(vec![b'x'; 64]));
+    assert_eq!(s5, 5);
+    assert_eq!(ring.events_since(5).unwrap(), vec![]);
+    assert!(ring.events_since(4).is_err());
+}
+
+#[test]
+fn test_spoofed_proxy_headers_ignored_from_untrusted_peer() {
+    let valid_pw = "super-secret-password-1234";
+    assert!(valid_pw.len() >= MIN_REMOTE_PASSWORD_LEN);
+
+    let untrusted_peer = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55));
+    let loopback_v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let loopback_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let loopback_mapped = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+    let trusted_proxy_ip = IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40));
+    let cidr: IpNet = "10.20.0.0/16".parse().unwrap();
+
+    // 1. TrustedProxy::parse validation
+    assert_eq!(TrustedProxy::parse("none").unwrap(), TrustedProxy::None);
+    assert_eq!(
+        TrustedProxy::parse("Cloudflare").unwrap(),
+        TrustedProxy::Cloudflare
+    );
+    assert_eq!(TrustedProxy::parse("xff:1").unwrap(), TrustedProxy::Xff(1));
+    assert_eq!(TrustedProxy::parse("XFF:2").unwrap(), TrustedProxy::Xff(2));
+    assert!(TrustedProxy::parse("xff:0").is_err());
+    assert!(TrustedProxy::parse("xff:abc").is_err());
+    assert!(TrustedProxy::parse("bogus").is_err());
+
+    // 2. Cloudflare mode: untrusted peer forging CF-Connecting-IP / XFF / XFP is IGNORED
+    let cf_guard = AuthGuard::new(valid_pw, TrustedProxy::Cloudflare, vec![cidr]);
+    assert!(!cf_guard.is_trusted_proxy_peer(untrusted_peer));
+    assert!(cf_guard.is_trusted_proxy_peer(loopback_v4));
+    assert!(cf_guard.is_trusted_proxy_peer(loopback_v6));
+    assert!(cf_guard.is_trusted_proxy_peer(loopback_mapped));
+    assert!(cf_guard.is_trusted_proxy_peer(trusted_proxy_ip));
+
+    assert_eq!(
+        cf_guard.extract_client_ip(
+            untrusted_peer,
+            Some("198.51.100.1"),
+            Some("198.51.100.2")
+        ),
+        untrusted_peer
+    );
+    assert!(!cf_guard.is_https_request(false, untrusted_peer, Some("https")));
+
+    // Trusted peer (loopback or CIDR) honors CF-Connecting-IP & X-Forwarded-Proto
+    assert_eq!(
+        cf_guard.extract_client_ip(
+            loopback_v4,
+            Some("198.51.100.77"),
+            Some("1.2.3.4, 5.6.7.8")
+        ),
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))
+    );
+    assert!(cf_guard.is_https_request(false, loopback_v4, Some("https")));
+    assert!(cf_guard.is_https_request(false, trusted_proxy_ip, Some("HTTPS")));
+
+    // 3. Xff(1) mode: strips right trusted hop (peer), ignores left forged XFF entry
+    let xff1_guard = AuthGuard::new(valid_pw, TrustedProxy::Xff(1), vec![cidr]);
+    assert_eq!(
+        xff1_guard.extract_client_ip(untrusted_peer, None, Some("1.2.3.4, 198.51.100.9")),
+        untrusted_peer
+    );
+    assert_eq!(
+        xff1_guard.extract_client_ip(loopback_v4, None, Some("1.2.3.4, 198.51.100.9")),
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))
+    );
+    assert_eq!(
+        xff1_guard.extract_client_ip(trusted_proxy_ip, None, Some("198.51.100.9")),
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))
+    );
+    // Left-side spoofed proto under Xff(1): "https, http" -> proxy saw http
+    assert!(!xff1_guard.is_https_request(false, loopback_v4, Some("https, http")));
+
+    // Xff(2) mode: strips 2 trusted hops from right (peer + rightmost XFF entry)
+    let xff2_guard = AuthGuard::new(valid_pw, TrustedProxy::Xff(2), vec![]);
+    assert_eq!(
+        xff2_guard.extract_client_ip(
+            loopback_v4,
+            None,
+            Some("1.2.3.4, 198.51.100.9, 10.0.0.2")
+        ),
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))
+    );
+
+    // 4. TrustedProxy::None: ignores ALL proxy headers even from loopback
+    let none_guard = AuthGuard::new(valid_pw, TrustedProxy::None, vec![cidr]);
+    assert_eq!(
+        none_guard.extract_client_ip(
+            loopback_v4,
+            Some("198.51.100.77"),
+            Some("198.51.100.88")
+        ),
+        loopback_v4
+    );
+    assert!(!none_guard.is_https_request(false, loopback_v4, Some("https")));
+    assert!(none_guard.is_https_request(true, untrusted_peer, None));
+
+    // 5. Per-IP sliding window (5 failures / 60s) — attacker cannot bypass by spoofing headers
+    let t0 = Instant::now();
+    for i in 0..5 {
+        let ip = xff1_guard.extract_client_ip(
+            untrusted_peer,
+            Some(&format!("198.51.100.{}", i + 1)),
+            Some(&format!("198.51.100.{}", i + 10)),
+        );
+        assert_eq!(ip, untrusted_peer);
+        assert_eq!(
+            xff1_guard.verify_password_at(ip, "wrong-password-1234", t0 + Duration::from_secs(i)),
+            AuthResult::InvalidPassword
+        );
+    }
+    // 6th attempt from same peer is rate-limited even with correct password
+    match xff1_guard.verify_password_at(untrusted_peer, valid_pw, t0 + Duration::from_secs(10)) {
+        AuthResult::RateLimited { retry_after_secs } => {
+            assert!((49..=60).contains(&retry_after_secs));
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+    // After 60s window expires, valid password succeeds
+    assert_eq!(
+        xff1_guard.verify_password_at(untrusted_peer, valid_pw, t0 + Duration::from_secs(61)),
+        AuthResult::Allowed
+    );
+
+    // 6. Global backoff (20 failures / 60s across distinct IPs)
+    let global_guard = AuthGuard::new(valid_pw, TrustedProxy::None, vec![]);
+    let tg = Instant::now();
+    for ip_octet in 1u8..=5u8 {
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, ip_octet));
+        for _ in 0..4 {
+            assert_eq!(
+                global_guard.verify_password_at(ip, "bad-password-value", tg),
+                AuthResult::InvalidPassword
+            );
+        }
+    }
+    // 6th brand-new IP is blocked by global backoff (20 failures reached)
+    let fresh_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99));
+    assert!(matches!(
+        global_guard.verify_password_at(fresh_ip, valid_pw, tg + Duration::from_secs(5)),
+        AuthResult::RateLimited { retry_after_secs } if retry_after_secs >= 55
+    ));
+    // After 60s, fresh IP can authenticate
+    assert_eq!(
+        global_guard.verify_password_at(fresh_ip, valid_pw, tg + Duration::from_secs(60)),
+        AuthResult::Allowed
+    );
+}
+
+#[test]
+fn test_strict_origin_rejects_missing_and_cross_origin_and_remote_url_policy() {
+    let valid_pw = "another-strong-secret-99";
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let untrusted = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+
+    let xff1 = AuthGuard::new(valid_pw, TrustedProxy::Xff(1), vec![]);
+    let none = AuthGuard::new(valid_pw, TrustedProxy::None, vec![]);
+
+    // Missing / empty / null Origin MUST be rejected
+    assert!(!none.validate_origin(None, Some("127.0.0.1:31577"), None, None, false, loopback));
+    assert!(!none.validate_origin(Some(""), Some("127.0.0.1:31577"), None, None, false, loopback));
+    assert!(!none.validate_origin(Some("   "), Some("127.0.0.1:31577"), None, None, false, loopback));
+    assert!(!none.validate_origin(Some("null"), Some("127.0.0.1:31577"), None, None, false, loopback));
+
+    // Same-origin direct loopback HTTP succeeds
+    assert!(none.validate_origin(
+        Some("http://127.0.0.1:31577"),
+        Some("127.0.0.1:31577"),
+        None,
+        None,
+        false,
+        loopback
+    ));
+    // Default port normalization on HTTP (80) and HTTPS (443)
+    assert!(none.validate_origin(
+        Some("http://localhost:80"),
+        Some("localhost"),
+        None,
+        None,
+        false,
+        loopback
+    ));
+    assert!(none.validate_origin(
+        Some("http://[::1]:31577"),
+        Some("[::1]:31577"),
+        None,
+        None,
+        false,
+        loopback
+    ));
+
+    // Trusted proxy HTTPS + X-Forwarded-Host + default port 443 normalization
+    assert!(xff1.validate_origin(
+        Some("https://term.example.com"),
+        Some("127.0.0.1:31577"),
+        Some("term.example.com"),
+        Some("https"),
+        false,
+        loopback
+    ));
+    assert!(xff1.validate_origin(
+        Some("https://term.example.com:443"),
+        Some("127.0.0.1:31577"),
+        Some("term.example.com"),
+        Some("https"),
+        false,
+        loopback
+    ));
+    // Scheme mismatch (http vs https) rejected
+    assert!(!xff1.validate_origin(
+        Some("http://term.example.com"),
+        Some("127.0.0.1:31577"),
+        Some("term.example.com"),
+        Some("https"),
+        false,
+        loopback
+    ));
+    // Cross-origin rejected
+    assert!(!xff1.validate_origin(
+        Some("https://evil.example.com"),
+        Some("127.0.0.1:31577"),
+        Some("term.example.com"),
+        Some("https"),
+        false,
+        loopback
+    ));
+    // Untrusted peer forging X-Forwarded-Host & X-Forwarded-Proto cannot spoof Origin match
+    assert!(!xff1.validate_origin(
+        Some("https://evil.example.com"),
+        Some("127.0.0.1:31577"),
+        Some("evil.example.com"),
+        Some("https"),
+        false,
+        untrusted
+    ));
+    // Under TrustedProxy::None, X-Forwarded-Host/Proto are ignored even from loopback
+    assert!(!none.validate_origin(
+        Some("https://term.example.com"),
+        Some("127.0.0.1:31577"),
+        Some("term.example.com"),
+        Some("https"),
+        false,
+        loopback
+    ));
+    // Path / userinfo inside Origin rejected
+    assert!(!none.validate_origin(
+        Some("http://127.0.0.1:31577/login"),
+        Some("127.0.0.1:31577"),
+        None,
+        None,
+        false,
+        loopback
+    ));
+    assert!(!none.validate_origin(
+        Some("http://user@127.0.0.1:31577"),
+        Some("127.0.0.1:31577"),
+        None,
+        None,
+        false,
+        loopback
+    ));
+
+    // Remote URL normalization policy
+    // 1. Explicit https://term.example.com keeps 443 and does NOT append :31577
+    let u1 = normalize_remote_host("https://term.example.com", false).unwrap();
+    assert_eq!(u1.http_base, "https://term.example.com");
+    assert_eq!(u1.ws_url, "wss://term.example.com/ws");
+    assert!(!u1.is_loopback);
+    assert!(u1.is_tls);
+
+    // Explicit https://term.example.com:443 normalizes cleanly
+    let u1b = normalize_remote_host("https://term.example.com:443/", false).unwrap();
+    assert_eq!(u1b.http_base, "https://term.example.com");
+    assert_eq!(u1b.ws_url, "wss://term.example.com/ws");
+
+    // 2. Bare non-loopback host appends https://...:31577
+    let u2 = normalize_remote_host("term.example.com", false).unwrap();
+    assert_eq!(u2.http_base, "https://term.example.com:31577");
+    assert_eq!(u2.ws_url, "wss://term.example.com:31577/ws");
+    assert!(!u2.is_loopback);
+    assert!(u2.is_tls);
+
+    // Bare non-loopback with custom port keeps custom port under https
+    let u2b = normalize_remote_host("term.example.com:8443", false).unwrap();
+    assert_eq!(u2b.http_base, "https://term.example.com:8443");
+    assert_eq!(u2b.ws_url, "wss://term.example.com:8443/ws");
+    assert!(u2b.is_tls);
+
+    // 3. Non-loopback plaintext http:// refused unless allow_insecure_http = true
+    assert!(matches!(
+        normalize_remote_host("http://term.example.com", false),
+        Err(SecurityError::InsecureNonLoopbackHttp { .. })
+    ));
+    assert!(matches!(
+        normalize_remote_host("ws://term.example.com:31577", false),
+        Err(SecurityError::InsecureNonLoopbackHttp { .. })
+    ));
+    let u3 = normalize_remote_host("http://term.example.com", true).unwrap();
+    assert_eq!(u3.http_base, "http://term.example.com");
+    assert_eq!(u3.ws_url, "ws://term.example.com/ws");
+    assert!(!u3.is_loopback);
+    assert!(!u3.is_tls);
+
+    // 4. Loopback hosts (127.0.0.1, localhost, [::1]) allow plaintext HTTP even when allow_insecure_http = false
+    let u4 = normalize_remote_host("127.0.0.1:31577", false).unwrap();
+    assert_eq!(u4.http_base, "http://127.0.0.1:31577");
+    assert_eq!(u4.ws_url, "ws://127.0.0.1:31577/ws");
+    assert!(u4.is_loopback);
+    assert!(!u4.is_tls);
+
+    let u5 = normalize_remote_host("localhost", false).unwrap();
+    assert_eq!(u5.http_base, "http://localhost:31577");
+    assert_eq!(u5.ws_url, "ws://localhost:31577/ws");
+    assert!(u5.is_loopback);
+    assert!(!u5.is_tls);
+
+    let u6 = normalize_remote_host("http://localhost", false).unwrap();
+    assert_eq!(u6.http_base, "http://localhost");
+    assert_eq!(u6.ws_url, "ws://localhost/ws");
+    assert!(u6.is_loopback);
+    assert!(!u6.is_tls);
+
+    let u7 = normalize_remote_host("[::1]", false).unwrap();
+    assert_eq!(u7.http_base, "http://[::1]:31577");
+    assert_eq!(u7.ws_url, "ws://[::1]:31577/ws");
+    assert!(u7.is_loopback);
+    assert!(!u7.is_tls);
+
+    let u8 = normalize_remote_host("http://[::1]:31577", false).unwrap();
+    assert_eq!(u8.http_base, "http://[::1]:31577");
+    assert_eq!(u8.ws_url, "ws://[::1]:31577/ws");
+    assert!(u8.is_loopback);
+    assert!(!u8.is_tls);
+
+    // Loopback host helper
+    assert!(is_loopback_host("127.0.0.1"));
+    assert!(is_loopback_host("localhost"));
+    assert!(is_loopback_host("::1"));
+    assert!(is_loopback_host("[::1]"));
+    assert!(!is_loopback_host("0.0.0.0"));
+    assert!(!is_loopback_host("term.example.com"));
+}
+
+#[test]
+fn test_sessions_eviction_ttl_revocation_and_password_rotation() {
+    assert_eq!(SESSION_TTL, Duration::from_secs(7 * 24 * 3600));
+    assert_eq!(MAX_SESSIONS, 64);
+
+    let guard = AuthGuard::new("initial-strong-password", TrustedProxy::None, vec![]);
+    let t0 = Instant::now();
+
+    // Issue 64 sessions
+    let mut tokens = Vec::new();
+    for i in 0..MAX_SESSIONS {
+        let tok = guard.issue_session_at(t0 + Duration::from_secs(i as u64)).unwrap();
+        // 32 random bytes base64url (no pad) = 43 chars
+        assert_eq!(tok.len(), 43);
+        assert!(tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+        tokens.push(tok);
+    }
+    assert!(guard.validate_session_at(&tokens[0], t0 + Duration::from_secs(100)));
+
+    // Issuing 65th evicts oldest (tokens[0])
+    let tok65 = guard.issue_session_at(t0 + Duration::from_secs(100)).unwrap();
+    assert!(!guard.validate_session_at(&tokens[0], t0 + Duration::from_secs(100)));
+    assert!(guard.validate_session_at(&tokens[1], t0 + Duration::from_secs(100)));
+    assert!(guard.validate_session_at(&tok65, t0 + Duration::from_secs(100)));
+
+    // Single revocation
+    assert!(guard.revoke_session(&tokens[1]));
+    assert!(!guard.revoke_session(&tokens[1]));
+    assert!(!guard.validate_session_at(&tokens[1], t0 + Duration::from_secs(100)));
+
+    // 7-day TTL expiration
+    assert!(guard.validate_session_at(
+        &tok65,
+        t0 + Duration::from_secs(100) + SESSION_TTL - Duration::from_secs(1)
+    ));
+    assert!(!guard.validate_session_at(&tok65, t0 + Duration::from_secs(100) + SESSION_TTL));
+
+    // update_password revokes all existing sessions and switches accepted password
+    let active_tok = guard.issue_session_at(t0).unwrap();
+    assert!(guard.validate_session_at(&active_tok, t0));
+    guard.update_password("rotated-strong-password-99");
+    assert!(!guard.validate_session_at(&active_tok, t0));
+    assert_eq!(
+        guard.verify_password_at(IpAddr::V4(Ipv4Addr::LOCALHOST), "initial-strong-password", t0),
+        AuthResult::InvalidPassword
+    );
+    assert_eq!(
+        guard.verify_password_at(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "rotated-strong-password-99",
+            t0
+        ),
+        AuthResult::Allowed
+    );
+
+    // Weak password (< 12 chars) is rejected by AuthGuard
+    let weak = AuthGuard::new("short123", TrustedProxy::None, vec![]);
+    assert!(!weak.has_valid_password());
+    assert_eq!(
+        weak.verify_password_at(IpAddr::V4(Ipv4Addr::LOCALHOST), "short123", t0),
+        AuthResult::InvalidPassword
+    );
+
+    // Debug impl never leaks password or secrets
+    let dbg = format!("{guard:?}");
+    assert!(!dbg.contains("rotated-strong-password-99"));
+
+    // revoke_all_sessions + cookie formatting/parsing helpers
+    let _c1 = guard.issue_session_at(t0).unwrap();
+    let _c2 = guard.issue_session_at(t0).unwrap();
+    assert_eq!(guard.revoke_all_sessions(), 2);
+
+    let set_cookie_tls = format_session_cookie("tok_abc", true);
+    assert!(set_cookie_tls.contains(&format!("{SESSION_COOKIE_NAME}=tok_abc")));
+    assert!(set_cookie_tls.contains("HttpOnly"));
+    assert!(set_cookie_tls.contains("SameSite=Lax"));
+    assert!(set_cookie_tls.contains("Secure"));
+    let set_cookie_plain = format_session_cookie("tok_abc", false);
+    assert!(!set_cookie_plain.contains("Secure"));
+    let clear_cookie = format_clear_session_cookie(true);
+    assert!(clear_cookie.contains("Max-Age=0"));
+    assert_eq!(
+        extract_session_cookie(&format!("foo=bar; {SESSION_COOKIE_NAME}=tok_abc; baz=1")),
+        Some("tok_abc".to_string())
+    );
+    assert_eq!(extract_session_cookie("foo=bar"), None);
+
+    // AuthGuard::from_config, bind_addr policy, IPv4-mapped IPv6 rate-limit equivalence, and ip:port in XFF
+    let cfg_guard = AuthGuard::from_config(
+        "strong-config-password-123",
+        "xff:1",
+        &["10.0.0.0/8".to_string()],
+    )
+    .unwrap();
+    assert_eq!(
+        cfg_guard.extract_client_ip(
+            IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)),
+            None,
+            Some("1.1.1.1, 198.51.100.9:54321")
+        ),
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))
+    );
+    // IPv4-mapped IPv6 shares the same rate-limit bucket as canonical IPv4
+    let v4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 50));
+    let v4_mapped = IpAddr::V6(Ipv4Addr::new(198, 51, 100, 50).to_ipv6_mapped());
+    for _ in 0..3 {
+        assert_eq!(
+            cfg_guard.verify_password_at(v4, "wrong-password-aaaa", t0),
+            AuthResult::InvalidPassword
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            cfg_guard.verify_password_at(v4_mapped, "wrong-password-bbbb", t0),
+            AuthResult::InvalidPassword
+        );
+    }
+    assert!(matches!(
+        cfg_guard.verify_password_at(v4, "strong-config-password-123", t0),
+        AuthResult::RateLimited { .. }
+    ));
+
+    // Server bind_addr plaintext protection
+    assert!(validate_remote_bind_addr("127.0.0.1", false).is_ok());
+    assert!(validate_remote_bind_addr("::1", false).is_ok());
+    assert!(validate_remote_bind_addr("localhost", false).is_ok());
+    assert!(matches!(
+        validate_remote_bind_addr("0.0.0.0", false),
+        Err(SecurityError::InsecureNonLoopbackHttp { .. })
+    ));
+    assert!(validate_remote_bind_addr("0.0.0.0", true).is_ok());
+
+    // Subpath, wss:///ws normalization, and invalid URL rejection
+    let sub = normalize_remote_host("wss://term.example.com/app/ws", false).unwrap();
+    assert_eq!(sub.http_base, "https://term.example.com/app");
+    assert_eq!(sub.ws_url, "wss://term.example.com/app/ws");
+    assert!(normalize_remote_host("", false).is_err());
+    assert!(normalize_remote_host("ftp://term.example.com", false).is_err());
+    assert!(normalize_remote_host("term.example.com:0", false).is_err());
+    assert!(normalize_remote_host("https://user@term.example.com", false).is_err());
+    assert!(normalize_remote_host("https://term.example.com?foo=1", false).is_err());
+}
+
+#[test]
+fn test_control_json_roundtrip_and_authorization_helpers() {
+    // ClientKind / ResizeReason authorization
+    assert!(ResizeReason::WebInitialAttach.is_allowed_for(ClientKind::Web));
+    assert!(ResizeReason::ManualFit.is_allowed_for(ClientKind::Web));
+    assert!(!ResizeReason::DesktopFocus.is_allowed_for(ClientKind::Web));
+    assert!(!ResizeReason::DesktopTabSwitch.is_allowed_for(ClientKind::Web));
+    assert!(!ResizeReason::DesktopResize.is_allowed_for(ClientKind::Web));
+    assert!(ResizeReason::DesktopFocus.is_allowed_for(ClientKind::LocalDesktop));
+    assert!(ResizeReason::ManualFit.is_allowed_for(ClientKind::RemoteDesktop));
+
+    // UpdateWorkspace double-option semantics: absent vs null vs string
+    let absent: ClientControl =
+        serde_json::from_str(r#"{"type":"update_workspace","workspace_id":"ws-1","color":"blue"}"#)
+            .unwrap();
+    assert_eq!(
+        absent,
+        ClientControl::UpdateWorkspace {
+            workspace_id: "ws-1".to_string(),
+            name: None,
+            color: Some("blue".to_string()),
+            icon: None,
+        }
+    );
+    let explicit_null: ClientControl =
+        serde_json::from_str(r#"{"type":"update_workspace","workspace_id":"ws-1","name":null}"#)
+            .unwrap();
+    assert_eq!(
+        explicit_null,
+        ClientControl::UpdateWorkspace {
+            workspace_id: "ws-1".to_string(),
+            name: Some(None),
+            color: None,
+            icon: None,
+        }
+    );
+    let named: ClientControl =
+        serde_json::from_str(r#"{"type":"update_workspace","workspace_id":"ws-1","name":"Work"}"#)
+            .unwrap();
+    assert_eq!(
+        named,
+        ClientControl::UpdateWorkspace {
+            workspace_id: "ws-1".to_string(),
+            name: Some(Some("Work".to_string())),
+            color: None,
+            icon: None,
+        }
+    );
+
+    // Round-trip all ClientControl variants
+    let client_msgs = vec![
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some("vt-1.1.0-aarch64-apple-darwin-nokitty".to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+        },
+        ClientControl::ListState,
+        ClientControl::CreateWorkspace {
+            name: Some("Agents".to_string()),
+            color: "#89b4fa".to_string(),
+            icon: "terminal".to_string(),
+            cwd: Some("/tmp".to_string()),
+            cols: Some(120),
+            rows: Some(40),
+            cell_w_px: Some(16),
+            cell_h_px: Some(32),
+        },
+        ClientControl::UpdateWorkspace {
+            workspace_id: "ws-1".to_string(),
+            name: Some(None),
+            color: None,
+            icon: Some("code".to_string()),
+        },
+        ClientControl::DeleteWorkspace {
+            workspace_id: "ws-1".to_string(),
+        },
+        ClientControl::CreateTab {
+            workspace_id: "ws-1".to_string(),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+        ClientControl::CloseTab {
+            tab_id: "tab-1".to_string(),
+        },
+        ClientControl::RenameTab {
+            tab_id: "tab-1".to_string(),
+            custom_title: Some("claude".to_string()),
+        },
+        ClientControl::ReorderTab {
+            workspace_id: "ws-1".to_string(),
+            tab_id: "tab-1".to_string(),
+            new_index: 2,
+        },
+        ClientControl::RestartTab {
+            tab_id: "tab-1".to_string(),
+        },
+        ClientControl::AttachTab {
+            tab_id: "tab-1".to_string(),
+            last_seq: Some(42),
+            prefer_snapshot: true,
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
+            reason: None,
+        },
+        ClientControl::DetachTab {
+            tab_id: "tab-1".to_string(),
+        },
+        ClientControl::ResizeTab {
+            tab_id: "tab-1".to_string(),
+            cols: 120,
+            rows: 36,
+            cell_w_px: 16,
+            cell_h_px: 32,
+            reason: ResizeReason::DesktopResize,
+        },
+        ClientControl::SetFocus {
+            tab_id: Some("tab-1".to_string()),
+            focused: true,
+        },
+        ClientControl::SetAppearance { dark: false },
+        ClientControl::QueryServerStatus,
+        ClientControl::RequestNewLocalWindow,
+        ClientControl::Ping { nonce: 1234 },
+        ClientControl::ShutdownServer,
+    ];
+    for msg in client_msgs {
+        let frame = WireFrame::client_control(&msg).unwrap();
+        let encoded = encode_frame(&frame);
+        let decoded = decode_frame(&encoded).unwrap();
+        let WireFrame::ControlJson(json) = decoded else {
+            panic!("expected ControlJson");
+        };
+        let back: ClientControl = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, msg);
+    }
+
+    // Round-trip all ServerControl variants
+    let mut tab_sizes = BTreeMap::new();
+    tab_sizes.insert(
+        "tab-1".to_string(),
+        TabGridSize {
+            cols: 120,
+            rows: 36,
+            cell_w_px: 16,
+            cell_h_px: 32,
+        },
+    );
+    let server_msgs = vec![
+        ServerControl::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            vt_build_id: "vt-1.1.0-aarch64-apple-darwin-nokitty".to_string(),
+            server_version: "0.1.0".to_string(),
+            server_pid: 4242,
+            resize_pull_scrollback: true,
+            scrollback_max_bytes: 8 * 1024 * 1024,
+            continuation_max_bytes: 65536,
+            is_local: true,
+            conpty_fallback: false,
+            client_id: 1,
+        },
+        ServerControl::StateSnapshot {
+            workspaces: vec![Workspace {
+                id: "ws-1".to_string(),
+                name: Some("Work".to_string()),
+                color: "#89b4fa".to_string(),
+                icon: "terminal".to_string(),
+                tab_ids: vec!["tab-1".to_string()],
+                last_active_tab_id: Some("tab-1".to_string()),
+            }],
+            tabs: vec![TabMeta {
+                id: "tab-1".to_string(),
+                workspace_id: "ws-1".to_string(),
+                title: "zsh".to_string(),
+                custom_title: None,
+                cwd: Some("/Users/dfbb".to_string()),
+                exit_state: TabExitState::Running,
+                attention: false,
+            }],
+            tab_sizes,
+        },
+        ServerControl::TabResized {
+            tab_id: "tab-1".to_string(),
+            cols: 80,
+            rows: 25,
+            cell_w_px: 8,
+            cell_h_px: 16,
+            seq: 11,
+        },
+        ServerControl::TabExited {
+            tab_id: "tab-1".to_string(),
+            code: 137,
+            signal: Some("SIGKILL".to_string()),
+            auto_closed: false,
+        },
+        ServerControl::TabAttention {
+            tab_id: "tab-1".to_string(),
+            attention: true,
+        },
+        ServerControl::DesktopNotification {
+            tab_id: "tab-1".to_string(),
+            title: "Build done".to_string(),
+            body: "All green".to_string(),
+        },
+        ServerControl::ClipboardWrite {
+            tab_id: "tab-1".to_string(),
+            text: "copied text".to_string(),
+        },
+        ServerControl::ResyncRequired {
+            tab_id: "tab-1".to_string(),
+            reason: "ring overflow".to_string(),
+            oldest_available_seq: Some(500),
+        },
+        ServerControl::OpenNewWindow,
+        ServerControl::ServerStatusReport {
+            pid: 4242,
+            version: "0.1.0".to_string(),
+            vt_build_id: "vt-1.1.0-aarch64-apple-darwin-nokitty".to_string(),
+            workspace_count: 1,
+            tab_count: 2,
+            local_clients: 1,
+            remote_clients: 0,
+            remote_enabled: true,
+            remote_listen_addr: Some("127.0.0.1:31577".to_string()),
+            conpty_fallback: false,
+            uptime_secs: 99,
+        },
+        ServerControl::Error {
+            code: "forbidden".to_string(),
+            message: "local only".to_string(),
+        },
+        ServerControl::Pong { nonce: 1234 },
+    ];
+    for msg in server_msgs {
+        let frame = WireFrame::server_control(&msg).unwrap();
+        let encoded = encode_frame(&frame);
+        let decoded = decode_frame(&encoded).unwrap();
+        let WireFrame::ControlJson(json) = decoded else {
+            panic!("expected ControlJson");
+        };
+        let back: ServerControl = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, msg);
+    }
+}
