@@ -1,0 +1,29 @@
+[package]
+name = "dorat-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dorat-core.workspace = true
+dorat-vt.workspace = true
+dorat-client.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+smallvec.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-app-kit.workspace = true
+objc2-metal.workspace = true
+objc2-quartz-core.workspace = true
+objc2-io-surface.workspace = true
+objc2-core-foundation.workspace = true
+objc2-core-graphics.workspace = true
+objc2-core-text.workspace = true
+block2.workspace = true
+dispatch2.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true

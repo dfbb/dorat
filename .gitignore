@@ -1,0 +1,8 @@
+/target
+/target-macos
+/3rd/
+/.agy-memory/
+/.worktrees/
+*.DS_Store
+*.swp
+*.swo

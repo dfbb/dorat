@@ -1,0 +1,19 @@
+[package]
+name = "dorat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dorat"
+path = "src/main.rs"
+
+[dependencies]
+dorat-core.workspace = true
+dorat-vt.workspace = true
+dorat-server.workspace = true
+dorat-client.workspace = true
+dorat-gui.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

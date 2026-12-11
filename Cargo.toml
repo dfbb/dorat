@@ -1,0 +1,119 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ghostty-vt-sys",
+    "crates/dorat-vt",
+    "crates/dorat-core",
+    "crates/dorat-pty",
+    "crates/dorat-server",
+    "crates/dorat-client",
+    "crates/dorat-gui",
+    "crates/dorat",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+ghostty-vt-sys = { path = "crates/ghostty-vt-sys" }
+dorat-vt = { path = "crates/dorat-vt" }
+dorat-core = { path = "crates/dorat-core" }
+dorat-pty = { path = "crates/dorat-pty" }
+dorat-server = { path = "crates/dorat-server" }
+dorat-client = { path = "crates/dorat-client" }
+dorat-gui = { path = "crates/dorat-gui" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+toml_edit = "0.22"
+bytes = "1"
+smallvec = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+subtle = "2"
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.3"
+ipnet = "2"
+notify = { version = "8", default-features = false, features = ["macos_kqueue"] }
+flate2 = "1"
+libc = "0.2"
+
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "signal", "macros", "process"] }
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "server"] }
+http = "1"
+http-body-util = "0.1"
+tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
+native-tls = "0.2"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = [
+    "NSArray", "NSAutoreleasePool", "NSData", "NSDictionary", "NSError",
+    "NSGeometry", "NSNotification", "NSObject", "NSRange", "NSRunLoop",
+    "NSString", "NSThread", "NSUserDefaults", "NSValue",
+] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSAlert", "NSApplication", "NSColor", "NSCursor", "NSEvent",
+    "NSGraphicsContext", "NSMenu", "NSMenuItem", "NSPasteboard",
+    "NSResponder", "NSRunningApplication", "NSScreen", "NSTextInputClient",
+    "NSTextInputContext", "NSView", "NSWindow", "NSWindowTabGroup",
+] }
+objc2-metal = { version = "0.3", features = [
+    "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue",
+    "MTLDevice", "MTLLibrary", "MTLPixelFormat", "MTLRenderCommandEncoder",
+    "MTLRenderPass", "MTLRenderPipeline", "MTLResource", "MTLTexture", "MTLTypes",
+] }
+objc2-quartz-core = { version = "0.3", features = ["CALayer", "CATransaction"] }
+objc2-io-surface = { version = "0.3", features = ["IOSurfaceRef"] }
+objc2-core-foundation = { version = "0.3", features = [
+    "CFArray", "CFAttributedString", "CFBase", "CFDictionary", "CFNumber", "CFString",
+] }
+objc2-core-graphics = { version = "0.3", features = [
+    "CGBitmapContext", "CGColor", "CGColorSpace", "CGContext", "CGFont", "CGGeometry",
+] }
+objc2-core-text = { version = "0.3", features = [
+    "CTFont", "CTFontDescriptor", "CTLine", "CTRun", "CTStringAttributes",
+] }
+block2 = "0.6"
+dispatch2 = "0.3"
+
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_System_Pipes",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3
+panic = "abort"
