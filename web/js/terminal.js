@@ -142,22 +142,71 @@ export function installAutoReplySuppressors(term) {
     });
 
     // DECSET private modes: suppress ?1004h (focus), ?2048h (in-band resize), ?9001h (win32-input)
-    // while allowing all other private modes (e.g. ?2004h bracketed paste, ?1049h alt screen).
-    registerCsi({ prefix: "?", final: "h" }, (params) => {
-        if (!Array.isArray(params) || params.length === 0) {
+    // while allowing all other private modes (e.g. ?2004h bracketed paste, ?1049h alt screen)
+    // synchronously in-place so compound sequences like `\x1b[?1049;1004hX\x1b[?1049l` never reorder.
+    const handleDecsetParams = (rawParams) => {
+        if (rawParams && typeof rawParams.toArray === "function") {
+            if (rawParams.length === 0) {
+                return false;
+            }
+            const flat = rawParams.toArray().map(normalizeCsiParam);
+            if (!flat.some((mode) => BLOCKED_DECSET_MODES.has(mode))) {
+                return false;
+            }
+            const allowed = flat.filter(
+                (mode) => !BLOCKED_DECSET_MODES.has(mode) && Number.isInteger(mode) && mode > 0,
+            );
+            if (allowed.length === 0) {
+                return true;
+            }
+            if (typeof rawParams.reset === "function" && typeof rawParams.addParam === "function") {
+                rawParams.reset();
+                for (const mode of allowed) {
+                    rawParams.addParam(mode);
+                }
+                return false;
+            }
+            if (typeof term._core?._inputHandler?.setModePrivate === "function") {
+                term._core._inputHandler.setModePrivate({
+                    length: allowed.length,
+                    params: allowed,
+                });
+                return true;
+            }
+            return true;
+        }
+        if (!Array.isArray(rawParams) || rawParams.length === 0) {
             return false;
         }
-        const flat = params.map(normalizeCsiParam);
+        const flat = rawParams.map(normalizeCsiParam);
         const hasBlocked = flat.some((mode) => BLOCKED_DECSET_MODES.has(mode));
         if (!hasBlocked) {
             return false;
         }
-        const allowed = flat.filter((mode) => !BLOCKED_DECSET_MODES.has(mode) && Number.isInteger(mode) && mode > 0);
-        if (allowed.length > 0 && typeof term.write === "function") {
-            term.write(`\x1b[?${allowed.join(";")}h`);
+        const allowed = flat.filter(
+            (mode) => !BLOCKED_DECSET_MODES.has(mode) && Number.isInteger(mode) && mode > 0,
+        );
+        if (allowed.length > 0) {
+            if (typeof term._core?._inputHandler?.setModePrivate === "function") {
+                term._core._inputHandler.setModePrivate({
+                    length: allowed.length,
+                    params: allowed,
+                });
+            } else if (typeof term.write === "function") {
+                term.write(`\x1b[?${allowed.join(";")}h`);
+            }
         }
         return true;
-    });
+    };
+
+    if (typeof term._core?.registerCsiHandler === "function") {
+        const d = term._core.registerCsiHandler({ prefix: "?", final: "h" }, handleDecsetParams);
+        if (d && typeof d.dispose === "function") {
+            disposables.push(d);
+        }
+    } else {
+        registerCsi({ prefix: "?", final: "h" }, handleDecsetParams);
+    }
 
     // DECRQSS (DCS $ q ... ST): suppress status-string replies
     if (typeof parser.registerDcsHandler === "function") {
@@ -240,6 +289,7 @@ export function createTerminalPane({
     let authoritativeCols = MIN_COLS;
     let authoritativeRows = MIN_ROWS;
     let windowFocused = typeof document !== "undefined" ? document.hasFocus() && document.visibilityState !== "hidden" : true;
+    let bypassingInputTransform = false;
     const lastSeqByTab = new Map();
 
     function getDpr() {
@@ -424,11 +474,52 @@ export function createTerminalPane({
         if (!currentTabId || typeof str !== "string" || str.length === 0) {
             return;
         }
-        const transformed = typeof onInputTransform === "function" ? onInputTransform(str) : str;
+        const transformed =
+            !bypassingInputTransform && typeof onInputTransform === "function"
+                ? onInputTransform(str)
+                : str;
         if (!transformed) {
             return;
         }
         wsClient?.sendPtyInput(currentTabId, transformed);
+    }
+
+    /**
+     * Paste text through xterm.js (`terminal.paste`) so DEC mode `?2004h` bracketed paste
+     * and newline normalization are respected, `\x1b[201~` end-marker injection is stripped,
+     * and virtual keypad sticky `Ctrl`/`Alt` modifiers are bypassed.
+     */
+    function paste(text) {
+        if (!currentTabId || typeof text !== "string" || text.length === 0) {
+            return;
+        }
+        let sanitized = text;
+        while (sanitized.includes("\x1b[201~")) {
+            sanitized = sanitized.replaceAll("\x1b[201~", "");
+        }
+        if (sanitized.length === 0) {
+            return;
+        }
+        ensureTerminal();
+        if (terminal && typeof terminal.paste === "function") {
+            const core = terminal._core;
+            const addedTempTextarea = Boolean(core && !core.textarea);
+            if (addedTempTextarea) {
+                core.textarea = { value: "" };
+            }
+            bypassingInputTransform = true;
+            try {
+                terminal.paste(sanitized);
+            } finally {
+                bypassingInputTransform = false;
+                if (addedTempTextarea) {
+                    core.textarea = undefined;
+                }
+            }
+            return;
+        }
+        const normalized = sanitized.replace(/\r?\n/g, "\r");
+        wsClient?.sendPtyInput(currentTabId, normalized);
     }
 
     /**
@@ -537,7 +628,10 @@ export function createTerminalPane({
         }
 
         if (frame.kind === "pty_resize") {
-            lastSeqByTab.set(frame.tab_id, frame.seq);
+            const prevSeq = lastSeqByTab.get(frame.tab_id);
+            if (prevSeq == null || frame.seq > prevSeq) {
+                lastSeqByTab.set(frame.tab_id, frame.seq);
+            }
             applyAuthoritativeSize(frame.cols, frame.rows);
         }
     }
@@ -546,12 +640,8 @@ export function createTerminalPane({
         if (!msg || msg.tab_id !== currentTabId) {
             return;
         }
-        if (msg.seq != null) {
-            const prev = lastSeqByTab.get(msg.tab_id);
-            if (prev == null || msg.seq > prev) {
-                lastSeqByTab.set(msg.tab_id, msg.seq);
-            }
-        }
+        // Control-plane TabResized broadcasts must never advance lastSeqByTab:
+        // only ordered data-plane frames (formatter_sync, pty_output, pty_resize) advance it.
         applyAuthoritativeSize(msg.cols, msg.rows);
     }
 
@@ -621,6 +711,7 @@ export function createTerminalPane({
         handleTabResized,
         handleResyncRequired,
         sendInput,
+        paste,
         setFontSize,
         getFontSize: () => fontSize,
         setDarkMode,

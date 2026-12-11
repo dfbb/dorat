@@ -125,6 +125,7 @@ pub struct ChromeButton {
     pub target: HitTarget,
     pub enabled: bool,
     pub active: bool,
+    pub hovered: bool,
     pub danger: bool,
     pub color_dot: Option<Rgb>,
 }
@@ -187,6 +188,7 @@ pub struct ChromeViewState {
     pub pending_delete_workspace: Option<WorkspaceId>,
     pub pending_stop_server_confirm: bool,
     pub status_message: Option<String>,
+    pub hovered_target: Option<HitTarget>,
     pub metrics: TopBarMetrics,
 }
 
@@ -214,6 +216,7 @@ impl Default for ChromeViewState {
             pending_delete_workspace: None,
             pending_stop_server_confirm: false,
             status_message: None,
+            hovered_target: None,
             metrics: TopBarMetrics::default(),
         }
     }
@@ -239,6 +242,10 @@ pub struct ChromeLayout {
     pub popover: Option<PopoverLayout>,
     pub terminal_viewport: RectF,
 }
+
+/// Comfortable top padding (logical pt) between the top bar divider / exit banner
+/// and the first terminal row.
+pub const TERMINAL_TOP_PADDING_PT: f32 = 6.0;
 
 const EXIT_BANNER_HEIGHT: f32 = 34.0;
 const NEW_TAB_BTN_W: f32 = 30.0;
@@ -286,7 +293,7 @@ impl ChromeLayout {
             .and_then(|w| parse_color(&w.color))
             .unwrap_or(Rgb::new(0x89, 0xB4, 0xFA));
         let ws_label = format!("\u{25C8} {ws_label_text} \u{25BE}");
-        let ws_btn_w = ((ws_label_text.chars().count() as f32) * 7.5 + 44.0).clamp(96.0, 156.0);
+        let ws_btn_w = ((ws_label_text.chars().count() as f32) * 7.5 + 52.0).clamp(104.0, 168.0);
         let workspace_button = ChromeButton {
             rect: RectF::new(cursor_x, btn_y, ws_btn_w, BTN_H),
             label: ws_label,
@@ -294,6 +301,7 @@ impl ChromeLayout {
             target: HitTarget::WorkspaceButton,
             enabled: true,
             active: state.popover == PopoverKind::Workspace,
+            hovered: state.hovered_target.as_ref() == Some(&HitTarget::WorkspaceButton),
             danger: false,
             color_dot: Some(ws_dot),
         };
@@ -307,6 +315,7 @@ impl ChromeLayout {
             target: HitTarget::SettingsButton,
             enabled: true,
             active: state.popover == PopoverKind::Settings,
+            hovered: state.hovered_target.as_ref() == Some(&HitTarget::SettingsButton),
             danger: false,
             color_dot: None,
         };
@@ -325,6 +334,7 @@ impl ChromeLayout {
                     target: HitTarget::CaptionMin,
                     enabled: true,
                     active: false,
+                    hovered: state.hovered_target.as_ref() == Some(&HitTarget::CaptionMin),
                     danger: false,
                     color_dot: None,
                 };
@@ -335,6 +345,7 @@ impl ChromeLayout {
                     target: HitTarget::CaptionMax,
                     enabled: true,
                     active: false,
+                    hovered: state.hovered_target.as_ref() == Some(&HitTarget::CaptionMax),
                     danger: false,
                     color_dot: None,
                 };
@@ -345,6 +356,7 @@ impl ChromeLayout {
                     target: HitTarget::CaptionClose,
                     enabled: true,
                     active: false,
+                    hovered: state.hovered_target.as_ref() == Some(&HitTarget::CaptionClose),
                     danger: true,
                     color_dot: None,
                 };
@@ -361,6 +373,7 @@ impl ChromeLayout {
             target: HitTarget::NewTabButton,
             enabled: true,
             active: false,
+            hovered: state.hovered_target.as_ref() == Some(&HitTarget::NewTabButton),
             danger: false,
             color_dot: None,
         };
@@ -460,6 +473,7 @@ impl ChromeLayout {
                         target: HitTarget::ExitBannerRestart(tab.id.clone()),
                         enabled: true,
                         active: false,
+                        hovered: false,
                         danger: false,
                         color_dot: None,
                     },
@@ -467,7 +481,9 @@ impl ChromeLayout {
             }
         });
 
-        let terminal_viewport = RectF::new(0.0, content_y, win_w, (win_h - content_y).max(0.0));
+        let term_top_pad = TERMINAL_TOP_PADDING_PT.min((win_h - content_y).max(0.0));
+        let term_y = content_y + term_top_pad;
+        let terminal_viewport = RectF::new(0.0, term_y, win_w, (win_h - term_y).max(0.0));
 
         // Empty state for named empty workspaces (or remote with 0 tabs)
         let empty_state = if state.tabs.is_empty() && active_tab.is_none() {
@@ -482,12 +498,13 @@ impl ChromeLayout {
             Some(EmptyStateLayout {
                 message: msg,
                 new_tab_button: ChromeButton {
-                    rect: RectF::new(cx.max(8.0), cy.max(content_y + 24.0), btn_w, btn_h),
+                    rect: RectF::new(cx.max(8.0), cy.max(term_y + 24.0), btn_w, btn_h),
                     label: "+ New Tab".to_string(),
                     sublabel: None,
                     target: HitTarget::EmptyStateNewTab,
                     enabled: true,
                     active: true,
+                    hovered: false,
                     danger: false,
                     color_dot: None,
                 },
@@ -526,6 +543,11 @@ impl ChromeLayout {
             popover,
             terminal_viewport,
         }
+    }
+
+    /// Returns the terminal viewport rectangle (including top padding below top bar / exit banner).
+    pub fn terminal_rect(&self) -> RectF {
+        self.terminal_viewport
     }
 
     /// Hit-tests window-local coordinates `(x, y)` in logical points/pixels matching `compute`.
@@ -654,6 +676,7 @@ fn build_workspace_popover(
             target: HitTarget::PopoverItem(PopoverAction::SelectWorkspace(ws.id.clone())),
             enabled: true,
             active: is_active,
+            hovered: false,
             danger: false,
             color_dot: Some(dot),
         });
@@ -664,6 +687,7 @@ fn build_workspace_popover(
             target: HitTarget::PopoverItem(PopoverAction::RenameWorkspace(ws.id.clone())),
             enabled: true,
             active: false,
+            hovered: false,
             danger: false,
             color_dot: None,
         });
@@ -679,6 +703,7 @@ fn build_workspace_popover(
             target: HitTarget::PopoverItem(PopoverAction::CycleWorkspaceColor(ws.id.clone())),
             enabled: true,
             active: false,
+            hovered: false,
             danger: false,
             color_dot: Some(dot),
         });
@@ -694,6 +719,7 @@ fn build_workspace_popover(
             target: HitTarget::PopoverItem(PopoverAction::DeleteWorkspaceRequest(ws.id.clone())),
             enabled: true,
             active: false,
+            hovered: false,
             danger: true,
             color_dot: None,
         });
@@ -709,6 +735,7 @@ fn build_workspace_popover(
                 target: HitTarget::PopoverItem(PopoverAction::DeleteWorkspaceConfirm(ws.id.clone())),
                 enabled: true,
                 active: false,
+                hovered: false,
                 danger: true,
                 color_dot: None,
             });
@@ -719,6 +746,7 @@ fn build_workspace_popover(
                 target: HitTarget::PopoverItem(PopoverAction::DeleteWorkspaceCancel),
                 enabled: true,
                 active: false,
+                hovered: false,
                 danger: false,
                 color_dot: None,
             });
@@ -735,6 +763,7 @@ fn build_workspace_popover(
         target: HitTarget::PopoverItem(PopoverAction::CreateWorkspace),
         enabled: true,
         active: false,
+        hovered: false,
         danger: false,
         color_dot: None,
     });
@@ -804,6 +833,7 @@ fn build_settings_popover(
         target: HitTarget::PopoverItem(PopoverAction::PrevTheme),
         enabled: true,
         active: false,
+        hovered: false,
         danger: false,
         color_dot: None,
     });
@@ -814,6 +844,7 @@ fn build_settings_popover(
         target: HitTarget::PopoverItem(PopoverAction::NextTheme),
         enabled: true,
         active: false,
+        hovered: false,
         danger: false,
         color_dot: None,
     });
@@ -824,6 +855,7 @@ fn build_settings_popover(
         target: HitTarget::PopoverItem(PopoverAction::NextTheme),
         enabled: true,
         active: false,
+        hovered: false,
         danger: false,
         color_dot: None,
     });
@@ -837,6 +869,7 @@ fn build_settings_popover(
         target: HitTarget::PopoverItem(PopoverAction::FontSizeDecrease),
         enabled: state.font_size > dorat_core::config::MIN_FONT_SIZE,
         active: false,
+        hovered: false,
         danger: false,
         color_dot: None,
     });
@@ -847,6 +880,7 @@ fn build_settings_popover(
         target: HitTarget::PopoverItem(PopoverAction::FontSizeReset),
         enabled: true,
         active: false,
+        hovered: false,
         danger: false,
         color_dot: None,
     });
@@ -857,6 +891,7 @@ fn build_settings_popover(
         target: HitTarget::PopoverItem(PopoverAction::FontSizeIncrease),
         enabled: state.font_size < dorat_core::config::MAX_FONT_SIZE,
         active: false,
+        hovered: false,
         danger: false,
         color_dot: None,
     });
@@ -871,6 +906,7 @@ fn build_settings_popover(
         target: HitTarget::PopoverItem(PopoverAction::OpacityDecrease),
         enabled: state.opacity > dorat_core::config::MIN_OPACITY + 0.001,
         active: false,
+        hovered: false,
         danger: false,
         color_dot: None,
     });
@@ -881,6 +917,7 @@ fn build_settings_popover(
         target: HitTarget::PopoverBackground,
         enabled: false,
         active: false,
+        hovered: false,
         danger: false,
         color_dot: None,
     });
@@ -891,6 +928,7 @@ fn build_settings_popover(
         target: HitTarget::PopoverItem(PopoverAction::OpacityIncrease),
         enabled: state.opacity < dorat_core::config::MAX_OPACITY - 0.001,
         active: false,
+        hovered: false,
         danger: false,
         color_dot: None,
     });
@@ -905,6 +943,7 @@ fn build_settings_popover(
             target: HitTarget::PopoverItem(PopoverAction::FitRemotePty),
             enabled: true,
             active: true,
+            hovered: false,
             danger: false,
             color_dot: None,
         });
@@ -929,6 +968,7 @@ fn build_settings_popover(
             target: HitTarget::PopoverItem(PopoverAction::ToggleRemoteServer),
             enabled: state.remote_password_configured,
             active: state.remote_enabled && state.remote_password_configured,
+            hovered: false,
             danger: false,
             color_dot: None,
         });
@@ -943,6 +983,7 @@ fn build_settings_popover(
         target: HitTarget::PopoverItem(PopoverAction::OpenConfigFile),
         enabled: true,
         active: false,
+        hovered: false,
         danger: false,
         color_dot: None,
     });
@@ -959,6 +1000,7 @@ fn build_settings_popover(
                 target: HitTarget::PopoverItem(PopoverAction::StopServerConfirm),
                 enabled: true,
                 active: false,
+                hovered: false,
                 danger: true,
                 color_dot: None,
             });
@@ -969,6 +1011,7 @@ fn build_settings_popover(
                 target: HitTarget::PopoverItem(PopoverAction::StopServerCancel),
                 enabled: true,
                 active: false,
+                hovered: false,
                 danger: false,
                 color_dot: None,
             });
@@ -980,6 +1023,7 @@ fn build_settings_popover(
                 target: HitTarget::PopoverItem(PopoverAction::StopServerRequest),
                 enabled: true,
                 active: false,
+                hovered: false,
                 danger: true,
                 color_dot: None,
             });

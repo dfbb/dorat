@@ -19,6 +19,7 @@ http.workspace = true
 tokio-tungstenite.workspace = true
 native-tls.workspace = true
 futures-util.workspace = true
+notify.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
