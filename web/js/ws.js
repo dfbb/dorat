@@ -1,0 +1,775 @@
+/**
+ * Binary wire frame codec & WebSocket client matching crates/dorat-core/src/protocol.rs byte-for-byte.
+ *
+ * WireFrame binary layout (Little-Endian; str = u16 LE byte length + UTF-8 bytes):
+ * - 0x01 ControlJson:    [0x01][utf8_json_bytes...]
+ * - 0x02 PtyInput:       [0x02][tab_id: str][raw_bytes...]
+ * - 0x03 PtyOutput:      [0x03][tab_id: str][seq: u64 LE][raw_bytes...]
+ * - 0x04 PtyResizeEvent: [0x04][tab_id: str][seq: u64 LE][cols: u16 LE][rows: u16 LE][cell_w_px: u32 LE][cell_h_px: u32 LE]
+ * - 0x05 SnapshotChunk:  [0x05][tab_id: str][sync_id: u64 LE][snapshot_seq: u64 LE][phase: u8 (0|1|2)][raw_bytes...]
+ * - 0x06 FormatterSync:  [0x06][tab_id: str][sync_id: u64 LE][seq: u64 LE][cols: u16 LE][rows: u16 LE][raw_bytes...]
+ */
+
+export const PROTOCOL_VERSION = 1;
+export const MAX_FRAME_LEN = 16 * 1024 * 1024;
+
+export const TAG_CONTROL_JSON = 0x01;
+export const TAG_PTY_INPUT = 0x02;
+export const TAG_PTY_OUTPUT = 0x03;
+export const TAG_PTY_RESIZE_EVENT = 0x04;
+export const TAG_SNAPSHOT_CHUNK = 0x05;
+export const TAG_FORMATTER_SYNC = 0x06;
+
+export const SNAPSHOT_PHASE = Object.freeze({
+    READY: 0,
+    HISTORY_RECORD: 1,
+    FINISH: 2,
+});
+
+const U16_MAX = 0xffff;
+const U32_MAX = 0xffffffff;
+const U64_MAX = 0xffffffffffffffffn;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+const textEncoder = new TextEncoder();
+const textDecoderFatal = new TextDecoder("utf-8", { fatal: true });
+
+function toUint8Array(input) {
+    if (input == null) {
+        return new Uint8Array(0);
+    }
+    if (input instanceof Uint8Array) {
+        return input;
+    }
+    if (input instanceof ArrayBuffer) {
+        return new Uint8Array(input);
+    }
+    if (ArrayBuffer.isView(input)) {
+        return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    }
+    if (typeof input === "string") {
+        return textEncoder.encode(input);
+    }
+    throw new TypeError("expected Uint8Array, ArrayBuffer, TypedArray, or string");
+}
+
+function toBigU64(value, fieldName) {
+    if (typeof value === "bigint") {
+        if (value < 0n || value > U64_MAX) {
+            throw new RangeError(`${fieldName} out of u64 range: ${value}`);
+        }
+        return value;
+    }
+    if (typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER) {
+        return BigInt(value);
+    }
+    throw new RangeError(`${fieldName} must be a non-negative integer or u64 BigInt`);
+}
+
+function fromBigU64(big) {
+    return big <= MAX_SAFE_BIGINT ? Number(big) : big;
+}
+
+function assertU16(value, fieldName) {
+    if (!Number.isInteger(value) || value < 0 || value > U16_MAX) {
+        throw new RangeError(`${fieldName} out of u16 range: ${value}`);
+    }
+    return value;
+}
+
+function assertU32(value, fieldName) {
+    if (!Number.isInteger(value) || value < 0 || value > U32_MAX) {
+        throw new RangeError(`${fieldName} out of u32 range: ${value}`);
+    }
+    return value;
+}
+
+function encodeStr(str) {
+    if (typeof str !== "string") {
+        throw new TypeError("wire string field must be a string");
+    }
+    const bytes = textEncoder.encode(str);
+    if (bytes.byteLength > U16_MAX) {
+        throw new RangeError(`wire string length ${bytes.byteLength} exceeds u16::MAX`);
+    }
+    return bytes;
+}
+
+function assertMaxFrameLen(len) {
+    if (len > MAX_FRAME_LEN) {
+        throw new RangeError(`frame length ${len} exceeds MAX_FRAME_LEN (${MAX_FRAME_LEN})`);
+    }
+}
+
+/**
+ * Encode a WireFrame object into the locked binary layout.
+ */
+export function encodeWireFrame(frame) {
+    if (!frame || typeof frame !== "object") {
+        throw new TypeError("frame must be an object");
+    }
+
+    switch (frame.kind) {
+        case "control": {
+            const jsonStr = typeof frame.json === "string" ? frame.json : JSON.stringify(frame.message);
+            const jsonBytes = textEncoder.encode(jsonStr);
+            const total = 1 + jsonBytes.byteLength;
+            assertMaxFrameLen(total);
+            const out = new Uint8Array(total);
+            out[0] = TAG_CONTROL_JSON;
+            out.set(jsonBytes, 1);
+            return out;
+        }
+        case "pty_input": {
+            const tabBytes = encodeStr(frame.tab_id);
+            const dataBytes = toUint8Array(frame.data);
+            const total = 1 + 2 + tabBytes.byteLength + dataBytes.byteLength;
+            assertMaxFrameLen(total);
+            const out = new Uint8Array(total);
+            const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+            let off = 0;
+            out[off++] = TAG_PTY_INPUT;
+            view.setUint16(off, tabBytes.byteLength, true);
+            off += 2;
+            out.set(tabBytes, off);
+            off += tabBytes.byteLength;
+            out.set(dataBytes, off);
+            return out;
+        }
+        case "pty_output": {
+            const tabBytes = encodeStr(frame.tab_id);
+            const seq = toBigU64(frame.seq, "seq");
+            const dataBytes = toUint8Array(frame.data);
+            const total = 1 + 2 + tabBytes.byteLength + 8 + dataBytes.byteLength;
+            assertMaxFrameLen(total);
+            const out = new Uint8Array(total);
+            const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+            let off = 0;
+            out[off++] = TAG_PTY_OUTPUT;
+            view.setUint16(off, tabBytes.byteLength, true);
+            off += 2;
+            out.set(tabBytes, off);
+            off += tabBytes.byteLength;
+            view.setBigUint64(off, seq, true);
+            off += 8;
+            out.set(dataBytes, off);
+            return out;
+        }
+        case "pty_resize": {
+            const tabBytes = encodeStr(frame.tab_id);
+            const seq = toBigU64(frame.seq, "seq");
+            const cols = assertU16(frame.cols, "cols");
+            const rows = assertU16(frame.rows, "rows");
+            const cellW = assertU32(frame.cell_w_px, "cell_w_px");
+            const cellH = assertU32(frame.cell_h_px, "cell_h_px");
+            const total = 1 + 2 + tabBytes.byteLength + 8 + 2 + 2 + 4 + 4;
+            assertMaxFrameLen(total);
+            const out = new Uint8Array(total);
+            const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+            let off = 0;
+            out[off++] = TAG_PTY_RESIZE_EVENT;
+            view.setUint16(off, tabBytes.byteLength, true);
+            off += 2;
+            out.set(tabBytes, off);
+            off += tabBytes.byteLength;
+            view.setBigUint64(off, seq, true);
+            off += 8;
+            view.setUint16(off, cols, true);
+            off += 2;
+            view.setUint16(off, rows, true);
+            off += 2;
+            view.setUint32(off, cellW, true);
+            off += 4;
+            view.setUint32(off, cellH, true);
+            return out;
+        }
+        case "snapshot_chunk": {
+            const tabBytes = encodeStr(frame.tab_id);
+            const syncId = toBigU64(frame.sync_id, "sync_id");
+            const snapshotSeq = toBigU64(frame.snapshot_seq, "snapshot_seq");
+            const phase = frame.phase;
+            if (
+                phase !== SNAPSHOT_PHASE.READY &&
+                phase !== SNAPSHOT_PHASE.HISTORY_RECORD &&
+                phase !== SNAPSHOT_PHASE.FINISH
+            ) {
+                throw new RangeError(`invalid snapshot phase: ${phase}`);
+            }
+            const dataBytes = toUint8Array(frame.data);
+            const total = 1 + 2 + tabBytes.byteLength + 8 + 8 + 1 + dataBytes.byteLength;
+            assertMaxFrameLen(total);
+            const out = new Uint8Array(total);
+            const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+            let off = 0;
+            out[off++] = TAG_SNAPSHOT_CHUNK;
+            view.setUint16(off, tabBytes.byteLength, true);
+            off += 2;
+            out.set(tabBytes, off);
+            off += tabBytes.byteLength;
+            view.setBigUint64(off, syncId, true);
+            off += 8;
+            view.setBigUint64(off, snapshotSeq, true);
+            off += 8;
+            out[off++] = phase;
+            out.set(dataBytes, off);
+            return out;
+        }
+        case "formatter_sync": {
+            const tabBytes = encodeStr(frame.tab_id);
+            const syncId = toBigU64(frame.sync_id, "sync_id");
+            const seq = toBigU64(frame.seq, "seq");
+            const cols = assertU16(frame.cols, "cols");
+            const rows = assertU16(frame.rows, "rows");
+            const dataBytes = toUint8Array(frame.data);
+            const total = 1 + 2 + tabBytes.byteLength + 8 + 8 + 2 + 2 + dataBytes.byteLength;
+            assertMaxFrameLen(total);
+            const out = new Uint8Array(total);
+            const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+            let off = 0;
+            out[off++] = TAG_FORMATTER_SYNC;
+            view.setUint16(off, tabBytes.byteLength, true);
+            off += 2;
+            out.set(tabBytes, off);
+            off += tabBytes.byteLength;
+            view.setBigUint64(off, syncId, true);
+            off += 8;
+            view.setBigUint64(off, seq, true);
+            off += 8;
+            view.setUint16(off, cols, true);
+            off += 2;
+            view.setUint16(off, rows, true);
+            off += 2;
+            out.set(dataBytes, off);
+            return out;
+        }
+        default:
+            throw new Error(`unknown wire frame kind: ${frame.kind}`);
+    }
+}
+
+export function encodeControlFrame(message) {
+    return encodeWireFrame({ kind: "control", message });
+}
+
+export function encodePtyInputFrame(tabId, data) {
+    return encodeWireFrame({ kind: "pty_input", tab_id: tabId, data: toUint8Array(data) });
+}
+
+/**
+ * Decode a raw WebSocket binary payload into a structured WireFrame object.
+ */
+export function decodeWireFrame(input) {
+    const bytes = toUint8Array(input);
+    if (bytes.byteLength === 0) {
+        throw new Error("empty wire frame");
+    }
+    if (bytes.byteLength > MAX_FRAME_LEN) {
+        throw new RangeError(`frame length ${bytes.byteLength} exceeds MAX_FRAME_LEN`);
+    }
+
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let off = 0;
+
+    function requireBytes(n) {
+        const remaining = bytes.byteLength - off;
+        if (remaining < n) {
+            throw new Error(`truncated wire frame: expected ${n} bytes, got ${remaining}`);
+        }
+    }
+
+    function readU8() {
+        requireBytes(1);
+        return bytes[off++];
+    }
+
+    function readU16Le() {
+        requireBytes(2);
+        const v = view.getUint16(off, true);
+        off += 2;
+        return v;
+    }
+
+    function readU32Le() {
+        requireBytes(4);
+        const v = view.getUint32(off, true);
+        off += 4;
+        return v;
+    }
+
+    function readU64Le() {
+        requireBytes(8);
+        const v = view.getBigUint64(off, true);
+        off += 8;
+        return fromBigU64(v);
+    }
+
+    function readStr() {
+        const len = readU16Le();
+        requireBytes(len);
+        const slice = bytes.subarray(off, off + len);
+        off += len;
+        try {
+            return textDecoderFatal.decode(slice);
+        } catch (err) {
+            throw new Error(`invalid UTF-8 in wire string: ${err.message}`);
+        }
+    }
+
+    function restCopy() {
+        return bytes.slice(off);
+    }
+
+    const tag = readU8();
+
+    switch (tag) {
+        case TAG_CONTROL_JSON: {
+            let json;
+            try {
+                json = textDecoderFatal.decode(bytes.subarray(off));
+            } catch (err) {
+                throw new Error(`invalid UTF-8 in control json frame: ${err.message}`);
+            }
+            const message = JSON.parse(json);
+            return { tag, kind: "control", json, message };
+        }
+        case TAG_PTY_INPUT: {
+            const tab_id = readStr();
+            const data = restCopy();
+            return { tag, kind: "pty_input", tab_id, data };
+        }
+        case TAG_PTY_OUTPUT: {
+            const tab_id = readStr();
+            const seq = readU64Le();
+            const data = restCopy();
+            return { tag, kind: "pty_output", tab_id, seq, data };
+        }
+        case TAG_PTY_RESIZE_EVENT: {
+            const tab_id = readStr();
+            const seq = readU64Le();
+            const cols = readU16Le();
+            const rows = readU16Le();
+            const cell_w_px = readU32Le();
+            const cell_h_px = readU32Le();
+            const trailing = bytes.byteLength - off;
+            if (trailing > 0) {
+                throw new Error(`trailing bytes in PtyResizeEvent frame: ${trailing}`);
+            }
+            return { tag, kind: "pty_resize", tab_id, seq, cols, rows, cell_w_px, cell_h_px };
+        }
+        case TAG_SNAPSHOT_CHUNK: {
+            const tab_id = readStr();
+            const sync_id = readU64Le();
+            const snapshot_seq = readU64Le();
+            const phase = readU8();
+            if (
+                phase !== SNAPSHOT_PHASE.READY &&
+                phase !== SNAPSHOT_PHASE.HISTORY_RECORD &&
+                phase !== SNAPSHOT_PHASE.FINISH
+            ) {
+                throw new Error(`invalid snapshot phase byte: ${phase}`);
+            }
+            const data = restCopy();
+            return { tag, kind: "snapshot_chunk", tab_id, sync_id, snapshot_seq, phase, data };
+        }
+        case TAG_FORMATTER_SYNC: {
+            const tab_id = readStr();
+            const sync_id = readU64Le();
+            const seq = readU64Le();
+            const cols = readU16Le();
+            const rows = readU16Le();
+            const data = restCopy();
+            return { tag, kind: "formatter_sync", tab_id, sync_id, seq, cols, rows, data };
+        }
+        default:
+            throw new Error(`unknown wire frame tag: 0x${tag.toString(16).padStart(2, "0")}`);
+    }
+}
+
+/**
+ * Exponential backoff delay with ±20% jitter.
+ */
+export function computeBackoffMs(attempt, baseMs = 500, maxMs = 15000, randomFn = Math.random) {
+    const exp = Math.min(maxMs, baseMs * Math.pow(2, Math.max(0, attempt)));
+    const jitter = 0.8 + 0.4 * randomFn();
+    return Math.max(10, Math.round(exp * jitter));
+}
+
+function defaultWsUrl() {
+    const loc = globalThis.location;
+    if (!loc) {
+        return "ws://127.0.0.1:31577/ws";
+    }
+    const proto = loc.protocol === "https:" ? "wss:" : "ws:";
+    return `${proto}//${loc.host}/ws`;
+}
+
+/**
+ * Create a resilient binary WebSocket client for dorat's /ws endpoint.
+ * Handles Hello handshake, ping/pong heartbeats, exponential-backoff auto-reconnect
+ * with explicit `isReconnect` tracking, and auth-loss detection.
+ */
+export function createWsClient({
+    url,
+    WebSocketImpl = globalThis.WebSocket,
+    getDark = () => true,
+    baseReconnectMs = 500,
+    maxReconnectMs = 15000,
+    pingIntervalMs = 20000,
+    pongTimeoutMs = 10000,
+    checkAuth,
+    onStatusChange,
+    onWelcome,
+    onControl,
+    onFrame,
+    onAuthLost,
+    onError,
+} = {}) {
+    let ws = null;
+    let status = "disconnected";
+    let shouldReconnect = false;
+    let everConnected = false;
+    let currentConnIsReconnect = false;
+    let reconnectAttempt = 0;
+    let reconnectTimer = null;
+    let pingTimer = null;
+    let pongTimer = null;
+    let pingNonce = 0;
+    let generation = 0;
+
+    function setStatus(next) {
+        if (status === next) {
+            return;
+        }
+        status = next;
+        onStatusChange?.(status);
+    }
+
+    function clearTimers() {
+        if (reconnectTimer !== null) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+        }
+        if (pingTimer !== null) {
+            clearInterval(pingTimer);
+            pingTimer = null;
+        }
+        if (pongTimer !== null) {
+            clearTimeout(pongTimer);
+            pongTimer = null;
+        }
+    }
+
+    function clearHeartbeat() {
+        if (pingTimer !== null) {
+            clearInterval(pingTimer);
+            pingTimer = null;
+        }
+        if (pongTimer !== null) {
+            clearTimeout(pongTimer);
+            pongTimer = null;
+        }
+    }
+
+    function sendRaw(bytes) {
+        if (!ws || ws.readyState !== (WebSocketImpl?.OPEN ?? 1)) {
+            return false;
+        }
+        try {
+            ws.send(bytes);
+            return true;
+        } catch (err) {
+            onError?.(err);
+            return false;
+        }
+    }
+
+    function sendControl(message) {
+        return sendRaw(encodeControlFrame(message));
+    }
+
+    function sendPtyInput(tabId, data) {
+        if (!tabId) {
+            return false;
+        }
+        const payload = toUint8Array(data);
+        if (payload.byteLength === 0) {
+            return false;
+        }
+        return sendRaw(encodePtyInputFrame(tabId, payload));
+    }
+
+    function startHeartbeat(sock) {
+        clearHeartbeat();
+        if (!(pingIntervalMs > 0)) {
+            return;
+        }
+        pingTimer = setInterval(() => {
+            if (ws !== sock || sock.readyState !== (WebSocketImpl?.OPEN ?? 1)) {
+                return;
+            }
+            pingNonce += 1;
+            sendControl({ type: "ping", nonce: pingNonce });
+            if (pongTimer !== null) {
+                clearTimeout(pongTimer);
+            }
+            pongTimer = setTimeout(() => {
+                pongTimer = null;
+                if (ws === sock) {
+                    try {
+                        sock.close(4000, "pong timeout");
+                    } catch {
+                        // Ignore close errors.
+                    }
+                }
+            }, pongTimeoutMs);
+        }, pingIntervalMs);
+    }
+
+    async function handleUnexpectedClose(gen, closeEvent) {
+        if (!shouldReconnect || gen !== generation) {
+            return;
+        }
+
+        // Explicit policy/auth close codes or failed auth probe stop reconnect loops immediately.
+        if (closeEvent?.code === 4401 || closeEvent?.code === 1008) {
+            shouldReconnect = false;
+            setStatus("disconnected");
+            onAuthLost?.();
+            return;
+        }
+
+        if (typeof checkAuth === "function") {
+            try {
+                const ok = await checkAuth();
+                if (gen !== generation || !shouldReconnect) {
+                    return;
+                }
+                if (ok === false) {
+                    shouldReconnect = false;
+                    setStatus("disconnected");
+                    onAuthLost?.();
+                    return;
+                }
+            } catch {
+                // Network offline / transient proxy error -> proceed with backoff reconnect.
+            }
+        }
+
+        const delay = computeBackoffMs(reconnectAttempt, baseReconnectMs, maxReconnectMs);
+        reconnectAttempt += 1;
+        setStatus("reconnecting");
+        reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            if (shouldReconnect && gen === generation) {
+                openSocket();
+            }
+        }, delay);
+    }
+
+    function handleIncomingBytes(rawBytes, isReconnect) {
+        let frame;
+        try {
+            frame = decodeWireFrame(rawBytes);
+        } catch (err) {
+            onError?.(err);
+            return;
+        }
+
+        if (frame.kind === "control") {
+            const msg = frame.message;
+            if (msg?.type === "pong") {
+                if (pongTimer !== null) {
+                    clearTimeout(pongTimer);
+                    pongTimer = null;
+                }
+                return;
+            }
+            if (msg?.type === "welcome") {
+                everConnected = true;
+                reconnectAttempt = 0;
+                setStatus("connected");
+                onWelcome?.(msg, { isReconnect });
+                onControl?.(msg, { isReconnect });
+                return;
+            }
+            onControl?.(msg, { isReconnect });
+            return;
+        }
+
+        onFrame?.(frame);
+    }
+
+    function openSocket() {
+        if (!WebSocketImpl) {
+            throw new Error("WebSocket is not available in this environment");
+        }
+        clearTimers();
+        const gen = ++generation;
+        currentConnIsReconnect = everConnected;
+        setStatus(currentConnIsReconnect ? "reconnecting" : "connecting");
+
+        const targetUrl = typeof url === "function" ? url() : (url || defaultWsUrl());
+        const sock = new WebSocketImpl(targetUrl);
+        sock.binaryType = "arraybuffer";
+        ws = sock;
+
+        sock.addEventListener("open", () => {
+            if (ws !== sock || gen !== generation) {
+                return;
+            }
+            const hello = {
+                type: "hello",
+                protocol_version: PROTOCOL_VERSION,
+                client_kind: "web",
+                vt_build_id: "web-xterm",
+                supports_snapshot: false,
+                dark: Boolean(getDark?.()),
+            };
+            sendControl(hello);
+            startHeartbeat(sock);
+        });
+
+        sock.addEventListener("message", (ev) => {
+            if (ws !== sock || gen !== generation) {
+                return;
+            }
+            const data = ev?.data;
+            if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+                handleIncomingBytes(data, currentConnIsReconnect);
+            } else if (data && typeof data.arrayBuffer === "function") {
+                data.arrayBuffer()
+                    .then((buf) => {
+                        if (ws === sock && gen === generation) {
+                            handleIncomingBytes(buf, currentConnIsReconnect);
+                        }
+                    })
+                    .catch((err) => onError?.(err));
+            }
+        });
+
+        sock.addEventListener("error", (err) => {
+            if (ws !== sock || gen !== generation) {
+                return;
+            }
+            onError?.(err);
+        });
+
+        sock.addEventListener("close", (ev) => {
+            if (ws !== sock || gen !== generation) {
+                return;
+            }
+            ws = null;
+            clearHeartbeat();
+            if (!shouldReconnect) {
+                setStatus("disconnected");
+                return;
+            }
+            handleUnexpectedClose(gen, ev);
+        });
+    }
+
+    function connect() {
+        shouldReconnect = true;
+        everConnected = false;
+        reconnectAttempt = 0;
+        if (ws) {
+            const old = ws;
+            ws = null;
+            generation += 1;
+            clearTimers();
+            try {
+                old.close(1000, "reconnect");
+            } catch {
+                // Ignore.
+            }
+        }
+        openSocket();
+    }
+
+    function reconnectNow() {
+        shouldReconnect = true;
+        reconnectAttempt = 0;
+        if (ws) {
+            const old = ws;
+            ws = null;
+            generation += 1;
+            clearTimers();
+            try {
+                old.close(1000, "manual reconnect");
+            } catch {
+                // Ignore.
+            }
+        }
+        openSocket();
+    }
+
+    function disconnect() {
+        shouldReconnect = false;
+        everConnected = false;
+        reconnectAttempt = 0;
+        generation += 1;
+        clearTimers();
+        if (ws) {
+            const old = ws;
+            ws = null;
+            try {
+                old.close(1000, "disconnect");
+            } catch {
+                // Ignore.
+            }
+        }
+        setStatus("disconnected");
+    }
+
+    return {
+        connect,
+        reconnectNow,
+        disconnect,
+        getStatus: () => status,
+        isConnected: () => status === "connected",
+        sendControl,
+        sendPtyInput,
+        attachTab(tabId, { lastSeq = null, preferSnapshot = false } = {}) {
+            return sendControl({
+                type: "attach_tab",
+                tab_id: tabId,
+                last_seq: lastSeq ?? null,
+                prefer_snapshot: Boolean(preferSnapshot),
+            });
+        },
+        detachTab(tabId) {
+            return sendControl({
+                type: "detach_tab",
+                tab_id: tabId,
+            });
+        },
+        resizeTab(tabId, { cols, rows, cell_w_px, cell_h_px, reason }) {
+            return sendControl({
+                type: "resize_tab",
+                tab_id: tabId,
+                cols,
+                rows,
+                cell_w_px,
+                cell_h_px,
+                reason,
+            });
+        },
+        setFocus(tabId, focused) {
+            return sendControl({
+                type: "set_focus",
+                tab_id: tabId ?? null,
+                focused: Boolean(focused),
+            });
+        },
+        setAppearance(dark) {
+            return sendControl({
+                type: "set_appearance",
+                dark: Boolean(dark),
+            });
+        },
+        ping() {
+            pingNonce += 1;
+            return sendControl({ type: "ping", nonce: pingNonce });
+        },
+    };
+}
