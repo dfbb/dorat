@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta
+        name="viewport"
+        content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="color-scheme" content="dark light" />
+    <meta id="theme-color-meta" name="theme-color" content="#0d1117" />
+    <title>dorat</title>
+    <link rel="stylesheet" href="./vendor/xterm.css" />
+    <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+    <main id="login-view" class="login-view" hidden>
+        <section class="login-card" aria-label="dorat remote login">
+            <div class="login-brand">
+                <span class="brand-mark" aria-hidden="true">◈</span>
+                <h1 class="login-title">dorat</h1>
+            </div>
+            <p class="login-subtitle">Enter your remote password to attach to host sessions.</p>
+            <form id="login-form" class="login-form">
+                <label class="login-label" for="login-password">Remote Password</label>
+                <input
+                    id="login-password"
+                    class="login-input"
+                    type="password"
+                    autocomplete="current-password"
+                    placeholder="Password"
+                    required
+                />
+                <button id="login-submit" class="btn btn-primary login-btn" type="submit">Connect</button>
+                <p id="login-error" class="login-error" role="alert" hidden></p>
+            </form>
+        </section>
+    </main>
+
+    <div id="app-view" class="app-view" hidden>
+        <header id="topbar" class="topbar">
+            <div class="topbar-ws">
+                <span id="ws-color-dot" class="ws-color-dot" aria-hidden="true"></span>
+                <select id="ws-select" class="ws-select" aria-label="Workspace"></select>
+                <button
+                    id="new-ws-btn"
+                    class="btn btn-icon"
+                    type="button"
+                    title="New Workspace"
+                    aria-label="New Workspace"
+                >◈+</button>
+            </div>
+
+            <div id="tab-strip" class="tab-strip" role="tablist" aria-label="Tabs">
+                <div id="tab-list" class="tab-list"></div>
+                <button
+                    id="new-tab-btn"
+                    class="btn btn-icon"
+                    type="button"
+                    title="New Tab"
+                    aria-label="New Tab"
+                >+</button>
+            </div>
+
+            <div class="topbar-actions">
+                <button
+                    id="font-dec-btn"
+                    class="btn btn-chip"
+                    type="button"
+                    title="Decrease font size"
+                    aria-label="Decrease font size"
+                >A-</button>
+                <button
+                    id="font-inc-btn"
+                    class="btn btn-chip"
+                    type="button"
+                    title="Increase font size"
+                    aria-label="Increase font size"
+                >A+</button>
+                <button
+                    id="fit-btn"
+                    class="btn btn-chip btn-accent"
+                    type="button"
+                    title="Fit server PTY grid to current viewport"
+                >Fit</button>
+                <button
+                    id="ws-status-dot"
+                    class="btn btn-status"
+                    type="button"
+                    data-status="disconnected"
+                    title="Connection status (click to reconnect)"
+                    aria-label="Status: disconnected"
+                >
+                    <span class="status-dot" aria-hidden="true"></span>
+                </button>
+                <button
+                    id="logout-btn"
+                    class="btn btn-icon"
+                    type="button"
+                    title="Log out"
+                    aria-label="Log out"
+                >⏻</button>
+            </div>
+        </header>
+
+        <div id="exit-banner" class="banner banner-exit" role="status" hidden>
+            <span id="exit-banner-text" class="banner-text"></span>
+            <button id="exit-restart-btn" class="btn btn-chip btn-primary" type="button">Restart</button>
+        </div>
+
+        <div id="error-banner" class="banner banner-error" role="alert" hidden>
+            <span id="error-banner-text" class="banner-text"></span>
+            <button id="error-dismiss-btn" class="btn btn-chip" type="button">Dismiss</button>
+        </div>
+
+        <section id="terminal-stage" class="terminal-stage" aria-label="Terminal">
+            <div id="terminal-mount" class="terminal-mount"></div>
+            <div id="empty-state" class="empty-state" hidden>
+                <div class="empty-card">
+                    <h2 id="empty-state-title" class="empty-title">No active tabs</h2>
+                    <p id="empty-state-desc" class="empty-desc">Create a tab or workspace to start a terminal session.</p>
+                    <div class="empty-actions">
+                        <button id="empty-action-btn" class="btn btn-primary" type="button">New Tab</button>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <footer id="keypad-container" class="keypad-container"></footer>
+    </div>
+
+    <div
+        id="workspace-modal"
+        class="modal-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="workspace-modal-title"
+        hidden
+    >
+        <form id="workspace-form" class="modal-card">
+            <h2 id="workspace-modal-title" class="modal-title">New Workspace</h2>
+            <p class="modal-message">Leave name empty for a temporary workspace, or enter a name to persist it.</p>
+            <input
+                id="workspace-name-input"
+                class="login-input"
+                type="text"
+                maxlength="64"
+                placeholder="Workspace name (optional)"
+            />
+            <div class="modal-actions">
+                <button id="workspace-cancel-btn" class="btn" type="button">Cancel</button>
+                <button id="workspace-create-btn" class="btn btn-primary" type="submit">Create</button>
+            </div>
+        </form>
+    </div>
+
+    <div
+        id="paste-modal"
+        class="modal-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="paste-title"
+        hidden
+    >
+        <form id="paste-form" class="modal-card">
+            <h2 id="paste-title" class="modal-title">Paste to Terminal</h2>
+            <p class="modal-message">Clipboard access is unavailable here. Paste text below and send.</p>
+            <textarea
+                id="paste-textarea"
+                class="paste-textarea"
+                rows="4"
+                placeholder="Paste text here..."
+            ></textarea>
+            <div class="modal-actions">
+                <button id="paste-cancel-btn" class="btn" type="button">Cancel</button>
+                <button id="paste-send-btn" class="btn btn-primary" type="submit">Send</button>
+            </div>
+        </form>
+    </div>
+
+    <script type="module" src="./js/app.js"></script>
+</body>
+</html>

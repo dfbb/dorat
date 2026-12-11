@@ -1,0 +1,687 @@
+:root {
+    --app-height: 100dvh;
+    --bg: #0d1117;
+    --surface: #161b22;
+    --surface-2: #21262d;
+    --surface-hover: #292f38;
+    --border: #30363d;
+    --text: #e6edf3;
+    --text-muted: #8b949e;
+    --accent: #58a6ff;
+    --accent-fg: #0b111a;
+    --accent-bg: rgba(88, 166, 255, 0.16);
+    --accent-border: rgba(88, 166, 255, 0.45);
+    --green: #3fb950;
+    --yellow: #d29922;
+    --yellow-bg: rgba(210, 153, 34, 0.14);
+    --yellow-border: rgba(210, 153, 34, 0.42);
+    --yellow-text: #f0c954;
+    --red: #f85149;
+    --red-bg: rgba(248, 81, 73, 0.14);
+    --red-border: rgba(248, 81, 73, 0.45);
+    --red-text: #ffa198;
+    --shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
+    --backdrop: rgba(0, 0, 0, 0.62);
+    --login-glow: #182130;
+    --restore-bg: rgba(33, 38, 45, 0.84);
+}
+
+@media (prefers-color-scheme: light) {
+    :root {
+        --bg: #ffffff;
+        --surface: #f6f8fa;
+        --surface-2: #eaeef2;
+        --surface-hover: #dde3ea;
+        --border: #d0d7de;
+        --text: #1f2328;
+        --text-muted: #656d76;
+        --accent: #0969da;
+        --accent-fg: #ffffff;
+        --accent-bg: rgba(9, 105, 218, 0.12);
+        --accent-border: rgba(9, 105, 218, 0.4);
+        --green: #1a7f37;
+        --yellow: #9a6700;
+        --yellow-bg: rgba(154, 103, 0, 0.1);
+        --yellow-border: rgba(154, 103, 0, 0.35);
+        --yellow-text: #7d4e00;
+        --red: #cf222e;
+        --red-bg: rgba(207, 34, 46, 0.1);
+        --red-border: rgba(207, 34, 46, 0.35);
+        --red-text: #a40e26;
+        --shadow: 0 12px 32px rgba(31, 35, 40, 0.14);
+        --backdrop: rgba(31, 35, 40, 0.36);
+        --login-glow: #e8f1fb;
+        --restore-bg: rgba(246, 248, 250, 0.88);
+    }
+}
+
+[hidden] {
+    display: none !important;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+html,
+body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+    font-size: 14px;
+    -webkit-text-size-adjust: 100%;
+}
+
+input,
+textarea,
+select {
+    font-size: 16px;
+    font-family: inherit;
+    color: var(--text);
+}
+
+.btn {
+    appearance: none;
+    -webkit-appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 32px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+    transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+
+.btn:hover:not(:disabled) {
+    background: var(--surface-hover);
+}
+
+.btn:active:not(:disabled) {
+    opacity: 0.78;
+}
+
+.btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.btn-primary {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--accent-fg);
+    font-weight: 600;
+}
+
+.btn-primary:hover:not(:disabled) {
+    background: var(--accent);
+    filter: brightness(1.06);
+}
+
+.btn-accent {
+    border-color: var(--accent-border);
+    background: var(--accent-bg);
+    color: var(--accent);
+}
+
+.btn-accent:hover:not(:disabled) {
+    background: var(--accent-bg);
+    filter: brightness(1.08);
+}
+
+.btn-chip {
+    padding: 0 9px;
+    font-size: 12px;
+}
+
+.btn-icon {
+    min-width: 32px;
+    padding: 0 7px;
+    font-size: 14px;
+}
+
+/* Login View */
+.login-view {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: var(--app-height);
+    padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+        max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+    background: radial-gradient(circle at top, var(--login-glow) 0%, var(--bg) 62%);
+}
+
+.login-card {
+    width: 100%;
+    max-width: 372px;
+    padding: 24px;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    background: var(--surface);
+    box-shadow: var(--shadow);
+}
+
+.login-brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+
+.brand-mark {
+    color: var(--accent);
+    font-size: 20px;
+    line-height: 1;
+}
+
+.login-title {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+}
+
+.login-subtitle {
+    margin: 0 0 18px;
+    color: var(--text-muted);
+    font-size: 13px;
+    line-height: 1.45;
+}
+
+.login-form {
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+}
+
+.login-label {
+    font-size: 12.5px;
+    color: var(--text-muted);
+}
+
+.login-input {
+    width: 100%;
+    min-height: 42px;
+    padding: 9px 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg);
+    outline: none;
+}
+
+.login-input:focus {
+    border-color: var(--accent);
+}
+
+.login-btn {
+    min-height: 42px;
+    margin-top: 4px;
+    font-size: 14px;
+}
+
+.login-error {
+    margin: 2px 0 0;
+    padding: 8px 10px;
+    border-radius: 7px;
+    background: var(--red-bg);
+    border: 1px solid var(--red-border);
+    color: var(--red-text);
+    font-size: 12.5px;
+}
+
+/* Main App Layout */
+.app-view {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: var(--app-height);
+    padding-top: env(safe-area-inset-top);
+    padding-left: env(safe-area-inset-left);
+    padding-right: env(safe-area-inset-right);
+    padding-bottom: env(safe-area-inset-bottom);
+    overflow: hidden;
+}
+
+.topbar {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 44px;
+    padding: 5px 8px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    flex: 0 0 auto;
+    overflow-x: auto;
+    scrollbar-width: none;
+}
+
+.topbar::-webkit-scrollbar {
+    display: none;
+}
+
+.topbar-ws {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex: 0 0 auto;
+}
+
+.ws-color-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex: 0 0 auto;
+}
+
+.ws-select {
+    height: 32px;
+    min-width: 100px;
+    max-width: 164px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 13px;
+}
+
+.tab-strip {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex: 1 1 auto;
+    min-width: 120px;
+    overflow: hidden;
+}
+
+.tab-list {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+}
+
+.tab-list::-webkit-scrollbar {
+    display: none;
+}
+
+.tab-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex: 0 0 auto;
+    min-height: 32px;
+    padding: 0 4px 0 9px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--bg);
+    color: var(--text-muted);
+    transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.tab-pill.is-active {
+    border-color: var(--accent);
+    background: var(--accent-bg);
+    color: var(--text);
+}
+
+.tab-pill.is-exited {
+    border-color: var(--yellow-border);
+}
+
+.tab-attention-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--red);
+    flex: 0 0 auto;
+}
+
+.tab-select-btn {
+    appearance: none;
+    -webkit-appearance: none;
+    border: none;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 12.5px;
+    min-height: 30px;
+    padding: 0 2px;
+    max-width: 148px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+
+.tab-close-btn {
+    appearance: none;
+    -webkit-appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 14px;
+    line-height: 1;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+
+.tab-close-btn:hover {
+    background: var(--surface-hover);
+    color: var(--text);
+}
+
+.topbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex: 0 0 auto;
+}
+
+.btn-status {
+    min-width: 32px;
+    padding: 0;
+}
+
+.status-dot {
+    display: inline-block;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--red);
+}
+
+.btn-status[data-status="connected"] .status-dot {
+    background: var(--green);
+}
+
+.btn-status[data-status="connecting"] .status-dot,
+.btn-status[data-status="reconnecting"] .status-dot {
+    background: var(--yellow);
+}
+
+.btn-status[data-status="disconnected"] .status-dot {
+    background: var(--red);
+}
+
+/* Banners */
+.banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 12px;
+    font-size: 12.5px;
+    flex: 0 0 auto;
+    border-bottom: 1px solid var(--border);
+}
+
+.banner-exit {
+    background: var(--yellow-bg);
+    border-bottom-color: var(--yellow-border);
+    color: var(--yellow-text);
+}
+
+.banner-error {
+    background: var(--red-bg);
+    border-bottom-color: var(--red-border);
+    color: var(--red-text);
+}
+
+.banner-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* Terminal Stage (Decision 3: 1:1 top-left or centered CSS transform scale) */
+.terminal-stage {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 0;
+    width: 100%;
+    overflow: hidden;
+    background: var(--bg);
+}
+
+.terminal-mount {
+    position: absolute;
+    top: 0;
+    left: 0;
+    transform-origin: 0 0;
+    will-change: transform;
+}
+
+.terminal-mount .xterm {
+    width: 100%;
+    height: 100%;
+}
+
+.terminal-mount .xterm-viewport {
+    overflow-y: auto !important;
+    scrollbar-width: thin;
+    -webkit-overflow-scrolling: touch;
+}
+
+.empty-state {
+    position: absolute;
+    inset: 0;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: var(--bg);
+}
+
+.empty-card {
+    max-width: 360px;
+    text-align: center;
+}
+
+.empty-title {
+    margin: 0 0 8px;
+    font-size: 17px;
+    font-weight: 600;
+}
+
+.empty-desc {
+    margin: 0 0 16px;
+    color: var(--text-muted);
+    font-size: 13px;
+    line-height: 1.5;
+}
+
+.empty-actions {
+    display: flex;
+    justify-content: center;
+    gap: 8px;
+}
+
+/* Virtual Keypad */
+.keypad-container {
+    flex: 0 0 auto;
+    background: var(--surface);
+    border-top: 1px solid var(--border);
+}
+
+.keypad-container.is-collapsed {
+    height: 0;
+    border-top: none;
+    overflow: visible;
+}
+
+.keypad-bar {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 8px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+}
+
+.keypad-bar::-webkit-scrollbar {
+    display: none;
+}
+
+.keypad-btn {
+    appearance: none;
+    -webkit-appearance: none;
+    flex: 0 0 auto;
+    min-height: 36px;
+    min-width: 36px;
+    padding: 0 9px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--surface-2);
+    color: var(--text);
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+}
+
+.keypad-btn:active {
+    background: var(--surface-hover);
+}
+
+.keypad-mod-btn.is-once {
+    border-color: var(--accent);
+    background: var(--accent-bg);
+    color: var(--accent);
+}
+
+.keypad-mod-btn.is-lock {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--accent-fg);
+    font-weight: 700;
+}
+
+.keypad-paste-btn,
+.keypad-collapse-btn {
+    font-family: inherit;
+}
+
+.keypad-restore-btn {
+    appearance: none;
+    -webkit-appearance: none;
+    position: absolute;
+    right: max(12px, env(safe-area-inset-right));
+    bottom: calc(12px + env(safe-area-inset-bottom));
+    z-index: 25;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 40px;
+    min-height: 36px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--restore-bg);
+    color: var(--text);
+    font-size: 16px;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+}
+
+/* Modals */
+.modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    background: var(--backdrop);
+}
+
+.modal-card {
+    width: 100%;
+    max-width: 400px;
+    padding: 20px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface);
+    box-shadow: var(--shadow);
+}
+
+.modal-title {
+    margin: 0 0 8px;
+    font-size: 16.5px;
+    font-weight: 600;
+}
+
+.modal-message {
+    margin: 0 0 14px;
+    color: var(--text-muted);
+    font-size: 13px;
+    line-height: 1.5;
+}
+
+.paste-textarea {
+    width: 100%;
+    min-height: 96px;
+    margin-bottom: 14px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg);
+    resize: vertical;
+    outline: none;
+}
+
+.paste-textarea:focus {
+    border-color: var(--accent);
+}
+
+.modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 14px;
+}
