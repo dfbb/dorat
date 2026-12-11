@@ -151,12 +151,16 @@ dependencies = [
 name = "dorat"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "dorat-client",
  "dorat-core",
  "dorat-gui",
  "dorat-server",
  "dorat-vt",
+ "futures-util",
+ "serde_json",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
 ]
@@ -172,6 +176,7 @@ dependencies = [
  "futures-util",
  "http",
  "native-tls",
+ "notify",
  "serde",
  "serde_json",
  "smallvec",
@@ -229,7 +234,6 @@ name = "dorat-pty"
 version = "0.1.0"
 dependencies = [
  "libc",
- "thiserror",
  "tracing",
  "windows",
 ]

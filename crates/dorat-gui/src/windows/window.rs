@@ -15,7 +15,6 @@ use dorat_client::{
 };
 use dorat_core::config::{Config, load_config_lenient};
 use dorat_core::protocol::ClientKind;
-use dorat_core::security::NormalizedRemoteUrl;
 use dorat_core::theme::resolve_theme_spec;
 use dorat_vt::{KeyAction, KeyInput, Mods, MouseAction, MouseButton, MouseInput};
 use windows::Win32::Foundation::{
@@ -23,8 +22,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
+    BeginPaint, COLOR_BTNFACE, DEFAULT_GUI_FONT, EndPaint, GetMonitorInfoW, GetStockObject, HBRUSH,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -38,25 +37,31 @@ use windows::Win32::UI::Input::Ime::{
     ImmSetCandidateWindow, ImmSetCompositionWindow,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
-    TrackMouseEvent, VK_CAPITAL, VK_CONTROL, VK_LWIN, VK_MENU, VK_NUMLOCK, VK_RWIN, VK_SHIFT,
+    EnableWindow, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TME_NONCLIENT,
+    TRACKMOUSEEVENT, TrackMouseEvent, VK_CAPITAL, VK_CONTROL, VK_LWIN, VK_MENU, VK_NUMLOCK,
+    VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW,
-    DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect, GetSystemMenu, GetWindowLongPtrW,
-    HICON, IDC_ARROW, IsZoomed, LoadCursorW, MB_OK, NCCALCSIZE_PARAMS, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
-    SIZE_MINIMIZED, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_TOPALIGN, TrackPopupMenu, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY,
-    WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-    WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETFOCUS, WM_SIZE, WM_SIZING, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO,
+    FlashWindowEx, GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetMessageW, GetSystemMenu,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HICON, HMENU,
+    IDC_ARROW, IDCANCEL, IDOK, IsDialogMessageW, IsZoomed, LoadCursorW, MB_OK, MSG,
+    NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassExW, SC_CLOSE, SC_MAXIMIZE,
+    SC_MINIMIZE, SC_RESTORE, SIZE_MINIMIZED, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
+    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
+    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
+    WM_NCRBUTTONUP, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SETFONT,
+    WM_SIZE, WM_SIZING, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{BOOL, HRESULT, PCSTR, PCWSTR, s, w};
 
@@ -68,14 +73,20 @@ use crate::windows::d3d11::D3d11Renderer;
 use crate::{GuiEndpoint, GuiError, GuiLaunchOpts};
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("DoratMainWindowClass");
+const PROMPT_CLASS_NAME: PCWSTR = w!("DoratPromptDialogClass");
 const WM_WAKE: u32 = WM_APP + 1;
 const CF_UNICODETEXT_FMT: u32 = 13;
 const WHEEL_DELTA_I32: i32 = 120;
 const DEFAULT_WIN_W_DIP: f32 = 1040.0;
 const DEFAULT_WIN_H_DIP: f32 = 680.0;
+const BS_DEFPUSHBUTTON_STYLE: u32 = 0x0000_0001;
+const ES_AUTOHSCROLL_STYLE: u32 = 0x0000_0080;
+const EM_SETSEL_MSG: u32 = 0x00B1;
+const PROMPT_EDIT_ID: usize = 101;
 
 thread_local! {
     static CLASS_REGISTERED: RefCell<bool> = const { RefCell::new(false) };
+    static PROMPT_CLASS_REGISTERED: RefCell<bool> = const { RefCell::new(false) };
     static LAUNCH_OPTS: RefCell<Option<GuiLaunchOpts>> = const { RefCell::new(None) };
     static ACTIVE_WINDOWS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
 }
@@ -444,7 +455,7 @@ impl WindowState {
         self.last_cursor_dip = (cx, cy, scaled_ch);
     }
 
-    fn handle_wake(&mut self) {
+    fn handle_wake(&mut self) -> Vec<(String, String)> {
         self.wake_pending.store(false, Ordering::Release);
         let actions = match &self.runtime {
             Some(rt) => rt.poll_actions(),
@@ -455,6 +466,7 @@ impl WindowState {
         let mut close_self = false;
         let mut quit_all = false;
         let mut open_new_window = false;
+        let mut rename_workspaces: Vec<(String, String)> = Vec::new();
 
         for action in actions {
             match action {
@@ -475,6 +487,13 @@ impl WindowState {
                 }
                 ClientAction::Notify { title, body } => {
                     tracing::info!(%title, %body, "desktop notification");
+                    flash_window_if_unfocused(self.hwnd);
+                }
+                ClientAction::PromptRenameWorkspace {
+                    workspace_id,
+                    current_name,
+                } => {
+                    rename_workspaces.push((workspace_id, current_name));
                 }
                 ClientAction::ConfigChanged(new_cfg) => {
                     let font_changed = new_cfg.font_family != self.config.font_family
@@ -517,17 +536,18 @@ impl WindowState {
         }
         if quit_all {
             close_all_windows();
-            return;
+            return Vec::new();
         }
         if close_self {
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
             }
-            return;
+            return Vec::new();
         }
         if need_redraw {
             self.render_now(false, 1);
         }
+        rename_workspaces
     }
 
     fn handle_nc_calc_size(&mut self, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1041,8 +1061,8 @@ impl WindowState {
                         && self.last_chrome.tabs[target_idx].tab_id != drag_id
                     {
                         // Reorder tab inside the active workspace if dropped on another tab.
-                        if let Some(ws_id) = self.active_workspace_id_from_chrome()
-                            && let Some(rt) = &self.runtime
+                        if let Some(rt) = &self.runtime
+                            && let Some(ws_id) = rt.active_workspace_id()
                         {
                             rt.reorder_tab(ws_id, drag_id, target_idx);
                         }
@@ -1100,10 +1120,15 @@ impl WindowState {
             MouseButton::WheelDown
         };
         let steps = notches.unsigned_abs().min(10);
+        let mut consumed_by_mouse = false;
         for _ in 0..steps {
-            self.forward_terminal_mouse(MouseAction::Press, Some(button), lx, ly);
+            if self.forward_terminal_mouse(MouseAction::Press, Some(button), lx, ly) {
+                consumed_by_mouse = true;
+            }
         }
-        if let Some(rt) = &self.runtime {
+        if !consumed_by_mouse
+            && let Some(rt) = &self.runtime
+        {
             // Positive wheel delta scrolls up (negative viewport delta).
             rt.on_scroll((-notches * 3) as isize);
         }
@@ -1115,10 +1140,10 @@ impl WindowState {
         button: Option<MouseButton>,
         lx: f32,
         ly: f32,
-    ) {
+    ) -> bool {
         let vp = self.last_chrome.terminal_viewport;
         if vp.w <= 0.0 || vp.h <= 0.0 {
-            return;
+            return false;
         }
         let local_x_px = (lx - vp.x) * self.dpi_scale;
         let local_y_px = (ly - vp.y) * self.dpi_scale;
@@ -1138,20 +1163,10 @@ impl WindowState {
         };
 
         if let Some(rt) = &self.runtime {
-            rt.send_mouse(input, view_px, cell_px);
+            rt.send_mouse(input, view_px, cell_px)
+        } else {
+            false
         }
-    }
-
-    fn active_workspace_id_from_chrome(&self) -> Option<String> {
-        let pop = self.last_chrome.popover.as_ref()?;
-        for item in &pop.items {
-            if item.active
-                && let HitTarget::PopoverItem(PopoverAction::SelectWorkspace(ws_id)) = &item.target
-            {
-                return Some(ws_id.clone());
-            }
-        }
-        None
     }
 
     fn handle_nc_lbutton_down(&mut self, wparam: WPARAM) -> bool {
@@ -1264,6 +1279,72 @@ unsafe extern "system" fn wnd_proc(
     if state_ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
+
+    // Handle messages that may launch a nested modal dialog BEFORE taking `&mut WindowState`,
+    // guaranteeing zero mutable-reference aliasing across re-entrant Win32 dispatch.
+    if msg == WM_LBUTTONDBLCLK {
+        let tab_rename = {
+            let state = unsafe { &mut *state_ptr };
+            let (lx, ly) = state.client_pos_dip(lparam);
+            match state.last_chrome.hit_test(lx, ly) {
+                HitTarget::Tab(tab_id) => {
+                    let current_title = state
+                        .last_chrome
+                        .tabs
+                        .iter()
+                        .find(|t| t.tab_id == tab_id)
+                        .map(|t| t.title.clone())
+                        .unwrap_or_default();
+                    Some((tab_id, current_title))
+                }
+                _ => {
+                    state.handle_mouse_button(MouseButton::Left, true, lparam);
+                    None
+                }
+            }
+        };
+        if let Some((tab_id, current_title)) = tab_rename
+            && let Some(new_title) = prompt_text_input(
+                hwnd,
+                "Rename Tab",
+                "Enter a custom title for this tab (leave empty to reset):",
+                &current_title,
+            )
+        {
+            let fresh_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState };
+            if !fresh_ptr.is_null()
+                && let Some(rt) = unsafe { &(*fresh_ptr).runtime }
+            {
+                rt.rename_tab(tab_id, new_title);
+            }
+        }
+        return LRESULT(0);
+    }
+
+    if msg == WM_WAKE {
+        let rename_workspaces = {
+            let state = unsafe { &mut *state_ptr };
+            state.handle_wake()
+        };
+        for (workspace_id, current_name) in rename_workspaces {
+            if let Some(new_name) = prompt_text_input(
+                hwnd,
+                "Rename Workspace",
+                "Enter a name for this workspace (leave empty for unnamed):",
+                &current_name,
+            ) {
+                let fresh_ptr =
+                    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState };
+                if !fresh_ptr.is_null()
+                    && let Some(rt) = unsafe { &(*fresh_ptr).runtime }
+                {
+                    rt.rename_workspace(workspace_id, new_name);
+                }
+            }
+        }
+        return LRESULT(0);
+    }
+
     let state = unsafe { &mut *state_ptr };
 
     match msg {
@@ -1390,12 +1471,6 @@ unsafe extern "system" fn wnd_proc(
             state.handle_mouse_button(MouseButton::Left, false, lparam);
             LRESULT(0)
         }
-        WM_LBUTTONDBLCLK => {
-            // Double-click on terminal forwards standard left press; caption double-click is
-            // already handled natively via WM_NCHITTEST -> HTCAPTION.
-            state.handle_mouse_button(MouseButton::Left, true, lparam);
-            LRESULT(0)
-        }
         WM_RBUTTONDOWN => {
             state.handle_mouse_button(MouseButton::Right, true, lparam);
             LRESULT(0)
@@ -1418,10 +1493,6 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSEWHEEL => {
             state.handle_mouse_wheel(wparam, lparam);
-            LRESULT(0)
-        }
-        WM_WAKE => {
-            state.handle_wake();
             LRESULT(0)
         }
         WM_SYSCOMMAND => {
@@ -1494,29 +1565,13 @@ fn build_client_endpoint(ep: &GuiEndpoint) -> (Endpoint, ClientKind) {
             },
             ClientKind::LocalDesktop,
         ),
-        GuiEndpoint::Remote {
-            http_base,
-            ws_url,
-            password,
-        } => {
-            let lower = http_base.to_ascii_lowercase();
-            let is_tls = lower.starts_with("https://");
-            let is_loopback = lower.contains("://127.0.0.1")
-                || lower.contains("://localhost")
-                || lower.contains("://[::1]");
-            (
-                Endpoint::Remote {
-                    url: NormalizedRemoteUrl {
-                        http_base: http_base.clone(),
-                        ws_url: ws_url.clone(),
-                        is_loopback,
-                        is_tls,
-                    },
-                    password: password.clone(),
-                },
-                ClientKind::RemoteDesktop,
-            )
-        }
+        GuiEndpoint::Remote { url, password } => (
+            Endpoint::Remote {
+                url: url.clone(),
+                password: password.clone(),
+            },
+            ClientKind::RemoteDesktop,
+        ),
     }
 }
 
@@ -1733,4 +1788,302 @@ fn open_path_in_shell(hwnd: HWND, path: &Path) {
     let _ = std::process::Command::new("cmd")
         .args(["/C", "start", "", &path_str])
         .spawn();
+}
+
+/// Flashes the taskbar button when a notification arrives while this window is unfocused.
+fn flash_window_if_unfocused(hwnd: HWND) {
+    unsafe {
+        if GetForegroundWindow() == hwnd {
+            return;
+        }
+        let info = FLASHWINFO {
+            cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+            hwnd,
+            dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+            uCount: 3,
+            dwTimeout: 0,
+        };
+        let _ = FlashWindowEx(&info);
+    }
+}
+
+struct PromptDialogState {
+    edit_hwnd: HWND,
+    accepted: bool,
+    done: bool,
+    result: String,
+}
+
+fn ensure_prompt_dialog_class(hinstance: HINSTANCE) -> bool {
+    let already = PROMPT_CLASS_REGISTERED.with(|r| *r.borrow());
+    if already {
+        return true;
+    }
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(prompt_dialog_wnd_proc),
+        hInstance: hinstance,
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+        hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut c_void),
+        lpszClassName: PROMPT_CLASS_NAME,
+        ..Default::default()
+    };
+    let atom = unsafe { RegisterClassExW(&wc) };
+    if atom != 0 {
+        PROMPT_CLASS_REGISTERED.with(|r| *r.borrow_mut() = true);
+        true
+    } else {
+        false
+    }
+}
+
+unsafe extern "system" fn prompt_dialog_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PromptDialogState };
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let state = unsafe { &mut *ptr };
+    match msg {
+        WM_COMMAND => {
+            let ctrl_id = (wparam.0 & 0xFFFF) as i32;
+            if ctrl_id == IDOK.0 {
+                let len = unsafe { GetWindowTextLengthW(state.edit_hwnd) };
+                if len > 0 {
+                    let mut buf = vec![0u16; (len as usize) + 1];
+                    let copied = unsafe { GetWindowTextW(state.edit_hwnd, &mut buf) };
+                    if copied > 0 {
+                        state.result = String::from_utf16_lossy(&buf[..copied as usize]);
+                    }
+                } else {
+                    state.result.clear();
+                }
+                state.accepted = true;
+                state.done = true;
+                LRESULT(0)
+            } else if ctrl_id == IDCANCEL.0 {
+                state.accepted = false;
+                state.done = true;
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_CLOSE => {
+            state.accepted = false;
+            state.done = true;
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Shows a lightweight native Win32 modal text-input dialog for renaming Tabs and Workspaces.
+fn prompt_text_input(
+    owner: HWND,
+    title: &str,
+    label: &str,
+    initial: &str,
+) -> Option<Option<String>> {
+    let hinstance = current_hinstance().ok()?;
+    if !ensure_prompt_dialog_class(hinstance) {
+        return None;
+    }
+
+    let dpi = unsafe { GetDpiForWindow(owner) };
+    let scale = if dpi > 0 {
+        (dpi as f32 / 96.0).max(1.0)
+    } else {
+        1.0
+    };
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+
+    let dlg_w = s(360);
+    let dlg_h = s(148);
+    let mut owner_rc = RECT::default();
+    let (pos_x, pos_y) = if unsafe { GetWindowRect(owner, &mut owner_rc) }.is_ok() {
+        (
+            owner_rc.left + ((owner_rc.right - owner_rc.left - dlg_w) / 2),
+            owner_rc.top + ((owner_rc.bottom - owner_rc.top - dlg_h) / 2),
+        )
+    } else {
+        (CW_USEDEFAULT, CW_USEDEFAULT)
+    };
+
+    let wide_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide_label: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide_initial: Vec<u16> = initial.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let dlg = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PROMPT_CLASS_NAME,
+            PCWSTR(wide_title.as_ptr()),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            pos_x,
+            pos_y,
+            dlg_w,
+            dlg_h,
+            Some(owner),
+            None,
+            Some(hinstance),
+            None,
+        )
+    }
+    .ok()?;
+
+    let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
+    let set_font = |ctrl: HWND| unsafe {
+        let _ = SendMessageW(
+            ctrl,
+            WM_SETFONT,
+            Some(WPARAM(font.0 as usize)),
+            Some(LPARAM(1)),
+        );
+    };
+
+    if let Ok(lbl) = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            PCWSTR(wide_label.as_ptr()),
+            WS_CHILD | WS_VISIBLE,
+            s(14),
+            s(12),
+            s(320),
+            s(20),
+            Some(dlg),
+            None,
+            Some(hinstance),
+            None,
+        )
+    } {
+        set_font(lbl);
+    }
+
+    let Ok(edit_hwnd) = (unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("EDIT"),
+            PCWSTR(wide_initial.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL_STYLE),
+            s(14),
+            s(38),
+            s(320),
+            s(24),
+            Some(dlg),
+            Some(HMENU(PROMPT_EDIT_ID as *mut c_void)),
+            Some(hinstance),
+            None,
+        )
+    }) else {
+        unsafe {
+            let _ = DestroyWindow(dlg);
+        }
+        return None;
+    };
+    set_font(edit_hwnd);
+
+    if let Ok(ok_btn) = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("BUTTON"),
+            w!("OK"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON_STYLE),
+            s(176),
+            s(74),
+            s(74),
+            s(26),
+            Some(dlg),
+            Some(HMENU(IDOK.0 as isize as *mut c_void)),
+            Some(hinstance),
+            None,
+        )
+    } {
+        set_font(ok_btn);
+    }
+
+    if let Ok(cancel_btn) = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("BUTTON"),
+            w!("Cancel"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            s(260),
+            s(74),
+            s(74),
+            s(26),
+            Some(dlg),
+            Some(HMENU(IDCANCEL.0 as isize as *mut c_void)),
+            Some(hinstance),
+            None,
+        )
+    } {
+        set_font(cancel_btn);
+    }
+
+    let state_ptr = Box::into_raw(Box::new(PromptDialogState {
+        edit_hwnd,
+        accepted: false,
+        done: false,
+        result: String::new(),
+    }));
+    unsafe {
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, state_ptr as isize);
+        let _ = EnableWindow(owner, false);
+        let _ = ShowWindow(dlg, SW_SHOW);
+        let _ = SetFocus(Some(edit_hwnd));
+        let _ = SendMessageW(
+            edit_hwnd,
+            EM_SETSEL_MSG,
+            Some(WPARAM(0)),
+            Some(LPARAM(-1)),
+        );
+    }
+
+    let mut msg = MSG::default();
+    loop {
+        if unsafe { (*state_ptr).done } {
+            break;
+        }
+        let rc = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if rc.0 <= 0 {
+            if msg.message == WM_QUIT {
+                unsafe {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                }
+            }
+            break;
+        }
+        unsafe {
+            if !IsDialogMessageW(dlg, &msg).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    unsafe {
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
+        let _ = EnableWindow(owner, true);
+        let _ = DestroyWindow(dlg);
+        let _ = SetForegroundWindow(owner);
+    }
+    let prompt_state = unsafe { Box::from_raw(state_ptr) };
+
+    if prompt_state.accepted {
+        let trimmed = prompt_state.result.trim();
+        if trimmed.is_empty() {
+            Some(None)
+        } else {
+            Some(Some(trimmed.to_string()))
+        }
+    } else {
+        None
+    }
 }

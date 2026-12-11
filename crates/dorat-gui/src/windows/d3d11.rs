@@ -608,58 +608,73 @@ impl D3d11Renderer {
         let dpi = self.dpi_scale;
         let ascent_px = self.font.metrics().ascent_px;
 
-        self.ct_glyph_scratch.clear();
-        self.color_glyph_scratch.clear();
+        for _attempt in 0..2 {
+            let start_gen = self.atlas.generation();
+            let mut reset_mid_frame = false;
 
-        for req in glyphs {
-            if req.grapheme.is_empty() {
-                continue;
+            self.ct_glyph_scratch.clear();
+            self.color_glyph_scratch.clear();
+
+            for req in glyphs {
+                if req.grapheme.is_empty() {
+                    continue;
+                }
+                let Some(entry) = self.atlas.get_or_rasterize(
+                    &self.font,
+                    &req.grapheme,
+                    req.bold,
+                    req.italic,
+                ) else {
+                    continue;
+                };
+                if self.atlas.generation() != start_gen {
+                    reset_mid_frame = true;
+                    break;
+                }
+                if entry.w == 0 || entry.h == 0 {
+                    continue;
+                }
+
+                let req_scale = if req.scale.is_finite() && req.scale > 0.05 {
+                    req.scale
+                } else {
+                    1.0
+                };
+                let is_1to1 = pixel_aligned_1to1 && (req_scale - 1.0).abs() < 0.001;
+
+                let (dst_x, dst_y, dst_w, dst_h) = if is_1to1 {
+                    (
+                        (req.x * dpi).round() + entry.bearing_x as f32,
+                        (req.y * dpi).round() + ascent_px + entry.bearing_y as f32,
+                        entry.w as f32,
+                        entry.h as f32,
+                    )
+                } else {
+                    (
+                        req.x * dpi + entry.bearing_x as f32 * req_scale,
+                        req.y * dpi + (ascent_px + entry.bearing_y as f32) * req_scale,
+                        entry.w as f32 * req_scale,
+                        entry.h as f32 * req_scale,
+                    )
+                };
+
+                let inst = GlyphGpuInstance {
+                    pos: [dst_x, dst_y],
+                    size: [dst_w, dst_h],
+                    uv_pos: [entry.x as f32, entry.y as f32],
+                    uv_size: [entry.w as f32, entry.h as f32],
+                    fg_color: req.color,
+                };
+
+                if entry.is_color {
+                    self.color_glyph_scratch.push(inst);
+                } else {
+                    self.ct_glyph_scratch.push(inst);
+                }
             }
-            let Some(entry) =
-                self.atlas
-                    .get_or_rasterize(&self.font, &req.grapheme, req.bold, req.italic)
-            else {
-                continue;
-            };
-            if entry.w == 0 || entry.h == 0 {
-                continue;
-            }
 
-            let req_scale = if req.scale.is_finite() && req.scale > 0.05 {
-                req.scale
-            } else {
-                1.0
-            };
-            let is_1to1 = pixel_aligned_1to1 && (req_scale - 1.0).abs() < 0.001;
-
-            let (dst_x, dst_y, dst_w, dst_h) = if is_1to1 {
-                (
-                    (req.x * dpi).round() + entry.bearing_x as f32,
-                    (req.y * dpi).round() + ascent_px + entry.bearing_y as f32,
-                    entry.w as f32,
-                    entry.h as f32,
-                )
-            } else {
-                (
-                    req.x * dpi + entry.bearing_x as f32 * req_scale,
-                    req.y * dpi + (ascent_px + entry.bearing_y as f32) * req_scale,
-                    entry.w as f32 * req_scale,
-                    entry.h as f32 * req_scale,
-                )
-            };
-
-            let inst = GlyphGpuInstance {
-                pos: [dst_x, dst_y],
-                size: [dst_w, dst_h],
-                uv_pos: [entry.x as f32, entry.y as f32],
-                uv_size: [entry.w as f32, entry.h as f32],
-                fg_color: req.color,
-            };
-
-            if entry.is_color {
-                self.color_glyph_scratch.push(inst);
-            } else {
-                self.ct_glyph_scratch.push(inst);
+            if !reset_mid_frame {
+                break;
             }
         }
 

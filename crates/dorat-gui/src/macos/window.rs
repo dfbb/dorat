@@ -5,18 +5,17 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use dispatch2::DispatchQueue;
 use dorat_client::{
     ChromeLayout, ClientAction, ClientRuntime, Endpoint, HitTarget, PlatformChrome, PopoverAction,
-    RectF,
+    RectF, TERMINAL_TOP_PADDING_PT,
 };
 use dorat_core::config::{Config, load_config_lenient};
 use dorat_core::protocol::ClientKind;
-use dorat_core::security::{NormalizedRemoteUrl, is_loopback_host};
 use dorat_core::workspace::{TabId, WorkspaceId};
 use dorat_vt::{KeyAction, KeyInput, Mods, MouseAction, MouseButton, MouseInput};
 use objc2::rc::Retained;
@@ -26,7 +25,7 @@ use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAppearanceCustomization, NSApplication,
     NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType, NSBeep, NSColor,
     NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString,
-    NSTextField, NSTextInputClient, NSView, NSWindow, NSWindowDelegate,
+    NSRequestUserAttentionType, NSTextField, NSTextInputClient, NSView, NSWindow, NSWindowDelegate,
     NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
@@ -60,10 +59,10 @@ struct WindowEntry {
     marked_selected: NSRange,
     ime_handled_keydown: bool,
     last_chrome: Option<ChromeLayout>,
-    last_active_workspace_id: Option<WorkspaceId>,
     last_preedit_rect: Option<RectF>,
     scroll_accum_px: f64,
     drag_tab: Option<(WorkspaceId, TabId)>,
+    last_reorder_target: Option<usize>,
     mouse_in_terminal: bool,
     any_mouse_button_down: bool,
 }
@@ -166,36 +165,13 @@ fn convert_endpoint(ep: &GuiEndpoint) -> (Endpoint, ClientKind) {
             },
             ClientKind::LocalDesktop,
         ),
-        GuiEndpoint::Remote {
-            http_base,
-            ws_url,
-            password,
-        } => {
-            let is_tls = ws_url.starts_with("wss://") || http_base.starts_with("https://");
-            let host = http_base
-                .split("://")
-                .nth(1)
-                .unwrap_or(http_base)
-                .split('/')
-                .next()
-                .unwrap_or("")
-                .split(':')
-                .next()
-                .unwrap_or("");
-            let url = NormalizedRemoteUrl {
-                http_base: http_base.clone(),
-                ws_url: ws_url.clone(),
-                is_loopback: is_loopback_host(host),
-                is_tls,
-            };
-            (
-                Endpoint::Remote {
-                    url,
-                    password: password.clone(),
-                },
-                ClientKind::RemoteDesktop,
-            )
-        }
+        GuiEndpoint::Remote { url, password } => (
+            Endpoint::Remote {
+                url: url.clone(),
+                password: password.clone(),
+            },
+            ClientKind::RemoteDesktop,
+        ),
     }
 }
 
@@ -536,7 +512,7 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
     let bounds = view.bounds();
     let vp_pt = (
         bounds.size.width as f32,
-        (bounds.size.height as f32 - 36.0).max(1.0),
+        (bounds.size.height as f32 - 36.0 - TERMINAL_TOP_PADDING_PT).max(1.0),
     );
     let cell_pt = (metrics.cell_w_pt(), metrics.cell_h_pt());
     runtime.on_focus_change(true, vp_pt, cell_pt);
@@ -555,10 +531,10 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
         marked_selected: NSRange::new(0, 0),
         ime_handled_keydown: false,
         last_chrome: None,
-        last_active_workspace_id: None,
         last_preedit_rect: None,
         scroll_accum_px: 0.0,
         drag_tab: None,
+        last_reorder_target: None,
         mouse_in_terminal: false,
         any_mouse_button_down: false,
     };
@@ -622,6 +598,8 @@ fn process_window_wake(window_id: u64) {
     let mut terminate_app = false;
     let mut open_config_paths: Vec<PathBuf> = Vec::new();
     let mut copy_texts: Vec<String> = Vec::new();
+    let mut notifications: Vec<(String, String)> = Vec::new();
+    let mut rename_workspaces: Vec<(String, String)> = Vec::new();
     let mut ring_bell = false;
     let mut new_config: Option<Config> = None;
 
@@ -631,10 +609,16 @@ fn process_window_wake(window_id: u64) {
             ClientAction::OpenNewWindow => open_windows += 1,
             ClientAction::CopyClipboard(text) => copy_texts.push(text),
             ClientAction::Notify { title, body } => {
-                tracing::info!(%title, %body, "terminal desktop notification");
+                notifications.push((title, body));
             }
             ClientAction::Bell => ring_bell = true,
             ClientAction::OpenConfigFile(path) => open_config_paths.push(path),
+            ClientAction::PromptRenameWorkspace {
+                workspace_id,
+                current_name,
+            } => {
+                rename_workspaces.push((workspace_id, current_name));
+            }
             ClientAction::CloseWindow => close_this = true,
             ClientAction::QuitGuiOnly | ClientAction::QuitAllDone => terminate_app = true,
             ClientAction::ConfigChanged(cfg) => {
@@ -647,6 +631,9 @@ fn process_window_wake(window_id: u64) {
     for text in copy_texts {
         write_clipboard(&text);
     }
+    for (title, body) in notifications {
+        deliver_macos_notification(mtm, &title, &body);
+    }
     if ring_bell {
         NSBeep();
     }
@@ -655,6 +642,15 @@ fn process_window_wake(window_id: u64) {
     }
     if let Some(cfg) = new_config {
         apply_config_change(window_id, cfg);
+    }
+    for (workspace_id, current_name) in rename_workspaces {
+        if let Some(new_name) = prompt_rename_workspace(mtm, &current_name)
+            && let Some(rt) =
+                with_app_state(|s| s.windows.get(&window_id).map(|e| Arc::clone(&e.runtime)))
+                    .flatten()
+        {
+            rt.rename_workspace(workspace_id, new_name);
+        }
     }
     for _ in 0..open_windows {
         if let Err(e) = open_new_window(mtm) {
@@ -706,7 +702,7 @@ fn apply_config_change(window_id: u64, cfg: Config) {
                 .map(|c| (c.terminal_viewport.w, c.terminal_viewport.h))
                 .unwrap_or((
                     bounds.size.width as f32,
-                    (bounds.size.height as f32 - 36.0).max(1.0),
+                    (bounds.size.height as f32 - 36.0 - TERMINAL_TOP_PADDING_PT).max(1.0),
                 ));
             entry
                 .runtime
@@ -766,9 +762,6 @@ fn render_window(window_id: u64, force: bool) {
         } else {
             None
         };
-        if let Some(ws_id) = active_workspace_id_from_chrome(&scene.chrome) {
-            entry.last_active_workspace_id = Some(ws_id);
-        }
         entry.last_chrome = Some(scene.chrome.clone());
 
         let opaque = entry.config.opacity >= 0.999;
@@ -804,11 +797,32 @@ fn read_clipboard() -> Option<String> {
 }
 
 fn prompt_rename_tab(mtm: MainThreadMarker, current_title: &str) -> Option<Option<String>> {
-    let alert = NSAlert::new(mtm);
-    alert.setMessageText(&NSString::from_str("Rename Tab"));
-    alert.setInformativeText(&NSString::from_str(
+    prompt_text_dialog(
+        mtm,
+        "Rename Tab",
         "Enter a custom title for this tab (leave empty to reset):",
-    ));
+        current_title,
+    )
+}
+
+fn prompt_rename_workspace(mtm: MainThreadMarker, current_name: &str) -> Option<Option<String>> {
+    prompt_text_dialog(
+        mtm,
+        "Rename Workspace",
+        "Enter a name for this workspace (leave empty for unnamed):",
+        current_name,
+    )
+}
+
+fn prompt_text_dialog(
+    mtm: MainThreadMarker,
+    heading: &str,
+    info: &str,
+    initial: &str,
+) -> Option<Option<String>> {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(heading));
+    alert.setInformativeText(&NSString::from_str(info));
     alert.addButtonWithTitle(&NSString::from_str("OK"));
     alert.addButtonWithTitle(&NSString::from_str("Cancel"));
 
@@ -816,7 +830,7 @@ fn prompt_rename_tab(mtm: MainThreadMarker, current_title: &str) -> Option<Optio
         mtm.alloc(),
         NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(260.0, 24.0)),
     );
-    input.setStringValue(&NSString::from_str(current_title));
+    input.setStringValue(&NSString::from_str(initial));
     alert.setAccessoryView(Some(&input));
 
     let resp = alert.runModal();
@@ -831,6 +845,50 @@ fn prompt_rename_tab(mtm: MainThreadMarker, current_title: &str) -> Option<Optio
     } else {
         None
     }
+}
+
+fn sanitize_notification_text(s: &str, fallback: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(256)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn deliver_macos_notification(mtm: MainThreadMarker, title: &str, body: &str) {
+    let safe_title = sanitize_notification_text(title, "dorat");
+    let safe_body = sanitize_notification_text(body, "Terminal activity");
+    tracing::info!(title = %safe_title, body = %safe_body, "terminal desktop notification");
+
+    let app = NSApplication::sharedApplication(mtm);
+    if !app.isActive() {
+        app.requestUserAttention(NSRequestUserAttentionType::InformationalRequest);
+    }
+
+    // Pass strings strictly via argv (never script interpolation) so arbitrary terminal output
+    // cannot inject AppleScript and bare CLI binaries never crash UNUserNotificationCenter.
+    let _ = Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "display notification (item 2 of argv) with title (item 1 of argv)",
+            "-e",
+            "end run",
+            "--",
+            &safe_title,
+            &safe_body,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 // ---------------------------------------------------------------------------
@@ -1365,10 +1423,9 @@ define_class!(
                                 runtime: Arc::clone(&entry.runtime),
                             };
                         }
-                        // Track tab drag reordering if workspace id is known.
-                        if let Some(ws_id) = active_workspace_id_from_chrome(&chrome)
-                            .or_else(|| entry.last_active_workspace_id.clone())
-                        {
+                        // Track tab drag reordering using authoritative runtime workspace id.
+                        entry.last_reorder_target = None;
+                        if let Some(ws_id) = entry.runtime.active_workspace_id() {
                             entry.drag_tab = Some((ws_id, tab_id.clone()));
                         }
                         entry
@@ -1377,11 +1434,6 @@ define_class!(
                         MouseDownOutcome::None
                     }
                     other => {
-                        if let HitTarget::PopoverItem(PopoverAction::SelectWorkspace(ref ws_id)) =
-                            other
-                        {
-                            entry.last_active_workspace_id = Some(ws_id.clone());
-                        }
                         entry.runtime.handle_hit_target(other, vp_size, cell_pt);
                         MouseDownOutcome::None
                     }
@@ -1425,7 +1477,9 @@ define_class!(
                             .enumerate()
                             .find(|(_, t)| t.rect.contains(x, y))
                         && target_tab.tab_id != *tab_id
+                        && entry.last_reorder_target != Some(new_idx)
                     {
+                        entry.last_reorder_target = Some(new_idx);
                         entry
                             .runtime
                             .reorder_tab(ws_id.clone(), tab_id.clone(), new_idx);
@@ -1539,6 +1593,7 @@ define_class!(
                 } else {
                     MouseButton::WheelDown
                 };
+                let mut consumed_by_mouse = false;
                 for _ in 0..lines.unsigned_abs().min(12) {
                     let input = make_mouse_input(
                         MouseAction::Press,
@@ -1550,10 +1605,14 @@ define_class!(
                         cell_pt,
                         entry.any_mouse_button_down,
                     );
-                    entry.runtime.send_mouse(input, (vp.w, vp.h), cell_pt);
+                    if entry.runtime.send_mouse(input, (vp.w, vp.h), cell_pt) {
+                        consumed_by_mouse = true;
+                    }
                 }
-                // Positive macOS scrollingDeltaY scrolls up into scrollback (negative VT delta).
-                entry.runtime.on_scroll(-lines);
+                if !consumed_by_mouse {
+                    // Positive macOS scrollingDeltaY scrolls up into scrollback (negative VT delta).
+                    entry.runtime.on_scroll(-lines);
+                }
             });
         }
     }
@@ -1783,6 +1842,7 @@ impl DoratView {
             };
             if action == MouseAction::Release {
                 entry.drag_tab = None;
+                entry.last_reorder_target = None;
                 entry.any_mouse_button_down = false;
                 entry.mouse_in_terminal = false;
             } else if action == MouseAction::Press {
@@ -1810,19 +1870,6 @@ impl DoratView {
             entry.runtime.send_mouse(input, (vp.w, vp.h), cell_pt);
         });
     }
-}
-
-fn active_workspace_id_from_chrome(chrome: &ChromeLayout) -> Option<WorkspaceId> {
-    if let Some(pop) = &chrome.popover {
-        for item in &pop.items {
-            if item.active
-                && let HitTarget::PopoverItem(PopoverAction::SelectWorkspace(ws_id)) = &item.target
-            {
-                return Some(ws_id.clone());
-            }
-        }
-    }
-    None
 }
 
 #[allow(clippy::too_many_arguments)]

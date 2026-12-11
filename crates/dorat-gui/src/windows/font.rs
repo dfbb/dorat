@@ -1063,6 +1063,7 @@ pub struct GlyphAtlas {
     cache: HashMap<AtlasCacheKey, AtlasEntry>,
     ct_buf: Vec<u8>,
     rgba_buf: Vec<u8>,
+    generation: u64,
 }
 
 impl GlyphAtlas {
@@ -1090,7 +1091,12 @@ impl GlyphAtlas {
             cache: HashMap::with_capacity(512),
             ct_buf: vec![0u8; (MAX_GLYPH_DIM * MAX_GLYPH_DIM * 3) as usize],
             rgba_buf: vec![0u8; (MAX_GLYPH_DIM * MAX_GLYPH_DIM * 4) as usize],
+            generation: 0,
         })
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn size(&self) -> u32 {
@@ -1104,6 +1110,7 @@ impl GlyphAtlas {
     pub fn clear(&mut self, font: &DWriteFontContext) {
         self.cache.clear();
         self.packer.reset();
+        self.generation = self.generation.wrapping_add(1);
         if let Ok(gpu) = create_atlas_gpu(
             &self.device,
             self.packer.size,
@@ -1162,9 +1169,9 @@ impl GlyphAtlas {
             }
         }
 
-        // Atlas reached 4096×4096 and filled up: reset packing and cache cleanly.
-        self.cache.clear();
-        self.packer.reset();
+        // Atlas reached 4096×4096 and filled up: bump generation and allocate a fresh texture so
+        // callers rebuild the current frame's glyph UV instances cleanly.
+        self.clear(font);
         self.packer.alloc(w, h)
     }
 

@@ -356,8 +356,7 @@ fn main() -> ExitCode {
 
             let opts = GuiLaunchOpts {
                 endpoint: GuiEndpoint::Remote {
-                    http_base: normalized.http_base,
-                    ws_url: normalized.ws_url,
+                    url: normalized,
                     password,
                 },
                 config_path,

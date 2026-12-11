@@ -15,7 +15,9 @@ struct QuadInst {
     float2 size;             // width, height in logical points
     float4 color;            // straight RGBA in [0, 1]
     float radius;            // corner radius in logical points (0 = sharp rect)
-    float3 _pad;
+    float _pad0;             // scalar pads keep 48B stride matching Rust GpuQuadInst
+    float _pad1;
+    float _pad2;
 };
 
 struct QuadOut {

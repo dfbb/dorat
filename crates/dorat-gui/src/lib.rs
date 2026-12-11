@@ -11,8 +11,13 @@ pub mod windows;
 
 #[derive(Debug, Clone)]
 pub enum GuiEndpoint {
-    Local { state_dir: PathBuf },
-    Remote { http_base: String, ws_url: String, password: String },
+    Local {
+        state_dir: PathBuf,
+    },
+    Remote {
+        url: dorat_core::security::NormalizedRemoteUrl,
+        password: String,
+    },
 }
 
 #[derive(Debug, Clone)]
