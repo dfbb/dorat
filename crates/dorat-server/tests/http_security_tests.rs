@@ -1,0 +1,1203 @@
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+use bytes::Bytes;
+use dorat_core::config::RemoteConfig;
+use dorat_core::protocol::{
+    ClientControl, ClientKind, PROTOCOL_VERSION, ResizeReason, ServerControl, WireFrame,
+    decode_frame, try_encode_frame,
+};
+use dorat_core::security::{
+    REMOTE_PASSWORD_HEADER, SESSION_COOKIE_NAME, SecurityError, extract_session_cookie,
+};
+use dorat_server::web_assets::{
+    DORAT_WEB_DIR_ENV, serve_embedded_asset, serve_web_asset_from_dir,
+};
+use dorat_server::{HttpError, RemoteHttpHandle, ServerManager, ServerOpts, spawn_remote_http};
+use futures_util::{SinkExt, StreamExt};
+use http::{HeaderMap, Method, Request, StatusCode, header};
+use http_body_util::{BodyExt, Full};
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Error as WsError;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
+use tokio_tungstenite::tungstenite::protocol::Message;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+const VALID_PASSWORD: &str = "correct-horse-battery-staple-42";
+
+/// Serializes any test touching `DORAT_WEB_DIR` or reading static assets through `serve_web_asset`.
+static WEB_ENV_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let mut rnd = [0u8; 6];
+        let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| {
+            use std::io::Read;
+            f.read_exact(&mut rnd)
+        });
+        let name = format!(
+            "dorat-http-{label}-{}-{:02x}{:02x}{:02x}{:02x}",
+            std::process::id(),
+            rnd[0],
+            rnd[1],
+            rnd[2],
+            rnd[3]
+        );
+        let path = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn opts(&self) -> ServerOpts {
+        ServerOpts {
+            config_path: self.path.join("config.toml"),
+            state_dir: self.path.join("state"),
+            install_signal_handlers: false,
+            watch_config: false,
+            enable_remote_http: false,
+        }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct WebDirEnvGuard {
+    previous: Option<std::ffi::OsString>,
+}
+
+impl WebDirEnvGuard {
+    fn set(val: &std::path::Path) -> Self {
+        let previous = std::env::var_os(DORAT_WEB_DIR_ENV);
+        // SAFETY: callers hold WEB_ENV_LOCK so no concurrent env access occurs across tests.
+        unsafe {
+            std::env::set_var(DORAT_WEB_DIR_ENV, val);
+        }
+        Self { previous }
+    }
+
+    fn clear() -> Self {
+        let previous = std::env::var_os(DORAT_WEB_DIR_ENV);
+        // SAFETY: callers hold WEB_ENV_LOCK so no concurrent env access occurs across tests.
+        unsafe {
+            std::env::remove_var(DORAT_WEB_DIR_ENV);
+        }
+        Self { previous }
+    }
+}
+
+impl Drop for WebDirEnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: callers hold WEB_ENV_LOCK until after this guard drops.
+        unsafe {
+            match &self.previous {
+                Some(v) => std::env::set_var(DORAT_WEB_DIR_ENV, v),
+                None => std::env::remove_var(DORAT_WEB_DIR_ENV),
+            }
+        }
+    }
+}
+
+fn remote_cfg(password: &str) -> RemoteConfig {
+    RemoteConfig {
+        enabled: true,
+        password: password.to_string(),
+        bind_addr: "127.0.0.1".to_string(),
+        port: 0,
+        trusted_proxy: "none".to_string(),
+        trusted_proxy_cidrs: Vec::new(),
+        allow_insecure_http: false,
+    }
+}
+
+async fn start_test_server(
+    label: &str,
+    cfg: RemoteConfig,
+) -> (TempDirGuard, Arc<ServerManager>, RemoteHttpHandle) {
+    let dir = TempDirGuard::new(label);
+    let mgr = ServerManager::new(dir.opts()).expect("ServerManager::new");
+    let handle = spawn_remote_http(&cfg, Arc::clone(&mgr))
+        .await
+        .expect("spawn_remote_http");
+    (dir, mgr, handle)
+}
+
+async fn send_http(
+    addr: SocketAddr,
+    method: Method,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: impl Into<Bytes>,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let stream = TcpStream::connect(addr).await.expect("connect TCP");
+    let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("http1 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, addr.to_string());
+    for (k, v) in extra_headers {
+        builder = builder.header(*k, *v);
+    }
+    let req = builder
+        .body(Full::new(body.into()))
+        .expect("build HTTP request");
+
+    let resp = sender.send_request(req).await.expect("send HTTP request");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect response body")
+        .to_bytes();
+    (status, headers, bytes)
+}
+
+async fn send_raw_http_request(addr: SocketAddr, raw_req: &str) -> String {
+    let mut stream = TcpStream::connect(addr).await.expect("connect raw TCP");
+    stream
+        .write_all(raw_req.as_bytes())
+        .await
+        .expect("write raw request");
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut buf)).await;
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn extract_cookie_pair_from_set_cookie(headers: &HeaderMap) -> String {
+    let set_cookie = headers
+        .get(header::SET_COOKIE)
+        .expect("Set-Cookie header")
+        .to_str()
+        .expect("ASCII Set-Cookie");
+    let token = extract_session_cookie(set_cookie).expect("session cookie token in Set-Cookie");
+    format!("{SESSION_COOKIE_NAME}={token}")
+}
+
+fn build_ws_request(addr: SocketAddr, headers: &[(&str, &str)]) -> http::Request<()> {
+    let url = format!("ws://{addr}/ws");
+    let mut req = url.into_client_request().expect("build ws request");
+    for (k, v) in headers {
+        let name = HeaderName::from_bytes(k.as_bytes()).expect("valid header name");
+        let val = HeaderValue::from_str(v).expect("valid header value");
+        req.headers_mut().insert(name, val);
+    }
+    req
+}
+
+async fn expect_ws_http_status(
+    addr: SocketAddr,
+    headers: &[(&str, &str)],
+    expected_status: StatusCode,
+) -> Option<String> {
+    let req = build_ws_request(addr, headers);
+    match connect_async(req).await {
+        Err(WsError::Http(resp)) => {
+            assert_eq!(
+                resp.status(),
+                expected_status,
+                "unexpected WS HTTP rejection status"
+            );
+            resp.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string)
+        }
+        other => panic!("expected HTTP {expected_status} rejecting WS upgrade, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_http_dual_path_rate_limit_and_origin_enforcement() {
+    // 1. Refuse disabled config, weak password (< 12 chars), and non-loopback plaintext bind.
+    let dir_policy = TempDirGuard::new("policy");
+    let mgr_policy = ServerManager::new(dir_policy.opts()).expect("ServerManager::new");
+
+    let mut disabled_cfg = remote_cfg(VALID_PASSWORD);
+    disabled_cfg.enabled = false;
+    assert!(matches!(
+        spawn_remote_http(&disabled_cfg, Arc::clone(&mgr_policy)).await,
+        Err(HttpError::Disabled)
+    ));
+
+    let weak_cfg = remote_cfg("short-11chr");
+    assert!(matches!(
+        spawn_remote_http(&weak_cfg, Arc::clone(&mgr_policy)).await,
+        Err(HttpError::Security(SecurityError::PasswordTooShort))
+    ));
+
+    let mut non_loopback_cfg = remote_cfg(VALID_PASSWORD);
+    non_loopback_cfg.bind_addr = "0.0.0.0".to_string();
+    non_loopback_cfg.allow_insecure_http = false;
+    assert!(matches!(
+        spawn_remote_http(&non_loopback_cfg, Arc::clone(&mgr_policy)).await,
+        Err(HttpError::Security(
+            SecurityError::InsecureNonLoopbackHttp { .. }
+        ))
+    ));
+    mgr_policy.shutdown();
+
+    // 2. Start loopback server (trusted_proxy = "none") to test Origin, login, cookie, WS, logout, X-Remote-Password non-fallback.
+    let (_dir1, mgr1, handle1) = start_test_server("main", remote_cfg(VALID_PASSWORD)).await;
+    let addr1 = handle1.bound_addr();
+    assert_ne!(addr1.port(), 0);
+    assert_eq!(handle1.listen_addr(), addr1.to_string());
+    let valid_origin = format!("http://{addr1}");
+
+    // 2a. GET /_remote/status unauthenticated -> 200 {"authenticated":false} + Cache-Control: no-store
+    let (status, headers, body) = send_http(addr1, Method::GET, "/_remote/status", &[], "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&body).expect("status JSON");
+    assert_eq!(parsed["authenticated"], false);
+
+    // 2b. Missing, empty, null, and cross-origin Origin on /_remote/login & /_remote/logout -> 403
+    let login_body = serde_json::json!({ "password": VALID_PASSWORD }).to_string();
+    for bad_headers in [
+        vec![("Content-Type", "application/json")],
+        vec![("Content-Type", "application/json"), ("Origin", "")],
+        vec![("Content-Type", "application/json"), ("Origin", "null")],
+        vec![
+            ("Content-Type", "application/json"),
+            ("Origin", "http://evil.example"),
+        ],
+        vec![
+            ("Content-Type", "application/json"),
+            ("Origin", "https://127.0.0.1"),
+        ],
+    ] {
+        let (st, _, _) = send_http(
+            addr1,
+            Method::POST,
+            "/_remote/login",
+            &bad_headers,
+            login_body.clone(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 for {bad_headers:?}");
+    }
+
+    let (st_logout_no_origin, _, _) =
+        send_http(addr1, Method::POST, "/_remote/logout", &[], "").await;
+    assert_eq!(st_logout_no_origin, StatusCode::FORBIDDEN);
+
+    let (st_logout_cross_origin, _, _) = send_http(
+        addr1,
+        Method::POST,
+        "/_remote/logout",
+        &[("Origin", "http://evil.example")],
+        "",
+    )
+    .await;
+    assert_eq!(st_logout_cross_origin, StatusCode::FORBIDDEN);
+
+    // 2c. Successful login sets HttpOnly; SameSite=Lax (and NO Secure even if spoofed X-Forwarded-Proto under trusted_proxy=none!)
+    let (st_login, hdrs_login, _) = send_http(
+        addr1,
+        Method::POST,
+        "/_remote/login",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &valid_origin),
+            ("X-Forwarded-Proto", "https"),
+        ],
+        login_body.clone(),
+    )
+    .await;
+    assert_eq!(st_login, StatusCode::OK);
+    let set_cookie = hdrs_login
+        .get(header::SET_COOKIE)
+        .expect("Set-Cookie")
+        .to_str()
+        .unwrap();
+    assert!(set_cookie.contains(SESSION_COOKIE_NAME));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Lax"));
+    assert!(set_cookie.contains("Path=/"));
+    assert!(
+        !set_cookie.contains("Secure"),
+        "trusted_proxy=none must ignore spoofed X-Forwarded-Proto: https: {set_cookie}"
+    );
+    let cookie_header = extract_cookie_pair_from_set_cookie(&hdrs_login);
+
+    // Status now reports authenticated: true
+    let (st_authed, _, body_authed) = send_http(
+        addr1,
+        Method::GET,
+        "/_remote/status",
+        &[("Cookie", &cookie_header)],
+        "",
+    )
+    .await;
+    assert_eq!(st_authed, StatusCode::OK);
+    let authed_json: serde_json::Value = serde_json::from_slice(&body_authed).unwrap();
+    assert_eq!(authed_json["authenticated"], true);
+
+    // 2d. Cookie WS upgrade rejects missing or cross-origin Origin with 403
+    expect_ws_http_status(addr1, &[("Cookie", &cookie_header)], StatusCode::FORBIDDEN).await;
+    expect_ws_http_status(
+        addr1,
+        &[
+            ("Cookie", &cookie_header),
+            ("Origin", "http://evil.example"),
+        ],
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+
+    // 2e. Wrong X-Remote-Password + valid Cookie MUST return 401 and NEVER fall back to Cookie!
+    expect_ws_http_status(
+        addr1,
+        &[
+            ("Origin", &valid_origin),
+            ("Cookie", &cookie_header),
+            (REMOTE_PASSWORD_HEADER, "wrong-password-123456"),
+        ],
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+
+    // 2f. Valid Cookie + valid Origin WS upgrade works end-to-end with binary WireFrame protocol!
+    let ws_req = build_ws_request(
+        addr1,
+        &[("Origin", &valid_origin), ("Cookie", &cookie_header)],
+    );
+    let (mut ws_stream, ws_resp) = connect_async(ws_req).await.expect("cookie WS connect");
+    assert_eq!(ws_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    // Attempt to claim RemoteDesktop over cookie-auth WS -> server clamps to Web.
+    let hello = WireFrame::client_control(&ClientControl::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        client_kind: ClientKind::RemoteDesktop,
+        vt_build_id: Some("web-xterm".to_string()),
+        supports_snapshot: false,
+        dark: Some(true),
+    })
+    .unwrap();
+    ws_stream
+        .send(Message::Binary(try_encode_frame(&hello).unwrap()))
+        .await
+        .expect("send Hello");
+
+    let first = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+        .await
+        .expect("welcome timeout")
+        .expect("welcome stream item")
+        .expect("welcome ws msg");
+    let Message::Binary(welcome_bytes) = first else {
+        panic!("expected Binary Welcome frame, got {first:?}");
+    };
+    let welcome = decode_frame(&welcome_bytes)
+        .unwrap()
+        .parse_server_control()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(welcome, ServerControl::Welcome { is_local: false, .. }));
+
+    // Next frame should be StateSnapshot.
+    let second = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+        .await
+        .expect("snapshot timeout")
+        .expect("snapshot item")
+        .expect("snapshot ws msg");
+    let Message::Binary(snap_bytes) = second else {
+        panic!("expected Binary StateSnapshot, got {second:?}");
+    };
+    assert!(matches!(
+        decode_frame(&snap_bytes)
+            .unwrap()
+            .parse_server_control()
+            .unwrap()
+            .unwrap(),
+        ServerControl::StateSnapshot { .. }
+    ));
+
+    // Ping / Pong roundtrip
+    let ping = WireFrame::client_control(&ClientControl::Ping { nonce: 777 }).unwrap();
+    ws_stream
+        .send(Message::Binary(try_encode_frame(&ping).unwrap()))
+        .await
+        .expect("send Ping");
+    let pong_msg = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+        .await
+        .expect("pong timeout")
+        .expect("pong item")
+        .expect("pong ws msg");
+    let Message::Binary(pong_bytes) = pong_msg else {
+        panic!("expected Binary Pong, got {pong_msg:?}");
+    };
+    assert_eq!(
+        decode_frame(&pong_bytes)
+            .unwrap()
+            .parse_server_control()
+            .unwrap()
+            .unwrap(),
+        ServerControl::Pong { nonce: 777 }
+    );
+
+    // Create a workspace/tab via WS and verify cookie-auth client is clamped to Web
+    // (sending ResizeTab with DesktopFocus must be rejected with forbidden_resize_reason).
+    let create_ws = WireFrame::client_control(&ClientControl::CreateWorkspace {
+        name: None,
+        color: String::new(),
+        icon: String::new(),
+        cwd: None,
+        cols: Some(80),
+        rows: Some(25),
+        cell_w_px: Some(8),
+        cell_h_px: Some(16),
+    })
+    .unwrap();
+    ws_stream
+        .send(Message::Binary(try_encode_frame(&create_ws).unwrap()))
+        .await
+        .expect("send CreateWorkspace");
+    let created_snap_msg = tokio::time::timeout(Duration::from_secs(5), ws_stream.next())
+        .await
+        .expect("create workspace snapshot timeout")
+        .expect("create workspace item")
+        .expect("create workspace msg");
+    let Message::Binary(created_snap_bytes) = created_snap_msg else {
+        panic!("expected Binary StateSnapshot after CreateWorkspace");
+    };
+    let created_tab_id = match decode_frame(&created_snap_bytes)
+        .unwrap()
+        .parse_server_control()
+        .unwrap()
+        .unwrap()
+    {
+        ServerControl::StateSnapshot { tabs, .. } => tabs[0].id.clone(),
+        other => panic!("expected StateSnapshot, got {other:?}"),
+    };
+    let spoof_resize = WireFrame::client_control(&ClientControl::ResizeTab {
+        tab_id: created_tab_id,
+        cols: 100,
+        rows: 30,
+        cell_w_px: 8,
+        cell_h_px: 16,
+        reason: ResizeReason::DesktopFocus,
+    })
+    .unwrap();
+    ws_stream
+        .send(Message::Binary(try_encode_frame(&spoof_resize).unwrap()))
+        .await
+        .expect("send spoofed DesktopFocus resize");
+    let err_msg = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+        .await
+        .expect("error frame timeout")
+        .expect("error frame item")
+        .expect("error frame msg");
+    let Message::Binary(err_bytes) = err_msg else {
+        panic!("expected Binary Error frame");
+    };
+    assert!(matches!(
+        decode_frame(&err_bytes)
+            .unwrap()
+            .parse_server_control()
+            .unwrap()
+            .unwrap(),
+        ServerControl::Error { code, .. } if code == "forbidden_resize_reason"
+    ));
+
+    // 2g. POST /_remote/logout IMMEDIATELY closes the open WebSocket without waiting for client traffic!
+    let (st_logout, hdrs_logout, _) = send_http(
+        addr1,
+        Method::POST,
+        "/_remote/logout",
+        &[("Origin", &valid_origin), ("Cookie", &cookie_header)],
+        "",
+    )
+    .await;
+    assert_eq!(st_logout, StatusCode::OK);
+    let clear_cookie = hdrs_logout
+        .get(header::SET_COOKIE)
+        .expect("clearing Set-Cookie")
+        .to_str()
+        .unwrap();
+    assert!(clear_cookie.contains("Max-Age=0"));
+
+    let closed_event = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+        .await
+        .expect("open WS must close immediately upon /_remote/logout");
+    match closed_event {
+        Some(Ok(Message::Close(Some(frame)))) => {
+            assert_eq!(frame.code, CloseCode::Policy);
+        }
+        Some(Ok(Message::Close(None))) | None => {}
+        other => panic!("expected WS close after logout, got {other:?}"),
+    }
+
+    // Old session cookie is now revoked on both /_remote/status and /ws.
+    let (_, _, post_logout_body) = send_http(
+        addr1,
+        Method::GET,
+        "/_remote/status",
+        &[("Cookie", &cookie_header)],
+        "",
+    )
+    .await;
+    let post_logout_json: serde_json::Value = serde_json::from_slice(&post_logout_body).unwrap();
+    assert_eq!(post_logout_json["authenticated"], false);
+
+    expect_ws_http_status(
+        addr1,
+        &[("Origin", &valid_origin), ("Cookie", &cookie_header)],
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+
+    handle1.shutdown();
+    mgr1.shutdown();
+
+    // 3. Dedicated fresh server for X-Remote-Password brute-force -> 429 + Retry-After!
+    // Also send rotating forged CF-Connecting-IP / X-Forwarded-For headers under trusted_proxy=none
+    // to prove spoofed proxy headers cannot bypass per-IP rate limiting.
+    let (_dir2, mgr2, handle2) = start_test_server("ratelimit", remote_cfg(VALID_PASSWORD)).await;
+    let addr2 = handle2.bound_addr();
+
+    for attempt in 1..=5 {
+        let fake_ip = format!("198.51.100.{attempt}");
+        expect_ws_http_status(
+            addr2,
+            &[
+                (REMOTE_PASSWORD_HEADER, "bad-password-attempt"),
+                ("CF-Connecting-IP", &fake_ip),
+                ("X-Forwarded-For", &fake_ip),
+            ],
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    }
+    let retry_after = expect_ws_http_status(
+        addr2,
+        &[
+            (REMOTE_PASSWORD_HEADER, VALID_PASSWORD),
+            ("CF-Connecting-IP", "198.51.100.99"),
+            ("X-Forwarded-For", "198.51.100.99"),
+        ],
+        StatusCode::TOO_MANY_REQUESTS,
+    )
+    .await;
+    let retry_secs: u64 = retry_after
+        .expect("Retry-After header on 429")
+        .parse()
+        .expect("numeric Retry-After");
+    assert!((1..=60).contains(&retry_secs));
+
+    // Login path shares the per-IP rate-limit bucket and also returns 429 with Retry-After!
+    let origin2 = format!("http://{addr2}");
+    let (st_login_429, hdrs_login_429, body_login_429) = send_http(
+        addr2,
+        Method::POST,
+        "/_remote/login",
+        &[("Content-Type", "application/json"), ("Origin", &origin2)],
+        serde_json::json!({ "password": VALID_PASSWORD }).to_string(),
+    )
+    .await;
+    assert_eq!(st_login_429, StatusCode::TOO_MANY_REQUESTS);
+    assert!(hdrs_login_429.contains_key(header::RETRY_AFTER));
+    let rl_json: serde_json::Value = serde_json::from_slice(&body_login_429).unwrap();
+    assert!(rl_json["retry_after_secs"].as_u64().is_some_and(|s| s >= 1));
+
+    handle2.shutdown();
+    mgr2.shutdown();
+
+    // 4. Trusted proxy (xff:1 from loopback) + X-Forwarded-Proto: https -> Secure cookie!
+    let mut proxy_cfg = remote_cfg(VALID_PASSWORD);
+    proxy_cfg.trusted_proxy = "xff:1".to_string();
+    let (_dir3, mgr3, handle3) = start_test_server("proxy-https", proxy_cfg).await;
+    let addr3 = handle3.bound_addr();
+
+    let (st_https_login, hdrs_https_login, _) = send_http(
+        addr3,
+        Method::POST,
+        "/_remote/login",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", "https://term.example.com"),
+            ("X-Forwarded-Proto", "https"),
+            ("X-Forwarded-Host", "term.example.com"),
+            ("X-Forwarded-For", "203.0.113.42"),
+        ],
+        serde_json::json!({ "password": VALID_PASSWORD }).to_string(),
+    )
+    .await;
+    assert_eq!(st_https_login, StatusCode::OK);
+    let secure_cookie = hdrs_https_login
+        .get(header::SET_COOKIE)
+        .expect("Set-Cookie")
+        .to_str()
+        .unwrap();
+    assert!(secure_cookie.contains("HttpOnly"));
+    assert!(secure_cookie.contains("SameSite=Lax"));
+    assert!(
+        secure_cookie.contains("Secure"),
+        "trusted proxy X-Forwarded-Proto: https must set Secure flag: {secure_cookie}"
+    );
+    let proxy_cookie = extract_cookie_pair_from_set_cookie(&hdrs_https_login);
+
+    // Cookie WS upgrade via trusted proxy HTTPS headers succeeds, and HTTPS logout clears with Secure.
+    let proxy_ws_req = build_ws_request(
+        addr3,
+        &[
+            ("Origin", "https://term.example.com"),
+            ("X-Forwarded-Proto", "https"),
+            ("X-Forwarded-Host", "term.example.com"),
+            ("X-Forwarded-For", "203.0.113.42"),
+            ("Cookie", &proxy_cookie),
+        ],
+    );
+    let (mut proxy_ws, proxy_ws_resp) = connect_async(proxy_ws_req)
+        .await
+        .expect("trusted proxy HTTPS WS connect");
+    assert_eq!(proxy_ws_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    let (st_https_logout, hdrs_https_logout, _) = send_http(
+        addr3,
+        Method::POST,
+        "/_remote/logout",
+        &[
+            ("Origin", "https://term.example.com"),
+            ("X-Forwarded-Proto", "https"),
+            ("X-Forwarded-Host", "term.example.com"),
+            ("Cookie", &proxy_cookie),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_https_logout, StatusCode::OK);
+    let clear_secure_cookie = hdrs_https_logout
+        .get(header::SET_COOKIE)
+        .expect("clearing Set-Cookie")
+        .to_str()
+        .unwrap();
+    assert!(clear_secure_cookie.contains("Max-Age=0"));
+    assert!(clear_secure_cookie.contains("Secure"));
+
+    let proxy_close = tokio::time::timeout(Duration::from_secs(2), proxy_ws.next())
+        .await
+        .expect("proxy WS closes on logout");
+    assert!(matches!(proxy_close, Some(Ok(Message::Close(_))) | None));
+
+    handle3.shutdown();
+    mgr3.shutdown();
+}
+
+#[tokio::test]
+async fn test_ws_lazy_snapshot_history_and_config_password_rotation_kick() {
+    use dorat_core::protocol::SnapshotPhase;
+
+    let dir = TempDirGuard::new("snapshot-reload");
+    let initial_pw = "initial-password-123456";
+    let rotated_pw = "rotated-password-654321";
+
+    // Write initial config.toml with remote enabled (we bind ephemeral port 0 via rebind_remote_http).
+    std::fs::write(
+        dir.path.join("config.toml"),
+        format!(
+            "[remote]\nenabled = true\npassword = \"{initial_pw}\"\nbind_addr = \"127.0.0.1\"\nport = 31577\n"
+        ),
+    )
+    .expect("write initial config.toml");
+
+    let mut opts = dir.opts();
+    opts.enable_remote_http = false;
+    let mgr = ServerManager::new(opts).expect("ServerManager::new");
+
+    // Rebind using ephemeral port 0 through ServerManager::rebind_remote_http.
+    let mut cfg = mgr.config().remote;
+    cfg.port = 0;
+    mgr.rebind_remote_http(&cfg).await;
+    let listen_addr_str = mgr
+        .status_snapshot()
+        .remote_listen_addr
+        .expect("remote_listen_addr populated after rebind_remote_http");
+    let addr: SocketAddr = listen_addr_str.parse().expect("parse bound SocketAddr");
+
+    // Connect native RemoteDesktop WS client (supports_snapshot: true).
+    let ws_req = build_ws_request(addr, &[(REMOTE_PASSWORD_HEADER, initial_pw)]);
+    let (mut ws_stream, _) = connect_async(ws_req).await.expect("connect WS");
+
+    let hello = WireFrame::client_control(&ClientControl::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        client_kind: ClientKind::RemoteDesktop,
+        vt_build_id: Some(dorat_vt::vt_build_id().to_string()),
+        supports_snapshot: true,
+        dark: Some(true),
+    })
+    .unwrap();
+    ws_stream
+        .send(Message::Binary(try_encode_frame(&hello).unwrap()))
+        .await
+        .unwrap();
+
+    // Drain Welcome + initial StateSnapshot.
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+        .await
+        .unwrap();
+
+    // Create workspace + tab and inject scrollback rows so FramedSnapshot emits Ready + HistoryRecord + Finish.
+    let create_ws = WireFrame::client_control(&ClientControl::CreateWorkspace {
+        name: None,
+        color: String::new(),
+        icon: String::new(),
+        cwd: None,
+        cols: Some(80),
+        rows: Some(25),
+        cell_w_px: Some(8),
+        cell_h_px: Some(16),
+    })
+    .unwrap();
+    ws_stream
+        .send(Message::Binary(try_encode_frame(&create_ws).unwrap()))
+        .await
+        .unwrap();
+
+    let tab_id = loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws_stream.next())
+            .await
+            .expect("create workspace snapshot")
+            .unwrap()
+            .unwrap();
+        if let Message::Binary(bytes) = msg
+            && let Ok(WireFrame::ControlJson(_)) = decode_frame(&bytes)
+            && let Ok(Some(ServerControl::StateSnapshot { tabs, .. })) =
+                decode_frame(&bytes).unwrap().parse_server_control()
+            && !tabs.is_empty()
+        {
+            break tabs[0].id.clone();
+        }
+    };
+
+    // Push 120 lines into authoritative VT so scrollback history pages exist.
+    let mut bulk = Vec::new();
+    for i in 0..120 {
+        bulk.extend_from_slice(format!("scrollback-line-{i:04}-payload-0123456789\r\n").as_bytes());
+    }
+    assert!(mgr.inject_tab_output(&tab_id, bulk));
+
+    // Attach with prefer_snapshot = true and verify Ready -> HistoryRecord(s) -> Finish stream over WS!
+    let attach = WireFrame::client_control(&ClientControl::AttachTab {
+        tab_id: tab_id.clone(),
+        last_seq: None,
+        prefer_snapshot: true,
+        cols: None,
+        rows: None,
+        cell_w_px: None,
+        cell_h_px: None,
+        reason: None,
+    })
+    .unwrap();
+    ws_stream
+        .send(Message::Binary(try_encode_frame(&attach).unwrap()))
+        .await
+        .unwrap();
+
+    let mut saw_ready = false;
+    let mut saw_history = false;
+    let mut saw_finish = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !saw_finish && tokio::time::Instant::now() < deadline {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+            .await
+            .expect("snapshot chunk timeout")
+            .unwrap()
+            .unwrap();
+        if let Message::Binary(bytes) = msg
+            && let Ok(WireFrame::SnapshotChunk {
+                tab_id: tid,
+                phase,
+                data,
+                ..
+            }) = decode_frame(&bytes)
+            && tid == tab_id
+        {
+            match phase {
+                SnapshotPhase::Ready => {
+                    assert!(!data.is_empty());
+                    saw_ready = true;
+                }
+                SnapshotPhase::HistoryRecord => {
+                    assert!(saw_ready, "Ready must precede HistoryRecord");
+                    assert!(!data.is_empty());
+                    saw_history = true;
+                }
+                SnapshotPhase::Finish => {
+                    assert!(saw_ready, "Ready must precede Finish");
+                    saw_finish = true;
+                }
+            }
+        }
+    }
+    assert!(saw_ready && saw_history && saw_finish);
+
+    // Rotate password in config.toml and trigger hot-reload -> existing WS must disconnect immediately!
+    std::fs::write(
+        dir.path.join("config.toml"),
+        format!(
+            "[remote]\nenabled = true\npassword = \"{rotated_pw}\"\nbind_addr = \"127.0.0.1\"\nport = 31577\n"
+        ),
+    )
+    .expect("write rotated config.toml");
+    mgr.reload_config().await;
+
+    let kicked = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(item) = ws_stream.next().await {
+            match item {
+                Ok(Message::Close(_)) => return true,
+                Ok(_) => continue,
+                Err(_) => return true,
+            }
+        }
+        true
+    })
+    .await
+    .expect("existing WS must close promptly on password rotation");
+    assert!(kicked);
+
+    // Old password rejected, new password accepted on the same bound listener.
+    expect_ws_http_status(
+        addr,
+        &[(REMOTE_PASSWORD_HEADER, initial_pw)],
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    let rotated_ws_req = build_ws_request(addr, &[(REMOTE_PASSWORD_HEADER, rotated_pw)]);
+    let (_ws2, resp2) = connect_async(rotated_ws_req)
+        .await
+        .expect("rotated password WS connect");
+    assert_eq!(resp2.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    mgr.shutdown_async().await;
+}
+
+#[tokio::test]
+async fn test_remote_desktop_password_ws_connect_and_kick() {
+    let (_dir, mgr, handle) = start_test_server("desktop-ws", remote_cfg(VALID_PASSWORD)).await;
+    let addr = handle.bound_addr();
+
+    // Native remote desktop client authenticates via X-Remote-Password without Origin or Cookie.
+    let ws_req = build_ws_request(addr, &[(REMOTE_PASSWORD_HEADER, VALID_PASSWORD)]);
+    let (mut ws_stream, resp) = connect_async(ws_req)
+        .await
+        .expect("X-Remote-Password WS connect");
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    let hello = WireFrame::client_control(&ClientControl::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        client_kind: ClientKind::RemoteDesktop,
+        vt_build_id: Some(dorat_vt::vt_build_id().to_string()),
+        supports_snapshot: true,
+        dark: Some(true),
+    })
+    .unwrap();
+    ws_stream
+        .send(Message::Binary(try_encode_frame(&hello).unwrap()))
+        .await
+        .expect("send Hello");
+
+    let welcome_msg = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+        .await
+        .expect("welcome timeout")
+        .expect("welcome item")
+        .expect("welcome msg");
+    let Message::Binary(bytes) = welcome_msg else {
+        panic!("expected Binary Welcome");
+    };
+    assert!(matches!(
+        decode_frame(&bytes)
+            .unwrap()
+            .parse_server_control()
+            .unwrap()
+            .unwrap(),
+        ServerControl::Welcome { is_local: false, .. }
+    ));
+
+    // Drain StateSnapshot
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+        .await
+        .expect("state snapshot");
+
+    assert_eq!(mgr.status_snapshot().remote_clients, 1);
+
+    // Kicking all remote clients (e.g. password rotation) immediately closes this WS too.
+    assert_eq!(mgr.kick_remote_clients(None), 1);
+    let close_ev = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+        .await
+        .expect("WS must close after kick_remote_clients");
+    assert!(matches!(close_ev, Some(Ok(Message::Close(_))) | None));
+
+    handle.shutdown();
+    mgr.shutdown();
+}
+
+#[tokio::test]
+async fn test_static_web_assets_gzip_and_dorat_web_dir_traversal_guard() {
+    // Hold env lock for static-asset tests so embedded & DORAT_WEB_DIR checks never race.
+    let _lock = WEB_ENV_LOCK.lock().await;
+
+    // 1. Verify embedded pre-gzipped & raw assets over live HTTP when DORAT_WEB_DIR is unset.
+    {
+        let _clear = WebDirEnvGuard::clear();
+        let (_dir, mgr, handle) = start_test_server("static-gz", remote_cfg(VALID_PASSWORD)).await;
+        let addr = handle.bound_addr();
+
+        // GET / with Accept-Encoding: gzip
+        let (st_gz, hdrs_gz, body_gz) = send_http(
+            addr,
+            Method::GET,
+            "/",
+            &[("Accept-Encoding", "gzip, deflate")],
+            "",
+        )
+        .await;
+        assert_eq!(st_gz, StatusCode::OK);
+        assert_eq!(
+            hdrs_gz
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            hdrs_gz
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(
+            hdrs_gz.get(header::VARY).and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
+        assert_eq!(
+            hdrs_gz
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert!(body_gz.starts_with(&[0x1f, 0x8b, 0x08]), "must be valid gzip");
+
+        // GET / without Accept-Encoding -> raw uncompressed bytes
+        let (st_raw, hdrs_raw, body_raw) = send_http(addr, Method::GET, "/", &[], "").await;
+        assert_eq!(st_raw, StatusCode::OK);
+        assert!(!hdrs_raw.contains_key(header::CONTENT_ENCODING));
+        assert_eq!(
+            hdrs_raw
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert!(body_gz.len() < body_raw.len(), "gzip should compress HTML");
+
+        // Accept-Encoding: gzip;q=0 must also serve raw uncompressed bytes.
+        let (st_q0, hdrs_q0, body_q0) = send_http(
+            addr,
+            Method::GET,
+            "/",
+            &[("Accept-Encoding", "gzip;q=0")],
+            "",
+        )
+        .await;
+        assert_eq!(st_q0, StatusCode::OK);
+        assert!(!hdrs_q0.contains_key(header::CONTENT_ENCODING));
+        assert_eq!(body_q0, body_raw);
+
+        // HEAD / returns headers with empty body, and POST /index.html returns 405.
+        let (st_head, hdrs_head, body_head) = send_http(
+            addr,
+            Method::HEAD,
+            "/",
+            &[("Accept-Encoding", "gzip")],
+            "",
+        )
+        .await;
+        assert_eq!(st_head, StatusCode::OK);
+        assert!(body_head.is_empty());
+        assert_eq!(
+            hdrs_head
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+
+        let (st_post_static, _, _) = send_http(addr, Method::POST, "/index.html", &[], "").await;
+        assert_eq!(st_post_static, StatusCode::METHOD_NOT_ALLOWED);
+
+        // Verify gzip payload decompresses byte-for-byte identically to raw HTML.
+        let mut child = Command::new("gzip")
+            .arg("-dc")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn system gzip -dc");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(&body_gz)
+            .expect("write gz bytes");
+        let output = child.wait_with_output().expect("wait gzip -dc");
+        assert!(output.status.success(), "gzip -dc must succeed");
+        assert_eq!(output.stdout.as_slice(), body_raw.as_ref());
+        let html_str = std::str::from_utf8(&body_raw).expect("UTF-8 index.html");
+        assert!(html_str.contains("<!DOCTYPE html>"));
+        assert!(html_str.contains("./js/app.js"));
+
+        // Verify JS / CSS / vendor ES modules & exclusion of web/test/
+        let (st_css, hdrs_css, _) = send_http(addr, Method::GET, "/style.css", &[], "").await;
+        assert_eq!(st_css, StatusCode::OK);
+        assert_eq!(
+            hdrs_css
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/css; charset=utf-8")
+        );
+
+        let (st_js, hdrs_js, _) = send_http(
+            addr,
+            Method::GET,
+            "/vendor/xterm.mjs",
+            &[("Accept-Encoding", "gzip")],
+            "",
+        )
+        .await;
+        assert_eq!(st_js, StatusCode::OK);
+        assert_eq!(
+            hdrs_js
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/javascript; charset=utf-8")
+        );
+        assert_eq!(
+            hdrs_js
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+
+        let (st_test_excluded, _, _) =
+            send_http(addr, Method::GET, "/test/scale.test.mjs", &[], "").await;
+        assert_eq!(st_test_excluded, StatusCode::NOT_FOUND);
+        assert!(serve_embedded_asset("/test/scale.test.mjs", false).is_none());
+
+        handle.shutdown();
+        mgr.shutdown();
+    }
+
+    // 2. Verify DORAT_WEB_DIR hot-reload and strict canonical path-traversal + symlink escape blocking.
+    let tmp_root = TempDirGuard::new("webdir");
+    let web_dir = tmp_root.path.join("web");
+    let outside_secret = tmp_root.path.join("secret.txt");
+    std::fs::create_dir_all(web_dir.join("js")).unwrap();
+    std::fs::write(web_dir.join("index.html"), b"<html>hot-reload-ok</html>").unwrap();
+    std::fs::write(web_dir.join("js/app.js"), b"console.log('hot');").unwrap();
+    std::fs::write(&outside_secret, b"TOP_SECRET_DATA").unwrap();
+
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(&outside_secret, web_dir.join("escape.txt"));
+    }
+
+    // Direct unit checks on serve_web_asset_from_dir
+    let ok_index = serve_web_asset_from_dir(&web_dir, "/").expect("hot-reload index.html");
+    assert_eq!(ok_index.body, b"<html>hot-reload-ok</html>");
+    assert!(!ok_index.is_gzip);
+
+    for bad_path in [
+        "../../etc/passwd",
+        "/../../etc/passwd",
+        "/../secret.txt",
+        "/js/../../secret.txt",
+        "/%2e%2e/secret.txt",
+        "/%2e%2e/%2e%2e/etc/passwd",
+        "/..\\secret.txt",
+        "/index.html\0.txt",
+        "/index.html%00.txt",
+        "/escape.txt", // symlink escaping web_dir!
+    ] {
+        assert!(
+            serve_web_asset_from_dir(&web_dir, bad_path).is_none(),
+            "DORAT_WEB_DIR must reject traversal/escape path: {bad_path:?}"
+        );
+    }
+
+    // Live HTTP checks with DORAT_WEB_DIR set, including raw TCP un-normalized `..` paths.
+    {
+        let _set = WebDirEnvGuard::set(&web_dir);
+        let (_dir, mgr, handle) =
+            start_test_server("hot-reload-http", remote_cfg(VALID_PASSWORD)).await;
+        let addr = handle.bound_addr();
+
+        let (st_hot, hdrs_hot, body_hot) = send_http(
+            addr,
+            Method::GET,
+            "/",
+            &[("Accept-Encoding", "gzip")],
+            "",
+        )
+        .await;
+        assert_eq!(st_hot, StatusCode::OK);
+        assert!(!hdrs_hot.contains_key(header::CONTENT_ENCODING));
+        assert_eq!(body_hot.as_ref(), b"<html>hot-reload-ok</html>");
+
+        let raw_traversal = send_raw_http_request(
+            addr,
+            &format!(
+                "GET /../../etc/passwd HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            raw_traversal.starts_with("HTTP/1.1 404 "),
+            "expected 404 for raw traversal, got: {raw_traversal}"
+        );
+
+        let raw_encoded_traversal = send_raw_http_request(
+            addr,
+            &format!(
+                "GET /%2e%2e/secret.txt HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            raw_encoded_traversal.starts_with("HTTP/1.1 404 "),
+            "expected 404 for percent-encoded traversal, got: {raw_encoded_traversal}"
+        );
+
+        let (st_symlink, _, _) = send_http(addr, Method::GET, "/escape.txt", &[], "").await;
+        assert_eq!(st_symlink, StatusCode::NOT_FOUND);
+
+        handle.shutdown();
+        mgr.shutdown();
+    }
+}
