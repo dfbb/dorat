@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="i47_platinum" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#FAF8F3"/>
+      <stop offset="55%" stop-color="#E4DFD3"/>
+      <stop offset="100%" stop-color="#C6BFB0"/>
+    </linearGradient>
+    <linearGradient id="i47_blue" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="50%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="i47_well" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E3A8A"/>
+      <stop offset="100%" stop-color="#151C2C"/>
+    </linearGradient>
+    <linearGradient id="i47_arrow" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#86EFAC"/>
+      <stop offset="40%" stop-color="#4ADE80"/>
+      <stop offset="78%" stop-color="#22C55E"/>
+      <stop offset="100%" stop-color="#16A34A"/>
+    </linearGradient>
+    <clipPath id="i47_front_clip">
+      <path d="M 4.2 19.4 L 11.4 19.4 C 12.0 21.8 13.7 23.0 16.0 23.0 C 18.3 23.0 20.0 21.8 20.6 19.4 L 27.8 19.4 L 27.8 25.0 C 27.8 26.2 26.8 27.2 25.6 27.2 L 6.4 27.2 C 5.2 27.2 4.2 26.2 4.2 25.0 Z"/>
+    </clipPath>
+  </defs>
+  <ellipse cx="16" cy="27.8" rx="11.0" ry="1.15" fill="#1E2430" opacity="0.15"/>
+  <polygon points="6.6,14.2 25.4,14.2 27.8,19.4 4.2,19.4" fill="url(#i47_platinum)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <polygon points="8.0,15.5 24.0,15.5 25.8,19.8 6.2,19.8" fill="url(#i47_well)"/>
+  <polygon points="8.6,16.2 23.4,16.2 24.4,19.9 7.6,19.9" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.0" stroke-linejoin="round"/>
+  <polygon points="7.8,17.9 24.2,17.9 25.2,21.8 6.8,21.8" fill="#FAF8F3" stroke="#1E2430" stroke-width="1.0" stroke-linejoin="round"/>
+  <g clip-path="url(#i47_front_clip)">
+    <rect x="4.2" y="19.4" width="23.6" height="7.8" fill="url(#i47_blue)"/>
+    <rect x="4.2" y="19.4" width="23.6" height="1.7" fill="url(#i47_platinum)"/>
+    <line x1="4.2" y1="21.1" x2="11.8" y2="21.1" stroke="#1E2430" stroke-width="0.9" opacity="0.5"/>
+    <line x1="20.2" y1="21.1" x2="27.8" y2="21.1" stroke="#1E2430" stroke-width="0.9" opacity="0.5"/>
+    <line x1="6.4" y1="25.8" x2="25.6" y2="25.8" stroke="#1D4ED8" stroke-width="1.1" stroke-linecap="round" opacity="0.55"/>
+  </g>
+  <path fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" d="M 4.2 19.4 L 11.4 19.4 C 12.0 21.8 13.7 23.0 16.0 23.0 C 18.3 23.0 20.0 21.8 20.6 19.4 L 27.8 19.4 L 27.8 25.0 C 27.8 26.2 26.8 27.2 25.6 27.2 L 6.4 27.2 C 5.2 27.2 4.2 26.2 4.2 25.0 Z"/>
+  <path fill="url(#i47_arrow)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" d="M 13.5 4.4 L 18.5 4.4 L 18.5 10.6 L 21.8 10.6 L 16.0 16.8 L 10.2 10.6 L 13.5 10.6 Z"/>
+  <line x1="15.0" y1="5.8" x2="15.0" y2="11.4" stroke="#DCFCE7" stroke-width="1.15" stroke-linecap="round" opacity="0.8"/>
+</svg>

@@ -17,7 +17,10 @@ use dorat_core::security::{
 use dorat_server::web_assets::{
     DORAT_WEB_DIR_ENV, serve_embedded_asset, serve_web_asset_from_dir,
 };
-use dorat_server::{HttpError, RemoteHttpHandle, ServerManager, ServerOpts, spawn_remote_http};
+use dorat_server::{
+    HttpError, RemoteHttpHandle, ServerManager, ServerOpts, select_server_close_frame,
+    spawn_remote_http,
+};
 use futures_util::{SinkExt, StreamExt};
 use http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
@@ -1200,4 +1203,198 @@ async fn test_static_web_assets_gzip_and_dorat_web_dir_traversal_guard() {
         handle.shutdown();
         mgr.shutdown();
     }
+}
+
+#[tokio::test]
+async fn test_select_server_close_frame_away_vs_policy() {
+    let dir = TempDirGuard::new("close-frame-unit");
+    let mut opts = dir.opts();
+    opts.enable_remote_http = false;
+    std::fs::write(
+        &opts.config_path,
+        format!("[remote]\nenabled = true\npassword = \"{VALID_PASSWORD}\"\n"),
+    )
+    .expect("write config.toml");
+    let mgr = ServerManager::new(opts).expect("ServerManager::new");
+
+    let valid_tok = mgr.auth_guard().issue_session().expect("issue session");
+    let (_cid, outbound) = mgr.register_client(false, Some(valid_tok.clone()));
+
+    // Listener rebind/shutdown with valid cookie session -> CloseCode::Away (1001).
+    let rebind_cookie =
+        select_server_close_frame(&outbound, &mgr, Some(&valid_tok), true);
+    assert_eq!(rebind_cookie.code, CloseCode::Away);
+
+    // Listener rebind/shutdown for password-auth RemoteDesktop (no cookie) -> CloseCode::Away (1001).
+    let rebind_desktop = select_server_close_frame(&outbound, &mgr, None, true);
+    assert_eq!(rebind_desktop.code, CloseCode::Away);
+
+    // Revoked session -> CloseCode::Policy (1008), even if listener is also shutting down.
+    mgr.auth_guard().revoke_session(&valid_tok);
+    let revoked = select_server_close_frame(&outbound, &mgr, Some(&valid_tok), false);
+    assert_eq!(revoked.code, CloseCode::Policy);
+    let revoked_during_rebind =
+        select_server_close_frame(&outbound, &mgr, Some(&valid_tok), true);
+    assert_eq!(revoked_during_rebind.code, CloseCode::Policy);
+
+    // Server shutdown -> CloseCode::Away (1001).
+    mgr.shutdown();
+    let shutting_down = select_server_close_frame(&outbound, &mgr, None, false);
+    assert_eq!(shutting_down.code, CloseCode::Away);
+}
+
+#[tokio::test]
+async fn test_http_listener_rebind_sends_close_code_away_and_logout_sends_policy() {
+    let dir = TempDirGuard::new("http-rebind-close-code");
+    std::fs::write(
+        dir.path.join("config.toml"),
+        format!(
+            "[remote]\nenabled = true\npassword = \"{VALID_PASSWORD}\"\nbind_addr = \"127.0.0.1\"\nport = 0\n"
+        ),
+    )
+    .expect("write config.toml");
+
+    let mut opts = dir.opts();
+    opts.enable_remote_http = false;
+    let mgr = ServerManager::new(opts).expect("ServerManager::new");
+
+    let mut cfg = mgr.config().remote;
+    cfg.port = 0;
+    mgr.rebind_remote_http(&cfg).await;
+    let addr1: SocketAddr = mgr
+        .status_snapshot()
+        .remote_listen_addr
+        .expect("bound addr 1")
+        .parse()
+        .expect("parse addr 1");
+
+    // 1. Log in and establish cookie-authenticated WebSocket on listener #1.
+    let origin1 = format!("http://{addr1}");
+    let (status, headers, _) = send_http(
+        addr1,
+        Method::POST,
+        "/_remote/login",
+        &[("origin", &origin1), ("content-type", "application/json")],
+        format!(r#"{{"password":"{VALID_PASSWORD}"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cookie_pair = extract_cookie_pair_from_set_cookie(&headers);
+
+    let ws_req1 = build_ws_request(addr1, &[("Origin", &origin1), ("Cookie", &cookie_pair)]);
+    let (mut ws1, _) = connect_async(ws_req1).await.expect("connect WS #1");
+    let hello = WireFrame::client_control(&ClientControl::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        client_kind: ClientKind::Web,
+        vt_build_id: Some("web-xterm".to_string()),
+        supports_snapshot: false,
+        dark: Some(true),
+    })
+    .unwrap();
+    ws1.send(Message::Binary(try_encode_frame(&hello).unwrap()))
+        .await
+        .expect("send Hello #1");
+
+    let welcome_msg = tokio::time::timeout(Duration::from_secs(2), ws1.next())
+        .await
+        .expect("welcome timeout")
+        .expect("welcome item")
+        .expect("welcome msg");
+    let Message::Binary(welcome_bytes) = welcome_msg else {
+        panic!("expected Binary Welcome, got {welcome_msg:?}");
+    };
+    match decode_frame(&welcome_bytes)
+        .unwrap()
+        .parse_server_control()
+        .unwrap()
+        .unwrap()
+    {
+        ServerControl::Welcome {
+            server_instance_id, ..
+        } => {
+            assert_eq!(server_instance_id, mgr.server_instance_id());
+        }
+        other => panic!("expected Welcome, got {other:?}"),
+    }
+    // Drain initial StateSnapshot.
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws1.next())
+        .await
+        .expect("snapshot timeout");
+
+    // 2. Rebind HTTP listener (same password, new port) -> WS #1 MUST receive CloseCode::Away (1001)!
+    mgr.rebind_remote_http(&cfg).await;
+    let rebind_close_code = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(item) = ws1.next().await {
+            if let Ok(Message::Close(Some(cf))) = item {
+                return Some(cf.code);
+            }
+        }
+        None
+    })
+    .await
+    .expect("WS #1 must close promptly on listener rebind");
+    assert_eq!(
+        rebind_close_code,
+        Some(CloseCode::Away),
+        "HTTP listener rebind must send CloseCode::Away (1001), never 1008"
+    );
+
+    // 3. Session cookie remains valid on listener #2; explicit logout revokes with CloseCode::Policy (1008).
+    let addr2: SocketAddr = mgr
+        .status_snapshot()
+        .remote_listen_addr
+        .expect("bound addr 2")
+        .parse()
+        .expect("parse addr 2");
+    let origin2 = format!("http://{addr2}");
+    let (st_status, _, st_body) = send_http(
+        addr2,
+        Method::GET,
+        "/_remote/status",
+        &[("cookie", &cookie_pair)],
+        "",
+    )
+    .await;
+    assert_eq!(st_status, StatusCode::OK);
+    assert_eq!(st_body.as_ref(), br#"{"authenticated":true}"#);
+
+    let ws_req2 = build_ws_request(addr2, &[("Origin", &origin2), ("Cookie", &cookie_pair)]);
+    let (mut ws2, _) = connect_async(ws_req2).await.expect("connect WS #2");
+    ws2.send(Message::Binary(try_encode_frame(&hello).unwrap()))
+        .await
+        .expect("send Hello #2");
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws2.next())
+        .await
+        .expect("welcome #2");
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws2.next())
+        .await
+        .expect("snapshot #2");
+
+    let (logout_st, _, _) = send_http(
+        addr2,
+        Method::POST,
+        "/_remote/logout",
+        &[("origin", &origin2), ("cookie", &cookie_pair)],
+        "",
+    )
+    .await;
+    assert_eq!(logout_st, StatusCode::OK);
+
+    let logout_close_code = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(item) = ws2.next().await {
+            if let Ok(Message::Close(Some(cf))) = item {
+                return Some(cf.code);
+            }
+        }
+        None
+    })
+    .await
+    .expect("WS #2 must close promptly on session logout");
+    assert_eq!(
+        logout_close_code,
+        Some(CloseCode::Policy),
+        "session revocation/logout must send CloseCode::Policy (1008)"
+    );
+
+    mgr.shutdown_async().await;
 }

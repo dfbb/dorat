@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use dorat_core::grid::{
-    MIN_COLS, MIN_ROWS, compute_target_grid, compute_viewport_transform, inverse_map_point,
+    MIN_COLS, MIN_ROWS, ViewportTransform, compute_desktop_target_grid, compute_target_grid,
+    compute_viewport_transform, inverse_map_point,
 };
 use dorat_core::workspace::{
     CloseTabOutcome, StoreError, TabExitState, WorkspaceStore, parse_osc7_uri_to_local_path,
@@ -275,7 +276,7 @@ fn test_workspace_lifecycle_1a_and_named_json_persistence() {
             &empty_named_ws,
             Some(Some("Notes".into())),
             Some("#f9e2af".into()),
-            Some("note".into()),
+            Some("notebook".into()),
         )
         .unwrap();
     assert_eq!(
@@ -307,7 +308,7 @@ fn test_workspace_lifecycle_1a_and_named_json_persistence() {
     let loaded_notes = loaded.workspace(&empty_named_ws).unwrap();
     assert_eq!(loaded_notes.name.as_deref(), Some("Notes"));
     assert_eq!(loaded_notes.color, "#f9e2af");
-    assert_eq!(loaded_notes.icon, "note");
+    assert_eq!(loaded_notes.icon, "notebook");
     assert!(loaded_notes.tab_ids.is_empty());
 
     // "Work" preserves exact reordered tab order, custom titles, and cwds.
@@ -543,4 +544,126 @@ fn test_osc7_uri_decoding() {
         None
     );
     assert_eq!(parse_osc7_uri_to_local_path("C:relative", None), None);
+}
+
+#[test]
+fn test_desktop_unscaled_viewport_and_target_grid() {
+    // Normal desktop viewport (>= 80x25): exact floor cells, scale 1.0.
+    let normal = compute_desktop_target_grid(1200.0, 800.0, 8.0, 16.0);
+    assert_eq!(normal.cols, 150);
+    assert_eq!(normal.rows, 50);
+    assert_eq!(normal.scale, 1.0);
+
+    // Narrow tall viewport (< 80 cols): cols clamped to 80, rows fit naturally, scale stays 1.0.
+    let narrow = compute_desktop_target_grid(390.0, 700.0, 8.0, 16.0);
+    assert_eq!(narrow.cols, MIN_COLS);
+    assert_eq!(narrow.rows, 43);
+    assert_eq!(narrow.scale, 1.0);
+
+    // Wide short viewport (< 25 rows): rows clamped to 25, cols fit naturally, scale stays 1.0.
+    let short_wide = compute_desktop_target_grid(1200.0, 300.0, 8.0, 16.0);
+    assert_eq!(short_wide.cols, 150);
+    assert_eq!(short_wide.rows, MIN_ROWS);
+    assert_eq!(short_wide.scale, 1.0);
+
+    // Tiny viewport (both axes < 80x25): clamped to 80x25, scale strictly 1.0 (never shrinks font).
+    let tiny = compute_desktop_target_grid(400.0, 300.0, 8.0, 16.0);
+    assert_eq!(tiny.cols, MIN_COLS);
+    assert_eq!(tiny.rows, MIN_ROWS);
+    assert_eq!(tiny.scale, 1.0);
+
+    // Invalid/non-finite inputs fall back to 80x25 @ scale 1.0.
+    for (vw, vh, cw, ch) in [
+        (0.0, 500.0, 8.0, 16.0),
+        (500.0, -10.0, 8.0, 16.0),
+        (f32::NAN, 500.0, 8.0, 16.0),
+        (f32::INFINITY, 500.0, 8.0, 16.0),
+        (800.0, 600.0, 0.0, 16.0),
+    ] {
+        let g = compute_desktop_target_grid(vw, vh, cw, ch);
+        assert_eq!(g.cols, MIN_COLS);
+        assert_eq!(g.rows, MIN_ROWS);
+        assert_eq!(g.scale, 1.0);
+    }
+
+    // ViewportTransform::unscaled always keeps scale=1.0, offset=(0,0) regardless of grid size.
+    let tf = ViewportTransform::unscaled(160, 45, 8.0, 16.0);
+    assert_eq!(tf.scale, 1.0);
+    assert_eq!(tf.offset_x, 0.0);
+    assert_eq!(tf.offset_y, 0.0);
+    assert_eq!(tf.scaled_w, 1280.0);
+    assert_eq!(tf.scaled_h, 720.0);
+    assert_eq!(tf.cell_w, 8.0);
+    assert_eq!(tf.cell_h, 16.0);
+    assert_eq!(tf.cols, 160);
+    assert_eq!(tf.rows, 45);
+    assert_eq!(inverse_map_point(0.0, 0.0, &tf), Some((0, 0)));
+    assert_eq!(inverse_map_point(1279.9, 719.9, &tf), Some((159, 44)));
+    assert_eq!(inverse_map_point(1280.0, 0.0, &tf), None);
+
+    // Invalid inputs to ViewportTransform::unscaled do not panic and remain scale=1.0.
+    let tf_zero = ViewportTransform::unscaled(0, 25, 8.0, 16.0);
+    assert_eq!(tf_zero.scale, 1.0);
+    assert_eq!(tf_zero.scaled_w, 0.0);
+    assert_eq!(tf_zero.scaled_h, 0.0);
+    assert_eq!(inverse_map_point(0.0, 0.0, &tf_zero), None);
+
+    let tf_nan = ViewportTransform::unscaled(80, 25, f32::NAN, -1.0);
+    assert_eq!(tf_nan.scale, 1.0);
+    assert_eq!(tf_nan.cell_w, 0.0);
+    assert_eq!(tf_nan.cell_h, 0.0);
+    assert_eq!(tf_nan.scaled_w, 0.0);
+    assert_eq!(tf_nan.scaled_h, 0.0);
+}
+
+#[test]
+fn test_workspace_icon_normalization_on_create_update_and_load() {
+    let mut store = WorkspaceStore::new_empty();
+
+    // Empty and unknown icons fall back to "terminal" on create.
+    let (ws_empty, _) = store.create_workspace(Some("Alpha".into()), "#89b4fa".into(), "".into());
+    assert_eq!(store.workspace(&ws_empty).unwrap().icon, "terminal");
+
+    let (ws_unknown, _) =
+        store.create_workspace(Some("Beta".into()), "#a6e3a1".into(), "nonexistent-slug".into());
+    assert_eq!(store.workspace(&ws_unknown).unwrap().icon, "terminal");
+
+    // Valid icon preserved on update; unknown icon falls back to "terminal".
+    store
+        .update_workspace(&ws_empty, None, None, Some("rocket".into()))
+        .unwrap();
+    assert_eq!(store.workspace(&ws_empty).unwrap().icon, "rocket");
+
+    store
+        .update_workspace(&ws_empty, None, None, Some("bogus".into()))
+        .unwrap();
+    assert_eq!(store.workspace(&ws_empty).unwrap().icon, "terminal");
+
+    // Persisted JSON with legacy/unknown/missing icon fields normalizes cleanly on load.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "dorat-ws-icon-norm-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let json_path = tmp_dir.join("workspaces.json");
+    std::fs::write(
+        &json_path,
+        r##"{
+            "version": 1,
+            "workspaces": [
+                {"id": "ws-1", "name": "Valid", "color": "#89b4fa", "icon": "compass", "tabs": []},
+                {"id": "ws-2", "name": "Legacy", "color": "#a6e3a1", "icon": "note", "tabs": []},
+                {"id": "ws-3", "name": "Missing", "color": "#f9e2af", "tabs": []}
+            ]
+        }"##,
+    )
+    .unwrap();
+
+    let loaded = WorkspaceStore::load_named_workspaces(&json_path).unwrap();
+    assert_eq!(loaded.workspace("ws-1").unwrap().icon, "compass");
+    assert_eq!(loaded.workspace("ws-2").unwrap().icon, "terminal");
+    assert_eq!(loaded.workspace("ws-3").unwrap().icon, "terminal");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

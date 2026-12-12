@@ -22,16 +22,19 @@ use objc2_io_surface::{
 };
 use objc2_metal::{
     MTLBlendFactor, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer,
-    MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary,
-    MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-    MTLResourceOptions, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
-    MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
+    MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice,
+    MTLDevice, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion,
+    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
+    MTLRenderPipelineState, MTLResourceOptions, MTLSize, MTLStorageMode, MTLStoreAction,
+    MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 use objc2_quartz_core::{CALayer, CATransaction};
 
 use crate::GuiError;
-use crate::macos::font::{AtlasKind, AtlasUpload, CoreTextFontAtlas, FontMetrics};
+use crate::icons_atlas::{
+    ICON_ATLAS_DIM, ICON_TILE_PX, workspace_icon_atlas_bgra, workspace_icon_uv_px,
+};
+use crate::macos::font::{AtlasKind, CoreTextFontAtlas, FontMetrics};
 
 pub const MAX_SURFACE_SLOTS: usize = 3;
 const INITIAL_QUAD_CAPACITY: usize = 4096;
@@ -78,6 +81,33 @@ const _: () = {
     assert!(std::mem::size_of::<GpuQuadInst>() == 48);
     assert!(std::mem::size_of::<GpuTextInst>() == 64);
 };
+
+/// RAII drop guard ensuring `MTLBlitCommandEncoder::endEncoding()` is always invoked on every
+/// return path (including early `?` errors) so Metal never leaks an open command encoder.
+struct BlitEncoderGuard(Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>);
+
+impl BlitEncoderGuard {
+    fn new(encoder: Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>) -> Self {
+        Self(encoder)
+    }
+
+    fn encoder(&self) -> &ProtocolObject<dyn MTLBlitCommandEncoder> {
+        &self.0
+    }
+}
+
+impl Drop for BlitEncoderGuard {
+    fn drop(&mut self) {
+        self.0.endEncoding();
+    }
+}
+
+type PendingAtlasTexture = (Retained<ProtocolObject<dyn MTLTexture>>, u32, u64);
+
+struct PendingAtlasCommit {
+    new_gray: Option<PendingAtlasTexture>,
+    new_color: Option<PendingAtlasTexture>,
+}
 
 struct SurfaceSlot {
     surface: CFRetained<IOSurfaceRef>,
@@ -250,17 +280,21 @@ pub struct MetalRenderer {
     text_pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     gray_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     gray_texture_size: u32,
+    gray_texture_gen: u64,
     color_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     color_texture_size: u32,
+    color_texture_gen: u64,
+    icon_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     srgb_colorspace: Option<CFRetained<CGColorSpace>>,
     has_unified_memory: bool,
     surface_storage_mode: MTLStorageMode,
     slots: [Option<SurfaceSlot>; MAX_SURFACE_SLOTS],
-    shown_slot: Option<usize>,
+    presented_slot: Arc<AtomicUsize>,
     present_seq: u64,
     presented_seq: Arc<AtomicU64>,
     in_flight_sem: DispatchRetained<DispatchSemaphore>,
     frame_deferred: Arc<AtomicBool>,
+    gpu_error_repaint: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     font_atlas: CoreTextFontAtlas,
 }
@@ -310,9 +344,8 @@ impl MetalRenderer {
         let font_atlas = CoreTextFontAtlas::new(font_family, font_size_pt, scale_factor)?;
         let gray_size = font_atlas.gray_atlas_size();
         let color_size = font_atlas.color_atlas_size();
-
-        let gray_texture = create_atlas_texture(&device, MTLPixelFormat::R8Unorm, gray_size)?;
-        let color_texture = create_atlas_texture(&device, MTLPixelFormat::BGRA8Unorm, color_size)?;
+        let gray_gen = font_atlas.gray_generation();
+        let color_gen = font_atlas.color_generation();
 
         let has_unified_memory = device.hasUnifiedMemory();
         let surface_storage_mode = if has_unified_memory {
@@ -320,6 +353,10 @@ impl MetalRenderer {
         } else {
             MTLStorageMode::Managed
         };
+
+        let gray_texture = create_atlas_texture(&device, MTLPixelFormat::R8Unorm, gray_size)?;
+        let color_texture = create_atlas_texture(&device, MTLPixelFormat::BGRA8Unorm, color_size)?;
+        let icon_texture = create_icon_atlas_texture(&device, surface_storage_mode)?;
         let srgb_colorspace = unsafe { CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) };
 
         Ok(Self {
@@ -329,17 +366,21 @@ impl MetalRenderer {
             text_pipeline,
             gray_texture,
             gray_texture_size: gray_size,
+            gray_texture_gen: gray_gen,
             color_texture,
             color_texture_size: color_size,
+            color_texture_gen: color_gen,
+            icon_texture,
             srgb_colorspace,
             has_unified_memory,
             surface_storage_mode,
             slots: [None, None, None],
-            shown_slot: None,
+            presented_slot: Arc::new(AtomicUsize::new(usize::MAX)),
             present_seq: 0,
             presented_seq: Arc::new(AtomicU64::new(0)),
-            in_flight_sem: DispatchSemaphore::new(MAX_SURFACE_SLOTS as isize),
+            in_flight_sem: DispatchSemaphore::new((MAX_SURFACE_SLOTS - 1) as isize),
             frame_deferred: Arc::new(AtomicBool::new(false)),
+            gpu_error_repaint: Arc::new(AtomicBool::new(false)),
             alive: Arc::new(AtomicBool::new(true)),
             font_atlas,
         })
@@ -370,11 +411,15 @@ impl MetalRenderer {
         let new_atlas = CoreTextFontAtlas::new(font_family, font_size_pt, scale_factor)?;
         let gray_size = new_atlas.gray_atlas_size();
         let color_size = new_atlas.color_atlas_size();
+        let gray_gen = new_atlas.gray_generation();
+        let color_gen = new_atlas.color_generation();
         self.gray_texture = create_atlas_texture(&self.device, MTLPixelFormat::R8Unorm, gray_size)?;
         self.gray_texture_size = gray_size;
+        self.gray_texture_gen = gray_gen;
         self.color_texture =
             create_atlas_texture(&self.device, MTLPixelFormat::BGRA8Unorm, color_size)?;
         self.color_texture_size = color_size;
+        self.color_texture_gen = color_gen;
         self.font_atlas = new_atlas;
         Ok(())
     }
@@ -404,6 +449,12 @@ impl MetalRenderer {
         self.frame_deferred.load(Ordering::Acquire)
     }
 
+    /// Consumes and returns whether an asynchronous Metal command buffer completed with a
+    /// non-`Completed` status and requires the window to repaint.
+    pub fn take_gpu_error_repaint(&self) -> bool {
+        self.gpu_error_repaint.swap(false, Ordering::SeqCst)
+    }
+
     /// Renders `scene` into the next available `IOSurface` slot and schedules `CALayer.contents`
     /// update on the main GCD queue as soon as the GPU finishes (never blocks the UI thread).
     pub fn render_to_layer(
@@ -430,19 +481,33 @@ impl MetalRenderer {
         let width_px = (scene.win_w * scale).round().max(1.0) as u32;
         let height_px = (scene.win_h * scale).round().max(1.0) as u32;
 
-        // Non-blocking semaphore acquisition: if 3 GPU frames are already in flight, defer instead
-        // of blocking the main thread.
+        // Non-blocking semaphore acquisition with Dekker-safe deferral signaling:
+        // At most `MAX_SURFACE_SLOTS - 1` (2) GPU frames may be in flight simultaneously, keeping
+        // 1 slot strictly reserved for the currently presented IOSurface.
         if self.in_flight_sem.wait(DispatchTime::NOW) != 0 {
-            self.frame_deferred.store(true, Ordering::Release);
-            return Ok(None);
+            self.frame_deferred.store(true, Ordering::SeqCst);
+            if self.in_flight_sem.wait(DispatchTime::NOW) != 0 {
+                return Ok(None);
+            }
         }
 
         let slot_idx = match self.acquire_slot(width_px, height_px) {
             Ok(Some(idx)) => idx,
             Ok(None) => {
-                self.in_flight_sem.signal();
-                self.frame_deferred.store(true, Ordering::Release);
-                return Ok(None);
+                // Arm `frame_deferred` before re-checking slots so a concurrent completion
+                // handler freeing a slot cannot observe `false` after we decide to defer.
+                self.frame_deferred.store(true, Ordering::SeqCst);
+                match self.acquire_slot(width_px, height_px) {
+                    Ok(Some(idx)) => idx,
+                    Ok(None) => {
+                        self.in_flight_sem.signal();
+                        return Ok(None);
+                    }
+                    Err(e) => {
+                        self.in_flight_sem.signal();
+                        return Err(e);
+                    }
+                }
             }
             Err(e) => {
                 self.in_flight_sem.signal();
@@ -463,23 +528,14 @@ impl MetalRenderer {
             quads.push(quad_to_gpu(q));
         }
 
+        // Allow up to 3 packing rounds so even a dual gray + color 4096x4096 atlas wrap inside a
+        // single frame rebuilds every instance with valid, non-stale UV coordinates.
         let mut term_glyphs: Vec<GpuTextInst> = Vec::with_capacity(scene.glyphs.len());
         let mut overlay_glyphs: Vec<GpuTextInst> = Vec::with_capacity(scene.overlay_glyphs.len());
-        let gen_before = self.font_atlas.atlas_generation();
-        for g in &scene.glyphs {
-            if let Some(inst) = self.build_glyph_instance(g) {
-                term_glyphs.push(inst);
-            }
-        }
-        for g in &scene.overlay_glyphs {
-            if let Some(inst) = self.build_glyph_instance(g) {
-                overlay_glyphs.push(inst);
-            }
-        }
-        // If a saturated 4096x4096 atlas reset mid-frame, rebuild instances so all UVs are valid.
-        if self.font_atlas.atlas_generation() != gen_before {
+        for _round in 0..3 {
             term_glyphs.clear();
             overlay_glyphs.clear();
+            let gen_before = self.font_atlas.atlas_generation();
             for g in &scene.glyphs {
                 if let Some(inst) = self.build_glyph_instance(g) {
                     term_glyphs.push(inst);
@@ -490,11 +546,46 @@ impl MetalRenderer {
                     overlay_glyphs.push(inst);
                 }
             }
+            if self.font_atlas.atlas_generation() == gen_before {
+                break;
+            }
+        }
+
+        let mut overlay_icon_insts: Vec<GpuTextInst> =
+            Vec::with_capacity(scene.overlay_icons.len());
+        for icon in &scene.overlay_icons {
+            let alpha = if icon.alpha.is_finite() {
+                icon.alpha.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            if !icon.x.is_finite()
+                || !icon.y.is_finite()
+                || !icon.w.is_finite()
+                || !icon.h.is_finite()
+                || icon.w <= 0.0
+                || icon.h <= 0.0
+                || alpha <= 0.0
+            {
+                continue;
+            }
+            let (ux, uy) = workspace_icon_uv_px(icon.icon_index);
+            overlay_icon_insts.push(GpuTextInst {
+                pos_px: [icon.x * scale, icon.y * scale],
+                size_px: [icon.w * scale, icon.h * scale],
+                uv_px: [ux, uy],
+                uv_size_px: [ICON_TILE_PX as f32, ICON_TILE_PX as f32],
+                fg_color: [1.0, 1.0, 1.0, alpha],
+                color_flag: 1.0,
+                linear_flag: 1.0,
+                _pad: [0.0, 0.0],
+            });
         }
 
         let term_glyph_count = term_glyphs.len();
         let overlay_glyph_count = overlay_glyphs.len();
-        let total_glyphs = term_glyph_count + overlay_glyph_count;
+        let overlay_icon_count = overlay_icon_insts.len();
+        let total_text_insts = term_glyph_count + overlay_glyph_count + overlay_icon_count;
 
         // Upload instance buffers into the chosen slot's dedicated buffers (safe for triple-buffering).
         {
@@ -503,7 +594,7 @@ impl MetalRenderer {
                 self.in_flight_sem.signal();
                 return Err(e);
             }
-            if let Err(e) = slot.ensure_text_capacity(&self.device, total_glyphs.max(1)) {
+            if let Err(e) = slot.ensure_text_capacity(&self.device, total_text_insts.max(1)) {
                 self.in_flight_sem.signal();
                 return Err(e);
             }
@@ -514,7 +605,7 @@ impl MetalRenderer {
                     ptr::copy_nonoverlapping(quads.as_ptr(), dst, quads.len());
                 }
             }
-            if total_glyphs > 0 {
+            if total_text_insts > 0 {
                 let dst = slot.text_buffer.contents().as_ptr().cast::<GpuTextInst>();
                 unsafe {
                     if !term_glyphs.is_empty() {
@@ -523,8 +614,15 @@ impl MetalRenderer {
                     if !overlay_glyphs.is_empty() {
                         ptr::copy_nonoverlapping(
                             overlay_glyphs.as_ptr(),
-                            dst.add(term_glyphs.len()),
+                            dst.add(term_glyph_count),
                             overlay_glyphs.len(),
+                        );
+                    }
+                    if !overlay_icon_insts.is_empty() {
+                        ptr::copy_nonoverlapping(
+                            overlay_icon_insts.as_ptr(),
+                            dst.add(term_glyph_count + overlay_glyph_count),
+                            overlay_icon_insts.len(),
                         );
                     }
                 }
@@ -541,20 +639,44 @@ impl MetalRenderer {
             }
         };
 
-        // Step 1: Grow GPU atlas textures if needed and blit all newly rasterized glyph rects.
-        let uploads = self.font_atlas.take_pending_uploads();
-        if let Err(e) = self.encode_atlas_updates(&cmd_buf, &uploads) {
-            self.in_flight_sem.signal();
-            return Err(e);
-        }
+        // Step 1: Grow/reset GPU atlas textures if needed and blit all pending glyph rects.
+        // Pending uploads & texture swaps are committed ONLY after `cmd_buf.commit()` succeeds.
+        let pending_atlas = match self.encode_atlas_updates(&cmd_buf) {
+            Ok(commit) => commit,
+            Err(e) => {
+                self.in_flight_sem.signal();
+                return Err(e);
+            }
+        };
+
+        let active_gray_tex: &ProtocolObject<dyn MTLTexture> = pending_atlas
+            .new_gray
+            .as_ref()
+            .map(|(t, _, _)| &**t)
+            .unwrap_or(&self.gray_texture);
+        let active_gray_size = pending_atlas
+            .new_gray
+            .as_ref()
+            .map(|(_, sz, _)| *sz)
+            .unwrap_or(self.gray_texture_size);
+        let active_color_tex: &ProtocolObject<dyn MTLTexture> = pending_atlas
+            .new_color
+            .as_ref()
+            .map(|(t, _, _)| &**t)
+            .unwrap_or(&self.color_texture);
+        let active_color_size = pending_atlas
+            .new_color
+            .as_ref()
+            .map(|(_, sz, _)| *sz)
+            .unwrap_or(self.color_texture_size);
 
         // Step 2: Encode render pass into slot's IOSurface-backed MTLTexture.
         let uniforms = FrameUniforms {
             viewport_pt: [scene.win_w.max(1.0), scene.win_h.max(1.0)],
             viewport_px: [width_px as f32, height_px as f32],
             scale,
-            gray_atlas_size: self.gray_texture_size as f32,
-            color_atlas_size: self.color_texture_size as f32,
+            gray_atlas_size: active_gray_size as f32,
+            color_atlas_size: active_color_size as f32,
             _pad0: 0.0,
         };
 
@@ -615,8 +737,8 @@ impl MetalRenderer {
             unsafe {
                 encoder.setVertexBuffer_offset_atIndex(Some(&slot.text_buffer), 0, 0);
                 encoder.setVertexBytes_length_atIndex(uniforms_ptr, uniforms_len, 1);
-                encoder.setFragmentTexture_atIndex(Some(&self.gray_texture), 0);
-                encoder.setFragmentTexture_atIndex(Some(&self.color_texture), 1);
+                encoder.setFragmentTexture_atIndex(Some(active_gray_tex), 0);
+                encoder.setFragmentTexture_atIndex(Some(active_color_tex), 1);
                 encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
                     MTLPrimitiveType::TriangleStrip,
                     0,
@@ -649,8 +771,8 @@ impl MetalRenderer {
             unsafe {
                 encoder.setVertexBuffer_offset_atIndex(Some(&slot.text_buffer), offset, 0);
                 encoder.setVertexBytes_length_atIndex(uniforms_ptr, uniforms_len, 1);
-                encoder.setFragmentTexture_atIndex(Some(&self.gray_texture), 0);
-                encoder.setFragmentTexture_atIndex(Some(&self.color_texture), 1);
+                encoder.setFragmentTexture_atIndex(Some(active_gray_tex), 0);
+                encoder.setFragmentTexture_atIndex(Some(active_color_tex), 1);
                 encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
                     MTLPrimitiveType::TriangleStrip,
                     0,
@@ -660,30 +782,59 @@ impl MetalRenderer {
             }
         }
 
+        // 5) Chrome & popover 64-icon workspace sprite atlas (reuses text_pipeline unmodified)
+        if overlay_icon_count > 0 {
+            let offset =
+                (term_glyph_count + overlay_glyph_count) * std::mem::size_of::<GpuTextInst>();
+            let icon_uniforms = FrameUniforms {
+                color_atlas_size: ICON_ATLAS_DIM as f32,
+                ..uniforms
+            };
+            let icon_uniforms_ptr = NonNull::from(&icon_uniforms).cast::<c_void>();
+            encoder.setRenderPipelineState(&self.text_pipeline);
+            unsafe {
+                encoder.setVertexBuffer_offset_atIndex(Some(&slot.text_buffer), offset, 0);
+                encoder.setVertexBytes_length_atIndex(icon_uniforms_ptr, uniforms_len, 1);
+                encoder.setFragmentTexture_atIndex(Some(active_gray_tex), 0);
+                encoder.setFragmentTexture_atIndex(Some(&self.icon_texture), 1);
+                encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                    MTLPrimitiveType::TriangleStrip,
+                    0,
+                    4,
+                    overlay_icon_count,
+                );
+            }
+        }
+
         encoder.endEncoding();
 
         // On discrete Intel GPUs (Managed storage), synchronize the IOSurface texture back for CPU readback.
-        if sync_for_cpu_readback && !self.has_unified_memory
+        if sync_for_cpu_readback
+            && !self.has_unified_memory
             && let Some(blit) = cmd_buf.blitCommandEncoder()
         {
-            blit.synchronizeResource(ProtocolObject::from_ref(&*slot.texture));
-            blit.endEncoding();
+            let blit = BlitEncoderGuard::new(blit);
+            blit.encoder()
+                .synchronizeResource(ProtocolObject::from_ref(&*slot.texture));
         }
 
-        // Step 3: Non-blocking completion handler signaling semaphores and updating CALayer.contents.
+        // Step 3: Non-blocking completion handler verifying GPU status, updating CALayer.contents
+        // and `presented_slot`, and releasing slot/semaphore permits.
         slot.in_flight.store(true, Ordering::Release);
         self.present_seq = self.present_seq.wrapping_add(1);
         let frame_seq = self.present_seq;
         slot.last_present_seq = frame_seq;
-        self.shown_slot = Some(slot_idx);
 
         let completed_sem = DispatchSemaphore::new(0);
         let completed_sem_cb = completed_sem.clone();
         let in_flight_sem_cb = self.in_flight_sem.clone();
         let slot_in_flight_cb = Arc::clone(&slot.in_flight);
         let deferred_cb = Arc::clone(&self.frame_deferred);
+        let gpu_error_cb = Arc::clone(&self.gpu_error_repaint);
         let alive_cb = Arc::clone(&self.alive);
         let presented_seq_cb = Arc::clone(&self.presented_seq);
+        let presented_slot_cb = Arc::clone(&self.presented_slot);
+        let surface_for_offscreen = slot.surface.clone();
 
         // Transfer retained raw pointers safely across completion boundary (consumed once on main queue).
         let layer_ptr = Arc::new(AtomicUsize::new(
@@ -699,14 +850,23 @@ impl MetalRenderer {
         let scale_f64 = f64::from(scale);
 
         let block = RcBlock::new(
-            move |_cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                completed_sem_cb.signal();
+            move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                let status = unsafe { cb.as_ref().status() };
+                let gpu_ok = status == MTLCommandBufferStatus::Completed;
+                if !gpu_ok {
+                    tracing::warn!(
+                        status = status.0,
+                        "Metal command buffer did not complete cleanly; skipping presentation and signaling retry"
+                    );
+                    gpu_error_cb.store(true, Ordering::SeqCst);
+                }
 
                 let raw_layer = layer_ptr.swap(0, Ordering::AcqRel);
                 let raw_surface = surface_for_layer_ptr.swap(0, Ordering::AcqRel);
                 if raw_layer != 0 && raw_surface != 0 {
                     let alive_main = Arc::clone(&alive_cb);
                     let presented_seq_main = Arc::clone(&presented_seq_cb);
+                    let presented_slot_main = Arc::clone(&presented_slot_cb);
                     let slot_in_flight_main = Arc::clone(&slot_in_flight_cb);
                     let in_flight_sem_main = in_flight_sem_cb.clone();
                     let deferred_main = Arc::clone(&deferred_cb);
@@ -720,62 +880,94 @@ impl MetalRenderer {
                                 raw_surface as *mut IOSurfaceRef,
                             ))
                         };
-                        // Monotonic presentation guard: an older GPU completion handler must
-                        // never overwrite a newer frame already installed on CALayer.contents.
-                        let prev_seq = presented_seq_main.fetch_max(frame_seq, Ordering::AcqRel);
-                        if frame_seq > prev_seq
-                            && alive_main.load(Ordering::Acquire)
-                            && let Some(layer_ref) = layer_obj.as_deref()
-                        {
-                            CATransaction::begin();
-                            CATransaction::setDisableActions(true);
-                            let contents_ptr =
-                                CFRetained::as_ptr(&surf_obj).as_ptr().cast::<AnyObject>();
-                            unsafe {
-                                layer_ref.setContents(Some(&*contents_ptr));
+                        // Monotonic presentation guard: only present if GPU completed cleanly and
+                        // an older completion handler cannot overwrite a newer CALayer frame.
+                        if gpu_ok && alive_main.load(Ordering::Acquire) {
+                            let prev_seq =
+                                presented_seq_main.fetch_max(frame_seq, Ordering::AcqRel);
+                            if frame_seq > prev_seq
+                                && let Some(layer_ref) = layer_obj.as_deref()
+                            {
+                                CATransaction::begin();
+                                CATransaction::setDisableActions(true);
+                                let contents_ptr =
+                                    CFRetained::as_ptr(&surf_obj).as_ptr().cast::<AnyObject>();
+                                unsafe {
+                                    layer_ref.setContents(Some(&*contents_ptr));
+                                }
+                                presented_slot_main.store(slot_idx, Ordering::SeqCst);
+                                layer_ref.setContentsScale(scale_f64);
+                                layer_ref.setOpaque(opaque);
+                                CATransaction::commit();
                             }
-                            layer_ref.setContentsScale(scale_f64);
-                            layer_ref.setOpaque(opaque);
-                            CATransaction::commit();
                         }
                         drop(surf_obj);
                         drop(layer_obj);
 
-                        // Release slot & semaphore AFTER CALayer.contents has been updated so
-                        // `acquire_slot` cannot recycle this IOSurface before presentation, and
-                        // any deferred retry immediately observes the newly freed slot.
-                        slot_in_flight_main.store(false, Ordering::Release);
+                        // Release slot & semaphore AFTER CALayer.contents and `presented_slot`
+                        // have been updated so `acquire_slot` cannot recycle an active surface.
+                        slot_in_flight_main.store(false, Ordering::SeqCst);
                         in_flight_sem_main.signal();
 
-                        if deferred_main.swap(false, Ordering::AcqRel)
+                        let was_deferred = deferred_main.swap(false, Ordering::SeqCst);
+                        if (!gpu_ok || was_deferred)
                             && alive_main.load(Ordering::Acquire)
                             && let Some(wake) = &wake_main
                         {
                             wake();
                         }
                     });
+                    completed_sem_cb.signal();
                 } else {
-                    // Headless offscreen path (no CALayer / main RunLoop): release immediately.
-                    slot_in_flight_cb.store(false, Ordering::Release);
+                    if raw_layer != 0 {
+                        drop(unsafe { Retained::from_raw(raw_layer as *mut CALayer) });
+                    }
+                    if raw_surface != 0 {
+                        drop(unsafe {
+                            CFRetained::from_raw(NonNull::new_unchecked(
+                                raw_surface as *mut IOSurfaceRef,
+                            ))
+                        });
+                    }
+                    // Headless offscreen path (no CALayer / main RunLoop): release slot & semaphore
+                    // BEFORE signaling `completed_sem` so `wait_completed()` observes the freed slot.
+                    slot_in_flight_cb.store(false, Ordering::SeqCst);
                     in_flight_sem_cb.signal();
 
-                    if deferred_cb.swap(false, Ordering::AcqRel)
+                    let was_deferred = deferred_cb.swap(false, Ordering::SeqCst);
+                    if (!gpu_ok || was_deferred)
                         && let Some(wake) = &on_deferred_wake
                     {
                         wake();
                     }
+                    completed_sem_cb.signal();
                 }
             },
         );
 
+        // Clear deferred flag on successful submit right before committing the command buffer.
+        self.frame_deferred.store(false, Ordering::SeqCst);
         unsafe {
             cmd_buf.addCompletedHandler(RcBlock::as_ptr(&block));
         }
         cmd_buf.commit();
 
+        // Commit atlas texture swaps and clear pending CPU glyph uploads ONLY after commit().
+        if let Some((tex, sz, tex_gen)) = pending_atlas.new_gray {
+            self.gray_texture = tex;
+            self.gray_texture_size = sz;
+            self.gray_texture_gen = tex_gen;
+        }
+        if let Some((tex, sz, tex_gen)) = pending_atlas.new_color {
+            self.color_texture = tex;
+            self.color_texture_size = sz;
+            self.color_texture_gen = tex_gen;
+        }
+        self.font_atlas.clear_pending_uploads();
+
         Ok(Some(OffscreenFrame {
             slot_index: slot_idx,
-            surface: slot.surface.clone(),
+            surface: surface_for_offscreen,
             width_px,
             height_px,
             completed_sem,
@@ -786,12 +978,13 @@ impl MetalRenderer {
     fn acquire_slot(&mut self, width_px: u32, height_px: u32) -> Result<Option<usize>, GuiError> {
         let mut best_reuse: Option<(usize, u64)> = None;
         let mut first_empty: Option<usize> = None;
+        let current_presented = self.presented_slot.load(Ordering::Acquire);
 
-        for i in 0..MAX_SURFACE_SLOTS {
-            if self.shown_slot == Some(i) {
+        for (i, slot_opt) in self.slots.iter_mut().enumerate() {
+            if current_presented == i {
                 continue;
             }
-            match &self.slots[i] {
+            match slot_opt.as_ref() {
                 None => {
                     if first_empty.is_none() {
                         first_empty = Some(i);
@@ -803,7 +996,7 @@ impl MetalRenderer {
                     }
                     if slot.width_px != width_px || slot.height_px != height_px {
                         // Retire idle mismatched-size surface and reuse slot index.
-                        self.slots[i] = None;
+                        *slot_opt = None;
                         if first_empty.is_none() {
                             first_empty = Some(i);
                         }
@@ -838,132 +1031,162 @@ impl MetalRenderer {
     }
 
     fn encode_atlas_updates(
-        &mut self,
+        &self,
         cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
-        uploads: &[AtlasUpload],
-    ) -> Result<(), GuiError> {
+    ) -> Result<PendingAtlasCommit, GuiError> {
+        let uploads = self.font_atlas.pending_uploads();
         let want_gray_size = self.font_atlas.gray_atlas_size();
         let want_color_size = self.font_atlas.color_atlas_size();
-        let gray_grew = want_gray_size != self.gray_texture_size;
-        let color_grew = want_color_size != self.color_texture_size;
+        let want_gray_gen = self.font_atlas.gray_generation();
+        let want_color_gen = self.font_atlas.color_generation();
 
-        if !gray_grew && !color_grew && uploads.is_empty() {
-            return Ok(());
-        }
+        let gray_reset = want_gray_gen != self.gray_texture_gen;
+        let color_reset = want_color_gen != self.color_texture_gen;
+        let gray_grew = !gray_reset && want_gray_size != self.gray_texture_size;
+        let color_grew = !color_reset && want_color_size != self.color_texture_size;
 
-        let blit = cmd_buf.blitCommandEncoder().ok_or_else(|| {
-            GuiError::Platform("MTLCommandBuffer::blitCommandEncoder returned nil".to_string())
-        })?;
-
-        if gray_grew {
-            let new_tex =
-                create_atlas_texture(&self.device, MTLPixelFormat::R8Unorm, want_gray_size)?;
-            let copy_dim = self.gray_texture_size.min(want_gray_size) as usize;
-            unsafe {
-                blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                    &self.gray_texture,
-                    0,
-                    0,
-                    MTLOrigin { x: 0, y: 0, z: 0 },
-                    MTLSize {
-                        width: copy_dim,
-                        height: copy_dim,
-                        depth: 1,
-                    },
-                    &new_tex,
-                    0,
-                    0,
-                    MTLOrigin { x: 0, y: 0, z: 0 },
-                );
-            }
-            self.gray_texture = new_tex;
-            self.gray_texture_size = want_gray_size;
-        }
-
-        if color_grew {
-            let new_tex =
+        // On 4096x4096 atlas reset, allocate a fresh zeroed GPU texture so stale padding never
+        // bleeds into newly packed glyphs under bilinear filtering.
+        let new_gray = if gray_reset || gray_grew {
+            let tex = create_atlas_texture(&self.device, MTLPixelFormat::R8Unorm, want_gray_size)?;
+            Some((tex, want_gray_size, want_gray_gen))
+        } else {
+            None
+        };
+        let new_color = if color_reset || color_grew {
+            let tex =
                 create_atlas_texture(&self.device, MTLPixelFormat::BGRA8Unorm, want_color_size)?;
-            let copy_dim = self.color_texture_size.min(want_color_size) as usize;
-            unsafe {
-                blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                    &self.color_texture,
-                    0,
-                    0,
-                    MTLOrigin { x: 0, y: 0, z: 0 },
-                    MTLSize {
-                        width: copy_dim,
-                        height: copy_dim,
-                        depth: 1,
-                    },
-                    &new_tex,
-                    0,
-                    0,
-                    MTLOrigin { x: 0, y: 0, z: 0 },
-                );
-            }
-            self.color_texture = new_tex;
-            self.color_texture_size = want_color_size;
-        }
+            Some((tex, want_color_size, want_color_gen))
+        } else {
+            None
+        };
 
-        if !uploads.is_empty() {
-            // Pack all dirty glyph uploads into one temporary staging buffer (aligned to 16 bytes)
-            // and GPU-blit them into the atlas textures in strict command-buffer order.
-            let mut total_bytes: usize = 0;
-            let mut offsets: Vec<usize> = Vec::with_capacity(uploads.len());
-            for u in uploads {
-                let aligned = (total_bytes + 15) & !15;
-                offsets.push(aligned);
-                total_bytes = aligned + u.bytes.len();
+        if gray_grew || color_grew || !uploads.is_empty() {
+            let blit = BlitEncoderGuard::new(cmd_buf.blitCommandEncoder().ok_or_else(|| {
+                GuiError::Platform("MTLCommandBuffer::blitCommandEncoder returned nil".to_string())
+            })?);
+
+            if gray_grew
+                && let Some((ref new_tex, _, _)) = new_gray
+            {
+                let copy_dim = self.gray_texture_size.min(want_gray_size) as usize;
+                unsafe {
+                    blit.encoder().copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                        &self.gray_texture,
+                        0,
+                        0,
+                        MTLOrigin { x: 0, y: 0, z: 0 },
+                        MTLSize {
+                            width: copy_dim,
+                            height: copy_dim,
+                            depth: 1,
+                        },
+                        new_tex,
+                        0,
+                        0,
+                        MTLOrigin { x: 0, y: 0, z: 0 },
+                    );
+                }
             }
 
-            if total_bytes > 0 {
-                let staging = create_shared_buffer(&self.device, total_bytes)?;
-                let base_ptr = staging.contents().as_ptr().cast::<u8>();
-                for (u, &off) in uploads.iter().zip(offsets.iter()) {
-                    if !u.bytes.is_empty() {
+            if color_grew
+                && let Some((ref new_tex, _, _)) = new_color
+            {
+                let copy_dim = self.color_texture_size.min(want_color_size) as usize;
+                unsafe {
+                    blit.encoder().copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                        &self.color_texture,
+                        0,
+                        0,
+                        MTLOrigin { x: 0, y: 0, z: 0 },
+                        MTLSize {
+                            width: copy_dim,
+                            height: copy_dim,
+                            depth: 1,
+                        },
+                        new_tex,
+                        0,
+                        0,
+                        MTLOrigin { x: 0, y: 0, z: 0 },
+                    );
+                }
+            }
+
+            if !uploads.is_empty() {
+                let gray_target: &ProtocolObject<dyn MTLTexture> = new_gray
+                    .as_ref()
+                    .map(|(t, _, _)| &**t)
+                    .unwrap_or(&self.gray_texture);
+                let color_target: &ProtocolObject<dyn MTLTexture> = new_color
+                    .as_ref()
+                    .map(|(t, _, _)| &**t)
+                    .unwrap_or(&self.color_texture);
+
+                // Pack all dirty glyph uploads into one temporary staging buffer (aligned to 16 bytes)
+                // and GPU-blit them into the atlas textures in strict command-buffer order.
+                let mut total_bytes: usize = 0;
+                let mut offsets: Vec<usize> = Vec::with_capacity(uploads.len());
+                for u in uploads {
+                    let aligned = (total_bytes + 15) & !15;
+                    offsets.push(aligned);
+                    total_bytes = aligned + u.bytes.len();
+                }
+
+                if total_bytes > 0 {
+                    let staging = create_shared_buffer(&self.device, total_bytes)?;
+                    let base_ptr = staging.contents().as_ptr().cast::<u8>();
+                    for (u, &off) in uploads.iter().zip(offsets.iter()) {
+                        if !u.bytes.is_empty() {
+                            unsafe {
+                                ptr::copy_nonoverlapping(
+                                    u.bytes.as_ptr(),
+                                    base_ptr.add(off),
+                                    u.bytes.len(),
+                                );
+                            }
+                        }
+                    }
+
+                    for (u, &off) in uploads.iter().zip(offsets.iter()) {
+                        if u.w == 0 || u.h == 0 || u.bytes.is_empty() {
+                            continue;
+                        }
+                        let (tex, bpp) = match u.kind {
+                            AtlasKind::Gray => (gray_target, 1usize),
+                            AtlasKind::Color => (color_target, 4usize),
+                        };
+                        let bpr = (u.w as usize) * bpp;
+                        let bpi = bpr * (u.h as usize);
                         unsafe {
-                            ptr::copy_nonoverlapping(u.bytes.as_ptr(), base_ptr.add(off), u.bytes.len());
+                            blit.encoder().copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                                &staging,
+                                off,
+                                bpr,
+                                bpi,
+                                MTLSize {
+                                    width: u.w as usize,
+                                    height: u.h as usize,
+                                    depth: 1,
+                                },
+                                tex,
+                                0,
+                                0,
+                                MTLOrigin {
+                                    x: u.x as usize,
+                                    y: u.y as usize,
+                                    z: 0,
+                                },
+                            );
                         }
                     }
                 }
-
-                for (u, &off) in uploads.iter().zip(offsets.iter()) {
-                    if u.w == 0 || u.h == 0 || u.bytes.is_empty() {
-                        continue;
-                    }
-                    let (tex, bpp) = match u.kind {
-                        AtlasKind::Gray => (&self.gray_texture, 1usize),
-                        AtlasKind::Color => (&self.color_texture, 4usize),
-                    };
-                    let bpr = (u.w as usize) * bpp;
-                    let bpi = bpr * (u.h as usize);
-                    unsafe {
-                        blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                            &staging,
-                            off,
-                            bpr,
-                            bpi,
-                            MTLSize {
-                                width: u.w as usize,
-                                height: u.h as usize,
-                                depth: 1,
-                            },
-                            tex,
-                            0,
-                            0,
-                            MTLOrigin {
-                                x: u.x as usize,
-                                y: u.y as usize,
-                                z: 0,
-                            },
-                        );
-                    }
-                }
             }
         }
 
-        blit.endEncoding();
-        Ok(())
+        Ok(PendingAtlasCommit {
+            new_gray,
+            new_color,
+        })
     }
 
     fn build_glyph_instance(&mut self, req: &GlyphRequest) -> Option<GpuTextInst> {
@@ -1097,6 +1320,46 @@ fn create_atlas_texture(
     device
         .newTextureWithDescriptor(&desc)
         .ok_or_else(|| GuiError::Platform(format!("failed to create {size}x{size} atlas texture")))
+}
+
+fn create_icon_atlas_texture(
+    device: &ProtocolObject<dyn MTLDevice>,
+    storage_mode: MTLStorageMode,
+) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, GuiError> {
+    let dim = ICON_ATLAS_DIM as usize;
+    let desc = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::BGRA8Unorm,
+            dim,
+            dim,
+            false,
+        )
+    };
+    desc.setUsage(MTLTextureUsage::ShaderRead);
+    desc.setStorageMode(storage_mode);
+
+    let tex = device.newTextureWithDescriptor(&desc).ok_or_else(|| {
+        GuiError::Platform("failed to create 512x512 workspace icon atlas texture".to_string())
+    })?;
+
+    let bytes = workspace_icon_atlas_bgra();
+    let region = MTLRegion {
+        origin: MTLOrigin { x: 0, y: 0, z: 0 },
+        size: MTLSize {
+            width: dim,
+            height: dim,
+            depth: 1,
+        },
+    };
+    unsafe {
+        tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+            region,
+            0,
+            NonNull::new_unchecked(bytes.as_ptr() as *mut c_void),
+            dim * 4,
+        );
+    }
+    Ok(tex)
 }
 
 fn create_iosurface(

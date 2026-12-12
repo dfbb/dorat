@@ -1,12 +1,24 @@
 import { Terminal } from "../vendor/xterm.mjs";
 import { FitAddon } from "../vendor/addon-fit.mjs";
-import { MIN_COLS, MIN_ROWS, computeTargetGrid, computeViewportTransform } from "./scale.js";
+import {
+    MIN_COLS,
+    MIN_ROWS,
+    isMobileWebClient,
+    computeTargetGridForClient,
+    computeViewportTransformForClient,
+} from "./scale.js";
 
 const STORAGE_KEY_FONT_SIZE = "dorat_web_font_size";
 const DEFAULT_FONT_SIZE = 14;
 const MIN_FONT_SIZE = 10;
 const MAX_FONT_SIZE = 24;
 const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Monaco, "Cascadia Mono", Consolas, monospace';
+
+/**
+ * Bounded client-side pending write queue high-water mark (8 MiB).
+ * Prevents xterm.js's internal 50 MB write buffer cap from throwing uncaught errors.
+ */
+export const MAX_PENDING_WRITE_BYTES = 8 * 1024 * 1024;
 
 /**
  * Private DECSET modes suppressed on Web xterm.js so the authoritative server
@@ -255,11 +267,27 @@ function writeStoredFontSize(px) {
     }
 }
 
+function mergeChunks(chunks, totalBytes) {
+    if (chunks.length === 1) {
+        return chunks[0];
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (let i = 0; i < chunks.length; i++) {
+        merged.set(chunks[i], offset);
+        offset += chunks[i].byteLength;
+    }
+    return merged;
+}
+
 /**
  * Create the Web xterm.js terminal pane controller with:
  * - Parser-level auto-reply suppression (zero onData filtering -> Ctrl+F3 passes verbatim)
- * - Decision 3 >= 80x25 target calculation & CSS transform aspect-fit scaling
+ * - Strict generation-tagged bounded FIFO async queue serializing write/resize/reset
+ * - Full xterm Terminal disposal & recreation on tab switch and formatter_sync
+ * - Mobile-only aspect-fit scaling below 80x25 (desktop stays crisp 1:1 with scrollable stage)
  * - Non-hijacking auto-reconnect + explicit manual Fit button
+ * - Server restart, seq-gap, and empty-tab_id ResyncRequired detection
  * - Control-plane focus/blur reporting via SetFocus
  */
 export function createTerminalPane({
@@ -267,6 +295,8 @@ export function createTerminalPane({
     mountEl,
     wsClient,
     isDark = true,
+    allowScale,
+    maxPendingWriteBytes = MAX_PENDING_WRITE_BYTES,
     onInputTransform,
     onTransformChange,
     TerminalImpl = Terminal,
@@ -276,6 +306,11 @@ export function createTerminalPane({
         throw new Error("createTerminalPane requires stageEl and mountEl");
     }
 
+    const effectiveMaxPendingBytes =
+        Number.isFinite(Number(maxPendingWriteBytes)) && Number(maxPendingWriteBytes) > 0
+            ? Math.floor(Number(maxPendingWriteBytes))
+            : MAX_PENDING_WRITE_BYTES;
+
     let fontSize = readStoredFontSize();
     let darkMode = Boolean(isDark);
     let terminal = null;
@@ -283,6 +318,9 @@ export function createTerminalPane({
     let suppressorHandle = null;
     let resizeObserver = null;
     let measureEl = null;
+    let paneListenersInstalled = false;
+    let fontsReadyHooked = false;
+    let fontRafId = null;
     let disposed = false;
 
     let currentTabId = null;
@@ -291,6 +329,28 @@ export function createTerminalPane({
     let windowFocused = typeof document !== "undefined" ? document.hasFocus() && document.visibilityState !== "hidden" : true;
     let bypassingInputTransform = false;
     const lastSeqByTab = new Map();
+
+    // Generation-tagged FIFO async operation queue
+    let queueGen = 0;
+    let opQueue = [];
+    let queueBusy = false;
+    let pendingWriteBytes = 0;
+    let awaitingFullSyncTabId = null;
+
+    // Server identity tracking for restart detection on Welcome
+    let hasSeenWelcome = false;
+    let lastServerInstanceId = null;
+    let lastServerPid = null;
+
+    function shouldAllowScale() {
+        if (typeof allowScale === "function") {
+            return Boolean(allowScale());
+        }
+        if (typeof allowScale === "boolean") {
+            return allowScale;
+        }
+        return isMobileWebClient(globalThis);
+    }
 
     function getDpr() {
         const dpr = Number(globalThis.devicePixelRatio);
@@ -328,8 +388,8 @@ export function createTerminalPane({
     function measureStageSize() {
         const rect = stageEl.getBoundingClientRect();
         return {
-            viewW: Math.max(0, rect.width || stageEl.clientWidth || 0),
-            viewH: Math.max(0, rect.height || stageEl.clientHeight || 0),
+            viewW: Math.max(0, stageEl.clientWidth || rect.width || 0),
+            viewH: Math.max(0, stageEl.clientHeight || rect.height || 0),
         };
     }
 
@@ -337,7 +397,9 @@ export function createTerminalPane({
         const { viewW, viewH } = measureStageSize();
         const { cellW, cellH } = measureCellSize();
         const dpr = getDpr();
-        const grid = computeTargetGrid(viewW, viewH, cellW, cellH);
+        const grid = computeTargetGridForClient(viewW, viewH, cellW, cellH, {
+            allowScale: shouldAllowScale(),
+        });
         return {
             cols: grid.cols,
             rows: grid.rows,
@@ -353,19 +415,24 @@ export function createTerminalPane({
         }
         const { viewW, viewH } = measureStageSize();
         const { cellW, cellH } = measureCellSize();
-        const tf = computeViewportTransform(
+        const scalingAllowed = shouldAllowScale();
+        const tf = computeViewportTransformForClient(
             authoritativeCols,
             authoritativeRows,
             viewW,
             viewH,
             cellW,
             cellH,
+            { allowScale: scalingAllowed },
         );
+
+        stageEl.classList?.toggle("is-mobile-scaled", scalingAllowed);
+        stageEl.classList?.toggle("is-desktop-scrollable", !scalingAllowed);
 
         mountEl.style.width = `${Math.ceil(tf.gridW)}px`;
         mountEl.style.height = `${Math.ceil(tf.gridH)}px`;
         mountEl.style.transformOrigin = "0 0";
-        if (tf.scale < 1) {
+        if (scalingAllowed && tf.scale < 1) {
             mountEl.style.transform = `translate(${tf.offsetX.toFixed(2)}px, ${tf.offsetY.toFixed(2)}px) scale(${tf.scale})`;
         } else {
             mountEl.style.transform = "translate(0px, 0px)";
@@ -375,15 +442,299 @@ export function createTerminalPane({
         return tf;
     }
 
-    function applyAuthoritativeSize(cols, rows) {
+    function resetQueue() {
+        queueGen += 1;
+        opQueue = [];
+        queueBusy = false;
+        pendingWriteBytes = 0;
+    }
+
+    function disposeTerminalInstance() {
+        suppressorHandle?.dispose();
+        suppressorHandle = null;
+        if (terminal) {
+            terminal.dispose();
+            terminal = null;
+        }
+        fitAddon = null;
+        if (typeof mountEl.replaceChildren === "function") {
+            mountEl.replaceChildren();
+        }
+    }
+
+    function installPaneListeners() {
+        if (paneListenersInstalled || disposed) {
+            return;
+        }
+        paneListenersInstalled = true;
+
+        if (typeof globalThis.ResizeObserver === "function") {
+            resizeObserver = new ResizeObserver(() => {
+                applyViewportTransform();
+            });
+            resizeObserver.observe(stageEl);
+        }
+
+        if (typeof globalThis.addEventListener === "function") {
+            globalThis.addEventListener("focus", onWindowFocus);
+            globalThis.addEventListener("blur", onWindowBlur);
+        }
+        if (typeof document !== "undefined") {
+            document.addEventListener("visibilitychange", onVisibilityChange);
+            if (!fontsReadyHooked && document.fonts?.ready && typeof document.fonts.ready.then === "function") {
+                fontsReadyHooked = true;
+                document.fonts.ready
+                    .then(() => {
+                        if (!disposed) {
+                            applyViewportTransform();
+                        }
+                    })
+                    .catch(() => {});
+            }
+        }
+    }
+
+    function mountTerminalInstance() {
+        if (disposed) {
+            return;
+        }
+        installPaneListeners();
+
+        const inst = new TerminalImpl({
+            cols: authoritativeCols,
+            rows: authoritativeRows,
+            fontSize,
+            fontFamily: FONT_FAMILY,
+            lineHeight: 1.2,
+            scrollback: 5000,
+            cursorBlink: true,
+            allowProposedApi: false,
+            theme: darkMode ? DARK_TERM_THEME : LIGHT_TERM_THEME,
+        });
+        terminal = inst;
+        fitAddon = new FitAddonImpl();
+        inst.loadAddon(fitAddon);
+        inst.open(mountEl);
+        suppressorHandle = installAutoReplySuppressors(inst);
+
+        // Pass 100% of user input verbatim (NO escape-sequence regex filtering -> Ctrl+F3 preserved!)
+        inst.onData((data) => {
+            if (terminal !== inst || disposed) {
+                return;
+            }
+            sendInput(data);
+        });
+        inst.onBinary((binaryStr) => {
+            if (terminal !== inst || disposed || !currentTabId || !binaryStr) {
+                return;
+            }
+            const bytes = new Uint8Array(binaryStr.length);
+            for (let i = 0; i < binaryStr.length; i++) {
+                bytes[i] = binaryStr.charCodeAt(i) & 0xff;
+            }
+            wsClient?.sendPtyInput(currentTabId, bytes);
+        });
+
+        applyViewportTransform();
+    }
+
+    function recreateTerminal() {
+        if (disposed) {
+            return;
+        }
+        const wasFocused = Boolean(
+            terminal &&
+                typeof document !== "undefined" &&
+                typeof mountEl.contains === "function" &&
+                document.activeElement &&
+                mountEl.contains(document.activeElement),
+        );
+        resetQueue();
+        disposeTerminalInstance();
+        mountTerminalInstance();
+        if (wasFocused) {
+            terminal?.focus?.();
+        }
+    }
+
+    function ensureTerminal() {
+        if (!terminal && !disposed) {
+            mountTerminalInstance();
+        }
+    }
+
+    function requestFullResync(tabId) {
+        if (!tabId || disposed) {
+            return;
+        }
+        lastSeqByTab.delete(tabId);
+        awaitingFullSyncTabId = tabId;
+        if (tabId === currentTabId) {
+            recreateTerminal();
+        }
+        wsClient?.attachTab(tabId, { lastSeq: null, preferSnapshot: false });
+    }
+
+    function pumpQueue() {
+        if (queueBusy || disposed) {
+            return;
+        }
+
+        while (opQueue.length > 0 && !disposed) {
+            const op = opQueue.shift();
+            if (!op || op.gen !== queueGen) {
+                continue;
+            }
+            if (!terminal) {
+                continue;
+            }
+
+            if (op.kind === "reset") {
+                terminal.reset();
+                continue;
+            }
+
+            if (op.kind === "resize") {
+                authoritativeCols = op.cols;
+                authoritativeRows = op.rows;
+                if (terminal.cols !== op.cols || terminal.rows !== op.rows) {
+                    terminal.resize(op.cols, op.rows);
+                }
+                applyViewportTransform();
+                continue;
+            }
+
+            if (op.kind === "write") {
+                const merged = mergeChunks(op.chunks, op.bytes);
+                const opGen = op.gen;
+                const opBytes = op.bytes;
+                const opTabId = op.tabId;
+                const targetTerminal = terminal;
+
+                // Real xterm.js (`write(data, cb)`) and async mocks have write.length >= 2;
+                // support legacy 1-arg synchronous test stubs `write(data)` cleanly too.
+                const usesCallback =
+                    typeof targetTerminal.write === "function" && targetTerminal.write.length >= 2;
+
+                if (!usesCallback) {
+                    try {
+                        targetTerminal.write(merged);
+                    } catch {
+                        requestFullResync(opTabId);
+                        return;
+                    }
+                    if (opGen === queueGen) {
+                        pendingWriteBytes = Math.max(0, pendingWriteBytes - opBytes);
+                    }
+                    continue;
+                }
+
+                queueBusy = true;
+                let settled = false;
+                let inSyncCall = true;
+                const onDone = () => {
+                    if (settled) {
+                        return;
+                    }
+                    settled = true;
+                    if (opGen !== queueGen) {
+                        return;
+                    }
+                    pendingWriteBytes = Math.max(0, pendingWriteBytes - opBytes);
+                    queueBusy = false;
+                    if (!inSyncCall) {
+                        pumpQueue();
+                    }
+                };
+
+                try {
+                    targetTerminal.write(merged, onDone);
+                } catch {
+                    inSyncCall = false;
+                    if (opGen === queueGen) {
+                        queueBusy = false;
+                    }
+                    requestFullResync(opTabId);
+                    return;
+                }
+                inSyncCall = false;
+
+                if (!settled) {
+                    // Async xterm write is in flight; strictly pause queue until callback fires.
+                    return;
+                }
+            }
+        }
+    }
+
+    function enqueueWrite(tabId, rawData, { seq, bypassHighWaterMark = false } = {}) {
+        const bytes = rawData instanceof Uint8Array ? rawData : new Uint8Array(rawData ?? 0);
+        if (bytes.byteLength === 0) {
+            if (seq !== undefined) {
+                lastSeqByTab.set(tabId, seq);
+            }
+            return true;
+        }
+
+        if (!bypassHighWaterMark && pendingWriteBytes + bytes.byteLength > effectiveMaxPendingBytes) {
+            requestFullResync(tabId);
+            return false;
+        }
+
+        const tail = opQueue.length > 0 ? opQueue[opQueue.length - 1] : null;
+        if (tail && tail.kind === "write" && tail.gen === queueGen && tail.tabId === tabId) {
+            tail.chunks.push(bytes);
+            tail.bytes += bytes.byteLength;
+        } else {
+            opQueue.push({
+                kind: "write",
+                gen: queueGen,
+                tabId,
+                chunks: [bytes],
+                bytes: bytes.byteLength,
+            });
+        }
+        pendingWriteBytes += bytes.byteLength;
+        if (seq !== undefined) {
+            lastSeqByTab.set(tabId, seq);
+        }
+        pumpQueue();
+        return true;
+    }
+
+    function enqueueResize(tabId, cols, rows) {
         const safeCols = Math.max(1, Math.floor(Number(cols) || MIN_COLS));
         const safeRows = Math.max(1, Math.floor(Number(rows) || MIN_ROWS));
-        authoritativeCols = safeCols;
-        authoritativeRows = safeRows;
-        if (terminal && (terminal.cols !== safeCols || terminal.rows !== safeRows)) {
-            terminal.resize(safeCols, safeRows);
+        opQueue.push({
+            kind: "resize",
+            gen: queueGen,
+            tabId,
+            cols: safeCols,
+            rows: safeRows,
+        });
+        pumpQueue();
+    }
+
+    function enqueueReset() {
+        opQueue.push({
+            kind: "reset",
+            gen: queueGen,
+        });
+        pumpQueue();
+    }
+
+    function applyAuthoritativeSize(cols, rows) {
+        if (disposed) {
+            return;
         }
-        applyViewportTransform();
+        const safeCols = Math.max(1, Math.floor(Number(cols) || MIN_COLS));
+        const safeRows = Math.max(1, Math.floor(Number(rows) || MIN_ROWS));
+        if (!terminal) {
+            authoritativeCols = safeCols;
+            authoritativeRows = safeRows;
+            return;
+        }
+        enqueueResize(currentTabId, safeCols, safeRows);
     }
 
     function sendFocusState() {
@@ -417,59 +768,6 @@ export function createTerminalPane({
         setWindowFocused(visible && focused);
     }
 
-    function ensureTerminal() {
-        if (terminal) {
-            return;
-        }
-        terminal = new TerminalImpl({
-            cols: authoritativeCols,
-            rows: authoritativeRows,
-            fontSize,
-            fontFamily: FONT_FAMILY,
-            lineHeight: 1.2,
-            scrollback: 5000,
-            cursorBlink: true,
-            allowProposedApi: false,
-            theme: darkMode ? DARK_TERM_THEME : LIGHT_TERM_THEME,
-        });
-        fitAddon = new FitAddonImpl();
-        terminal.loadAddon(fitAddon);
-        terminal.open(mountEl);
-        suppressorHandle = installAutoReplySuppressors(terminal);
-
-        // Pass 100% of user input verbatim (NO escape-sequence regex filtering -> Ctrl+F3 preserved!)
-        terminal.onData((data) => {
-            sendInput(data);
-        });
-        terminal.onBinary((binaryStr) => {
-            if (!currentTabId || !binaryStr) {
-                return;
-            }
-            const bytes = new Uint8Array(binaryStr.length);
-            for (let i = 0; i < binaryStr.length; i++) {
-                bytes[i] = binaryStr.charCodeAt(i) & 0xff;
-            }
-            wsClient?.sendPtyInput(currentTabId, bytes);
-        });
-
-        if (typeof globalThis.ResizeObserver === "function") {
-            resizeObserver = new ResizeObserver(() => {
-                applyViewportTransform();
-            });
-            resizeObserver.observe(stageEl);
-        }
-
-        if (typeof globalThis.addEventListener === "function") {
-            globalThis.addEventListener("focus", onWindowFocus);
-            globalThis.addEventListener("blur", onWindowBlur);
-        }
-        if (typeof document !== "undefined") {
-            document.addEventListener("visibilitychange", onVisibilityChange);
-        }
-
-        applyViewportTransform();
-    }
-
     function sendInput(str) {
         if (!currentTabId || typeof str !== "string" || str.length === 0) {
             return;
@@ -481,6 +779,7 @@ export function createTerminalPane({
         if (!transformed) {
             return;
         }
+        terminal?.scrollToBottom?.();
         wsClient?.sendPtyInput(currentTabId, transformed);
     }
 
@@ -501,6 +800,7 @@ export function createTerminalPane({
             return;
         }
         ensureTerminal();
+        terminal?.scrollToBottom?.();
         if (terminal && typeof terminal.paste === "function") {
             const core = terminal._core;
             const addedTempTextarea = Boolean(core && !core.textarea);
@@ -523,9 +823,51 @@ export function createTerminalPane({
     }
 
     /**
+     * Inspect `Welcome.server_instance_id` and `Welcome.server_pid`.
+     * If either changed from the previous connection (server restarted), wipe ALL
+     * `lastSeqByTab`, recreate/reset the active terminal, and signal callers to force
+     * a fresh `last_seq: null` attach.
+     */
+    function handleServerWelcome(msg) {
+        const nextInstanceId =
+            typeof msg?.server_instance_id === "string" && msg.server_instance_id.length > 0
+                ? msg.server_instance_id
+                : null;
+        const nextPid =
+            typeof msg?.server_pid === "number" && Number.isFinite(msg.server_pid)
+                ? msg.server_pid
+                : null;
+
+        let serverChanged = false;
+        if (hasSeenWelcome) {
+            if (nextInstanceId !== lastServerInstanceId || nextPid !== lastServerPid) {
+                serverChanged = true;
+            }
+        }
+
+        hasSeenWelcome = true;
+        lastServerInstanceId = nextInstanceId;
+        lastServerPid = nextPid;
+
+        if (serverChanged) {
+            lastSeqByTab.clear();
+            awaitingFullSyncTabId = null;
+            if (terminal) {
+                recreateTerminal();
+            } else {
+                resetQueue();
+            }
+        }
+
+        return { serverChanged };
+    }
+
+    /**
      * Attach the pane to `tabId`.
+     * - Tab switch / initial manual attach / fresh sync: disposes and recreates the xterm Terminal
+     *   instance (incrementing queue generation and discarding any stale queued chunks).
      * - Initial manual attach (`isReconnect === false`): sends AttachTab + ResizeTab(..., "web_initial_attach").
-     * - Auto-reconnect (`isReconnect === true`): sends AttachTab with lastSeq and NEVER resizes PTY.
+     * - Auto-reconnect (`isReconnect === true`): sends AttachTab with lastSeq (or null if invalidated) and NEVER resizes PTY.
      */
     function attachTab(tabId, { isReconnect = false, authoritativeSize = null } = {}) {
         if (disposed) {
@@ -538,31 +880,36 @@ export function createTerminalPane({
                 wsClient.detachTab(prevTabId);
             }
             currentTabId = null;
-            terminal?.reset();
+            awaitingFullSyncTabId = null;
+            resetQueue();
+            disposeTerminalInstance();
             sendFocusState();
             return;
         }
-
-        ensureTerminal();
 
         const switchedTab = prevTabId !== tabId;
         if (switchedTab && prevTabId && wsClient?.isConnected?.()) {
             wsClient.detachTab(prevTabId);
         }
         currentTabId = tabId;
+        awaitingFullSyncTabId = null;
 
-        if (authoritativeSize && authoritativeSize.cols > 0 && authoritativeSize.rows > 0) {
-            applyAuthoritativeSize(authoritativeSize.cols, authoritativeSize.rows);
+        const knownLastSeq = isReconnect && !switchedTab ? (lastSeqByTab.get(tabId) ?? null) : null;
+        const needsFreshTerminal = switchedTab || !isReconnect || knownLastSeq === null || !terminal;
+
+        if (needsFreshTerminal) {
+            lastSeqByTab.delete(tabId);
+            if (authoritativeSize && authoritativeSize.cols > 0 && authoritativeSize.rows > 0) {
+                authoritativeCols = Math.max(1, Math.floor(Number(authoritativeSize.cols) || MIN_COLS));
+                authoritativeRows = Math.max(1, Math.floor(Number(authoritativeSize.rows) || MIN_ROWS));
+            }
+            recreateTerminal();
         } else {
+            // Incremental resume on the same tab: keep current grid dimensions until ordered
+            // PtyResizeEvent / FormatterSync frames arrive on the data plane.
             applyViewportTransform();
         }
 
-        if (switchedTab || !isReconnect) {
-            lastSeqByTab.delete(tabId);
-            terminal.reset();
-        }
-
-        const knownLastSeq = isReconnect ? (lastSeqByTab.get(tabId) ?? null) : null;
         wsClient?.attachTab(tabId, { lastSeq: knownLastSeq, preferSnapshot: false });
 
         // First manual attach requests initial grid sizing; auto-reconnect NEVER hijacks desktop size.
@@ -600,57 +947,93 @@ export function createTerminalPane({
     }
 
     function handleWireFrame(frame) {
-        if (!frame || !currentTabId || frame.tab_id !== currentTabId) {
+        if (!frame || !currentTabId || frame.tab_id !== currentTabId || disposed) {
             return;
         }
-        ensureTerminal();
 
         if (frame.kind === "formatter_sync") {
-            terminal.reset();
-            applyAuthoritativeSize(frame.cols, frame.rows);
+            awaitingFullSyncTabId = null;
+            authoritativeCols = Math.max(1, Math.floor(Number(frame.cols) || MIN_COLS));
+            authoritativeRows = Math.max(1, Math.floor(Number(frame.rows) || MIN_ROWS));
+            // Recreate xterm Terminal instance so any queued writes or internal _writeBuffer
+            // from before resync can never bleed into the fresh authoritative frame.
+            recreateTerminal();
             if (frame.data && frame.data.byteLength > 0) {
-                terminal.write(frame.data);
+                enqueueWrite(frame.tab_id, frame.data, {
+                    seq: frame.seq,
+                    bypassHighWaterMark: true,
+                });
+            } else {
+                lastSeqByTab.set(frame.tab_id, frame.seq);
             }
-            lastSeqByTab.set(frame.tab_id, frame.seq);
             return;
         }
+
+        if (awaitingFullSyncTabId === frame.tab_id) {
+            // Drop stale in-flight data frames while waiting for requested FormatterSync.
+            return;
+        }
+
+        ensureTerminal();
 
         if (frame.kind === "pty_output") {
             const prevSeq = lastSeqByTab.get(frame.tab_id);
-            if (prevSeq != null && frame.seq <= prevSeq) {
+            if (prevSeq !== undefined && frame.seq <= prevSeq) {
                 return;
             }
-            lastSeqByTab.set(frame.tab_id, frame.seq);
-            if (frame.data && frame.data.byteLength > 0) {
-                terminal.write(frame.data);
+            if (prevSeq !== undefined && frame.seq > prevSeq + 1) {
+                requestFullResync(frame.tab_id);
+                return;
             }
+            enqueueWrite(frame.tab_id, frame.data ?? new Uint8Array(0), { seq: frame.seq });
             return;
         }
 
         if (frame.kind === "pty_resize") {
             const prevSeq = lastSeqByTab.get(frame.tab_id);
-            if (prevSeq == null || frame.seq > prevSeq) {
-                lastSeqByTab.set(frame.tab_id, frame.seq);
+            if (prevSeq !== undefined && frame.seq <= prevSeq) {
+                return;
             }
-            applyAuthoritativeSize(frame.cols, frame.rows);
+            if (prevSeq !== undefined && frame.seq > prevSeq + 1) {
+                requestFullResync(frame.tab_id);
+                return;
+            }
+            lastSeqByTab.set(frame.tab_id, frame.seq);
+            enqueueResize(frame.tab_id, frame.cols, frame.rows);
         }
     }
 
-    function handleTabResized(msg) {
-        if (!msg || msg.tab_id !== currentTabId) {
-            return;
-        }
-        // Control-plane TabResized broadcasts must never advance lastSeqByTab:
-        // only ordered data-plane frames (formatter_sync, pty_output, pty_resize) advance it.
-        applyAuthoritativeSize(msg.cols, msg.rows);
+    function handleTabResized(_msg) {
+        // Control-plane TabResized updates state.tabSizes metadata in app.js ONLY.
+        // While attached to a tab, NEVER advance lastSeqByTab and NEVER call terminal.resize()
+        // out-of-band ahead of ordered data-plane PtyResizeEvent / FormatterSync frames.
     }
 
     function handleResyncRequired(msg) {
-        if (!msg || msg.tab_id !== currentTabId) {
+        if (!msg || disposed) {
             return;
         }
-        lastSeqByTab.delete(msg.tab_id);
-        wsClient?.attachTab(msg.tab_id, { lastSeq: null, preferSnapshot: false });
+        const targetTabId = typeof msg.tab_id === "string" ? msg.tab_id.trim() : "";
+        if (!targetTabId) {
+            // Empty or null tab_id invalidates ALL tabs and re-attaches active tab with last_seq: null.
+            lastSeqByTab.clear();
+            if (currentTabId) {
+                requestFullResync(currentTabId);
+            } else {
+                awaitingFullSyncTabId = null;
+                if (terminal) {
+                    recreateTerminal();
+                } else {
+                    resetQueue();
+                }
+            }
+            return;
+        }
+
+        lastSeqByTab.delete(targetTabId);
+        if (targetTabId === currentTabId) {
+            requestFullResync(targetTabId);
+        }
     }
 
     function setFontSize(px) {
@@ -659,6 +1042,17 @@ export function createTerminalPane({
         if (terminal) {
             terminal.options.fontSize = fontSize;
             applyViewportTransform();
+            if (typeof globalThis.requestAnimationFrame === "function") {
+                if (fontRafId !== null && typeof globalThis.cancelAnimationFrame === "function") {
+                    globalThis.cancelAnimationFrame(fontRafId);
+                }
+                fontRafId = globalThis.requestAnimationFrame(() => {
+                    fontRafId = null;
+                    if (!disposed) {
+                        applyViewportTransform();
+                    }
+                });
+            }
         }
         return fontSize;
     }
@@ -670,6 +1064,15 @@ export function createTerminalPane({
         }
     }
 
+    function resetSessionState() {
+        hasSeenWelcome = false;
+        lastServerInstanceId = null;
+        lastServerPid = null;
+        awaitingFullSyncTabId = null;
+        lastSeqByTab.clear();
+        attachTab(null);
+    }
+
     function focus() {
         terminal?.focus();
     }
@@ -679,25 +1082,33 @@ export function createTerminalPane({
             return;
         }
         disposed = true;
+        if (fontRafId !== null && typeof globalThis.cancelAnimationFrame === "function") {
+            globalThis.cancelAnimationFrame(fontRafId);
+            fontRafId = null;
+        }
         resizeObserver?.disconnect();
         resizeObserver = null;
-        if (typeof globalThis.removeEventListener === "function") {
-            globalThis.removeEventListener("focus", onWindowFocus);
-            globalThis.removeEventListener("blur", onWindowBlur);
+        if (paneListenersInstalled) {
+            paneListenersInstalled = false;
+            if (typeof globalThis.removeEventListener === "function") {
+                globalThis.removeEventListener("focus", onWindowFocus);
+                globalThis.removeEventListener("blur", onWindowBlur);
+            }
+            if (typeof document !== "undefined") {
+                document.removeEventListener("visibilitychange", onVisibilityChange);
+            }
         }
-        if (typeof document !== "undefined") {
-            document.removeEventListener("visibilitychange", onVisibilityChange);
-        }
-        suppressorHandle?.dispose();
-        suppressorHandle = null;
-        terminal?.dispose();
-        terminal = null;
-        fitAddon = null;
+        resetQueue();
+        disposeTerminalInstance();
         if (measureEl && measureEl.parentNode) {
             measureEl.parentNode.removeChild(measureEl);
             measureEl = null;
         }
         currentTabId = null;
+        awaitingFullSyncTabId = null;
+        hasSeenWelcome = false;
+        lastServerInstanceId = null;
+        lastServerPid = null;
         lastSeqByTab.clear();
     }
 
@@ -707,9 +1118,12 @@ export function createTerminalPane({
         computeLocalTarget,
         applyAuthoritativeSize,
         applyViewportTransform,
+        enqueueReset,
+        handleServerWelcome,
         handleWireFrame,
         handleTabResized,
         handleResyncRequired,
+        resetSessionState,
         sendInput,
         paste,
         setFontSize,
@@ -717,6 +1131,10 @@ export function createTerminalPane({
         setDarkMode,
         getCurrentTabId: () => currentTabId,
         getAuthoritativeSize: () => ({ cols: authoritativeCols, rows: authoritativeRows }),
+        getLastSeq: (tabId) => lastSeqByTab.get(tabId),
+        getPendingWriteBytes: () => pendingWriteBytes,
+        getQueueGeneration: () => queueGen,
+        getTerminal: () => terminal,
         focus,
         dispose,
     };

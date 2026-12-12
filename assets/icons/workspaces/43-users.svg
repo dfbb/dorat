@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="i43_teal" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#5EEAD4"/>
+      <stop offset="50%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#14B8A6"/>
+    </linearGradient>
+    <linearGradient id="i43_teal_body" x1="0.15" y1="0.1" x2="0.85" y2="0.95">
+      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="55%" stop-color="#14B8A6"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+    <linearGradient id="i43_blue" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#93C5FD"/>
+      <stop offset="45%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="i43_blue_body" x1="0.15" y1="0.1" x2="0.85" y2="0.95">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="50%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+  </defs>
+  <!-- Grounded shadows -->
+  <ellipse cx="12.2" cy="27.4" rx="7.6" ry="1.1" fill="#1E2430" opacity="0.14"/>
+  <!-- Back user bust (Teal, offset right/up) -->
+  <path fill="url(#i43_teal_body)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" d="M 14.4 22.6 C 14.4 17.6 17.2 15.0 21.0 15.0 C 24.8 15.0 27.6 17.6 27.6 22.6 C 27.6 23.6 26.8 24.3 25.8 24.3 L 16.2 24.3 C 15.2 24.3 14.4 23.6 14.4 22.6 Z"/>
+  <path fill="none" stroke="#99F6E4" stroke-width="1.1" stroke-linecap="round" opacity="0.65" d="M 19.6 16.5 C 21.6 16.2 23.8 16.8 25.0 18.4"/>
+  <circle cx="21.0" cy="10.0" r="3.6" fill="url(#i43_teal)" stroke="#1E2430" stroke-width="1.5"/>
+  <circle cx="19.7" cy="8.8" r="0.95" fill="#FFFFFF" opacity="0.62"/>
+  <!-- Front user bust (Cobalt-Blue, left/forward) -->
+  <path fill="url(#i43_blue_body)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" d="M 4.4 24.8 C 4.4 18.8 7.6 16.0 12.2 16.0 C 16.8 16.0 20.0 18.8 20.0 24.8 C 20.0 25.9 19.1 26.8 18.0 26.8 L 6.4 26.8 C 5.3 26.8 4.4 25.9 4.4 24.8 Z"/>
+  <path fill="none" stroke="#BAE6FD" stroke-width="1.25" stroke-linecap="round" opacity="0.72" d="M 6.5 21.6 C 7.0 19.0 8.8 17.6 11.4 17.4"/>
+  <line x1="6.4" y1="25.3" x2="18.0" y2="25.3" stroke="#1D4ED8" stroke-width="1.1" stroke-linecap="round" opacity="0.45"/>
+  <circle cx="12.2" cy="10.8" r="4.3" fill="url(#i43_blue)" stroke="#1E2430" stroke-width="1.5"/>
+  <path fill="none" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round" opacity="0.65" d="M 9.8 9.6 A 2.8 2.8 0 0 1 12.2 7.8"/>
+</svg>

@@ -5,13 +5,16 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use dorat_client::{
-    ChromeLayout, ChromeViewState, ClientAction, ClientRuntime, ClientViewError, Endpoint,
-    HitTarget, MAX_BACKGROUND_LRU_REPLICAS, MAX_LIVE_REPLICAS, PlatformChrome, PopoverAction,
-    PopoverKind, TERMINAL_TOP_PADDING_PT, WindowSessionView, box_drawing_rects, build_scene,
-    is_box_drawing_or_block, is_powerline,
+    ChromeLayout, ChromeViewState, ClientAction, ClientRuntime, ClientViewError,
+    EXIT_BANNER_HEIGHT, Endpoint, HitTarget, IconInstance, MAX_BACKGROUND_LRU_REPLICAS,
+    MAX_LIVE_REPLICAS, PlatformChrome, PopoverAction, PopoverKind, PreparedScene, RenderKey,
+    TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics,
+    WindowSessionView, box_drawing_rects, build_scene, is_box_drawing_or_block, is_powerline,
+    min_desktop_window_size,
 };
 use dorat_core::Rgb;
 use dorat_core::config::Config;
+use dorat_core::icons::{WORKSPACE_ICON_COUNT, WORKSPACE_ICONS, workspace_icon_index};
 use dorat_core::protocol::{
     ClientControl, ClientKind, PROTOCOL_VERSION, ResizeReason, ServerControl, SnapshotPhase,
     TabGridSize, WireFrame,
@@ -113,6 +116,7 @@ fn test_remote_snapshot_reapplies_local_theme_preserving_dynamic_osc() {
         vt_build_id: vt_build_id().to_string(),
         server_version: "0.1.0".to_string(),
         server_pid: 4242,
+        server_instance_id: "inst-remote-1".to_string(),
         resize_pull_scrollback: false,
         scrollback_max_bytes: 2 * 1024 * 1024,
         continuation_max_bytes: 65536,
@@ -294,13 +298,16 @@ fn test_topbar_exact_control_order_and_hit_testing() {
         ..ChromeViewState::default()
     };
 
-    // ── macOS exact order: [●●●] [◈ Work ▾] [⚙] [Tab 1 ×] [Tab 2 ×] [drag gap] [+] ──
+    // ── macOS exact order: [●●●] [<ws-icon>] [⚙] [Tab 1 ×] [Tab 2 ×] [drag gap] [+] ──
     let mac = ChromeLayout::compute(PlatformChrome::MacOs, 1200.0, 800.0, &state);
     let tl = mac.traffic_lights_rect.expect("macOS traffic lights rect");
     assert!(mac.caption_min.is_none());
     assert!(mac.caption_max.is_none());
     assert!(mac.caption_close.is_none());
     assert_eq!(mac.tabs.len(), 2);
+    assert!(mac.workspace_button.label.is_empty(), "workspace button must be icon-only");
+    assert_eq!(mac.workspace_button.icon_index, Some(0));
+    assert!(mac.workspace_button.color_dot.is_none());
 
     assert!(tl.right() <= mac.workspace_button.rect.x);
     assert!(mac.workspace_button.rect.right() <= mac.settings_button.rect.x);
@@ -557,6 +564,7 @@ fn test_box_drawing_graphemes_and_version_skew_fallback() {
         vt_build_id: "vt-1.0.999-old-server".to_string(),
         server_version: "0.0.9".to_string(),
         server_pid: 99,
+        server_instance_id: "inst-skew-1".to_string(),
         resize_pull_scrollback: true,
         scrollback_max_bytes: 8 * 1024 * 1024,
         continuation_max_bytes: 65536,
@@ -610,6 +618,7 @@ fn test_box_drawing_graphemes_and_version_skew_fallback() {
         vt_build_id: vt_build_id().to_string(),
         server_version: "9.9.9".to_string(),
         server_pid: 1,
+        server_instance_id: "inst-bad-1".to_string(),
         resize_pull_scrollback: true,
         scrollback_max_bytes: 8 * 1024 * 1024,
         continuation_max_bytes: 65536,
@@ -636,6 +645,7 @@ fn test_desktop_auto_resize_inverse_mouse_key_paste_and_selection() {
         vt_build_id: vt_build_id().to_string(),
         server_version: "0.1.0".to_string(),
         server_pid: 10,
+        server_instance_id: "inst-desktop-1".to_string(),
         resize_pull_scrollback: true,
         scrollback_max_bytes: 8 * 1024 * 1024,
         continuation_max_bytes: 65536,
@@ -673,13 +683,13 @@ fn test_desktop_auto_resize_inverse_mouse_key_paste_and_selection() {
     })
     .unwrap();
 
-    // Decision 3: Focus gain on portrait 390x700 (8x16 cell) -> 80x71 with unscaled 8x16 cell_px!
+    // Desktop no-font-scaling: focus gain on 390x700 (8x16 cell) -> 80x43 (scale = 1.0, cols clamped >= 80, rows = floor(700/16) = 43)!
     let focus_frames = view.on_focus_change(true, (390.0, 700.0), (8.0, 16.0));
     assert!(focus_frames.iter().any(|f| matches!(
         f.parse_client_control().ok().flatten(),
         Some(ClientControl::ResizeTab {
             cols: 80,
-            rows: 71,
+            rows: 43,
             cell_w_px: 8,
             cell_h_px: 16,
             reason: ResizeReason::DesktopFocus,
@@ -738,27 +748,8 @@ fn test_desktop_auto_resize_inverse_mouse_key_paste_and_selection() {
         }
     );
 
-    // Inverse-scaled mouse mapping: 160x45 inside 800x600 (8x16) -> scale=0.625, offset_y=75.0
-    // Click in top letterbox margin (y=10) -> None!
-    let margin_click = view.encode_mouse(
-        MouseInput {
-            action: MouseAction::Press,
-            button: Some(MouseButton::Left),
-            mods: Mods::default(),
-            x_px: 400.0,
-            y_px: 10.0,
-            screen_w_px: 800,
-            screen_h_px: 600,
-            cell_w_px: 8,
-            cell_h_px: 16,
-            any_button_pressed: true,
-        },
-        (800.0, 600.0),
-        (8.0, 16.0),
-    );
-    assert!(margin_click.is_none(), "letterbox margin click must be ignored");
-
-    // Click at center (400, 300) -> unscaled (640, 360) -> 0-based (80, 22) -> SGR 1-based (81, 23)!
+    // Desktop unscaled mouse mapping (scale = 1.0, offset = 0):
+    // Click at (400, 300) with 8x16 cell -> 0-based (50, 18) -> SGR 1-based (51, 19)!
     let center_click = view
         .encode_mouse(
             MouseInput {
@@ -779,6 +770,72 @@ fn test_desktop_auto_resize_inverse_mouse_key_paste_and_selection() {
         .expect("center mouse click encoded");
     assert_eq!(
         center_click,
+        WireFrame::PtyInput {
+            tab_id: "t1".to_string(),
+            data: Bytes::from_static(b"\x1b[<0;51;19M"),
+        }
+    );
+
+    // Non-desktop Web client still uses aspect-fit inverse-scaled mouse mapping:
+    // 160x45 inside 800x600 (8x16) -> scale=0.625, offset_y=75.0
+    let mut web_view = WindowSessionView::new(ClientKind::Web, Config::default(), true, None);
+    web_view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("w1", None, &["t1"])],
+                tabs: vec![make_tab("t1", "w1", "Main")],
+                tab_sizes: BTreeMap::new(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    web_view
+        .handle_server_frame(WireFrame::FormatterSync {
+            tab_id: "t1".to_string(),
+            sync_id: 1,
+            seq: 1,
+            cols: 160,
+            rows: 45,
+            data: Bytes::from_static(b"\x1b[?1000h\x1b[?1006h"),
+        })
+        .unwrap();
+    let margin_click = web_view.encode_mouse(
+        MouseInput {
+            action: MouseAction::Press,
+            button: Some(MouseButton::Left),
+            mods: Mods::default(),
+            x_px: 400.0,
+            y_px: 10.0,
+            screen_w_px: 800,
+            screen_h_px: 600,
+            cell_w_px: 8,
+            cell_h_px: 16,
+            any_button_pressed: true,
+        },
+        (800.0, 600.0),
+        (8.0, 16.0),
+    );
+    assert!(margin_click.is_none(), "letterbox margin click must be ignored on web");
+    let web_center_click = web_view
+        .encode_mouse(
+            MouseInput {
+                action: MouseAction::Press,
+                button: Some(MouseButton::Left),
+                mods: Mods::default(),
+                x_px: 400.0,
+                y_px: 300.0,
+                screen_w_px: 800,
+                screen_h_px: 600,
+                cell_w_px: 8,
+                cell_h_px: 16,
+                any_button_pressed: true,
+            },
+            (800.0, 600.0),
+            (8.0, 16.0),
+        )
+        .expect("web center mouse click encoded");
+    assert_eq!(
+        web_center_click,
         WireFrame::PtyInput {
             tab_id: "t1".to_string(),
             data: Bytes::from_static(b"\x1b[<0;81;23M"),
@@ -854,6 +911,7 @@ fn test_client_runtime_background_uds_roundtrip_and_secret_redaction() {
                 vt_build_id: vt_build_id().to_string(),
                 server_version: "0.1.0".to_string(),
                 server_pid: 1234,
+                server_instance_id: "inst-uds-1".to_string(),
                 resize_pull_scrollback: true,
                 scrollback_max_bytes: 8 * 1024 * 1024,
                 continuation_max_bytes: 65536,
@@ -933,11 +991,25 @@ fn test_client_runtime_background_uds_roundtrip_and_secret_redaction() {
 
     // Wait for background thread to connect & receive frames.
     let mut rendered_ok = false;
+    let mut submitted_gen = 0u64;
+    let mut submitted_key: Option<RenderKey> = None;
     for _ in 0..100 {
-        if let Some(scene) =
-            runtime.poll_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
-        {
-            let chars: String = scene
+        if let Some(prepared) = runtime.prepare_scene(
+            PlatformChrome::MacOs,
+            1024.0,
+            720.0,
+            2.0,
+            8.0,
+            16.0,
+            None,
+            submitted_gen,
+            submitted_key.as_ref(),
+            false,
+        ) {
+            submitted_gen = prepared.dirty_gen;
+            submitted_key = Some(prepared.key);
+            let chars: String = prepared
+                .scene
                 .glyphs
                 .iter()
                 .flat_map(|g| g.grapheme.iter().copied())
@@ -952,10 +1024,21 @@ fn test_client_runtime_background_uds_roundtrip_and_secret_redaction() {
     assert!(rendered_ok, "ClientRuntime did not render received terminal text");
     assert!(wakes.load(Ordering::SeqCst) > 0, "waker must have been called");
 
-    // Idle poll_scene returns None when nothing changed.
+    // Idle prepare_scene returns None when nothing changed since submitted_gen/key.
     assert!(
         runtime
-            .poll_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+            .prepare_scene(
+                PlatformChrome::MacOs,
+                1024.0,
+                720.0,
+                2.0,
+                8.0,
+                16.0,
+                None,
+                submitted_gen,
+                submitted_key.as_ref(),
+                false,
+            )
             .is_none()
     );
 
@@ -1099,6 +1182,7 @@ fn test_tab_resized_before_attach_does_not_skip_pty_output() {
             vt_build_id: vt_build_id().to_string(),
             server_version: "0.1.0".to_string(),
             server_pid: 42,
+            server_instance_id: "inst-same-42".to_string(),
             resize_pull_scrollback: true,
             scrollback_max_bytes: 8 * 1024 * 1024,
             continuation_max_bytes: 65536,
@@ -1254,8 +1338,9 @@ fn test_client_runtime_hot_reloads_config_and_unlocks_remote_toggle() {
     // Open Settings popover and verify Remote Access toggle is initially DISABLED (locked).
     runtime.handle_hit_target(HitTarget::SettingsButton, (1024.0, 684.0), (8.0, 16.0));
     let scene_before = runtime
-        .render_scene_force(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
-        .expect("scene before hot reload");
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .expect("scene before hot reload")
+        .scene;
     let pop_before = scene_before
         .chrome
         .popover
@@ -1308,8 +1393,9 @@ fn test_client_runtime_hot_reloads_config_and_unlocks_remote_toggle() {
 
     // Verify Remote Access toggle is now UNLOCKED and custom theme from config_dir/themes applied!
     let scene_after = runtime
-        .render_scene_force(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
-        .expect("scene after hot reload");
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .expect("scene after hot reload")
+        .scene;
     let pop_after = scene_after
         .chrome
         .popover
@@ -1357,8 +1443,9 @@ fn test_client_runtime_hot_reloads_config_and_unlocks_remote_toggle() {
         "expected ConfigChanged within 2s after external theme file edit"
     );
     let scene_theme = runtime
-        .render_scene_force(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
-        .expect("scene after theme file edit");
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .expect("scene after theme file edit")
+        .scene;
     let expected_bg2 = Rgb::new(0x65, 0x43, 0x21).to_f32_rgba(1.0);
     assert!(
         (scene_theme.clear_color[0] - expected_bg2[0]).abs() < 0.01
@@ -1615,6 +1702,7 @@ fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize()
                 vt_build_id: vt_build_id().to_string(),
                 server_version: "0.1.0".to_string(),
                 server_pid: 999,
+                server_instance_id: "inst-uds-2".to_string(),
                 resize_pull_scrollback: true,
                 scrollback_max_bytes: 8 * 1024 * 1024,
                 continuation_max_bytes: 65536,
@@ -1702,11 +1790,25 @@ fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize()
 
     // Wait for initial render.
     let mut ready = false;
+    let mut submitted_gen = 0u64;
+    let mut submitted_key: Option<RenderKey> = None;
     for _ in 0..100 {
-        if let Some(scene) =
-            runtime.poll_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
-        {
-            let txt: String = scene
+        if let Some(prepared) = runtime.prepare_scene(
+            PlatformChrome::MacOs,
+            1024.0,
+            720.0,
+            2.0,
+            8.0,
+            16.0,
+            None,
+            submitted_gen,
+            submitted_key.as_ref(),
+            false,
+        ) {
+            submitted_gen = prepared.dirty_gen;
+            submitted_key = Some(prepared.key);
+            let txt: String = prepared
+                .scene
                 .glyphs
                 .iter()
                 .flat_map(|g| g.grapheme.iter().copied())
@@ -1743,10 +1845,22 @@ fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize()
     let _ = enable_mouse_tx.send(());
     let mut mouse_enabled = false;
     for _ in 0..100 {
-        if let Some(scene) =
-            runtime.poll_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
-        {
-            let txt: String = scene
+        if let Some(prepared) = runtime.prepare_scene(
+            PlatformChrome::MacOs,
+            1024.0,
+            720.0,
+            2.0,
+            8.0,
+            16.0,
+            None,
+            submitted_gen,
+            submitted_key.as_ref(),
+            false,
+        ) {
+            submitted_gen = prepared.dirty_gen;
+            submitted_key = Some(prepared.key);
+            let txt: String = prepared
+                .scene
                 .glyphs
                 .iter()
                 .flat_map(|g| g.grapheme.iter().copied())
@@ -1831,4 +1945,811 @@ fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize()
     drop(runtime);
     server_thread.join().unwrap();
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_prepare_scene_two_phase_monotonic_contract_and_deferred_present() {
+    use dorat_core::protocol::encode_frame;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::protocol::Message;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "dorat-client-two-phase-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let config_path = tmp_dir.join("config.toml");
+    std::fs::write(&config_path, "font_size = 13\n").unwrap();
+
+    let server_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = server_rt.block_on(async {
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()
+    });
+    let addr = listener.local_addr().unwrap();
+
+    let server_thread = std::thread::spawn(move || {
+        server_rt.block_on(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let (mut sink, mut stream) = ws.split();
+            let _hello = stream.next().await;
+
+            let welcome = WireFrame::server_control(&ServerControl::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                vt_build_id: vt_build_id().to_string(),
+                server_version: "0.1.0".to_string(),
+                server_pid: 5150,
+                server_instance_id: "inst-two-phase".to_string(),
+                resize_pull_scrollback: true,
+                scrollback_max_bytes: 8 * 1024 * 1024,
+                continuation_max_bytes: 65536,
+                is_local: false,
+                conpty_fallback: false,
+                client_id: 1,
+            })
+            .unwrap();
+            sink.send(Message::Binary(encode_frame(&welcome)))
+                .await
+                .unwrap();
+
+            let snap = WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws1", Some("Dev"), &["t1"])],
+                tabs: vec![make_tab("t1", "ws1", "Shell")],
+                tab_sizes: BTreeMap::new(),
+            })
+            .unwrap();
+            sink.send(Message::Binary(encode_frame(&snap)))
+                .await
+                .unwrap();
+
+            let mut scrollback = String::new();
+            for i in 0..80 {
+                scrollback.push_str(&format!("line-{i:03}\r\n"));
+            }
+            scrollback.push_str("DEFERRED-OK");
+            let sync = WireFrame::FormatterSync {
+                tab_id: "t1".to_string(),
+                sync_id: 1,
+                seq: 1,
+                cols: 80,
+                rows: 25,
+                data: Bytes::from(scrollback),
+            };
+            sink.send(Message::Binary(encode_frame(&sync)))
+                .await
+                .unwrap();
+
+            // Keep socket open until client disconnects.
+            while let Some(Ok(msg)) = stream.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+    });
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_clone = Arc::clone(&wakes);
+    let url = normalize_remote_host(&format!("127.0.0.1:{}", addr.port()), false).unwrap();
+    let runtime = ClientRuntime::spawn(
+        Endpoint::Remote {
+            url,
+            password: "test-password-1234".to_string(),
+        },
+        ClientKind::RemoteDesktop,
+        config_path,
+        Config::default(),
+        Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::SeqCst);
+        }),
+    )
+    .expect("spawn runtime");
+
+    // 1. Wait until terminal text arrives, WITHOUT advancing submitted_gen (simulates deferred present!).
+    let mut first_prepared = None;
+    for _ in 0..100 {
+        if let Some(prep) = runtime.prepare_scene(
+            PlatformChrome::MacOs,
+            1024.0,
+            720.0,
+            2.0,
+            8.0,
+            16.0,
+            None,
+            0,
+            None,
+            false,
+        ) {
+            let txt: String = prep
+                .scene
+                .glyphs
+                .iter()
+                .flat_map(|g| g.grapheme.iter().copied())
+                .collect();
+            if txt.contains("DEFERRED-OK") {
+                first_prepared = Some(prep);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let prep1: PreparedScene =
+        first_prepared.expect("expected initial prepared scene with DEFERRED-OK");
+    assert!(prep1.dirty_gen >= 1);
+
+    // 2. Simulate GPU failure / deferred present: caller does NOT advance submitted_gen!
+    // Re-calling prepare_scene with submitted_gen = 0 MUST still return Some(...) with full glyphs!
+    let prep2: PreparedScene = runtime
+        .prepare_scene(
+            PlatformChrome::MacOs,
+            1024.0,
+            720.0,
+            2.0,
+            8.0,
+            16.0,
+            None,
+            0,
+            None,
+            false,
+        )
+        .expect("deferred frame must NOT lose dirty state");
+    assert_eq!(prep2.dirty_gen, prep1.dirty_gen);
+    let txt2: String = prep2
+        .scene
+        .glyphs
+        .iter()
+        .flat_map(|g| g.grapheme.iter().copied())
+        .collect();
+    assert!(
+        txt2.contains("DEFERRED-OK"),
+        "cached last_frame must preserve full rendered text on retry"
+    );
+
+    // 3. Caller commits presentation: advances submitted_gen & submitted_key.
+    let submitted_gen = prep2.dirty_gen;
+    let submitted_key: RenderKey = prep2.key.clone();
+    let key_now: RenderKey =
+        runtime.make_render_key(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None);
+    assert!(!runtime.has_pending_render(submitted_gen, Some(&submitted_key), &key_now));
+    assert!(
+        runtime
+            .prepare_scene(
+                PlatformChrome::MacOs,
+                1024.0,
+                720.0,
+                2.0,
+                8.0,
+                16.0,
+                None,
+                submitted_gen,
+                Some(&submitted_key),
+                false,
+            )
+            .is_none()
+    );
+
+    // 4. Changing dpi_scale invalidates RenderKey even with unchanged dirty_gen.
+    let key_1x = runtime.make_render_key(PlatformChrome::MacOs, 1024.0, 720.0, 1.0, 8.0, 16.0, None);
+    assert!(runtime.has_pending_render(submitted_gen, Some(&submitted_key), &key_1x));
+    assert!(
+        runtime
+            .prepare_scene(
+                PlatformChrome::MacOs,
+                1024.0,
+                720.0,
+                1.0,
+                8.0,
+                16.0,
+                None,
+                submitted_gen,
+                Some(&submitted_key),
+                false,
+            )
+            .is_some()
+    );
+
+    // 5. set_hovered_target bumps dirty_gen only when changed.
+    let gen_before_hover = runtime.dirty_gen();
+    runtime.set_hovered_target(Some(HitTarget::WorkspaceButton));
+    let gen_after_hover = runtime.dirty_gen();
+    assert!(gen_after_hover > gen_before_hover);
+    runtime.set_hovered_target(Some(HitTarget::WorkspaceButton));
+    assert_eq!(runtime.dirty_gen(), gen_after_hover);
+
+    // 6. Scroll up into scrollback, then send_key & send_paste must bump dirty_gen AND wake GUI!
+    runtime.on_scroll(-10);
+    let gen_before_key = runtime.dirty_gen();
+    wakes.store(0, Ordering::SeqCst);
+    const GHOSTTY_KEY_A: i32 = 20;
+    runtime.send_key(KeyInput {
+        action: KeyAction::Press,
+        key: GHOSTTY_KEY_A,
+        mods: Mods::default(),
+        consumed_mods: Mods::default(),
+        composing: false,
+        utf8: "a".to_string(),
+        unshifted_codepoint: 'a' as u32,
+    });
+    assert!(
+        runtime.dirty_gen() > gen_before_key,
+        "send_key in scrollback must bump dirty_gen"
+    );
+    assert!(
+        wakes.load(Ordering::SeqCst) > 0,
+        "send_key in scrollback must wake GUI"
+    );
+
+    runtime.on_scroll(-10);
+    let gen_before_paste = runtime.dirty_gen();
+    wakes.store(0, Ordering::SeqCst);
+    runtime.send_paste("hello");
+    assert!(
+        runtime.dirty_gen() > gen_before_paste,
+        "send_paste in scrollback must bump dirty_gen"
+    );
+    assert!(
+        wakes.load(Ordering::SeqCst) > 0,
+        "send_paste in scrollback must wake GUI"
+    );
+
+    // 7. update_local_config bumps BOTH config_gen (in RenderKey) and dirty_gen.
+    let key_before_cfg =
+        runtime.make_render_key(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None);
+    let gen_before_cfg = runtime.dirty_gen();
+    let mut new_cfg = runtime.current_config();
+    new_cfg.opacity = 0.85;
+    runtime.update_local_config(new_cfg);
+    let key_after_cfg =
+        runtime.make_render_key(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None);
+    assert!(key_after_cfg.config_gen > key_before_cfg.config_gen);
+    assert!(runtime.dirty_gen() > gen_before_cfg);
+
+    drop(runtime);
+    server_thread.join().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_send_key_and_send_paste_in_scrollback_bump_dirty_gen_and_scroll_bounds() {
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
+            tabs: vec![make_tab("t1", "ws1", "Shell")],
+            tab_sizes: BTreeMap::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut content = String::new();
+    for i in 0..120 {
+        content.push_str(&format!("scroll-row-{i:03}\r\n"));
+    }
+    view.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 1,
+        seq: 1,
+        cols: 80,
+        rows: 25,
+        data: Bytes::from(content),
+    })
+    .unwrap();
+
+    // At bottom bound: scrolling down further is a no-op and must NOT bump dirty_gen.
+    let gen0 = view.dirty_gen();
+    assert!(!view.on_scroll(5));
+    assert_eq!(view.dirty_gen(), gen0);
+
+    // Scrolling up into scrollback bumps dirty_gen.
+    assert!(view.on_scroll(-10));
+    let gen1 = view.dirty_gen();
+    assert!(gen1 > gen0);
+
+    // Scrolling past the top clamps, then another scroll up at top bound must NOT bump dirty_gen.
+    assert!(view.on_scroll(-10_000));
+    let gen_top = view.dirty_gen();
+    assert!(gen_top > gen1);
+    assert!(!view.on_scroll(-5));
+    assert_eq!(view.dirty_gen(), gen_top);
+
+    // encode_key while scrolled up snaps to bottom and bumps dirty_gen!
+    const GHOSTTY_KEY_A: i32 = 20;
+    let key_in = KeyInput {
+        action: KeyAction::Press,
+        key: GHOSTTY_KEY_A,
+        mods: Mods::default(),
+        consumed_mods: Mods::default(),
+        composing: false,
+        utf8: "a".to_string(),
+        unshifted_codepoint: 'a' as u32,
+    };
+    assert!(view.encode_key(key_in.clone()).is_some());
+    let gen_after_key = view.dirty_gen();
+    assert!(
+        gen_after_key > gen_top,
+        "encode_key while scrolled up must bump dirty_gen"
+    );
+
+    // Already at bottom: encode_key must not spuriously bump dirty_gen.
+    assert!(view.encode_key(key_in).is_some());
+    assert_eq!(view.dirty_gen(), gen_after_key);
+
+    // Scroll up again, then encode_paste must snap to bottom and bump dirty_gen!
+    assert!(view.on_scroll(-15));
+    let gen_scrolled = view.dirty_gen();
+    assert!(view.encode_paste("pasted").is_some());
+    assert!(
+        view.dirty_gen() > gen_scrolled,
+        "encode_paste while scrolled up must bump dirty_gen"
+    );
+}
+
+#[test]
+fn test_tab_resized_metadata_only_pty_resize_event_dedup_and_metrics_isolation() {
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
+            tabs: vec![make_tab("t1", "ws1", "Shell")],
+            tab_sizes: BTreeMap::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    view.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 1,
+        seq: 10,
+        cols: 80,
+        rows: 25,
+        data: Bytes::from_static(b"BASE"),
+    })
+    .unwrap();
+    assert_eq!(view.replica_terminal("t1").unwrap().size(), (80, 25));
+
+    // Control-plane TabResized updates tab_sizes metadata ONLY and NEVER resizes the replica VT!
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::TabResized {
+            tab_id: "t1".to_string(),
+            cols: 120,
+            rows: 40,
+            cell_w_px: 8,
+            cell_h_px: 16,
+            seq: 11,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        view.tab_sizes.get("t1").map(|s| (s.cols, s.rows)),
+        Some((120, 40))
+    );
+    assert_eq!(
+        view.replica_terminal("t1").unwrap().size(),
+        (80, 25),
+        "TabResized must NOT resize replica VT out-of-band"
+    );
+    assert_eq!(view.replica_last_seq("t1"), Some(10));
+
+    // Ordered data-plane PtyResizeEvent DOES resize the replica VT and advances last_seq!
+    view.handle_server_frame(WireFrame::PtyResizeEvent {
+        tab_id: "t1".to_string(),
+        seq: 11,
+        cols: 120,
+        rows: 40,
+        cell_w_px: 8,
+        cell_h_px: 16,
+    })
+    .unwrap();
+    assert_eq!(view.replica_terminal("t1").unwrap().size(), (120, 40));
+    assert_eq!(view.replica_last_seq("t1"), Some(11));
+
+    // on_window_resize dedups identical (tab_id, cols, rows, cell_w_px, cell_h_px).
+    let r1 = view.on_window_resize((1600.0, 960.0), (16.0, 32.0));
+    assert_eq!(r1.len(), 1);
+    let r2 = view.on_window_resize((1604.0, 962.0), (16.0, 32.0)); // same 100x30 grid!
+    assert!(r2.is_empty(), "identical grid resize must be deduplicated");
+    let r3 = view.on_window_resize((1632.0, 960.0), (16.0, 32.0)); // 102x30 grid!
+    assert_eq!(r3.len(), 1);
+
+    // build_scene with logical DIP must NEVER overwrite physical last_view_px / last_cell_px!
+    let metrics_before = view.last_viewport_metrics();
+    assert_eq!(metrics_before, ((1632.0, 960.0), (16.0, 32.0)));
+    let _scene = view
+        .build_scene(PlatformChrome::MacOs, 816.0, 500.0, 8.0, 16.0, None)
+        .unwrap();
+    assert_eq!(
+        view.last_viewport_metrics(),
+        metrics_before,
+        "build_scene must not clobber physical px metrics with logical DIP"
+    );
+}
+
+#[test]
+fn test_server_restart_seq_gap_resync_all_ready_fallback_late_detach_and_sync_output() {
+    use std::time::Instant;
+
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+
+    let make_welcome = |pid: u32, inst: &str, client_id: u64| {
+        WireFrame::server_control(&ServerControl::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            vt_build_id: vt_build_id().to_string(),
+            server_version: "0.1.0".to_string(),
+            server_pid: pid,
+            server_instance_id: inst.to_string(),
+            resize_pull_scrollback: true,
+            scrollback_max_bytes: 8 * 1024 * 1024,
+            continuation_max_bytes: 65536,
+            is_local: true,
+            conpty_fallback: false,
+            client_id,
+        })
+        .unwrap()
+    };
+
+    // 1. Initial connection + warm replica on t1 (seq=50).
+    view.handle_server_frame(make_welcome(42, "inst-A", 1))
+        .unwrap();
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &["t1", "t2"])],
+            tabs: vec![make_tab("t1", "ws1", "One"), make_tab("t2", "ws1", "Two")],
+            tab_sizes: BTreeMap::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    view.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 1,
+        seq: 50,
+        cols: 80,
+        rows: 25,
+        data: Bytes::from_static(b"OLD-SERVER"),
+    })
+    .unwrap();
+    assert!(view.has_replica("t1"));
+
+    // 2. Server restart with SAME PID but DIFFERENT server_instance_id wipes all replicas and sends fresh AttachTab { last_seq: None }!
+    let gen_before_restart = view.dirty_gen();
+    let restart_eff = view
+        .handle_server_frame(make_welcome(42, "inst-B", 2))
+        .unwrap();
+    assert!(!view.has_replica("t1"), "server restart must wipe stale replicas");
+    assert_eq!(view.live_replica_count(), 0);
+    assert!(view.dirty_gen() > gen_before_restart);
+    assert!(
+        restart_eff.outbound.iter().any(|f| matches!(
+            f.parse_client_control().ok().flatten(),
+            Some(ClientControl::AttachTab {
+                ref tab_id,
+                last_seq: None,
+                ..
+            }) if tab_id == "t1"
+        )),
+        "server restart must trigger fresh AttachTab with last_seq: None"
+    );
+
+    // 3. Sequence gap on PtyOutput drops replica and requests AttachTab { last_seq: None, prefer_snapshot: true }.
+    view.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 2,
+        seq: 10,
+        cols: 80,
+        rows: 25,
+        data: Bytes::from_static(b"OK"),
+    })
+    .unwrap();
+    let gap_eff = view
+        .handle_server_frame(WireFrame::PtyOutput {
+            tab_id: "t1".to_string(),
+            seq: 12, // gap! expected 11
+            data: Bytes::from_static(b"GAP"),
+        })
+        .unwrap();
+    assert!(!view.has_replica("t1"), "seq gap must drop replica immediately");
+    assert!(gap_eff.outbound.iter().any(|f| matches!(
+        f.parse_client_control().ok().flatten(),
+        Some(ClientControl::AttachTab {
+            ref tab_id,
+            last_seq: None,
+            prefer_snapshot: true,
+            ..
+        }) if tab_id == "t1"
+    )));
+
+    // 4. SnapshotPhase::Ready decode error falls back to AttachTab { last_seq: None, prefer_snapshot: false }.
+    let corrupt_eff = view
+        .handle_server_frame(WireFrame::SnapshotChunk {
+            tab_id: "t1".to_string(),
+            sync_id: 3,
+            snapshot_seq: 15,
+            phase: SnapshotPhase::Ready,
+            data: Bytes::from_static(b"corrupt-snapshot-payload"),
+        })
+        .expect("corrupt Ready chunk must recover instead of hard-failing");
+    assert!(!view.has_replica("t1"));
+    assert!(corrupt_eff.outbound.iter().any(|f| matches!(
+        f.parse_client_control().ok().flatten(),
+        Some(ClientControl::AttachTab {
+            ref tab_id,
+            last_seq: None,
+            prefer_snapshot: false,
+            ..
+        }) if tab_id == "t1"
+    )));
+
+    // 5. ResyncRequired with empty tab_id invalidates ALL replicas (visible + background LRU) and re-attaches active tab.
+    view.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 4,
+        seq: 20,
+        cols: 80,
+        rows: 25,
+        data: Bytes::from_static(b"T1"),
+    })
+    .unwrap();
+    let _ = view.select_tab("t2".to_string(), (960.0, 600.0), (8.0, 16.0));
+    view.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t2".to_string(),
+        sync_id: 5,
+        seq: 30,
+        cols: 80,
+        rows: 25,
+        data: Bytes::from_static(b"T2"),
+    })
+    .unwrap();
+    assert_eq!(view.live_replica_count(), 2);
+    assert_eq!(view.background_lru_len(), 1);
+
+    let resync_all_eff = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::ResyncRequired {
+                tab_id: String::new(),
+                reason: "global overflow".to_string(),
+                oldest_available_seq: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(view.live_replica_count(), 0);
+    assert_eq!(view.background_lru_len(), 0);
+    assert!(resync_all_eff.outbound.iter().any(|f| matches!(
+        f.parse_client_control().ok().flatten(),
+        Some(ClientControl::AttachTab {
+            ref tab_id,
+            last_seq: None,
+            ..
+        }) if tab_id == "t2"
+    )));
+
+    // 6. Late FormatterSync for an unsubscribed/detached tab is dropped and never resurrects a zombie replica.
+    view.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t-zombie".to_string(),
+        sync_id: 99,
+        seq: 1,
+        cols: 80,
+        rows: 25,
+        data: Bytes::from_static(b"ZOMBIE"),
+    })
+    .unwrap();
+    assert!(!view.has_replica("t-zombie"));
+
+    // 7. DEC Mode 2026 Synchronized Output holds non-forced renders up to 150ms and clears on ?2026l.
+    view.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t2".to_string(),
+        sync_id: 6,
+        seq: 40,
+        cols: 80,
+        rows: 25,
+        data: Bytes::from_static(b"READY"),
+    })
+    .unwrap();
+    let t0 = Instant::now();
+    assert!(!view.is_sync_output_held(t0));
+    view.handle_server_frame(WireFrame::PtyOutput {
+        tab_id: "t2".to_string(),
+        seq: 41,
+        data: Bytes::from_static(b"\x1b[?2026hMIDFRAME"),
+    })
+    .unwrap();
+    assert!(view.is_sync_output_held(Instant::now()));
+    assert!(view.sync_hold_deadline().is_some());
+    assert!(
+        !view.is_sync_output_held(Instant::now() + Duration::from_millis(200)),
+        "sync output hold must clear after 150ms safety deadline"
+    );
+    view.handle_server_frame(WireFrame::PtyOutput {
+        tab_id: "t2".to_string(),
+        seq: 42,
+        data: Bytes::from_static(b"END\x1b[?2026l"),
+    })
+    .unwrap();
+    assert!(!view.is_sync_output_held(Instant::now()));
+    assert!(view.sync_hold_deadline().is_none());
+}
+
+#[test]
+fn test_desktop_no_font_scaling_padding_and_min_window_size() {
+    let metrics = TopBarMetrics::default();
+    let (min_w, min_h) = min_desktop_window_size(metrics, 8.0, 16.0, false);
+    assert_eq!(min_w, 80.0 * 8.0 + TERMINAL_SIDE_PADDING_PT * 2.0);
+    assert_eq!(
+        min_h,
+        metrics.height_pt
+            + TERMINAL_TOP_PADDING_PT
+            + 25.0 * 16.0
+            + TERMINAL_BOTTOM_PADDING_PT
+    );
+
+    let (min_w_banner, min_h_banner) = min_desktop_window_size(metrics, 8.0, 16.0, true);
+    assert_eq!(min_w_banner, min_w);
+    assert_eq!(min_h_banner, min_h + EXIT_BANNER_HEIGHT);
+
+    // At exact min_desktop_window_size, terminal_viewport fits exactly 80x25 cells + safe padding!
+    let chrome_min = ChromeLayout::compute(
+        PlatformChrome::MacOs,
+        min_w,
+        min_h,
+        &ChromeViewState::default(),
+    );
+    assert_eq!(chrome_min.terminal_viewport.x, TERMINAL_SIDE_PADDING_PT);
+    assert_eq!(chrome_min.terminal_viewport.w, 80.0 * 8.0);
+    assert_eq!(chrome_min.terminal_viewport.h, 25.0 * 16.0);
+    assert_eq!(
+        min_h - chrome_min.terminal_viewport.bottom(),
+        TERMINAL_BOTTOM_PADDING_PT
+    );
+
+    // Even when window is smaller than 80x25, desktop build_scene MUST keep scale == 1.0!
+    let theme = resolve_theme_spec("Catppuccin Mocha", true, &[]);
+    let palette = derive_chrome_palette(&theme);
+    let tiny_chrome = ChromeLayout::compute(
+        PlatformChrome::MacOs,
+        300.0,
+        200.0,
+        &ChromeViewState::default(),
+    );
+    let tiny_scene = build_scene(
+        None,
+        tiny_chrome,
+        &theme,
+        &palette,
+        8.0,
+        16.0,
+        1.0,
+        true,
+        None,
+    );
+    assert_eq!(tiny_scene.terminal_viewport_transform.scale, 1.0);
+    assert_eq!(tiny_scene.terminal_viewport_transform.offset_x, 0.0);
+    assert_eq!(tiny_scene.terminal_viewport_transform.offset_y, 0.0);
+}
+
+#[test]
+fn test_icon_only_workspace_button_and_64_icon_picker() {
+    let mut ws1 = make_workspace("ws-1", Some("Coding"), &["t1"]);
+    ws1.icon = "terminal".to_string();
+    let mut ws2 = make_workspace("ws-2", Some("Deploy"), &["t2"]);
+    ws2.icon = "rocket".to_string();
+
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![ws1, ws2],
+            tabs: vec![make_tab("t1", "ws-1", "Sh1"), make_tab("t2", "ws-2", "Sh2")],
+            tab_sizes: BTreeMap::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. Default workspace button: icon-only, empty label, icon_index == Some(0), one 20x20 overlay_icon.
+    let scene1 = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .unwrap();
+    assert!(scene1.chrome.workspace_button.label.is_empty());
+    assert_eq!(scene1.chrome.workspace_button.icon_index, Some(0));
+    assert!(scene1.chrome.workspace_button.color_dot.is_none());
+    assert_eq!(scene1.overlay_icons.len(), 1);
+    let ws_icon: IconInstance = scene1.overlay_icons[0];
+    assert_eq!(ws_icon.icon_index, 0);
+    assert_eq!(ws_icon.w, 20.0);
+    assert_eq!(ws_icon.h, 20.0);
+    assert_eq!(ws_icon.alpha, 1.0);
+
+    // 2. Switching active workspace immediately switches workspace_button.icon_index to ws-2 ("rocket" = 7).
+    let _ = view.select_workspace("ws-2".to_string(), (1024.0, 680.0), (8.0, 16.0));
+    let scene2 = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .unwrap();
+    let rocket_idx = workspace_icon_index("rocket");
+    assert_eq!(scene2.chrome.workspace_button.icon_index, Some(rocket_idx));
+    assert_eq!(scene2.overlay_icons.len(), 1);
+    assert_eq!(scene2.overlay_icons[0].icon_index, rocket_idx);
+
+    // 3. Open Workspace popover and toggle inline 64-icon picker for ws-2.
+    view.active_popover = PopoverKind::Workspace;
+    view.toggle_workspace_icon_picker("ws-2".to_string());
+    let scene_picker = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .unwrap();
+    let pop = scene_picker
+        .chrome
+        .popover
+        .as_ref()
+        .expect("workspace popover open");
+    assert!(
+        pop.notices
+            .iter()
+            .any(|n| n.contains("Deploy") && n.contains("Coding")),
+        "expected selected icon notice, got: {:?}",
+        pop.notices
+    );
+
+    let picker_tiles: Vec<_> = pop
+        .items
+        .iter()
+        .filter(|btn| {
+            matches!(
+                btn.target,
+                HitTarget::PopoverItem(PopoverAction::SelectWorkspaceIcon(ref wid, _)) if wid == "ws-2"
+            )
+        })
+        .collect();
+    assert_eq!(
+        picker_tiles.len(),
+        WORKSPACE_ICON_COUNT,
+        "workspace icon picker must render all 64 preset icons"
+    );
+    for (i, tile) in picker_tiles.iter().enumerate() {
+        assert!(tile.label.is_empty());
+        assert_eq!(tile.icon_index, Some(WORKSPACE_ICONS[i].index));
+        assert_eq!(tile.active, WORKSPACE_ICONS[i].id == "rocket");
+    }
+    // 1 topbar ws icon + 2 row icon buttons + 64 picker tiles = 67 overlay icons!
+    assert_eq!(scene_picker.overlay_icons.len(), 1 + 2 + WORKSPACE_ICON_COUNT);
+
+    // Hovering an icon tile updates the notice line.
+    assert!(view.set_hovered_target(Some(HitTarget::PopoverItem(
+        PopoverAction::SelectWorkspaceIcon("ws-2".to_string(), "robot".to_string()),
+    ))));
+    let scene_hover = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .unwrap();
+    let pop_hover = scene_hover.chrome.popover.as_ref().unwrap();
+    assert!(
+        pop_hover
+            .notices
+            .iter()
+            .any(|n| n.contains("AI Agent") && n.contains("AI & Data")),
+        "expected hovered icon label+category notice, got: {:?}",
+        pop_hover.notices
+    );
+
+    // 4. Selecting an icon emits ClientControl::UpdateWorkspace { icon: Some(...) } and closes picker!
+    let out = view.select_workspace_icon("ws-2".to_string(), "brain");
+    assert!(view.icon_picker_workspace.is_none());
+    assert!(out.iter().any(|f| matches!(
+        f.parse_client_control().ok().flatten(),
+        Some(ClientControl::UpdateWorkspace {
+            ref workspace_id,
+            name: None,
+            color: None,
+            icon: Some(ref icon_id),
+        }) if workspace_id == "ws-2" && icon_id == "brain"
+    )));
+    let scene_updated = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .unwrap();
+    assert_eq!(
+        scene_updated.chrome.workspace_button.icon_index,
+        Some(workspace_icon_index("brain"))
+    );
 }

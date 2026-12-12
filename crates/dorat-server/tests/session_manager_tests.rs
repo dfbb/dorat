@@ -5,14 +5,15 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use dorat_core::protocol::{
     ClientControl, ClientKind, PROTOCOL_VERSION, ResizeReason, ServerControl, SnapshotPhase,
-    WireFrame,
+    WireFrame, read_ipc_frame, write_ipc_frame,
 };
 use dorat_core::workspace::TabExitState;
 #[cfg(unix)]
 use dorat_server::ServerError;
 use dorat_server::{
-    CONTINUATION_MAX_BYTES, ClientOutbound, MAX_OUTBOUND_BYTES, MAX_OUTBOUND_FRAMES,
-    ServerManager, ServerOpts, is_local_server_running, run_server_with_manager,
+    CONTINUATION_MAX_BYTES, ClientOutbound, HISTORY_INTERLEAVE_INTERVAL, MAX_OUTBOUND_BYTES,
+    MAX_OUTBOUND_FRAMES, ServerManager, ServerOpts, create_client_outbound,
+    create_client_outbound_with_limits, is_local_server_running, run_server_with_manager,
     send_server_admin_cmd,
 };
 use dorat_vt::{SnapshotRestore, vt_build_id};
@@ -509,7 +510,10 @@ async fn test_live_seq_preempts_lazy_snapshot_history_and_evicts_slow_client() {
         "global snapshot budget lease must be released upon Finish"
     );
 
-    // 2. Slow client backpressure eviction: never reads while live frames exceed 512 frames.
+    // 2. Slow client backpressure:
+    //    (a) Flooding live `PtyOutput` on a single tab sheds ONLY that tab (releasing its
+    //        snapshot budget and sending `ResyncRequired { tab_id }`) without killing the connection.
+    //    (b) Flooding control frames past `MAX_OUTBOUND_FRAMES` evicts the entire connection.
     let (slow_id, mut slow_out) = mgr.register_client(true, None);
     mgr.process_client_control(
         slow_id,
@@ -541,7 +545,7 @@ async fn test_live_seq_preempts_lazy_snapshot_history_and_evicts_slow_client() {
     .unwrap();
     assert!(mgr.snapshot_budget().used_bytes() > 0);
 
-    // Flood more than MAX_OUTBOUND_FRAMES (512) live frames without draining slow_out,
+    // Flood more than MAX_OUTBOUND_FRAMES live frames without draining slow_out,
     // while draining fast_out so fast client stays healthy.
     for i in 0..(MAX_OUTBOUND_FRAMES + 40) {
         mgr.inject_tab_output(&tab_id, format!("burst-{i}\n").into_bytes());
@@ -549,17 +553,44 @@ async fn test_live_seq_preempts_lazy_snapshot_history_and_evicts_slow_client() {
     }
 
     assert!(
-        slow_out.is_evicted(),
-        "stalled slow client exceeding 512 live frames must be evicted"
+        !slow_out.is_evicted(),
+        "noisy tab PtyOutput overflow should shed that tab rather than killing the entire connection"
     );
     assert!(!fast_out.is_evicted(), "healthy fast client must remain connected");
     assert_eq!(
         mgr.snapshot_budget().used_bytes(),
         0,
-        "evicting slow client must release its snapshot budget lease immediately"
+        "shedding lagged tab must release its snapshot budget lease immediately"
     );
 
-    // Slow client receives ResyncRequired as its final frame and then closes (None).
+    let shed_frame = slow_out
+        .try_next_frame()
+        .expect("shed tab should emit ResyncRequired { tab_id }");
+    assert!(
+        matches!(
+            shed_frame.parse_server_control().unwrap(),
+            Some(ServerControl::ResyncRequired { tab_id: ref tid, .. }) if tid == &tab_id
+        ),
+        "expected ResyncRequired for tab_id={tab_id}, got {shed_frame:?}"
+    );
+    // Lagged tab was unsubscribed: further output on `tab_id` does not enqueue to `slow_out`.
+    mgr.inject_tab_output(&tab_id, b"after-shed\n".to_vec());
+    while fast_out.try_next_frame().is_some() {}
+    assert!(
+        slow_out.try_next_frame().is_none(),
+        "unsubscribed lagged tab must not continue enqueueing frames"
+    );
+
+    // Flooding control frames beyond MAX_OUTBOUND_FRAMES DOES evict the entire connection.
+    for i in 0..(MAX_OUTBOUND_FRAMES + 16) {
+        mgr.process_client_control(slow_id, ClientControl::Ping { nonce: i as u64 })
+            .await
+            .unwrap();
+    }
+    assert!(
+        slow_out.is_evicted(),
+        "stalled slow client exceeding MAX_OUTBOUND_FRAMES with control frames must be evicted"
+    );
     let final_frame = slow_out
         .next_frame()
         .await
@@ -2006,4 +2037,573 @@ async fn test_unix_ipc_rejects_symlink_parent_dir() {
         matches!(res, Err(ServerError::Io(ref e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
         "Unix server must reject symlink IPC parent directory with PermissionDenied, got {res:?}"
     );
+}
+
+#[tokio::test]
+async fn test_client_sender_burst_per_tab_backpressure_and_initial_sync_bypass() {
+    // 1. Burst of 1,000 tiny PtyOutput frames enqueues without eviction while preserving
+    //    strictly contiguous wire `seq` numbers (1..=1000).
+    let (sender, mut outbound) = create_client_outbound();
+    for seq in 1..=1000u64 {
+        let frame = WireFrame::PtyOutput {
+            tab_id: "tab-burst".to_string(),
+            seq,
+            data: Bytes::from(format!("line-{seq:04}\n")),
+        };
+        assert!(
+            sender.enqueue_high_prio(frame, Some("tab-burst")),
+            "burst frame {seq} must enqueue without eviction"
+        );
+    }
+    assert!(!sender.is_evicted());
+    assert!(!outbound.is_evicted());
+
+    let mut expected_seq = 1u64;
+    while let Some(frame) = outbound.try_next_frame() {
+        match frame {
+            WireFrame::PtyOutput { tab_id, seq, .. } => {
+                assert_eq!(tab_id, "tab-burst");
+                assert_eq!(
+                    seq, expected_seq,
+                    "wire seq must remain strictly contiguous without merging across SeqEventRing"
+                );
+                expected_seq += 1;
+            }
+            other => panic!("unexpected frame during burst drain: {other:?}"),
+        }
+    }
+    assert_eq!(expected_seq, 1001, "all 1,000 tiny PtyOutput frames must be delivered");
+
+    // 2. Initial sync bypass: SnapshotChunk (Ready) and FormatterSync exceeding live `max_bytes`
+    //    must NOT evict and must NOT count against live `high_prio_bytes`.
+    let (sync_sender, mut sync_out) = create_client_outbound_with_limits(16, 1024);
+    let big_formatter = WireFrame::FormatterSync {
+        tab_id: "tab-wide".to_string(),
+        sync_id: 1,
+        seq: 10,
+        cols: 200,
+        rows: 60,
+        data: Bytes::from(vec![b'X'; 8192]),
+    };
+    assert!(
+        sync_sender.enqueue_formatter_sync("tab-wide", big_formatter),
+        "FormatterSync > max_bytes must bypass live-stream byte eviction"
+    );
+    assert!(!sync_out.is_evicted());
+    assert_eq!(
+        sync_out.high_prio_bytes(),
+        0,
+        "initial sync frame must not inflate live high_prio_bytes"
+    );
+
+    let big_ready = WireFrame::SnapshotChunk {
+        tab_id: "tab-snap".to_string(),
+        sync_id: 2,
+        snapshot_seq: 20,
+        phase: SnapshotPhase::Ready,
+        data: Bytes::from(vec![b'Y'; 8192]),
+    };
+    assert!(
+        sync_sender.enqueue_high_prio(big_ready, Some("tab-snap")),
+        "SnapshotChunk > max_bytes must bypass live-stream byte eviction"
+    );
+    assert!(!sync_out.is_evicted());
+    assert_eq!(sync_out.high_prio_bytes(), 0);
+
+    // Subsequent live output still succeeds because initial sync didn't poison live byte quota.
+    assert!(sync_sender.enqueue_high_prio(
+        WireFrame::PtyOutput {
+            tab_id: "tab-wide".to_string(),
+            seq: 11,
+            data: Bytes::from_static(b"ok\n"),
+        },
+        Some("tab-wide"),
+    ));
+    assert!(!sync_out.is_evicted());
+    assert_eq!(drain_available_frames(&mut sync_out).len(), 3);
+
+    // 3. Per-tab backpressure: noisy tab overflow drops ONLY that tab and emits
+    //    ResyncRequired { tab_id: "tab-noisy" }, leaving healthy tab and connection alive.
+    let (bp_sender, mut bp_out) = create_client_outbound_with_limits(8, 4096);
+    for seq in 1..=2u64 {
+        assert!(bp_sender.enqueue_high_prio(
+            WireFrame::PtyOutput {
+                tab_id: "tab-healthy".to_string(),
+                seq,
+                data: Bytes::from_static(b"keep\n"),
+            },
+            Some("tab-healthy"),
+        ));
+    }
+    for seq in 1..=6u64 {
+        assert!(bp_sender.enqueue_high_prio(
+            WireFrame::PtyOutput {
+                tab_id: "tab-noisy".to_string(),
+                seq,
+                data: Bytes::from_static(b"noise\n"),
+            },
+            Some("tab-noisy"),
+        ));
+    }
+    // 7th noisy frame overflows 8-frame cap -> sheds tab-noisy ONLY.
+    assert!(
+        !bp_sender.enqueue_high_prio(
+            WireFrame::PtyOutput {
+                tab_id: "tab-noisy".to_string(),
+                seq: 7,
+                data: Bytes::from_static(b"overflow\n"),
+            },
+            Some("tab-noisy"),
+        ),
+        "overflowing noisy tab must return false to unsubscribe"
+    );
+    assert!(
+        !bp_out.is_evicted(),
+        "per-tab backpressure must NOT evict entire client connection"
+    );
+    assert!(bp_sender.is_tab_lagged("tab-noisy"));
+    assert!(!bp_sender.is_tab_lagged("tab-healthy"));
+
+    // Healthy tab continues receiving live output.
+    assert!(bp_sender.enqueue_high_prio(
+        WireFrame::PtyOutput {
+            tab_id: "tab-healthy".to_string(),
+            seq: 3,
+            data: Bytes::from_static(b"still-alive\n"),
+        },
+        Some("tab-healthy"),
+    ));
+
+    let drained = drain_available_frames(&mut bp_out);
+    let healthy_seqs: Vec<u64> = drained
+        .iter()
+        .filter_map(|f| match f {
+            WireFrame::PtyOutput { tab_id, seq, .. } if tab_id == "tab-healthy" => Some(*seq),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(healthy_seqs, vec![1, 2, 3]);
+    assert!(
+        !drained
+            .iter()
+            .any(|f| matches!(f, WireFrame::PtyOutput { tab_id, .. } if tab_id == "tab-noisy")),
+        "queued noisy-tab PtyOutput frames must be dropped on per-tab shed"
+    );
+    assert!(
+        extract_controls(&drained).iter().any(|c| matches!(
+            c,
+            ServerControl::ResyncRequired { tab_id, .. } if tab_id == "tab-noisy"
+        )),
+        "per-tab shed must enqueue ResyncRequired for tab-noisy"
+    );
+
+    // Control frames exceeding limits after shedding live output DO evict connection.
+    for i in 0..10u64 {
+        bp_sender.enqueue_control(&ServerControl::Pong { nonce: i });
+    }
+    assert!(bp_out.is_evicted());
+    let close_ctrl = bp_out.next_frame().await.expect("eviction closing frame");
+    assert!(matches!(
+        close_ctrl.parse_server_control().unwrap(),
+        Some(ServerControl::ResyncRequired { .. })
+    ));
+    assert!(bp_out.next_frame().await.is_none());
+
+    // 4. `enqueue_catchup_frames` checks actual remaining headroom without evicting.
+    let (cu_sender, mut cu_out) = create_client_outbound_with_limits(6, 512);
+    for seq in 1..=4u64 {
+        assert!(cu_sender.enqueue_high_prio(
+            WireFrame::PtyOutput {
+                tab_id: "tab-other".to_string(),
+                seq,
+                data: Bytes::from_static(b"a"),
+            },
+            Some("tab-other"),
+        ));
+    }
+    let too_many: Vec<WireFrame> = (1..=3u64)
+        .map(|seq| WireFrame::PtyOutput {
+            tab_id: "tab-cu".to_string(),
+            seq,
+            data: Bytes::from_static(b"b"),
+        })
+        .collect();
+    assert!(
+        !cu_sender.enqueue_catchup_frames("tab-cu", too_many),
+        "catchup exceeding actual remaining frame headroom (2) must return false"
+    );
+    assert!(
+        !cu_out.is_evicted(),
+        "rejected catchup must NOT evict the client"
+    );
+    assert_eq!(cu_out.high_prio_len(), 4);
+
+    let fits: Vec<WireFrame> = (1..=2u64)
+        .map(|seq| WireFrame::PtyOutput {
+            tab_id: "tab-cu".to_string(),
+            seq,
+            data: Bytes::from_static(b"b"),
+        })
+        .collect();
+    assert!(cu_sender.enqueue_catchup_frames("tab-cu", fits));
+    assert_eq!(drain_available_frames(&mut cu_out).len(), 6);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_client_outbound_fairly_interleaves_history_under_continuous_output() {
+    let tmp = TempDirGuard::new("fair-history-interleave");
+    let opts = tmp.opts();
+    std::fs::write(
+        &opts.config_path,
+        "shell = \"/bin/sh\"\nscrollback_max_bytes = 4194304\n",
+    )
+    .unwrap();
+    let mgr = ServerManager::new(opts).expect("create server manager");
+
+    let (cid, mut out) = mgr.register_client(true, None);
+    mgr.process_client_control(
+        cid,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut out);
+    let (_, tabs, _) = mgr.workspaces_snapshot();
+    let tab_id = tabs[0].id.clone();
+
+    // Populate scrollback so FramedSnapshot produces multiple HistoryRecord chunks.
+    let mut batch = Vec::with_capacity(64 * 1024);
+    for i in 0..4_000u32 {
+        batch.extend_from_slice(
+            format!("\x1b[38;5;{}mhist-{i:05}-0123456789abcdef0123456789abcdef\r\n", (i % 200) + 16)
+                .as_bytes(),
+        );
+        if batch.len() >= 32 * 1024 {
+            mgr.inject_tab_output(&tab_id, std::mem::take(&mut batch));
+        }
+    }
+    if !batch.is_empty() {
+        mgr.inject_tab_output(&tab_id, batch);
+    }
+
+    mgr.process_client_control(
+        cid,
+        ClientControl::AttachTab {
+            tab_id: tab_id.clone(),
+            last_seq: None,
+            prefer_snapshot: true,
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let initial_chunks = out.pending_history_chunks();
+    assert!(
+        initial_chunks >= 3,
+        "expected >= 3 pending history chunks, got {initial_chunks}"
+    );
+    assert!(mgr.snapshot_budget().used_bytes() > 0);
+
+    // First frame must be SnapshotPhase::Ready.
+    let first = out.try_next_frame().expect("expected SnapshotPhase::Ready");
+    assert!(matches!(
+        first,
+        WireFrame::SnapshotChunk {
+            phase: SnapshotPhase::Ready,
+            ..
+        }
+    ));
+
+    // Continuously keep `high_prio` non-empty while draining and verify history is never starved.
+    let mut live_seen = 0usize;
+    let mut history_records_seen = 0usize;
+    let mut saw_finish = false;
+    let mut consecutive_live = 0usize;
+    let mut max_consecutive_live = 0usize;
+    let mut seq_counter = 0u64;
+    let max_steps = (initial_chunks + 4) * (HISTORY_INTERLEAVE_INTERVAL + 2);
+
+    for _ in 0..max_steps {
+        while out.high_prio_len() < 2 {
+            seq_counter += 1;
+            mgr.inject_tab_output(&tab_id, format!("stream-{seq_counter}\n").into_bytes());
+        }
+        let frame = out
+            .try_next_frame()
+            .expect("outbound must always yield a frame while high_prio is non-empty");
+        match frame {
+            WireFrame::SnapshotChunk {
+                phase: SnapshotPhase::HistoryRecord,
+                ..
+            } => {
+                history_records_seen += 1;
+                consecutive_live = 0;
+            }
+            WireFrame::SnapshotChunk {
+                phase: SnapshotPhase::Finish,
+                ..
+            } => {
+                saw_finish = true;
+                break;
+            }
+            _ => {
+                live_seen += 1;
+                consecutive_live += 1;
+                max_consecutive_live = max_consecutive_live.max(consecutive_live);
+            }
+        }
+    }
+
+    assert!(
+        saw_finish,
+        "HistoryCursor must complete with Finish even under continuous high_prio output"
+    );
+    assert_eq!(history_records_seen, initial_chunks);
+    assert!(live_seen >= HISTORY_INTERLEAVE_INTERVAL);
+    assert!(
+        max_consecutive_live <= HISTORY_INTERLEAVE_INTERVAL,
+        "high_prio must never exceed K={HISTORY_INTERLEAVE_INTERVAL} consecutive frames while history is pending (saw {max_consecutive_live})"
+    );
+    assert!(!out.is_evicted());
+    assert_eq!(
+        mgr.snapshot_budget().used_bytes(),
+        0,
+        "SnapshotBudgetLease must be released once Finish is emitted"
+    );
+
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_welcome_server_instance_id_unique_per_manager() {
+    let tmp1 = TempDirGuard::new("inst-id-1");
+    let tmp2 = TempDirGuard::new("inst-id-2");
+    std::fs::write(&tmp1.opts().config_path, "shell = \"/bin/sh\"\n").unwrap();
+    std::fs::write(&tmp2.opts().config_path, "shell = \"/bin/sh\"\n").unwrap();
+
+    let mgr1 = ServerManager::new(tmp1.opts()).expect("create server manager 1");
+    let mgr2 = ServerManager::new(tmp2.opts()).expect("create server manager 2");
+
+    assert_eq!(mgr1.server_instance_id().len(), 32);
+    assert_eq!(mgr2.server_instance_id().len(), 32);
+    assert!(
+        mgr1.server_instance_id()
+            .chars()
+            .all(|c| c.is_ascii_hexdigit())
+    );
+    assert!(
+        mgr2.server_instance_id()
+            .chars()
+            .all(|c| c.is_ascii_hexdigit())
+    );
+    assert_ne!(
+        mgr1.server_instance_id(),
+        mgr2.server_instance_id(),
+        "each ServerManager instance must generate a unique random server_instance_id"
+    );
+
+    let (c1a, mut out1a) = mgr1.register_client(true, None);
+    let (c1b, mut out1b) = mgr1.register_client(false, Some("tok".to_string()));
+    let (c2, mut out2) = mgr2.register_client(true, None);
+
+    for (mgr, cid, kind) in [
+        (&mgr1, c1a, ClientKind::LocalDesktop),
+        (&mgr1, c1b, ClientKind::Web),
+        (&mgr2, c2, ClientKind::LocalDesktop),
+    ] {
+        mgr.process_client_control(
+            cid,
+            ClientControl::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_kind: kind,
+                vt_build_id: Some(vt_build_id().to_string()),
+                supports_snapshot: true,
+                dark: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let extract_instance_id = |out: &mut ClientOutbound| -> String {
+        extract_controls(&drain_available_frames(out))
+            .into_iter()
+            .find_map(|c| match c {
+                ServerControl::Welcome {
+                    server_instance_id, ..
+                } => Some(server_instance_id),
+                _ => None,
+            })
+            .expect("client must receive Welcome")
+    };
+
+    let id1a = extract_instance_id(&mut out1a);
+    let id1b = extract_instance_id(&mut out1b);
+    let id2 = extract_instance_id(&mut out2);
+
+    assert_eq!(id1a, mgr1.server_instance_id());
+    assert_eq!(id1b, mgr1.server_instance_id());
+    assert_eq!(id2, mgr2.server_instance_id());
+    assert_ne!(id1a, id2);
+
+    mgr1.shutdown();
+    mgr2.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_attach_tab_ordering_and_local_ipc_disconnect_eof() {
+    let tmp = TempDirGuard::new("attach-order-ipc-eof");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+    let mgr = ServerManager::new(opts).expect("create server manager");
+
+    // 1. Verify handle_attach_tab delivers catchup frames strictly BEFORE PtyResizeEvent and TabResized.
+    let (cid, mut out) = mgr.register_client(true, None);
+    mgr.process_client_control(
+        cid,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut out);
+
+    let (_, tabs, _) = mgr.workspaces_snapshot();
+    let tab_id = tabs[0].id.clone();
+    mgr.spawn_custom_command_in_tab(
+        &tab_id,
+        Some("/bin/sh".to_string()),
+        vec!["-c".to_string(), "stty -echo; sleep 30".to_string()],
+        None,
+    )
+    .expect("spawn silent sleep");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let tab = mgr.tab_session(&tab_id).unwrap();
+    let base_seq = tab.current_seq();
+    mgr.inject_tab_output(&tab_id, b"CATCHUP_ONE\n".to_vec());
+    mgr.inject_tab_output(&tab_id, b"CATCHUP_TWO\n".to_vec());
+
+    mgr.process_client_control(
+        cid,
+        ClientControl::AttachTab {
+            tab_id: tab_id.clone(),
+            last_seq: Some(base_seq),
+            prefer_snapshot: true,
+            cols: Some(120),
+            rows: Some(36),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+            reason: Some(ResizeReason::DesktopTabSwitch),
+        },
+    )
+    .await
+    .unwrap();
+
+    let frames = drain_available_frames(&mut out);
+    let idx_c1 = frames
+        .iter()
+        .position(|f| matches!(f, WireFrame::PtyOutput { data, .. } if data.as_ref() == b"CATCHUP_ONE\n"))
+        .expect("expected catchup PtyOutput CATCHUP_ONE");
+    let idx_c2 = frames
+        .iter()
+        .position(|f| matches!(f, WireFrame::PtyOutput { data, .. } if data.as_ref() == b"CATCHUP_TWO\n"))
+        .expect("expected catchup PtyOutput CATCHUP_TWO");
+    let idx_pty_resize = frames
+        .iter()
+        .position(|f| {
+            matches!(
+                f,
+                WireFrame::PtyResizeEvent {
+                    cols: 120,
+                    rows: 36,
+                    ..
+                }
+            )
+        })
+        .expect("expected PtyResizeEvent 120x36");
+    let idx_tab_resized = frames
+        .iter()
+        .position(|f| {
+            matches!(
+                f.parse_server_control().ok().flatten(),
+                Some(ServerControl::TabResized {
+                    cols: 120,
+                    rows: 36,
+                    ..
+                })
+            )
+        })
+        .expect("expected ServerControl::TabResized 120x36");
+
+    assert!(
+        idx_c1 < idx_c2 && idx_c2 < idx_pty_resize && idx_pty_resize < idx_tab_resized,
+        "catchup frames must strictly precede PtyResizeEvent and TabResized; order was c1={idx_c1}, c2={idx_c2}, pty_resize={idx_pty_resize}, tab_resized={idx_tab_resized}"
+    );
+
+    // 2. Verify local IPC handle_client_connection watches writer_task and shuts down write half
+    //    so a server-disconnected/evicted local client sees immediate EOF without stalling.
+    let (server_side, client_side) = tokio::io::duplex(64 * 1024);
+    let mgr_conn = Arc::clone(&mgr);
+    let conn_task = tokio::spawn(async move {
+        mgr_conn.handle_client_connection(server_side, true, None).await;
+    });
+
+    let (mut cli_reader, mut cli_writer) = tokio::io::split(client_side);
+    let hello = WireFrame::client_control(&ClientControl::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        client_kind: ClientKind::LocalDesktop,
+        vt_build_id: Some(vt_build_id().to_string()),
+        supports_snapshot: true,
+        dark: Some(true),
+    })
+    .unwrap();
+    write_ipc_frame(&mut cli_writer, &hello).await.unwrap();
+
+    let welcome_frame = tokio::time::timeout(Duration::from_secs(2), read_ipc_frame(&mut cli_reader))
+        .await
+        .expect("welcome timeout")
+        .expect("welcome io")
+        .expect("welcome frame");
+    let ipc_client_id = match welcome_frame.parse_server_control().unwrap() {
+        Some(ServerControl::Welcome { client_id, .. }) => client_id,
+        other => panic!("expected Welcome, got {other:?}"),
+    };
+    let _snap = tokio::time::timeout(Duration::from_secs(2), read_ipc_frame(&mut cli_reader))
+        .await
+        .expect("snapshot timeout")
+        .expect("snapshot io")
+        .expect("snapshot frame");
+
+    // Disconnect from server side while client is idle (not sending anything).
+    mgr.disconnect_client(ipc_client_id);
+
+    let eof = tokio::time::timeout(Duration::from_millis(500), read_ipc_frame(&mut cli_reader))
+        .await
+        .expect("client must observe immediate EOF when writer_task closes")
+        .expect("clean EOF io");
+    assert!(eof.is_none(), "expected immediate EOF (None), got {eof:?}");
+
+    tokio::time::timeout(Duration::from_millis(500), conn_task)
+        .await
+        .expect("handle_client_connection must exit promptly when writer_task ends")
+        .expect("conn_task join");
+
+    mgr.shutdown();
 }

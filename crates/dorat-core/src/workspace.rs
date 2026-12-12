@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::icons::{DEFAULT_WORKSPACE_ICON_ID, normalize_workspace_icon_id};
+
 pub type WorkspaceId = String;
 pub type TabId = String;
 
 const DEFAULT_WORKSPACE_COLOR: &str = "#89b4fa";
-const DEFAULT_WORKSPACE_ICON: &str = "terminal";
 const DEFAULT_TAB_TITLE: &str = "Terminal";
 const PERSISTENCE_VERSION: u32 = 1;
 
@@ -280,6 +281,7 @@ struct PersistedWorkspace {
     id: WorkspaceId,
     name: String,
     color: String,
+    #[serde(default)]
     icon: String,
     #[serde(default)]
     last_active_tab_id: Option<TabId>,
@@ -308,7 +310,7 @@ impl WorkspaceStore {
         let (ws_id, tab_id) = store.create_workspace(
             None,
             DEFAULT_WORKSPACE_COLOR.to_string(),
-            DEFAULT_WORKSPACE_ICON.to_string(),
+            DEFAULT_WORKSPACE_ICON_ID.to_string(),
         );
         (store, ws_id, tab_id)
     }
@@ -390,7 +392,7 @@ impl WorkspaceStore {
             id: ws_id.clone(),
             name: normalize_optional_name(name),
             color,
-            icon,
+            icon: normalize_workspace_icon_id(&icon).to_string(),
             tab_ids: vec![tab_id.clone()],
             last_active_tab_id: Some(tab_id.clone()),
         };
@@ -422,7 +424,7 @@ impl WorkspaceStore {
             ws.color = new_color;
         }
         if let Some(new_icon) = icon {
-            ws.icon = new_icon;
+            ws.icon = normalize_workspace_icon_id(&new_icon).to_string();
         }
 
         self.bump_activity(id);
@@ -656,7 +658,7 @@ impl WorkspaceStore {
                         id: ws.id.clone(),
                         name: name.to_string(),
                         color: ws.color.clone(),
-                        icon: ws.icon.clone(),
+                        icon: normalize_workspace_icon_id(&ws.icon).to_string(),
                         last_active_tab_id: ws.last_active_tab_id.clone(),
                         tabs,
                     })
@@ -761,7 +763,7 @@ impl WorkspaceStore {
                 id: pws.id,
                 name: Some(name.to_string()),
                 color: pws.color,
-                icon: pws.icon,
+                icon: normalize_workspace_icon_id(&pws.icon).to_string(),
                 tab_ids,
                 last_active_tab_id,
             });

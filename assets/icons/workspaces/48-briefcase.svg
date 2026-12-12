@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="i48_handle" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#92400E"/>
+    </linearGradient>
+    <linearGradient id="i48_body" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#D97706"/>
+      <stop offset="55%" stop-color="#B45309"/>
+      <stop offset="100%" stop-color="#7C2D12"/>
+    </linearGradient>
+    <linearGradient id="i48_flap" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="60%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#B45309"/>
+    </linearGradient>
+    <linearGradient id="i48_brass" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FDE047"/>
+      <stop offset="55%" stop-color="#FACC15"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+  </defs>
+  <ellipse cx="16" cy="27.6" rx="10.6" ry="1.15" fill="#1E2430" opacity="0.18"/>
+  <path d="M11.2 9.6 V7.1 C11.2 5.5 12.4 4.5 14 4.5 H18 C19.6 4.5 20.8 5.5 20.8 7.1 V9.6 H18.4 V7.3 C18.4 6.9 18.1 6.7 17.6 6.7 H14.4 C13.9 6.7 13.6 6.9 13.6 7.3 V9.6 Z" fill="url(#i48_handle)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+  <rect x="4" y="9" width="24" height="17.6" rx="2.6" fill="url(#i48_body)"/>
+  <path d="M5.4 25.2 H26.2 C26.8 25.2 27.2 24.8 27.2 24.2 V11.2" fill="none" stroke="#1E2430" stroke-opacity="0.24" stroke-width="1.6" stroke-linecap="round"/>
+  <rect x="9.4" y="9.6" width="2.8" height="16.2" fill="#7C2D12" fill-opacity="0.28"/>
+  <rect x="19.8" y="9.6" width="2.8" height="16.2" fill="#7C2D12" fill-opacity="0.28"/>
+  <rect x="4.5" y="17" width="23" height="1.8" fill="#1E2430" fill-opacity="0.22"/>
+  <path d="M4 11.6 C4 10.2 5.2 9 6.6 9 H25.4 C26.8 9 28 10.2 28 11.6 V15 C28 16.2 27.1 17 26 17 H6 C4.9 17 4 16.2 4 15 Z" fill="url(#i48_flap)"/>
+  <path d="M6.4 10.3 H25.2" fill="none" stroke="#FEF08A" stroke-opacity="0.65" stroke-width="1.2" stroke-linecap="round"/>
+  <path d="M13.5 5.5 H18.5" fill="none" stroke="#FDE047" stroke-opacity="0.55" stroke-width="0.9" stroke-linecap="round"/>
+  <path d="M4.2 15 C4.2 16.1 5 17 6.1 17 H25.9 C27 17 27.8 16.1 27.8 15" fill="none" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round" stroke-linecap="round"/>
+  <rect x="4" y="9" width="24" height="17.6" rx="2.6" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+  <g stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round">
+    <rect x="8.8" y="14.4" width="4" height="5" rx="1" fill="url(#i48_brass)"/>
+    <rect x="19.2" y="14.4" width="4" height="5" rx="1" fill="url(#i48_brass)"/>
+  </g>
+  <line x1="10" y1="15.8" x2="11.6" y2="15.8" stroke="#FFFFFF" stroke-opacity="0.85" stroke-width="1" stroke-linecap="round"/>
+  <line x1="20.4" y1="15.8" x2="22" y2="15.8" stroke="#FFFFFF" stroke-opacity="0.85" stroke-width="1" stroke-linecap="round"/>
+</svg>

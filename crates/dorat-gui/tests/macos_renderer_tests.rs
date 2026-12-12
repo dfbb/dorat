@@ -5,8 +5,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use dorat_client::{ChromeLayout, ChromeViewState, PlatformChrome, build_scene};
+use dorat_client::{
+    ChromeLayout, ChromeViewState, IconInstance, PlatformChrome, SceneFrame, build_scene,
+};
 use dorat_core::Rgb;
+use dorat_core::grid::ViewportTransform;
+use dorat_core::icons::workspace_icon_index;
 use dorat_core::theme::{derive_chrome_palette, resolve_theme_spec};
 use dorat_core::workspace::{TabExitState, TabMeta, Workspace};
 use dorat_gui::macos::font::{CoreTextFontAtlas, INITIAL_ATLAS_SIZE};
@@ -209,13 +213,18 @@ fn test_coretext_atlas_and_metal_iosurface_offscreen_render() {
         topbar_px
     );
 
-    // Scan first terminal row (y_pt in 36..36+cell_h_pt, x_pt in 0..16*cell_w_pt) for rendered glyphs.
-    let row_y0 = (36.0 * scale).floor() as u32;
-    let row_y1 = ((36.0 + metrics.cell_h_pt()) * scale).ceil().min(h_px as f32) as u32;
-    let row_x1 = ((metrics.cell_w_pt() * 16.0) * scale).ceil().min(w_px as f32) as u32;
+    // Scan first terminal row inside `terminal_viewport` for rendered glyphs.
+    let row_x0 = (scene.chrome.terminal_viewport.x * scale).floor() as u32;
+    let row_y0 = (scene.chrome.terminal_viewport.y * scale).floor() as u32;
+    let row_y1 = ((scene.chrome.terminal_viewport.y + metrics.cell_h_pt()) * scale)
+        .ceil()
+        .min(h_px as f32) as u32;
+    let row_x1 = ((scene.chrome.terminal_viewport.x + metrics.cell_w_pt() * 16.0) * scale)
+        .ceil()
+        .min(w_px as f32) as u32;
     let mut non_bg_pixels = 0usize;
     for y in row_y0..row_y1 {
-        for x in 0..row_x1 {
+        for x in row_x0..row_x1 {
             let px = pixel_bgra(&pixels, bpr, x, y);
             if !rgb_close(px, theme.background, 4) {
                 non_bg_pixels += 1;
@@ -227,7 +236,7 @@ fn test_coretext_atlas_and_metal_iosurface_offscreen_render() {
         "expected visible non-background glyph pixels in terminal row 0, found only {non_bg_pixels}"
     );
 
-    // 5. Verify < 80x25 aspect-fit scaled rendering path (linear filtering) & resize reallocation
+    // 5. Verify desktop strictly 1:1 unscaled rendering (no font shrinking) & resize reallocation
     let small_w = 360.0_f32;
     let small_h = 220.0_f32;
     let small_chrome = ChromeLayout::compute(PlatformChrome::MacOs, small_w, small_h, &chrome_state);
@@ -243,8 +252,9 @@ fn test_coretext_atlas_and_metal_iosurface_offscreen_render() {
         None,
     );
     assert!(
-        small_scene.terminal_viewport_transform.scale < 1.0,
-        "small viewport should trigger < 80x25 scaled rendering mode"
+        (small_scene.terminal_viewport_transform.scale - 1.0).abs() < 1e-6,
+        "desktop scene must remain strictly 1:1 unscaled (got scale={})",
+        small_scene.terminal_viewport_transform.scale
     );
     let small_frame = renderer
         .render_offscreen(&small_scene)
@@ -434,4 +444,122 @@ fn test_metal_burst_deferral_signals_wake_and_presents_final_frame() {
         compute_window_drag_origin((100.0, 200.0), (145.0, 175.0), (50.0, 80.0)),
         (95.0, 55.0)
     );
+}
+
+/// Verifies the embedded 512x512 64-icon workspace sprite atlas uploads cleanly to Metal and
+/// renders distinct non-background RGBA pixels for icon `0` (`terminal`) and icon `7` (`rocket`).
+#[test]
+fn test_metal_renders_workspace_icons_from_atlas() {
+    let scale = 2.0_f32;
+    let mut renderer =
+        MetalRenderer::new("Menlo", 14.0, scale).expect("MetalRenderer::new should succeed headless");
+
+    let icon_terminal = workspace_icon_index("terminal");
+    let icon_rocket = workspace_icon_index("rocket");
+    assert_eq!(icon_terminal, 0, "default 'terminal' icon must be index 0");
+    assert_eq!(icon_rocket, 7, "'rocket' icon must be index 7");
+
+    let win_w = 200.0_f32;
+    let win_h = 80.0_f32;
+    let chrome = ChromeLayout::compute(
+        PlatformChrome::MacOs,
+        win_w,
+        win_h,
+        &ChromeViewState::default(),
+    );
+    let scene = SceneFrame {
+        win_w,
+        win_h,
+        clear_color: [0.0, 0.0, 0.0, 1.0],
+        bg_quads: Vec::new(),
+        glyphs: Vec::new(),
+        overlay_quads: Vec::new(),
+        overlay_glyphs: Vec::new(),
+        overlay_icons: vec![
+            IconInstance {
+                x: 20.0,
+                y: 20.0,
+                w: 32.0,
+                h: 32.0,
+                icon_index: icon_terminal,
+                alpha: 1.0,
+            },
+            IconInstance {
+                x: 100.0,
+                y: 20.0,
+                w: 32.0,
+                h: 32.0,
+                icon_index: icon_rocket,
+                alpha: 1.0,
+            },
+        ],
+        terminal_viewport_transform: ViewportTransform::unscaled(80, 25, 8.0, 16.0),
+        chrome,
+    };
+
+    let frame = renderer
+        .render_offscreen(&scene)
+        .expect("render_offscreen with overlay_icons should succeed")
+        .expect("IOSurface slot should be available");
+    assert!(
+        frame.wait_completed(Duration::from_secs(5)),
+        "GPU completion semaphore must signal for icon atlas render"
+    );
+
+    let (w_px, h_px, bpr, pixels) = frame
+        .read_pixels_bgra()
+        .expect("IOSurface readback should succeed");
+    assert_eq!(w_px, (win_w * scale).round() as u32);
+    assert_eq!(h_px, (win_h * scale).round() as u32);
+
+    let patch_dim = (32.0 * scale) as u32; // 64px
+    let icon0_x0 = (20.0 * scale) as u32; // 40px
+    let icon7_x0 = (100.0 * scale) as u32; // 200px
+    let icon_y0 = (20.0 * scale) as u32; // 40px
+
+    let mut non_bg_icon0 = 0usize;
+    let mut non_bg_icon7 = 0usize;
+    let mut diff_pixels = 0usize;
+    for dy in 0..patch_dim {
+        for dx in 0..patch_dim {
+            let p0 = pixel_bgra(&pixels, bpr, icon0_x0 + dx, icon_y0 + dy);
+            let p7 = pixel_bgra(&pixels, bpr, icon7_x0 + dx, icon_y0 + dy);
+            if p0[0] > 10 || p0[1] > 10 || p0[2] > 10 {
+                non_bg_icon0 += 1;
+            }
+            if p7[0] > 10 || p7[1] > 10 || p7[2] > 10 {
+                non_bg_icon7 += 1;
+            }
+            if p0[0].abs_diff(p7[0]) > 8
+                || p0[1].abs_diff(p7[1]) > 8
+                || p0[2].abs_diff(p7[2]) > 8
+            {
+                diff_pixels += 1;
+            }
+        }
+    }
+
+    assert!(
+        non_bg_icon0 > 200,
+        "icon 0 ('terminal') should render non-background pixels, found only {non_bg_icon0}"
+    );
+    assert!(
+        non_bg_icon7 > 200,
+        "icon 7 ('rocket') should render non-background pixels, found only {non_bg_icon7}"
+    );
+    assert!(
+        diff_pixels > 200,
+        "icon 0 ('terminal') and icon 7 ('rocket') must produce distinct rendered pixels (diff={diff_pixels})"
+    );
+
+    // Verify untouched background between the two icons remains pure black clear color.
+    for y in icon_y0..(icon_y0 + patch_dim) {
+        for x in 120..180 {
+            let bg = pixel_bgra(&pixels, bpr, x, y);
+            assert!(
+                bg[0] == 0 && bg[1] == 0 && bg[2] == 0 && bg[3] >= 250,
+                "expected clear black background between icons at ({x}, {y}), got {bg:?}"
+            );
+        }
+    }
 }

@@ -1,0 +1,3149 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true">
+  <defs>
+    <linearGradient id="i00_shell" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F5F2EA" />
+      <stop offset="55%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#C6BFB0" />
+    </linearGradient>
+    
+    <linearGradient id="i00_base" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#D8D2C5" />
+      <stop offset="100%" stop-color="#9CA3AF" />
+    </linearGradient>
+    
+    <linearGradient id="i00_crt" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2B3445" />
+      <stop offset="45%" stop-color="#151C2C" />
+      <stop offset="100%" stop-color="#0E1420" />
+    </linearGradient>
+    
+    <radialGradient id="i00_glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#4ADE80" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#22C55E" stop-opacity="0" />
+    </radialGradient>
+  
+    <linearGradient id="i01_body" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="35%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#E4DFD3" />
+    </linearGradient>
+    
+    <linearGradient id="i01_bar" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F5F2EA" />
+      <stop offset="65%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#C6BFB0" />
+    </linearGradient>
+    
+    <linearGradient id="i01_blue" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+    
+    <clipPath id="i01_win">
+      <rect x="4" y="4.5" width="24" height="23" rx="2.4" />
+    </clipPath>
+  
+    <linearGradient id="i02_pipe" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="50%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#E4DFD3" />
+    </linearGradient>
+    
+    <radialGradient id="i02_green" cx="35%" cy="30%" r="70%">
+      <stop offset="0%" stop-color="#4ADE80" />
+      <stop offset="55%" stop-color="#22C55E" />
+      <stop offset="100%" stop-color="#16A34A" />
+    </radialGradient>
+    
+    <radialGradient id="i02_amber" cx="35%" cy="30%" r="70%">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="55%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#D97706" />
+    </radialGradient>
+  
+    <radialGradient id="i03_shell" cx="35%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="48%" stop-color="#EF4444" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </radialGradient>
+    
+    <linearGradient id="i03_head" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#64748B" />
+      <stop offset="48%" stop-color="#4B5563" />
+      <stop offset="100%" stop-color="#334155" />
+    </linearGradient>
+  
+    <linearGradient id="i04_metal" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="26%" stop-color="#F5F2EA" />
+      <stop offset="65%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#9CA3AF" />
+    </linearGradient>
+    
+    <linearGradient id="i04_grip" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#C084FC" />
+      <stop offset="45%" stop-color="#8B5CF6" />
+      <stop offset="100%" stop-color="#6D28D9" />
+    </linearGradient>
+  
+    <linearGradient id="i05_gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="55%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+    
+    <linearGradient id="i05_chip" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#8B9BB2" />
+      <stop offset="48%" stop-color="#697A92" />
+      <stop offset="100%" stop-color="#475569" />
+    </linearGradient>
+    
+    <linearGradient id="i05_core" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#4ADE80" />
+      <stop offset="50%" stop-color="#2DD4BF" />
+      <stop offset="100%" stop-color="#14B8A6" />
+    </linearGradient>
+  
+    <linearGradient id="i06_top" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="100%" stop-color="#FACC15" />
+    </linearGradient>
+    
+    <linearGradient id="i06_left" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+    
+    <linearGradient id="i06_right" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#D97706" />
+      <stop offset="100%" stop-color="#B45309" />
+    </linearGradient>
+    
+    <linearGradient id="i06_tape" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="55%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#C6BFB0" />
+    </linearGradient>
+  
+    <linearGradient id="i07_body" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="35%" stop-color="#F5F2EA" />
+      <stop offset="72%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#9CA3AF" />
+    </linearGradient>
+    
+    <linearGradient id="i07_red" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="55%" stop-color="#EF4444" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+    
+    <radialGradient id="i07_glass" cx="35%" cy="30%" r="70%">
+      <stop offset="0%" stop-color="#93C5FD" />
+      <stop offset="45%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </radialGradient>
+    
+    <linearGradient id="i07_flame" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="55%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#EF4444" />
+    </linearGradient>
+    
+    <clipPath id="i07_hull">
+      <path d="M16 2.6 C19.8 6.4 20.6 12.4 20.2 17.6 L18.7 21.0 H13.3 L11.8 17.6 C11.4 12.4 12.2 6.4 16 2.6 Z" />
+    </clipPath>
+  
+    <linearGradient id="i08_unit" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F5F2EA" />
+      <stop offset="55%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#C6BFB0" />
+    </linearGradient>
+    
+    <radialGradient id="i08_green" cx="35%" cy="30%" r="70%">
+      <stop offset="0%" stop-color="#86EFAC" />
+      <stop offset="45%" stop-color="#4ADE80" />
+      <stop offset="100%" stop-color="#16A34A" />
+    </radialGradient>
+    
+    <radialGradient id="i08_blue" cx="35%" cy="30%" r="70%">
+      <stop offset="0%" stop-color="#93C5FD" />
+      <stop offset="45%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </radialGradient>
+  
+    <linearGradient id="i09_cloud" x1="0.1" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="32%" stop-color="#EFF6FF" />
+      <stop offset="68%" stop-color="#93C5FD" />
+      <stop offset="100%" stop-color="#3B82F6" />
+    </linearGradient>
+    
+    <linearGradient id="i09_shade" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#60A5FA" stop-opacity="0" />
+      <stop offset="100%" stop-color="#2563EB" stop-opacity="0.42" />
+    </linearGradient>
+    
+    <clipPath id="i09_clip">
+      <path d="M8.8 24.6 H23.2 A4.6 4.6 0 0 0 25.19 15.85 A4.4 4.4 0 0 0 19.25 11.48 A6.0 6.0 0 0 0 7.9 15.09 A4.8 4.8 0 0 0 8.8 24.6 Z" />
+    </clipPath>
+  
+    <linearGradient id="i10_top" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="50%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#93C5FD" />
+    </linearGradient>
+    
+    <linearGradient id="i10_blue" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2563EB" />
+      <stop offset="28%" stop-color="#93C5FD" />
+      <stop offset="55%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#1D4ED8" />
+    </linearGradient>
+    
+    <linearGradient id="i10_plat" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#C6BFB0" />
+      <stop offset="28%" stop-color="#FFFFFF" />
+      <stop offset="58%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#9CA3AF" />
+    </linearGradient>
+  
+    <radialGradient id="i11_ocean" cx="34%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="45%" stop-color="#2DD4BF" />
+      <stop offset="78%" stop-color="#14B8A6" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </radialGradient>
+    
+    <linearGradient id="i11_land" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#4ADE80" />
+      <stop offset="55%" stop-color="#22C55E" />
+      <stop offset="100%" stop-color="#16A34A" />
+    </linearGradient>
+    
+    <clipPath id="i11_clip">
+      <circle cx="16" cy="16" r="11.5" />
+    </clipPath>
+  
+    <linearGradient id="i12_gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="45%" stop-color="#FACC15" />
+      <stop offset="80%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+    
+    <linearGradient id="i12_blue_l" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+    
+    <linearGradient id="i12_blue_r" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#1D4ED8" />
+    </linearGradient>
+  
+    <linearGradient id="i13_gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="40%" stop-color="#FACC15" />
+      <stop offset="76%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+    
+    <linearGradient id="i13_band" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+  
+    <linearGradient id="i14_hull" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3B82F6" />
+      <stop offset="55%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#1D4ED8" />
+    </linearGradient>
+    
+    <linearGradient id="i14_amber_t" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="100%" stop-color="#FACC15" />
+    </linearGradient>
+    
+    <linearGradient id="i14_cobalt_t" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#93C5FD" />
+      <stop offset="100%" stop-color="#60A5FA" />
+    </linearGradient>
+    
+    <linearGradient id="i14_coral_t" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FDA4AF" />
+      <stop offset="100%" stop-color="#FB7185" />
+    </linearGradient>
+  
+    <linearGradient id="i15_bezel" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="30%" stop-color="#F5F2EA" />
+      <stop offset="68%" stop-color="#C6BFB0" />
+      <stop offset="100%" stop-color="#9CA3AF" />
+    </linearGradient>
+    
+    <radialGradient id="i15_crt" cx="50%" cy="50%" r="55%">
+      <stop offset="0%" stop-color="#17382B" />
+      <stop offset="65%" stop-color="#151C2C" />
+      <stop offset="100%" stop-color="#0E1521" />
+    </radialGradient>
+    
+    <linearGradient id="i15_sweep" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#22C55E" stop-opacity="0.12" />
+      <stop offset="100%" stop-color="#4ADE80" stop-opacity="0.78" />
+    </linearGradient>
+    
+    <clipPath id="i15_clip">
+      <circle cx="16" cy="16" r="9.1" />
+    </clipPath>
+  
+    <linearGradient id="i16_body" x1="15%" y1="5%" x2="85%" y2="95%">
+      <stop offset="0%" stop-color="#F5F2EA" />
+      <stop offset="55%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#C6BFB0" />
+    </linearGradient>
+    
+    <linearGradient id="i16_ear" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#9CA3AF" />
+    </linearGradient>
+    
+    <radialGradient id="i16_orb" cx="35%" cy="30%" r="70%">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="55%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#D97706" />
+    </radialGradient>
+    
+    <linearGradient id="i16_crt" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2B3445" />
+      <stop offset="100%" stop-color="#151C2C" />
+    </linearGradient>
+  
+    <linearGradient id="i17_gold" x1="10%" y1="10%" x2="90%" y2="90%">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="50%" stop-color="#FACC15" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+    
+    <linearGradient id="i17_gold_hi" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.85" />
+      <stop offset="100%" stop-color="#FDE047" stop-opacity="0.1" />
+    </linearGradient>
+    
+    <linearGradient id="i17_blue" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#93C5FD" />
+      <stop offset="45%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+    
+    <linearGradient id="i17_lav" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#E9D5FF" />
+      <stop offset="50%" stop-color="#C084FC" />
+      <stop offset="100%" stop-color="#8B5CF6" />
+    </linearGradient>
+  
+    <linearGradient id="i18_left" x1="15%" y1="5%" x2="85%" y2="95%">
+      <stop offset="0%" stop-color="#FDA4AF" />
+      <stop offset="45%" stop-color="#FB7185" />
+      <stop offset="100%" stop-color="#EF4444" />
+    </linearGradient>
+    
+    <linearGradient id="i18_right" x1="15%" y1="5%" x2="85%" y2="95%">
+      <stop offset="0%" stop-color="#E9D5FF" />
+      <stop offset="45%" stop-color="#C084FC" />
+      <stop offset="100%" stop-color="#8B5CF6" />
+    </linearGradient>
+  
+    <linearGradient id="i19_frame" x1="10%" y1="5%" x2="90%" y2="95%">
+      <stop offset="0%" stop-color="#FFFDF8" />
+      <stop offset="60%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#E4DFD3" />
+    </linearGradient>
+    
+    <linearGradient id="i19_blue" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="55%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+    
+    <linearGradient id="i19_green" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4ADE80" />
+      <stop offset="55%" stop-color="#22C55E" />
+      <stop offset="100%" stop-color="#16A34A" />
+    </linearGradient>
+    
+    <linearGradient id="i19_amber" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="55%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+  
+    <linearGradient id="i20_glass" x1="15%" y1="5%" x2="85%" y2="95%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="48%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#D5CFC0" />
+    </linearGradient>
+    
+    <linearGradient id="i20_rim" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="50%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#C6BFB0" />
+    </linearGradient>
+    
+    <linearGradient id="i20_liq" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#4ADE80" />
+      <stop offset="50%" stop-color="#22C55E" />
+      <stop offset="100%" stop-color="#16A34A" />
+    </linearGradient>
+    
+    <clipPath id="i20_clip">
+      <path d="M 12.8 6.8 V 12.4 L 6.0 24.2 C 5.1 25.8 6.2 27.4 8.0 27.4 H 24.0 C 25.8 27.4 26.9 25.8 26.0 24.2 L 19.2 12.4 V 6.8 Z" />
+    </clipPath>
+  
+    <linearGradient id="i21_arm" x1="10%" y1="5%" x2="90%" y2="95%">
+      <stop offset="0%" stop-color="#FFFDF9" />
+      <stop offset="50%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#CBD5E1" />
+    </linearGradient>
+    
+    <linearGradient id="i21_tube" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#93C5FD" />
+      <stop offset="48%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#3B82F6" />
+    </linearGradient>
+    
+    <linearGradient id="i21_brass" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FEF08A" />
+      <stop offset="48%" stop-color="#FACC15" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+    
+    <linearGradient id="i21_stage" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#E2E8F0" />
+      <stop offset="55%" stop-color="#CBD5E1" />
+      <stop offset="100%" stop-color="#94A3B8" />
+    </linearGradient>
+    
+    <linearGradient id="i21_base" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#93C5FD" />
+      <stop offset="45%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#3B82F6" />
+    </linearGradient>
+  
+    <linearGradient id="i22_red" x1="15%" y1="10%" x2="85%" y2="95%">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="45%" stop-color="#EF4444" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+    
+    <linearGradient id="i22_silver" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F5F2EA" />
+      <stop offset="55%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#9CA3AF" />
+    </linearGradient>
+  
+    <linearGradient id="i23_body" x1="10%" y1="5%" x2="90%" y2="95%">
+      <stop offset="0%" stop-color="#F5F2EA" />
+      <stop offset="55%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#9CA3AF" />
+    </linearGradient>
+    
+    <linearGradient id="i23_panel" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="45%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#1D4ED8" />
+    </linearGradient>
+    
+    <linearGradient id="i23_gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+  
+    <linearGradient id="i24_back" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="45%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#1D4ED8" />
+    </linearGradient>
+    
+    <linearGradient id="i24_front" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#93C5FD" />
+      <stop offset="28%" stop-color="#60A5FA" />
+      <stop offset="72%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+  
+    <linearGradient id="i25_paper" x1="10%" y1="5%" x2="90%" y2="95%">
+      <stop offset="0%" stop-color="#FFFDF9" />
+      <stop offset="55%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#E4DFD3" />
+    </linearGradient>
+    
+    <linearGradient id="i25_fold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#C6BFB0" />
+    </linearGradient>
+  
+    <linearGradient id="i26_cover" x1="10%" y1="5%" x2="90%" y2="95%">
+      <stop offset="0%" stop-color="#4ADE80" />
+      <stop offset="32%" stop-color="#22C55E" />
+      <stop offset="72%" stop-color="#16A34A" />
+      <stop offset="100%" stop-color="#15803D" />
+    </linearGradient>
+    
+    <linearGradient id="i26_spine" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#15803D" />
+      <stop offset="50%" stop-color="#16A34A" />
+      <stop offset="100%" stop-color="#14532D" />
+    </linearGradient>
+    
+    <linearGradient id="i26_pages" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFDF8" />
+      <stop offset="60%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#C6BFB0" />
+    </linearGradient>
+    
+    <linearGradient id="i26_gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="55%" stop-color="#FACC15" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+    
+    <linearGradient id="i26_ribbon" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="55%" stop-color="#EF4444" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+  
+    <linearGradient id="i27_pad" x1="12%" y1="5%" x2="88%" y2="95%">
+      <stop offset="0%" stop-color="#FEF08A" />
+      <stop offset="45%" stop-color="#FDE047" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+    
+    <linearGradient id="i27_ring" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="45%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#9CA3AF" />
+    </linearGradient>
+  
+    <linearGradient id="i28_board" x1="10%" y1="5%" x2="90%" y2="95%">
+      <stop offset="0%" stop-color="#F59E0B" />
+      <stop offset="55%" stop-color="#D97706" />
+      <stop offset="100%" stop-color="#B45309" />
+    </linearGradient>
+    
+    <linearGradient id="i28_paper" x1="10%" y1="5%" x2="90%" y2="95%">
+      <stop offset="0%" stop-color="#FFFDF8" />
+      <stop offset="65%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#E4DFD3" />
+    </linearGradient>
+    
+    <linearGradient id="i28_clip" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="48%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#9CA3AF" />
+    </linearGradient>
+  
+    <linearGradient id="i29_body" x1="12%" y1="5%" x2="88%" y2="95%">
+      <stop offset="0%" stop-color="#F5F2EA" />
+      <stop offset="55%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#C6BFB0" />
+    </linearGradient>
+    
+    <linearGradient id="i29_drawer" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFDF9" />
+      <stop offset="50%" stop-color="#EFECE3" />
+      <stop offset="100%" stop-color="#D5CFC0" />
+    </linearGradient>
+    
+    <linearGradient id="i29_pull" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#E4DFD3" />
+      <stop offset="50%" stop-color="#9CA3AF" />
+      <stop offset="100%" stop-color="#64748B" />
+    </linearGradient>
+  
+    <linearGradient id="i30_shell" x1="12%" y1="5%" x2="88%" y2="95%">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="48%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+    
+    <linearGradient id="i30_metal" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="45%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#9CA3AF" />
+    </linearGradient>
+    
+    <linearGradient id="i30_label" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFDF9" />
+      <stop offset="100%" stop-color="#E4DFD3" />
+    </linearGradient>
+    
+    <linearGradient id="i30_stripe" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="100%" stop-color="#EF4444" />
+    </linearGradient>
+  
+    <linearGradient id="i31_ring" x1="10%" y1="10%" x2="90%" y2="90%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="40%" stop-color="#E4DFD3" />
+      <stop offset="78%" stop-color="#C6BFB0" />
+      <stop offset="100%" stop-color="#9CA3AF" />
+    </linearGradient>
+    
+    <radialGradient id="i31_lens" cx="35%" cy="32%" r="70%">
+      <stop offset="0%" stop-color="#DBEAFE" stop-opacity="0.95" />
+      <stop offset="55%" stop-color="#93C5FD" stop-opacity="0.72" />
+      <stop offset="100%" stop-color="#3B82F6" stop-opacity="0.52" />
+    </radialGradient>
+    
+    <linearGradient id="i31_handle" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FACC15" />
+      <stop offset="48%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#B45309" />
+    </linearGradient>
+    
+    <linearGradient id="i31_collar" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#9CA3AF" />
+    </linearGradient>
+    
+    <linearGradient id="i31_cap" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#64748B" />
+      <stop offset="55%" stop-color="#334155" />
+      <stop offset="100%" stop-color="#1E2430" />
+    </linearGradient>
+  
+    <linearGradient id="i32_wood" x1="0.15" y1="0.1" x2="0.85" y2="0.95">
+      <stop offset="0%" stop-color="#F6E2BE" />
+      <stop offset="52%" stop-color="#E1B678" />
+      <stop offset="100%" stop-color="#BC8344" />
+    </linearGradient>
+    
+    <linearGradient id="i32_coral" x1="0.2" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="55%" stop-color="#EF4444" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+    
+    <linearGradient id="i32_gold" x1="0.2" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="55%" stop-color="#FACC15" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+    
+    <linearGradient id="i32_emerald" x1="0.2" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#4ADE80" />
+      <stop offset="55%" stop-color="#22C55E" />
+      <stop offset="100%" stop-color="#16A34A" />
+    </linearGradient>
+    
+    <linearGradient id="i32_cobalt" x1="0.2" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="55%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+  
+    <linearGradient id="i33_wood" x1="0.15" y1="0.15" x2="0.85" y2="0.85">
+      <stop offset="0%" stop-color="#F6DEC0" />
+      <stop offset="48%" stop-color="#DFAB66" />
+      <stop offset="100%" stop-color="#A96E2D" />
+    </linearGradient>
+    
+    <linearGradient id="i33_ferrule" x1="0.1" y1="0.1" x2="0.9" y2="0.9">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="35%" stop-color="#E4DFD3" />
+      <stop offset="72%" stop-color="#C6BFB0" />
+      <stop offset="100%" stop-color="#9CA3AF" />
+    </linearGradient>
+    
+    <linearGradient id="i33_bristle" x1="0.2" y1="0.1" x2="0.8" y2="0.9">
+      <stop offset="0%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#C6BFB0" />
+    </linearGradient>
+    
+    <linearGradient id="i33_paint" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="52%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+    
+    <clipPath id="i33_bristle_clip">
+      <path d="M 12.6 15.8 C 9.2 17.4 8.0 20.6 7.5 23.2 C 7.1 25.1 5.8 26.5 4.4 27.2 C 7.0 27.6 10.6 26.8 13.2 24.4 C 15.2 22.6 16.1 20.8 16.2 19.4 Z" />
+    </clipPath>
+  
+    <linearGradient id="i34_silver" x1="0" y1="0" x2="0.2" y2="1">
+      <stop offset="0%" stop-color="#FAF8F3" />
+      <stop offset="48%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#B9B2A3" />
+    </linearGradient>
+    
+    <linearGradient id="i34_leather" x1="0.1" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#8B9DB5" />
+      <stop offset="45%" stop-color="#7386A0" />
+      <stop offset="100%" stop-color="#52627A" />
+    </linearGradient>
+    
+    <linearGradient id="i34_shutter" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+    
+    <linearGradient id="i34_barrel" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="45%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#9CA3AF" />
+    </linearGradient>
+    
+    <radialGradient id="i34_lens" cx="0.36" cy="0.34" r="0.7">
+      <stop offset="0%" stop-color="#334155" />
+      <stop offset="52%" stop-color="#151C2C" />
+      <stop offset="85%" stop-color="#0F172A" />
+      <stop offset="100%" stop-color="#2DD4BF" />
+    </radialGradient>
+    
+    <clipPath id="i34_body_clip">
+      <rect x="4" y="8.8" width="24" height="17.2" rx="2.8" />
+    </clipPath>
+  
+    <linearGradient id="i35_slate" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#A5B4C7" />
+      <stop offset="45%" stop-color="#8A9DB5" />
+      <stop offset="100%" stop-color="#64748B" />
+    </linearGradient>
+    
+    <linearGradient id="i35_stripe" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FAF8F3" />
+      <stop offset="52%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#FACC15" />
+    </linearGradient>
+    
+    <linearGradient id="i35_play" x1="0.1" y1="0.1" x2="0.9" y2="0.9">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="52%" stop-color="#EF4444" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+    
+    <clipPath id="i35_low_clip">
+      <rect x="4.8" y="12.2" width="22.4" height="3.4" />
+    </clipPath>
+    
+    <clipPath id="i35_top_clip">
+      <rect x="4.8" y="8.6" width="22.2" height="3.5" rx="1.0" />
+    </clipPath>
+  
+    <linearGradient id="i36_disc" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#FEF08A" />
+      <stop offset="35%" stop-color="#FACC15" />
+      <stop offset="76%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+    
+    <linearGradient id="i36_coral" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="55%" stop-color="#EF4444" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+    
+    <linearGradient id="i36_slate" x1="0.2" y1="0.1" x2="0.8" y2="0.9">
+      <stop offset="0%" stop-color="#2B3445" />
+      <stop offset="100%" stop-color="#151C2C" />
+    </linearGradient>
+  
+    <linearGradient id="i37_emerald_top" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#86EFAC" />
+      <stop offset="48%" stop-color="#4ADE80" />
+      <stop offset="100%" stop-color="#22C55E" />
+    </linearGradient>
+    
+    <linearGradient id="i37_lavender_top" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#DDD6FE" />
+      <stop offset="48%" stop-color="#C084FC" />
+      <stop offset="100%" stop-color="#8B5CF6" />
+    </linearGradient>
+    
+    <linearGradient id="i37_sky_top" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#BAE6FD" />
+      <stop offset="45%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#3B82F6" />
+    </linearGradient>
+  
+    <linearGradient id="i38_gold" x1="0.1" y1="0.05" x2="0.9" y2="0.95">
+      <stop offset="0%" stop-color="#FEF08A" />
+      <stop offset="40%" stop-color="#FACC15" />
+      <stop offset="78%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+  
+    <linearGradient id="i39_shaft" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F1F5F9" />
+      <stop offset="46%" stop-color="#CBD5E1" />
+      <stop offset="100%" stop-color="#94A3B8" />
+    </linearGradient>
+    
+    <linearGradient id="i39_cream" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="55%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#D6CFC2" />
+    </linearGradient>
+    
+    <linearGradient id="i39_star" x1="0.15" y1="0.05" x2="0.85" y2="0.95">
+      <stop offset="0%" stop-color="#FEF08A" />
+      <stop offset="45%" stop-color="#FACC15" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+    
+    <radialGradient id="i39_glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#FDE047" stop-opacity="0.55" />
+      <stop offset="65%" stop-color="#FACC15" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#FACC15" stop-opacity="0" />
+    </radialGradient>
+    
+    <clipPath id="i39_shaft_clip">
+      <rect x="1.0" y="13.7" width="20.2" height="4.6" rx="2.0" />
+    </clipPath>
+  
+    <linearGradient id="i40_bubble" x1="0.15" y1="0.05" x2="0.85" y2="0.95">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="35%" stop-color="#E0F2FE" />
+      <stop offset="72%" stop-color="#93C5FD" />
+      <stop offset="100%" stop-color="#60A5FA" />
+    </linearGradient>
+    
+    <linearGradient id="i40_dot" x1="0.2" y1="0.1" x2="0.8" y2="0.9">
+      <stop offset="0%" stop-color="#3B82F6" />
+      <stop offset="55%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#1E2430" />
+    </linearGradient>
+  
+    <linearGradient id="i41_paper" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#FAF8F3" />
+      <stop offset="55%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#E4DFD3" />
+    </linearGradient>
+    
+    <linearGradient id="i41_flap" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="60%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#E8E2D5" />
+    </linearGradient>
+    
+    <linearGradient id="i41_seal" x1="0.2" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="50%" stop-color="#EF4444" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+    
+    <clipPath id="i41_env_clip">
+      <rect x="4" y="7" width="24" height="18" rx="2.4" />
+    </clipPath>
+  
+    <linearGradient id="i42_gold" x1="0.1" y1="0.1" x2="0.9" y2="0.9">
+      <stop offset="0%" stop-color="#FEF08A" />
+      <stop offset="32%" stop-color="#FACC15" />
+      <stop offset="74%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+    
+    <linearGradient id="i42_clapper" x1="0.2" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#B45309" />
+      <stop offset="55%" stop-color="#78350F" />
+      <stop offset="100%" stop-color="#451A03" />
+    </linearGradient>
+  
+    <linearGradient id="i43_teal" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#5EEAD4" />
+      <stop offset="50%" stop-color="#2DD4BF" />
+      <stop offset="100%" stop-color="#14B8A6" />
+    </linearGradient>
+    
+    <linearGradient id="i43_teal_body" x1="0.15" y1="0.1" x2="0.85" y2="0.95">
+      <stop offset="0%" stop-color="#2DD4BF" />
+      <stop offset="55%" stop-color="#14B8A6" />
+      <stop offset="100%" stop-color="#0D9488" />
+    </linearGradient>
+    
+    <linearGradient id="i43_blue" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#93C5FD" />
+      <stop offset="45%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#3B82F6" />
+    </linearGradient>
+    
+    <linearGradient id="i43_blue_body" x1="0.15" y1="0.1" x2="0.85" y2="0.95">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="50%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+  
+    <linearGradient id="i44_cream" x1="0.2" y1="0.1" x2="0.8" y2="0.95">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="45%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#C6BFB0" />
+    </linearGradient>
+    
+    <linearGradient id="i44_coral" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="50%" stop-color="#EF4444" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+    
+    <linearGradient id="i44_handle" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#475569" />
+      <stop offset="55%" stop-color="#334155" />
+      <stop offset="100%" stop-color="#1E2430" />
+    </linearGradient>
+    
+    <linearGradient id="i44_mouth" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#991B1B" />
+      <stop offset="100%" stop-color="#1E2430" />
+    </linearGradient>
+    
+    <clipPath id="i44_horn_clip">
+      <path d="M 7.4 13.0 L 19.0 6.2 L 21.4 21.8 L 8.4 18.8 Z" />
+    </clipPath>
+  
+    <linearGradient id="i45_cream" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#FAF8F3" />
+      <stop offset="58%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#E4DFD3" />
+    </linearGradient>
+    
+    <linearGradient id="i45_header" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="50%" stop-color="#EF4444" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+    
+    <linearGradient id="i45_silver" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="48%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#9CA3AF" />
+    </linearGradient>
+    
+    <linearGradient id="i45_blue" x1="0.1" y1="0.1" x2="0.9" y2="0.9">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="50%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+    
+    <clipPath id="i45_card_clip">
+      <rect x="4.5" y="7.5" width="23" height="19.5" rx="2.6" />
+    </clipPath>
+  
+    <linearGradient id="i46_bezel" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="38%" stop-color="#E4DFD3" />
+      <stop offset="76%" stop-color="#C6BFB0" />
+      <stop offset="100%" stop-color="#9CA3AF" />
+    </linearGradient>
+    
+    <linearGradient id="i46_dial" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#FAF8F3" />
+      <stop offset="65%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#E4DFD3" />
+    </linearGradient>
+    
+    <linearGradient id="i46_pin" x1="0.2" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="55%" stop-color="#EF4444" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+  
+    <linearGradient id="i47_platinum" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#FAF8F3" />
+      <stop offset="55%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#C6BFB0" />
+    </linearGradient>
+    
+    <linearGradient id="i47_blue" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="50%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+    
+    <linearGradient id="i47_well" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E3A8A" />
+      <stop offset="100%" stop-color="#151C2C" />
+    </linearGradient>
+    
+    <linearGradient id="i47_arrow" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#86EFAC" />
+      <stop offset="40%" stop-color="#4ADE80" />
+      <stop offset="78%" stop-color="#22C55E" />
+      <stop offset="100%" stop-color="#16A34A" />
+    </linearGradient>
+    
+    <clipPath id="i47_front_clip">
+      <path d="M 4.2 19.4 L 11.4 19.4 C 12.0 21.8 13.7 23.0 16.0 23.0 C 18.3 23.0 20.0 21.8 20.6 19.4 L 27.8 19.4 L 27.8 25.0 C 27.8 26.2 26.8 27.2 25.6 27.2 L 6.4 27.2 C 5.2 27.2 4.2 26.2 4.2 25.0 Z" />
+    </clipPath>
+  
+    <linearGradient id="i48_handle" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#D97706" />
+      <stop offset="100%" stop-color="#92400E" />
+    </linearGradient>
+    
+    <linearGradient id="i48_body" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#D97706" />
+      <stop offset="55%" stop-color="#B45309" />
+      <stop offset="100%" stop-color="#7C2D12" />
+    </linearGradient>
+    
+    <linearGradient id="i48_flap" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#F59E0B" />
+      <stop offset="60%" stop-color="#D97706" />
+      <stop offset="100%" stop-color="#B45309" />
+    </linearGradient>
+    
+    <linearGradient id="i48_brass" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="55%" stop-color="#FACC15" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+  
+    <linearGradient id="i49_plat" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F5F2EA" />
+      <stop offset="65%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#C6BFB0" />
+    </linearGradient>
+    
+    <linearGradient id="i49_slate" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#9CA3AF" />
+      <stop offset="100%" stop-color="#475569" />
+    </linearGradient>
+    
+    <linearGradient id="i49_blue" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+    
+    <linearGradient id="i49_amber" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+  
+    <linearGradient id="i50_basket" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#93C5FD" />
+      <stop offset="48%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#3B82F6" />
+    </linearGradient>
+    
+    <linearGradient id="i50_grip" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="55%" stop-color="#EF4444" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+    
+    <linearGradient id="i50_metal" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="55%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#CBD5E1" />
+    </linearGradient>
+    
+    <radialGradient id="i50_hub" cx="0.35" cy="0.35" r="0.7">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="55%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#CBD5E1" />
+    </radialGradient>
+  
+    <linearGradient id="i51_rim" x1="0.1" y1="0.1" x2="0.9" y2="0.9">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="45%" stop-color="#FACC15" />
+      <stop offset="80%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#B45309" />
+    </linearGradient>
+    
+    <linearGradient id="i51_face" x1="0.1" y1="0.1" x2="0.9" y2="0.9">
+      <stop offset="0%" stop-color="#D97706" />
+      <stop offset="45%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#FDE047" />
+    </linearGradient>
+    
+    <linearGradient id="i51_mark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FEF9C3" />
+      <stop offset="55%" stop-color="#FDE047" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+    
+    <clipPath id="i51_clip">
+      <circle cx="16" cy="15.8" r="11" />
+    </clipPath>
+  
+    <linearGradient id="i52_chassis" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F5F2EA" />
+      <stop offset="50%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#9CA3AF" />
+    </linearGradient>
+    
+    <linearGradient id="i52_screen" x1="0" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="52%" stop-color="#2DD4BF" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+    
+    <clipPath id="i52_scr_clip">
+      <rect x="10.4" y="6.6" width="11.2" height="17.6" rx="1" />
+    </clipPath>
+  
+    <linearGradient id="i53_lid" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="35%" stop-color="#F5F2EA" />
+      <stop offset="72%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#CBD5E1" />
+    </linearGradient>
+    
+    <linearGradient id="i53_screen" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#151C2C" />
+      <stop offset="60%" stop-color="#1E2430" />
+      <stop offset="100%" stop-color="#2B3445" />
+    </linearGradient>
+    
+    <radialGradient id="i53_glow" cx="0.45" cy="0.55" r="0.62">
+      <stop offset="0%" stop-color="#4ADE80" stop-opacity="0.32" />
+      <stop offset="100%" stop-color="#4ADE80" stop-opacity="0" />
+    </radialGradient>
+    
+    <linearGradient id="i53_deck" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#E4DFD3" />
+    </linearGradient>
+    
+    <linearGradient id="i53_lip" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#CBD5E1" />
+      <stop offset="50%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#9CA3AF" />
+    </linearGradient>
+  
+    <linearGradient id="i54_body" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#F5F2EA" />
+      <stop offset="55%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#C6BFB0" />
+    </linearGradient>
+    
+    <linearGradient id="i54_bumper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#C6BFB0" />
+      <stop offset="100%" stop-color="#9CA3AF" />
+    </linearGradient>
+    
+    <linearGradient id="i54_coral" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+    
+    <linearGradient id="i54_blue" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+  
+    <linearGradient id="i55_p1" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#E4DFD3" />
+    </linearGradient>
+    
+    <linearGradient id="i55_p2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#C6BFB0" />
+    </linearGradient>
+    
+    <linearGradient id="i55_mint" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#4ADE80" />
+      <stop offset="100%" stop-color="#22C55E" />
+    </linearGradient>
+    
+    <linearGradient id="i55_mint_sh" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#22C55E" />
+      <stop offset="100%" stop-color="#16A34A" />
+    </linearGradient>
+    
+    <linearGradient id="i55_pin" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="50%" stop-color="#EF4444" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+    
+    <clipPath id="i55_clip">
+      <polygon points="4.2,11.6 12,9.8 20,11.6 27.8,9.8 27.8,25 20,26.8 12,25 4.2,26.8" />
+    </clipPath>
+  
+    <linearGradient id="i56_wall" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F5F2EA" />
+      <stop offset="65%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#C6BFB0" />
+    </linearGradient>
+    
+    <linearGradient id="i56_roof" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="50%" stop-color="#EF4444" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+    
+    <linearGradient id="i56_wood" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#D97706" />
+      <stop offset="100%" stop-color="#92400E" />
+    </linearGradient>
+    
+    <linearGradient id="i56_win" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+  
+    <linearGradient id="i57_gold" x1="0.1" y1="0.05" x2="0.9" y2="0.95">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="50%" stop-color="#FACC15" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+    
+    <linearGradient id="i57_hi" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FEF9C3" />
+      <stop offset="100%" stop-color="#FDE047" />
+    </linearGradient>
+    
+    <linearGradient id="i57_sh" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#B45309" />
+    </linearGradient>
+  
+    <radialGradient id="i58_body" cx="0.35" cy="0.28" r="0.78">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="45%" stop-color="#EF4444" />
+      <stop offset="85%" stop-color="#DC2626" />
+      <stop offset="100%" stop-color="#B91C1C" />
+    </radialGradient>
+    
+    <clipPath id="i58_clip">
+      <path d="M16 26.8 C11.4 23.3 4.2 18.2 4.2 12.2 C4.2 8.1 7.2 5.2 10.9 5.2 C13.3 5.2 15.1 6.6 16 8.5 C16.9 6.6 18.7 5.2 21.1 5.2 C24.8 5.2 27.8 8.1 27.8 12.2 C27.8 18.2 20.6 23.3 16 26.8 Z" />
+    </clipPath>
+  
+    <linearGradient id="i59_bolt" x1="0.2" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#FEF08A" />
+      <stop offset="35%" stop-color="#FDE047" />
+      <stop offset="72%" stop-color="#FACC15" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+    
+    <linearGradient id="i59_sh" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+  
+    <linearGradient id="i60_outer" x1="0.25" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#F59E0B" />
+      <stop offset="35%" stop-color="#FB7185" />
+      <stop offset="62%" stop-color="#EF4444" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+    
+    <linearGradient id="i60_inner" x1="0.3" y1="0" x2="0.7" y2="1">
+      <stop offset="0%" stop-color="#FEF9C3" />
+      <stop offset="45%" stop-color="#FDE047" />
+      <stop offset="85%" stop-color="#FACC15" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+  
+    <linearGradient id="i61_top" x1="0.1" y1="0.1" x2="0.9" y2="0.9">
+      <stop offset="0%" stop-color="#86EFAC" />
+      <stop offset="45%" stop-color="#4ADE80" />
+      <stop offset="100%" stop-color="#22C55E" />
+    </linearGradient>
+    
+    <linearGradient id="i61_bot" x1="0.1" y1="0.1" x2="0.9" y2="0.9">
+      <stop offset="0%" stop-color="#22C55E" />
+      <stop offset="60%" stop-color="#16A34A" />
+      <stop offset="100%" stop-color="#15803D" />
+    </linearGradient>
+  
+    <linearGradient id="i62_mug" x1="0" y1="0.2" x2="1" y2="0.8">
+      <stop offset="0%" stop-color="#F5F2EA" />
+      <stop offset="55%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#C6BFB0" />
+    </linearGradient>
+    
+    <linearGradient id="i62_handle" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#C6BFB0" />
+    </linearGradient>
+    
+    <radialGradient id="i62_coffee" cx="0.38" cy="0.4" r="0.65">
+      <stop offset="0%" stop-color="#92400E" />
+      <stop offset="60%" stop-color="#5C2808" />
+      <stop offset="100%" stop-color="#3B1704" />
+    </radialGradient>
+  
+    <linearGradient id="i63_brass" x1="0.1" y1="0.1" x2="0.9" y2="0.9">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="48%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#B45309" />
+    </linearGradient>
+    
+    <linearGradient id="i63_plat" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F5F2EA" />
+      <stop offset="55%" stop-color="#E4DFD3" />
+      <stop offset="100%" stop-color="#9CA3AF" />
+    </linearGradient>
+    
+    <radialGradient id="i63_dial" cx="0.38" cy="0.35" r="0.68">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="45%" stop-color="#F5F2EA" />
+      <stop offset="100%" stop-color="#E4DFD3" />
+    </radialGradient>
+    
+    <linearGradient id="i63_north" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="55%" stop-color="#EF4444" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+    
+    <linearGradient id="i63_south" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#9CA3AF" />
+      <stop offset="100%" stop-color="#2B3445" />
+    </linearGradient>
+  
+  </defs>
+  <symbol id="ws-icon-terminal" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="28.4" rx="9.5" ry="1.2" fill="#1E2430" opacity="0.22" />
+  
+    <rect x="7.6" y="23.4" width="16.8" height="4.6" rx="1.4" fill="url(#i00_base)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <rect x="5.8" y="3.5" width="20.4" height="21.2" rx="2.6" fill="url(#i00_shell)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <path d="M8.1 5.0 H23.9 M7.3 5.8 V22.4" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.82" />
+  
+    <path d="M8.0 23.4 H24.2" stroke="#9CA3AF" stroke-width="1" stroke-linecap="round" opacity="0.55" />
+  
+    <rect x="8.3" y="5.9" width="15.4" height="12.6" rx="1.9" fill="#C6BFB0" />
+  
+    <path d="M9.6 18.5 H22.4 Q23.7 18.5 23.7 17.2 V7.4" fill="none" stroke="#FFFFFF" stroke-width="0.9" opacity="0.75" />
+  
+    <rect x="8.8" y="6.4" width="14.4" height="11.6" rx="1.4" fill="url(#i00_crt)" stroke="#1E2430" stroke-width="1.2" />
+  
+    <ellipse cx="15.8" cy="12.5" rx="5.8" ry="3.8" fill="url(#i00_glow)" />
+  
+    <path d="M9.6 7.2 H20.4 Q13.8 8.3 9.6 12.6 Z" fill="#FFFFFF" opacity="0.13" />
+  
+    <path d="M11.3 10.1 L14.6 12.3 L11.3 14.5 M16.3 14.6 H20.4" fill="none" stroke="#22C55E" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" opacity="0.4" />
+  
+    <path d="M11.3 10.1 L14.6 12.3 L11.3 14.5 M16.3 14.6 H20.4" fill="none" stroke="#4ADE80" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <rect x="8.8" y="20.2" width="2.6" height="2.6" rx="0.5" fill="#1E2430" />
+  
+    <rect x="9.2" y="20.5" width="1.8" height="0.65" fill="#4ADE80" />
+  
+    <rect x="9.2" y="21.18" width="1.8" height="0.65" fill="#FACC15" />
+  
+    <rect x="9.2" y="21.86" width="1.8" height="0.65" fill="#FB7185" />
+  
+    <rect x="15.2" y="21.0" width="7.8" height="1.35" rx="0.6" fill="#1E2430" />
+  
+    <rect x="17.7" y="20.5" width="2.8" height="2.2" rx="0.6" fill="#1E2430" />
+  
+    <path d="M15.4 22.8 H22.8" stroke="#FFFFFF" stroke-width="0.7" stroke-linecap="round" opacity="0.7" />
+
+  </symbol>
+  <symbol id="ws-icon-code" viewBox="0 0 32 32">
+    <rect x="5" y="5.7" width="24" height="23" rx="2.4" fill="#1E2430" opacity="0.18" />
+  
+    <g clip-path="url(#i01_win)">
+    <rect x="4" y="4.5" width="24" height="23" fill="url(#i01_body)" />
+    <rect x="4" y="4.5" width="24" height="6.1" fill="url(#i01_bar)" />
+    <path d="M4.5 5.4 H27.5" stroke="#FFFFFF" stroke-width="0.9" opacity="0.85" />
+    <path d="M4 10.6 H28" stroke="#1E2430" stroke-width="1.3" />
+    <path d="M4.5 11.7 H27.5" stroke="#C6BFB0" stroke-width="0.8" opacity="0.6" />
+  </g>
+  
+    <rect x="4" y="4.5" width="24" height="23" rx="2.4" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <rect x="6.5" y="6.3" width="2.6" height="2.6" rx="0.4" fill="#F5F2EA" stroke="#1E2430" stroke-width="1.1" />
+  
+    <path d="M11.2 6.7 H25.4 M11.2 8.5 H25.4" stroke="#1E2430" stroke-width="1" stroke-linecap="round" opacity="0.45" />
+  
+    <path d="M11.2 7.6 H25.4" stroke="#FFFFFF" stroke-width="0.8" stroke-linecap="round" opacity="0.8" />
+  
+    <path d="M11.8 15.6 L8.0 19.3 L11.8 23.0 M20.2 15.6 L24.0 19.3 L20.2 23.0" fill="none" stroke="#1E2430" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" opacity="0.14" transform="translate(0 0.7)" />
+  
+    <path d="M11.8 15.2 L8.0 19.0 L11.8 22.8 M20.2 15.2 L24.0 19.0 L20.2 22.8" fill="none" stroke="url(#i01_blue)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <path d="M17.5 14.5 L14.5 23.5" fill="none" stroke="#14B8A6" stroke-width="2.3" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="ws-icon-git-branch" viewBox="0 0 32 32">
+    <path d="M9.5 8.5 V23.5 M9.5 22.8 C9.5 16.0 22.5 18.0 22.5 11.0" fill="none" stroke="#1E2430" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <path d="M9.5 8.5 V23.5 M9.5 22.8 C9.5 16.0 22.5 18.0 22.5 11.0" fill="none" stroke="url(#i02_pipe)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <path d="M8.8 9.0 V22.0" fill="none" stroke="#FFFFFF" stroke-width="0.75" stroke-linecap="round" opacity="0.82" />
+  
+    <circle cx="9.5" cy="8.2" r="4.1" fill="url(#i02_green)" stroke="#1E2430" stroke-width="1.5" />
+  
+    <path d="M7.1 6.7 A2.9 2.9 0 0 1 11.2 5.6" fill="none" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.75" />
+  
+    <circle cx="9.5" cy="8.2" r="1.45" fill="#F5F2EA" stroke="#1E2430" stroke-width="1" />
+  
+    <circle cx="9.5" cy="23.8" r="4.1" fill="url(#i02_green)" stroke="#1E2430" stroke-width="1.5" />
+  
+    <path d="M7.1 22.3 A2.9 2.9 0 0 1 11.2 21.2" fill="none" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.75" />
+  
+    <circle cx="9.5" cy="23.8" r="1.45" fill="#F5F2EA" stroke="#1E2430" stroke-width="1" />
+  
+    <circle cx="22.5" cy="10.8" r="4.3" fill="url(#i02_amber)" stroke="#1E2430" stroke-width="1.5" />
+  
+    <path d="M19.9 9.2 A3.1 3.1 0 0 1 24.3 8.0" fill="none" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.8" />
+  
+    <circle cx="22.5" cy="10.8" r="1.5" fill="#F5F2EA" stroke="#1E2430" stroke-width="1" />
+
+  </symbol>
+  <symbol id="ws-icon-bug" viewBox="0 0 32 32">
+    <g fill="none" stroke="#1E2430" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M10.4 13.0 L6.8 11.2 L5.2 8.6 M21.6 13.0 L25.2 11.2 L26.8 8.6" />
+    <path d="M9.0 18.0 L5.2 18.0 L4.1 20.0 M23.0 18.0 L26.8 18.0 L27.9 20.0" />
+    <path d="M10.4 23.0 L7.0 24.8 L5.6 27.2 M21.6 23.0 L25.0 24.8 L26.4 27.2" />
+    <path d="M13.6 7.8 Q12.0 5.0 10.2 4.8 M18.4 7.8 Q20.0 5.0 21.8 4.8" />
+  </g>
+  
+    <g fill="none" stroke="#CBD5E1" stroke-width="0.7" stroke-linecap="round" stroke-linejoin="round" opacity="0.78">
+    <path d="M10.2 12.9 L6.8 11.2 L5.3 8.8 M21.8 12.9 L25.2 11.2 L26.7 8.8" />
+    <path d="M8.8 18.0 L5.2 18.0 L4.2 19.8 M23.2 18.0 L26.8 18.0 L27.8 19.8" />
+    <path d="M10.2 23.1 L7.0 24.8 L5.7 27.0 M21.8 23.1 L25.0 24.8 L26.3 27.0" />
+    <path d="M13.5 7.6 Q12.0 5.0 10.3 4.8 M18.5 7.6 Q20.0 5.0 21.7 4.8" />
+  </g>
+  
+    <path d="M11.0 12.2 C11.0 8.5 13.0 6.8 16.0 6.8 C19.0 6.8 21.0 8.5 21.0 12.2 Z" fill="url(#i03_head)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <path d="M13.0 8.1 Q15.6 7.2 18.2 7.9" fill="none" stroke="#FFFFFF" stroke-width="0.95" stroke-linecap="round" opacity="0.65" />
+  
+    <circle cx="15.0" cy="7.9" r="0.55" fill="#FFFFFF" opacity="0.85" />
+  
+    <circle cx="13.8" cy="9.6" r="1.0" fill="#F5F2EA" />
+  
+    <circle cx="18.2" cy="9.6" r="1.0" fill="#F5F2EA" />
+  
+    <path d="M16.0 11.4 C21.2 11.4 24.0 14.8 24.0 19.6 C24.0 24.4 20.5 27.6 16.0 27.6 C11.5 27.6 8.0 24.4 8.0 19.6 C8.0 14.8 10.8 11.4 16.0 11.4 Z" fill="url(#i03_shell)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <path d="M16.0 11.6 V27.4" stroke="#1E2430" stroke-width="1.5" stroke-linecap="round" />
+  
+    <circle cx="12.1" cy="16.2" r="1.55" fill="#1E2430" />
+  
+    <circle cx="19.9" cy="16.2" r="1.55" fill="#1E2430" />
+  
+    <circle cx="12.5" cy="22.1" r="1.65" fill="#1E2430" />
+  
+    <circle cx="19.5" cy="22.1" r="1.65" fill="#1E2430" />
+  
+    <path d="M10.1 17.8 C10.0 14.6 11.7 12.9 14.2 12.6" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" opacity="0.64" />
+  
+    <path d="M18.6 12.9 C20.4 13.4 21.6 14.6 22.0 16.2" fill="none" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.32" />
+
+  </symbol>
+  <symbol id="ws-icon-wrench" viewBox="0 0 32 32">
+    <g transform="rotate(-45 16 16)">
+    <path d="M5.6 12.8 H18.0 A6.2 6.2 0 0 1 29.4 13.2 L24.0 13.2 C22.9 13.2 22.3 14.1 22.3 16.0 C22.3 17.9 22.9 18.8 24.0 18.8 L29.4 18.8 A6.2 6.2 0 0 1 18.0 19.2 H5.6 A3.2 3.2 0 0 1 5.6 12.8 Z" fill="url(#i04_metal)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+    <path d="M5.9 14.1 H18.2 M20.5 11.7 A4.9 4.9 0 0 1 26.8 11.9" fill="none" stroke="#FFFFFF" stroke-width="1.15" stroke-linecap="round" opacity="0.88" />
+    <rect x="8.3" y="14.5" width="9.0" height="3.0" rx="1.5" fill="url(#i04_grip)" stroke="#1E2430" stroke-width="1.15" />
+    <circle cx="5.4" cy="16.0" r="1.2" fill="#2B3445" stroke="#1E2430" stroke-width="0.95" />
+  </g>
+
+  </symbol>
+  <symbol id="ws-icon-cpu" viewBox="0 0 32 32">
+    <g fill="url(#i05_gold)" stroke="#1E2430" stroke-width="1.3" stroke-linejoin="round">
+    <rect x="9.6" y="3.8" width="2.4" height="4.2" rx="0.7" />
+    <rect x="14.8" y="3.8" width="2.4" height="4.2" rx="0.7" />
+    <rect x="20.0" y="3.8" width="2.4" height="4.2" rx="0.7" />
+    <rect x="9.6" y="24.0" width="2.4" height="4.2" rx="0.7" />
+    <rect x="14.8" y="24.0" width="2.4" height="4.2" rx="0.7" />
+    <rect x="20.0" y="24.0" width="2.4" height="4.2" rx="0.7" />
+    <rect x="3.8" y="9.6" width="4.2" height="2.4" rx="0.7" />
+    <rect x="3.8" y="14.8" width="4.2" height="2.4" rx="0.7" />
+    <rect x="3.8" y="20.0" width="4.2" height="2.4" rx="0.7" />
+    <rect x="24.0" y="9.6" width="4.2" height="2.4" rx="0.7" />
+    <rect x="24.0" y="14.8" width="4.2" height="2.4" rx="0.7" />
+    <rect x="24.0" y="20.0" width="4.2" height="2.4" rx="0.7" />
+  </g>
+  
+    <rect x="7.4" y="7.4" width="17.2" height="17.2" rx="2.4" fill="url(#i05_chip)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <rect x="8.8" y="8.8" width="14.4" height="14.4" rx="1.5" fill="none" stroke="#CBD5E1" stroke-width="0.95" opacity="0.58" />
+  
+    <path d="M9.4 8.9 H22.6 M8.9 9.4 V22.6" stroke="#F5F2EA" stroke-width="1.15" stroke-linecap="round" opacity="0.85" />
+  
+    <circle cx="10.2" cy="10.2" r="0.95" fill="#FDE047" />
+  
+    <rect x="11.5" y="11.5" width="9.0" height="9.0" rx="1.4" fill="url(#i05_core)" stroke="#1E2430" stroke-width="1.3" />
+  
+    <path d="M12.8 13.0 H18.8 M13.0 13.0 V18.6" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.7" />
+  
+    <path d="M14.6 13.8 V18.2 M17.4 13.8 V18.2 M13.8 16.0 H18.2" stroke="#151C2C" stroke-width="1" stroke-linecap="round" opacity="0.32" />
+
+  </symbol>
+  <symbol id="ws-icon-package" viewBox="0 0 32 32">
+    <polygon points="16,4.2 27.0,10.2 16,16.2 5.0,10.2" fill="url(#i06_top)" />
+  
+    <polygon points="5.0,10.2 16,16.2 16,27.8 5.0,21.8" fill="url(#i06_left)" />
+  
+    <polygon points="16,16.2 27.0,10.2 27.0,21.8 16,27.8" fill="url(#i06_right)" />
+  
+    <polygon points="8.7,8.2 12.3,6.2 23.3,12.2 19.7,14.2" fill="url(#i06_tape)" stroke="#1E2430" stroke-width="1.1" stroke-linejoin="round" />
+  
+    <polygon points="19.7,14.2 23.3,12.2 23.3,17.8 19.7,19.8" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.1" stroke-linejoin="round" />
+  
+    <polygon points="7.4,17.8 12.4,20.5 12.4,23.6 7.4,20.9" fill="#F5F2EA" stroke="#1E2430" stroke-width="1" stroke-linejoin="round" />
+  
+    <path d="M8.5 19.6 L11.3 21.1" stroke="#1E2430" stroke-width="0.9" stroke-linecap="round" opacity="0.55" />
+  
+    <path d="M6.4 10.6 L16 15.8 L25.6 10.6" fill="none" stroke="#FFFFFF" stroke-width="1" opacity="0.5" />
+  
+    <polygon points="16,4.2 27.0,10.2 27.0,21.8 16,27.8 5.0,21.8 5.0,10.2" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <path d="M5.0 10.2 L16 16.2 L27.0 10.2 M16 16.2 V27.8" fill="none" stroke="#1E2430" stroke-width="1.4" stroke-linejoin="round" />
+
+  </symbol>
+  <symbol id="ws-icon-rocket" viewBox="0 0 32 32">
+    <g transform="rotate(45 16 16)">
+    <path d="M13.6 22.8 C12.6 25.5 13.8 28.0 16.0 29.4 C18.2 28.0 19.4 25.5 18.4 22.8 Z" fill="url(#i07_flame)" stroke="#1E2430" stroke-width="1.4" stroke-linejoin="round" />
+    <path d="M14.8 23.0 C14.5 24.8 15.1 26.2 16.0 27.1 C16.9 26.2 17.5 24.8 17.2 23.0 Z" fill="#FDE047" />
+    <path d="M12.0 15.2 C8.8 16.6 7.8 20.2 8.4 23.0 L13.0 20.4 Z" fill="url(#i07_red)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+    <path d="M20.0 15.2 C23.2 16.6 24.2 20.2 23.6 23.0 L19.0 20.4 Z" fill="url(#i07_red)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+    <rect x="13.4" y="20.6" width="5.2" height="2.4" rx="0.7" fill="#2B3445" stroke="#1E2430" stroke-width="1.4" stroke-linejoin="round" />
+    <g clip-path="url(#i07_hull)">
+      <path d="M16 2.6 C19.8 6.4 20.6 12.4 20.2 17.6 L18.7 21.0 H13.3 L11.8 17.6 C11.4 12.4 12.2 6.4 16 2.6 Z" fill="url(#i07_body)" />
+      <path d="M12 2.4 H20 V7.2 Q16 8.3 12 7.2 Z" fill="url(#i07_red)" />
+      <path d="M12.4 7.3 Q16 8.4 19.6 7.3" fill="none" stroke="#1E2430" stroke-width="1.2" />
+    </g>
+    <path d="M16 2.6 C19.8 6.4 20.6 12.4 20.2 17.6 L18.7 21.0 H13.3 L11.8 17.6 C11.4 12.4 12.2 6.4 16 2.6 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+    <path d="M14.1 8.8 C13.5 11.4 13.4 14.6 13.8 18.2" fill="none" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.7" />
+    <circle cx="16.0" cy="13.0" r="2.6" fill="url(#i07_glass)" stroke="#1E2430" stroke-width="1.4" />
+    <circle cx="15.0" cy="12.0" r="0.75" fill="#FFFFFF" opacity="0.9" />
+  </g>
+
+  </symbol>
+  <symbol id="ws-icon-server" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="28.1" rx="10.5" ry="1.1" fill="#1E2430" opacity="0.22" />
+  
+    <rect x="6.5" y="13.8" width="19.0" height="4.4" fill="#2B3445" stroke="#1E2430" stroke-width="1.4" />
+  
+    <rect x="4.0" y="5.2" width="24.0" height="9.4" rx="2.0" fill="url(#i08_unit)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <path d="M6.0 6.6 H26.0" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.85" />
+  
+    <rect x="6.8" y="8.0" width="9.2" height="1.4" rx="0.6" fill="#2B3445" />
+  
+    <rect x="6.8" y="10.7" width="9.2" height="1.4" rx="0.6" fill="#2B3445" />
+  
+    <path d="M7.0 9.9 H15.8 M7.0 12.6 H15.8" stroke="#FFFFFF" stroke-width="0.6" stroke-linecap="round" opacity="0.65" />
+  
+    <circle cx="19.6" cy="10.0" r="1.3" fill="url(#i08_blue)" stroke="#1E2430" stroke-width="1" />
+  
+    <circle cx="23.8" cy="10.0" r="1.9" fill="url(#i08_green)" stroke="#1E2430" stroke-width="1.2" />
+  
+    <circle cx="23.2" cy="9.4" r="0.55" fill="#FFFFFF" opacity="0.85" />
+  
+    <rect x="4.0" y="17.2" width="24.0" height="9.4" rx="2.0" fill="url(#i08_unit)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <path d="M6.0 18.6 H26.0" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.85" />
+  
+    <rect x="6.8" y="20.0" width="9.2" height="1.4" rx="0.6" fill="#2B3445" />
+  
+    <rect x="6.8" y="22.7" width="9.2" height="1.4" rx="0.6" fill="#2B3445" />
+  
+    <path d="M7.0 21.9 H15.8 M7.0 24.6 H15.8" stroke="#FFFFFF" stroke-width="0.6" stroke-linecap="round" opacity="0.65" />
+  
+    <circle cx="19.6" cy="22.0" r="1.3" fill="url(#i08_green)" stroke="#1E2430" stroke-width="1" />
+  
+    <circle cx="23.8" cy="22.0" r="1.9" fill="url(#i08_blue)" stroke="#1E2430" stroke-width="1.2" />
+  
+    <circle cx="23.2" cy="21.4" r="0.55" fill="#FFFFFF" opacity="0.85" />
+
+  </symbol>
+  <symbol id="ws-icon-cloud" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="26.3" rx="10.4" ry="1.25" fill="#1E2430" opacity="0.18" />
+  
+    <g clip-path="url(#i09_clip)">
+    <path d="M8.8 24.6 H23.2 A4.6 4.6 0 0 0 25.19 15.85 A4.4 4.4 0 0 0 19.25 11.48 A6.0 6.0 0 0 0 7.9 15.09 A4.8 4.8 0 0 0 8.8 24.6 Z" fill="url(#i09_cloud)" />
+    <rect x="3" y="19.6" width="26" height="6" fill="url(#i09_shade)" />
+    <path d="M9.6 13.0 A4.6 4.6 0 0 1 17.4 10.2" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" opacity="0.92" />
+    <path d="M5.6 19.6 A3.4 3.4 0 0 1 8.2 16.4" fill="none" stroke="#FFFFFF" stroke-width="1.4" stroke-linecap="round" opacity="0.85" />
+    <path d="M20.2 13.0 A3.1 3.1 0 0 1 23.4 14.6" fill="none" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round" opacity="0.72" />
+    <path d="M19.3 11.8 A3.4 3.4 0 0 0 17.5 14.8" fill="none" stroke="#3B82F6" stroke-width="1.05" stroke-linecap="round" opacity="0.28" />
+  </g>
+  
+    <path d="M8.8 24.6 H23.2 A4.6 4.6 0 0 0 25.19 15.85 A4.4 4.4 0 0 0 19.25 11.48 A6.0 6.0 0 0 0 7.9 15.09 A4.8 4.8 0 0 0 8.8 24.6 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="ws-icon-database" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="28.0" rx="9.0" ry="1.2" fill="#1E2430" opacity="0.22" />
+  
+    <path d="M6.5 18.8 V24.0 A9.5 3.3 0 0 0 25.5 24.0 V18.8 Z" fill="url(#i10_blue)" />
+  
+    <path d="M6.5 13.4 V18.8 A9.5 3.3 0 0 0 25.5 18.8 V13.4 Z" fill="url(#i10_plat)" />
+  
+    <path d="M6.5 8.0 V13.4 A9.5 3.3 0 0 0 25.5 13.4 V8.0 Z" fill="url(#i10_blue)" />
+  
+    <path d="M9.6 10.6 V26.3" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" opacity="0.26" />
+  
+    <ellipse cx="16" cy="8.0" rx="9.5" ry="3.3" fill="url(#i10_top)" stroke="#1E2430" stroke-width="1.5" />
+  
+    <ellipse cx="16" cy="8.0" rx="6.6" ry="1.9" fill="none" stroke="#FFFFFF" stroke-width="1.1" opacity="0.88" />
+  
+    <path d="M6.5 13.4 A9.5 3.3 0 0 0 25.5 13.4 M6.5 18.8 A9.5 3.3 0 0 0 25.5 18.8" fill="none" stroke="#1E2430" stroke-width="1.4" />
+  
+    <path d="M7.5 14.6 A8.8 2.9 0 0 0 24.5 14.6 M7.5 20.0 A8.8 2.9 0 0 0 24.5 20.0" fill="none" stroke="#FFFFFF" stroke-width="0.7" opacity="0.45" />
+  
+    <path d="M6.5 8.0 V24.0 A9.5 3.3 0 0 0 25.5 24.0 V8.0" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+
+  </symbol>
+  <symbol id="ws-icon-globe" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="28.3" rx="8.2" ry="1.1" fill="#1E2430" opacity="0.2" />
+  
+    <circle cx="16" cy="16" r="11.5" fill="url(#i11_ocean)" />
+  
+    <g clip-path="url(#i11_clip)">
+    <g fill="none" stroke="#FFFFFF" stroke-width="0.9" opacity="0.45">
+      <path d="M4.5 16 H27.5 M16 4.5 V27.5" />
+      <path d="M5.8 10.6 Q16 12.4 26.2 10.6 M5.8 21.4 Q16 19.6 26.2 21.4" />
+      <ellipse cx="16" cy="16" rx="5.7" ry="11.5" />
+    </g>
+    <path d="M6.0 9.6 C8.4 7.8 12.2 8.2 13.0 10.2 C13.7 12.0 11.4 13.4 11.2 15.0 C11.0 16.4 13.6 17.5 13.4 19.8 C13.2 22.0 11.2 24.4 9.6 24.6 C8.2 24.8 8.4 21.4 7.4 19.4 C6.4 17.4 4.8 15.2 5.2 12.4 Z" fill="url(#i11_land)" stroke="#1E2430" stroke-width="1.1" stroke-linejoin="round" />
+    <path d="M18.2 7.2 C21.2 6.6 25.0 8.4 26.4 11.4 C27.2 13.2 26.2 15.6 24.4 16.4 C22.8 17.1 23.4 19.8 21.8 21.6 C20.4 23.2 18.6 21.6 18.6 19.2 C18.6 17.0 17.0 15.6 17.4 13.6 C17.8 11.6 16.6 8.2 18.2 7.2 Z" fill="url(#i11_land)" stroke="#1E2430" stroke-width="1.1" stroke-linejoin="round" />
+    <ellipse cx="11.6" cy="10.4" rx="4.2" ry="2.2" transform="rotate(-32 11.6 10.4)" fill="#FFFFFF" opacity="0.34" />
+    <path d="M24.8 9.2 A11.5 11.5 0 0 1 9.2 24.8 A11.5 11.5 0 0 0 24.8 9.2 Z" fill="#151C2C" opacity="0.18" />
+  </g>
+  
+    <circle cx="16" cy="16" r="11.5" fill="none" stroke="#1E2430" stroke-width="1.5" />
+
+  </symbol>
+  <symbol id="ws-icon-shield" viewBox="0 0 32 32">
+    <path d="M16 4.0 L26.0 7.6 V15.2 C26.0 21.6 21.6 25.8 16 28.0 C10.4 25.8 6.0 21.6 6.0 15.2 V7.6 Z" fill="url(#i12_gold)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <path d="M7.6 8.6 L15.7 5.7" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.8" />
+  
+    <path d="M16 6.6 V25.5 C12.0 23.7 8.6 20.3 8.6 15.2 V9.4 Z" fill="url(#i12_blue_l)" />
+  
+    <path d="M16 6.6 L23.4 9.4 V15.2 C23.4 20.3 20.0 23.7 16 25.5 Z" fill="url(#i12_blue_r)" />
+  
+    <path d="M16 6.6 L23.4 9.4 V15.2 C23.4 20.3 20.0 23.7 16 25.5 C12.0 23.7 8.6 20.3 8.6 15.2 V9.4 Z" fill="none" stroke="#1E2430" stroke-width="1.2" stroke-linejoin="round" />
+  
+    <path d="M11.6 16.5 L14.8 19.7 L20.8 13.3" fill="none" stroke="#1E2430" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" opacity="0.32" />
+  
+    <path d="M11.6 15.7 L14.8 18.9 L20.8 12.5" fill="none" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
+
+  </symbol>
+  <symbol id="ws-icon-key" viewBox="0 0 32 32">
+    <g transform="rotate(45 16 16)">
+    <path fill-rule="evenodd" d="M14.1 14.1 H26.2 Q27.6 14.1 27.6 15.8 V20.6 Q27.6 21.3 26.9 21.3 H25.3 Q24.6 21.3 24.6 20.6 V18.4 H23.1 V20.3 Q23.1 21.0 22.4 21.0 H20.9 Q20.2 21.0 20.2 20.3 V17.9 H14.1 A5.6 5.6 0 1 1 14.1 14.1 Z M10.2 16.0 A2.0 2.0 0 1 0 6.2 16.0 A2.0 2.0 0 1 0 10.2 16.0 Z" fill="url(#i13_gold)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+    <path d="M5.4 13.6 A4.2 4.2 0 0 1 12.1 12.6 M16.6 15.2 H26.0" fill="none" stroke="#FFFFFF" stroke-width="1.05" stroke-linecap="round" opacity="0.78" />
+    <path d="M16.8 16.6 H25.6" fill="none" stroke="#92400E" stroke-width="0.9" stroke-linecap="round" opacity="0.45" />
+    <rect x="14.3" y="13.2" width="1.8" height="5.6" rx="0.7" fill="url(#i13_band)" stroke="#1E2430" stroke-width="1.2" />
+  </g>
+
+  </symbol>
+  <symbol id="ws-icon-docker" viewBox="0 0 32 32">
+    <path d="M3.8 19.6 Q16.0 21.8 28.2 19.6 L26.2 25.0 C25.2 26.8 22.4 27.6 16.0 27.6 C9.6 27.6 6.8 26.8 5.8 25.0 Z" fill="url(#i14_hull)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <path d="M6.8 24.4 Q16.0 26.2 25.2 24.4" fill="none" stroke="#2DD4BF" stroke-width="1.35" stroke-linecap="round" opacity="0.88" />
+  
+    <g stroke="#1E2430" stroke-width="1.3" stroke-linejoin="round">
+    <polygon points="10.6,11.2 16.0,13.9 10.6,16.6 5.2,13.9" fill="url(#i14_cobalt_t)" />
+    <polygon points="5.2,13.9 10.6,16.6 10.6,21.6 5.2,18.9" fill="#3B82F6" />
+    <polygon points="10.6,16.6 16.0,13.9 16.0,18.9 10.6,21.6" fill="#2563EB" />
+    <polygon points="21.4,11.2 26.8,13.9 21.4,16.6 16.0,13.9" fill="url(#i14_coral_t)" />
+    <polygon points="16.0,13.9 21.4,16.6 21.4,21.6 16.0,18.9" fill="#EF4444" />
+    <polygon points="21.4,16.6 26.8,13.9 26.8,18.9 21.4,21.6" fill="#DC2626" />
+    <polygon points="16.0,4.0 21.4,6.7 16.0,9.4 10.6,6.7" fill="url(#i14_amber_t)" />
+    <polygon points="10.6,6.7 16.0,9.4 16.0,13.9 10.6,11.2" fill="#F59E0B" />
+    <polygon points="16.0,9.4 21.4,6.7 21.4,11.2 16.0,13.9" fill="#D97706" />
+  </g>
+  
+    <g stroke="#1E2430" stroke-width="0.85" stroke-linecap="round" opacity="0.38">
+    <path d="M7.9 15.8 V19.6 M13.3 15.8 V19.6" />
+    <path d="M18.7 15.8 V19.6 M24.1 15.8 V19.6" />
+    <path d="M13.3 8.6 V12.0 M18.7 8.6 V12.0" />
+  </g>
+  
+    <path d="M16.0 4.0 L21.4 6.7 V11.2 L26.8 13.9 V18.9 L21.4 21.6 L16.0 18.9 L10.6 21.6 L5.2 18.9 V13.9 L10.6 11.2 V6.7 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+
+  </symbol>
+  <symbol id="ws-icon-radar" viewBox="0 0 32 32">
+    <circle cx="16" cy="16" r="12.0" fill="url(#i15_bezel)" stroke="#1E2430" stroke-width="1.5" />
+  
+    <path d="M7.6 11.2 A9.8 9.8 0 0 1 20.8 7.6" fill="none" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.8" />
+  
+    <path d="M16 4.7 V5.9 M16 26.1 V27.3 M4.7 16 H5.9 M26.1 16 H27.3" stroke="#1E2430" stroke-width="1.1" stroke-linecap="round" opacity="0.5" />
+  
+    <circle cx="16" cy="16" r="9.1" fill="url(#i15_crt)" />
+  
+    <g clip-path="url(#i15_clip)">
+    <path d="M6.8 16 H25.2 M16 6.8 V25.2" stroke="#22C55E" stroke-width="0.85" opacity="0.38" />
+    <circle cx="16" cy="16" r="3.4" fill="none" stroke="#22C55E" stroke-width="0.9" opacity="0.52" />
+    <circle cx="16" cy="16" r="6.5" fill="none" stroke="#22C55E" stroke-width="0.9" opacity="0.52" />
+    <path d="M16 16 L16 6.8 A9.2 9.2 0 0 1 24.0 11.4 Z" fill="url(#i15_sweep)" />
+    <path d="M16 16 L24.0 11.4" stroke="#4ADE80" stroke-width="1.55" stroke-linecap="round" />
+    <circle cx="20.4" cy="11.7" r="2.5" fill="#4ADE80" opacity="0.4" />
+    <circle cx="20.4" cy="11.7" r="1.35" fill="#4ADE80" />
+    <circle cx="20.1" cy="11.4" r="0.55" fill="#FFFFFF" />
+    <circle cx="16" cy="16" r="1.2" fill="#4ADE80" />
+    <ellipse cx="12.5" cy="11.2" rx="3.4" ry="1.6" transform="rotate(-35 12.5 11.2)" fill="#FFFFFF" opacity="0.16" />
+  </g>
+  
+    <circle cx="16" cy="16" r="9.1" fill="none" stroke="#1E2430" stroke-width="1.3" />
+
+  </symbol>
+  <symbol id="ws-icon-robot" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="28.3" rx="8.8" ry="1.1" fill="#1E2430" opacity="0.16" />
+  
+  
+    <line x1="16" y1="7.4" x2="16" y2="10.2" stroke="#1E2430" stroke-width="1.8" stroke-linecap="round" />
+  
+    <circle cx="16" cy="5.7" r="2.2" fill="url(#i16_orb)" stroke="#1E2430" stroke-width="1.5" />
+  
+    <circle cx="15.2" cy="4.9" r="0.7" fill="#FFFFFF" opacity="0.85" />
+  
+  
+    <rect x="4.0" y="15.2" width="3.2" height="6.2" rx="1.4" fill="url(#i16_ear)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <rect x="24.8" y="15.2" width="3.2" height="6.2" rx="1.4" fill="url(#i16_ear)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+  
+    <rect x="6.6" y="10.0" width="18.8" height="17.6" rx="3.4" fill="url(#i16_body)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+  
+    <path d="M 9.6 11.4 H 22.4 M 8.0 13.0 V 24.4" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.72" />
+  
+    <path d="M 8.8 26.2 H 23.2" stroke="#9CA3AF" stroke-width="1.2" stroke-linecap="round" opacity="0.55" />
+  
+  
+    <rect x="9.3" y="12.5" width="13.4" height="10.2" rx="2.0" fill="url(#i16_crt)" stroke="#1E2430" stroke-width="1.4" stroke-linejoin="round" />
+  
+  
+    <path d="M 10.6 14.0 H 15.6 L 11.4 17.6 V 14.6 Z" fill="#FFFFFF" opacity="0.11" />
+  
+  
+    <path d="M 11.7 17.4 Q 13.2 15.1 14.7 17.4 M 17.3 17.4 Q 18.8 15.1 20.3 17.4" fill="none" stroke="#22C55E" stroke-width="2.9" stroke-linecap="round" opacity="0.32" />
+  
+    <path d="M 11.7 17.4 Q 13.2 15.1 14.7 17.4 M 17.3 17.4 Q 18.8 15.1 20.3 17.4" fill="none" stroke="#4ADE80" stroke-width="1.7" stroke-linecap="round" />
+  
+    <path d="M 13.5 19.7 Q 16.0 21.5 18.5 19.7" fill="none" stroke="#4ADE80" stroke-width="1.5" stroke-linecap="round" />
+  
+  
+    <line x1="10.2" y1="25.0" x2="14.2" y2="25.0" stroke="#9CA3AF" stroke-width="1.3" stroke-linecap="round" />
+  
+    <circle cx="20.8" cy="25.0" r="1.1" fill="#4ADE80" stroke="#1E2430" stroke-width="0.9" />
+
+  </symbol>
+  <symbol id="ws-icon-sparkles" viewBox="0 0 32 32">
+    <path d="M 13.5 5.8 Q 15.2 14.8 23.8 16.5 Q 15.2 18.2 13.5 27.2 Q 11.8 18.2 3.8 16.5 Q 11.8 14.8 13.5 5.8 Z" fill="url(#i17_gold)" />
+  
+  
+    <path d="M 13.5 6.8 Q 12.1 14.8 4.8 16.5 L 13.5 16.5 Z" fill="url(#i17_gold_hi)" />
+  
+    <path d="M 13.5 26.2 Q 14.9 18.2 22.8 16.5 L 13.5 16.5 Z" fill="#D97706" opacity="0.55" />
+  
+    <path d="M 13.5 6.8 Q 14.9 14.8 22.8 16.5 L 13.5 16.5 Z" fill="#FDE047" opacity="0.35" />
+  
+    <path d="M 13.5 5.8 Q 15.2 14.8 23.8 16.5 Q 15.2 18.2 13.5 27.2 Q 11.8 18.2 3.8 16.5 Q 11.8 14.8 13.5 5.8 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <path d="M 13.5 14.2 L 15.0 16.5 L 13.5 18.8 L 12.0 16.5 Z" fill="#FFFFFF" opacity="0.72" />
+  
+  
+    <path d="M 23.6 3.9 Q 24.5 7.9 28.3 8.8 Q 24.5 9.7 23.6 13.7 Q 22.7 9.7 18.9 8.8 Q 22.7 7.9 23.6 3.9 Z" fill="url(#i17_blue)" />
+  
+    <path d="M 23.6 4.7 Q 22.8 7.9 19.7 8.8 L 23.6 8.8 Z" fill="#FFFFFF" opacity="0.55" />
+  
+    <path d="M 23.6 3.9 Q 24.5 7.9 28.3 8.8 Q 24.5 9.7 23.6 13.7 Q 22.7 9.7 18.9 8.8 Q 22.7 7.9 23.6 3.9 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+  
+    <path d="M 23.4 19.3 Q 24.2 22.8 27.6 23.6 Q 24.2 24.4 23.4 27.9 Q 22.6 24.4 19.2 23.6 Q 22.6 22.8 23.4 19.3 Z" fill="url(#i17_lav)" />
+  
+    <path d="M 23.4 20.1 Q 22.7 22.8 20.0 23.6 L 23.4 23.6 Z" fill="#FFFFFF" opacity="0.5" />
+  
+    <path d="M 23.4 19.3 Q 24.2 22.8 27.6 23.6 Q 24.2 24.4 23.4 27.9 Q 22.6 24.4 19.2 23.6 Q 22.6 22.8 23.4 19.3 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+
+  </symbol>
+  <symbol id="ws-icon-brain" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="27.8" rx="8.2" ry="1.1" fill="#1E2430" opacity="0.14" />
+  
+  
+    <path d="M 16.0 7.6 C 15.2 5.4 12.2 4.6 10.0 5.9 C 7.7 6.3 6.3 8.4 6.6 10.6 C 4.5 11.7 3.9 14.6 5.2 16.8 C 4.1 19.2 5.1 22.2 7.5 23.1 C 8.0 25.5 10.7 27.0 13.2 26.3 C 14.5 26.5 15.6 25.6 16.0 24.4 Z" fill="url(#i18_left)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+  
+    <path d="M 16.0 7.6 C 16.8 5.4 19.8 4.6 22.0 5.9 C 24.3 6.3 25.7 8.4 25.4 10.6 C 27.5 11.7 28.1 14.6 26.8 16.8 C 27.9 19.2 26.9 22.2 24.5 23.1 C 24.0 25.5 21.3 27.0 18.8 26.3 C 17.5 26.5 16.4 25.6 16.0 24.4 Z" fill="url(#i18_right)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+  
+    <path d="M 9.6 7.4 C 8.2 8.2 7.6 9.8 8.0 11.2 M 6.4 14.0 C 6.0 15.2 6.4 16.4 7.0 17.2" fill="none" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round" opacity="0.62" />
+  
+    <path d="M 18.5 7.2 C 20.1 6.7 21.8 7.2 22.7 8.4" fill="none" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round" opacity="0.55" />
+  
+  
+    <path d="M 16.0 11.5 H 12.6 L 10.4 9.5 M 16.0 16.2 H 10.6 L 9.0 18.2 M 16.0 20.8 H 12.8 L 11.2 22.8" fill="none" stroke="#1E2430" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <path d="M 16.0 11.5 H 19.4 L 21.6 9.5 M 16.0 16.2 H 21.4 L 23.0 18.2 M 16.0 20.8 H 19.2 L 20.8 22.8" fill="none" stroke="#1E2430" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+  
+  
+    <circle cx="10.4" cy="9.5" r="1.45" fill="#F5F2EA" stroke="#1E2430" stroke-width="1.15" />
+  
+    <circle cx="9.0" cy="18.2" r="1.45" fill="#FDE047" stroke="#1E2430" stroke-width="1.15" />
+  
+    <circle cx="11.2" cy="22.8" r="1.35" fill="#F5F2EA" stroke="#1E2430" stroke-width="1.15" />
+  
+    <circle cx="21.6" cy="9.5" r="1.45" fill="#FDE047" stroke="#1E2430" stroke-width="1.15" />
+  
+    <circle cx="23.0" cy="18.2" r="1.45" fill="#F5F2EA" stroke="#1E2430" stroke-width="1.15" />
+  
+    <circle cx="20.8" cy="22.8" r="1.35" fill="#F5F2EA" stroke="#1E2430" stroke-width="1.15" />
+
+  </symbol>
+  <symbol id="ws-icon-chart-bar" viewBox="0 0 32 32">
+    <rect x="4.8" y="5.6" width="24.0" height="22.6" rx="2.8" fill="#1E2430" opacity="0.14" />
+  
+  
+    <rect x="4.0" y="4.5" width="24.0" height="22.8" rx="2.8" fill="url(#i19_frame)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+  
+    <path d="M 6.4 5.9 H 25.6 M 5.4 6.9 V 24.9" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.85" />
+  
+    <path d="M 6.2 26.0 H 25.8" stroke="#C6BFB0" stroke-width="1.2" stroke-linecap="round" />
+  
+  
+    <line x1="6.8" y1="10.2" x2="25.2" y2="10.2" stroke="#C6BFB0" stroke-width="0.9" opacity="0.7" />
+  
+    <line x1="6.8" y1="14.6" x2="25.2" y2="14.6" stroke="#C6BFB0" stroke-width="0.9" opacity="0.7" />
+  
+    <line x1="6.8" y1="19.0" x2="25.2" y2="19.0" stroke="#C6BFB0" stroke-width="0.9" opacity="0.7" />
+  
+  
+    <rect x="7.5" y="16.2" width="4.4" height="7.3" rx="0.8" fill="url(#i19_blue)" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round" />
+  
+    <line x1="8.7" y1="17.3" x2="8.7" y2="22.2" stroke="#FFFFFF" stroke-width="0.9" stroke-linecap="round" opacity="0.55" />
+  
+    <rect x="13.8" y="12.0" width="4.4" height="11.5" rx="0.8" fill="url(#i19_green)" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round" />
+  
+    <line x1="15.0" y1="13.1" x2="15.0" y2="22.2" stroke="#FFFFFF" stroke-width="0.9" stroke-linecap="round" opacity="0.55" />
+  
+    <rect x="20.1" y="8.2" width="4.4" height="15.3" rx="0.8" fill="url(#i19_amber)" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round" />
+  
+    <line x1="21.3" y1="9.3" x2="21.3" y2="22.2" stroke="#FFFFFF" stroke-width="0.9" stroke-linecap="round" opacity="0.6" />
+  
+  
+    <line x1="6.4" y1="23.6" x2="25.6" y2="23.6" stroke="#1E2430" stroke-width="1.65" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="ws-icon-flask" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="28.3" rx="9.6" ry="1.1" fill="#1E2430" opacity="0.16" />
+  
+    <path d="M 12.8 6.8 V 12.4 L 6.0 24.2 C 5.1 25.8 6.2 27.4 8.0 27.4 H 24.0 C 25.8 27.4 26.9 25.8 26.0 24.2 L 19.2 12.4 V 6.8 Z" fill="url(#i20_glass)" />
+  
+    <g clip-path="url(#i20_clip)">
+    <path d="M 4.0 17.8 Q 10.0 16.4 16.0 17.8 T 28.0 17.8 V 28.5 H 4.0 Z" fill="url(#i20_liq)" />
+    <path d="M 5.0 17.8 Q 10.5 16.6 16.0 17.8 T 27.0 17.8" fill="none" stroke="#86EFAC" stroke-width="1.5" />
+    <rect x="4.0" y="25.5" width="24.0" height="2.4" fill="#15803D" opacity="0.4" />
+    
+    <circle cx="13.2" cy="23.4" r="1.55" fill="#BBF7D0" />
+    <circle cx="18.8" cy="21.2" r="1.25" fill="#86EFAC" />
+    <circle cx="16.5" cy="24.8" r="0.95" fill="#DCFCE7" />
+  </g>
+  
+  
+    <circle cx="15.2" cy="14.2" r="1.3" fill="#4ADE80" />
+  
+    <circle cx="17.2" cy="10.6" r="0.95" fill="#22C55E" />
+  
+  
+    <path d="M 12.4 14.5 L 8.2 22.8" fill="none" stroke="#FFFFFF" stroke-width="2.1" stroke-linecap="round" opacity="0.88" />
+  
+    <line x1="14.2" y1="8.2" x2="14.2" y2="11.5" stroke="#FFFFFF" stroke-width="1.3" stroke-linecap="round" opacity="0.8" />
+  
+  
+    <path d="M 12.8 6.8 V 12.4 L 6.0 24.2 C 5.1 25.8 6.2 27.4 8.0 27.4 H 24.0 C 25.8 27.4 26.9 25.8 26.0 24.2 L 19.2 12.4 V 6.8 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+  
+    <rect x="10.8" y="4.2" width="10.4" height="2.8" rx="1.4" fill="url(#i20_rim)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <line x1="12.5" y1="5.2" x2="16.4" y2="5.2" stroke="#FFFFFF" stroke-width="0.9" stroke-linecap="round" opacity="0.9" />
+
+  </symbol>
+  <symbol id="ws-icon-microscope" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="28.3" rx="10.4" ry="1.0" fill="#1E2430" opacity="0.16" />
+  
+  
+    <path d="M 17.4 9.6 C 24.0 10.2 27.0 14.5 26.2 19.6 C 25.5 23.2 23.0 25.0 19.6 25.2 H 15.6 C 19.2 23.8 21.6 21.4 22.0 18.4 C 22.3 15.6 20.4 13.6 16.6 13.0 Z" fill="url(#i21_arm)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <path d="M 20.6 11.8 C 23.6 13.2 25.0 16.2 24.4 19.2" fill="none" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round" opacity="0.85" />
+  
+  
+    <rect x="6.5" y="19.6" width="13.2" height="2.7" rx="1.0" fill="url(#i21_stage)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <line x1="8.2" y1="20.6" x2="17.8" y2="20.6" stroke="#FFFFFF" stroke-width="0.9" stroke-linecap="round" opacity="0.85" />
+  
+  
+    <g transform="translate(14.8, 11.2) rotate(28)">
+    
+    <rect x="-2.8" y="-7.4" width="5.6" height="2.8" rx="0.9" fill="url(#i21_brass)" stroke="#1E2430" stroke-width="1.4" stroke-linejoin="round" />
+    
+    <rect x="-3.2" y="-4.6" width="6.4" height="8.8" rx="1.2" fill="url(#i21_tube)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+    <line x1="-1.6" y1="-3.2" x2="-1.6" y2="2.8" stroke="#FFFFFF" stroke-width="1.3" stroke-linecap="round" opacity="0.78" />
+    
+    <path d="M -2.2 4.2 H 2.2 L 1.4 6.9 H -1.4 Z" fill="url(#i21_brass)" stroke="#1E2430" stroke-width="1.4" stroke-linejoin="round" />
+  </g>
+  
+  
+    <circle cx="23.2" cy="17.8" r="2.7" fill="url(#i21_arm)" stroke="#1E2430" stroke-width="1.5" />
+  
+    <circle cx="23.2" cy="17.8" r="1.0" fill="#F59E0B" />
+  
+  
+    <path d="M 5.6 27.8 L 6.6 24.6 C 6.9 24.0 7.5 23.8 8.3 23.8 H 23.7 C 24.5 23.8 25.1 24.0 25.4 24.6 L 26.4 27.8 Z" fill="url(#i21_base)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <line x1="8.4" y1="25.2" x2="23.6" y2="25.2" stroke="#DBEAFE" stroke-width="1.15" stroke-linecap="round" opacity="0.88" />
+
+  </symbol>
+  <symbol id="ws-icon-magnet" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="28.3" rx="8.0" ry="1.0" fill="#1E2430" opacity="0.16" />
+  
+  
+    <path d="M 10.8 6.6 Q 16.0 3.3 21.2 6.6" fill="none" stroke="#1E2430" stroke-width="2.5" stroke-linecap="round" />
+  
+    <path d="M 10.8 6.6 Q 16.0 3.3 21.2 6.6" fill="none" stroke="#FDE047" stroke-width="1.5" stroke-linecap="round" />
+  
+    <path d="M 12.8 9.0 Q 16.0 6.9 19.2 9.0" fill="none" stroke="#1E2430" stroke-width="2.3" stroke-linecap="round" />
+  
+    <path d="M 12.8 9.0 Q 16.0 6.9 19.2 9.0" fill="none" stroke="#FACC15" stroke-width="1.35" stroke-linecap="round" />
+  
+  
+    <path d="M 6.0 14.5 V 17.5 A 10.0 10.0 0 0 0 26.0 17.5 V 14.5 H 20.8 V 17.5 A 4.8 4.8 0 0 1 11.2 17.5 V 14.5 Z" fill="url(#i22_red)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+  
+    <path d="M 7.7 15.8 V 17.6 A 8.3 8.3 0 0 0 13.5 25.5" fill="none" stroke="#FFFFFF" stroke-width="1.3" stroke-linecap="round" opacity="0.5" />
+  
+    <path d="M 22.4 15.8 V 17.6 A 6.4 6.4 0 0 1 19.5 23.0" fill="none" stroke="#FFFFFF" stroke-width="1.0" stroke-linecap="round" opacity="0.35" />
+  
+  
+    <path d="M 6.0 10.6 C 6.0 9.9 6.5 9.5 7.2 9.5 H 10.0 C 10.7 9.5 11.2 9.9 11.2 10.6 V 14.5 H 6.0 Z" fill="url(#i22_silver)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <path d="M 20.8 10.6 C 20.8 9.9 21.3 9.5 22.0 9.5 H 24.8 C 25.5 9.5 26.0 9.9 26.0 10.6 V 14.5 H 20.8 Z" fill="url(#i22_silver)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+  
+    <line x1="7.5" y1="11.0" x2="7.5" y2="13.2" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round" opacity="0.85" />
+  
+    <line x1="22.3" y1="11.0" x2="22.3" y2="13.2" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round" opacity="0.85" />
+
+  </symbol>
+  <symbol id="ws-icon-satellite" viewBox="0 0 32 32">
+    <path d="M 22.8 21.8 A 3.4 3.4 0 0 1 20.2 24.4 M 25.8 23.0 A 6.2 6.2 0 0 1 21.4 27.4" fill="none" stroke="#1E2430" stroke-width="2.6" stroke-linecap="round" />
+  
+    <path d="M 22.8 21.8 A 3.4 3.4 0 0 1 20.2 24.4 M 25.8 23.0 A 6.2 6.2 0 0 1 21.4 27.4" fill="none" stroke="#2DD4BF" stroke-width="1.2" stroke-linecap="round" />
+  
+    <g transform="translate(15.2, 14.6) rotate(-38)">
+    <line x1="-5.2" y1="0" x2="5.2" y2="0" stroke="#1E2430" stroke-width="2.8" />
+    <line x1="-5.0" y1="0" x2="5.0" y2="0" stroke="#E4DFD3" stroke-width="1.2" />
+    <rect x="-12.2" y="-3.2" width="7.4" height="6.4" rx="0.9" fill="url(#i23_panel)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+    <path d="M -12 0 H -5 M -9.7 -3 V 3 M -7.3 -3 V 3" stroke="#93C5FD" stroke-width="0.9" opacity="0.85" />
+    <rect x="4.8" y="-3.2" width="7.4" height="6.4" rx="0.9" fill="url(#i23_panel)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+    <path d="M 5 0 H 12 M 7.3 -3 V 3 M 9.7 -3 V 3" stroke="#93C5FD" stroke-width="0.9" opacity="0.85" />
+    <line x1="0" y1="3.8" x2="0" y2="6.2" stroke="#1E2430" stroke-width="2.6" />
+    <line x1="0" y1="3.8" x2="0" y2="6.2" stroke="#E4DFD3" stroke-width="1.1" />
+    <path d="M -3.5 6.0 Q 0 9.0 3.5 6.0 Z" fill="url(#i23_body)" stroke="#1E2430" stroke-width="1.4" stroke-linejoin="round" />
+    <line x1="0" y1="7.4" x2="0" y2="9.6" stroke="#1E2430" stroke-width="2.2" stroke-linecap="round" />
+    <line x1="0" y1="7.4" x2="0" y2="9.6" stroke="#E4DFD3" stroke-width="0.9" stroke-linecap="round" />
+    <circle cx="0" cy="9.9" r="1.1" fill="#FACC15" stroke="#1E2430" stroke-width="0.9" />
+    <rect x="-3.8" y="-4.0" width="7.6" height="8.0" rx="1.4" fill="url(#i23_body)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+    <line x1="-2.4" y1="-2.6" x2="2.4" y2="-2.6" stroke="#FFFFFF" stroke-width="1.0" stroke-linecap="round" opacity="0.8" />
+    <rect x="-1.7" y="-1.5" width="3.4" height="3.2" rx="0.6" fill="url(#i23_gold)" stroke="#1E2430" stroke-width="1.0" />
+  </g>
+
+  </symbol>
+  <symbol id="ws-icon-folder" viewBox="0 0 32 32">
+    <ellipse cx="16.2" cy="27.6" rx="11.2" ry="1.4" fill="#1E2430" opacity="0.2" />
+  
+  
+    <path d="M 4.0 8.2 C 4.0 6.8 4.9 6.0 6.3 6.0 H 11.6 C 12.6 6.0 13.3 6.4 13.9 7.3 L 15.2 9.0 H 25.7 C 27.0 9.0 28.0 9.9 28.0 11.2 V 24.4 C 28.0 25.6 27.0 26.6 25.7 26.6 H 6.3 C 4.9 26.6 4.0 25.6 4.0 24.4 Z" fill="url(#i24_back)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+  
+    <line x1="6.4" y1="7.4" x2="11.8" y2="7.4" stroke="#DBEAFE" stroke-width="1.1" stroke-linecap="round" opacity="0.85" />
+  
+  
+    <line x1="6.4" y1="10.8" x2="25.6" y2="10.8" stroke="#F5F2EA" stroke-width="1.2" stroke-linecap="round" opacity="0.7" />
+  
+  
+    <path d="M 3.8 13.2 C 3.8 11.9 4.7 11.2 6.0 11.2 H 26.0 C 27.3 11.2 28.2 11.9 28.2 13.2 L 27.7 24.5 C 27.6 25.7 26.7 26.6 25.5 26.6 H 6.5 C 5.3 26.6 4.4 25.7 4.3 24.5 Z" fill="url(#i24_front)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+  
+    <line x1="5.8" y1="12.7" x2="26.2" y2="12.7" stroke="#FFFFFF" stroke-width="1.25" stroke-linecap="round" opacity="0.78" />
+  
+  
+    <line x1="6.8" y1="25.0" x2="25.2" y2="25.0" stroke="#1D4ED8" stroke-width="1.2" stroke-linecap="round" opacity="0.55" />
+
+  </symbol>
+  <symbol id="ws-icon-document" viewBox="0 0 32 32">
+    <path d="M 7.0 5.4 H 19.6 L 26.8 12.6 V 27.8 C 26.8 28.4 26.3 28.9 25.6 28.9 H 8.0 C 7.3 28.9 6.8 28.4 6.8 27.8 V 6.4 Z" fill="#1E2430" opacity="0.14" />
+  
+  
+    <path d="M 6.0 5.4 C 6.0 4.6 6.6 4.0 7.4 4.0 H 18.8 L 26.0 11.2 V 26.6 C 26.0 27.4 25.4 28.0 24.6 28.0 H 7.4 C 6.6 28.0 6.0 27.4 6.0 26.6 Z" fill="url(#i25_paper)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+  
+    <path d="M 7.5 5.4 H 17.5 M 7.4 6.0 V 26.4" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.85" />
+  
+  
+    <path d="M 19.4 11.8 H 25.2 V 13.6 Z" fill="#C6BFB0" opacity="0.7" />
+  
+  
+    <path d="M 18.8 4.0 V 9.8 C 18.8 10.6 19.4 11.2 20.2 11.2 H 26.0 Z" fill="url(#i25_fold)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+  
+    <line x1="9.6" y1="9.6" x2="15.8" y2="9.6" stroke="#3B82F6" stroke-width="2.1" stroke-linecap="round" />
+  
+    <line x1="9.6" y1="14.2" x2="22.4" y2="14.2" stroke="#2B3445" stroke-width="1.6" stroke-linecap="round" />
+  
+    <line x1="9.6" y1="17.7" x2="22.4" y2="17.7" stroke="#2B3445" stroke-width="1.6" stroke-linecap="round" opacity="0.82" />
+  
+    <line x1="9.6" y1="21.2" x2="22.4" y2="21.2" stroke="#2B3445" stroke-width="1.6" stroke-linecap="round" opacity="0.82" />
+  
+    <line x1="9.6" y1="24.5" x2="17.6" y2="24.5" stroke="#64748B" stroke-width="1.6" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="ws-icon-book" viewBox="0 0 32 32">
+    <ellipse cx="16.2" cy="27.2" rx="9.8" ry="1.2" fill="#1E2430" opacity="0.16" />
+  
+  
+    <path d="M 6.4 22.8 C 6.4 24.4 7.5 25.7 9.2 25.6 L 25.0 24.3 V 20.5 L 8.8 21.8 Z" fill="url(#i26_pages)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+  
+    <line x1="9.2" y1="23.6" x2="23.6" y2="22.4" stroke="#C6BFB0" stroke-width="1.0" stroke-linecap="round" />
+  
+  
+    <path d="M 18.6 23.0 L 18.6 28.4 L 20.4 26.8 L 22.2 28.4 L 22.2 22.7 Z" fill="url(#i26_ribbon)" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round" />
+  
+  
+    <path d="M 6.2 7.2 C 6.2 6.0 7.2 5.3 8.8 5.2 L 9.8 5.1 V 22.0 L 8.8 22.1 C 7.2 22.2 6.2 23.0 6.2 24.1 Z" fill="url(#i26_spine)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+  
+    <path d="M 9.0 5.2 L 24.2 4.0 C 25.1 3.9 25.6 4.5 25.6 5.4 V 19.6 C 25.6 20.4 25.0 21.0 24.2 21.1 L 9.0 22.3 Z" fill="url(#i26_cover)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+  
+    <path d="M 10.6 6.5 L 23.8 5.5" stroke="#86EFAC" stroke-width="1.1" stroke-linecap="round" opacity="0.75" />
+  
+  
+    <line x1="6.8" y1="9.6" x2="8.8" y2="9.4" stroke="#FACC15" stroke-width="1.5" stroke-linecap="round" />
+  
+    <line x1="6.8" y1="18.2" x2="8.8" y2="18.0" stroke="#FACC15" stroke-width="1.5" stroke-linecap="round" />
+  
+  
+    <path d="M 12.2 8.7 L 22.4 7.9 V 12.5 L 12.2 13.3 Z" fill="url(#i26_gold)" stroke="#1E2430" stroke-width="1.25" stroke-linejoin="round" />
+  
+    <line x1="13.8" y1="15.7" x2="20.8" y2="15.1" stroke="#FDE047" stroke-width="1.4" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="ws-icon-notebook" viewBox="0 0 32 32">
+    <rect x="6.4" y="8.2" width="20.6" height="20.4" rx="2.4" fill="#1E2430" opacity="0.14" />
+  
+  
+    <rect x="5.6" y="7.0" width="20.8" height="20.6" rx="2.4" fill="url(#i27_pad)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+  
+    <path d="M 7.8 8.3 H 24.2 M 7.0 9.0 V 25.0" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.65" />
+  
+    <path d="M 7.4 26.2 H 24.6" stroke="#D97706" stroke-width="1.4" stroke-linecap="round" opacity="0.7" />
+  
+  
+    <line x1="9.6" y1="10.8" x2="9.6" y2="25.6" stroke="#FB7185" stroke-width="1.0" opacity="0.65" />
+  
+  
+    <line x1="8.0" y1="13.8" x2="24.0" y2="13.8" stroke="#92400E" stroke-width="1.35" stroke-linecap="round" opacity="0.65" />
+  
+    <line x1="8.0" y1="17.2" x2="24.0" y2="17.2" stroke="#92400E" stroke-width="1.35" stroke-linecap="round" opacity="0.65" />
+  
+    <line x1="8.0" y1="20.6" x2="24.0" y2="20.6" stroke="#92400E" stroke-width="1.35" stroke-linecap="round" opacity="0.65" />
+  
+    <line x1="8.0" y1="24.0" x2="21.0" y2="24.0" stroke="#92400E" stroke-width="1.35" stroke-linecap="round" opacity="0.65" />
+  
+  
+    <circle cx="9.6" cy="9.6" r="1.25" fill="#1E2430" />
+  
+    <circle cx="13.9" cy="9.6" r="1.25" fill="#1E2430" />
+  
+    <circle cx="18.1" cy="9.6" r="1.25" fill="#1E2430" />
+  
+    <circle cx="22.4" cy="9.6" r="1.25" fill="#1E2430" />
+  
+  
+    <rect x="8.5" y="4.0" width="2.2" height="5.8" rx="1.1" fill="url(#i27_ring)" stroke="#1E2430" stroke-width="1.35" />
+  
+    <rect x="12.8" y="4.0" width="2.2" height="5.8" rx="1.1" fill="url(#i27_ring)" stroke="#1E2430" stroke-width="1.35" />
+  
+    <rect x="17.0" y="4.0" width="2.2" height="5.8" rx="1.1" fill="url(#i27_ring)" stroke="#1E2430" stroke-width="1.35" />
+  
+    <rect x="21.3" y="4.0" width="2.2" height="5.8" rx="1.1" fill="url(#i27_ring)" stroke="#1E2430" stroke-width="1.35" />
+
+  </symbol>
+  <symbol id="ws-icon-clipboard" viewBox="0 0 32 32">
+    <rect x="5.8" y="7.4" width="21.8" height="21.4" rx="2.6" fill="#1E2430" opacity="0.15" />
+  
+  
+    <rect x="5.0" y="6.4" width="22.0" height="21.6" rx="2.6" fill="url(#i28_board)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <path d="M 7.2 7.8 H 10.8 M 6.4 8.6 V 25.8" stroke="#FDE047" stroke-width="1.1" stroke-linecap="round" opacity="0.55" />
+  
+  
+    <rect x="7.8" y="9.2" width="16.4" height="16.4" rx="1.1" fill="url(#i28_paper)" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round" />
+  
+  
+    <path d="M 13.4 6.6 A 2.6 2.6 0 0 1 18.6 6.6" fill="url(#i28_clip)" stroke="#1E2430" stroke-width="1.5" stroke-linecap="round" />
+  
+    <rect x="11.0" y="6.2" width="10.0" height="4.2" rx="1.4" fill="url(#i28_clip)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <circle cx="16.0" cy="6.2" r="0.9" fill="#1E2430" />
+  
+    <line x1="12.6" y1="7.5" x2="19.4" y2="7.5" stroke="#FFFFFF" stroke-width="0.9" stroke-linecap="round" opacity="0.8" />
+  
+  
+    <path d="M 10.1 15.2 L 11.7 16.9 L 14.7 13.5" fill="none" stroke="#16A34A" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="16.7" y1="15.3" x2="21.9" y2="15.3" stroke="#2B3445" stroke-width="1.7" stroke-linecap="round" />
+  
+    <path d="M 10.1 20.8 L 11.7 22.5 L 14.7 19.1" fill="none" stroke="#16A34A" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="16.7" y1="20.9" x2="21.9" y2="20.9" stroke="#2B3445" stroke-width="1.7" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="ws-icon-archive" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="28.4" rx="10.2" ry="1.0" fill="#1E2430" opacity="0.16" />
+  
+  
+    <rect x="7.4" y="26.2" width="3.0" height="2.0" rx="0.6" fill="#2B3445" stroke="#1E2430" stroke-width="1.3" />
+  
+    <rect x="21.6" y="26.2" width="3.0" height="2.0" rx="0.6" fill="#2B3445" stroke="#1E2430" stroke-width="1.3" />
+  
+  
+    <rect x="5.4" y="4.2" width="21.2" height="22.8" rx="2.2" fill="url(#i29_body)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+  
+    <path d="M 7.4 5.6 H 24.6 M 6.8 6.4 V 25.0" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.8" />
+  
+  
+    <rect x="7.8" y="6.8" width="16.4" height="8.4" rx="1.2" fill="url(#i29_drawer)" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round" />
+  
+  
+    <rect x="12.2" y="8.4" width="7.6" height="2.7" rx="0.5" fill="#FFFFFF" stroke="#2B3445" stroke-width="1.0" />
+  
+    <line x1="13.8" y1="9.75" x2="18.2" y2="9.75" stroke="#3B82F6" stroke-width="1.0" stroke-linecap="round" />
+  
+  
+    <rect x="12.6" y="12.3" width="6.8" height="1.8" rx="0.9" fill="url(#i29_pull)" stroke="#1E2430" stroke-width="1.1" />
+  
+  
+    <rect x="7.8" y="16.8" width="16.4" height="8.4" rx="1.2" fill="url(#i29_drawer)" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round" />
+  
+  
+    <rect x="12.2" y="18.4" width="7.6" height="2.7" rx="0.5" fill="#FFFFFF" stroke="#2B3445" stroke-width="1.0" />
+  
+    <line x1="13.8" y1="19.75" x2="18.2" y2="19.75" stroke="#3B82F6" stroke-width="1.0" stroke-linecap="round" />
+  
+  
+    <rect x="12.6" y="22.3" width="6.8" height="1.8" rx="0.9" fill="url(#i29_pull)" stroke="#1E2430" stroke-width="1.1" />
+
+  </symbol>
+  <symbol id="ws-icon-floppy" viewBox="0 0 32 32">
+    <path d="M 6.8 5.6 H 24.4 L 28.2 9.4 V 26.8 C 28.2 27.8 27.4 28.6 26.4 28.6 H 7.0 C 6.0 28.6 5.2 27.8 5.2 26.8 V 7.2 Z" fill="#1E2430" opacity="0.14" />
+  
+  
+    <path d="M 6.2 4.5 H 23.6 L 27.5 8.4 V 25.8 C 27.5 26.8 26.7 27.5 25.8 27.5 H 6.2 C 5.3 27.5 4.5 26.8 4.5 25.8 V 6.2 C 4.5 5.3 5.3 4.5 6.2 4.5 Z" fill="url(#i30_shell)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+  
+    <line x1="6.0" y1="6.5" x2="6.0" y2="25.2" stroke="#93C5FD" stroke-width="1.1" stroke-linecap="round" opacity="0.65" />
+  
+  
+    <path d="M 9.0 4.5 H 22.0 V 12.2 C 22.0 13.0 21.4 13.5 20.6 13.5 H 10.4 C 9.6 13.5 9.0 13.0 9.0 12.2 Z" fill="#1D4ED8" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round" />
+  
+  
+    <path d="M 11.2 4.5 H 22.0 V 12.2 C 22.0 13.0 21.4 13.5 20.6 13.5 H 12.2 C 11.6 13.5 11.2 13.0 11.2 12.2 Z" fill="url(#i30_metal)" stroke="#1E2430" stroke-width="1.4" stroke-linejoin="round" />
+  
+  
+    <rect x="17.3" y="6.2" width="2.6" height="5.4" rx="0.6" fill="#1E2430" />
+  
+    <line x1="12.8" y1="6.2" x2="12.8" y2="11.8" stroke="#FFFFFF" stroke-width="1.0" stroke-linecap="round" opacity="0.8" />
+  
+  
+    <path d="M 8.4 17.4 C 8.4 16.5 9.1 15.8 10.0 15.8 H 22.0 C 22.9 15.8 23.6 16.5 23.6 17.4 V 27.5 H 8.4 Z" fill="url(#i30_label)" stroke="#1E2430" stroke-width="1.4" stroke-linejoin="round" />
+  
+  
+    <path d="M 8.4 17.4 C 8.4 16.5 9.1 15.8 10.0 15.8 H 22.0 C 22.9 15.8 23.6 16.5 23.6 17.4 V 18.8 H 8.4 Z" fill="url(#i30_stripe)" stroke="#1E2430" stroke-width="1.3" stroke-linejoin="round" />
+  
+  
+    <line x1="10.8" y1="21.6" x2="21.2" y2="21.6" stroke="#64748B" stroke-width="1.35" stroke-linecap="round" />
+  
+    <line x1="10.8" y1="24.5" x2="19.2" y2="24.5" stroke="#64748B" stroke-width="1.35" stroke-linecap="round" />
+  
+  
+    <rect x="5.9" y="24.3" width="1.3" height="1.5" rx="0.3" fill="#151C2C" />
+
+  </symbol>
+  <symbol id="ws-icon-search" viewBox="0 0 32 32">
+    <g transform="translate(20.0, 20.0) rotate(45)">
+    
+    <rect x="-1.2" y="-1.7" width="3.6" height="3.4" rx="0.6" fill="url(#i31_collar)" stroke="#1E2430" stroke-width="1.4" stroke-linejoin="round" />
+    
+    <rect x="2.0" y="-2.2" width="8.6" height="4.4" rx="2.1" fill="url(#i31_handle)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+    
+    <path d="M 7.8 -2.1 H 8.5 C 9.7 -2.1 10.6 -1.2 10.6 0 C 10.6 1.2 9.7 2.1 8.5 2.1 H 7.8 Z" fill="url(#i31_cap)" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round" />
+    <line x1="8.3" y1="-0.9" x2="9.3" y2="-0.9" stroke="#CBD5E1" stroke-width="0.8" stroke-linecap="round" opacity="0.7" />
+    
+    <line x1="3.4" y1="-0.9" x2="6.6" y2="-0.9" stroke="#FEF08A" stroke-width="1.0" stroke-linecap="round" opacity="0.85" />
+  </g>
+  
+  
+    <circle cx="13.8" cy="13.8" r="9.3" fill="url(#i31_ring)" stroke="#1E2430" stroke-width="1.5" />
+  
+  
+    <path d="M 6.8 11.4 A 7.6 7.6 0 0 1 13.8 6.2" fill="none" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round" opacity="0.85" />
+  
+  
+    <circle cx="13.8" cy="13.8" r="6.5" fill="url(#i31_lens)" stroke="#1E2430" stroke-width="1.4" />
+  
+  
+    <path d="M 9.6 12.6 A 4.4 4.4 0 0 1 14.3 9.4" fill="none" stroke="#FFFFFF" stroke-width="2.0" stroke-linecap="round" opacity="0.92" />
+  
+    <circle cx="16.7" cy="10.6" r="0.95" fill="#FFFFFF" opacity="0.88" />
+
+  </symbol>
+  <symbol id="ws-icon-palette" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="27.2" rx="9.5" ry="1.5" fill="#1E2430" opacity="0.14" />
+  
+    <path fill="url(#i32_wood)" fill-rule="evenodd" d="M 15.8 5.2 C 9.2 5.2 4.0 10.0 4.0 16.2 C 4.0 22.3 8.8 26.6 15.6 26.6 C 21.0 26.6 25.0 24.4 26.2 21.4 C 27.0 19.5 25.6 18.2 26.4 16.4 C 27.3 14.5 28.1 12.8 27.4 10.4 C 26.2 7.0 21.6 5.2 15.8 5.2 Z M 19.6 18.65 A 2.2 2.2 0 1 0 19.6 23.05 A 2.2 2.2 0 1 0 19.6 18.65 Z" />
+  
+    <path fill="none" stroke="#FFF9EE" stroke-width="1.2" stroke-linecap="round" opacity="0.7" d="M 6.0 15.2 C 6.1 10.4 10.3 6.9 15.8 6.8 C 19.4 6.7 22.6 7.8 24.6 9.6" />
+  
+    <path fill="none" stroke="#8C5923" stroke-width="1.2" stroke-linecap="round" opacity="0.45" d="M 10.2 24.7 C 13.6 25.6 18.6 25.4 22.4 23.7 C 24.2 22.8 25.1 21.5 25.3 20.1" />
+  
+    <path fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" d="M 15.8 5.2 C 9.2 5.2 4.0 10.0 4.0 16.2 C 4.0 22.3 8.8 26.6 15.6 26.6 C 21.0 26.6 25.0 24.4 26.2 21.4 C 27.0 19.5 25.6 18.2 26.4 16.4 C 27.3 14.5 28.1 12.8 27.4 10.4 C 26.2 7.0 21.6 5.2 15.8 5.2 Z" />
+  
+    <circle cx="19.6" cy="20.85" r="2.2" fill="none" stroke="#1E2430" stroke-width="1.45" />
+  
+    <g stroke="#1E2430" stroke-width="1.0">
+    <circle cx="9.6" cy="12.0" r="2.55" fill="url(#i32_coral)" />
+    <circle cx="15.8" cy="9.4" r="2.55" fill="url(#i32_gold)" />
+    <circle cx="22.1" cy="11.7" r="2.55" fill="url(#i32_emerald)" />
+    <circle cx="9.5" cy="18.9" r="2.55" fill="url(#i32_cobalt)" />
+  </g>
+  
+    <g fill="#FFFFFF" opacity="0.72">
+    <circle cx="8.8" cy="11.1" r="0.75" />
+    <circle cx="15.0" cy="8.5" r="0.75" />
+    <circle cx="21.3" cy="10.8" r="0.75" />
+    <circle cx="8.7" cy="18.0" r="0.75" />
+  </g>
+
+  </symbol>
+  <symbol id="ws-icon-brush" viewBox="0 0 32 32">
+    <g clip-path="url(#i33_bristle_clip)">
+    <rect x="3" y="15" width="15" height="14" fill="url(#i33_bristle)" />
+    
+    <path fill="url(#i33_paint)" d="M 9.2 16.8 C 10.7 17.4 11.4 19.0 12.8 19.6 C 14.0 20.1 15.3 20.3 16.5 21.5 L 15.0 28.5 L 3.5 28.5 L 6.0 18.0 Z" />
+    
+    <path fill="none" stroke="#BAE6FD" stroke-width="1.3" stroke-linecap="round" opacity="0.8" d="M 9.6 20.5 C 8.8 22.6 8.2 24.4 6.8 25.7" />
+  </g>
+  
+    <path fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" d="M 12.6 15.8 C 9.2 17.4 8.0 20.6 7.5 23.2 C 7.1 25.1 5.8 26.5 4.4 27.2 C 7.0 27.6 10.6 26.8 13.2 24.4 C 15.2 22.6 16.1 20.8 16.2 19.4 Z" />
+  
+  
+    <path fill="url(#i33_wood)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" d="M 15.9 12.5 C 18.8 9.6 22.8 6.2 26.2 4.6 C 27.2 4.1 27.9 4.8 27.4 5.8 C 25.8 9.2 22.4 13.2 19.5 16.1 Z" />
+  
+  
+    <path fill="none" stroke="#FFF9EE" stroke-width="1.0" stroke-linecap="round" opacity="0.68" d="M 18.2 11.7 C 20.6 9.3 23.2 7.1 25.4 5.9" />
+  
+  
+    <path fill="url(#i33_ferrule)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" d="M 15.9 12.5 L 19.5 16.1 L 16.2 19.4 L 12.6 15.8 Z" />
+  
+  
+    <line x1="14.3" y1="14.2" x2="17.8" y2="17.7" stroke="#1E2430" stroke-width="1.0" stroke-linecap="round" opacity="0.65" />
+
+  </symbol>
+  <symbol id="ws-icon-camera" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="26.8" rx="10.5" ry="1.3" fill="#1E2430" opacity="0.15" />
+  
+    <rect x="6.4" y="6.3" width="3.8" height="3.0" rx="1.0" fill="url(#i34_shutter)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <path fill="url(#i34_silver)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" d="M 11.8 9.2 L 12.8 6.6 C 13.0 6.2 13.4 6.0 13.9 6.0 L 18.1 6.0 C 18.6 6.0 19.0 6.2 19.2 6.6 L 20.2 9.2 Z" />
+  
+    <g clip-path="url(#i34_body_clip)">
+    <rect x="4" y="8.8" width="24" height="5.0" fill="url(#i34_silver)" />
+    <rect x="4" y="13.6" width="24" height="10.2" fill="url(#i34_leather)" />
+    <rect x="4" y="23.6" width="24" height="2.6" fill="url(#i34_silver)" />
+    <line x1="4" y1="13.6" x2="28" y2="13.6" stroke="#1E2430" stroke-width="1.15" />
+    <line x1="4" y1="23.6" x2="28" y2="23.6" stroke="#1E2430" stroke-width="1.05" />
+    <line x1="5.5" y1="9.7" x2="26.5" y2="9.7" stroke="#FFFFFF" stroke-width="1.05" stroke-linecap="round" opacity="0.78" />
+    <line x1="5.4" y1="14.8" x2="5.4" y2="22.4" stroke="#E2E8F0" stroke-width="1.1" stroke-linecap="round" opacity="0.55" />
+  </g>
+  
+    <rect x="4" y="8.8" width="24" height="17.2" rx="2.8" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <rect x="22.5" y="10.2" width="3.2" height="2.2" rx="0.5" fill="#151C2C" stroke="#1E2430" stroke-width="0.8" />
+  
+    <circle cx="23.4" cy="11.0" r="0.5" fill="#2DD4BF" />
+  
+    <circle cx="16" cy="18.2" r="6.1" fill="url(#i34_barrel)" stroke="#1E2430" stroke-width="1.5" />
+  
+    <circle cx="16" cy="18.2" r="4.4" fill="#334155" stroke="#1E2430" stroke-width="0.95" />
+  
+    <circle cx="16" cy="18.2" r="3.35" fill="url(#i34_lens)" />
+  
+    <path fill="none" stroke="#5EEAD4" stroke-width="1.5" stroke-linecap="round" d="M 13.7 16.9 A 2.65 2.65 0 0 1 17.2 15.7" />
+  
+    <circle cx="14.3" cy="16.4" r="0.95" fill="#FFFFFF" opacity="0.95" />
+  
+    <circle cx="17.6" cy="19.8" r="0.7" fill="#2DD4BF" opacity="0.92" />
+
+  </symbol>
+  <symbol id="ws-icon-video" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="27.8" rx="10.2" ry="1.2" fill="#1E2430" opacity="0.15" />
+  
+    <rect x="4.8" y="12.2" width="22.4" height="15.0" rx="2.0" fill="url(#i35_slate)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <line x1="6.4" y1="16.7" x2="25.6" y2="16.7" stroke="#F1F5F9" stroke-width="1.2" stroke-linecap="round" opacity="0.82" />
+  
+    <line x1="6.4" y1="25.8" x2="25.6" y2="25.8" stroke="#475569" stroke-width="1.0" stroke-linecap="round" opacity="0.55" />
+  
+    <g clip-path="url(#i35_low_clip)">
+    <rect x="4.8" y="12.2" width="22.4" height="3.4" fill="#2B3445" />
+    <path fill="url(#i35_stripe)" d="M 7.8 15.6 L 9.8 12.2 L 12.6 12.2 L 10.6 15.6 Z M 13.4 15.6 L 15.4 12.2 L 18.2 12.2 L 16.2 15.6 Z M 19.0 15.6 L 21.0 12.2 L 23.8 12.2 L 21.8 15.6 Z M 24.6 15.6 L 26.6 12.2 L 28.4 12.2 L 26.4 15.6 Z" />
+  </g>
+  
+    <rect x="4.8" y="12.2" width="22.4" height="3.4" fill="none" stroke="#1E2430" stroke-width="1.4" stroke-linejoin="round" />
+  
+    <g transform="rotate(-10 4.8 12.2)">
+    <g clip-path="url(#i35_top_clip)">
+      <rect x="4.8" y="8.6" width="22.2" height="3.5" fill="#2B3445" />
+      <path fill="url(#i35_stripe)" d="M 8.6 8.6 L 11.4 8.6 L 13.4 12.1 L 10.6 12.1 Z M 14.2 8.6 L 17.0 8.6 L 19.0 12.1 L 16.2 12.1 Z M 19.8 8.6 L 22.6 8.6 L 24.6 12.1 L 21.8 12.1 Z" />
+    </g>
+    <rect x="4.8" y="8.6" width="22.2" height="3.5" rx="1.0" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  </g>
+  
+    <circle cx="6.4" cy="12.6" r="1.05" fill="#F5F2EA" stroke="#1E2430" stroke-width="0.9" />
+  
+    <path fill="url(#i35_play)" stroke="#1E2430" stroke-width="1.4" stroke-linejoin="round" d="M 13.1 17.7 L 20.9 21.4 L 13.1 25.1 Z" />
+  
+    <path fill="none" stroke="#FECDD3" stroke-width="0.95" stroke-linecap="round" opacity="0.8" d="M 14.2 19.1 L 18.2 21.1" />
+
+  </symbol>
+  <symbol id="ws-icon-music" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="28.3" rx="8.8" ry="1.2" fill="#1E2430" opacity="0.15" />
+  
+  
+    <circle cx="16" cy="16" r="12" fill="url(#i36_disc)" stroke="#1E2430" stroke-width="1.5" />
+  
+  
+    <path fill="none" stroke="#FEF9C3" stroke-width="1.3" stroke-linecap="round" opacity="0.78" d="M 6.9 13.0 A 9.7 9.7 0 0 1 19.6 6.9" />
+  
+    <path fill="none" stroke="#B45309" stroke-width="1.2" stroke-linecap="round" opacity="0.4" d="M 10.6 24.4 A 9.7 9.7 0 0 0 25.1 18.8" />
+  
+  
+    <line x1="13.4" y1="20.1" x2="13.4" y2="10.8" stroke="#1E2430" stroke-width="2.1" stroke-linecap="round" />
+  
+    <line x1="21.9" y1="18.4" x2="21.9" y2="9.1" stroke="#1E2430" stroke-width="2.1" stroke-linecap="round" />
+  
+  
+    <path fill="url(#i36_coral)" stroke="#1E2430" stroke-width="1.45" stroke-linejoin="round" d="M 12.6 10.4 L 22.7 8.4 L 22.7 11.7 L 12.6 13.7 Z" />
+  
+    <line x1="14.0" y1="11.2" x2="21.3" y2="9.8" stroke="#FECDD3" stroke-width="0.9" stroke-linecap="round" opacity="0.75" />
+  
+  
+    <g transform="rotate(-18 11.1 20.8)">
+    <ellipse cx="11.1" cy="20.8" rx="3.1" ry="2.2" fill="url(#i36_slate)" stroke="#1E2430" stroke-width="1.35" />
+    <ellipse cx="10.4" cy="20.1" rx="1.2" ry="0.65" fill="#FB7185" opacity="0.85" />
+  </g>
+  
+    <g transform="rotate(-18 19.6 19.1)">
+    <ellipse cx="19.6" cy="19.1" rx="3.1" ry="2.2" fill="url(#i36_slate)" stroke="#1E2430" stroke-width="1.35" />
+    <ellipse cx="18.9" cy="18.4" rx="1.2" ry="0.65" fill="#FB7185" opacity="0.85" />
+  </g>
+
+  </symbol>
+  <symbol id="ws-icon-layers" viewBox="0 0 32 32">
+    <g stroke-linejoin="round" stroke-linecap="round">
+    <polygon points="4.5,20.5 16,25.5 16,27.7 4.5,22.7" fill="#16A34A" />
+    <polygon points="27.5,20.5 16,25.5 16,27.7 27.5,22.7" fill="#15803D" />
+    <polygon points="16,15.5 27.5,20.5 16,25.5 4.5,20.5" fill="url(#i37_emerald_top)" />
+    <polyline points="4.5,20.5 16,25.5 27.5,20.5" fill="none" stroke="#1E2430" stroke-width="1.0" opacity="0.65" />
+    <polygon points="16,15.5 27.5,20.5 27.5,22.7 16,27.7 4.5,22.7 4.5,20.5" fill="none" stroke="#1E2430" stroke-width="1.5" />
+  </g>
+  
+  
+    <g stroke-linejoin="round" stroke-linecap="round">
+    <polygon points="4.5,15.0 16,20.0 16,22.2 4.5,17.2" fill="#8B5CF6" />
+    <polygon points="27.5,15.0 16,20.0 16,22.2 27.5,17.2" fill="#6D28D9" />
+    <polygon points="16,10.0 27.5,15.0 16,20.0 4.5,15.0" fill="url(#i37_lavender_top)" />
+    <polyline points="4.5,15.0 16,20.0 27.5,15.0" fill="none" stroke="#1E2430" stroke-width="1.0" opacity="0.65" />
+    <polygon points="16,10.0 27.5,15.0 27.5,17.2 16,22.2 4.5,17.2 4.5,15.0" fill="none" stroke="#1E2430" stroke-width="1.5" />
+  </g>
+  
+  
+    <g stroke-linejoin="round" stroke-linecap="round">
+    <polygon points="4.5,9.5 16,14.5 16,16.7 4.5,11.7" fill="#2563EB" />
+    <polygon points="27.5,9.5 16,14.5 16,16.7 27.5,11.7" fill="#1D4ED8" />
+    <polygon points="16,4.5 27.5,9.5 16,14.5 4.5,9.5" fill="url(#i37_sky_top)" />
+    
+    <polyline points="7.0,9.5 16,5.6 25.0,9.5" fill="none" stroke="#FFFFFF" stroke-width="1.1" opacity="0.7" />
+    <polyline points="4.5,9.5 16,14.5 27.5,9.5" fill="none" stroke="#1E2430" stroke-width="1.0" opacity="0.65" />
+    <polygon points="16,4.5 27.5,9.5 27.5,11.7 16,16.7 4.5,11.7 4.5,9.5" fill="none" stroke="#1E2430" stroke-width="1.5" />
+  </g>
+
+  </symbol>
+  <symbol id="ws-icon-ruler" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="27.8" rx="10.8" ry="1.1" fill="#1E2430" opacity="0.14" />
+  
+  
+    <path fill="url(#i38_gold)" fill-rule="evenodd" d="M 5.2 4.8 L 27.2 26.8 L 5.2 26.8 Z M 10.6 15.0 L 17.0 21.4 L 10.6 21.4 Z" />
+  
+  
+    <line x1="6.4" y1="7.5" x2="6.4" y2="25.2" stroke="#FEF9C3" stroke-width="1.1" stroke-linecap="round" opacity="0.72" />
+  
+    <line x1="7.4" y1="8.2" x2="24.5" y2="25.3" stroke="#FEF9C3" stroke-width="1.1" stroke-linecap="round" opacity="0.62" />
+  
+  
+    <g stroke="#1E2430" stroke-width="1.25" stroke-linecap="round">
+    <line x1="5.2" y1="9.6" x2="7.2" y2="9.6" />
+    <line x1="5.2" y1="12.6" x2="8.2" y2="12.6" />
+    <line x1="5.2" y1="15.6" x2="7.2" y2="15.6" />
+    <line x1="5.2" y1="18.6" x2="8.2" y2="18.6" />
+    <line x1="5.2" y1="21.6" x2="7.2" y2="21.6" />
+    <line x1="5.2" y1="24.2" x2="8.0" y2="24.2" />
+    <line x1="9.6" y1="26.8" x2="9.6" y2="24.8" />
+    <line x1="12.6" y1="26.8" x2="12.6" y2="23.8" />
+    <line x1="15.6" y1="26.8" x2="15.6" y2="24.8" />
+    <line x1="18.6" y1="26.8" x2="18.6" y2="23.8" />
+    <line x1="21.6" y1="26.8" x2="21.6" y2="24.8" />
+  </g>
+  
+  
+    <polygon points="5.2,4.8 27.2,26.8 5.2,26.8" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <polygon points="10.6,15.0 17.0,21.4 10.6,21.4" fill="none" stroke="#1E2430" stroke-width="1.45" stroke-linejoin="round" />
+
+  </symbol>
+  <symbol id="ws-icon-wand" viewBox="0 0 32 32">
+    <circle cx="21.0" cy="10.8" r="7.5" fill="url(#i39_glow)" />
+  
+    <g transform="rotate(-45 16 16)">
+    <g clip-path="url(#i39_shaft_clip)">
+      <rect x="1.0" y="13.7" width="20.2" height="4.6" fill="url(#i39_shaft)" />
+      <rect x="1.0" y="13.7" width="4.8" height="4.6" fill="url(#i39_cream)" />
+      <rect x="16.2" y="13.7" width="5.0" height="4.6" fill="url(#i39_cream)" />
+      <line x1="5.8" y1="13.7" x2="5.8" y2="18.3" stroke="#1E2430" stroke-width="1.15" />
+      <line x1="16.2" y1="13.7" x2="16.2" y2="18.3" stroke="#1E2430" stroke-width="1.15" />
+      <rect x="2.0" y="14.3" width="18.2" height="1.25" rx="0.6" fill="#FFFFFF" opacity="0.85" />
+    </g>
+    <rect x="1.0" y="13.7" width="20.2" height="4.6" rx="2.0" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  </g>
+  
+    <polygon fill="url(#i39_star)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" points="21.0,4.1 22.73,8.41 27.37,8.73 23.81,11.71 24.94,16.22 21.0,13.75 17.06,16.22 18.19,11.71 14.63,8.73 19.27,8.41" />
+  
+    <polygon fill="#FEF9C3" opacity="0.72" points="21.0,5.8 22.0,8.7 20.1,9.9 18.1,9.0 19.9,8.7" />
+  
+    <path fill="#4ADE80" stroke="#1E2430" stroke-width="1.15" stroke-linejoin="round" d="M 9.6 5.9 Q 10.2 8.2 12.5 8.8 Q 10.2 9.4 9.6 11.7 Q 9.0 9.4 6.7 8.8 Q 9.0 8.2 9.6 5.9 Z" />
+  
+    <path fill="#4ADE80" stroke="#1E2430" stroke-width="1.15" stroke-linejoin="round" d="M 24.4 19.3 Q 24.9 21.3 26.9 21.8 Q 24.9 22.3 24.4 24.3 Q 23.9 22.3 21.9 21.8 Q 23.9 21.3 24.4 19.3 Z" />
+
+  </symbol>
+  <symbol id="ws-icon-chat" viewBox="0 0 32 32">
+    <ellipse cx="16.5" cy="27.4" rx="8.5" ry="1.2" fill="#1E2430" opacity="0.13" />
+  
+  
+    <path fill="url(#i40_bubble)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" d="M 10.2 5.2 L 21.8 5.2 C 25.4 5.2 28.0 7.8 28.0 11.4 L 28.0 16.0 C 28.0 19.6 25.4 22.2 21.8 22.2 L 12.6 22.2 L 6.7 26.9 C 6.2 27.3 5.6 26.9 5.8 26.3 L 7.1 21.4 C 5.1 20.3 4.0 18.4 4.0 16.0 L 4.0 11.4 C 4.0 7.8 6.6 5.2 10.2 5.2 Z" />
+  
+  
+    <rect x="7.8" y="6.8" width="16.4" height="2.3" rx="1.15" fill="#FFFFFF" opacity="0.78" />
+  
+  
+    <path fill="none" stroke="#2563EB" stroke-width="1.2" stroke-linecap="round" opacity="0.32" d="M 13.4 20.7 L 21.8 20.7 C 24.4 20.7 26.4 18.9 26.4 16.2" />
+  
+  
+    <g fill="url(#i40_dot)" stroke="#1E2430" stroke-width="0.95">
+    <circle cx="10.8" cy="14.0" r="2.05" />
+    <circle cx="16.0" cy="14.0" r="2.05" />
+    <circle cx="21.2" cy="14.0" r="2.05" />
+  </g>
+  
+    <g fill="#BAE6FD" opacity="0.85">
+    <circle cx="10.1" cy="13.2" r="0.55" />
+    <circle cx="15.3" cy="13.2" r="0.55" />
+    <circle cx="20.5" cy="13.2" r="0.55" />
+  </g>
+
+  </symbol>
+  <symbol id="ws-icon-mail" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="26.2" rx="10.8" ry="1.2" fill="#1E2430" opacity="0.14" />
+  
+  
+    <g clip-path="url(#i41_env_clip)">
+    <rect x="4" y="7" width="24" height="18" fill="url(#i41_paper)" />
+    
+    <polygon points="4,25 12.6,16.5 19.4,16.5 28,25" fill="#EBE6DA" />
+    <rect x="4" y="23.0" width="24" height="2.2" fill="#C6BFB0" opacity="0.72" />
+    <line x1="4.6" y1="24.4" x2="12.8" y2="16.6" stroke="#9CA3AF" stroke-width="1.15" stroke-linecap="round" />
+    <line x1="27.4" y1="24.4" x2="19.2" y2="16.6" stroke="#9CA3AF" stroke-width="1.15" stroke-linecap="round" />
+    
+    <polygon points="4,8.6 16,18.8 28,8.6 28,7 4,7" fill="#C6BFB0" opacity="0.55" />
+    
+    <polygon points="4,7.2 16,17.3 28,7.2" fill="url(#i41_flap)" stroke="#1E2430" stroke-width="1.4" stroke-linejoin="round" />
+    
+    <line x1="5.8" y1="8.1" x2="26.2" y2="8.1" stroke="#FFFFFF" stroke-width="1.0" stroke-linecap="round" opacity="0.8" />
+  </g>
+  
+  
+    <rect x="4" y="7" width="24" height="18" rx="2.4" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+  
+    <circle cx="16" cy="17.3" r="2.95" fill="url(#i41_seal)" stroke="#1E2430" stroke-width="1.3" />
+  
+    <circle cx="16" cy="17.3" r="1.65" fill="none" stroke="#FECDD3" stroke-width="0.75" opacity="0.75" />
+  
+    <circle cx="15.1" cy="16.3" r="0.65" fill="#FFFFFF" opacity="0.82" />
+
+  </symbol>
+  <symbol id="ws-icon-bell" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="28.1" rx="8.0" ry="1.1" fill="#1E2430" opacity="0.14" />
+  
+    <circle cx="16" cy="6.1" r="1.95" fill="url(#i42_gold)" stroke="#1E2430" stroke-width="1.5" />
+  
+    <circle cx="16" cy="24.6" r="2.8" fill="url(#i42_clapper)" stroke="#1E2430" stroke-width="1.5" />
+  
+    <circle cx="15.0" cy="25.3" r="0.7" fill="#FBBF24" opacity="0.78" />
+  
+    <path fill="url(#i42_gold)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" d="M 16 7.5 C 11.4 7.5 8.6 10.6 8.4 15.2 C 8.2 18.6 7.0 20.6 5.4 22.0 C 4.8 22.5 4.8 23.4 5.3 23.9 C 5.7 24.3 6.3 24.4 7.0 24.4 L 25.0 24.4 C 25.7 24.4 26.3 24.3 26.7 23.9 C 27.2 23.4 27.2 22.5 26.6 22.0 C 25.0 20.6 23.8 18.6 23.6 15.2 C 23.4 10.6 20.6 7.5 16 7.5 Z" />
+  
+    <path fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" opacity="0.72" d="M 10.4 16.8 C 10.6 12.8 12.0 10.1 14.4 9.3" />
+  
+    <path fill="none" stroke="#B45309" stroke-width="1.4" stroke-linecap="round" opacity="0.45" d="M 21.4 11.6 C 22.1 14.0 22.3 17.6 23.8 21.1" />
+  
+    <line x1="7.4" y1="22.7" x2="24.6" y2="22.7" stroke="#FEF9C3" stroke-width="1.05" stroke-linecap="round" opacity="0.72" />
+
+  </symbol>
+  <symbol id="ws-icon-users" viewBox="0 0 32 32">
+    <ellipse cx="12.2" cy="27.4" rx="7.6" ry="1.1" fill="#1E2430" opacity="0.14" />
+  
+  
+    <path fill="url(#i43_teal_body)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" d="M 14.4 22.6 C 14.4 17.6 17.2 15.0 21.0 15.0 C 24.8 15.0 27.6 17.6 27.6 22.6 C 27.6 23.6 26.8 24.3 25.8 24.3 L 16.2 24.3 C 15.2 24.3 14.4 23.6 14.4 22.6 Z" />
+  
+    <path fill="none" stroke="#99F6E4" stroke-width="1.1" stroke-linecap="round" opacity="0.65" d="M 19.6 16.5 C 21.6 16.2 23.8 16.8 25.0 18.4" />
+  
+    <circle cx="21.0" cy="10.0" r="3.6" fill="url(#i43_teal)" stroke="#1E2430" stroke-width="1.5" />
+  
+    <circle cx="19.7" cy="8.8" r="0.95" fill="#FFFFFF" opacity="0.62" />
+  
+  
+    <path fill="url(#i43_blue_body)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" d="M 4.4 24.8 C 4.4 18.8 7.6 16.0 12.2 16.0 C 16.8 16.0 20.0 18.8 20.0 24.8 C 20.0 25.9 19.1 26.8 18.0 26.8 L 6.4 26.8 C 5.3 26.8 4.4 25.9 4.4 24.8 Z" />
+  
+    <path fill="none" stroke="#BAE6FD" stroke-width="1.25" stroke-linecap="round" opacity="0.72" d="M 6.5 21.6 C 7.0 19.0 8.8 17.6 11.4 17.4" />
+  
+    <line x1="6.4" y1="25.3" x2="18.0" y2="25.3" stroke="#1D4ED8" stroke-width="1.1" stroke-linecap="round" opacity="0.45" />
+  
+    <circle cx="12.2" cy="10.8" r="4.3" fill="url(#i43_blue)" stroke="#1E2430" stroke-width="1.5" />
+  
+    <path fill="none" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round" opacity="0.65" d="M 9.8 9.6 A 2.8 2.8 0 0 1 12.2 7.8" />
+
+  </symbol>
+  <symbol id="ws-icon-megaphone" viewBox="0 0 32 32">
+    <path fill="url(#i44_handle)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" d="M 8.0 17.6 L 11.7 18.4 L 13.3 25.0 C 13.5 25.9 12.9 26.8 12.0 27.0 L 10.4 27.2 C 9.5 27.3 8.7 26.7 8.5 25.8 L 7.0 18.5 Z" />
+  
+    <line x1="8.7" y1="19.6" x2="9.9" y2="25.2" stroke="#94A3B8" stroke-width="0.95" stroke-linecap="round" opacity="0.55" />
+  
+    <path fill="url(#i44_coral)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" d="M 5.4 13.4 L 7.6 13.0 L 8.6 18.8 L 6.4 19.2 C 5.1 19.4 4.2 18.4 4.1 17.1 L 4.0 15.6 C 3.9 14.5 4.5 13.6 5.4 13.4 Z" />
+  
+    <g clip-path="url(#i44_horn_clip)">
+    <rect x="6" y="5" width="17" height="18" fill="url(#i44_cream)" />
+    <polygon points="15.2,7.6 19.5,5.5 22.0,22.4 17.3,21.2" fill="url(#i44_coral)" />
+    <line x1="15.2" y1="7.6" x2="17.3" y2="21.2" stroke="#1E2430" stroke-width="1.2" />
+    <line x1="8.8" y1="13.4" x2="17.6" y2="8.4" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" opacity="0.72" />
+  </g>
+  
+    <path fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" d="M 7.4 13.0 L 19.0 6.2 L 21.4 21.8 L 8.4 18.8 Z" />
+  
+    <ellipse cx="20.2" cy="14.0" rx="1.95" ry="7.9" transform="rotate(-9 20.2 14.0)" fill="url(#i44_mouth)" stroke="#1E2430" stroke-width="1.5" />
+  
+    <g fill="none" stroke-linecap="round">
+    <path d="M 23.6 10.6 A 4.8 4.8 0 0 1 24.4 16.8" stroke="#1E2430" stroke-width="3.2" />
+    <path d="M 23.6 10.6 A 4.8 4.8 0 0 1 24.4 16.8" stroke="#FACC15" stroke-width="1.6" />
+    <path d="M 25.8 8.3 A 7.8 7.8 0 0 1 27.0 18.6" stroke="#1E2430" stroke-width="3.2" />
+    <path d="M 25.8 8.3 A 7.8 7.8 0 0 1 27.0 18.6" stroke="#FACC15" stroke-width="1.6" />
+  </g>
+
+  </symbol>
+  <symbol id="ws-icon-calendar" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="27.8" rx="10.4" ry="1.15" fill="#1E2430" opacity="0.14" />
+  
+  
+    <g clip-path="url(#i45_card_clip)">
+    <rect x="4.5" y="7.5" width="23" height="19.5" fill="url(#i45_cream)" />
+    <rect x="4.5" y="25.0" width="23" height="2.2" fill="#C6BFB0" opacity="0.72" />
+    <rect x="4.5" y="7.5" width="23" height="5.8" fill="url(#i45_header)" />
+    <line x1="6.2" y1="8.7" x2="25.8" y2="8.7" stroke="#FECDD3" stroke-width="1.0" stroke-linecap="round" opacity="0.65" />
+    <line x1="4.5" y1="13.3" x2="27.5" y2="13.3" stroke="#1E2430" stroke-width="1.4" />
+  </g>
+  
+  
+    <rect x="4.5" y="7.5" width="23" height="19.5" rx="2.6" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+  
+    <rect x="9.3" y="4.5" width="3.0" height="5.4" rx="1.5" fill="url(#i45_silver)" stroke="#1E2430" stroke-width="1.45" />
+  
+    <rect x="19.7" y="4.5" width="3.0" height="5.4" rx="1.5" fill="url(#i45_silver)" stroke="#1E2430" stroke-width="1.45" />
+  
+  
+    <g stroke="#2B3445" stroke-width="0.95" stroke-linejoin="round">
+    <rect x="7.4" y="15.4" width="4.3" height="3.3" rx="0.8" fill="#C6BFB0" />
+    <rect x="13.85" y="15.4" width="4.3" height="3.3" rx="0.8" fill="url(#i45_blue)" stroke="#1E2430" stroke-width="1.1" />
+    <rect x="20.3" y="15.4" width="4.3" height="3.3" rx="0.8" fill="#C6BFB0" />
+    <rect x="7.4" y="20.1" width="4.3" height="3.3" rx="0.8" fill="#C6BFB0" />
+    <rect x="13.85" y="20.1" width="4.3" height="3.3" rx="0.8" fill="#C6BFB0" />
+    <rect x="20.3" y="20.1" width="4.3" height="3.3" rx="0.8" fill="#C6BFB0" />
+  </g>
+
+  </symbol>
+  <symbol id="ws-icon-clock" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="28.3" rx="8.8" ry="1.15" fill="#1E2430" opacity="0.15" />
+  
+  
+    <circle cx="16" cy="16" r="12" fill="url(#i46_bezel)" stroke="#1E2430" stroke-width="1.5" />
+  
+  
+    <circle cx="16" cy="16" r="9.2" fill="url(#i46_dial)" stroke="#1E2430" stroke-width="1.15" />
+  
+  
+    <path fill="none" stroke="#C6BFB0" stroke-width="1.0" stroke-linecap="round" opacity="0.65" d="M 8.0 14.5 A 8.2 8.2 0 0 1 19.6 8.7" />
+  
+  
+    <g stroke="#1E2430" stroke-width="1.5" stroke-linecap="round">
+    <line x1="16" y1="8.1" x2="16" y2="9.7" />
+    <line x1="23.9" y1="16" x2="22.3" y2="16" />
+    <line x1="16" y1="23.9" x2="16" y2="22.3" />
+    <line x1="8.1" y1="16" x2="9.7" y2="16" />
+  </g>
+  
+  
+    <g fill="#6B7280">
+    <circle cx="19.7" cy="9.6" r="0.65" />
+    <circle cx="22.4" cy="12.3" r="0.65" />
+    <circle cx="22.4" cy="19.7" r="0.65" />
+    <circle cx="19.7" cy="22.4" r="0.65" />
+    <circle cx="12.3" cy="22.4" r="0.65" />
+    <circle cx="9.6" cy="19.7" r="0.65" />
+    <circle cx="9.6" cy="12.3" r="0.65" />
+    <circle cx="12.3" cy="9.6" r="0.65" />
+  </g>
+  
+  
+    <line x1="16" y1="16" x2="11.9" y2="13.5" stroke="#1E2430" stroke-width="2.1" stroke-linecap="round" />
+  
+    <line x1="16" y1="16" x2="21.4" y2="12.8" stroke="#1E2430" stroke-width="1.65" stroke-linecap="round" />
+  
+  
+    <circle cx="16" cy="16" r="1.8" fill="url(#i46_pin)" stroke="#1E2430" stroke-width="1.0" />
+  
+    <circle cx="15.4" cy="15.4" r="0.45" fill="#FFFFFF" opacity="0.85" />
+
+  </symbol>
+  <symbol id="ws-icon-inbox" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="27.8" rx="11.0" ry="1.15" fill="#1E2430" opacity="0.15" />
+  
+    <polygon points="6.6,14.2 25.4,14.2 27.8,19.4 4.2,19.4" fill="url(#i47_platinum)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <polygon points="8.0,15.5 24.0,15.5 25.8,19.8 6.2,19.8" fill="url(#i47_well)" />
+  
+    <polygon points="8.6,16.2 23.4,16.2 24.4,19.9 7.6,19.9" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.0" stroke-linejoin="round" />
+  
+    <polygon points="7.8,17.9 24.2,17.9 25.2,21.8 6.8,21.8" fill="#FAF8F3" stroke="#1E2430" stroke-width="1.0" stroke-linejoin="round" />
+  
+    <g clip-path="url(#i47_front_clip)">
+    <rect x="4.2" y="19.4" width="23.6" height="7.8" fill="url(#i47_blue)" />
+    <rect x="4.2" y="19.4" width="23.6" height="1.7" fill="url(#i47_platinum)" />
+    <line x1="4.2" y1="21.1" x2="11.8" y2="21.1" stroke="#1E2430" stroke-width="0.9" opacity="0.5" />
+    <line x1="20.2" y1="21.1" x2="27.8" y2="21.1" stroke="#1E2430" stroke-width="0.9" opacity="0.5" />
+    <line x1="6.4" y1="25.8" x2="25.6" y2="25.8" stroke="#1D4ED8" stroke-width="1.1" stroke-linecap="round" opacity="0.55" />
+  </g>
+  
+    <path fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" d="M 4.2 19.4 L 11.4 19.4 C 12.0 21.8 13.7 23.0 16.0 23.0 C 18.3 23.0 20.0 21.8 20.6 19.4 L 27.8 19.4 L 27.8 25.0 C 27.8 26.2 26.8 27.2 25.6 27.2 L 6.4 27.2 C 5.2 27.2 4.2 26.2 4.2 25.0 Z" />
+  
+    <path fill="url(#i47_arrow)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" d="M 13.5 4.4 L 18.5 4.4 L 18.5 10.6 L 21.8 10.6 L 16.0 16.8 L 10.2 10.6 L 13.5 10.6 Z" />
+  
+    <line x1="15.0" y1="5.8" x2="15.0" y2="11.4" stroke="#DCFCE7" stroke-width="1.15" stroke-linecap="round" opacity="0.8" />
+
+  </symbol>
+  <symbol id="ws-icon-briefcase" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="27.6" rx="10.6" ry="1.15" fill="#1E2430" opacity="0.18" />
+  
+    <path d="M11.2 9.6 V7.1 C11.2 5.5 12.4 4.5 14 4.5 H18 C19.6 4.5 20.8 5.5 20.8 7.1 V9.6 H18.4 V7.3 C18.4 6.9 18.1 6.7 17.6 6.7 H14.4 C13.9 6.7 13.6 6.9 13.6 7.3 V9.6 Z" fill="url(#i48_handle)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  
+    <rect x="4" y="9" width="24" height="17.6" rx="2.6" fill="url(#i48_body)" />
+  
+    <path d="M5.4 25.2 H26.2 C26.8 25.2 27.2 24.8 27.2 24.2 V11.2" fill="none" stroke="#1E2430" stroke-opacity="0.24" stroke-width="1.6" stroke-linecap="round" />
+  
+    <rect x="9.4" y="9.6" width="2.8" height="16.2" fill="#7C2D12" fill-opacity="0.28" />
+  
+    <rect x="19.8" y="9.6" width="2.8" height="16.2" fill="#7C2D12" fill-opacity="0.28" />
+  
+    <rect x="4.5" y="17" width="23" height="1.8" fill="#1E2430" fill-opacity="0.22" />
+  
+    <path d="M4 11.6 C4 10.2 5.2 9 6.6 9 H25.4 C26.8 9 28 10.2 28 11.6 V15 C28 16.2 27.1 17 26 17 H6 C4.9 17 4 16.2 4 15 Z" fill="url(#i48_flap)" />
+  
+    <path d="M6.4 10.3 H25.2" fill="none" stroke="#FEF08A" stroke-opacity="0.65" stroke-width="1.2" stroke-linecap="round" />
+  
+    <path d="M13.5 5.5 H18.5" fill="none" stroke="#FDE047" stroke-opacity="0.55" stroke-width="0.9" stroke-linecap="round" />
+  
+    <path d="M4.2 15 C4.2 16.1 5 17 6.1 17 H25.9 C27 17 27.8 16.1 27.8 15" fill="none" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round" stroke-linecap="round" />
+  
+    <rect x="4" y="9" width="24" height="17.6" rx="2.6" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  
+    <g stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round">
+    <rect x="8.8" y="14.4" width="4" height="5" rx="1" fill="url(#i48_brass)" />
+    <rect x="19.2" y="14.4" width="4" height="5" rx="1" fill="url(#i48_brass)" />
+  </g>
+  
+    <line x1="10" y1="15.8" x2="11.6" y2="15.8" stroke="#FFFFFF" stroke-opacity="0.85" stroke-width="1" stroke-linecap="round" />
+  
+    <line x1="20.4" y1="15.8" x2="22" y2="15.8" stroke="#FFFFFF" stroke-opacity="0.85" stroke-width="1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="ws-icon-building" viewBox="0 0 32 32">
+    <ellipse cx="16.2" cy="28" rx="11.2" ry="1.1" fill="#1E2430" opacity="0.16" />
+  
+    <g fill="url(#i49_plat)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round">
+    <rect x="11.2" y="3.9" width="4.6" height="2.6" rx="0.6" />
+    <rect x="8.7" y="6.3" width="9.6" height="3" rx="0.7" />
+  </g>
+  
+    <rect x="16.4" y="6.7" width="1.5" height="2.4" fill="#9CA3AF" fill-opacity="0.45" />
+  
+    <path d="M20.8 13 H25.7 C26.3 13 26.7 13.4 26.7 14 V27.4 H20.8 Z" fill="url(#i49_slate)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" />
+  
+    <path d="M6.2 10.1 C6.2 9.5 6.6 9.1 7.2 9.1 H19.8 C20.4 9.1 20.8 9.5 20.8 10.1 V27.4 H6.2 Z" fill="url(#i49_plat)" />
+  
+    <path d="M7.5 26.4 V10.3 H19.3" fill="none" stroke="#FFFFFF" stroke-opacity="0.75" stroke-width="1.1" stroke-linecap="round" />
+  
+    <rect x="18.8" y="9.9" width="1.6" height="17" fill="#9CA3AF" fill-opacity="0.35" />
+  
+    <g stroke="#1E2430" stroke-width="1" stroke-linejoin="round">
+    <rect x="8.3" y="11.5" width="2.8" height="2.6" rx="0.4" fill="url(#i49_blue)" />
+    <rect x="12.1" y="11.5" width="2.8" height="2.6" rx="0.4" fill="url(#i49_amber)" />
+    <rect x="15.9" y="11.5" width="2.8" height="2.6" rx="0.4" fill="url(#i49_blue)" />
+    <rect x="8.3" y="15.4" width="2.8" height="2.6" rx="0.4" fill="url(#i49_amber)" />
+    <rect x="12.1" y="15.4" width="2.8" height="2.6" rx="0.4" fill="url(#i49_blue)" />
+    <rect x="15.9" y="15.4" width="2.8" height="2.6" rx="0.4" fill="url(#i49_blue)" />
+    <rect x="8.3" y="19.3" width="2.8" height="2.6" rx="0.4" fill="url(#i49_blue)" />
+    <rect x="12.1" y="19.3" width="2.8" height="2.6" rx="0.4" fill="url(#i49_blue)" />
+    <rect x="15.9" y="19.3" width="2.8" height="2.6" rx="0.4" fill="url(#i49_amber)" />
+    <rect x="22.5" y="15.4" width="2.4" height="2.6" rx="0.4" fill="url(#i49_blue)" />
+    <rect x="22.5" y="19.3" width="2.4" height="2.6" rx="0.4" fill="url(#i49_amber)" />
+    <rect x="22.5" y="23.2" width="2.4" height="2.4" rx="0.4" fill="url(#i49_blue)" />
+  </g>
+  
+    <rect x="11.3" y="23.3" width="4.4" height="4.1" rx="0.4" fill="#2B3445" stroke="#1E2430" stroke-width="1.1" />
+  
+    <rect x="12.1" y="24.1" width="1.2" height="2.5" fill="#60A5FA" fill-opacity="0.8" />
+  
+    <path d="M6.2 10.1 C6.2 9.5 6.6 9.1 7.2 9.1 H19.8 C20.4 9.1 20.8 9.5 20.8 10.1 V27.4 H6.2 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  
+    <line x1="4.4" y1="27.4" x2="27.8" y2="27.4" stroke="#1E2430" stroke-width="1.5" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="ws-icon-cart" viewBox="0 0 32 32">
+    <ellipse cx="17.9" cy="27.8" rx="8.6" ry="1.1" fill="#1E2430" opacity="0.18" />
+  
+    <path d="M12.6 20.6 V23.6 M23.2 20.6 V23.6" fill="none" stroke="#1E2430" stroke-width="2.4" stroke-linecap="round" />
+  
+    <path d="M12.6 20.6 V23.4 M23.2 20.6 V23.4" fill="none" stroke="#E4DFD3" stroke-width="0.9" stroke-linecap="round" />
+  
+    <path d="M6.8 7.5 H8.9 L11.1 20.6 H25.2" fill="none" stroke="#1E2430" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" />
+  
+    <path d="M6.8 7.5 H8.9 L11.1 20.6 H25.2" fill="none" stroke="url(#i50_metal)" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round" />
+  
+    <path d="M9.3 9.7 H27.2 C27.8 9.7 28.1 10.2 27.9 10.8 L25.6 17.9 C25.4 18.4 25 18.7 24.4 18.7 H10.8 Z" fill="url(#i50_basket)" />
+  
+    <path d="M11.3 17.7 H24.5 L26.5 11.4" fill="none" stroke="#2563EB" stroke-opacity="0.45" stroke-width="1.3" stroke-linecap="round" />
+  
+    <g stroke="#EFF6FF" stroke-opacity="0.88" stroke-width="1.25" stroke-linecap="round">
+    <line x1="10.4" y1="14.2" x2="26.1" y2="14.2" />
+    <line x1="14.5" y1="10.4" x2="15.3" y2="18" />
+    <line x1="19.2" y1="10.4" x2="19.2" y2="18" />
+    <line x1="23.8" y1="10.4" x2="22.8" y2="18" />
+  </g>
+  
+    <path d="M10.2 10.8 H26.4" fill="none" stroke="#FFFFFF" stroke-opacity="0.85" stroke-width="1.15" stroke-linecap="round" />
+  
+    <path d="M9.3 9.7 H27.2 C27.8 9.7 28.1 10.2 27.9 10.8 L25.6 17.9 C25.4 18.4 25 18.7 24.4 18.7 H10.8 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  
+    <rect x="3.8" y="6.1" width="4.6" height="2.8" rx="1.4" fill="url(#i50_grip)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  
+    <line x1="5" y1="7" x2="7.2" y2="7" stroke="#FFFFFF" stroke-opacity="0.7" stroke-width="0.75" stroke-linecap="round" />
+  
+    <g stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round">
+    <circle cx="12.6" cy="24.5" r="2.7" fill="#475569" />
+    <circle cx="23.2" cy="24.5" r="2.7" fill="#475569" />
+  </g>
+  
+    <circle cx="12.6" cy="24.5" r="1.55" fill="url(#i50_hub)" />
+  
+    <circle cx="23.2" cy="24.5" r="1.55" fill="url(#i50_hub)" />
+  
+    <circle cx="12.6" cy="24.5" r="0.5" fill="#1E2430" />
+  
+    <circle cx="23.2" cy="24.5" r="0.5" fill="#1E2430" />
+
+  </symbol>
+  <symbol id="ws-icon-coin" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="28" rx="8.4" ry="1.1" fill="#1E2430" opacity="0.18" />
+  
+    <circle cx="16" cy="15.8" r="11.4" fill="url(#i51_rim)" />
+  
+    <circle cx="16" cy="15.8" r="8.4" fill="url(#i51_face)" stroke="#92400E" stroke-opacity="0.55" stroke-width="1" />
+  
+    <path d="M8 13.8 A8.2 8.2 0 0 1 18.8 7.9" fill="none" stroke="#FFFFFF" stroke-opacity="0.58" stroke-width="1.2" stroke-linecap="round" />
+  
+    <path d="M10.5 22 A8.4 8.4 0 0 0 22.3 10.5" fill="none" stroke="#FEF9C3" stroke-opacity="0.65" stroke-width="1" stroke-linecap="round" />
+  
+    <g clip-path="url(#i51_clip)">
+    <polygon points="4,11.8 13,2.8 18.2,2.8 4,17" fill="#FFFFFF" fill-opacity="0.34" />
+    <polygon points="19.6,2.8 22,2.8 4,20.8 4,18.4" fill="#FFFFFF" fill-opacity="0.18" />
+  </g>
+  
+    <path d="M16.7 10.1 L18.7 14.3 L22.9 16.3 L18.7 18.3 L16.7 22.5 L14.7 18.3 L10.5 16.3 L14.7 14.3 Z" fill="#92400E" fill-opacity="0.55" />
+  
+    <path d="M16 9.6 L18 13.8 L22.2 15.8 L18 17.8 L16 22 L14 17.8 L9.8 15.8 L14 13.8 Z" fill="url(#i51_mark)" stroke="#1E2430" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round" />
+  
+    <path d="M16 11.2 L14.8 14.6 L11.4 15.8 L16 15.8 Z" fill="#FFFFFF" fill-opacity="0.65" />
+  
+    <circle cx="16" cy="15.8" r="11.4" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="ws-icon-mobile" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="28.3" rx="6.6" ry="1" fill="#1E2430" opacity="0.18" />
+  
+    <rect x="8.2" y="3.6" width="15.6" height="24.2" rx="3" fill="url(#i52_chassis)" />
+  
+    <rect x="9.5" y="4.8" width="13" height="21.8" rx="2" fill="#1E2430" />
+  
+    <rect x="14.2" y="5.4" width="3.6" height="0.9" rx="0.45" fill="#9CA3AF" />
+  
+    <rect x="10.4" y="6.6" width="11.2" height="17.6" rx="1" fill="url(#i52_screen)" />
+  
+    <g clip-path="url(#i52_scr_clip)">
+    <polygon points="10.4,6.6 18.8,6.6 10.4,17" fill="#FFFFFF" fill-opacity="0.28" />
+    <rect x="11.8" y="8.8" width="3.8" height="3.8" rx="0.9" fill="#FDE047" stroke="#1E2430" stroke-opacity="0.35" stroke-width="0.6" />
+    <rect x="16.4" y="8.8" width="3.8" height="3.8" rx="0.9" fill="#FB7185" stroke="#1E2430" stroke-opacity="0.35" stroke-width="0.6" />
+    <rect x="11.8" y="14" width="8.4" height="3.2" rx="0.9" fill="#F5F2EA" fill-opacity="0.88" />
+    <line x1="13" y1="15.6" x2="18.8" y2="15.6" stroke="#3B82F6" stroke-width="1.1" stroke-linecap="round" />
+  </g>
+  
+    <rect x="13.4" y="22.5" width="5.2" height="1.1" rx="0.55" fill="#F5F2EA" />
+  
+    <rect x="14.6" y="25.1" width="2.8" height="0.8" rx="0.4" fill="#9CA3AF" fill-opacity="0.5" />
+  
+    <rect x="8.2" y="3.6" width="15.6" height="24.2" rx="3" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="ws-icon-laptop" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="26.8" rx="11.6" ry="1.2" fill="#1E2430" opacity="0.18" />
+  
+    <rect x="5.2" y="5.4" width="21.6" height="14.4" rx="2" fill="url(#i53_lid)" />
+  
+    <path d="M6.8 6.8 H25.2 M6.5 7 V18.6" fill="none" stroke="#FFFFFF" stroke-opacity="0.88" stroke-width="1.15" stroke-linecap="round" />
+  
+    <rect x="8.2" y="8.2" width="15.6" height="9" rx="0.9" fill="url(#i53_screen)" stroke="#1E2430" stroke-width="0.8" />
+  
+    <rect x="8.2" y="8.2" width="15.6" height="9" rx="0.9" fill="url(#i53_glow)" />
+  
+    <polygon points="8.6,8.6 15.6,8.6 8.6,15.2" fill="#FFFFFF" fill-opacity="0.11" />
+  
+    <path d="M10.4 11.2 L12.8 12.8 L10.4 14.4 M14.4 14.4 H18.8" fill="none" stroke="#22C55E" stroke-opacity="0.45" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" />
+  
+    <path d="M10.4 11.2 L12.8 12.8 L10.4 14.4 M14.4 14.4 H18.8" fill="none" stroke="#4ADE80" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  
+    <line x1="10.4" y1="9.6" x2="15.4" y2="9.6" stroke="#22C55E" stroke-opacity="0.75" stroke-width="1.05" stroke-linecap="round" />
+  
+    <rect x="5.2" y="5.4" width="21.6" height="14.4" rx="2" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  
+    <path d="M5.2 19.8 H26.8 L28.4 23.2 H3.6 Z" fill="url(#i53_deck)" />
+  
+    <line x1="8" y1="21.5" x2="24" y2="21.5" stroke="#2B3445" stroke-opacity="0.4" stroke-width="1.2" stroke-linecap="round" />
+  
+    <path d="M3.6 23.2 H28.4 V24.4 C28.4 25.2 27.7 25.8 26.8 25.8 H5.2 C4.3 25.8 3.6 25.2 3.6 24.4 Z" fill="url(#i53_lip)" />
+  
+    <rect x="13.4" y="23.2" width="5.2" height="1.2" rx="0.5" fill="#2B3445" />
+  
+    <line x1="4.2" y1="23.2" x2="27.8" y2="23.2" stroke="#1E2430" stroke-opacity="0.4" stroke-width="0.9" />
+  
+    <path d="M5.2 19.8 H26.8 L28.4 23.2 V24.4 C28.4 25.2 27.7 25.8 26.8 25.8 H5.2 C4.3 25.8 3.6 25.2 3.6 24.4 V23.2 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="ws-icon-gamepad" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="24.5" rx="10.2" ry="1.2" fill="#1E2430" opacity="0.16" />
+  
+    <path d="M6.4 11.4 C6.4 9.8 7.8 9 9.8 9 H12.6 V11.4 Z" fill="url(#i54_bumper)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  
+    <path d="M19.4 9 H22.2 C24.2 9 25.6 9.8 25.6 11.4 H19.4 Z" fill="url(#i54_bumper)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  
+    <path d="M10.2 10.6 H21.8 C25.2 10.6 28 13.3 28 16.8 C28 20.4 25.3 23.2 22 23.2 C20.2 23.2 18.8 22.2 17.8 21.1 H14.2 C13.2 22.2 11.8 23.2 10 23.2 C6.7 23.2 4 20.4 4 16.8 C4 13.3 6.8 10.6 10.2 10.6 Z" fill="url(#i54_body)" />
+  
+    <path d="M5.6 16.4 C5.6 13.8 7.6 11.9 10.2 11.9 H21.6" fill="none" stroke="#FFFFFF" stroke-opacity="0.75" stroke-width="1.2" stroke-linecap="round" />
+  
+    <path d="M26.8 16.6 C26.8 19.6 24.6 22 21.9 22 C20.4 22 19.2 21.2 18.3 20.2" fill="none" stroke="#9CA3AF" stroke-opacity="0.55" stroke-width="1.2" stroke-linecap="round" />
+  
+    <circle cx="21.9" cy="16.8" r="4.2" fill="#C6BFB0" fill-opacity="0.5" />
+  
+    <path d="M9.1 13.6 H11.3 V15.7 H13.4 V17.9 H11.3 V20 H9.1 V17.9 H7 V15.7 H9.1 Z" fill="#2B3445" stroke="#1E2430" stroke-width="1.15" stroke-linejoin="round" />
+  
+    <circle cx="10.2" cy="16.8" r="0.75" fill="#151C2C" />
+  
+    <line x1="14.6" y1="18.6" x2="15.7" y2="17.5" stroke="#2B3445" stroke-width="1.35" stroke-linecap="round" />
+  
+    <line x1="16.8" y1="18.6" x2="17.9" y2="17.5" stroke="#2B3445" stroke-width="1.35" stroke-linecap="round" />
+  
+    <circle cx="23.6" cy="15.3" r="1.95" fill="url(#i54_coral)" stroke="#1E2430" stroke-width="1.15" />
+  
+    <circle cx="20.2" cy="18.3" r="1.95" fill="url(#i54_blue)" stroke="#1E2430" stroke-width="1.15" />
+  
+    <circle cx="23" cy="14.7" r="0.55" fill="#FFFFFF" fill-opacity="0.75" />
+  
+    <circle cx="19.6" cy="17.7" r="0.55" fill="#FFFFFF" fill-opacity="0.75" />
+  
+    <path d="M10.2 10.6 H21.8 C25.2 10.6 28 13.3 28 16.8 C28 20.4 25.3 23.2 22 23.2 C20.2 23.2 18.8 22.2 17.8 21.1 H14.2 C13.2 22.2 11.8 23.2 10 23.2 C6.7 23.2 4 20.4 4 16.8 C4 13.3 6.8 10.6 10.2 10.6 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="ws-icon-map" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="27.8" rx="10.8" ry="1.1" fill="#1E2430" opacity="0.18" />
+  
+    <polygon points="4.2,11.6 12,9.8 12,25 4.2,26.8" fill="url(#i55_p1)" />
+  
+    <polygon points="12,9.8 20,11.6 20,26.8 12,25" fill="url(#i55_p2)" />
+  
+    <polygon points="20,11.6 27.8,9.8 27.8,25 20,26.8" fill="url(#i55_p1)" />
+  
+    <g clip-path="url(#i55_clip)">
+    <path d="M4 13.4 C7.5 12.9 9.5 15 12 14.3 V21.4 C9.5 22 6.8 19.5 4 20.4 Z" fill="url(#i55_mint)" />
+    <path d="M12 14.3 C15 13.7 17.5 16.4 20 15.7 V23.4 C17 22.6 14.8 20.4 12 21.4 Z" fill="url(#i55_mint_sh)" />
+    <path d="M20 15.7 C22.8 14.9 25.5 12.5 28 13.7 V21.2 C25.2 22.2 22.5 24.2 20 23.4 Z" fill="url(#i55_mint)" />
+    <path d="M6.4 22.8 C8.4 19.6 9.4 17.2 12 17.8 C14.8 18.4 16.5 21.6 20.4 17.8 C22.2 16.2 23.8 15.6 25.4 15.2" fill="none" stroke="#F5F2EA" stroke-width="3.2" stroke-linecap="round" />
+    <path d="M6.4 22.8 C8.4 19.6 9.4 17.2 12 17.8 C14.8 18.4 16.5 21.6 20.4 17.8 C22.2 16.2 23.8 15.6 25.4 15.2" fill="none" stroke="#2563EB" stroke-width="1.9" stroke-linecap="round" />
+    <path d="M6.4 22.8 C8.4 19.6 9.4 17.2 12 17.8 C14.8 18.4 16.5 21.6 20.4 17.8 C22.2 16.2 23.8 15.6 25.4 15.2" fill="none" stroke="#60A5FA" stroke-width="0.7" stroke-linecap="round" />
+    <line x1="12.6" y1="10.4" x2="12.6" y2="24.8" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="0.9" />
+  </g>
+  
+    <line x1="12" y1="9.8" x2="12" y2="25" stroke="#1E2430" stroke-width="1.2" stroke-linecap="round" />
+  
+    <line x1="20" y1="11.6" x2="20" y2="26.8" stroke="#1E2430" stroke-width="1.2" stroke-linecap="round" />
+  
+    <polygon points="4.2,11.6 12,9.8 20,11.6 27.8,9.8 27.8,25 20,26.8 12,25 4.2,26.8" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  
+    <ellipse cx="20.4" cy="17.6" rx="2.2" ry="0.9" fill="#1E2430" fill-opacity="0.28" />
+  
+    <path d="M20.4 4.2 C17.6 4.2 15.4 6.4 15.4 9.2 C15.4 12.7 20.4 17.3 20.4 17.3 C20.4 17.3 25.4 12.7 25.4 9.2 C25.4 6.4 23.2 4.2 20.4 4.2 Z" fill="url(#i55_pin)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  
+    <path d="M17.2 8.4 C17.4 7 18.4 6 19.8 5.8" fill="none" stroke="#FFFFFF" stroke-opacity="0.75" stroke-width="1.1" stroke-linecap="round" />
+  
+    <circle cx="20.4" cy="9.2" r="1.9" fill="#F5F2EA" stroke="#1E2430" stroke-width="1.15" />
+
+  </symbol>
+  <symbol id="ws-icon-home" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="27.9" rx="9.8" ry="1.1" fill="#1E2430" opacity="0.18" />
+  
+    <rect x="20.4" y="6.6" width="3.6" height="6.8" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.4" stroke-linejoin="round" />
+  
+    <rect x="19.8" y="5.6" width="4.8" height="1.8" rx="0.5" fill="url(#i56_roof)" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round" />
+  
+    <path d="M6.8 14.8 H25.2 V26.3 C25.2 26.8 24.8 27.2 24.3 27.2 H7.7 C7.2 27.2 6.8 26.8 6.8 26.3 Z" fill="url(#i56_wall)" />
+  
+    <rect x="7" y="15" width="18" height="2" fill="#1E2430" fill-opacity="0.16" />
+  
+    <rect x="23.2" y="15.3" width="1.8" height="11.4" fill="#9CA3AF" fill-opacity="0.35" />
+  
+    <path d="M9.4 19 C9.4 18.4 9.8 18 10.4 18 H14.2 C14.8 18 15.2 18.4 15.2 19 V27.2 H9.4 Z" fill="url(#i56_wood)" stroke="#1E2430" stroke-width="1.25" stroke-linejoin="round" />
+  
+    <circle cx="13.7" cy="23" r="0.8" fill="#FDE047" stroke="#1E2430" stroke-width="0.6" />
+  
+    <rect x="17.4" y="18.2" width="5.4" height="5.2" rx="0.7" fill="url(#i56_win)" stroke="#1E2430" stroke-width="1.2" stroke-linejoin="round" />
+  
+    <line x1="20.1" y1="18.4" x2="20.1" y2="23.2" stroke="#F5F2EA" stroke-width="1.1" />
+  
+    <line x1="17.6" y1="20.8" x2="22.6" y2="20.8" stroke="#F5F2EA" stroke-width="1.1" />
+  
+    <rect x="16.7" y="23.2" width="6.8" height="1.3" rx="0.5" fill="#F5F2EA" stroke="#1E2430" stroke-width="1" />
+  
+    <path d="M6.8 15 H25.2 V26.3 C25.2 26.8 24.8 27.2 24.3 27.2 H7.7 C7.2 27.2 6.8 26.8 6.8 26.3 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  
+    <path d="M4 15.4 L15.4 5.3 C15.8 5 16.2 5 16.6 5.3 L28 15.4 L26.6 16.6 H5.4 Z" fill="url(#i56_roof)" />
+  
+    <path d="M6 15 L16 6.3 L26 15" fill="none" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <path d="M16 5.2 L28 15.4 L26.6 16.6 H16 Z" fill="#1E2430" fill-opacity="0.12" />
+  
+    <path d="M4 15.4 L15.4 5.3 C15.8 5 16.2 5 16.6 5.3 L28 15.4 L26.6 16.6 H5.4 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="ws-icon-star" viewBox="0 0 32 32">
+    <polygon points="16,4.4 19.2,12.2 27.6,12.8 21.1,18.3 23.2,26.5 16,22 8.8,26.5 10.9,18.3 4.4,12.8 12.8,12.2" fill="url(#i57_gold)" />
+
+  
+  
+    <polygon points="16,16.6 16,4.4 12.8,12.2 4.4,12.8" fill="url(#i57_hi)" />
+  
+    <polygon points="16,16.6 4.4,12.8 10.9,18.3" fill="#FEF9C3" fill-opacity="0.45" />
+
+  
+  
+    <polygon points="16,16.6 27.6,12.8 21.1,18.3 23.2,26.5 16,22" fill="url(#i57_sh)" />
+  
+    <polygon points="16,16.6 16,22 8.8,26.5" fill="#D97706" fill-opacity="0.55" />
+
+  
+  
+    <g stroke="#FFFFFF" stroke-opacity="0.5" stroke-width="0.9" stroke-linecap="round">
+    <line x1="16" y1="6.4" x2="16" y2="16.4" />
+    <line x1="6.6" y1="13.5" x2="15.8" y2="16.5" />
+  </g>
+  
+    <line x1="16" y1="16.6" x2="22.1" y2="25" stroke="#92400E" stroke-opacity="0.35" stroke-width="0.9" stroke-linecap="round" />
+
+  
+  
+    <path d="M13.5 12.6 L15.6 7.4" fill="none" stroke="#FFFFFF" stroke-opacity="0.75" stroke-width="1.2" stroke-linecap="round" />
+
+  
+  
+    <polygon points="16,4.4 19.2,12.2 27.6,12.8 21.1,18.3 23.2,26.5 16,22 8.8,26.5 10.9,18.3 4.4,12.8 12.8,12.2" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="ws-icon-heart" viewBox="0 0 32 32">
+    <path d="M16 26.8 C11.4 23.3 4.2 18.2 4.2 12.2 C4.2 8.1 7.2 5.2 10.9 5.2 C13.3 5.2 15.1 6.6 16 8.5 C16.9 6.6 18.7 5.2 21.1 5.2 C24.8 5.2 27.8 8.1 27.8 12.2 C27.8 18.2 20.6 23.3 16 26.8 Z" fill="url(#i58_body)" />
+
+  
+  
+    <g clip-path="url(#i58_clip)">
+    <path d="M27.4 10.5 C27.4 17 20.2 22.3 15.6 25.8 L16.8 27.6 C22.5 23.8 29 18.4 29 11.4 Z" fill="#991B1B" fill-opacity="0.45" />
+    <path d="M19.8 6.8 C22.5 6.8 25.2 8.5 25.8 11.4" fill="none" stroke="#FDA4AF" stroke-opacity="0.4" stroke-width="1.3" stroke-linecap="round" />
+  </g>
+
+  
+  
+    <path d="M7.3 11.6 C7.3 9.1 9.1 7.5 11.2 7.5 C12 7.5 12.4 8.2 11.8 8.7 C10.4 9.5 9.5 10.8 9.2 12.3 C9 13.1 7.3 12.7 7.3 11.6 Z" fill="#FFFFFF" fill-opacity="0.86" />
+  
+    <circle cx="8.6" cy="14.5" r="0.95" fill="#FFFFFF" fill-opacity="0.65" />
+
+  
+  
+    <path d="M16 26.8 C11.4 23.3 4.2 18.2 4.2 12.2 C4.2 8.1 7.2 5.2 10.9 5.2 C13.3 5.2 15.1 6.6 16 8.5 C16.9 6.6 18.7 5.2 21.1 5.2 C24.8 5.2 27.8 8.1 27.8 12.2 C27.8 18.2 20.6 23.3 16 26.8 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="ws-icon-bolt" viewBox="0 0 32 32">
+    <polygon points="18.8,3.8 7.2,17.2 15,17.2 12.4,28.2 24.8,13.8 16.8,13.8" fill="url(#i59_bolt)" />
+  
+    <polygon points="24.8,13.8 12.4,28.2 16.5,19.4 21.4,15.2" fill="url(#i59_sh)" fill-opacity="0.72" />
+  
+    <polygon points="17.8,5.9 9.2,16.1 11.4,16.1 17.4,8.6" fill="#FFFFFF" fill-opacity="0.88" />
+  
+    <line x1="15.8" y1="18.2" x2="14.2" y2="24.5" stroke="#FEF9C3" stroke-opacity="0.65" stroke-width="1" stroke-linecap="round" />
+  
+    <polygon points="18.8,3.8 7.2,17.2 15,17.2 12.4,28.2 24.8,13.8 16.8,13.8" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="ws-icon-flame" viewBox="0 0 32 32">
+    <path d="M16.8 3.8 C19.8 7.4 25.2 12.2 25.2 18.8 C25.2 24.1 21.1 28 16 28 C10.9 28 6.8 24.1 6.8 18.8 C6.8 15.4 8.4 12.6 10.2 10.6 C10.1 12.7 11.1 14 12.2 14.3 C11.4 10.4 13.8 6.4 16.8 3.8 Z" fill="url(#i60_outer)" />
+
+  
+  
+    <path d="M16.4 6.2 C14.6 8.6 13.5 11.6 13.8 14.6" fill="none" stroke="#FDE047" stroke-opacity="0.55" stroke-width="1.2" stroke-linecap="round" />
+  
+    <path d="M23.8 17.8 C23.8 22.8 20.3 26.6 15.8 26.6" fill="none" stroke="#991B1B" stroke-opacity="0.35" stroke-width="1.4" stroke-linecap="round" />
+
+  
+  
+    <path d="M16.2 13 C18.4 15.8 20.8 18.4 20.8 21.6 C20.8 24.6 18.6 26.8 16 26.8 C13.4 26.8 11.2 24.6 11.2 21.6 C11.2 18.8 13.4 15.8 16.2 13 Z" fill="url(#i60_inner)" />
+
+  
+  
+    <path d="M16 18.8 C17.3 20.6 18.2 21.9 18.2 23.4 C18.2 24.8 17.2 25.8 16 25.8 C14.8 25.8 13.8 24.8 13.8 23.4 C13.8 21.9 14.7 20.6 16 18.8 Z" fill="#FEF9C3" fill-opacity="0.92" />
+
+  
+  
+    <path d="M16.8 3.8 C19.8 7.4 25.2 12.2 25.2 18.8 C25.2 24.1 21.1 28 16 28 C10.9 28 6.8 24.1 6.8 18.8 C6.8 15.4 8.4 12.6 10.2 10.6 C10.1 12.7 11.1 14 12.2 14.3 C11.4 10.4 13.8 6.4 16.8 3.8 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="ws-icon-leaf" viewBox="0 0 32 32">
+    <path d="M5.2 26.6 C6.3 24.1 8 22.1 10.1 20.6 L11.4 22 C9.5 23.4 8 25.1 7.1 27.1 C6.6 27.7 5.5 27.4 5.2 26.6 Z" fill="#16A34A" stroke="#1E2430" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round" />
+
+  
+  
+  
+    <path d="M9.6 22.2 C6.4 16.4 9.4 7.2 26.6 5.2 C25.2 21.8 16.2 25.4 9.6 22.2 Z" fill="url(#i61_bot)" />
+
+  
+  
+    <path d="M9.6 22.2 C6.4 16.4 9.4 7.2 26.6 5.2 C19.2 10.8 13.8 16.4 9.6 22.2 Z" fill="url(#i61_top)" />
+
+  
+  
+    <path d="M10.4 16.2 C10.8 11.4 14.4 8.4 21.2 7.2" fill="none" stroke="#FFFFFF" stroke-opacity="0.48" stroke-width="1.3" stroke-linecap="round" />
+
+  
+  
+    <path d="M10 21.8 C13.8 16.6 18.6 11.8 23.8 7.6" fill="none" stroke="#F5F2EA" stroke-width="1.45" stroke-linecap="round" />
+  
+    <path d="M14.4 16.4 L13.8 12.2" fill="none" stroke="#DCFCE7" stroke-opacity="0.85" stroke-width="1.05" stroke-linecap="round" />
+  
+    <path d="M17.8 13 L21.4 13.6" fill="none" stroke="#DCFCE7" stroke-opacity="0.8" stroke-width="1.05" stroke-linecap="round" />
+
+  
+  
+    <path d="M9.6 22.2 C6.4 16.4 9.4 7.2 26.6 5.2 C25.2 21.8 16.2 25.4 9.6 22.2 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="ws-icon-coffee" viewBox="0 0 32 32">
+    <ellipse cx="14.5" cy="27.8" rx="8.6" ry="1.1" fill="#1E2430" opacity="0.18" />
+  
+    <g fill="none" stroke-linecap="round">
+    <path d="M10.8 9.6 C9.6 8 12 6.8 10.8 4.8" stroke="#1E2430" stroke-width="2.5" />
+    <path d="M10.8 9.6 C9.6 8 12 6.8 10.8 4.8" stroke="#E4DFD3" stroke-width="1.05" />
+    <path d="M16 9.2 C14.8 7.4 17.2 6.2 16 4.2" stroke="#1E2430" stroke-width="2.5" />
+    <path d="M16 9.2 C14.8 7.4 17.2 6.2 16 4.2" stroke="#E4DFD3" stroke-width="1.05" />
+  </g>
+  
+    <path d="M20.4 14.5 H23.6 C25.9 14.5 27.4 16.1 27.4 18.6 C27.4 21.1 25.9 22.8 23.6 22.8 H20.4 V20.4 H23.3 C24.3 20.4 24.9 19.7 24.9 18.6 C24.9 17.5 24.3 16.9 23.3 16.9 H20.4 Z" fill="url(#i62_handle)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  
+    <path d="M5 13.4 V22.4 C5 25.2 7.4 27.1 10.6 27.1 H15.6 C18.8 27.1 21.2 25.2 21.2 22.4 V13.4 Z" fill="url(#i62_mug)" />
+  
+    <rect x="7" y="16.8" width="2.2" height="7" rx="1.1" fill="#FFFFFF" fill-opacity="0.72" />
+  
+    <path d="M7.6 25.7 H18.2" fill="none" stroke="#9CA3AF" stroke-opacity="0.45" stroke-width="1.2" stroke-linecap="round" />
+  
+    <path d="M5 13.4 V22.4 C5 25.2 7.4 27.1 10.6 27.1 H15.6 C18.8 27.1 21.2 25.2 21.2 22.4 V13.4 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  
+    <ellipse cx="13.1" cy="13.4" rx="8.1" ry="2.7" fill="#F5F2EA" stroke="#1E2430" stroke-width="1.5" />
+  
+    <ellipse cx="13.1" cy="13.5" rx="6.2" ry="1.65" fill="url(#i62_coffee)" />
+  
+    <path d="M8.6 13.3 C9.8 12.5 12.2 12.3 14.4 12.5" fill="none" stroke="#F59E0B" stroke-opacity="0.65" stroke-width="0.9" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="ws-icon-compass" viewBox="0 0 32 32">
+    <ellipse cx="16" cy="28.1" rx="8.4" ry="1" fill="#1E2430" opacity="0.18" />
+  
+    <rect x="13.8" y="3.7" width="4.4" height="2.6" rx="1" fill="url(#i63_brass)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  
+    <circle cx="16" cy="16.7" r="10.6" fill="url(#i63_brass)" />
+  
+    <circle cx="16" cy="16.7" r="8.9" fill="url(#i63_plat)" stroke="#1E2430" stroke-opacity="0.3" stroke-width="0.7" />
+  
+    <circle cx="16" cy="16.7" r="7.5" fill="url(#i63_dial)" stroke="#9CA3AF" stroke-width="0.8" />
+  
+    <line x1="16" y1="10.1" x2="16" y2="11.5" stroke="#DC2626" stroke-width="1.35" stroke-linecap="round" />
+  
+    <g stroke="#2B3445" stroke-width="1.15" stroke-linecap="round">
+    <line x1="16" y1="21.9" x2="16" y2="23.3" />
+    <line x1="9.4" y1="16.7" x2="10.8" y2="16.7" />
+    <line x1="21.2" y1="16.7" x2="22.6" y2="16.7" />
+  </g>
+  
+    <path d="M10.5 14.2 A6 6 0 0 1 17.8 10.9" fill="none" stroke="#FFFFFF" stroke-opacity="0.75" stroke-width="1.3" stroke-linecap="round" />
+  
+    <polygon points="20.8,11.9 14.5,15.2 17.5,18.2" fill="url(#i63_north)" stroke="#1E2430" stroke-width="1.2" stroke-linejoin="round" />
+  
+    <polygon points="11.2,21.5 17.5,18.2 14.5,15.2" fill="url(#i63_south)" stroke="#1E2430" stroke-width="1.2" stroke-linejoin="round" />
+  
+    <circle cx="16" cy="16.7" r="1.5" fill="#FDE047" stroke="#1E2430" stroke-width="1.1" />
+  
+    <circle cx="16" cy="16.7" r="10.6" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+
+  </symbol>
+</svg>

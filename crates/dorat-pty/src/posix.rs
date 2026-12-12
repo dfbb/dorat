@@ -12,8 +12,6 @@ use std::time::{Duration, Instant};
 use crate::{PtyExitStatus, PtyOutputMsg, PtySize, PtySpawnOpts};
 
 const READ_BUF_SIZE: usize = 65_536;
-const READ_RETRY_THRESHOLD: usize = 1024;
-const READ_RETRY_MAX: usize = 16;
 const DRAIN_IDLE_TIMEOUT: Duration = Duration::from_millis(200);
 const DRAIN_MAX_TOTAL: Duration = Duration::from_secs(5);
 const KILL_GRACE_TIMEOUT: Duration = Duration::from_millis(300);
@@ -217,9 +215,21 @@ impl PosixPty {
         if data.is_empty() {
             return Ok(());
         }
+        if self.shared.shutdown_requested.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "pty handle is shutting down",
+            ));
+        }
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut offset = 0usize;
         while offset < data.len() {
+            if self.shared.shutdown_requested.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "pty handle is shutting down",
+                ));
+            }
             let rc = unsafe {
                 libc::write(
                     self.master_fd,
@@ -329,6 +339,15 @@ impl PosixPty {
         Ok(())
     }
 
+    pub(crate) fn shutdown(&self) {
+        if !self.shared.shutdown_requested.swap(true, Ordering::AcqRel) {
+            let byte = [1u8];
+            unsafe {
+                let _ = libc::write(self.shutdown_pipe_wr, byte.as_ptr().cast(), 1);
+            }
+        }
+    }
+
     pub(crate) fn is_conpty_fallback(&self) -> bool {
         false
     }
@@ -354,13 +373,7 @@ impl Drop for PosixPty {
             let _ = handle.join();
         }
 
-        self.shared
-            .shutdown_requested
-            .store(true, Ordering::Release);
-        let byte = [1u8];
-        unsafe {
-            let _ = libc::write(self.shutdown_pipe_wr, byte.as_ptr().cast(), 1);
-        }
+        self.shutdown();
 
         if let Some(handle) = self
             .read_thread
@@ -799,6 +812,7 @@ fn read_loop<F>(
     let mut exit_notified = false;
     let mut idle_deadline: Option<Instant> = None;
     let mut hard_deadline: Option<Instant> = None;
+    let mut poll_fatal = false;
 
     while !(master_eof && exit_notified) {
         if shared.shutdown_requested.load(Ordering::Acquire) {
@@ -845,6 +859,8 @@ fn read_loop<F>(
             if errno == libc::EINTR {
                 continue;
             }
+            tracing::warn!(errno, "pty read_loop poll failed; terminating reader");
+            poll_fatal = true;
             break;
         }
 
@@ -890,7 +906,6 @@ fn read_loop<F>(
             }
 
             let mut since_wake: usize = 0;
-            let mut retries: usize = 0;
             let mut hit_eof = false;
             let mut hit_eagain = false;
 
@@ -904,7 +919,6 @@ fn read_loop<F>(
                 };
                 if rc > 0 {
                     since_wake += rc as usize;
-                    retries = 0;
                 } else if rc == 0 {
                     hit_eof = true;
                     break;
@@ -913,10 +927,6 @@ fn read_loop<F>(
                     if errno == libc::EINTR {
                         continue;
                     } else if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
-                        if since_wake >= READ_RETRY_THRESHOLD && retries < READ_RETRY_MAX {
-                            retries += 1;
-                            continue;
-                        }
                         hit_eagain = true;
                         break;
                     } else {
@@ -947,7 +957,7 @@ fn read_loop<F>(
         }
     }
 
-    if exit_notified && !shared.shutdown_requested.load(Ordering::Acquire) {
+    if (exit_notified || poll_fatal) && !shared.shutdown_requested.load(Ordering::Acquire) {
         let status = shared
             .exit_status
             .lock()

@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use dorat_core::local_ipc_endpoint;
 use dorat_core::protocol::{
-    ProtocolError, WireFrame, decode_frame, read_ipc_frame, try_encode_frame, write_ipc_frame,
+    MAX_FRAME_LEN, ProtocolError, WireFrame, decode_frame, read_ipc_frame, try_encode_frame,
+    write_ipc_frame,
 };
 use dorat_core::security::{NormalizedRemoteUrl, REMOTE_PASSWORD_HEADER};
 use futures_util::stream::{SplitSink, SplitStream};
@@ -17,7 +18,7 @@ use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
-use tokio_tungstenite::tungstenite::protocol::Message;
+use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -329,9 +330,14 @@ async fn connect_remote(
         None
     };
 
-    let (ws_stream, _response) = connect_async_tls_with_config(req, None, false, connector)
-        .await
-        .map_err(|e| TransportError::WebSocket(e.to_string()))?;
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(MAX_FRAME_LEN);
+    ws_cfg.max_frame_size = Some(MAX_FRAME_LEN);
+
+    let (ws_stream, _response) =
+        connect_async_tls_with_config(req, Some(ws_cfg), true, connector)
+            .await
+            .map_err(|e| TransportError::WebSocket(e.to_string()))?;
 
     Ok(ClientTransport {
         inner: InnerTransport::WebSocket(Box::new(ws_stream)),

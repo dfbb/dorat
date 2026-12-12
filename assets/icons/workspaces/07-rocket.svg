@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="i07_body" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="35%" stop-color="#F5F2EA"/>
+      <stop offset="72%" stop-color="#E4DFD3"/>
+      <stop offset="100%" stop-color="#9CA3AF"/>
+    </linearGradient>
+    <linearGradient id="i07_red" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FB7185"/>
+      <stop offset="55%" stop-color="#EF4444"/>
+      <stop offset="100%" stop-color="#DC2626"/>
+    </linearGradient>
+    <radialGradient id="i07_glass" cx="35%" cy="30%" r="70%">
+      <stop offset="0%" stop-color="#93C5FD"/>
+      <stop offset="45%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </radialGradient>
+    <linearGradient id="i07_flame" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FDE047"/>
+      <stop offset="55%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#EF4444"/>
+    </linearGradient>
+    <clipPath id="i07_hull">
+      <path d="M16 2.6 C19.8 6.4 20.6 12.4 20.2 17.6 L18.7 21.0 H13.3 L11.8 17.6 C11.4 12.4 12.2 6.4 16 2.6 Z"/>
+    </clipPath>
+  </defs>
+  <g transform="rotate(45 16 16)">
+    <path d="M13.6 22.8 C12.6 25.5 13.8 28.0 16.0 29.4 C18.2 28.0 19.4 25.5 18.4 22.8 Z" fill="url(#i07_flame)" stroke="#1E2430" stroke-width="1.4" stroke-linejoin="round"/>
+    <path d="M14.8 23.0 C14.5 24.8 15.1 26.2 16.0 27.1 C16.9 26.2 17.5 24.8 17.2 23.0 Z" fill="#FDE047"/>
+    <path d="M12.0 15.2 C8.8 16.6 7.8 20.2 8.4 23.0 L13.0 20.4 Z" fill="url(#i07_red)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+    <path d="M20.0 15.2 C23.2 16.6 24.2 20.2 23.6 23.0 L19.0 20.4 Z" fill="url(#i07_red)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+    <rect x="13.4" y="20.6" width="5.2" height="2.4" rx="0.7" fill="#2B3445" stroke="#1E2430" stroke-width="1.4" stroke-linejoin="round"/>
+    <g clip-path="url(#i07_hull)">
+      <path d="M16 2.6 C19.8 6.4 20.6 12.4 20.2 17.6 L18.7 21.0 H13.3 L11.8 17.6 C11.4 12.4 12.2 6.4 16 2.6 Z" fill="url(#i07_body)"/>
+      <path d="M12 2.4 H20 V7.2 Q16 8.3 12 7.2 Z" fill="url(#i07_red)"/>
+      <path d="M12.4 7.3 Q16 8.4 19.6 7.3" fill="none" stroke="#1E2430" stroke-width="1.2"/>
+    </g>
+    <path d="M16 2.6 C19.8 6.4 20.6 12.4 20.2 17.6 L18.7 21.0 H13.3 L11.8 17.6 C11.4 12.4 12.2 6.4 16 2.6 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+    <path d="M14.1 8.8 C13.5 11.4 13.4 14.6 13.8 18.2" fill="none" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.7"/>
+    <circle cx="16.0" cy="13.0" r="2.6" fill="url(#i07_glass)" stroke="#1E2430" stroke-width="1.4"/>
+    <circle cx="15.0" cy="12.0" r="0.75" fill="#FFFFFF" opacity="0.9"/>
+  </g>
+</svg>

@@ -2,7 +2,7 @@
 //! platform-independent quad and glyph primitives consumed by macOS Metal and Windows D3D11.
 
 use dorat_core::Rgb;
-use dorat_core::grid::{MIN_COLS, MIN_ROWS, ViewportTransform, compute_viewport_transform};
+use dorat_core::grid::{MIN_COLS, MIN_ROWS, ViewportTransform};
 use dorat_core::theme::{ChromePalette, GhosttyTheme, SelectionColor};
 use dorat_vt::{CursorStyle, RenderFrame, UnderlineStyle};
 use smallvec::SmallVec;
@@ -32,6 +32,16 @@ pub struct GlyphRequest {
     pub scale: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IconInstance {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub icon_index: u8, // 0..63 into 8x8 Macintosh icon atlas
+    pub alpha: f32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneFrame {
     pub win_w: f32,
@@ -41,6 +51,7 @@ pub struct SceneFrame {
     pub glyphs: Vec<GlyphRequest>,
     pub overlay_quads: Vec<QuadInstance>,
     pub overlay_glyphs: Vec<GlyphRequest>,
+    pub overlay_icons: Vec<IconInstance>,
     pub terminal_viewport_transform: ViewportTransform,
     pub chrome: ChromeLayout,
 }
@@ -82,7 +93,8 @@ pub fn build_scene(
     let (pty_cols, pty_rows) = render_frame
         .map(|f| (f.cols.max(1), f.rows.max(1)))
         .unwrap_or((MIN_COLS, MIN_ROWS));
-    let tf = compute_viewport_transform(pty_cols, pty_rows, vp.w, vp.h, cell_w, cell_h);
+    // Desktop clients strictly use 1:1 unscaled cells (scale = 1.0, offset = 0.0).
+    let tf = ViewportTransform::unscaled(pty_cols, pty_rows, cell_w, cell_h);
 
     let default_bg = render_frame
         .map(|f| vt_to_core_rgb(f.default_bg))
@@ -96,6 +108,7 @@ pub fn build_scene(
     let mut glyphs = Vec::with_capacity(512);
     let mut overlay_quads = Vec::with_capacity(64);
     let mut overlay_glyphs = Vec::with_capacity(128);
+    let mut overlay_icons = Vec::with_capacity(8);
 
     if let Some(frame) = render_frame {
         emit_terminal_grid(
@@ -132,6 +145,7 @@ pub fn build_scene(
         ui_scale,
         &mut overlay_quads,
         &mut overlay_glyphs,
+        &mut overlay_icons,
     );
 
     SceneFrame {
@@ -142,6 +156,7 @@ pub fn build_scene(
         glyphs,
         overlay_quads,
         overlay_glyphs,
+        overlay_icons,
         terminal_viewport_transform: tf,
         chrome,
     }
@@ -601,6 +616,7 @@ fn emit_chrome(
     ui_scale: f32,
     overlay_quads: &mut Vec<QuadInstance>,
     overlay_glyphs: &mut Vec<GlyphRequest>,
+    overlay_icons: &mut Vec<IconInstance>,
 ) {
     // Top bar background + bottom 1px divider
     overlay_quads.push(QuadInstance {
@@ -624,9 +640,8 @@ fn emit_chrome(
         &chrome.workspace_button,
         palette,
         5.0,
-        ui_scale,
         overlay_quads,
-        overlay_glyphs,
+        overlay_icons,
     );
     emit_topbar_icon_button(
         &chrome.settings_button,
@@ -780,6 +795,7 @@ fn emit_chrome(
             ui_scale,
             overlay_quads,
             overlay_glyphs,
+            overlay_icons,
         );
     }
 
@@ -807,6 +823,7 @@ fn emit_chrome(
             ui_scale,
             overlay_quads,
             overlay_glyphs,
+            overlay_icons,
         );
     }
 
@@ -856,7 +873,15 @@ fn emit_chrome(
             ny += 18.0;
         }
         for item in &pop.items {
-            emit_button(item, palette, 5.0, ui_scale, overlay_quads, overlay_glyphs);
+            emit_button(
+                item,
+                palette,
+                5.0,
+                ui_scale,
+                overlay_quads,
+                overlay_glyphs,
+                overlay_icons,
+            );
         }
     }
 }
@@ -865,16 +890,15 @@ fn emit_workspace_button(
     btn: &ChromeButton,
     palette: &ChromePalette,
     radius: f32,
-    ui_scale: f32,
     overlay_quads: &mut Vec<QuadInstance>,
-    overlay_glyphs: &mut Vec<GlyphRequest>,
+    overlay_icons: &mut Vec<IconInstance>,
 ) {
     let bg = if btn.active {
         Some(palette.accent.to_f32_rgba(0.25))
     } else if btn.hovered {
         Some(palette.tab_hover_bg.to_f32_rgba(0.45))
     } else {
-        Some(palette.tab_hover_bg.to_f32_rgba(0.22))
+        None
     };
     if let Some(color) = bg {
         overlay_quads.push(QuadInstance {
@@ -887,30 +911,17 @@ fn emit_workspace_button(
         });
     }
 
-    let mut text_x = btn.rect.x + 8.0;
-    if let Some(dot) = btn.color_dot {
-        overlay_quads.push(QuadInstance {
-            x: text_x,
-            y: btn.rect.y + (btn.rect.h - 8.0) * 0.5,
-            w: 8.0,
-            h: 8.0,
-            color: dot.to_f32_rgba(1.0),
-            radius: 4.0,
+    if let Some(idx) = btn.icon_index {
+        let sz = 20.0_f32.min(btn.rect.w).min(btn.rect.h);
+        overlay_icons.push(IconInstance {
+            x: btn.rect.x + (btn.rect.w - sz) * 0.5,
+            y: btn.rect.y + (btn.rect.h - sz) * 0.5,
+            w: sz,
+            h: sz,
+            icon_index: idx,
+            alpha: if btn.enabled { 1.0 } else { 0.5 },
         });
-        text_x += 12.0;
     }
-
-    emit_ui_text(
-        &btn.label,
-        text_x,
-        btn.rect.y + ((btn.rect.h - 14.0) * 0.5).max(2.0),
-        (btn.rect.right() - text_x - 6.0).max(0.0),
-        palette.fg.to_f32_rgba(1.0),
-        btn.active,
-        0.9,
-        ui_scale,
-        overlay_glyphs,
-    );
 }
 
 fn emit_topbar_icon_button(
@@ -963,6 +974,7 @@ fn emit_topbar_icon_button(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_button(
     btn: &ChromeButton,
     palette: &ChromePalette,
@@ -970,6 +982,7 @@ fn emit_button(
     ui_scale: f32,
     overlay_quads: &mut Vec<QuadInstance>,
     overlay_glyphs: &mut Vec<GlyphRequest>,
+    overlay_icons: &mut Vec<IconInstance>,
 ) {
     let bg = if !btn.enabled {
         palette.tab_hover_bg.to_f32_rgba(0.22)
@@ -992,6 +1005,32 @@ fn emit_button(
     });
 
     let mut text_x = btn.rect.x + 8.0;
+    if let Some(idx) = btn.icon_index {
+        let alpha = if btn.enabled { 1.0 } else { 0.5 };
+        if btn.label.is_empty() {
+            let sz = (btn.rect.w.min(btn.rect.h) - 6.0).clamp(16.0, 22.0);
+            overlay_icons.push(IconInstance {
+                x: btn.rect.x + (btn.rect.w - sz) * 0.5,
+                y: btn.rect.y + (btn.rect.h - sz) * 0.5,
+                w: sz,
+                h: sz,
+                icon_index: idx,
+                alpha,
+            });
+            return;
+        }
+        let sz = 18.0_f32.min(btn.rect.w).min(btn.rect.h);
+        overlay_icons.push(IconInstance {
+            x: text_x,
+            y: btn.rect.y + (btn.rect.h - sz) * 0.5,
+            w: sz,
+            h: sz,
+            icon_index: idx,
+            alpha,
+        });
+        text_x += 22.0;
+    }
+
     if let Some(dot) = btn.color_dot {
         overlay_quads.push(QuadInstance {
             x: text_x,

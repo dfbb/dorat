@@ -1,5 +1,17 @@
-use dorat_client::{ChromeLayout, ChromeViewState, PlatformChrome, PopoverKind, RectF};
+use std::collections::HashSet;
+
+use dorat_client::{
+    ChromeLayout, ChromeViewState, EXIT_BANNER_HEIGHT, HitTarget, PlatformChrome, PopoverAction,
+    PopoverKind, RectF, TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT,
+    TERMINAL_TOP_PADDING_PT, TopBarMetrics, min_desktop_window_size,
+};
+use dorat_core::grid::{MIN_COLS, MIN_ROWS};
+use dorat_core::icons::WORKSPACE_ICON_COUNT;
 use dorat_core::workspace::{TabExitState, TabMeta, Workspace};
+use dorat_gui::icons_atlas::{
+    APP_ICON_ICO, ICON_ATLAS_BYTE_LEN, ICON_ATLAS_DIM, ICON_TILE_PX, workspace_icon_atlas_bgra,
+    workspace_icon_uv_px,
+};
 use dorat_gui::win_chrome::{
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON,
     HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, SHADERS_HLSL, WinRect,
@@ -340,4 +352,221 @@ fn test_cleartype_gamma_ratios_and_vk_mapping() {
     assert_eq!(vk_to_ghostty_key(0x1B, false), 120); // VK_ESCAPE -> ESCAPE
     assert_eq!(vk_to_ghostty_key(0x70, false), 121); // VK_F1 -> F1
     assert_eq!(vk_to_ghostty_key(0x7B, false), 132); // VK_F12 -> F12
+}
+
+#[test]
+fn test_min_desktop_window_size_80x25_and_dpi_track_scaling() {
+    let metrics = TopBarMetrics::default();
+    let cell_w = 8.5_f32;
+    let cell_h = 17.0_f32;
+
+    let (min_w, min_h) = min_desktop_window_size(metrics, cell_w, cell_h, false);
+    let (min_w_banner, min_h_banner) = min_desktop_window_size(metrics, cell_w, cell_h, true);
+
+    assert!((min_w - (f32::from(MIN_COLS) * cell_w + TERMINAL_SIDE_PADDING_PT * 2.0)).abs() < 1e-3);
+    assert!(
+        (min_h
+            - (metrics.height_pt
+                + TERMINAL_TOP_PADDING_PT
+                + f32::from(MIN_ROWS) * cell_h
+                + TERMINAL_BOTTOM_PADDING_PT))
+            .abs()
+            < 1e-3
+    );
+    assert!((min_w_banner - min_w).abs() < 1e-3);
+    assert!((min_h_banner - (min_h + EXIT_BANNER_HEIGHT)).abs() < 1e-3);
+
+    // At the exact minimum window size, Windows ChromeLayout must still fit 80x25 unscaled cells.
+    let chrome = sample_windows_chrome(min_w, min_h, PopoverKind::None);
+    assert!(
+        chrome.terminal_viewport.w + 1e-3 >= f32::from(MIN_COLS) * cell_w,
+        "viewport width {} must fit 80 cells ({})",
+        chrome.terminal_viewport.w,
+        f32::from(MIN_COLS) * cell_w
+    );
+    assert!(
+        chrome.terminal_viewport.h + 1e-3 >= f32::from(MIN_ROWS) * cell_h,
+        "viewport height {} must fit 25 cells ({})",
+        chrome.terminal_viewport.h,
+        f32::from(MIN_ROWS) * cell_h
+    );
+
+    // With an abnormal-exit banner, using min_h_banner must still fit 80x25 unscaled cells.
+    let mut state_banner = ChromeViewState {
+        workspaces: vec![Workspace {
+            id: "ws-1".to_string(),
+            name: Some("Work".to_string()),
+            color: "#89b4fa".to_string(),
+            icon: "terminal".to_string(),
+            tab_ids: vec!["tab-1".to_string()],
+            last_active_tab_id: Some("tab-1".to_string()),
+        }],
+        active_workspace_id: Some("ws-1".to_string()),
+        tabs: vec![TabMeta {
+            id: "tab-1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            title: "cmd".to_string(),
+            custom_title: None,
+            cwd: None,
+            exit_state: TabExitState::ExitedAbnormal {
+                code: 1,
+                signal: None,
+            },
+            attention: false,
+        }],
+        active_tab_id: Some("tab-1".to_string()),
+        ..ChromeViewState::default()
+    };
+    state_banner.metrics = metrics;
+    let chrome_banner =
+        ChromeLayout::compute(PlatformChrome::Windows, min_w_banner, min_h_banner, &state_banner);
+    assert!(chrome_banner.exit_banner.is_some());
+    assert!(chrome_banner.terminal_viewport.h + 1e-3 >= f32::from(MIN_ROWS) * cell_h);
+
+    // Physical track size conversion across DPI scales stays >= logical min and monotonic.
+    let mut prev_px = (0, 0);
+    for dpi_scale in [1.0_f32, 1.25, 1.5, 2.0] {
+        let px_w = ((min_w * dpi_scale).ceil() as i32).max(100);
+        let px_h = ((min_h * dpi_scale).ceil() as i32).max(100);
+        assert!(px_w as f32 / dpi_scale + 1e-3 >= min_w);
+        assert!(px_h as f32 / dpi_scale + 1e-3 >= min_h);
+        assert!(px_w > prev_px.0 && px_h > prev_px.1);
+        prev_px = (px_w, px_h);
+    }
+
+    // Larger font size increases the 80x25 minimum window track size strictly.
+    let (bigger_w, bigger_h) = min_desktop_window_size(metrics, cell_w * 1.25, cell_h * 1.25, false);
+    assert!(bigger_w > min_w && bigger_h > min_h);
+}
+
+#[test]
+fn test_embedded_icon_atlas_and_windows_app_ico_integrity() {
+    assert_eq!(ICON_ATLAS_DIM, 512);
+    assert_eq!(ICON_TILE_PX, 64);
+
+    let bgra = workspace_icon_atlas_bgra();
+    assert_eq!(bgra.len(), ICON_ATLAS_BYTE_LEN);
+
+    let mut seen_origins = HashSet::new();
+    for idx in 0..WORKSPACE_ICON_COUNT {
+        let (ux, uy) = workspace_icon_uv_px(idx as u8);
+        let ux_u = ux as u32;
+        let uy_u = uy as u32;
+        assert!(ux_u + ICON_TILE_PX <= ICON_ATLAS_DIM);
+        assert!(uy_u + ICON_TILE_PX <= ICON_ATLAS_DIM);
+        assert!(
+            seen_origins.insert((ux_u, uy_u)),
+            "duplicate UV tile for icon index {idx}"
+        );
+
+        let mut has_visible_alpha = false;
+        for y in uy_u..(uy_u + ICON_TILE_PX) {
+            for x in ux_u..(ux_u + ICON_TILE_PX) {
+                if bgra[((y * ICON_ATLAS_DIM + x) * 4 + 3) as usize] > 0 {
+                    has_visible_alpha = true;
+                    break;
+                }
+            }
+            if has_visible_alpha {
+                break;
+            }
+        }
+        assert!(has_visible_alpha, "workspace icon tile {idx} is completely transparent");
+    }
+
+    // Out-of-range icon index safely falls back to tile 0.
+    assert_eq!(workspace_icon_uv_px(255), (0.0, 0.0));
+
+    // Embedded Windows .ico header & directory entries must be valid and include 16px & 32px.
+    assert!(APP_ICON_ICO.len() >= 6);
+    let reserved = u16::from_le_bytes([APP_ICON_ICO[0], APP_ICON_ICO[1]]);
+    let ico_type = u16::from_le_bytes([APP_ICON_ICO[2], APP_ICON_ICO[3]]);
+    let count = usize::from(u16::from_le_bytes([APP_ICON_ICO[4], APP_ICON_ICO[5]]));
+    assert_eq!(reserved, 0);
+    assert_eq!(ico_type, 1);
+    assert!(count >= 2);
+    assert!(APP_ICON_ICO.len() >= 6 + count * 16);
+
+    let mut sizes = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = 6 + i * 16;
+        let w = if APP_ICON_ICO[off] == 0 {
+            256
+        } else {
+            u32::from(APP_ICON_ICO[off])
+        };
+        let h = if APP_ICON_ICO[off + 1] == 0 {
+            256
+        } else {
+            u32::from(APP_ICON_ICO[off + 1])
+        };
+        let bytes_in_res = u32::from_le_bytes([
+            APP_ICON_ICO[off + 8],
+            APP_ICON_ICO[off + 9],
+            APP_ICON_ICO[off + 10],
+            APP_ICON_ICO[off + 11],
+        ]) as usize;
+        let img_offset = u32::from_le_bytes([
+            APP_ICON_ICO[off + 12],
+            APP_ICON_ICO[off + 13],
+            APP_ICON_ICO[off + 14],
+            APP_ICON_ICO[off + 15],
+        ]) as usize;
+        assert!(bytes_in_res > 0);
+        assert!(img_offset.checked_add(bytes_in_res).is_some_and(|end| end <= APP_ICON_ICO.len()));
+        sizes.push((w, h));
+    }
+    assert!(sizes.contains(&(16, 16)), "dorat.ico missing 16x16 entry: {sizes:?}");
+    assert!(sizes.contains(&(32, 32)), "dorat.ico missing 32x32 entry: {sizes:?}");
+}
+
+#[test]
+fn test_windows_chrome_icon_only_workspace_and_64_icon_picker_hit_test() {
+    let win_w = 1040.0;
+    let win_h = 680.0;
+    let state = ChromeViewState {
+        workspaces: vec![Workspace {
+            id: "ws-1".to_string(),
+            name: Some("Work".to_string()),
+            color: "#89b4fa".to_string(),
+            icon: "terminal".to_string(),
+            tab_ids: vec!["tab-1".to_string()],
+            last_active_tab_id: Some("tab-1".to_string()),
+        }],
+        active_workspace_id: Some("ws-1".to_string()),
+        tabs: vec![TabMeta {
+            id: "tab-1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            title: "shell".to_string(),
+            custom_title: None,
+            cwd: None,
+            exit_state: TabExitState::Running,
+            attention: false,
+        }],
+        active_tab_id: Some("tab-1".to_string()),
+        popover: PopoverKind::Workspace,
+        icon_picker_workspace: Some("ws-1".to_string()),
+        ..ChromeViewState::default()
+    };
+
+    let chrome = ChromeLayout::compute(PlatformChrome::Windows, win_w, win_h, &state);
+    assert!(chrome.workspace_button.label.is_empty());
+    assert_eq!(chrome.workspace_button.icon_index, Some(0));
+
+    let pop = chrome.popover.as_ref().expect("workspace popover open");
+    let icon_tiles: Vec<_> = pop
+        .items
+        .iter()
+        .filter(|b| matches!(b.target, HitTarget::PopoverItem(PopoverAction::SelectWorkspaceIcon(_, _))))
+        .collect();
+    assert_eq!(icon_tiles.len(), WORKSPACE_ICON_COUNT);
+
+    for tile in icon_tiles {
+        let (tx, ty) = center(tile.rect);
+        assert_eq!(
+            classify_nc_hit_test(tx, ty, win_w, win_h, false, 6.0, &chrome),
+            HTCLIENT,
+            "64-icon picker tile must classify as HTCLIENT at ({tx}, {ty})"
+        );
+    }
 }

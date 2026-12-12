@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="i31_ring" x1="10%" y1="10%" x2="90%" y2="90%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="40%" stop-color="#E4DFD3"/>
+      <stop offset="78%" stop-color="#C6BFB0"/>
+      <stop offset="100%" stop-color="#9CA3AF"/>
+    </linearGradient>
+    <radialGradient id="i31_lens" cx="35%" cy="32%" r="70%">
+      <stop offset="0%" stop-color="#DBEAFE" stop-opacity="0.95"/>
+      <stop offset="55%" stop-color="#93C5FD" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#3B82F6" stop-opacity="0.52"/>
+    </radialGradient>
+    <linearGradient id="i31_handle" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FACC15"/>
+      <stop offset="48%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#B45309"/>
+    </linearGradient>
+    <linearGradient id="i31_collar" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F5F2EA"/>
+      <stop offset="100%" stop-color="#9CA3AF"/>
+    </linearGradient>
+    <linearGradient id="i31_cap" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#64748B"/>
+      <stop offset="55%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#1E2430"/>
+    </linearGradient>
+  </defs>
+  <!-- Warm Amber & Slate Ergonomic Handle -->
+  <g transform="translate(20.0, 20.0) rotate(45)">
+    <!-- Brushed Silver Neck Collar -->
+    <rect x="-1.2" y="-1.7" width="3.6" height="3.4" rx="0.6" fill="url(#i31_collar)" stroke="#1E2430" stroke-width="1.4" stroke-linejoin="round"/>
+    <!-- Warm Amber Grip Body -->
+    <rect x="2.0" y="-2.2" width="8.6" height="4.4" rx="2.1" fill="url(#i31_handle)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+    <!-- Slate Grip Cap Accent -->
+    <path d="M 7.8 -2.1 H 8.5 C 9.7 -2.1 10.6 -1.2 10.6 0 C 10.6 1.2 9.7 2.1 8.5 2.1 H 7.8 Z" fill="url(#i31_cap)" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round"/>
+    <line x1="8.3" y1="-0.9" x2="9.3" y2="-0.9" stroke="#CBD5E1" stroke-width="0.8" stroke-linecap="round" opacity="0.7"/>
+    <!-- Top Handle Specular Highlight -->
+    <line x1="3.4" y1="-0.9" x2="6.6" y2="-0.9" stroke="#FEF08A" stroke-width="1.0" stroke-linecap="round" opacity="0.85"/>
+  </g>
+  <!-- Brushed Silver Magnifier Bezel Ring -->
+  <circle cx="13.8" cy="13.8" r="9.3" fill="url(#i31_ring)" stroke="#1E2430" stroke-width="1.5"/>
+  <!-- Outer top-left metallic sheen -->
+  <path d="M 6.8 11.4 A 7.6 7.6 0 0 1 13.8 6.2" fill="none" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round" opacity="0.85"/>
+  <!-- Translucent Sky-Tinted Glass Lens -->
+  <circle cx="13.8" cy="13.8" r="6.5" fill="url(#i31_lens)" stroke="#1E2430" stroke-width="1.4"/>
+  <!-- Crisp White Glass Glint Arc & Sparkle Dot -->
+  <path d="M 9.6 12.6 A 4.4 4.4 0 0 1 14.3 9.4" fill="none" stroke="#FFFFFF" stroke-width="2.0" stroke-linecap="round" opacity="0.92"/>
+  <circle cx="16.7" cy="10.6" r="0.95" fill="#FFFFFF" opacity="0.88"/>
+</svg>

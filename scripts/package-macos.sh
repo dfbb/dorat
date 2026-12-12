@@ -36,6 +36,13 @@ mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 cp "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/dorat"
 chmod +x "${APP_BUNDLE}/Contents/MacOS/dorat"
 
+APP_ICNS="${ROOT_DIR}/assets/icons/app/dorat.icns"
+if [[ ! -f "${APP_ICNS}" ]]; then
+  echo "ERROR: Missing macOS app icon ${APP_ICNS}; run ./scripts/build-icons.sh first" >&2
+  exit 1
+fi
+cp "${APP_ICNS}" "${APP_BUNDLE}/Contents/Resources/dorat.icns"
+
 cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -52,6 +59,8 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key>
   <string>${VERSION}</string>
   <key>CFBundleExecutable</key>
+  <string>dorat</string>
+  <key>CFBundleIconFile</key>
   <string>dorat</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>

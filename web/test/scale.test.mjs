@@ -4,8 +4,11 @@ import assert from "node:assert/strict";
 import {
     MIN_COLS,
     MIN_ROWS,
+    isMobileWebClient,
     computeTargetGrid,
+    computeTargetGridForClient,
     computeViewportTransform,
+    computeViewportTransformForClient,
     inverseMapPoint,
 } from "../js/scale.js";
 
@@ -105,4 +108,127 @@ test("computeViewportTransform matches portrait 80x71 inside 390x700 cleanly", (
     assert.equal(tf.offsetX, 0);
     assert.ok(tf.scaledH <= 700 + 1e-9);
     assert.ok(tf.offsetY >= 0);
+});
+
+test("isMobileWebClient detects coarse pointer, mobile UA, and narrow touch screens while keeping desktop false", () => {
+    // Coarse primary pointer -> mobile
+    assert.equal(
+        isMobileWebClient({
+            matchMedia: (q) => ({ matches: q === "(pointer: coarse)" }),
+            navigator: { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", maxTouchPoints: 0 },
+        }),
+        true,
+    );
+
+    // Mobile User-Agent -> mobile
+    assert.equal(
+        isMobileWebClient({
+            matchMedia: () => ({ matches: false }),
+            navigator: { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile/15E148" },
+        }),
+        true,
+    );
+    assert.equal(
+        isMobileWebClient({
+            navigator: { userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36" },
+        }),
+        true,
+    );
+    assert.equal(
+        isMobileWebClient({
+            navigator: { userAgentData: { mobile: true }, userAgent: "Chrome" },
+        }),
+        true,
+    );
+
+    // maxTouchPoints > 0 && narrow screen -> mobile
+    assert.equal(
+        isMobileWebClient({
+            matchMedia: () => ({ matches: false }),
+            navigator: { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", maxTouchPoints: 5 },
+            screen: { width: 768, height: 1024 },
+            innerWidth: 768,
+        }),
+        true,
+    );
+    assert.equal(
+        isMobileWebClient({
+            navigator: { maxTouchPoints: 5 },
+            innerWidth: 390,
+        }),
+        true,
+    );
+
+    // Desktop browser (even with narrow resized window < 80x25!) -> false
+    assert.equal(
+        isMobileWebClient({
+            matchMedia: () => ({ matches: false }),
+            navigator: {
+                userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/126.0.0.0",
+                maxTouchPoints: 0,
+            },
+            screen: { width: 1728, height: 1117 },
+            innerWidth: 420,
+        }),
+        false,
+    );
+
+    // Touchscreen desktop/laptop with fine primary pointer and wide screen resized narrow -> false
+    assert.equal(
+        isMobileWebClient({
+            matchMedia: () => ({ matches: false }),
+            navigator: {
+                userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0",
+                maxTouchPoints: 10,
+            },
+            screen: { width: 1920, height: 1080 },
+            innerWidth: 480,
+        }),
+        false,
+    );
+
+    // Empty / non-browser environment -> false
+    assert.equal(isMobileWebClient({}), false);
+    assert.equal(isMobileWebClient(null), false);
+});
+
+test("computeViewportTransformForClient keeps desktop (allowScale: false) at scale 1 even below 80x25", () => {
+    // 80x25 grid (640x400 px) inside a narrow 480x300 desktop browser window
+    const desktopNarrow = computeViewportTransformForClient(80, 25, 480, 300, 8, 16, { allowScale: false });
+    assert.equal(desktopNarrow.scale, 1);
+    assert.equal(desktopNarrow.offsetX, 0);
+    assert.equal(desktopNarrow.offsetY, 0);
+    assert.equal(desktopNarrow.scaledW, 640);
+    assert.equal(desktopNarrow.scaledH, 400);
+    assert.equal(desktopNarrow.gridW, 640);
+    assert.equal(desktopNarrow.gridH, 400);
+
+    // 160x45 remote desktop tab (1280x720 px) inside 800x600 desktop browser window
+    const desktopLargeTab = computeViewportTransformForClient(160, 45, 800, 600, 8, 16, { allowScale: false });
+    assert.equal(desktopLargeTab.scale, 1);
+    assert.equal(desktopLargeTab.offsetX, 0);
+    assert.equal(desktopLargeTab.offsetY, 0);
+    assert.equal(desktopLargeTab.scaledW, 1280);
+    assert.equal(desktopLargeTab.scaledH, 720);
+
+    // Mobile (allowScale: true) scales and centers properly below 80x25
+    const mobileNarrow = computeViewportTransformForClient(80, 25, 320, 400, 8, 16, { allowScale: true });
+    assert.ok(Math.abs(mobileNarrow.scale - 0.5) < 1e-12);
+    assert.equal(mobileNarrow.offsetX, 0);
+    assert.ok(Math.abs(mobileNarrow.offsetY - 100) < 1e-12);
+    assert.ok(Math.abs(mobileNarrow.scaledW - 320) < 1e-12);
+    assert.ok(Math.abs(mobileNarrow.scaledH - 200) < 1e-12);
+});
+
+test("computeTargetGridForClient clamps desktop to >= 80x25 with scale 1 and scales mobile below 80x25", () => {
+    const desktopSmall = computeTargetGridForClient(390, 700, 8, 16, { allowScale: false });
+    assert.deepEqual(desktopSmall, { cols: 80, rows: 43, scale: 1 });
+
+    const desktopTiny = computeTargetGridForClient(320, 200, 8, 16, { allowScale: false });
+    assert.deepEqual(desktopTiny, { cols: 80, rows: 25, scale: 1 });
+
+    const mobileSmall = computeTargetGridForClient(390, 700, 8, 16, { allowScale: true });
+    assert.equal(mobileSmall.cols, 80);
+    assert.equal(mobileSmall.rows, 71);
+    assert.ok(Math.abs(mobileSmall.scale - 390 / 640) < 1e-12);
 });

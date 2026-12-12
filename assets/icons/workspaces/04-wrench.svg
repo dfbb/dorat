@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="i04_metal" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="26%" stop-color="#F5F2EA"/>
+      <stop offset="65%" stop-color="#E4DFD3"/>
+      <stop offset="100%" stop-color="#9CA3AF"/>
+    </linearGradient>
+    <linearGradient id="i04_grip" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#C084FC"/>
+      <stop offset="45%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#6D28D9"/>
+    </linearGradient>
+  </defs>
+  <g transform="rotate(-45 16 16)">
+    <path d="M5.6 12.8 H18.0 A6.2 6.2 0 0 1 29.4 13.2 L24.0 13.2 C22.9 13.2 22.3 14.1 22.3 16.0 C22.3 17.9 22.9 18.8 24.0 18.8 L29.4 18.8 A6.2 6.2 0 0 1 18.0 19.2 H5.6 A3.2 3.2 0 0 1 5.6 12.8 Z" fill="url(#i04_metal)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="M5.9 14.1 H18.2 M20.5 11.7 A4.9 4.9 0 0 1 26.8 11.9" fill="none" stroke="#FFFFFF" stroke-width="1.15" stroke-linecap="round" opacity="0.88"/>
+    <rect x="8.3" y="14.5" width="9.0" height="3.0" rx="1.5" fill="url(#i04_grip)" stroke="#1E2430" stroke-width="1.15"/>
+    <circle cx="5.4" cy="16.0" r="1.2" fill="#2B3445" stroke="#1E2430" stroke-width="0.95"/>
+  </g>
+</svg>

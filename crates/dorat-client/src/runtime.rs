@@ -3,16 +3,17 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dorat_core::config::{
     Config, ConfigPatch, ConfigWriteError, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MAX_OPACITY,
     MIN_FONT_SIZE, MIN_OPACITY, load_config_lenient, update_config_in_place,
 };
-use dorat_core::grid::compute_target_grid;
+use dorat_core::grid::compute_desktop_target_grid;
+use dorat_core::icons::DEFAULT_WORKSPACE_ICON_ID;
 use dorat_core::protocol::{ClientControl, ClientKind, ProtocolError, WireFrame};
 use dorat_core::security::MIN_REMOTE_PASSWORD_LEN;
 use dorat_core::workspace::{TabId, WorkspaceId};
@@ -68,45 +69,72 @@ pub enum ClientError {
     Disconnected,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RenderKey {
-    platform: PlatformChrome,
-    win_w_bits: u32,
-    win_h_bits: u32,
-    cell_w_bits: u32,
-    cell_h_bits: u32,
-    preedit: String,
+/// Render parameters key identifying the exact viewport, DPI, cell metrics, IME preedit,
+/// and local configuration generation for two-phase `prepare_scene` deduplication.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RenderKey {
+    pub platform: PlatformChrome,
+    pub win_w_bits: u32,
+    pub win_h_bits: u32,
+    pub dpi_scale_bits: u32,
+    pub cell_w_bits: u32,
+    pub cell_h_bits: u32,
+    pub preedit: Option<String>,
+    pub config_gen: u64,
 }
 
 impl RenderKey {
-    fn new(
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
         platform: PlatformChrome,
         win_w: f32,
         win_h: f32,
+        dpi_scale: f32,
         cell_w: f32,
         cell_h: f32,
         preedit: Option<&str>,
+        config_gen: u64,
     ) -> Self {
         Self {
             platform,
             win_w_bits: win_w.to_bits(),
             win_h_bits: win_h.to_bits(),
+            dpi_scale_bits: dpi_scale.to_bits(),
             cell_w_bits: cell_w.to_bits(),
             cell_h_bits: cell_h.to_bits(),
-            preedit: preedit.unwrap_or_default().to_string(),
+            preedit: preedit.filter(|s| !s.is_empty()).map(str::to_string),
+            config_gen,
         }
     }
 }
 
+/// Non-destructive prepared scene returned by `ClientRuntime::prepare_scene`.
+///
+/// Callers advance their local `submitted_gen = prepared.dirty_gen` and
+/// `submitted_key = Some(prepared.key)` ONLY after the GPU backend successfully submits/presents.
+#[derive(Debug, Clone)]
+pub struct PreparedScene {
+    pub dirty_gen: u64,
+    pub key: RenderKey,
+    pub scene: SceneFrame,
+}
+
 struct RuntimeShared {
     view: Mutex<WindowSessionView>,
+    dirty_gen: AtomicU64,
     actions: Mutex<Vec<ClientAction>>,
-    last_render_key: Mutex<Option<RenderKey>>,
     shutting_down_server: AtomicBool,
     waker: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl RuntimeShared {
+    fn with_view_mut<R>(&self, f: impl FnOnce(&mut WindowSessionView) -> R) -> R {
+        let mut view = self.view.lock().unwrap_or_else(|e| e.into_inner());
+        let res = f(&mut view);
+        self.dirty_gen.store(view.dirty_gen(), Ordering::SeqCst);
+        res
+    }
+
     fn push_action(&self, action: ClientAction) {
         let mut actions = self.actions.lock().unwrap_or_else(|e| e.into_inner());
         if action == ClientAction::Redraw && actions.last() == Some(&ClientAction::Redraw) {
@@ -162,10 +190,11 @@ impl ClientRuntime {
         let initial_theme_spec = local_config.theme.clone();
         let view = WindowSessionView::new(client_kind, local_config, true, remote_label)
             .with_config_path(&config_path);
+        let initial_dirty_gen = view.dirty_gen();
         let shared = Arc::new(RuntimeShared {
             view: Mutex::new(view),
+            dirty_gen: AtomicU64::new(initial_dirty_gen),
             actions: Mutex::new(Vec::new()),
-            last_render_key: Mutex::new(None),
             shutting_down_server: AtomicBool::new(false),
             waker,
         });
@@ -228,67 +257,108 @@ impl ClientRuntime {
         })
     }
 
-    /// Returns a new `SceneFrame` if terminal/chrome state or viewport parameters changed
-    /// since the previous call, or `None` when idle (enabling ~0% idle GPU/CPU usage).
-    pub fn poll_scene(
+    /// Returns the current monotonic visual dirty generation (`>= 1`, lock-free `SeqCst`).
+    pub fn dirty_gen(&self) -> u64 {
+        self.shared.dirty_gen.load(Ordering::SeqCst)
+    }
+
+    /// Builds a `RenderKey` capturing the current `config_gen` alongside viewport/font/IME inputs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn make_render_key(
         &self,
         platform: PlatformChrome,
         win_w: f32,
         win_h: f32,
+        dpi_scale: f32,
         cell_w: f32,
         cell_h: f32,
         preedit: Option<&str>,
-    ) -> Option<SceneFrame> {
-        let key = RenderKey::new(platform, win_w, win_h, cell_w, cell_h, preedit);
-        let mut view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-        let mut last_key = self
-            .shared
-            .last_render_key
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    ) -> RenderKey {
+        let config_gen = {
+            let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+            view.config_gen()
+        };
+        RenderKey::new(
+            platform, win_w, win_h, dpi_scale, cell_w, cell_h, preedit, config_gen,
+        )
+    }
 
-        if !view.is_dirty() && last_key.as_ref() == Some(&key) {
+    /// Lock-free check whether state or render parameters differ from the last presented frame.
+    pub fn has_pending_render(
+        &self,
+        submitted_gen: u64,
+        submitted_key: Option<&RenderKey>,
+        key: &RenderKey,
+    ) -> bool {
+        self.dirty_gen() != submitted_gen || submitted_key != Some(key)
+    }
+
+    /// Returns the safety deadline if DEC Mode 2026 Synchronized Output is currently holding
+    /// non-forced frames on the active tab, or `None` when not held.
+    pub fn sync_hold_deadline(&self) -> Option<Instant> {
+        let mut view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.sync_hold_deadline()
+    }
+
+    /// Non-destructively prepares a `SceneFrame` if state (`dirty_gen`) or `RenderKey` changed
+    /// since `(submitted_gen, submitted_key)`, or if `force == true`.
+    ///
+    /// Never clears `dirty_gen`: if the GPU backend fails or defers presentation, calling
+    /// `prepare_scene` again with the unchanged `submitted_gen` returns the full up-to-date frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_scene(
+        &self,
+        platform: PlatformChrome,
+        win_w: f32,
+        win_h: f32,
+        dpi_scale: f32,
+        cell_w: f32,
+        cell_h: f32,
+        preedit: Option<&str>,
+        submitted_gen: u64,
+        submitted_key: Option<&RenderKey>,
+        force: bool,
+    ) -> Option<PreparedScene> {
+        let mut view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        if !force && view.is_sync_output_held(Instant::now()) {
             return None;
         }
-
+        let key = RenderKey::new(
+            platform,
+            win_w,
+            win_h,
+            dpi_scale,
+            cell_w,
+            cell_h,
+            preedit,
+            view.config_gen(),
+        );
+        let current_dirty_gen = view.dirty_gen();
+        if !force && current_dirty_gen == submitted_gen && submitted_key == Some(&key) {
+            return None;
+        }
         match view.build_scene(platform, win_w, win_h, cell_w, cell_h, preedit) {
-            Ok(scene) => {
-                *last_key = Some(key);
-                Some(scene)
-            }
+            Ok(scene) => Some(PreparedScene {
+                dirty_gen: current_dirty_gen,
+                key,
+                scene,
+            }),
             Err(e) => {
-                tracing::warn!(error = %e, "failed to build scene frame");
+                tracing::warn!(error = %e, "failed to prepare scene frame");
                 None
             }
         }
     }
 
-    /// Unconditionally builds a `SceneFrame` even if no state changed (e.g. OS repaint).
-    pub fn render_scene_force(
-        &self,
-        platform: PlatformChrome,
-        win_w: f32,
-        win_h: f32,
-        cell_w: f32,
-        cell_h: f32,
-        preedit: Option<&str>,
-    ) -> Option<SceneFrame> {
-        let key = RenderKey::new(platform, win_w, win_h, cell_w, cell_h, preedit);
-        let mut view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-        let mut last_key = self
+    /// Updates the hovered UI chrome / popover target, bumping `dirty_gen` and waking GUI
+    /// ONLY when the hovered target actually changes.
+    pub fn set_hovered_target(&self, target: Option<HitTarget>) {
+        let changed = self
             .shared
-            .last_render_key
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match view.build_scene(platform, win_w, win_h, cell_w, cell_h, preedit) {
-            Ok(scene) => {
-                *last_key = Some(key);
-                Some(scene)
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to build forced scene frame");
-                None
-            }
+            .with_view_mut(|view| view.set_hovered_target(target));
+        if changed {
+            self.shared.push_action(ClientAction::Redraw);
+            self.shared.wake();
         }
     }
 
@@ -309,8 +379,8 @@ impl ClientRuntime {
         let mut new_actions = Vec::new();
         let mut trigger_shutdown = false;
 
-        {
-            let mut view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        let dirtied = self.shared.with_view_mut(|view| {
+            let before_gen = view.dirty_gen();
             view.set_viewport_metrics(view_px, cell_px);
 
             match target {
@@ -321,6 +391,7 @@ impl ClientRuntime {
                         PopoverKind::Workspace
                     };
                     view.pending_delete_workspace = None;
+                    view.icon_picker_workspace = None;
                     view.pending_stop_server_confirm = false;
                     view.mark_dirty();
                 }
@@ -334,17 +405,20 @@ impl ClientRuntime {
                         PopoverKind::Settings
                     };
                     view.pending_delete_workspace = None;
+                    view.icon_picker_workspace = None;
                     view.pending_stop_server_confirm = false;
                     view.mark_dirty();
                 }
                 HitTarget::Tab(tab_id) => {
                     view.active_popover = PopoverKind::None;
                     view.pending_delete_workspace = None;
+                    view.icon_picker_workspace = None;
                     view.pending_stop_server_confirm = false;
                     outbound.extend(view.select_tab(tab_id, view_px, cell_px));
                 }
                 HitTarget::TabClose(tab_id) => {
                     view.active_popover = PopoverKind::None;
+                    view.icon_picker_workspace = None;
                     if let Ok(f) = WireFrame::client_control(&ClientControl::CloseTab { tab_id }) {
                         outbound.push(f);
                     }
@@ -352,7 +426,8 @@ impl ClientRuntime {
                 }
                 HitTarget::NewTabButton | HitTarget::EmptyStateNewTab => {
                     view.active_popover = PopoverKind::None;
-                    enqueue_create_tab(&view, view_px, cell_px, &mut outbound);
+                    view.icon_picker_workspace = None;
+                    enqueue_create_tab(view, view_px, cell_px, &mut outbound);
                     view.mark_dirty();
                 }
                 HitTarget::ExitBannerRestart(tab_id) => {
@@ -366,7 +441,7 @@ impl ClientRuntime {
                 }
                 HitTarget::PopoverItem(action) => {
                     self.apply_popover_action(
-                        &mut view,
+                        view,
                         action,
                         view_px,
                         cell_px,
@@ -385,22 +460,29 @@ impl ClientRuntime {
                     if view.active_popover != PopoverKind::None {
                         view.active_popover = PopoverKind::None;
                         view.pending_delete_workspace = None;
+                        view.icon_picker_workspace = None;
                         view.pending_stop_server_confirm = false;
                         view.mark_dirty();
                     }
                 }
             }
-        }
+            view.dirty_gen() != before_gen
+        });
 
         if trigger_shutdown {
             self.request_shutdown_server();
         }
         self.enqueue_outbound(outbound);
-        if !new_actions.is_empty() {
+        let had_actions = !new_actions.is_empty();
+        if had_actions {
             self.shared.push_actions(new_actions);
         }
-        self.shared.push_action(ClientAction::Redraw);
-        self.shared.wake();
+        if dirtied {
+            self.shared.push_action(ClientAction::Redraw);
+        }
+        if dirtied || had_actions || trigger_shutdown {
+            self.shared.wake();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -421,11 +503,12 @@ impl ClientRuntime {
             PopoverAction::CreateWorkspace => {
                 view.active_popover = PopoverKind::None;
                 view.pending_delete_workspace = None;
-                let target = compute_target_grid(view_px.0, view_px.1, cell_px.0, cell_px.1);
+                view.icon_picker_workspace = None;
+                let target = compute_desktop_target_grid(view_px.0, view_px.1, cell_px.0, cell_px.1);
                 if let Ok(f) = WireFrame::client_control(&ClientControl::CreateWorkspace {
                     name: None,
                     color: WORKSPACE_COLOR_CYCLE[0].to_string(),
-                    icon: "terminal".to_string(),
+                    icon: DEFAULT_WORKSPACE_ICON_ID.to_string(),
                     cwd: None,
                     cols: Some(target.cols),
                     rows: Some(target.rows),
@@ -447,6 +530,7 @@ impl ClientRuntime {
                         .to_string();
                     view.active_popover = PopoverKind::None;
                     view.pending_delete_workspace = None;
+                    view.icon_picker_workspace = None;
                     actions.push(ClientAction::PromptRenameWorkspace {
                         workspace_id: ws_id,
                         current_name,
@@ -473,7 +557,14 @@ impl ClientRuntime {
                 }
                 view.mark_dirty();
             }
+            PopoverAction::ToggleWorkspaceIconPicker(ws_id) => {
+                view.toggle_workspace_icon_picker(ws_id);
+            }
+            PopoverAction::SelectWorkspaceIcon(ws_id, icon_id) => {
+                outbound.extend(view.select_workspace_icon(ws_id, &icon_id));
+            }
             PopoverAction::DeleteWorkspaceRequest(ws_id) => {
+                view.icon_picker_workspace = None;
                 let has_live_tabs = view
                     .workspaces
                     .iter()
@@ -494,6 +585,7 @@ impl ClientRuntime {
             }
             PopoverAction::DeleteWorkspaceConfirm(ws_id) => {
                 view.pending_delete_workspace = None;
+                view.icon_picker_workspace = None;
                 view.active_popover = PopoverKind::None;
                 if let Ok(f) =
                     WireFrame::client_control(&ClientControl::DeleteWorkspace { workspace_id: ws_id })
@@ -629,12 +721,17 @@ impl ClientRuntime {
     }
 
     pub fn send_key(&self, input: KeyInput) {
-        let frame = {
-            let mut view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-            view.encode_key(input)
-        };
+        let (frame, dirtied) = self.shared.with_view_mut(|view| {
+            let before = view.dirty_gen();
+            let frame = view.encode_key(input);
+            let dirtied = view.dirty_gen() != before;
+            (frame, dirtied)
+        });
         if let Some(f) = frame {
             let _ = self.outbound_tx.send(f);
+        }
+        if dirtied {
+            self.shared.push_action(ClientAction::Redraw);
             self.shared.wake();
         }
     }
@@ -644,17 +741,18 @@ impl ClientRuntime {
     /// Returns `true` when the active terminal's mouse protocol encoded and sent a frame,
     /// or `false` otherwise (allowing GUI shells to fall back to local scrollback scrolling).
     pub fn send_mouse(&self, input: MouseInput, view_px: (f32, f32), cell_px: (f32, f32)) -> bool {
-        let (frame, dirty) = {
-            let mut view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        let (frame, dirtied) = self.shared.with_view_mut(|view| {
+            let before = view.dirty_gen();
             let f = view.encode_mouse(input, view_px, cell_px);
-            (f, view.is_dirty())
-        };
+            let dirtied = view.dirty_gen() != before;
+            (f, dirtied)
+        });
         let sent = if let Some(f) = frame {
             self.outbound_tx.send(f).is_ok()
         } else {
             false
         };
-        if dirty {
+        if dirtied {
             self.shared.push_action(ClientAction::Redraw);
             self.shared.wake();
         }
@@ -662,12 +760,18 @@ impl ClientRuntime {
     }
 
     pub fn send_paste(&self, text: &str) {
-        let frame = {
-            let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-            view.encode_paste(text)
-        };
+        let (frame, dirtied) = self.shared.with_view_mut(|view| {
+            let before = view.dirty_gen();
+            let frame = view.encode_paste(text);
+            let dirtied = view.dirty_gen() != before;
+            (frame, dirtied)
+        });
         if let Some(f) = frame {
             let _ = self.outbound_tx.send(f);
+        }
+        if dirtied {
+            self.shared.push_action(ClientAction::Redraw);
+            self.shared.wake();
         }
     }
 
@@ -677,49 +781,45 @@ impl ClientRuntime {
     }
 
     pub fn on_scroll(&self, delta_lines: isize) {
-        {
-            let mut view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-            view.on_scroll(delta_lines);
+        let dirtied = self
+            .shared
+            .with_view_mut(|view| view.on_scroll(delta_lines));
+        if dirtied {
+            self.shared.push_action(ClientAction::Redraw);
+            self.shared.wake();
         }
-        self.shared.push_action(ClientAction::Redraw);
-        self.shared.wake();
     }
 
     pub fn on_focus_change(&self, focused: bool, view_px: (f32, f32), cell_px: (f32, f32)) {
-        let outbound = {
-            let mut view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-            view.on_focus_change(focused, view_px, cell_px)
-        };
+        let outbound = self
+            .shared
+            .with_view_mut(|view| view.on_focus_change(focused, view_px, cell_px));
         self.enqueue_outbound(outbound);
         self.shared.push_action(ClientAction::Redraw);
         self.shared.wake();
     }
 
     pub fn on_window_resize(&self, view_px: (f32, f32), cell_px: (f32, f32)) {
-        let outbound = {
-            let mut view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-            view.on_window_resize(view_px, cell_px)
-        };
+        let outbound = self
+            .shared
+            .with_view_mut(|view| view.on_window_resize(view_px, cell_px));
         self.enqueue_outbound(outbound);
         self.shared.push_action(ClientAction::Redraw);
         self.shared.wake();
     }
 
     pub fn set_appearance(&self, dark: bool) {
-        let outbound = {
-            let mut view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-            view.set_appearance(dark)
-        };
+        let outbound = self
+            .shared
+            .with_view_mut(|view| view.set_appearance(dark));
         self.enqueue_outbound(outbound);
         self.shared.push_action(ClientAction::Redraw);
         self.shared.wake();
     }
 
     pub fn update_local_config(&self, config: Config) {
-        {
-            let mut view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-            view.update_local_config(config.clone());
-        }
+        self.shared
+            .with_view_mut(|view| view.update_local_config(config.clone()));
         self.shared.push_action(ClientAction::ConfigChanged(config));
         self.shared.push_action(ClientAction::Redraw);
         self.shared.wake();
@@ -748,8 +848,7 @@ impl ClientRuntime {
     }
 
     pub fn select_tab_index(&self, index: usize) {
-        let outbound = {
-            let mut view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        let outbound = self.shared.with_view_mut(|view| {
             let (view_px, cell_px) = view.last_viewport_metrics();
             let target = view
                 .viewed_workspace_tabs()
@@ -759,7 +858,7 @@ impl ClientRuntime {
                 Some(tab_id) => view.select_tab(tab_id, view_px, cell_px),
                 None => Vec::new(),
             }
-        };
+        });
         if !outbound.is_empty() {
             self.enqueue_outbound(outbound);
             self.shared.push_action(ClientAction::Redraw);
@@ -823,11 +922,11 @@ impl ClientRuntime {
         {
             let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
             let (view_px, cell_px) = view.last_viewport_metrics();
-            let target = compute_target_grid(view_px.0, view_px.1, cell_px.0, cell_px.1);
+            let target = compute_desktop_target_grid(view_px.0, view_px.1, cell_px.0, cell_px.1);
             if let Ok(f) = WireFrame::client_control(&ClientControl::CreateWorkspace {
                 name,
                 color: WORKSPACE_COLOR_CYCLE[0].to_string(),
-                icon: "terminal".to_string(),
+                icon: DEFAULT_WORKSPACE_ICON_ID.to_string(),
                 cwd: None,
                 cols: Some(target.cols),
                 rows: Some(target.rows),
@@ -896,7 +995,7 @@ fn enqueue_create_tab(
     cell_px: (f32, f32),
     outbound: &mut Vec<WireFrame>,
 ) {
-    let target = compute_target_grid(view_px.0, view_px.1, cell_px.0, cell_px.1);
+    let target = compute_desktop_target_grid(view_px.0, view_px.1, cell_px.0, cell_px.1);
     let cw = cell_px.0.round().max(1.0) as u32;
     let ch = cell_px.1.round().max(1.0) as u32;
 
@@ -919,7 +1018,7 @@ fn enqueue_create_tab(
     } else if let Ok(f) = WireFrame::client_control(&ClientControl::CreateWorkspace {
         name: None,
         color: WORKSPACE_COLOR_CYCLE[0].to_string(),
-        icon: "terminal".to_string(),
+        icon: DEFAULT_WORKSPACE_ICON_ID.to_string(),
         cwd: None,
         cols: Some(target.cols),
         rows: Some(target.rows),
@@ -957,10 +1056,7 @@ async fn run_transport_loop(
         };
 
         let transport = match transport {
-            Ok(t) => {
-                attempt = 0;
-                t
-            }
+            Ok(t) => t,
             Err(e) => {
                 tracing::debug!(endpoint = ?endpoint, error = %e, attempt, "client transport connect failed");
                 if shared.shutting_down_server.load(Ordering::SeqCst) {
@@ -984,13 +1080,26 @@ async fn run_transport_loop(
 
         let (mut tx, mut rx) = transport.split();
 
+        // Drain any stale queued outbound frames from the previous dead connection before Hello.
+        while outbound_rx.try_recv().is_ok() {}
+
         // Send Hello immediately on every connection / reconnect.
         let hello = {
             let view = shared.view.lock().unwrap_or_else(|e| e.into_inner());
             view.hello_frame()
         };
         if let Err(e) = tx.send(&hello).await {
-            tracing::warn!(error = %e, "failed to send Hello frame");
+            tracing::warn!(error = %e, attempt, "failed to send Hello frame");
+            let delay = policy.delay_for_attempt(attempt);
+            attempt = attempt.saturating_add(1);
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(delay) => {}
+            }
             continue;
         }
 
@@ -1001,6 +1110,11 @@ async fn run_transport_loop(
         let mut fatal_protocol_mismatch = false;
 
         loop {
+            let sync_deadline = {
+                let mut view = shared.view.lock().unwrap_or_else(|e| e.into_inner());
+                view.sync_hold_deadline_at(Instant::now())
+            };
+
             tokio::select! {
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
@@ -1008,32 +1122,53 @@ async fn run_transport_loop(
                         return;
                     }
                 }
+                _ = async {
+                    match sync_deadline {
+                        Some(deadline) => {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                        }
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let expired = shared.with_view_mut(|view| {
+                        view.expire_sync_hold_if_due(Instant::now())
+                    });
+                    if expired {
+                        shared.push_action(ClientAction::Redraw);
+                        shared.wake();
+                    }
+                }
                 inbound = rx.recv() => {
                     match inbound {
                         Ok(Some(frame)) => {
-                            let res = {
-                                let mut view = shared.view.lock().unwrap_or_else(|e| e.into_inner());
-                                view.handle_server_frame(frame)
-                            };
+                            attempt = 0;
+                            let (res, dirtied) = shared.with_view_mut(|view| {
+                                let before = view.dirty_gen();
+                                let res = view.handle_server_frame(frame);
+                                let dirtied = view.dirty_gen() != before;
+                                (res, dirtied)
+                            });
                             match res {
                                 Ok(effects) => {
                                     for out in effects.outbound {
                                         let _ = outbound_tx.send(out);
                                     }
-                                    if !effects.actions.is_empty() {
+                                    let had_actions = !effects.actions.is_empty();
+                                    if had_actions {
                                         shared.push_actions(effects.actions);
+                                    }
+                                    if dirtied || had_actions {
                                         shared.wake();
                                     }
                                 }
                                 Err(ClientViewError::ProtocolVersionMismatch { expected, actual }) => {
                                     tracing::error!(expected, actual, "server protocol version mismatch; disconnecting");
-                                    {
-                                        let mut view = shared.view.lock().unwrap_or_else(|e| e.into_inner());
+                                    shared.with_view_mut(|view| {
                                         view.status_message = Some(format!(
                                             "Protocol mismatch (client v{expected}, server v{actual})"
                                         ));
                                         view.on_disconnected();
-                                    }
+                                    });
                                     shared.push_action(ClientAction::Redraw);
                                     shared.wake();
                                     fatal_protocol_mismatch = true;
@@ -1079,10 +1214,7 @@ async fn run_transport_loop(
             }
         }
 
-        {
-            let mut view = shared.view.lock().unwrap_or_else(|e| e.into_inner());
-            view.on_disconnected();
-        }
+        shared.with_view_mut(|view| view.on_disconnected());
 
         if fatal_protocol_mismatch {
             break;
@@ -1315,8 +1447,7 @@ fn reload_client_config_and_themes(
     }
 
     let theme_spec = new_cfg.theme.clone();
-    let changed = {
-        let mut view = shared.view.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = shared.with_view_mut(|view| {
         let did_change = view.reload_local_config(new_cfg.clone());
         if did_change
             && view
@@ -1327,7 +1458,7 @@ fn reload_client_config_and_themes(
             view.status_message = None;
         }
         did_change
-    };
+    });
 
     if changed {
         shared.push_action(ClientAction::ConfigChanged(new_cfg));

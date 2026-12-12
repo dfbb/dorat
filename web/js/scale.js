@@ -7,6 +7,8 @@ export const MIN_COLS = 80;
 export const MIN_ROWS = 25;
 
 const U16_MAX = 0xffff;
+const MOBILE_UA_RE = /Android|iPhone|iPad|iPod|Mobile|IEMobile|Opera Mini|BlackBerry|webOS/i;
+const NARROW_TOUCH_SCREEN_MAX_PX = 900;
 
 function clampDim(val, minVal) {
     if (!Number.isFinite(val) || val <= minVal) {
@@ -16,6 +18,53 @@ function clampDim(val, minVal) {
         return U16_MAX;
     }
     return Math.max(minVal, Math.floor(val));
+}
+
+/**
+ * Detect whether the current Web client is a mobile/touch device where
+ * font/canvas downscaling below 80x25 should be allowed.
+ *
+ * Desktop browsers (including touchscreen laptops with a fine primary pointer
+ * and desktop-width screen) return false so text always stays crisp at 1:1.
+ */
+export function isMobileWebClient(env = globalThis) {
+    if (!env || typeof env !== "object") {
+        return false;
+    }
+
+    if (typeof env.matchMedia === "function") {
+        try {
+            if (env.matchMedia("(pointer: coarse)")?.matches) {
+                return true;
+            }
+        } catch {
+            // Ignore malformed matchMedia implementations.
+        }
+    }
+
+    const nav = env.navigator;
+    if (nav?.userAgentData?.mobile === true) {
+        return true;
+    }
+
+    const ua = typeof nav?.userAgent === "string" ? nav.userAgent : (typeof env.userAgent === "string" ? env.userAgent : "");
+    if (ua && MOBILE_UA_RE.test(ua)) {
+        return true;
+    }
+
+    const maxTouchPoints = Number(nav?.maxTouchPoints ?? env.maxTouchPoints ?? 0);
+    if (Number.isFinite(maxTouchPoints) && maxTouchPoints > 0) {
+        const screenW = Number(env.screen?.width);
+        const width =
+            Number.isFinite(screenW) && screenW > 0
+                ? screenW
+                : Number(env.innerWidth);
+        if (Number.isFinite(width) && width > 0 && width <= NARROW_TOUCH_SCREEN_MAX_PX) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 /**
@@ -64,6 +113,36 @@ export function computeTargetGrid(viewW, viewH, cellW, cellH) {
     const rows = clampDim(viewH / (cellH * scale), MIN_ROWS);
 
     return { cols, rows, scale };
+}
+
+/**
+ * Client-aware target grid calculation:
+ * - Mobile web (`allowScale: true`): preserves full aspect-fit scaling below 80x25.
+ * - Desktop web (`allowScale: false`): clamps grid to >= 80x25 with `scale: 1` always.
+ */
+export function computeTargetGridForClient(viewW, viewH, cellW, cellH, { allowScale = true } = {}) {
+    if (allowScale) {
+        return computeTargetGrid(viewW, viewH, cellW, cellH);
+    }
+    if (
+        !Number.isFinite(viewW) ||
+        !Number.isFinite(viewH) ||
+        !Number.isFinite(cellW) ||
+        !Number.isFinite(cellH) ||
+        viewW <= 0 ||
+        viewH <= 0 ||
+        cellW <= 0 ||
+        cellH <= 0
+    ) {
+        return { cols: MIN_COLS, rows: MIN_ROWS, scale: 1 };
+    }
+    const fitCols = Math.floor(viewW / cellW);
+    const fitRows = Math.floor(viewH / cellH);
+    return {
+        cols: clampDim(fitCols, MIN_COLS),
+        rows: clampDim(fitRows, MIN_ROWS),
+        scale: 1,
+    };
 }
 
 /**
@@ -137,6 +216,71 @@ export function computeViewportTransform(ptyCols, ptyRows, viewW, viewH, cellW, 
         scale,
         scaledW,
         scaledH,
+        gridW,
+        gridH,
+        cellW: validCellW,
+        cellH: validCellH,
+        cols,
+        rows,
+    };
+}
+
+/**
+ * Client-aware viewport transform:
+ * - When `allowScale === false` (desktop web): NEVER shrinks/scales (`scale` is always 1,
+ *   `offsetX = 0`, `offsetY = 0`, `scaledW = gridW`, `scaledH = gridH`).
+ * - When `allowScale === true` (mobile web): preserves full aspect-fit scaling.
+ */
+export function computeViewportTransformForClient(
+    ptyCols,
+    ptyRows,
+    viewW,
+    viewH,
+    cellW,
+    cellH,
+    { allowScale = true } = {},
+) {
+    if (allowScale) {
+        return computeViewportTransform(ptyCols, ptyRows, viewW, viewH, cellW, cellH);
+    }
+
+    const validCellW = Number.isFinite(cellW) && cellW > 0 ? cellW : 0;
+    const validCellH = Number.isFinite(cellH) && cellH > 0 ? cellH : 0;
+
+    if (
+        !Number.isFinite(ptyCols) ||
+        !Number.isFinite(ptyRows) ||
+        ptyCols <= 0 ||
+        ptyRows <= 0 ||
+        validCellW <= 0 ||
+        validCellH <= 0
+    ) {
+        return {
+            offsetX: 0,
+            offsetY: 0,
+            scale: 1,
+            scaledW: 0,
+            scaledH: 0,
+            gridW: 0,
+            gridH: 0,
+            cellW: validCellW,
+            cellH: validCellH,
+            cols: ptyCols > 0 ? Math.floor(ptyCols) : 0,
+            rows: ptyRows > 0 ? Math.floor(ptyRows) : 0,
+        };
+    }
+
+    const cols = Math.floor(ptyCols);
+    const rows = Math.floor(ptyRows);
+    const gridW = cols * validCellW;
+    const gridH = rows * validCellH;
+
+    return {
+        offsetX: 0,
+        offsetY: 0,
+        scale: 1,
+        scaledW: gridW,
+        scaledH: gridH,
         gridW,
         gridH,
         cellW: validCellW,

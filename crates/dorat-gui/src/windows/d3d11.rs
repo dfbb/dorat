@@ -5,8 +5,8 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 
-use dorat_client::{GlyphRequest, QuadInstance, SceneFrame};
-use windows::Win32::Foundation::{HMODULE, HWND};
+use dorat_client::{GlyphRequest, IconInstance, QuadInstance, SceneFrame};
+use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HMODULE, HWND, S_OK};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
@@ -14,17 +14,18 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, ID3DBlob,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC,
-    D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC1_ALPHA, D3D11_BLEND_INV_SRC1_COLOR,
-    D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC1_COLOR, D3D11_BUFFER_DESC,
-    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE, D3D11_FILL_SOLID,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VERTEX_BUFFER,
+    D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC1_ALPHA,
+    D3D11_BLEND_INV_SRC1_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC1_COLOR,
+    D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER,
+    D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE, D3D11_FILL_SOLID,
     D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_INPUT_ELEMENT_DESC,
     D3D11_INPUT_PER_INSTANCE_DATA, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
     D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, D3D11CreateDevice,
-    ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11InputLayout,
-    ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
+    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DYNAMIC,
+    D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer,
+    ID3D11Device, ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader,
+    ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
     ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::DirectComposition::{
@@ -35,17 +36,32 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-    IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
+    CreateDXGIFactory1, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT,
+    DXGI_PRESENT_TEST, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
+    IDXGISwapChain1,
 };
 use windows::core::{BOOL, Interface, PCSTR, s};
 
 use crate::GuiError;
+use crate::icons_atlas::{
+    ICON_ATLAS_DIM, ICON_TILE_PX, workspace_icon_atlas_bgra, workspace_icon_uv_px,
+};
 use crate::win_chrome::SHADERS_HLSL;
 use crate::windows::font::{DWriteFontContext, FontMetrics, GlyphAtlas};
 
 const INITIAL_INSTANCE_CAPACITY: usize = 4096;
+
+/// Result of presenting a frame to the DXGI DirectComposition swap chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentOutcome {
+    /// Frame was presented to DWM (and DirectComposition committed if pending).
+    Presented,
+    /// Swap chain is currently occluded (e.g. minimized, locked desktop, or covered).
+    Occluded,
+    /// GPU device or swap chain was lost/reset and the renderer must be recreated.
+    DeviceLost,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -81,7 +97,12 @@ pub struct D3d11Renderer {
     dcomp_device: IDCompositionDevice,
     _dcomp_target: IDCompositionTarget,
     _dcomp_visual: IDCompositionVisual,
+    needs_dcomp_commit: bool,
     rtv: Option<ID3D11RenderTargetView>,
+
+    #[allow(dead_code)]
+    icon_texture: ID3D11Texture2D,
+    icon_srv: ID3D11ShaderResourceView,
 
     vs_quad: ID3D11VertexShader,
     ps_quad: ID3D11PixelShader,
@@ -189,12 +210,10 @@ impl D3d11Renderer {
             dcomp_target
                 .SetRoot(&dcomp_visual)
                 .map_err(|e| GuiError::Platform(format!("IDCompositionTarget::SetRoot failed: {e}")))?;
-            dcomp_device
-                .Commit()
-                .map_err(|e| GuiError::Platform(format!("IDCompositionDevice::Commit failed: {e}")))?;
         }
 
         let rtv = create_backbuffer_rtv(&device, &swap_chain)?;
+        let (icon_texture, icon_srv) = create_icon_atlas(&device)?;
 
         // Compile HLSL entrypoints.
         let vs_quad_blob = compile_shader(SHADERS_HLSL, s!("vs_quad"), s!("vs_4_0"))?;
@@ -358,7 +377,10 @@ impl D3d11Renderer {
             dcomp_device,
             _dcomp_target: dcomp_target,
             _dcomp_visual: dcomp_visual,
+            needs_dcomp_commit: true,
             rtv: Some(rtv),
+            icon_texture,
+            icon_srv,
             vs_quad,
             ps_quad,
             quad_layout,
@@ -402,9 +424,9 @@ impl D3d11Renderer {
         dpi_scale: f32,
     ) -> Result<(), GuiError> {
         let new_font = DWriteFontContext::new(font_family, font_size_pt, dpi_scale)?;
+        self.atlas.clear(&new_font)?;
         self.dpi_scale = new_font.metrics().dpi_scale;
         self.font = new_font;
-        self.atlas.clear(&self.font);
         Ok(())
     }
 
@@ -435,20 +457,69 @@ impl D3d11Renderer {
         self.rtv = Some(create_backbuffer_rtv(&self.device, &self.swap_chain)?);
         self.phys_w = phys_w;
         self.phys_h = phys_h;
-        unsafe {
-            let _ = self.dcomp_device.Commit();
-        }
+        // Defer DirectComposition commit until AFTER the next valid frame is presented so
+        // DWM never composites an empty resized backbuffer.
+        self.needs_dcomp_commit = true;
         Ok(())
     }
 
-    /// Renders a complete `SceneFrame` (terminal grid + chrome + popovers) and presents it.
-    ///
-    /// Pass `sync_interval = 0` during live modal resize drags so resizing stays tear-free without
-    /// blocking the Win32 modal resize loop, and `1` for normal event-driven frames.
-    pub fn render(&mut self, scene: &SceneFrame, sync_interval: u32) -> Result<(), GuiError> {
+    /// Probes DXGI swap-chain occlusion status without presenting a new frame.
+    pub fn test_occlusion(&self) -> PresentOutcome {
+        if self.rtv.is_none() {
+            return PresentOutcome::DeviceLost;
+        }
+        let hr = unsafe { self.swap_chain.Present(0, DXGI_PRESENT_TEST) };
+        if hr == DXGI_STATUS_OCCLUDED {
+            PresentOutcome::Occluded
+        } else if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
+            PresentOutcome::DeviceLost
+        } else if hr == S_OK || hr.is_ok() {
+            PresentOutcome::Presented
+        } else {
+            PresentOutcome::DeviceLost
+        }
+    }
+
+    /// Pre-rasterizes every glyph referenced by both terminal and overlay passes BEFORE binding
+    /// any D3D11 render target or pipeline state, ensuring Direct2D `BeginDraw`/`EndDraw` (color
+    /// Emoji) and atlas resets never clobber the active `ID3D11DeviceContext` state.
+    fn prerasterize_scene_glyphs(&mut self, scene: &SceneFrame) {
+        for _round in 0..2 {
+            let start_gen = self.atlas.generation();
+            let mut reset_mid_frame = false;
+
+            for req in scene.glyphs.iter().chain(scene.overlay_glyphs.iter()) {
+                if req.grapheme.is_empty() {
+                    continue;
+                }
+                let _ = self.atlas.get_or_rasterize(
+                    &self.font,
+                    &req.grapheme,
+                    req.bold,
+                    req.italic,
+                );
+                if self.atlas.generation() != start_gen {
+                    reset_mid_frame = true;
+                    break;
+                }
+            }
+
+            if !reset_mid_frame {
+                break;
+            }
+        }
+    }
+
+    /// Renders a complete `SceneFrame` (terminal grid + chrome + popovers + 64-icon atlas)
+    /// and presents it to DirectComposition.
+    pub fn render(&mut self, scene: &SceneFrame) -> Result<PresentOutcome, GuiError> {
         let Some(rtv) = self.rtv.clone() else {
-            return Ok(());
+            return Ok(PresentOutcome::DeviceLost);
         };
+
+        // Pre-rasterize all terminal + overlay glyphs BEFORE touching D3D11 OM/RS/IA state so
+        // Direct2D color Emoji rendering cannot clobber bound RTV/viewport/rasterizer state.
+        self.prerasterize_scene_glyphs(scene);
 
         // Premultiply clear color for DXGI_ALPHA_MODE_PREMULTIPLIED DirectComposition transparency.
         let alpha = scene.clear_color[3].clamp(0.0, 1.0);
@@ -479,33 +550,54 @@ impl D3d11Renderer {
 
         let term_scale = scene.terminal_viewport_transform.scale;
         let term_pixel_aligned = (term_scale - 1.0).abs() < 0.001;
+        let glyph_atlas_dim = self.atlas.size() as f32;
 
         // Pass 1: Terminal background / decoration / procedural box-drawing quads.
-        self.upload_constants(term_scale)?;
+        self.upload_constants(term_scale, glyph_atlas_dim)?;
         self.draw_quads(&scene.bg_quads)?;
 
-        // Pass 2: Terminal glyphs (1:1 point-sampled when >= 80x25, linear-filtered when scaled).
+        // Pass 2: Terminal glyphs (1:1 point-sampled when unscaled, linear-filtered if scaled).
         self.draw_glyphs(&scene.glyphs, term_pixel_aligned, term_scale)?;
 
         // Pass 3: Chrome / top bar / exit banner / popovers / hollow cursor quads.
-        self.upload_constants(1.0)?;
+        self.upload_constants(1.0, glyph_atlas_dim)?;
         self.draw_quads(&scene.overlay_quads)?;
 
         // Pass 4: Chrome / top bar / popover / IME preedit glyphs.
         self.draw_glyphs(&scene.overlay_glyphs, false, 1.0)?;
 
-        unsafe {
-            let _ = self.swap_chain.Present(sync_interval, DXGI_PRESENT(0));
+        // Pass 5: 64-icon modernized Macintosh workspace sprite atlas instances.
+        self.draw_icons(&scene.overlay_icons)?;
+
+        let hr = unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) };
+        if hr == DXGI_STATUS_OCCLUDED {
+            return Ok(PresentOutcome::Occluded);
+        }
+        if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
+            return Ok(PresentOutcome::DeviceLost);
+        }
+        if hr == S_OK || hr.is_ok() {
+            if self.needs_dcomp_commit {
+                unsafe {
+                    if let Err(err) = self.dcomp_device.Commit() {
+                        tracing::warn!(error = %err, "IDCompositionDevice::Commit failed");
+                        return Ok(PresentOutcome::DeviceLost);
+                    }
+                }
+                self.needs_dcomp_commit = false;
+            }
+            return Ok(PresentOutcome::Presented);
         }
 
-        Ok(())
+        Err(GuiError::Platform(format!(
+            "IDXGISwapChain1::Present failed: {hr:?}"
+        )))
     }
 
-    fn upload_constants(&self, viewport_scale: f32) -> Result<(), GuiError> {
+    fn upload_constants(&self, viewport_scale: f32, atlas_dim: f32) -> Result<(), GuiError> {
         let fm = self.font.metrics();
-        let atlas_sz = self.atlas.size() as f32;
         let data = FrameConstants {
-            screen_atlas: [self.phys_w as f32, self.phys_h as f32, atlas_sz, atlas_sz],
+            screen_atlas: [self.phys_w as f32, self.phys_h as f32, atlas_dim, atlas_dim],
             ct_params: [fm.enhanced_contrast, viewport_scale, 0.0, 0.0],
             gamma_ratios: fm.gamma_ratios,
         };
@@ -608,73 +700,60 @@ impl D3d11Renderer {
         let dpi = self.dpi_scale;
         let ascent_px = self.font.metrics().ascent_px;
 
-        for _attempt in 0..2 {
-            let start_gen = self.atlas.generation();
-            let mut reset_mid_frame = false;
+        self.ct_glyph_scratch.clear();
+        self.color_glyph_scratch.clear();
 
-            self.ct_glyph_scratch.clear();
-            self.color_glyph_scratch.clear();
-
-            for req in glyphs {
-                if req.grapheme.is_empty() {
-                    continue;
-                }
-                let Some(entry) = self.atlas.get_or_rasterize(
-                    &self.font,
-                    &req.grapheme,
-                    req.bold,
-                    req.italic,
-                ) else {
-                    continue;
-                };
-                if self.atlas.generation() != start_gen {
-                    reset_mid_frame = true;
-                    break;
-                }
-                if entry.w == 0 || entry.h == 0 {
-                    continue;
-                }
-
-                let req_scale = if req.scale.is_finite() && req.scale > 0.05 {
-                    req.scale
-                } else {
-                    1.0
-                };
-                let is_1to1 = pixel_aligned_1to1 && (req_scale - 1.0).abs() < 0.001;
-
-                let (dst_x, dst_y, dst_w, dst_h) = if is_1to1 {
-                    (
-                        (req.x * dpi).round() + entry.bearing_x as f32,
-                        (req.y * dpi).round() + ascent_px + entry.bearing_y as f32,
-                        entry.w as f32,
-                        entry.h as f32,
-                    )
-                } else {
-                    (
-                        req.x * dpi + entry.bearing_x as f32 * req_scale,
-                        req.y * dpi + (ascent_px + entry.bearing_y as f32) * req_scale,
-                        entry.w as f32 * req_scale,
-                        entry.h as f32 * req_scale,
-                    )
-                };
-
-                let inst = GlyphGpuInstance {
-                    pos: [dst_x, dst_y],
-                    size: [dst_w, dst_h],
-                    uv_pos: [entry.x as f32, entry.y as f32],
-                    uv_size: [entry.w as f32, entry.h as f32],
-                    fg_color: req.color,
-                };
-
-                if entry.is_color {
-                    self.color_glyph_scratch.push(inst);
-                } else {
-                    self.ct_glyph_scratch.push(inst);
-                }
+        // All glyphs were pre-rasterized before OMSetRenderTargets; read-only cache lookups
+        // guarantee Direct2D is never invoked while D3D11 pipeline state is bound.
+        for req in glyphs {
+            if req.grapheme.is_empty() {
+                continue;
+            }
+            let Some(entry) = self
+                .atlas
+                .get_cached(&req.grapheme, req.bold, req.italic)
+            else {
+                continue;
+            };
+            if entry.w == 0 || entry.h == 0 {
+                continue;
             }
 
-            if !reset_mid_frame {
-                break;
+            let req_scale = if req.scale.is_finite() && req.scale > 0.05 {
+                req.scale
+            } else {
+                1.0
+            };
+            let is_1to1 = pixel_aligned_1to1 && (req_scale - 1.0).abs() < 0.001;
+
+            let (dst_x, dst_y, dst_w, dst_h) = if is_1to1 {
+                (
+                    (req.x * dpi).round() + entry.bearing_x as f32,
+                    (req.y * dpi).round() + ascent_px + entry.bearing_y as f32,
+                    entry.w as f32,
+                    entry.h as f32,
+                )
+            } else {
+                (
+                    req.x * dpi + entry.bearing_x as f32 * req_scale,
+                    req.y * dpi + (ascent_px + entry.bearing_y as f32) * req_scale,
+                    entry.w as f32 * req_scale,
+                    entry.h as f32 * req_scale,
+                )
+            };
+
+            let inst = GlyphGpuInstance {
+                pos: [dst_x, dst_y],
+                size: [dst_w, dst_h],
+                uv_pos: [entry.x as f32, entry.y as f32],
+                uv_size: [entry.w as f32, entry.h as f32],
+                fg_color: req.color,
+            };
+
+            if entry.is_color {
+                self.color_glyph_scratch.push(inst);
+            } else {
+                self.ct_glyph_scratch.push(inst);
             }
         }
 
@@ -682,8 +761,7 @@ impl D3d11Renderer {
             return Ok(());
         }
 
-        // Re-upload constant buffer after rasterization in case the atlas grew (1024 -> 2048 -> 4096).
-        self.upload_constants(viewport_scale)?;
+        self.upload_constants(viewport_scale, self.atlas.size() as f32)?;
 
         let sampler = if pixel_aligned_1to1 {
             self.point_sampler.clone()
@@ -725,9 +803,59 @@ impl D3d11Renderer {
         }
 
         // Unbind SRV cleanly so Direct2D can write to the atlas RT on future frames without hazard.
-        let null_srv: [Option<windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView>; 1] =
-            [None];
+        let null_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
         unsafe {
+            self.ctx.PSSetShaderResources(0, Some(&null_srv));
+        }
+
+        Ok(())
+    }
+
+    fn draw_icons(&mut self, icons: &[IconInstance]) -> Result<(), GuiError> {
+        if icons.is_empty() {
+            return Ok(());
+        }
+
+        let dpi = self.dpi_scale;
+        self.color_glyph_scratch.clear();
+        self.color_glyph_scratch.reserve(icons.len());
+
+        for icon in icons {
+            if icon.w <= 0.0 || icon.h <= 0.0 {
+                continue;
+            }
+            let (ux, uy) = workspace_icon_uv_px(icon.icon_index);
+            self.color_glyph_scratch.push(GlyphGpuInstance {
+                pos: [icon.x * dpi, icon.y * dpi],
+                size: [icon.w * dpi, icon.h * dpi],
+                uv_pos: [ux, uy],
+                uv_size: [ICON_TILE_PX as f32, ICON_TILE_PX as f32],
+                fg_color: [1.0, 1.0, 1.0, icon.alpha.clamp(0.0, 1.0)],
+            });
+        }
+
+        if self.color_glyph_scratch.is_empty() {
+            return Ok(());
+        }
+
+        let count = self.color_glyph_scratch.len();
+        self.upload_constants(1.0, ICON_ATLAS_DIM as f32)?;
+        self.upload_glyph_instances_from_color()?;
+
+        let srvs = [Some(self.icon_srv.clone())];
+        let samplers = [Some(self.linear_sampler.clone())];
+
+        unsafe {
+            self.ctx.PSSetShaderResources(0, Some(&srvs));
+            self.ctx.PSSetSamplers(0, Some(&samplers));
+            self.ctx.IASetInputLayout(&self.glyph_layout);
+            self.ctx.VSSetShader(&self.vs_glyph, None);
+            self.ctx.PSSetShader(&self.ps_glyph_color, None);
+            self.ctx
+                .OMSetBlendState(&self.premul_blend, None, 0xFFFF_FFFF);
+            self.ctx.DrawInstanced(4, count as u32, 0, 0);
+
+            let null_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
             self.ctx.PSSetShaderResources(0, Some(&null_srv));
         }
 
@@ -816,6 +944,55 @@ fn create_d3d11_device(
         GuiError::Platform("D3D11CreateDevice returned null context".to_string())
     })?;
     Ok((device, ctx))
+}
+
+fn create_icon_atlas(
+    device: &ID3D11Device,
+) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView), GuiError> {
+    let bytes = workspace_icon_atlas_bgra();
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: ICON_ATLAS_DIM,
+        Height: ICON_ATLAS_DIM,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_IMMUTABLE,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let init_data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: bytes.as_ptr() as *const c_void,
+        SysMemPitch: ICON_ATLAS_DIM * 4,
+        SysMemSlicePitch: 0,
+    };
+
+    let mut tex_opt: Option<ID3D11Texture2D> = None;
+    unsafe {
+        device
+            .CreateTexture2D(&desc, Some(&init_data), Some(&mut tex_opt))
+            .map_err(|e| GuiError::Platform(format!("CreateTexture2D icon atlas failed: {e}")))?;
+    }
+    let texture = tex_opt
+        .ok_or_else(|| GuiError::Platform("CreateTexture2D icon atlas returned null".to_string()))?;
+
+    let mut srv_opt: Option<ID3D11ShaderResourceView> = None;
+    unsafe {
+        device
+            .CreateShaderResourceView(&texture, None, Some(&mut srv_opt))
+            .map_err(|e| {
+                GuiError::Platform(format!("CreateShaderResourceView icon atlas failed: {e}"))
+            })?;
+    }
+    let srv = srv_opt.ok_or_else(|| {
+        GuiError::Platform("CreateShaderResourceView icon atlas returned null".to_string())
+    })?;
+
+    Ok((texture, srv))
 }
 
 fn create_backbuffer_rtv(

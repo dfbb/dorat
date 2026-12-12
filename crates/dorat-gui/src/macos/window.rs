@@ -8,11 +8,13 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use dorat_client::{
-    ChromeLayout, ClientAction, ClientRuntime, Endpoint, HitTarget, PlatformChrome, PopoverAction,
-    RectF, TERMINAL_TOP_PADDING_PT,
+    ChromeLayout, ClientAction, ClientRuntime, EXIT_BANNER_HEIGHT, Endpoint, HitTarget,
+    PlatformChrome, PopoverAction, RectF, RenderKey, TERMINAL_BOTTOM_PADDING_PT,
+    TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics, min_desktop_window_size,
 };
 use dorat_core::config::{Config, load_config_lenient};
 use dorat_core::protocol::ClientKind;
@@ -20,21 +22,22 @@ use dorat_core::workspace::{TabId, WorkspaceId};
 use dorat_vt::{KeyAction, KeyInput, Mods, MouseAction, MouseButton, MouseInput};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAppearanceCustomization, NSApplication,
     NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType, NSBeep, NSColor,
-    NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString,
-    NSRequestUserAttentionType, NSTextField, NSTextInputClient, NSView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask, NSWindowTitleVisibility,
+    NSEvent, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSPasteboard,
+    NSPasteboardTypeString, NSRequestUserAttentionType, NSTextField, NSTextInputClient, NSView,
+    NSWindow, NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSInteger,
+    MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSData, NSInteger,
     NSNotification, NSNotFound, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRangePointer,
     NSRect, NSSize, NSString, NSUInteger, NSUserDefaults,
 };
 use objc2_quartz_core::CALayer;
 
+use crate::icons_atlas::APP_ICON_PNG_128;
 use crate::macos::metal::MetalRenderer;
 use crate::{GuiEndpoint, GuiError, GuiLaunchOpts};
 
@@ -55,8 +58,13 @@ struct WindowEntry {
     runtime: Arc<ClientRuntime>,
     renderer: MetalRenderer,
     wake_pending: Arc<AtomicBool>,
-    pending_deferred_frame: bool,
+    submitted_gen: u64,
+    submitted_key: Option<RenderKey>,
+    needs_surface_repaint: bool,
+    is_visible: bool,
+    sync_hold_timer_scheduled: bool,
     deferred_retry_scheduled: Arc<AtomicBool>,
+    last_has_exit_banner: bool,
     config: Config,
     preedit: String,
     marked_selected: NSRange,
@@ -108,6 +116,7 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
 
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    install_application_icon(&app);
 
     let (endpoint, client_kind) = convert_endpoint(&opts.endpoint);
     let is_remote = client_kind != ClientKind::LocalDesktop;
@@ -159,6 +168,15 @@ fn disable_press_and_hold() {
     let defaults = NSUserDefaults::standardUserDefaults();
     let key = NSString::from_str("ApplePressAndHoldEnabled");
     defaults.setBool_forKey(false, &key);
+}
+
+fn install_application_icon(app: &NSApplication) {
+    let data = NSData::with_bytes(APP_ICON_PNG_128);
+    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+        unsafe {
+            app.setApplicationIconImage(Some(&image));
+        }
+    }
 }
 
 fn convert_endpoint(ep: &GuiEndpoint) -> (Endpoint, ClientKind) {
@@ -459,7 +477,6 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
     window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
     window.setMovableByWindowBackground(false);
     window.setAcceptsMouseMovedEvents(true);
-    window.setMinSize(NSSize::new(320.0, 200.0));
     unsafe {
         window.setReleasedWhenClosed(false);
     }
@@ -480,19 +497,23 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
         local_config.font_size,
         scale_factor,
     )?;
+    let metrics = renderer.font_metrics();
 
     // Layer-hosting NSView flush to (0,0) covering full window including transparent titlebar.
     let layer = CALayer::layer();
     layer.setContentsScale(f64::from(scale_factor));
     layer.setOpaque(local_config.opacity >= 1.0);
+    layer.setContentsGravity(&NSString::from_str("topLeft"));
 
     let view = DoratView::new(mtm, window_id, frame);
     view.setLayer(Some(&layer));
     view.setWantsLayer(true);
 
+    window.setContentView(Some(&view));
+    apply_min_window_size(&window, metrics.cell_w_pt(), metrics.cell_h_pt(), false);
+
     let delegate = DoratWindowDelegate::new(mtm, window_id);
     window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-    window.setContentView(Some(&view));
     window.makeFirstResponder(Some(&view));
 
     let wake_pending = Arc::new(AtomicBool::new(false));
@@ -512,11 +533,11 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
     let is_dark = detect_dark_appearance(&view);
     runtime.set_appearance(is_dark);
 
-    let metrics = renderer.font_metrics();
     let bounds = view.bounds();
-    let vp_pt = (
+    let vp_pt = compute_terminal_viewport_pt(
         bounds.size.width as f32,
-        (bounds.size.height as f32 - 36.0 - TERMINAL_TOP_PADDING_PT).max(1.0),
+        bounds.size.height as f32,
+        false,
     );
     let cell_pt = (metrics.cell_w_pt(), metrics.cell_h_pt());
     runtime.on_focus_change(true, vp_pt, cell_pt);
@@ -530,8 +551,13 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
         runtime,
         renderer,
         wake_pending,
-        pending_deferred_frame: false,
+        submitted_gen: 0,
+        submitted_key: None,
+        needs_surface_repaint: true,
+        is_visible: true,
+        sync_hold_timer_scheduled: false,
         deferred_retry_scheduled: Arc::new(AtomicBool::new(false)),
+        last_has_exit_banner: false,
         config: local_config,
         preedit: String::new(),
         marked_selected: NSRange::new(0, 0),
@@ -559,7 +585,7 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
 
 fn make_window_waker(window_id: u64, wake_pending: Arc<AtomicBool>) -> Arc<dyn Fn() + Send + Sync> {
     Arc::new(move || {
-        if !wake_pending.swap(true, Ordering::AcqRel) {
+        if !wake_pending.swap(true, Ordering::SeqCst) {
             DispatchQueue::main().exec_async(move || {
                 process_window_wake(window_id);
             });
@@ -574,16 +600,184 @@ fn schedule_deferred_retry(
     retry_scheduled: Arc<AtomicBool>,
     wake_pending: Arc<AtomicBool>,
 ) {
-    if retry_scheduled.swap(true, Ordering::AcqRel) {
+    if retry_scheduled.swap(true, Ordering::SeqCst) {
         return;
     }
+    let retry_for_cb = Arc::clone(&retry_scheduled);
     let when = DispatchTime::NOW.time(DEFERRED_RETRY_NS);
-    let _ = DispatchQueue::main().after(when, move || {
-        retry_scheduled.store(false, Ordering::Release);
-        if !wake_pending.swap(true, Ordering::AcqRel) {
-            process_window_wake(window_id);
+    if DispatchQueue::main()
+        .after(when, move || {
+            retry_for_cb.store(false, Ordering::SeqCst);
+            let is_visible = with_app_state(|state| {
+                state.windows.get(&window_id).is_some_and(|e| e.is_visible)
+            })
+            .unwrap_or(false);
+            if is_visible && !wake_pending.swap(true, Ordering::SeqCst) {
+                process_window_wake(window_id);
+            }
+        })
+        .is_err()
+    {
+        retry_scheduled.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Schedules a single coalesced one-shot main-queue wakeup for DEC Mode 2026 Synchronized Output
+/// hold expiration (clamped to `1ms..=160ms`).
+fn schedule_sync_hold_wake(entry: &mut WindowEntry, deadline: Instant) {
+    if entry.sync_hold_timer_scheduled || !entry.is_visible {
+        return;
+    }
+    entry.sync_hold_timer_scheduled = true;
+    let window_id = entry.id;
+    let wake_pending = Arc::clone(&entry.wake_pending);
+    let delay_ms = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .clamp(1, 160) as i64;
+    let when = DispatchTime::NOW.time(delay_ms * 1_000_000);
+    if DispatchQueue::main()
+        .after(when, move || {
+            let should_wake = with_app_state(|state| {
+                let Some(e) = state.windows.get_mut(&window_id) else {
+                    return false;
+                };
+                e.sync_hold_timer_scheduled = false;
+                e.is_visible
+            })
+            .unwrap_or(false);
+            if should_wake && !wake_pending.swap(true, Ordering::SeqCst) {
+                process_window_wake(window_id);
+            }
+        })
+        .is_err()
+    {
+        entry.sync_hold_timer_scheduled = false;
+    }
+}
+
+/// Enforces the desktop `80×25` unscaled minimum content size for the active font metrics
+/// (plus topbar, terminal padding, and optional exit banner), enlarging the window smoothly
+/// if its current content area is smaller (e.g., after Cmd+ font size increase).
+///
+/// MUST be invoked outside `with_app_state` because `NSWindow::setContentSize` can
+/// synchronously trigger `windowDidResize:`.
+fn apply_min_window_size(window: &NSWindow, cell_w: f32, cell_h: f32, has_exit_banner: bool) {
+    let (min_w, min_h) = min_desktop_window_size(
+        TopBarMetrics::default(),
+        cell_w,
+        cell_h,
+        has_exit_banner,
+    );
+    let min_w = f64::from(min_w.ceil());
+    let min_h = f64::from(min_h.ceil());
+    window.setContentMinSize(NSSize::new(min_w, min_h));
+
+    let cur_size = window
+        .contentView()
+        .map(|v| v.bounds().size)
+        .unwrap_or_else(|| window.contentRectForFrameRect(window.frame()).size);
+    if cur_size.width + 0.01 < min_w || cur_size.height + 0.01 < min_h {
+        window.setContentSize(NSSize::new(
+            cur_size.width.max(min_w),
+            cur_size.height.max(min_h),
+        ));
+    }
+}
+
+fn compute_terminal_viewport_pt(win_w: f32, win_h: f32, has_exit_banner: bool) -> (f32, f32) {
+    let topbar_h = TopBarMetrics::default().height_pt;
+    let banner_h = if has_exit_banner {
+        EXIT_BANNER_HEIGHT
+    } else {
+        0.0
+    };
+    let vp_w = (win_w - 2.0 * TERMINAL_SIDE_PADDING_PT).max(1.0);
+    let vp_h = (win_h
+        - topbar_h
+        - banner_h
+        - TERMINAL_TOP_PADDING_PT
+        - TERMINAL_BOTTOM_PADDING_PT)
+        .max(1.0);
+    (vp_w, vp_h)
+}
+
+fn entry_has_exit_banner(entry: &WindowEntry) -> bool {
+    entry
+        .last_chrome
+        .as_ref()
+        .is_some_and(|c| c.exit_banner.is_some())
+}
+
+fn compute_window_visible(window: &NSWindow) -> bool {
+    !window.isMiniaturized()
+        && window
+            .occlusionState()
+            .contains(NSWindowOcclusionState::Visible)
+}
+
+fn handle_visibility_event(wid: u64, force_repaint: bool) {
+    let should_wake = with_app_state(|state| {
+        let Some(entry) = state.windows.get_mut(&wid) else {
+            return false;
+        };
+        let visible = compute_window_visible(&entry.window);
+        let became_visible = visible && !entry.is_visible;
+        entry.is_visible = visible;
+        if force_repaint || became_visible {
+            entry.needs_surface_repaint = true;
         }
-    });
+        if visible && (became_visible || force_repaint) {
+            return !entry.wake_pending.swap(true, Ordering::SeqCst);
+        }
+        false
+    })
+    .unwrap_or(false);
+
+    if should_wake {
+        DispatchQueue::main().exec_async(move || {
+            process_window_wake(wid);
+        });
+    }
+}
+
+fn sync_backing_scale_and_min_size(wid: u64) {
+    let resize_info = with_app_state(|state| {
+        let entry = state.windows.get_mut(&wid)?;
+        let new_scale = (entry.window.backingScaleFactor() as f32).max(1.0);
+        let old_scale = entry.renderer.font_metrics().scale_factor;
+        if (new_scale - old_scale).abs() <= 0.01 {
+            return None;
+        }
+        if let Err(e) = entry.renderer.rebuild_font(
+            &entry.config.font_family,
+            entry.config.font_size,
+            new_scale,
+        ) {
+            tracing::warn!(error = %e, "failed to rebuild font atlas on DPI change");
+            return None;
+        }
+        entry.layer.setContentsScale(f64::from(new_scale));
+        entry.needs_surface_repaint = true;
+        let metrics = entry.renderer.font_metrics();
+        Some((
+            entry.window.clone(),
+            metrics.cell_w_pt(),
+            metrics.cell_h_pt(),
+            entry_has_exit_banner(entry),
+        ))
+    })
+    .flatten();
+
+    if let Some((window, cell_w_pt, cell_h_pt, has_exit_banner)) = resize_info {
+        apply_min_window_size(&window, cell_w_pt, cell_h_pt, has_exit_banner);
+        with_app_state(|state| {
+            if let Some(entry) = state.windows.get(&wid) {
+                let (vp, cell) = entry_viewport_and_cell(entry);
+                entry.runtime.on_window_resize(vp, cell);
+            }
+        });
+    }
 }
 
 fn apply_window_opacity(window: &NSWindow, opacity: f32) {
@@ -606,19 +800,18 @@ fn process_window_wake(window_id: u64) {
         return;
     };
 
-    let wake_state = with_app_state(|state| {
+    // Dekker-safe SeqCst: clear `wake_pending` strictly BEFORE reading actions and `dirty_gen`.
+    let actions = with_app_state(|state| {
         let entry = state.windows.get_mut(&window_id)?;
-        entry.wake_pending.store(false, Ordering::Release);
-        Some((entry.runtime.poll_actions(), entry.pending_deferred_frame))
+        entry.wake_pending.store(false, Ordering::SeqCst);
+        Some(entry.runtime.poll_actions())
     })
     .flatten();
 
-    let Some((actions, had_deferred_frame)) = wake_state else {
+    let Some(actions) = actions else {
         return;
     };
 
-    let mut need_redraw = had_deferred_frame;
-    let mut force_redraw = had_deferred_frame;
     let mut open_windows = 0usize;
     let mut close_this = false;
     let mut terminate_app = false;
@@ -631,7 +824,9 @@ fn process_window_wake(window_id: u64) {
 
     for action in actions {
         match action {
-            ClientAction::Redraw => need_redraw = true,
+            // Abolished as a redraw gate: rendering is driven unconditionally by
+            // `needs_surface_repaint || runtime.has_pending_render(...)`.
+            ClientAction::Redraw => {}
             ClientAction::OpenNewWindow => open_windows += 1,
             ClientAction::CopyClipboard(text) => copy_texts.push(text),
             ClientAction::Notify { title, body } => {
@@ -649,7 +844,6 @@ fn process_window_wake(window_id: u64) {
             ClientAction::QuitGuiOnly | ClientAction::QuitAllDone => terminate_app = true,
             ClientAction::ConfigChanged(cfg) => {
                 new_config = Some(cfg);
-                force_redraw = true;
             }
         }
     }
@@ -669,15 +863,6 @@ fn process_window_wake(window_id: u64) {
     if let Some(cfg) = new_config {
         apply_config_change(window_id, cfg);
     }
-    for (workspace_id, current_name) in rename_workspaces {
-        if let Some(new_name) = prompt_rename_workspace(mtm, &current_name)
-            && let Some(rt) =
-                with_app_state(|s| s.windows.get(&window_id).map(|e| Arc::clone(&e.runtime)))
-                    .flatten()
-        {
-            rt.rename_workspace(workspace_id, new_name);
-        }
-    }
     for _ in 0..open_windows {
         if let Err(e) = open_new_window(mtm) {
             tracing::error!(error = %e, "failed to open new window");
@@ -695,21 +880,30 @@ fn process_window_wake(window_id: u64) {
         return;
     }
 
-    if force_redraw || need_redraw {
-        render_window(window_id, force_redraw);
+    // Always evaluate & render pending state BEFORE invoking modal `NSAlert::runModal()`
+    // so an open Workspace Popover visually closes before the modal dialog appears.
+    render_window(window_id, false);
+
+    for (workspace_id, current_name) in rename_workspaces {
+        if let Some(new_name) = prompt_rename_workspace(mtm, &current_name)
+            && let Some(rt) =
+                with_app_state(|s| s.windows.get(&window_id).map(|e| Arc::clone(&e.runtime)))
+                    .flatten()
+        {
+            rt.rename_workspace(workspace_id, new_name);
+        }
     }
 }
 
 fn apply_config_change(window_id: u64, cfg: Config) {
-    with_app_state(|state| {
-        let Some(entry) = state.windows.get_mut(&window_id) else {
-            return;
-        };
+    let font_resize_info = with_app_state(|state| {
+        let entry = state.windows.get_mut(&window_id)?;
         let font_changed = entry.config.font_family != cfg.font_family
             || (entry.config.font_size - cfg.font_size).abs() > 0.01;
         apply_window_opacity(&entry.window, cfg.opacity);
         entry.layer.setOpaque(cfg.opacity >= 0.999);
         entry.config = cfg.clone();
+        entry.needs_surface_repaint = true;
 
         if font_changed {
             let scale = (entry.window.backingScaleFactor() as f32).max(1.0);
@@ -718,34 +912,46 @@ fn apply_config_change(window_id: u64, cfg: Config) {
                 .rebuild_font(&cfg.font_family, cfg.font_size, scale)
             {
                 tracing::warn!(error = %e, "failed to rebuild CoreText font atlas");
-                return;
+                return None;
             }
             let metrics = entry.renderer.font_metrics();
-            let bounds = entry.view.bounds();
-            let vp = entry
-                .last_chrome
-                .as_ref()
-                .map(|c| (c.terminal_viewport.w, c.terminal_viewport.h))
-                .unwrap_or((
-                    bounds.size.width as f32,
-                    (bounds.size.height as f32 - 36.0 - TERMINAL_TOP_PADDING_PT).max(1.0),
-                ));
-            entry
-                .runtime
-                .on_window_resize(vp, (metrics.cell_w_pt(), metrics.cell_h_pt()));
+            return Some((
+                entry.window.clone(),
+                metrics.cell_w_pt(),
+                metrics.cell_h_pt(),
+                entry_has_exit_banner(entry),
+            ));
         }
-    });
+        None
+    })
+    .flatten();
+
+    if let Some((window, cell_w_pt, cell_h_pt, has_exit_banner)) = font_resize_info {
+        apply_min_window_size(&window, cell_w_pt, cell_h_pt, has_exit_banner);
+        with_app_state(|state| {
+            if let Some(entry) = state.windows.get(&window_id) {
+                let (vp, cell) = entry_viewport_and_cell(entry);
+                entry.runtime.on_window_resize(vp, cell);
+            }
+        });
+    }
 }
 
 fn render_window(window_id: u64, force: bool) {
-    with_app_state(|state| {
-        let Some(entry) = state.windows.get_mut(&window_id) else {
-            return;
-        };
+    let min_size_update = with_app_state(|state| {
+        let entry = state.windows.get_mut(&window_id)?;
+        if entry.renderer.take_gpu_error_repaint() || force {
+            entry.needs_surface_repaint = true;
+        }
+        if !entry.is_visible {
+            return None;
+        }
+
         let bounds = entry.view.bounds();
         let win_w = (bounds.size.width as f32).max(1.0);
         let win_h = (bounds.size.height as f32).max(1.0);
         let metrics = entry.renderer.font_metrics();
+        let dpi_scale = metrics.scale_factor;
         let cell_w_pt = metrics.cell_w_pt();
         let cell_h_pt = metrics.cell_h_pt();
         let preedit = if entry.preedit.is_empty() {
@@ -754,29 +960,69 @@ fn render_window(window_id: u64, force: bool) {
             Some(entry.preedit.as_str())
         };
 
-        let force_build = force || entry.pending_deferred_frame;
-        let scene = if force_build {
-            entry.runtime.render_scene_force(
-                PlatformChrome::MacOs,
-                win_w,
-                win_h,
-                cell_w_pt,
-                cell_h_pt,
-                preedit,
-            )
-        } else {
-            entry.runtime.poll_scene(
-                PlatformChrome::MacOs,
-                win_w,
-                win_h,
-                cell_w_pt,
-                cell_h_pt,
-                preedit,
-            )
+        let key = entry.runtime.make_render_key(
+            PlatformChrome::MacOs,
+            win_w,
+            win_h,
+            dpi_scale,
+            cell_w_pt,
+            cell_h_pt,
+            preedit,
+        );
+
+        let pending = entry.needs_surface_repaint
+            || entry.runtime.has_pending_render(
+                entry.submitted_gen,
+                entry.submitted_key.as_ref(),
+                &key,
+            );
+        if !pending {
+            return None;
+        }
+
+        let force_prepare = entry.needs_surface_repaint;
+        let prepared = match entry.runtime.prepare_scene(
+            PlatformChrome::MacOs,
+            win_w,
+            win_h,
+            dpi_scale,
+            cell_w_pt,
+            cell_h_pt,
+            preedit,
+            entry.submitted_gen,
+            entry.submitted_key.as_ref(),
+            force_prepare,
+        ) {
+            Some(p) => p,
+            None => {
+                if let Some(deadline) = entry.runtime.sync_hold_deadline() {
+                    schedule_sync_hold_wake(entry, deadline);
+                    return None;
+                }
+                // Handle the microsecond boundary where a DEC 2026 hold expired right between
+                // `prepare_scene` and `sync_hold_deadline`.
+                entry.runtime.prepare_scene(
+                    PlatformChrome::MacOs,
+                    win_w,
+                    win_h,
+                    dpi_scale,
+                    cell_w_pt,
+                    cell_h_pt,
+                    preedit,
+                    entry.submitted_gen,
+                    entry.submitted_key.as_ref(),
+                    force_prepare,
+                )?
+            }
         };
 
-        let Some(scene) = scene else {
-            return;
+        let scene = prepared.scene;
+        let has_exit_banner = scene.chrome.exit_banner.is_some();
+        let banner_min_update = if has_exit_banner != entry.last_has_exit_banner {
+            entry.last_has_exit_banner = has_exit_banner;
+            Some((entry.window.clone(), cell_w_pt, cell_h_pt, has_exit_banner))
+        } else {
+            None
         };
 
         // Track preedit box rect if present for IME candidate popup placement.
@@ -798,25 +1044,42 @@ fn render_window(window_id: u64, force: bool) {
             .render_to_layer(&scene, &entry.layer, opaque, Some(deferred_wake))
         {
             Ok(true) => {
-                entry.pending_deferred_frame = false;
+                entry.submitted_gen = prepared.dirty_gen;
+                entry.submitted_key = Some(prepared.key);
+                entry.needs_surface_repaint = false;
             }
             Ok(false) => {
-                // All 3 IOSurface slots are currently in-flight or held by WindowServer.
-                // Mark this window as needing a forced rebuild on the next wakeup (both via
-                // Metal's completion handler AND an 8ms one-shot vsync retry in case 0 GPU
-                // command buffers remain in-flight while WindowServer holds IOSurfaceIsInUse).
-                entry.pending_deferred_frame = true;
-                schedule_deferred_retry(
-                    entry.id,
-                    Arc::clone(&entry.deferred_retry_scheduled),
-                    Arc::clone(&entry.wake_pending),
-                );
+                // All IOSurface slots are currently in-flight or held by WindowServer.
+                // Do NOT advance submitted_gen; keep needs_surface_repaint = true and
+                // schedule an 8ms one-shot retry only while the window is visible.
+                entry.needs_surface_repaint = true;
+                if entry.is_visible {
+                    schedule_deferred_retry(
+                        entry.id,
+                        Arc::clone(&entry.deferred_retry_scheduled),
+                        Arc::clone(&entry.wake_pending),
+                    );
+                }
             }
             Err(e) => {
                 tracing::warn!(error = %e, "Metal render_to_layer failed");
+                entry.needs_surface_repaint = true;
+                if entry.is_visible {
+                    schedule_deferred_retry(
+                        entry.id,
+                        Arc::clone(&entry.deferred_retry_scheduled),
+                        Arc::clone(&entry.wake_pending),
+                    );
+                }
             }
         }
-    });
+        banner_min_update
+    })
+    .flatten();
+
+    if let Some((window, cell_w_pt, cell_h_pt, has_exit_banner)) = min_size_update {
+        apply_min_window_size(&window, cell_w_pt, cell_h_pt, has_exit_banner);
+    }
 }
 
 fn terminate_application(mtm: MainThreadMarker) {
@@ -1156,14 +1419,11 @@ fn trigger_active_popover_action(action: PopoverAction) {
 
 fn entry_viewport_and_cell(entry: &WindowEntry) -> ((f32, f32), (f32, f32)) {
     let bounds = entry.view.bounds();
-    let vp = entry
-        .last_chrome
-        .as_ref()
-        .map(|c| (c.terminal_viewport.w, c.terminal_viewport.h))
-        .unwrap_or((
-            (bounds.size.width as f32).max(1.0),
-            (bounds.size.height as f32 - 36.0 - TERMINAL_TOP_PADDING_PT).max(1.0),
-        ));
+    let vp = compute_terminal_viewport_pt(
+        bounds.size.width as f32,
+        bounds.size.height as f32,
+        entry_has_exit_banner(entry),
+    );
     let m = entry.renderer.font_metrics();
     (vp, (m.cell_w_pt(), m.cell_h_pt()))
 }
@@ -1191,7 +1451,10 @@ define_class!(
             let wid = self.ivars().window_id.get();
             with_app_state(|state| {
                 state.active_window_id = Some(wid);
-                if let Some(entry) = state.windows.get(&wid) {
+                if let Some(entry) = state.windows.get_mut(&wid) {
+                    if compute_window_visible(&entry.window) {
+                        entry.is_visible = true;
+                    }
                     let (vp, cell) = entry_viewport_and_cell(entry);
                     entry.runtime.on_focus_change(true, vp, cell);
                 }
@@ -1204,6 +1467,7 @@ define_class!(
             let wid = self.ivars().window_id.get();
             with_app_state(|state| {
                 if let Some(entry) = state.windows.get(&wid) {
+                    entry.runtime.set_hovered_target(None);
                     let (vp, cell) = entry_viewport_and_cell(entry);
                     entry.runtime.on_focus_change(false, vp, cell);
                 }
@@ -1216,13 +1480,8 @@ define_class!(
             let wid = self.ivars().window_id.get();
             with_app_state(|state| {
                 if let Some(entry) = state.windows.get(&wid) {
-                    let bounds = entry.view.bounds();
-                    let vp = (
-                        (bounds.size.width as f32).max(1.0),
-                        (bounds.size.height as f32 - 36.0 - TERMINAL_TOP_PADDING_PT).max(1.0),
-                    );
-                    let m = entry.renderer.font_metrics();
-                    entry.runtime.on_window_resize(vp, (m.cell_w_pt(), m.cell_h_pt()));
+                    let (vp, cell) = entry_viewport_and_cell(entry);
+                    entry.runtime.on_window_resize(vp, cell);
                 }
             });
             render_window(wid, true);
@@ -1231,27 +1490,43 @@ define_class!(
         #[unsafe(method(windowDidChangeBackingProperties:))]
         fn window_did_change_backing_properties(&self, _notification: &NSNotification) {
             let wid = self.ivars().window_id.get();
+            sync_backing_scale_and_min_size(wid);
+            render_window(wid, true);
+        }
+
+        #[unsafe(method(windowDidChangeOcclusionState:))]
+        fn window_did_change_occlusion_state(&self, _notification: &NSNotification) {
+            let wid = self.ivars().window_id.get();
+            handle_visibility_event(wid, false);
+        }
+
+        #[unsafe(method(windowDidMiniaturize:))]
+        fn window_did_miniaturize(&self, _notification: &NSNotification) {
+            let wid = self.ivars().window_id.get();
             with_app_state(|state| {
-                let Some(entry) = state.windows.get_mut(&wid) else {
-                    return;
-                };
-                let new_scale = (entry.window.backingScaleFactor() as f32).max(1.0);
-                let old_scale = entry.renderer.font_metrics().scale_factor;
-                if (new_scale - old_scale).abs() > 0.01 {
-                    if let Err(e) = entry.renderer.rebuild_font(
-                        &entry.config.font_family,
-                        entry.config.font_size,
-                        new_scale,
-                    ) {
-                        tracing::warn!(error = %e, "failed to rebuild font atlas on DPI change");
-                        return;
-                    }
-                    entry.layer.setContentsScale(f64::from(new_scale));
-                    let (vp, cell) = entry_viewport_and_cell(entry);
-                    entry.runtime.on_window_resize(vp, cell);
+                if let Some(entry) = state.windows.get_mut(&wid) {
+                    entry.is_visible = false;
                 }
             });
-            render_window(wid, true);
+        }
+
+        #[unsafe(method(windowDidDeminiaturize:))]
+        fn window_did_deminiaturize(&self, _notification: &NSNotification) {
+            let wid = self.ivars().window_id.get();
+            handle_visibility_event(wid, true);
+        }
+
+        #[unsafe(method(windowDidExpose:))]
+        fn window_did_expose(&self, _notification: &NSNotification) {
+            let wid = self.ivars().window_id.get();
+            handle_visibility_event(wid, true);
+        }
+
+        #[unsafe(method(windowDidChangeScreen:))]
+        fn window_did_change_screen(&self, _notification: &NSNotification) {
+            let wid = self.ivars().window_id.get();
+            sync_backing_scale_and_min_size(wid);
+            handle_visibility_event(wid, true);
         }
 
         #[unsafe(method(windowWillClose:))]
@@ -1613,7 +1888,54 @@ define_class!(
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
-            self.handle_mouse_event(event, MouseAction::Motion, None, false);
+            let wid = self.ivars().window_id.get();
+            let (x, y) = self.event_point_top_left(event);
+            let mods = nsevent_mods_to_ghostty(event.modifierFlags());
+
+            with_app_state(|state| {
+                let Some(entry) = state.windows.get(&wid) else {
+                    return;
+                };
+                let (_, cell_pt) = entry_viewport_and_cell(entry);
+                let Some(chrome) = &entry.last_chrome else {
+                    return;
+                };
+                let hit = chrome.hit_test(x, y);
+                let hovered = match &hit {
+                    HitTarget::None
+                    | HitTarget::Terminal
+                    | HitTarget::WindowDrag
+                    | HitTarget::TrafficLights
+                    | HitTarget::PopoverBackground => None,
+                    _ => Some(hit.clone()),
+                };
+                entry.runtime.set_hovered_target(hovered);
+
+                if hit == HitTarget::Terminal {
+                    let vp = chrome.terminal_viewport;
+                    let input = make_mouse_input(
+                        MouseAction::Motion,
+                        None,
+                        mods,
+                        x - vp.x,
+                        y - vp.y,
+                        vp,
+                        cell_pt,
+                        entry.any_mouse_button_down,
+                    );
+                    entry.runtime.send_mouse(input, (vp.w, vp.h), cell_pt);
+                }
+            });
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            let wid = self.ivars().window_id.get();
+            with_app_state(|state| {
+                if let Some(entry) = state.windows.get(&wid) {
+                    entry.runtime.set_hovered_target(None);
+                }
+            });
         }
 
         #[unsafe(method(scrollWheel:))]

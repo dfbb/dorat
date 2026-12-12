@@ -8,13 +8,15 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dorat_core::config::Config;
 use dorat_core::grid::{
-    MIN_COLS, MIN_ROWS, ViewportTransform, compute_target_grid, compute_viewport_transform,
+    MIN_COLS, MIN_ROWS, ViewportTransform, compute_desktop_target_grid, compute_viewport_transform,
     inverse_map_point,
 };
+use dorat_core::icons::normalize_workspace_icon_id;
 use dorat_core::protocol::{
     ClientControl, ClientKind, PROTOCOL_VERSION, ProtocolError, ResizeReason, ServerControl,
     SnapshotPhase, TabGridSize, WireFrame,
@@ -30,7 +32,9 @@ use dorat_vt::{
 };
 use thiserror::Error;
 
-use crate::chrome::{ChromeLayout, ChromeViewState, PlatformChrome, PopoverKind, TopBarMetrics};
+use crate::chrome::{
+    ChromeLayout, ChromeViewState, HitTarget, PlatformChrome, PopoverKind, TopBarMetrics,
+};
 use crate::render_scene::{SceneFrame, build_scene};
 use crate::runtime::ClientAction;
 
@@ -38,6 +42,8 @@ use crate::runtime::ClientAction;
 pub const MAX_BACKGROUND_LRU_REPLICAS: usize = 2;
 /// Maximum total live VT replicas per window (`1` visible + `2` background LRU).
 pub const MAX_LIVE_REPLICAS: usize = 1 + MAX_BACKGROUND_LRU_REPLICAS;
+/// Maximum safety hold duration for DEC Mode 2026 Synchronized Output (BSU/ESU).
+pub const SYNC_OUTPUT_MAX_HOLD: Duration = Duration::from_millis(150);
 const DEFAULT_CONTINUATION_MAX_BYTES: usize = 65536;
 
 #[derive(Debug, Error)]
@@ -102,7 +108,8 @@ struct TabReplica {
     cell_h_px: u32,
     selection: Option<((u16, u16), (u16, u16))>,
     selecting_drag: bool,
-    cached_frame: Option<RenderFrame>,
+    viewport_scroll_offset: usize,
+    last_frame: Option<RenderFrame>,
     render_dirty: bool,
 }
 
@@ -133,7 +140,8 @@ impl TabReplica {
             cell_h_px: cell_h_px.max(1),
             selection: None,
             selecting_drag: false,
-            cached_frame: None,
+            viewport_scroll_offset: 0,
+            last_frame: None,
             render_dirty: true,
         })
     }
@@ -164,7 +172,8 @@ impl TabReplica {
             cell_h_px: cell_h_px.max(1),
             selection: None,
             selecting_drag: false,
-            cached_frame: None,
+            viewport_scroll_offset: 0,
+            last_frame: None,
             render_dirty: true,
         })
     }
@@ -179,14 +188,21 @@ impl TabReplica {
         }
     }
 
-    fn refresh_render_frame(&mut self) -> Result<&RenderFrame, VtError> {
-        if self.render_dirty || self.cached_frame.is_none() {
+    fn render_frame(&mut self) -> Result<&RenderFrame, VtError> {
+        if self.render_dirty || self.last_frame.is_none() {
             let frame = self.render_state.update(self.vt.terminal())?;
-            self.cached_frame = Some(frame);
+            self.last_frame = Some(frame);
             self.render_dirty = false;
         }
-        Ok(self.cached_frame.as_ref().expect("cached frame populated"))
+        Ok(self.last_frame.as_ref().expect("last_frame populated"))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncOutputHold {
+    None,
+    Holding { since: Instant },
+    TimedOut,
 }
 
 pub struct WindowSessionView {
@@ -221,18 +237,25 @@ pub struct WindowSessionView {
     pub available_themes: Vec<String>,
     pub active_popover: PopoverKind,
     pub pending_delete_workspace: Option<WorkspaceId>,
+    pub icon_picker_workspace: Option<WorkspaceId>,
     pub pending_stop_server_confirm: bool,
     pub status_message: Option<String>,
     pub metrics: TopBarMetrics,
 
+    hovered_target: Option<HitTarget>,
     extra_theme_dirs: Vec<PathBuf>,
     last_view_px: (f32, f32),
     last_cell_px: (f32, f32),
+    last_sent_resize: Option<(TabId, u16, u16, u32, u32)>,
+    last_server_instance_id: Option<String>,
+    last_server_pid: Option<u32>,
     had_any_workspace: bool,
     attached_tab_id: Option<TabId>,
     replicas: HashMap<TabId, TabReplica>,
     background_lru: VecDeque<TabId>,
-    dirty: bool,
+    sync_hold: SyncOutputHold,
+    dirty_gen: u64,
+    config_gen: u64,
 }
 
 impl WindowSessionView {
@@ -275,17 +298,24 @@ impl WindowSessionView {
             available_themes,
             active_popover: PopoverKind::None,
             pending_delete_workspace: None,
+            icon_picker_workspace: None,
             pending_stop_server_confirm: false,
             status_message: None,
             metrics: TopBarMetrics::default(),
+            hovered_target: None,
             extra_theme_dirs: Vec::new(),
             last_view_px: (1024.0, 720.0),
             last_cell_px: (8.0, 16.0),
+            last_sent_resize: None,
+            last_server_instance_id: None,
+            last_server_pid: None,
             had_any_workspace: false,
             attached_tab_id: None,
             replicas: HashMap::new(),
             background_lru: VecDeque::new(),
-            dirty: true,
+            sync_hold: SyncOutputHold::None,
+            dirty_gen: 1,
+            config_gen: 1,
         }
     }
 
@@ -324,16 +354,122 @@ impl WindowSessionView {
         .expect("Hello serializes cleanly")
     }
 
-    pub fn is_dirty(&self) -> bool {
-        self.dirty
+    pub fn dirty_gen(&self) -> u64 {
+        self.dirty_gen
+    }
+
+    pub fn config_gen(&self) -> u64 {
+        self.config_gen
     }
 
     pub fn mark_dirty(&mut self) {
-        self.dirty = true;
+        self.dirty_gen = self.dirty_gen.saturating_add(1);
     }
 
-    pub fn clear_dirty(&mut self) {
-        self.dirty = false;
+    pub fn mark_config_dirty(&mut self) {
+        self.config_gen = self.config_gen.saturating_add(1);
+        self.dirty_gen = self.dirty_gen.saturating_add(1);
+    }
+
+    pub fn set_hovered_target(&mut self, target: Option<HitTarget>) -> bool {
+        if self.hovered_target != target {
+            self.hovered_target = target;
+            self.mark_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn hovered_target(&self) -> Option<&HitTarget> {
+        self.hovered_target.as_ref()
+    }
+
+    pub fn server_instance_id(&self) -> Option<&str> {
+        self.last_server_instance_id.as_deref()
+    }
+
+    /// Toggles the inline 64-icon picker for `ws_id` inside the Workspace popover.
+    pub fn toggle_workspace_icon_picker(&mut self, ws_id: WorkspaceId) {
+        if self.icon_picker_workspace.as_deref() == Some(ws_id.as_str()) {
+            self.icon_picker_workspace = None;
+        } else {
+            self.icon_picker_workspace = Some(ws_id);
+            self.pending_delete_workspace = None;
+        }
+        self.mark_dirty();
+    }
+
+    /// Applies a chosen preset workspace icon, emitting `ClientControl::UpdateWorkspace`
+    /// and closing the inline icon picker.
+    pub fn select_workspace_icon(&mut self, ws_id: WorkspaceId, icon_id: &str) -> Vec<WireFrame> {
+        let normalized = normalize_workspace_icon_id(icon_id);
+        let mut outbound = Vec::new();
+        if let Ok(frame) = WireFrame::client_control(&ClientControl::UpdateWorkspace {
+            workspace_id: ws_id.clone(),
+            name: None,
+            color: None,
+            icon: Some(normalized.to_string()),
+        }) {
+            outbound.push(frame);
+        }
+        if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == ws_id) {
+            ws.icon = normalized.to_string();
+        }
+        self.icon_picker_workspace = None;
+        self.mark_dirty();
+        outbound
+    }
+
+    fn active_terminal_sync_output_enabled(&self) -> bool {
+        self.viewed_tab_id
+            .as_deref()
+            .and_then(|tid| self.replicas.get(tid))
+            .is_some_and(|r| r.vt.terminal().is_synchronized_output_enabled())
+    }
+
+    fn refresh_active_sync_hold(&mut self, now: Instant) {
+        if self.active_terminal_sync_output_enabled() {
+            match self.sync_hold {
+                SyncOutputHold::None => {
+                    self.sync_hold = SyncOutputHold::Holding { since: now };
+                }
+                SyncOutputHold::Holding { since } => {
+                    if now.saturating_duration_since(since) >= SYNC_OUTPUT_MAX_HOLD {
+                        self.sync_hold = SyncOutputHold::TimedOut;
+                    }
+                }
+                SyncOutputHold::TimedOut => {}
+            }
+        } else {
+            self.sync_hold = SyncOutputHold::None;
+        }
+    }
+
+    /// Returns `true` while DEC Mode 2026 Synchronized Output is active on the viewed tab
+    /// and still within the `150ms` safety deadline.
+    pub fn is_sync_output_held(&mut self, now: Instant) -> bool {
+        self.refresh_active_sync_hold(now);
+        matches!(self.sync_hold, SyncOutputHold::Holding { .. })
+    }
+
+    /// Returns the instant at which an active DEC Mode 2026 hold will expire, or `None`.
+    pub fn sync_hold_deadline_at(&mut self, now: Instant) -> Option<Instant> {
+        self.refresh_active_sync_hold(now);
+        match self.sync_hold {
+            SyncOutputHold::Holding { since } => Some(since + SYNC_OUTPUT_MAX_HOLD),
+            SyncOutputHold::None | SyncOutputHold::TimedOut => None,
+        }
+    }
+
+    pub fn sync_hold_deadline(&mut self) -> Option<Instant> {
+        self.sync_hold_deadline_at(Instant::now())
+    }
+
+    pub(crate) fn expire_sync_hold_if_due(&mut self, now: Instant) -> bool {
+        let was_holding = matches!(self.sync_hold, SyncOutputHold::Holding { .. });
+        self.refresh_active_sync_hold(now);
+        was_holding && !matches!(self.sync_hold, SyncOutputHold::Holding { .. })
     }
 
     pub fn last_viewport_metrics(&self) -> ((f32, f32), (f32, f32)) {
@@ -401,7 +537,38 @@ impl WindowSessionView {
     pub fn on_disconnected(&mut self) {
         self.connected = false;
         self.attached_tab_id = None;
-        self.dirty = true;
+        self.last_sent_resize = None;
+        self.sync_hold = SyncOutputHold::None;
+        self.mark_dirty();
+    }
+
+    fn is_tab_subscribed(&self, tab_id: &str) -> bool {
+        self.viewed_tab_id.as_deref() == Some(tab_id)
+            || self.background_lru.iter().any(|id| id == tab_id)
+    }
+
+    fn handle_seq_gap(&mut self, tab_id: &str, effects: &mut ViewEffects) {
+        self.replicas.remove(tab_id);
+        self.remove_from_lru(tab_id);
+        if self.attached_tab_id.as_deref() == Some(tab_id) {
+            self.attached_tab_id = None;
+        }
+        if self.viewed_tab_id.as_deref() == Some(tab_id) {
+            self.sync_hold = SyncOutputHold::None;
+            self.emit_attach_for_tab_with_snapshot(
+                tab_id,
+                None,
+                self.prefer_snapshot(),
+                &mut effects.outbound,
+            );
+            self.attached_tab_id = Some(tab_id.to_string());
+            self.mark_dirty();
+            effects.actions.push(ClientAction::Redraw);
+        } else {
+            effects.push_control(&ClientControl::DetachTab {
+                tab_id: tab_id.to_string(),
+            });
+        }
     }
 
     /// Processes a single `WireFrame` received from `dorat server`.
@@ -415,15 +582,45 @@ impl WindowSessionView {
                 }
             }
             WireFrame::PtyOutput { tab_id, seq, data } => {
+                let gap = self
+                    .replicas
+                    .get(&tab_id)
+                    .is_some_and(|r| r.last_seq > 0 && seq > r.last_seq.saturating_add(1));
+                if gap {
+                    tracing::warn!(
+                        tab_id = %tab_id,
+                        seq,
+                        "PtyOutput sequence gap detected; dropping replica and requesting resync"
+                    );
+                    self.handle_seq_gap(&tab_id, &mut effects);
+                    return Ok(effects);
+                }
+
                 if let Some(replica) = self.replicas.get_mut(&tab_id) {
                     if seq <= replica.last_seq {
                         return Ok(effects);
                     }
+                    let prev_scrollback = replica.vt.terminal().scrollback_rows();
                     replica.vt.terminal_mut().vt_write(&data);
+                    let new_scrollback = replica.vt.terminal().scrollback_rows();
+                    if replica.viewport_scroll_offset > 0 {
+                        if new_scrollback == 0 {
+                            replica.viewport_scroll_offset = 0;
+                        } else if new_scrollback > prev_scrollback {
+                            replica.viewport_scroll_offset = replica
+                                .viewport_scroll_offset
+                                .saturating_add(new_scrollback - prev_scrollback)
+                                .min(new_scrollback);
+                        } else {
+                            replica.viewport_scroll_offset =
+                                replica.viewport_scroll_offset.min(new_scrollback);
+                        }
+                    }
                     replica.last_seq = seq;
                     replica.render_dirty = true;
                     if self.viewed_tab_id.as_deref() == Some(tab_id.as_str()) {
-                        self.dirty = true;
+                        self.refresh_active_sync_hold(Instant::now());
+                        self.mark_dirty();
                         effects.actions.push(ClientAction::Redraw);
                     }
                 }
@@ -445,8 +642,34 @@ impl WindowSessionView {
                         cell_h_px,
                     },
                 );
+                if self.last_sent_resize.as_ref().is_some_and(|(tid, c, r, cw, ch)| {
+                    tid == &tab_id
+                        && (*c != cols
+                            || *r != rows
+                            || *cw != cell_w_px.max(1)
+                            || *ch != cell_h_px.max(1))
+                }) {
+                    self.last_sent_resize = None;
+                }
+
+                let gap = seq > 0
+                    && self
+                        .replicas
+                        .get(&tab_id)
+                        .is_some_and(|r| r.last_seq > 0 && seq > r.last_seq.saturating_add(1));
+                if gap {
+                    tracing::warn!(
+                        tab_id = %tab_id,
+                        seq,
+                        "PtyResizeEvent sequence gap detected; dropping replica and requesting resync"
+                    );
+                    self.handle_seq_gap(&tab_id, &mut effects);
+                    return Ok(effects);
+                }
+
                 if let Some(replica) = self.replicas.get_mut(&tab_id)
-                    && (seq > replica.last_seq || (seq == 0 && (replica.cols != cols || replica.rows != rows)))
+                    && (seq > replica.last_seq
+                        || (seq == 0 && (replica.cols != cols || replica.rows != rows)))
                 {
                     let _ = replica.vt.terminal_mut().resize(
                         cols.max(1),
@@ -458,12 +681,15 @@ impl WindowSessionView {
                     replica.rows = rows;
                     replica.cell_w_px = cell_w_px.max(1);
                     replica.cell_h_px = cell_h_px.max(1);
+                    let new_scrollback = replica.vt.terminal().scrollback_rows();
+                    replica.viewport_scroll_offset =
+                        replica.viewport_scroll_offset.min(new_scrollback);
                     if seq > replica.last_seq {
                         replica.last_seq = seq;
                     }
                     replica.render_dirty = true;
                     if self.viewed_tab_id.as_deref() == Some(tab_id.as_str()) {
-                        self.dirty = true;
+                        self.mark_dirty();
                         effects.actions.push(ClientAction::Redraw);
                     }
                 }
@@ -504,6 +730,7 @@ impl WindowSessionView {
                 vt_build_id,
                 server_version,
                 server_pid,
+                server_instance_id,
                 resize_pull_scrollback,
                 scrollback_max_bytes,
                 continuation_max_bytes,
@@ -517,10 +744,27 @@ impl WindowSessionView {
                         actual: protocol_version,
                     });
                 }
+
+                let instance_changed = !server_instance_id.is_empty()
+                    && self
+                        .last_server_instance_id
+                        .as_deref()
+                        .is_some_and(|prev| !prev.is_empty() && prev != server_instance_id);
+                let pid_changed = self
+                    .last_server_pid
+                    .is_some_and(|prev| prev != server_pid);
+                let server_restarted = instance_changed || pid_changed;
+
                 self.connected = true;
                 self.client_id = Some(client_id);
                 self.server_version = Some(server_version);
                 self.server_pid = Some(server_pid);
+                self.last_server_pid = Some(server_pid);
+                if !server_instance_id.is_empty() {
+                    self.last_server_instance_id = Some(server_instance_id);
+                } else if pid_changed {
+                    self.last_server_instance_id = None;
+                }
                 self.resize_pull_scrollback = resize_pull_scrollback;
                 self.scrollback_max_bytes = scrollback_max_bytes;
                 self.continuation_max_bytes = if continuation_max_bytes > 0 {
@@ -532,16 +776,32 @@ impl WindowSessionView {
                 self.conpty_fallback = conpty_fallback;
                 self.version_skew_notice = vt_build_id != dorat_vt::vt_build_id();
                 self.attached_tab_id = None;
-                self.dirty = true;
+                self.last_sent_resize = None;
 
-                // Re-apply authoritative Welcome options onto any warm replicas.
-                for replica in self.replicas.values_mut() {
-                    let term = replica.vt.terminal_mut();
-                    let _ = term.set_resize_pull_scrollback(self.resize_pull_scrollback);
-                    let _ = term.set_scrollback_max_bytes(self.scrollback_max_bytes);
-                    let _ = term.set_continuation_max_bytes(self.continuation_max_bytes);
+                if server_restarted {
+                    tracing::info!(
+                        server_pid,
+                        server_instance_id = self.last_server_instance_id.as_deref().unwrap_or(""),
+                        "server restart detected on Welcome; wiping stale replicas"
+                    );
+                    self.replicas.clear();
+                    self.background_lru.clear();
+                    self.sync_hold = SyncOutputHold::None;
+                    if let Some(tab_id) = self.viewed_tab_id.clone() {
+                        self.emit_attach_for_tab(&tab_id, None, &mut effects.outbound);
+                        self.attached_tab_id = Some(tab_id);
+                    }
+                } else {
+                    // Re-apply authoritative Welcome options onto any warm replicas.
+                    for replica in self.replicas.values_mut() {
+                        let term = replica.vt.terminal_mut();
+                        let _ = term.set_resize_pull_scrollback(self.resize_pull_scrollback);
+                        let _ = term.set_scrollback_max_bytes(self.scrollback_max_bytes);
+                        let _ = term.set_continuation_max_bytes(self.continuation_max_bytes);
+                    }
                 }
 
+                self.mark_dirty();
                 effects.push_control(&ClientControl::QueryServerStatus);
                 effects.actions.push(ClientAction::Redraw);
             }
@@ -556,6 +816,17 @@ impl WindowSessionView {
                 self.workspaces = workspaces;
                 self.tabs = tabs.into_iter().map(|t| (t.id.clone(), t)).collect();
                 self.tab_sizes = tab_sizes;
+
+                if let Some(picker_ws) = self.icon_picker_workspace.as_deref()
+                    && !self.workspaces.iter().any(|w| w.id == picker_ws)
+                {
+                    self.icon_picker_workspace = None;
+                }
+                if let Some(del_ws) = self.pending_delete_workspace.as_deref()
+                    && !self.workspaces.iter().any(|w| w.id == del_ws)
+                {
+                    self.pending_delete_workspace = None;
+                }
 
                 // Prune dead replicas no longer present on the server.
                 self.replicas.retain(|tid, _| self.tabs.contains_key(tid));
@@ -574,10 +845,12 @@ impl WindowSessionView {
                     self.viewed_workspace_id = None;
                     self.viewed_tab_id = None;
                     self.attached_tab_id = None;
+                    self.last_sent_resize = None;
+                    self.sync_hold = SyncOutputHold::None;
                     if !self.is_remote && self.had_any_workspace {
                         effects.actions.push(ClientAction::CloseWindow);
                     }
-                    self.dirty = true;
+                    self.mark_dirty();
                     effects.actions.push(ClientAction::Redraw);
                     return Ok(());
                 }
@@ -604,12 +877,19 @@ impl WindowSessionView {
                 if tab_changed {
                     let prev_tab = self.viewed_tab_id.take();
                     self.viewed_tab_id = desired_tab.clone();
+                    self.last_sent_resize = None;
+                    self.sync_hold = SyncOutputHold::None;
                     if let Some(old_id) = prev_tab {
-                        self.push_background_lru(old_id, &mut effects.outbound);
+                        if self.replicas.contains_key(&old_id) {
+                            self.push_background_lru(old_id, &mut effects.outbound);
+                        } else if self.attached_tab_id.as_deref() == Some(old_id.as_str()) {
+                            effects.push_control(&ClientControl::DetachTab { tab_id: old_id });
+                        }
                     }
                     if let Some(new_id) = desired_tab.as_deref() {
                         self.remove_from_lru(new_id);
                     }
+                    self.refresh_active_sync_hold(Instant::now());
                 }
 
                 if let Some(tab_id) = self.viewed_tab_id.clone() {
@@ -629,7 +909,7 @@ impl WindowSessionView {
                     self.attached_tab_id = None;
                 }
 
-                self.dirty = true;
+                self.mark_dirty();
                 effects.actions.push(ClientAction::Redraw);
             }
             ServerControl::TabResized {
@@ -638,8 +918,12 @@ impl WindowSessionView {
                 rows,
                 cell_w_px,
                 cell_h_px,
-                seq,
+                seq: _,
             } => {
+                // Control-plane `TabResized` is strictly metadata-only: NEVER call
+                // `replica.vt.terminal_mut().resize(...)` out-of-band here! Only ordered
+                // data-plane frames (`PtyResizeEvent`, `SnapshotPhase::Ready`, `FormatterSync`)
+                // may resize a live replica VT.
                 self.tab_sizes.insert(
                     tab_id.clone(),
                     TabGridSize {
@@ -649,35 +933,19 @@ impl WindowSessionView {
                         cell_h_px,
                     },
                 );
-                // Control-plane `TabResized` broadcasts must NEVER advance `replica.last_seq`:
-                // only ordered data-plane frames (`PtyOutput`, `PtyResizeEvent`,
-                // `SnapshotChunk::Ready`, `FormatterSync`) advance the replay cursor.
-                if let Some(replica) = self.replicas.get_mut(&tab_id)
-                    && (seq > replica.last_seq
-                        || (seq == 0 && (replica.cols != cols || replica.rows != rows)))
-                {
-                    let cw = cell_w_px.max(1);
-                    let ch = cell_h_px.max(1);
-                    if replica.cols != cols
-                        || replica.rows != rows
-                        || replica.cell_w_px != cw
-                        || replica.cell_h_px != ch
-                    {
-                        let _ = replica.vt.terminal_mut().resize(
-                            cols.max(1),
-                            rows.max(1),
-                            cw,
-                            ch,
-                        );
-                        replica.cols = cols;
-                        replica.rows = rows;
-                        replica.cell_w_px = cw;
-                        replica.cell_h_px = ch;
-                        replica.render_dirty = true;
-                    }
+                if self.last_sent_resize.as_ref().is_some_and(|(tid, c, r, cw, ch)| {
+                    tid == &tab_id
+                        && (*c != cols
+                            || *r != rows
+                            || *cw != cell_w_px.max(1)
+                            || *ch != cell_h_px.max(1))
+                }) {
+                    self.last_sent_resize = None;
                 }
-                if self.viewed_tab_id.as_deref() == Some(tab_id.as_str()) {
-                    self.dirty = true;
+                if self.viewed_tab_id.as_deref() == Some(tab_id.as_str())
+                    && !self.replicas.contains_key(&tab_id)
+                {
+                    self.mark_dirty();
                     effects.actions.push(ClientAction::Redraw);
                 }
             }
@@ -697,10 +965,13 @@ impl WindowSessionView {
                     if self.attached_tab_id.as_deref() == Some(tab_id.as_str()) {
                         self.attached_tab_id = None;
                     }
+                    if self.viewed_tab_id.as_deref() == Some(tab_id.as_str()) {
+                        self.sync_hold = SyncOutputHold::None;
+                    }
                 } else if let Some(tab) = self.tabs.get_mut(&tab_id) {
                     tab.exit_state = TabExitState::ExitedAbnormal { code, signal };
                 }
-                self.dirty = true;
+                self.mark_dirty();
                 effects.actions.push(ClientAction::Redraw);
             }
             ServerControl::TabAttention { tab_id, attention } => {
@@ -710,7 +981,7 @@ impl WindowSessionView {
                 if attention {
                     effects.actions.push(ClientAction::Bell);
                 }
-                self.dirty = true;
+                self.mark_dirty();
                 effects.actions.push(ClientAction::Redraw);
             }
             ServerControl::DesktopNotification {
@@ -724,13 +995,29 @@ impl WindowSessionView {
                 effects.actions.push(ClientAction::CopyClipboard(text));
             }
             ServerControl::ResyncRequired { tab_id, .. } => {
-                self.replicas.remove(&tab_id);
-                self.remove_from_lru(&tab_id);
-                if self.viewed_tab_id.as_deref() == Some(tab_id.as_str()) {
-                    self.emit_attach_for_tab(&tab_id, None, &mut effects.outbound);
-                    self.attached_tab_id = Some(tab_id);
+                if tab_id.is_empty() {
+                    self.replicas.clear();
+                    self.background_lru.clear();
+                    self.attached_tab_id = None;
+                    self.last_sent_resize = None;
+                    self.sync_hold = SyncOutputHold::None;
+                    if let Some(viewed) = self.viewed_tab_id.clone() {
+                        self.emit_attach_for_tab(&viewed, None, &mut effects.outbound);
+                        self.attached_tab_id = Some(viewed);
+                    }
+                } else {
+                    self.replicas.remove(&tab_id);
+                    self.remove_from_lru(&tab_id);
+                    if self.attached_tab_id.as_deref() == Some(tab_id.as_str()) {
+                        self.attached_tab_id = None;
+                    }
+                    if self.viewed_tab_id.as_deref() == Some(tab_id.as_str()) {
+                        self.sync_hold = SyncOutputHold::None;
+                        self.emit_attach_for_tab(&tab_id, None, &mut effects.outbound);
+                        self.attached_tab_id = Some(tab_id);
+                    }
                 }
-                self.dirty = true;
+                self.mark_dirty();
                 effects.actions.push(ClientAction::Redraw);
             }
             ServerControl::OpenNewWindow => {
@@ -751,12 +1038,12 @@ impl WindowSessionView {
                     None
                 };
                 self.conpty_fallback = conpty_fallback;
-                self.dirty = true;
+                self.mark_dirty();
                 effects.actions.push(ClientAction::Redraw);
             }
             ServerControl::Error { code, message } => {
                 self.status_message = Some(format!("{code}: {message}"));
-                self.dirty = true;
+                self.mark_dirty();
                 effects.actions.push(ClientAction::Redraw);
             }
             ServerControl::Pong { .. } => {}
@@ -773,10 +1060,45 @@ impl WindowSessionView {
         data: &[u8],
         effects: &mut ViewEffects,
     ) -> Result<(), ClientViewError> {
+        if !self.is_tab_subscribed(&tab_id) {
+            tracing::debug!(
+                tab_id = %tab_id,
+                ?phase,
+                "dropping late SnapshotChunk for unsubscribed/detached tab"
+            );
+            return Ok(());
+        }
+
         match phase {
             SnapshotPhase::Ready => {
                 let max_cont = self.continuation_max_bytes.max(DEFAULT_CONTINUATION_MAX_BYTES);
-                let mut restore = SnapshotRestore::from_ready_chunk(data, true, max_cont)?;
+                let mut restore = match SnapshotRestore::from_ready_chunk(data, true, max_cont) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::warn!(
+                            tab_id = %tab_id,
+                            error = %e,
+                            "snapshot Ready chunk decode failed; falling back to FormatterSync"
+                        );
+                        self.replicas.remove(&tab_id);
+                        self.remove_from_lru(&tab_id);
+                        if self.viewed_tab_id.as_deref() == Some(tab_id.as_str()) {
+                            self.sync_hold = SyncOutputHold::None;
+                            self.emit_attach_for_tab_with_snapshot(
+                                &tab_id,
+                                None,
+                                false,
+                                &mut effects.outbound,
+                            );
+                            self.attached_tab_id = Some(tab_id);
+                            self.mark_dirty();
+                            effects.actions.push(ClientAction::Redraw);
+                        } else {
+                            effects.push_control(&ClientControl::DetachTab { tab_id });
+                        }
+                        return Ok(());
+                    }
+                };
 
                 // Immediately re-apply Welcome state-affecting options.
                 {
@@ -823,9 +1145,11 @@ impl WindowSessionView {
                 } else {
                     self.remove_from_lru(&tab_id);
                     self.enforce_replica_cap(&mut effects.outbound);
+                    self.sync_hold = SyncOutputHold::None;
+                    self.refresh_active_sync_hold(Instant::now());
                 }
 
-                self.dirty = true;
+                self.mark_dirty();
                 effects.actions.push(ClientAction::Redraw);
             }
             SnapshotPhase::HistoryRecord => {
@@ -852,7 +1176,7 @@ impl WindowSessionView {
                     }
                     replica.render_dirty = true;
                     if self.viewed_tab_id.as_deref() == Some(tab_id.as_str()) {
-                        self.dirty = true;
+                        self.mark_dirty();
                         effects.actions.push(ClientAction::Redraw);
                     }
                 }
@@ -865,7 +1189,7 @@ impl WindowSessionView {
                     replica.active_sync_id = None;
                     replica.render_dirty = true;
                     if self.viewed_tab_id.as_deref() == Some(tab_id.as_str()) {
-                        self.dirty = true;
+                        self.mark_dirty();
                         effects.actions.push(ClientAction::Redraw);
                     }
                 }
@@ -885,6 +1209,14 @@ impl WindowSessionView {
         data: &[u8],
         effects: &mut ViewEffects,
     ) -> Result<(), ClientViewError> {
+        if !self.is_tab_subscribed(&tab_id) {
+            tracing::debug!(
+                tab_id = %tab_id,
+                "dropping late FormatterSync for unsubscribed/detached tab"
+            );
+            return Ok(());
+        }
+
         let (cw, ch) = self
             .tab_sizes
             .get(&tab_id)
@@ -928,9 +1260,11 @@ impl WindowSessionView {
         } else {
             self.remove_from_lru(&tab_id);
             self.enforce_replica_cap(&mut effects.outbound);
+            self.sync_hold = SyncOutputHold::None;
+            self.refresh_active_sync_hold(Instant::now());
         }
 
-        self.dirty = true;
+        self.mark_dirty();
         effects.actions.push(ClientAction::Redraw);
         Ok(())
     }
@@ -975,7 +1309,7 @@ impl WindowSessionView {
         view_px: (f32, f32),
         cell_px: (f32, f32),
     ) -> (u16, u16, u32, u32) {
-        let target = compute_target_grid(view_px.0, view_px.1, cell_px.0, cell_px.1);
+        let target = compute_desktop_target_grid(view_px.0, view_px.1, cell_px.0, cell_px.1);
         let cw = cell_px.0.round().max(1.0) as u32;
         let ch = cell_px.1.round().max(1.0) as u32;
         (target.cols, target.rows, cw, ch)
@@ -985,6 +1319,21 @@ impl WindowSessionView {
         &self,
         tab_id: &str,
         explicit_reason: Option<ResizeReason>,
+        outbound: &mut Vec<WireFrame>,
+    ) {
+        self.emit_attach_for_tab_with_snapshot(
+            tab_id,
+            explicit_reason,
+            self.prefer_snapshot(),
+            outbound,
+        );
+    }
+
+    fn emit_attach_for_tab_with_snapshot(
+        &self,
+        tab_id: &str,
+        explicit_reason: Option<ResizeReason>,
+        prefer_snapshot: bool,
         outbound: &mut Vec<WireFrame>,
     ) {
         let last_seq = self.replicas.get(tab_id).map(|r| r.last_seq);
@@ -1007,7 +1356,7 @@ impl WindowSessionView {
         if let Ok(frame) = WireFrame::client_control(&ClientControl::AttachTab {
             tab_id: tab_id.to_string(),
             last_seq,
-            prefer_snapshot: self.prefer_snapshot(),
+            prefer_snapshot,
             cols,
             rows,
             cell_w_px,
@@ -1029,7 +1378,8 @@ impl WindowSessionView {
         self.focused = focused;
         self.last_view_px = view_px;
         self.last_cell_px = cell_px;
-        self.dirty = true;
+        self.last_sent_resize = None;
+        self.mark_dirty();
 
         let mut outbound = Vec::new();
         if let Ok(frame) = WireFrame::client_control(&ClientControl::SetFocus {
@@ -1070,7 +1420,9 @@ impl WindowSessionView {
     ) -> Vec<WireFrame> {
         self.last_view_px = view_px;
         self.last_cell_px = cell_px;
-        self.dirty = true;
+        self.last_sent_resize = None;
+        self.sync_hold = SyncOutputHold::None;
+        self.mark_dirty();
 
         if let Some(meta) = self.tabs.get_mut(&tab_id) {
             self.viewed_workspace_id = Some(meta.workspace_id.clone());
@@ -1082,10 +1434,18 @@ impl WindowSessionView {
         if let Some(old_id) = prev
             && old_id != tab_id
         {
-            self.push_background_lru(old_id, &mut outbound);
+            if self.replicas.contains_key(&old_id) {
+                self.push_background_lru(old_id, &mut outbound);
+            } else if self.attached_tab_id.as_deref() == Some(old_id.as_str())
+                && let Ok(frame) =
+                    WireFrame::client_control(&ClientControl::DetachTab { tab_id: old_id })
+            {
+                outbound.push(frame);
+            }
         }
         self.remove_from_lru(&tab_id);
         self.enforce_replica_cap(&mut outbound);
+        self.refresh_active_sync_hold(Instant::now());
 
         let attach_reason = if self.focused && self.client_kind.is_desktop() {
             Some(ResizeReason::DesktopTabSwitch)
@@ -1118,7 +1478,9 @@ impl WindowSessionView {
         self.last_cell_px = cell_px;
         self.active_popover = PopoverKind::None;
         self.pending_delete_workspace = None;
-        self.dirty = true;
+        self.icon_picker_workspace = None;
+        self.last_sent_resize = None;
+        self.mark_dirty();
 
         let target_tab = self
             .workspaces
@@ -1141,9 +1503,17 @@ impl WindowSessionView {
         // Empty named workspace: keep old tab warm in LRU (subject to cap), detach focus from any tab.
         let mut outbound = Vec::new();
         if let Some(old_id) = self.viewed_tab_id.take() {
-            self.push_background_lru(old_id, &mut outbound);
+            if self.replicas.contains_key(&old_id) {
+                self.push_background_lru(old_id, &mut outbound);
+            } else if self.attached_tab_id.as_deref() == Some(old_id.as_str())
+                && let Ok(frame) =
+                    WireFrame::client_control(&ClientControl::DetachTab { tab_id: old_id })
+            {
+                outbound.push(frame);
+            }
         }
         self.attached_tab_id = None;
+        self.sync_hold = SyncOutputHold::None;
         if self.focused
             && let Ok(frame) = WireFrame::client_control(&ClientControl::SetFocus {
                 tab_id: None,
@@ -1155,7 +1525,8 @@ impl WindowSessionView {
         outbound
     }
 
-    /// Decision 3: focused desktop window resize emits `ResizeTab(..., ResizeReason::DesktopResize)`.
+    /// Decision 3: focused desktop window resize emits `ResizeTab(..., ResizeReason::DesktopResize)`,
+    /// deduplicated by `(tab_id, cols, rows, cell_w_px, cell_h_px)`.
     pub fn on_window_resize(
         &mut self,
         view_px: (f32, f32),
@@ -1163,7 +1534,7 @@ impl WindowSessionView {
     ) -> Vec<WireFrame> {
         self.last_view_px = view_px;
         self.last_cell_px = cell_px;
-        self.dirty = true;
+        self.mark_dirty();
 
         let mut outbound = Vec::new();
         if self.focused
@@ -1171,6 +1542,11 @@ impl WindowSessionView {
             && let Some(tab_id) = self.viewed_tab_id.clone()
         {
             let (cols, rows, cell_w_px, cell_h_px) = self.compute_desktop_resize(view_px, cell_px);
+            let resize_key = (tab_id.clone(), cols, rows, cell_w_px, cell_h_px);
+            if self.last_sent_resize.as_ref() == Some(&resize_key) {
+                return outbound;
+            }
+            self.last_sent_resize = Some(resize_key);
             if let Ok(frame) = WireFrame::client_control(&ClientControl::ResizeTab {
                 tab_id,
                 cols,
@@ -1189,7 +1565,8 @@ impl WindowSessionView {
     pub fn manual_fit(&mut self, view_px: (f32, f32), cell_px: (f32, f32)) -> Vec<WireFrame> {
         self.last_view_px = view_px;
         self.last_cell_px = cell_px;
-        self.dirty = true;
+        self.last_sent_resize = None;
+        self.mark_dirty();
 
         let mut outbound = Vec::new();
         if let Some(tab_id) = self.viewed_tab_id.clone() {
@@ -1209,6 +1586,7 @@ impl WindowSessionView {
     }
 
     /// Encodes a key event using the active tab's `KeyEncoder` (always forcing `WIN32_INPUT=false`).
+    /// If the active viewport was scrolled up in scrollback, snaps to bottom and bumps `dirty_gen`.
     pub fn encode_key(&mut self, input: KeyInput) -> Option<WireFrame> {
         let tab_id = self.viewed_tab_id.clone()?;
         let replica = self.replicas.get_mut(&tab_id)?;
@@ -1217,9 +1595,13 @@ impl WindowSessionView {
         if bytes.is_empty() {
             return None;
         }
+        let scrolled_back = replica.viewport_scroll_offset > 0;
         let _ = replica.vt.terminal_mut().scroll_viewport_bottom();
-        replica.render_dirty = true;
-        self.dirty = true;
+        replica.viewport_scroll_offset = 0;
+        if scrolled_back {
+            replica.render_dirty = true;
+            self.mark_dirty();
+        }
         Some(WireFrame::PtyInput {
             tab_id,
             data: Bytes::from(bytes),
@@ -1237,17 +1619,22 @@ impl WindowSessionView {
         self.last_view_px = view_px;
         self.last_cell_px = cell_px;
         let tab_id = self.viewed_tab_id.clone()?;
+        let is_desktop = self.client_kind.is_desktop();
         let replica = self.replicas.get_mut(&tab_id)?;
 
         let (pty_cols, pty_rows) = replica.vt.terminal().size();
-        let tf = compute_viewport_transform(
-            pty_cols.max(1),
-            pty_rows.max(1),
-            view_px.0,
-            view_px.1,
-            cell_px.0,
-            cell_px.1,
-        );
+        let tf = if is_desktop {
+            ViewportTransform::unscaled(pty_cols.max(1), pty_rows.max(1), cell_px.0, cell_px.1)
+        } else {
+            compute_viewport_transform(
+                pty_cols.max(1),
+                pty_rows.max(1),
+                view_px.0,
+                view_px.1,
+                cell_px.0,
+                cell_px.1,
+            )
+        };
 
         let (col, row) = inverse_map_point(input.x_px, input.y_px, &tf)?;
 
@@ -1281,13 +1668,14 @@ impl WindowSessionView {
         }
 
         // Local viewport selection when terminal mouse reporting is inactive (or Shift bypass).
+        let mut visual_changed = false;
         match (input.action, input.button) {
             (MouseAction::Press, Some(MouseButton::Left)) => {
                 replica.selection = Some(((col, row), (col, row)));
                 replica.selecting_drag = true;
                 let _ = replica.vt.terminal_mut().clear_selection();
                 replica.render_dirty = true;
-                self.dirty = true;
+                visual_changed = true;
             }
             (MouseAction::Motion, _) if replica.selecting_drag && input.any_button_pressed => {
                 if let Some((start, _)) = replica.selection {
@@ -1297,7 +1685,7 @@ impl WindowSessionView {
                         .terminal_mut()
                         .set_selection_viewport(start, (col, row), false);
                     replica.render_dirty = true;
-                    self.dirty = true;
+                    visual_changed = true;
                 }
             }
             (MouseAction::Release, Some(MouseButton::Left)) => {
@@ -1313,23 +1701,35 @@ impl WindowSessionView {
                             .set_selection_viewport(start, end, false);
                     }
                     replica.render_dirty = true;
-                    self.dirty = true;
+                    visual_changed = true;
                 }
             }
             _ => {}
+        }
+
+        if visual_changed {
+            self.mark_dirty();
         }
 
         None
     }
 
     /// Encodes pasted text using `dorat_vt::encode_paste`, automatically checking DEC mode 2004.
-    pub fn encode_paste(&self, text: &str) -> Option<WireFrame> {
+    /// If the active viewport was scrolled up in scrollback, snaps to bottom and bumps `dirty_gen`.
+    pub fn encode_paste(&mut self, text: &str) -> Option<WireFrame> {
         let tab_id = self.viewed_tab_id.clone()?;
-        let replica = self.replicas.get(&tab_id)?;
+        let replica = self.replicas.get_mut(&tab_id)?;
         let bracketed = replica.vt.terminal().is_mode_enabled(2004, false);
         let bytes = encode_paste(text.as_bytes(), bracketed);
         if bytes.is_empty() {
             return None;
+        }
+        let scrolled_back = replica.viewport_scroll_offset > 0;
+        let _ = replica.vt.terminal_mut().scroll_viewport_bottom();
+        replica.viewport_scroll_offset = 0;
+        if scrolled_back {
+            replica.render_dirty = true;
+            self.mark_dirty();
         }
         Some(WireFrame::PtyInput {
             tab_id,
@@ -1347,7 +1747,7 @@ impl WindowSessionView {
                 .terminal_mut()
                 .set_selection_viewport(start, end, rectangle);
             replica.render_dirty = true;
-            self.dirty = true;
+            self.mark_dirty();
         }
     }
 
@@ -1359,7 +1759,7 @@ impl WindowSessionView {
             replica.selecting_drag = false;
             let _ = replica.vt.terminal_mut().clear_selection();
             replica.render_dirty = true;
-            self.dirty = true;
+            self.mark_dirty();
         }
     }
 
@@ -1371,14 +1771,39 @@ impl WindowSessionView {
         if text.is_empty() { None } else { Some(text) }
     }
 
-    pub fn on_scroll(&mut self, delta_lines: isize) {
-        if let Some(tab_id) = self.viewed_tab_id.as_deref()
-            && let Some(replica) = self.replicas.get_mut(tab_id)
-        {
-            let _ = replica.vt.terminal_mut().scroll_viewport_delta(delta_lines);
-            replica.render_dirty = true;
-            self.dirty = true;
+    /// Scrolls the active viewport by `delta_lines` (negative = up into scrollback, positive = down).
+    /// Returns `true` and bumps `dirty_gen` ONLY if the viewport scroll offset actually changed.
+    pub fn on_scroll(&mut self, delta_lines: isize) -> bool {
+        if delta_lines == 0 {
+            return false;
         }
+        let Some(tab_id) = self.viewed_tab_id.as_deref() else {
+            return false;
+        };
+        let Some(replica) = self.replicas.get_mut(tab_id) else {
+            return false;
+        };
+        let max_scroll = replica.vt.terminal().scrollback_rows();
+        if max_scroll == 0 {
+            replica.viewport_scroll_offset = 0;
+            return false;
+        }
+        let old_offset = replica.viewport_scroll_offset.min(max_scroll);
+        let new_offset = if delta_lines < 0 {
+            old_offset
+                .saturating_add(delta_lines.unsigned_abs())
+                .min(max_scroll)
+        } else {
+            old_offset.saturating_sub(delta_lines as usize)
+        };
+        replica.viewport_scroll_offset = new_offset;
+        if new_offset == old_offset {
+            return false;
+        }
+        let _ = replica.vt.terminal_mut().scroll_viewport_delta(delta_lines);
+        replica.render_dirty = true;
+        self.mark_dirty();
+        true
     }
 
     /// Updates local dark/light appearance, re-applies local theme defaults to all live replicas,
@@ -1405,17 +1830,29 @@ impl WindowSessionView {
     /// Hot-reloads local configuration and external themes, returning `true` iff configuration,
     /// resolved theme, or available themes actually changed.
     pub fn reload_local_config(&mut self, config: Config) -> bool {
-        let prev_dirty = self.dirty;
         let old_cfg = self.local_config.clone();
         let old_theme = self.resolved_theme.clone();
         let old_available = self.available_themes.clone();
         self.local_config = config;
-        self.reapply_local_theme();
+        let new_theme = resolve_theme_spec(
+            &self.local_config.theme,
+            self.dark_appearance,
+            &self.extra_theme_dirs,
+        );
+        let new_available = list_available_themes(&self.extra_theme_dirs);
         let changed = self.local_config != old_cfg
-            || self.resolved_theme != old_theme
-            || self.available_themes != old_available;
-        if !changed {
-            self.dirty = prev_dirty;
+            || new_theme != old_theme
+            || new_available != old_available;
+        if changed {
+            self.resolved_theme = new_theme;
+            self.chrome_palette = derive_chrome_palette(&self.resolved_theme);
+            self.available_themes = new_available;
+            let vt_colors = self.vt_theme_colors();
+            for replica in self.replicas.values_mut() {
+                let _ = replica.vt.terminal_mut().apply_default_theme(&vt_colors);
+                replica.render_dirty = true;
+            }
+            self.mark_config_dirty();
         }
         changed
     }
@@ -1433,7 +1870,7 @@ impl WindowSessionView {
             let _ = replica.vt.terminal_mut().apply_default_theme(&vt_colors);
             replica.render_dirty = true;
         }
-        self.dirty = true;
+        self.mark_config_dirty();
     }
 
     /// Computes the viewport transform for the currently active tab.
@@ -1448,14 +1885,18 @@ impl WindowSessionView {
                     .or_else(|| self.tab_sizes.get(tid).map(|s| (s.cols, s.rows)))
             })
             .unwrap_or((MIN_COLS, MIN_ROWS));
-        compute_viewport_transform(
-            cols.max(1),
-            rows.max(1),
-            view_px.0,
-            view_px.1,
-            cell_px.0,
-            cell_px.1,
-        )
+        if self.client_kind.is_desktop() {
+            ViewportTransform::unscaled(cols.max(1), rows.max(1), cell_px.0, cell_px.1)
+        } else {
+            compute_viewport_transform(
+                cols.max(1),
+                rows.max(1),
+                view_px.0,
+                view_px.1,
+                cell_px.0,
+                cell_px.1,
+            )
+        }
     }
 
     /// Returns ordered tabs for the currently viewed workspace.
@@ -1495,14 +1936,17 @@ impl WindowSessionView {
             font_size: self.local_config.font_size,
             opacity: self.local_config.opacity,
             pending_delete_workspace: self.pending_delete_workspace.clone(),
+            icon_picker_workspace: self.icon_picker_workspace.clone(),
             pending_stop_server_confirm: self.pending_stop_server_confirm,
             status_message: self.status_message.clone(),
-            hovered_target: None,
+            hovered_target: self.hovered_target.clone(),
             metrics: self.metrics,
         }
     }
 
-    /// Updates the active tab's `RenderState` (if dirty) and builds a complete `SceneFrame`.
+    /// Updates the active tab's `RenderState` (if dirty, reusing cached `last_frame` otherwise)
+    /// and builds a complete `SceneFrame` WITHOUT clearing `dirty_gen` or overwriting physical
+    /// `last_view_px`/`last_cell_px`.
     pub fn build_scene(
         &mut self,
         platform: PlatformChrome,
@@ -1514,13 +1958,11 @@ impl WindowSessionView {
     ) -> Result<SceneFrame, ClientViewError> {
         let chrome_state = self.chrome_view_state();
         let chrome = ChromeLayout::compute(platform, win_w, win_h, &chrome_state);
-        self.last_view_px = (chrome.terminal_viewport.w, chrome.terminal_viewport.h);
-        self.last_cell_px = (cell_w, cell_h);
 
         let active_frame = if let Some(tid) = self.viewed_tab_id.clone()
             && let Some(replica) = self.replicas.get_mut(&tid)
         {
-            Some(replica.refresh_render_frame()?.clone())
+            Some(replica.render_frame()?.clone())
         } else {
             None
         };
@@ -1536,7 +1978,6 @@ impl WindowSessionView {
             self.focused,
             preedit,
         );
-        self.dirty = false;
         Ok(scene)
     }
 
@@ -1548,6 +1989,6 @@ impl WindowSessionView {
         let Some(replica) = self.replicas.get_mut(&tid) else {
             return Ok(None);
         };
-        Ok(Some(replica.refresh_render_frame()?.clone()))
+        Ok(Some(replica.render_frame()?.clone()))
     }
 }

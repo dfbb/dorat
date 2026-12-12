@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="i37_emerald_top" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#86EFAC"/>
+      <stop offset="48%" stop-color="#4ADE80"/>
+      <stop offset="100%" stop-color="#22C55E"/>
+    </linearGradient>
+    <linearGradient id="i37_lavender_top" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#DDD6FE"/>
+      <stop offset="48%" stop-color="#C084FC"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+    <linearGradient id="i37_sky_top" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#BAE6FD"/>
+      <stop offset="45%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+  </defs>
+  <!-- Bottom layer: Emerald -->
+  <g stroke-linejoin="round" stroke-linecap="round">
+    <polygon points="4.5,20.5 16,25.5 16,27.7 4.5,22.7" fill="#16A34A"/>
+    <polygon points="27.5,20.5 16,25.5 16,27.7 27.5,22.7" fill="#15803D"/>
+    <polygon points="16,15.5 27.5,20.5 16,25.5 4.5,20.5" fill="url(#i37_emerald_top)"/>
+    <polyline points="4.5,20.5 16,25.5 27.5,20.5" fill="none" stroke="#1E2430" stroke-width="1.0" opacity="0.65"/>
+    <polygon points="16,15.5 27.5,20.5 27.5,22.7 16,27.7 4.5,22.7 4.5,20.5" fill="none" stroke="#1E2430" stroke-width="1.5"/>
+  </g>
+  <!-- Middle layer: Lavender -->
+  <g stroke-linejoin="round" stroke-linecap="round">
+    <polygon points="4.5,15.0 16,20.0 16,22.2 4.5,17.2" fill="#8B5CF6"/>
+    <polygon points="27.5,15.0 16,20.0 16,22.2 27.5,17.2" fill="#6D28D9"/>
+    <polygon points="16,10.0 27.5,15.0 16,20.0 4.5,15.0" fill="url(#i37_lavender_top)"/>
+    <polyline points="4.5,15.0 16,20.0 27.5,15.0" fill="none" stroke="#1E2430" stroke-width="1.0" opacity="0.65"/>
+    <polygon points="16,10.0 27.5,15.0 27.5,17.2 16,22.2 4.5,17.2 4.5,15.0" fill="none" stroke="#1E2430" stroke-width="1.5"/>
+  </g>
+  <!-- Top layer: Sky-Blue -->
+  <g stroke-linejoin="round" stroke-linecap="round">
+    <polygon points="4.5,9.5 16,14.5 16,16.7 4.5,11.7" fill="#2563EB"/>
+    <polygon points="27.5,9.5 16,14.5 16,16.7 27.5,11.7" fill="#1D4ED8"/>
+    <polygon points="16,4.5 27.5,9.5 16,14.5 4.5,9.5" fill="url(#i37_sky_top)"/>
+    <!-- Crisp specular rim highlight on top diamond -->
+    <polyline points="7.0,9.5 16,5.6 25.0,9.5" fill="none" stroke="#FFFFFF" stroke-width="1.1" opacity="0.7"/>
+    <polyline points="4.5,9.5 16,14.5 27.5,9.5" fill="none" stroke="#1E2430" stroke-width="1.0" opacity="0.65"/>
+    <polygon points="16,4.5 27.5,9.5 27.5,11.7 16,16.7 4.5,11.7 4.5,9.5" fill="none" stroke="#1E2430" stroke-width="1.5"/>
+  </g>
+</svg>

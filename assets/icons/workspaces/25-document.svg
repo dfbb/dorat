@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="i25_paper" x1="10%" y1="5%" x2="90%" y2="95%">
+      <stop offset="0%" stop-color="#FFFDF9"/>
+      <stop offset="55%" stop-color="#F5F2EA"/>
+      <stop offset="100%" stop-color="#E4DFD3"/>
+    </linearGradient>
+    <linearGradient id="i25_fold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E4DFD3"/>
+      <stop offset="100%" stop-color="#C6BFB0"/>
+    </linearGradient>
+  </defs>
+  <!-- Subtle offset grounding shadow -->
+  <path d="M 7.0 5.4 H 19.6 L 26.8 12.6 V 27.8 C 26.8 28.4 26.3 28.9 25.6 28.9 H 8.0 C 7.3 28.9 6.8 28.4 6.8 27.8 V 6.4 Z" fill="#1E2430" opacity="0.14"/>
+  <!-- Classic Mac Dog-Eared Cream Paper -->
+  <path d="M 6.0 5.4 C 6.0 4.6 6.6 4.0 7.4 4.0 H 18.8 L 26.0 11.2 V 26.6 C 26.0 27.4 25.4 28.0 24.6 28.0 H 7.4 C 6.6 28.0 6.0 27.4 6.0 26.6 Z" fill="url(#i25_paper)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <!-- Top-left crisp highlight bevel -->
+  <path d="M 7.5 5.4 H 17.5 M 7.4 6.0 V 26.4" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.85"/>
+  <!-- Subtle shadow cast beneath dog-ear fold -->
+  <path d="M 19.4 11.8 H 25.2 V 13.6 Z" fill="#C6BFB0" opacity="0.7"/>
+  <!-- Crisp Folded Corner -->
+  <path d="M 18.8 4.0 V 9.8 C 18.8 10.6 19.4 11.2 20.2 11.2 H 26.0 Z" fill="url(#i25_fold)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <!-- Tidy Blue Heading & Slate Content Lines -->
+  <line x1="9.6" y1="9.6" x2="15.8" y2="9.6" stroke="#3B82F6" stroke-width="2.1" stroke-linecap="round"/>
+  <line x1="9.6" y1="14.2" x2="22.4" y2="14.2" stroke="#2B3445" stroke-width="1.6" stroke-linecap="round"/>
+  <line x1="9.6" y1="17.7" x2="22.4" y2="17.7" stroke="#2B3445" stroke-width="1.6" stroke-linecap="round" opacity="0.82"/>
+  <line x1="9.6" y1="21.2" x2="22.4" y2="21.2" stroke="#2B3445" stroke-width="1.6" stroke-linecap="round" opacity="0.82"/>
+  <line x1="9.6" y1="24.5" x2="17.6" y2="24.5" stroke="#64748B" stroke-width="1.6" stroke-linecap="round"/>
+</svg>

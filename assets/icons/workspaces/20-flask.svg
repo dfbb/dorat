@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="i20_glass" x1="15%" y1="5%" x2="85%" y2="95%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="48%" stop-color="#F5F2EA"/>
+      <stop offset="100%" stop-color="#D5CFC0"/>
+    </linearGradient>
+    <linearGradient id="i20_rim" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="50%" stop-color="#E4DFD3"/>
+      <stop offset="100%" stop-color="#C6BFB0"/>
+    </linearGradient>
+    <linearGradient id="i20_liq" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#4ADE80"/>
+      <stop offset="50%" stop-color="#22C55E"/>
+      <stop offset="100%" stop-color="#16A34A"/>
+    </linearGradient>
+    <clipPath id="i20_clip">
+      <path d="M 12.8 6.8 V 12.4 L 6.0 24.2 C 5.1 25.8 6.2 27.4 8.0 27.4 H 24.0 C 25.8 27.4 26.9 25.8 26.0 24.2 L 19.2 12.4 V 6.8 Z"/>
+    </clipPath>
+  </defs>
+  <ellipse cx="16" cy="28.3" rx="9.6" ry="1.1" fill="#1E2430" opacity="0.16"/>
+  <path d="M 12.8 6.8 V 12.4 L 6.0 24.2 C 5.1 25.8 6.2 27.4 8.0 27.4 H 24.0 C 25.8 27.4 26.9 25.8 26.0 24.2 L 19.2 12.4 V 6.8 Z" fill="url(#i20_glass)"/>
+  <g clip-path="url(#i20_clip)">
+    <path d="M 4.0 17.8 Q 10.0 16.4 16.0 17.8 T 28.0 17.8 V 28.5 H 4.0 Z" fill="url(#i20_liq)"/>
+    <path d="M 5.0 17.8 Q 10.5 16.6 16.0 17.8 T 27.0 17.8" fill="none" stroke="#86EFAC" stroke-width="1.5"/>
+    <rect x="4.0" y="25.5" width="24.0" height="2.4" fill="#15803D" opacity="0.4"/>
+    <!-- Clean outline-free interior liquid bubbles -->
+    <circle cx="13.2" cy="23.4" r="1.55" fill="#BBF7D0"/>
+    <circle cx="18.8" cy="21.2" r="1.25" fill="#86EFAC"/>
+    <circle cx="16.5" cy="24.8" r="0.95" fill="#DCFCE7"/>
+  </g>
+  <!-- Clean outline-free rising mint bubbles in upper neck -->
+  <circle cx="15.2" cy="14.2" r="1.3" fill="#4ADE80"/>
+  <circle cx="17.2" cy="10.6" r="0.95" fill="#22C55E"/>
+  <!-- Crisp white glass specular highlight -->
+  <path d="M 12.4 14.5 L 8.2 22.8" fill="none" stroke="#FFFFFF" stroke-width="2.1" stroke-linecap="round" opacity="0.88"/>
+  <line x1="14.2" y1="8.2" x2="14.2" y2="11.5" stroke="#FFFFFF" stroke-width="1.3" stroke-linecap="round" opacity="0.8"/>
+  <!-- Primary outer flask contour -->
+  <path d="M 12.8 6.8 V 12.4 L 6.0 24.2 C 5.1 25.8 6.2 27.4 8.0 27.4 H 24.0 C 25.8 27.4 26.9 25.8 26.0 24.2 L 19.2 12.4 V 6.8 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <!-- Thick rounded glass rim -->
+  <rect x="10.8" y="4.2" width="10.4" height="2.8" rx="1.4" fill="url(#i20_rim)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <line x1="12.5" y1="5.2" x2="16.4" y2="5.2" stroke="#FFFFFF" stroke-width="0.9" stroke-linecap="round" opacity="0.9"/>
+</svg>

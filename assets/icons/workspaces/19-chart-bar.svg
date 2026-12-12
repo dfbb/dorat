@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="i19_frame" x1="10%" y1="5%" x2="90%" y2="95%">
+      <stop offset="0%" stop-color="#FFFDF8"/>
+      <stop offset="60%" stop-color="#F5F2EA"/>
+      <stop offset="100%" stop-color="#E4DFD3"/>
+    </linearGradient>
+    <linearGradient id="i19_blue" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="55%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="i19_green" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4ADE80"/>
+      <stop offset="55%" stop-color="#22C55E"/>
+      <stop offset="100%" stop-color="#16A34A"/>
+    </linearGradient>
+    <linearGradient id="i19_amber" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FDE047"/>
+      <stop offset="55%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+  </defs>
+  <!-- Subtle grounding shadow -->
+  <rect x="4.8" y="5.6" width="24.0" height="22.6" rx="2.8" fill="#1E2430" opacity="0.14"/>
+  <!-- Classic Cream Mac Frame -->
+  <rect x="4.0" y="4.5" width="24.0" height="22.8" rx="2.8" fill="url(#i19_frame)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <!-- Frame top-left specular & bottom bevel -->
+  <path d="M 6.4 5.9 H 25.6 M 5.4 6.9 V 24.9" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.85"/>
+  <path d="M 6.2 26.0 H 25.8" stroke="#C6BFB0" stroke-width="1.2" stroke-linecap="round"/>
+  <!-- Faint horizontal chart grid lines -->
+  <line x1="6.8" y1="10.2" x2="25.2" y2="10.2" stroke="#C6BFB0" stroke-width="0.9" opacity="0.7"/>
+  <line x1="6.8" y1="14.6" x2="25.2" y2="14.6" stroke="#C6BFB0" stroke-width="0.9" opacity="0.7"/>
+  <line x1="6.8" y1="19.0" x2="25.2" y2="19.0" stroke="#C6BFB0" stroke-width="0.9" opacity="0.7"/>
+  <!-- Three beveled vertical bars: Sky-Blue, Emerald, Amber -->
+  <rect x="7.5" y="16.2" width="4.4" height="7.3" rx="0.8" fill="url(#i19_blue)" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round"/>
+  <line x1="8.7" y1="17.3" x2="8.7" y2="22.2" stroke="#FFFFFF" stroke-width="0.9" stroke-linecap="round" opacity="0.55"/>
+  <rect x="13.8" y="12.0" width="4.4" height="11.5" rx="0.8" fill="url(#i19_green)" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round"/>
+  <line x1="15.0" y1="13.1" x2="15.0" y2="22.2" stroke="#FFFFFF" stroke-width="0.9" stroke-linecap="round" opacity="0.55"/>
+  <rect x="20.1" y="8.2" width="4.4" height="15.3" rx="0.8" fill="url(#i19_amber)" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round"/>
+  <line x1="21.3" y1="9.3" x2="21.3" y2="22.2" stroke="#FFFFFF" stroke-width="0.9" stroke-linecap="round" opacity="0.6"/>
+  <!-- Dark horizontal axis -->
+  <line x1="6.4" y1="23.6" x2="25.6" y2="23.6" stroke="#1E2430" stroke-width="1.65" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="i53_lid" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="35%" stop-color="#F5F2EA"/>
+      <stop offset="72%" stop-color="#E4DFD3"/>
+      <stop offset="100%" stop-color="#CBD5E1"/>
+    </linearGradient>
+    <linearGradient id="i53_screen" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#151C2C"/>
+      <stop offset="60%" stop-color="#1E2430"/>
+      <stop offset="100%" stop-color="#2B3445"/>
+    </linearGradient>
+    <radialGradient id="i53_glow" cx="0.45" cy="0.55" r="0.62">
+      <stop offset="0%" stop-color="#4ADE80" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#4ADE80" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="i53_deck" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F5F2EA"/>
+      <stop offset="100%" stop-color="#E4DFD3"/>
+    </linearGradient>
+    <linearGradient id="i53_lip" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#CBD5E1"/>
+      <stop offset="50%" stop-color="#F5F2EA"/>
+      <stop offset="100%" stop-color="#9CA3AF"/>
+    </linearGradient>
+  </defs>
+  <ellipse cx="16" cy="26.8" rx="11.6" ry="1.2" fill="#1E2430" opacity="0.18"/>
+  <rect x="5.2" y="5.4" width="21.6" height="14.4" rx="2" fill="url(#i53_lid)"/>
+  <path d="M6.8 6.8 H25.2 M6.5 7 V18.6" fill="none" stroke="#FFFFFF" stroke-opacity="0.88" stroke-width="1.15" stroke-linecap="round"/>
+  <rect x="8.2" y="8.2" width="15.6" height="9" rx="0.9" fill="url(#i53_screen)" stroke="#1E2430" stroke-width="0.8"/>
+  <rect x="8.2" y="8.2" width="15.6" height="9" rx="0.9" fill="url(#i53_glow)"/>
+  <polygon points="8.6,8.6 15.6,8.6 8.6,15.2" fill="#FFFFFF" fill-opacity="0.11"/>
+  <path d="M10.4 11.2 L12.8 12.8 L10.4 14.4 M14.4 14.4 H18.8" fill="none" stroke="#22C55E" stroke-opacity="0.45" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M10.4 11.2 L12.8 12.8 L10.4 14.4 M14.4 14.4 H18.8" fill="none" stroke="#4ADE80" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+  <line x1="10.4" y1="9.6" x2="15.4" y2="9.6" stroke="#22C55E" stroke-opacity="0.75" stroke-width="1.05" stroke-linecap="round"/>
+  <rect x="5.2" y="5.4" width="21.6" height="14.4" rx="2" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M5.2 19.8 H26.8 L28.4 23.2 H3.6 Z" fill="url(#i53_deck)"/>
+  <line x1="8" y1="21.5" x2="24" y2="21.5" stroke="#2B3445" stroke-opacity="0.4" stroke-width="1.2" stroke-linecap="round"/>
+  <path d="M3.6 23.2 H28.4 V24.4 C28.4 25.2 27.7 25.8 26.8 25.8 H5.2 C4.3 25.8 3.6 25.2 3.6 24.4 Z" fill="url(#i53_lip)"/>
+  <rect x="13.4" y="23.2" width="5.2" height="1.2" rx="0.5" fill="#2B3445"/>
+  <line x1="4.2" y1="23.2" x2="27.8" y2="23.2" stroke="#1E2430" stroke-opacity="0.4" stroke-width="0.9"/>
+  <path d="M5.2 19.8 H26.8 L28.4 23.2 V24.4 C28.4 25.2 27.7 25.8 26.8 25.8 H5.2 C4.3 25.8 3.6 25.2 3.6 24.4 V23.2 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

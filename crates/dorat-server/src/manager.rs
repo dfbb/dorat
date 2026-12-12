@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use dorat_core::config::{Config, RemoteConfig, default_config_path, load_config_lenient};
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
+use dorat_core::icons::{DEFAULT_WORKSPACE_ICON_ID, normalize_workspace_icon_id};
 use dorat_core::protocol::{
     ClientControl, ClientKind, PROTOCOL_VERSION, ResizeReason, ServerControl, TabGridSize,
     WireFrame, read_ipc_frame, write_ipc_frame,
@@ -20,7 +21,7 @@ use dorat_core::workspace::{
 use dorat_pty::{PtyHandle, PtyOutputMsg, PtySize, PtySpawnOpts, spawn_pty};
 use dorat_vt::{TerminalEvent, ThemeColors};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex as TokioMutex, Notify, mpsc};
 
 use crate::ServerError;
@@ -32,10 +33,10 @@ use crate::session::{
 };
 
 const DEFAULT_WORKSPACE_COLOR: &str = "#89b4fa";
-const DEFAULT_WORKSPACE_ICON: &str = "terminal";
 const DEFAULT_CELL_W_PX: u32 = 8;
 const DEFAULT_CELL_H_PX: u32 = 16;
 const CONFIG_RELOAD_DEBOUNCE: Duration = Duration::from_millis(200);
+const PTY_COALESCE_MAX_BYTES: usize = 64 * 1024;
 const RESTART_DIVIDER: &[u8] = b"\r\n--- Process restarted ---\r\n";
 
 /// Configuration options for starting `dorat server`.
@@ -179,6 +180,7 @@ struct ConfigWatcherHandle {
 /// config hot-reload, and remote HTTP handle.
 pub struct ServerManager {
     opts: ServerOpts,
+    server_instance_id: String,
     started_at: Instant,
     local_hostname: Option<String>,
     config: Mutex<Config>,
@@ -235,6 +237,7 @@ impl ServerManager {
 
         let mgr = Arc::new(Self {
             opts,
+            server_instance_id: generate_server_instance_id(),
             started_at: Instant::now(),
             local_hostname: detect_local_hostname(),
             config: Mutex::new(cfg),
@@ -596,6 +599,7 @@ impl ServerManager {
     pub async fn rebind_remote_http(self: &Arc<Self>, cfg: &RemoteConfig) {
         let mut guard = self.remote_http.lock().await;
         if let Some(old) = guard.take() {
+            old.mark_shutting_down();
             old.shutdown();
         }
         *self
@@ -639,6 +643,10 @@ impl ServerManager {
             }
         }
         compressed
+    }
+
+    pub fn server_instance_id(&self) -> &str {
+        &self.server_instance_id
     }
 
     pub fn auth_guard(&self) -> &Arc<AuthGuard> {
@@ -727,6 +735,7 @@ impl ServerManager {
         self.shutdown();
         let mut guard = self.remote_http.lock().await;
         if let Some(handle) = guard.take() {
+            handle.mark_shutting_down();
             handle.shutdown();
         }
         *self
@@ -915,29 +924,42 @@ impl ServerManager {
         let (client_id, mut outbound) = self.register_client(is_local, session_token);
         let (mut reader, mut writer) = tokio::io::split(stream);
 
-        let writer_task = tokio::spawn(async move {
+        let mut writer_task = tokio::spawn(async move {
             while let Some(frame) = outbound.next_frame().await {
                 if let Err(e) = write_ipc_frame(&mut writer, &frame).await {
                     tracing::debug!(client_id, error = %e, "ipc writer closed");
                     break;
                 }
             }
+            let _ = writer.shutdown().await;
         });
 
+        let mut writer_finished = false;
         loop {
-            match read_ipc_frame(&mut reader).await {
-                Ok(Some(frame)) => {
-                    if let Err(e) = self.process_client_frame(client_id, frame).await {
-                        tracing::debug!(client_id, error = %e, "error handling client frame");
-                    }
-                    if self.is_client_closed(client_id) {
-                        break;
-                    }
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    tracing::debug!(client_id, error = %e, "ipc reader error");
+            tokio::select! {
+                _ = &mut writer_task => {
+                    writer_finished = true;
                     break;
+                }
+                _ = self.shutdown_notified() => {
+                    break;
+                }
+                read_res = read_ipc_frame(&mut reader) => {
+                    match read_res {
+                        Ok(Some(frame)) => {
+                            if let Err(e) = self.process_client_frame(client_id, frame).await {
+                                tracing::debug!(client_id, error = %e, "error handling client frame");
+                            }
+                            if self.is_client_closed(client_id) {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            tracing::debug!(client_id, error = %e, "ipc reader error");
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -947,7 +969,13 @@ impl ServerManager {
         if !self.is_client_closed(client_id) {
             self.disconnect_client(client_id);
         }
-        let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
+        if !writer_finished
+            && tokio::time::timeout(Duration::from_secs(2), &mut writer_task)
+                .await
+                .is_err()
+        {
+            writer_task.abort();
+        }
         self.disconnect_client(client_id);
     }
 
@@ -1086,11 +1114,7 @@ impl ServerManager {
                 } else {
                     color
                 };
-                let icon = if icon.trim().is_empty() {
-                    DEFAULT_WORKSPACE_ICON.to_string()
-                } else {
-                    icon
-                };
+                let icon = normalize_workspace_icon_id(&icon).to_string();
                 let (_, tab_id) = {
                     let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
                     let (ws_id, tab_id) = store.create_workspace(name, color, icon);
@@ -1122,6 +1146,7 @@ impl ServerManager {
                 color,
                 icon,
             } => {
+                let icon = icon.map(|i| normalize_workspace_icon_id(&i).to_string());
                 let res = {
                     let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
                     store.update_workspace(&workspace_id, name, color, icon)
@@ -1364,7 +1389,7 @@ impl ServerManager {
                     store.create_workspace(
                         None,
                         DEFAULT_WORKSPACE_COLOR.to_string(),
-                        DEFAULT_WORKSPACE_ICON.to_string(),
+                        DEFAULT_WORKSPACE_ICON_ID.to_string(),
                     )
                 };
                 let default_size = TabGridSize {
@@ -1395,6 +1420,7 @@ impl ServerManager {
             vt_build_id: dorat_vt::vt_build_id().to_string(),
             server_version: env!("CARGO_PKG_VERSION").to_string(),
             server_pid: std::process::id(),
+            server_instance_id: self.server_instance_id.clone(),
             resize_pull_scrollback: !cfg!(target_os = "windows"),
             scrollback_max_bytes: cfg.scrollback_max_bytes,
             continuation_max_bytes: CONTINUATION_MAX_BYTES,
@@ -1473,7 +1499,24 @@ impl ServerManager {
             self.clear_tab_attention_if_set(tab_id);
         }
 
-        // Apply optional attach-time resize subject to authorization & Decision 3 arbitration.
+        // Attach and synchronize the client FIRST so catch-up / initial sync frames always
+        // precede any attach-triggered `PtyResizeEvent` and `TabResized`.
+        if let Err(e) = tab
+            .attach_client(
+                client_id,
+                sender,
+                last_seq,
+                use_snapshot,
+                &self.snapshot_budget,
+            )
+            .await
+        {
+            self.send_error_to(client_id, "attach_failed", e.to_string());
+            return;
+        }
+
+        // Apply optional attach-time resize subject to authorization & Decision 3 arbitration
+        // strictly AFTER attach_client has queued catch-up / Ready / FormatterSync.
         if let (Some(c), Some(r)) = (cols, rows) {
             let effective_reason = reason.unwrap_or(match client_kind {
                 ClientKind::Web => ResizeReason::WebInitialAttach,
@@ -1490,19 +1533,6 @@ impl ServerManager {
                 cell_h_px.unwrap_or(DEFAULT_CELL_H_PX),
                 effective_reason,
             );
-        }
-
-        if let Err(e) = tab
-            .attach_client(
-                client_id,
-                sender,
-                last_seq,
-                use_snapshot,
-                &self.snapshot_budget,
-            )
-            .await
-        {
-            self.send_error_to(client_id, "attach_failed", e.to_string());
         }
     }
 
@@ -1880,15 +1910,35 @@ impl ServerManager {
         let tab_ref = Arc::clone(tab);
         let mgr_ref = Arc::clone(self);
 
-        // Spawn sequential FIFO consumer task: guarantees every drained `Data` chunk is
-        // fed into `Terminal` and broadcast to subscribers strictly BEFORE `Exited`.
+        // Spawn sequential FIFO consumer task: coalesces immediately-available `Data` chunks
+        // up to 64 KiB BEFORE `SeqEventRing` so bursts get a single contiguous `seq`, while
+        // guaranteeing every drained `Data` chunk is processed strictly BEFORE `Exited`.
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let handle = rt.spawn(async move {
                 while let Some(msg) = out_rx.recv().await {
                     match msg {
-                        PtyOutputMsg::Data(bytes) => {
+                        PtyOutputMsg::Data(mut bytes) => {
+                            let mut deferred_exit = None;
+                            while bytes.len() < PTY_COALESCE_MAX_BYTES {
+                                match out_rx.try_recv() {
+                                    Ok(PtyOutputMsg::Data(more)) => {
+                                        bytes.extend_from_slice(&more);
+                                    }
+                                    Ok(PtyOutputMsg::Exited(status)) => {
+                                        deferred_exit = Some(status);
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
                             let events = tab_ref.process_pty_output(bytes);
                             mgr_ref.dispatch_terminal_events(&tab_id, events);
+                            if let Some(status) = deferred_exit {
+                                if !tab_ref.is_closed() && tab_ref.current_pty_gen() == pty_gen {
+                                    mgr_ref.handle_tab_process_exit(&tab_id, status);
+                                }
+                                break;
+                            }
                         }
                         PtyOutputMsg::Exited(status) => {
                             if !tab_ref.is_closed() && tab_ref.current_pty_gen() == pty_gen {
@@ -1910,9 +1960,28 @@ impl ServerManager {
                 .spawn(move || {
                     while let Some(msg) = out_rx.blocking_recv() {
                         match msg {
-                            PtyOutputMsg::Data(bytes) => {
+                            PtyOutputMsg::Data(mut bytes) => {
+                                let mut deferred_exit = None;
+                                while bytes.len() < PTY_COALESCE_MAX_BYTES {
+                                    match out_rx.try_recv() {
+                                        Ok(PtyOutputMsg::Data(more)) => {
+                                            bytes.extend_from_slice(&more);
+                                        }
+                                        Ok(PtyOutputMsg::Exited(status)) => {
+                                            deferred_exit = Some(status);
+                                            break;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
                                 let events = tab_ref.process_pty_output(bytes);
                                 mgr_ref.dispatch_terminal_events(&tab_id, events);
+                                if let Some(status) = deferred_exit {
+                                    if !tab_ref.is_closed() && tab_ref.current_pty_gen() == pty_gen {
+                                        mgr_ref.handle_tab_process_exit(&tab_id, status);
+                                    }
+                                    break;
+                                }
                             }
                             PtyOutputMsg::Exited(status) => {
                                 if !tab_ref.is_closed() && tab_ref.current_pty_gen() == pty_gen {
@@ -2232,7 +2301,38 @@ impl ServerManager {
     }
 }
 
+fn generate_server_instance_id() -> String {
+    let mut bytes = [0u8; 16];
+    if let Err(e) = getrandom::fill(&mut bytes) {
+        tracing::warn!(
+            error = %e,
+            "getrandom failed while generating server_instance_id; using fallback entropy"
+        );
+        static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let pid = std::process::id() as u64;
+        let hi = (nanos as u64) ^ pid.rotate_left(17) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let lo = ((nanos >> 64) as u64) ^ seq.rotate_left(29) ^ 0x517c_c1b7_2722_0a95;
+        bytes[..8].copy_from_slice(&hi.to_le_bytes());
+        bytes[8..].copy_from_slice(&lo.to_le_bytes());
+    }
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
 fn teardown_ptys_async(ptys: Vec<Arc<PtyHandle>>) {
+    // Unblock any `dorat-ptywr-*` thread currently blocked in `write_all()` immediately.
+    for pty in &ptys {
+        pty.shutdown();
+    }
     let cleanup = move || {
         for pty in ptys {
             let _ = pty.kill();

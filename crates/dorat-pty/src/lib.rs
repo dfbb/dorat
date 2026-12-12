@@ -104,6 +104,13 @@ impl PtyHandle {
         self.inner.kill()
     }
 
+    /// Signals blocked I/O operations (`write_all` and background reader) to
+    /// abort immediately so closing a tab cannot deadlock threads holding an
+    /// `Arc<PtyHandle>`. Idempotent and safe to call multiple times.
+    pub fn shutdown(&self) {
+        self.inner.shutdown();
+    }
+
     /// Returns `true` on Windows when bundled `_internal\conpty.dll` /
     /// `_internal\OpenConsole.exe` could not be loaded and system
     /// `kernel32.dll` ConPTY fallback is active. Always `false` on Unix.

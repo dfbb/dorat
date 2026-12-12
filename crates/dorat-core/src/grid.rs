@@ -28,6 +28,48 @@ pub struct ViewportTransform {
     pub rows: u16,
 }
 
+impl ViewportTransform {
+    /// Strict unscaled `1:1` top-left viewport transform for desktop clients.
+    ///
+    /// Keeps `scale = 1.0`, `offset_x = 0.0`, and `offset_y = 0.0` so desktop
+    /// terminals never shrink the font even when the viewport is smaller than `80×25`.
+    pub fn unscaled(pty_cols: u16, pty_rows: u16, cell_w: f32, cell_h: f32) -> Self {
+        let safe_cell_w = if cell_w.is_finite() && cell_w > 0.0 {
+            cell_w
+        } else {
+            0.0
+        };
+        let safe_cell_h = if cell_h.is_finite() && cell_h > 0.0 {
+            cell_h
+        } else {
+            0.0
+        };
+        let (scaled_w, scaled_h) = if pty_cols == 0
+            || pty_rows == 0
+            || safe_cell_w == 0.0
+            || safe_cell_h == 0.0
+        {
+            (0.0, 0.0)
+        } else {
+            (
+                (pty_cols as f64 * safe_cell_w as f64) as f32,
+                (pty_rows as f64 * safe_cell_h as f64) as f32,
+            )
+        };
+        Self {
+            offset_x: 0.0,
+            offset_y: 0.0,
+            scale: 1.0,
+            scaled_w,
+            scaled_h,
+            cell_w: safe_cell_w,
+            cell_h: safe_cell_h,
+            cols: pty_cols,
+            rows: pty_rows,
+        }
+    }
+}
+
 fn clamp_u16_dim(val: f64, min_val: u16) -> u16 {
     if !val.is_finite() || val <= min_val as f64 {
         return min_val;
@@ -100,6 +142,42 @@ pub fn compute_target_grid(view_w: f32, view_h: f32, cell_w: f32, cell_h: f32) -
         cols: target_cols,
         rows: target_rows,
         scale: s as f32,
+    }
+}
+
+/// Computes the target logical PTY grid (`cols >= 80`, `rows >= 25`) for desktop clients.
+///
+/// Desktop stops shrinking the logical grid at `80×25` and NEVER scales the font
+/// (`scale` is always `1.0`).
+pub fn compute_desktop_target_grid(
+    view_w: f32,
+    view_h: f32,
+    cell_w: f32,
+    cell_h: f32,
+) -> TargetGrid {
+    if !view_w.is_finite()
+        || !view_h.is_finite()
+        || !cell_w.is_finite()
+        || !cell_h.is_finite()
+        || view_w <= 0.0
+        || view_h <= 0.0
+        || cell_w <= 0.0
+        || cell_h <= 0.0
+    {
+        return TargetGrid {
+            cols: MIN_COLS,
+            rows: MIN_ROWS,
+            scale: 1.0,
+        };
+    }
+
+    let fit_cols = (view_w as f64 / cell_w as f64).floor();
+    let fit_rows = (view_h as f64 / cell_h as f64).floor();
+
+    TargetGrid {
+        cols: clamp_u16_dim(fit_cols, MIN_COLS),
+        rows: clamp_u16_dim(fit_rows, MIN_ROWS),
+        scale: 1.0,
     }
 }
 

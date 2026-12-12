@@ -213,6 +213,8 @@ pub struct CoreTextFontAtlas {
     pending_uploads: Vec<AtlasUpload>,
     gray_grows: u32,
     color_grows: u32,
+    gray_generation: u64,
+    color_generation: u64,
     atlas_generation: u64,
 }
 
@@ -252,6 +254,8 @@ impl CoreTextFontAtlas {
             pending_uploads: Vec::new(),
             gray_grows: 0,
             color_grows: 0,
+            gray_generation: 1,
+            color_generation: 1,
             atlas_generation: 1,
         })
     }
@@ -280,8 +284,24 @@ impl CoreTextFontAtlas {
         self.color_grows
     }
 
+    pub fn gray_generation(&self) -> u64 {
+        self.gray_generation
+    }
+
+    pub fn color_generation(&self) -> u64 {
+        self.color_generation
+    }
+
     pub fn atlas_generation(&self) -> u64 {
         self.atlas_generation
+    }
+
+    pub fn pending_uploads(&self) -> &[AtlasUpload] {
+        &self.pending_uploads
+    }
+
+    pub fn clear_pending_uploads(&mut self) {
+        self.pending_uploads.clear();
     }
 
     pub fn take_pending_uploads(&mut self) -> Vec<AtlasUpload> {
@@ -405,13 +425,19 @@ impl CoreTextFontAtlas {
             let is_color = kind == AtlasKind::Color;
             self.cache.retain(|_, v| v.is_color != is_color);
             self.pending_uploads.retain(|u| u.kind != kind);
-            let packer = match kind {
-                AtlasKind::Gray => &mut self.gray_packer,
-                AtlasKind::Color => &mut self.color_packer,
-            };
-            packer.rewind();
             self.atlas_generation = self.atlas_generation.wrapping_add(1);
-            return packer.try_pack(w, h);
+            match kind {
+                AtlasKind::Gray => {
+                    self.gray_packer.rewind();
+                    self.gray_generation = self.gray_generation.wrapping_add(1);
+                    return self.gray_packer.try_pack(w, h);
+                }
+                AtlasKind::Color => {
+                    self.color_packer.rewind();
+                    self.color_generation = self.color_generation.wrapping_add(1);
+                    return self.color_packer.try_pack(w, h);
+                }
+            }
         }
     }
 }

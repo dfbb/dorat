@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="i56_wall" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F5F2EA"/>
+      <stop offset="65%" stop-color="#E4DFD3"/>
+      <stop offset="100%" stop-color="#C6BFB0"/>
+    </linearGradient>
+    <linearGradient id="i56_roof" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#FB7185"/>
+      <stop offset="50%" stop-color="#EF4444"/>
+      <stop offset="100%" stop-color="#DC2626"/>
+    </linearGradient>
+    <linearGradient id="i56_wood" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#92400E"/>
+    </linearGradient>
+    <linearGradient id="i56_win" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+  </defs>
+  <ellipse cx="16" cy="27.9" rx="9.8" ry="1.1" fill="#1E2430" opacity="0.18"/>
+  <rect x="20.4" y="6.6" width="3.6" height="6.8" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.4" stroke-linejoin="round"/>
+  <rect x="19.8" y="5.6" width="4.8" height="1.8" rx="0.5" fill="url(#i56_roof)" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round"/>
+  <path d="M6.8 14.8 H25.2 V26.3 C25.2 26.8 24.8 27.2 24.3 27.2 H7.7 C7.2 27.2 6.8 26.8 6.8 26.3 Z" fill="url(#i56_wall)"/>
+  <rect x="7" y="15" width="18" height="2" fill="#1E2430" fill-opacity="0.16"/>
+  <rect x="23.2" y="15.3" width="1.8" height="11.4" fill="#9CA3AF" fill-opacity="0.35"/>
+  <path d="M9.4 19 C9.4 18.4 9.8 18 10.4 18 H14.2 C14.8 18 15.2 18.4 15.2 19 V27.2 H9.4 Z" fill="url(#i56_wood)" stroke="#1E2430" stroke-width="1.25" stroke-linejoin="round"/>
+  <circle cx="13.7" cy="23" r="0.8" fill="#FDE047" stroke="#1E2430" stroke-width="0.6"/>
+  <rect x="17.4" y="18.2" width="5.4" height="5.2" rx="0.7" fill="url(#i56_win)" stroke="#1E2430" stroke-width="1.2" stroke-linejoin="round"/>
+  <line x1="20.1" y1="18.4" x2="20.1" y2="23.2" stroke="#F5F2EA" stroke-width="1.1"/>
+  <line x1="17.6" y1="20.8" x2="22.6" y2="20.8" stroke="#F5F2EA" stroke-width="1.1"/>
+  <rect x="16.7" y="23.2" width="6.8" height="1.3" rx="0.5" fill="#F5F2EA" stroke="#1E2430" stroke-width="1"/>
+  <path d="M6.8 15 H25.2 V26.3 C25.2 26.8 24.8 27.2 24.3 27.2 H7.7 C7.2 27.2 6.8 26.8 6.8 26.3 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M4 15.4 L15.4 5.3 C15.8 5 16.2 5 16.6 5.3 L28 15.4 L26.6 16.6 H5.4 Z" fill="url(#i56_roof)"/>
+  <path d="M6 15 L16 6.3 L26 15" fill="none" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M16 5.2 L28 15.4 L26.6 16.6 H16 Z" fill="#1E2430" fill-opacity="0.12"/>
+  <path d="M4 15.4 L15.4 5.3 C15.8 5 16.2 5 16.6 5.3 L28 15.4 L26.6 16.6 H5.4 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

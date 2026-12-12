@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="i34_silver" x1="0" y1="0" x2="0.2" y2="1">
+      <stop offset="0%" stop-color="#FAF8F3"/>
+      <stop offset="48%" stop-color="#E4DFD3"/>
+      <stop offset="100%" stop-color="#B9B2A3"/>
+    </linearGradient>
+    <linearGradient id="i34_leather" x1="0.1" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#8B9DB5"/>
+      <stop offset="45%" stop-color="#7386A0"/>
+      <stop offset="100%" stop-color="#52627A"/>
+    </linearGradient>
+    <linearGradient id="i34_shutter" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FB7185"/>
+      <stop offset="100%" stop-color="#DC2626"/>
+    </linearGradient>
+    <linearGradient id="i34_barrel" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="45%" stop-color="#E4DFD3"/>
+      <stop offset="100%" stop-color="#9CA3AF"/>
+    </linearGradient>
+    <radialGradient id="i34_lens" cx="0.36" cy="0.34" r="0.7">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="52%" stop-color="#151C2C"/>
+      <stop offset="85%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </radialGradient>
+    <clipPath id="i34_body_clip">
+      <rect x="4" y="8.8" width="24" height="17.2" rx="2.8"/>
+    </clipPath>
+  </defs>
+  <ellipse cx="16" cy="26.8" rx="10.5" ry="1.3" fill="#1E2430" opacity="0.15"/>
+  <rect x="6.4" y="6.3" width="3.8" height="3.0" rx="1.0" fill="url(#i34_shutter)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <path fill="url(#i34_silver)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" d="M 11.8 9.2 L 12.8 6.6 C 13.0 6.2 13.4 6.0 13.9 6.0 L 18.1 6.0 C 18.6 6.0 19.0 6.2 19.2 6.6 L 20.2 9.2 Z"/>
+  <g clip-path="url(#i34_body_clip)">
+    <rect x="4" y="8.8" width="24" height="5.0" fill="url(#i34_silver)"/>
+    <rect x="4" y="13.6" width="24" height="10.2" fill="url(#i34_leather)"/>
+    <rect x="4" y="23.6" width="24" height="2.6" fill="url(#i34_silver)"/>
+    <line x1="4" y1="13.6" x2="28" y2="13.6" stroke="#1E2430" stroke-width="1.15"/>
+    <line x1="4" y1="23.6" x2="28" y2="23.6" stroke="#1E2430" stroke-width="1.05"/>
+    <line x1="5.5" y1="9.7" x2="26.5" y2="9.7" stroke="#FFFFFF" stroke-width="1.05" stroke-linecap="round" opacity="0.78"/>
+    <line x1="5.4" y1="14.8" x2="5.4" y2="22.4" stroke="#E2E8F0" stroke-width="1.1" stroke-linecap="round" opacity="0.55"/>
+  </g>
+  <rect x="4" y="8.8" width="24" height="17.2" rx="2.8" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <rect x="22.5" y="10.2" width="3.2" height="2.2" rx="0.5" fill="#151C2C" stroke="#1E2430" stroke-width="0.8"/>
+  <circle cx="23.4" cy="11.0" r="0.5" fill="#2DD4BF"/>
+  <circle cx="16" cy="18.2" r="6.1" fill="url(#i34_barrel)" stroke="#1E2430" stroke-width="1.5"/>
+  <circle cx="16" cy="18.2" r="4.4" fill="#334155" stroke="#1E2430" stroke-width="0.95"/>
+  <circle cx="16" cy="18.2" r="3.35" fill="url(#i34_lens)"/>
+  <path fill="none" stroke="#5EEAD4" stroke-width="1.5" stroke-linecap="round" d="M 13.7 16.9 A 2.65 2.65 0 0 1 17.2 15.7"/>
+  <circle cx="14.3" cy="16.4" r="0.95" fill="#FFFFFF" opacity="0.95"/>
+  <circle cx="17.6" cy="19.8" r="0.7" fill="#2DD4BF" opacity="0.92"/>
+</svg>

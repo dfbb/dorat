@@ -641,6 +641,8 @@ pub enum ServerControl {
         vt_build_id: String,
         server_version: String,
         server_pid: u32,
+        #[serde(default)]
+        server_instance_id: String,
         resize_pull_scrollback: bool,
         scrollback_max_bytes: usize,
         continuation_max_bytes: usize,

@@ -1,6 +1,13 @@
 import { createWsClient } from "./ws.js";
 import { createTerminalPane } from "./terminal.js";
 import { mountKeypad } from "./keypad.js";
+import {
+    DEFAULT_WORKSPACE_ICON_ID,
+    WORKSPACE_ICONS,
+    resolveWorkspaceIcon,
+    ensureIconSpriteLoaded,
+    createWorkspaceIconSvg,
+} from "./icons.js";
 
 const dom = {
     themeColorMeta: document.getElementById("theme-color-meta"),
@@ -11,9 +18,10 @@ const dom = {
     loginError: document.getElementById("login-error"),
 
     appView: document.getElementById("app-view"),
-    wsColorDot: document.getElementById("ws-color-dot"),
-    wsSelect: document.getElementById("ws-select"),
-    newWsBtn: document.getElementById("new-ws-btn"),
+    wsPickerBtn: document.getElementById("ws-picker-btn"),
+    wsPopover: document.getElementById("ws-popover"),
+    wsPopoverList: document.getElementById("ws-popover-list"),
+    wsPopoverNewBtn: document.getElementById("ws-popover-new-btn"),
     tabList: document.getElementById("tab-list"),
     newTabBtn: document.getElementById("new-tab-btn"),
     fontDecBtn: document.getElementById("font-dec-btn"),
@@ -42,6 +50,12 @@ const dom = {
     workspaceModal: document.getElementById("workspace-modal"),
     workspaceForm: document.getElementById("workspace-form"),
     workspaceNameInput: document.getElementById("workspace-name-input"),
+    workspaceModalIconBtn: document.getElementById("workspace-modal-icon-btn"),
+    workspaceModalIconPreview: document.getElementById("workspace-modal-icon-preview"),
+    workspaceModalIconLabel: document.getElementById("workspace-modal-icon-label"),
+    workspaceModalIconGrid: document.getElementById("workspace-modal-icon-grid"),
+    workspaceModalIconCaption: document.getElementById("workspace-modal-icon-caption"),
+    workspaceModalIconCells: document.getElementById("workspace-modal-icon-cells"),
     workspaceCancelBtn: document.getElementById("workspace-cancel-btn"),
 
     pasteModal: document.getElementById("paste-modal"),
@@ -163,6 +177,12 @@ const state = {
     pendingNewWorkspacePrevIds: null,
     pendingNewTabPrevIds: null,
     pendingNewTabWsId: null,
+    popoverOpen: false,
+    iconPickerWsId: null,
+    renamingWsId: null,
+    confirmDeleteWsId: null,
+    modalSelectedIconId: DEFAULT_WORKSPACE_ICON_ID,
+    modalIconPickerOpen: false,
 };
 
 let wsClient = null;
@@ -235,21 +255,385 @@ function formatTabTitle(tab, index) {
     return `Tab ${index + 1}`;
 }
 
-function renderWorkspaceSelect() {
-    const options = [];
+function formatIconCaption(iconMeta) {
+    return `${iconMeta.label} · ${iconMeta.category}`;
+}
+
+function buildIconGridElement(selectedIconId, captionEl, onSelect) {
+    const activeMeta = resolveWorkspaceIcon(selectedIconId);
+    if (captionEl) {
+        captionEl.textContent = formatIconCaption(activeMeta);
+    }
+    const grid = document.createElement("div");
+    grid.className = "ws-icon-grid";
+    grid.setAttribute("role", "grid");
+    grid.setAttribute("aria-label", "Choose workspace icon");
+
+    for (const icon of WORKSPACE_ICONS) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "ws-icon-cell";
+        const isSelected = icon.id === activeMeta.id;
+        btn.classList.toggle("is-selected", isSelected);
+        btn.title = `${icon.label} (${icon.category})`;
+        btn.setAttribute("aria-label", icon.label);
+        btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
+        btn.dataset.iconId = icon.id;
+        btn.appendChild(createWorkspaceIconSvg(icon.id, 20));
+
+        if (captionEl) {
+            const showHovered = () => {
+                captionEl.textContent = formatIconCaption(icon);
+            };
+            const restoreActive = () => {
+                captionEl.textContent = formatIconCaption(activeMeta);
+            };
+            btn.addEventListener("mouseenter", showHovered);
+            btn.addEventListener("focus", showHovered);
+            btn.addEventListener("mouseleave", restoreActive);
+            btn.addEventListener("blur", restoreActive);
+        }
+
+        btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            onSelect(icon.id);
+        });
+
+        grid.appendChild(btn);
+    }
+
+    return grid;
+}
+
+function positionWorkspacePopover() {
+    if (!dom.wsPopover || !dom.wsPickerBtn) {
+        return;
+    }
+    const rect = dom.wsPickerBtn.getBoundingClientRect?.();
+    if (!rect || (rect.width === 0 && rect.height === 0)) {
+        return;
+    }
+    const top = Math.max(8, Math.round(rect.bottom + 6));
+    const maxLeft = Math.max(8, (globalThis.innerWidth || 360) - 324);
+    const left = Math.min(maxLeft, Math.max(8, Math.round(rect.left)));
+    dom.wsPopover.style.top = `${top}px`;
+    dom.wsPopover.style.left = `${left}px`;
+}
+
+function renderWorkspaceButton() {
+    if (!dom.wsPickerBtn) {
+        return;
+    }
+    const currentWs = getViewedWorkspace();
+    const currentIdx = currentWs ? state.workspaces.indexOf(currentWs) : -1;
+    const iconMeta = resolveWorkspaceIcon(currentWs?.icon);
+    dom.wsPickerBtn.replaceChildren(createWorkspaceIconSvg(iconMeta.id, 20));
+
+    if (currentWs) {
+        const wsLabel = formatWorkspaceLabel(currentWs, Math.max(0, currentIdx));
+        const tabCount = Array.isArray(currentWs.tab_ids) ? currentWs.tab_ids.length : 0;
+        const tabWord = tabCount === 1 ? "tab" : "tabs";
+        dom.wsPickerBtn.title = `Workspace: ${wsLabel}`;
+        dom.wsPickerBtn.setAttribute("aria-label", `Workspace: ${wsLabel} (${tabCount} ${tabWord})`);
+    } else {
+        dom.wsPickerBtn.title = "Workspaces";
+        dom.wsPickerBtn.setAttribute("aria-label", "Workspaces");
+    }
+    dom.wsPickerBtn.setAttribute("aria-expanded", state.popoverOpen ? "true" : "false");
+    dom.wsPickerBtn.classList.toggle("is-open", state.popoverOpen);
+}
+
+function openWorkspacePopover() {
+    state.popoverOpen = true;
+    state.confirmDeleteWsId = null;
+    renderWorkspaceButton();
+    renderWorkspacePopover();
+    positionWorkspacePopover();
+}
+
+function closeWorkspacePopover({ restoreFocus = false } = {}) {
+    if (!state.popoverOpen && dom.wsPopover?.hidden) {
+        return;
+    }
+    state.popoverOpen = false;
+    state.iconPickerWsId = null;
+    state.renamingWsId = null;
+    state.confirmDeleteWsId = null;
+    renderWorkspaceButton();
+    if (dom.wsPopover) {
+        dom.wsPopover.hidden = true;
+    }
+    if (restoreFocus) {
+        dom.wsPickerBtn?.focus();
+    }
+}
+
+function updateWorkspaceIcon(workspaceId, iconId) {
+    const normalized = resolveWorkspaceIcon(iconId).id;
+    const ws = state.workspaces.find((w) => w.id === workspaceId);
+    if (ws) {
+        ws.icon = normalized;
+    }
+    wsClient?.sendControl({
+        type: "update_workspace",
+        workspace_id: workspaceId,
+        icon: normalized,
+    });
+    state.iconPickerWsId = null;
+    renderWorkspaceButton();
+    renderWorkspacePopover();
+}
+
+function renameWorkspace(workspaceId, nextName) {
+    const trimmed = typeof nextName === "string" ? nextName.trim() : "";
+    const ws = state.workspaces.find((w) => w.id === workspaceId);
+    if (ws) {
+        ws.name = trimmed || null;
+    }
+    wsClient?.sendControl({
+        type: "update_workspace",
+        workspace_id: workspaceId,
+        name: trimmed || null,
+    });
+    state.renamingWsId = null;
+    renderAllChrome();
+}
+
+function deleteWorkspace(workspaceId) {
+    wsClient?.sendControl({
+        type: "delete_workspace",
+        workspace_id: workspaceId,
+    });
+    if (state.iconPickerWsId === workspaceId) {
+        state.iconPickerWsId = null;
+    }
+    if (state.renamingWsId === workspaceId) {
+        state.renamingWsId = null;
+    }
+    state.confirmDeleteWsId = null;
+    renderWorkspacePopover();
+}
+
+function renderWorkspacePopover() {
+    if (!dom.wsPopover || !dom.wsPopoverList) {
+        return;
+    }
+    dom.wsPopover.hidden = !state.popoverOpen;
+    if (dom.wsPopoverNewBtn) {
+        dom.wsPopoverNewBtn.disabled = !wsClient?.isConnected();
+    }
+    if (!state.popoverOpen) {
+        return;
+    }
+
+    if (state.workspaces.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "ws-popover-empty";
+        empty.textContent = "No workspaces yet.";
+        dom.wsPopoverList.replaceChildren(empty);
+        return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    let renameInputToFocus = null;
+
     for (let i = 0; i < state.workspaces.length; i++) {
         const ws = state.workspaces[i];
-        const opt = document.createElement("option");
-        opt.value = ws.id;
-        opt.textContent = formatWorkspaceLabel(ws, i);
-        options.push(opt);
-    }
-    dom.wsSelect.replaceChildren(...options);
-    dom.wsSelect.value = state.viewedWorkspaceId ?? "";
-    dom.wsSelect.disabled = options.length === 0;
+        const isActive = ws.id === state.viewedWorkspaceId;
+        const isPickerOpen = state.iconPickerWsId === ws.id;
+        const isRenaming = state.renamingWsId === ws.id;
+        const isConfirmDelete = state.confirmDeleteWsId === ws.id;
+        const wsLabel = formatWorkspaceLabel(ws, i);
+        const tabCount = Array.isArray(ws.tab_ids) ? ws.tab_ids.length : 0;
+        const iconMeta = resolveWorkspaceIcon(ws.icon);
 
-    const currentWs = getViewedWorkspace();
-    dom.wsColorDot.style.background = currentWs?.color || "var(--accent)";
+        const group = document.createElement("div");
+        group.className = "ws-row-group";
+
+        const row = document.createElement("div");
+        row.className = "ws-row";
+        row.classList.toggle("is-active", isActive);
+
+        const iconBtn = document.createElement("button");
+        iconBtn.type = "button";
+        iconBtn.className = "ws-row-icon-btn";
+        iconBtn.classList.toggle("is-picker-open", isPickerOpen);
+        iconBtn.title = `Change icon (${iconMeta.label})`;
+        iconBtn.setAttribute("aria-label", `Change icon for ${wsLabel}`);
+        iconBtn.setAttribute("aria-expanded", isPickerOpen ? "true" : "false");
+        iconBtn.appendChild(createWorkspaceIconSvg(iconMeta.id, 20));
+        iconBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            state.iconPickerWsId = isPickerOpen ? null : ws.id;
+            state.renamingWsId = null;
+            state.confirmDeleteWsId = null;
+            renderWorkspacePopover();
+        });
+        row.appendChild(iconBtn);
+
+        if (isRenaming) {
+            const form = document.createElement("form");
+            form.className = "ws-rename-form";
+            form.addEventListener("click", (e) => e.stopPropagation());
+
+            const input = document.createElement("input");
+            input.type = "text";
+            input.className = "ws-rename-input";
+            input.maxLength = 64;
+            input.value = ws.name || "";
+            input.placeholder = `Workspace ${i + 1}`;
+            input.setAttribute("aria-label", `Rename ${wsLabel}`);
+            input.addEventListener("keydown", (e) => {
+                if (e.key === "Escape") {
+                    e.stopPropagation();
+                    state.renamingWsId = null;
+                    renderWorkspacePopover();
+                }
+            });
+            renameInputToFocus = input;
+
+            const saveBtn = document.createElement("button");
+            saveBtn.type = "submit";
+            saveBtn.className = "ws-row-action-btn";
+            saveBtn.title = "Save name";
+            saveBtn.setAttribute("aria-label", "Save workspace name");
+            saveBtn.textContent = "✓";
+
+            const cancelBtn = document.createElement("button");
+            cancelBtn.type = "button";
+            cancelBtn.className = "ws-row-action-btn";
+            cancelBtn.title = "Cancel rename";
+            cancelBtn.setAttribute("aria-label", "Cancel rename");
+            cancelBtn.textContent = "✕";
+            cancelBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                state.renamingWsId = null;
+                renderWorkspacePopover();
+            });
+
+            form.addEventListener("submit", (e) => {
+                e.preventDefault();
+                renameWorkspace(ws.id, input.value);
+            });
+
+            form.append(input, saveBtn, cancelBtn);
+            row.appendChild(form);
+        } else {
+            const mainBtn = document.createElement("button");
+            mainBtn.type = "button";
+            mainBtn.className = "ws-row-main";
+            mainBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                selectWorkspace(ws.id);
+                closeWorkspacePopover();
+            });
+
+            const nameSpan = document.createElement("span");
+            nameSpan.className = "ws-row-name";
+            nameSpan.textContent = wsLabel;
+
+            const countSpan = document.createElement("span");
+            countSpan.className = "ws-row-count";
+            countSpan.textContent = `${tabCount} ${tabCount === 1 ? "tab" : "tabs"}`;
+
+            mainBtn.append(nameSpan, countSpan);
+            row.appendChild(mainBtn);
+
+            const actions = document.createElement("div");
+            actions.className = "ws-row-actions";
+
+            const renameBtn = document.createElement("button");
+            renameBtn.type = "button";
+            renameBtn.className = "ws-row-action-btn";
+            renameBtn.title = "Rename workspace";
+            renameBtn.setAttribute("aria-label", `Rename ${wsLabel}`);
+            renameBtn.textContent = "✎";
+            renameBtn.disabled = !wsClient?.isConnected();
+            renameBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                state.renamingWsId = ws.id;
+                state.iconPickerWsId = null;
+                state.confirmDeleteWsId = null;
+                renderWorkspacePopover();
+            });
+
+            const deleteBtn = document.createElement("button");
+            deleteBtn.type = "button";
+            deleteBtn.className = isConfirmDelete
+                ? "ws-row-action-btn is-confirm"
+                : "ws-row-action-btn is-danger";
+            deleteBtn.title = isConfirmDelete ? "Click again to delete" : "Delete workspace";
+            deleteBtn.setAttribute(
+                "aria-label",
+                isConfirmDelete ? `Confirm delete ${wsLabel}` : `Delete ${wsLabel}`,
+            );
+            deleteBtn.textContent = isConfirmDelete ? "Sure?" : "×";
+            deleteBtn.disabled = !wsClient?.isConnected();
+            deleteBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                if (isConfirmDelete) {
+                    deleteWorkspace(ws.id);
+                } else {
+                    state.confirmDeleteWsId = ws.id;
+                    state.iconPickerWsId = null;
+                    renderWorkspacePopover();
+                }
+            });
+
+            actions.append(renameBtn, deleteBtn);
+            row.appendChild(actions);
+        }
+
+        group.appendChild(row);
+
+        if (isPickerOpen) {
+            const panel = document.createElement("div");
+            panel.className = "ws-icon-picker-panel";
+            panel.addEventListener("click", (e) => e.stopPropagation());
+
+            const caption = document.createElement("div");
+            caption.className = "ws-icon-picker-caption";
+
+            const grid = buildIconGridElement(iconMeta.id, caption, (chosenId) => {
+                updateWorkspaceIcon(ws.id, chosenId);
+            });
+
+            panel.append(caption, grid);
+            group.appendChild(panel);
+        }
+
+        fragment.appendChild(group);
+    }
+
+    dom.wsPopoverList.replaceChildren(fragment);
+
+    if (renameInputToFocus) {
+        renameInputToFocus.focus();
+        renameInputToFocus.select();
+    }
+}
+
+function renderWorkspaceModalIconPicker() {
+    if (!dom.workspaceModalIconBtn) {
+        return;
+    }
+    const meta = resolveWorkspaceIcon(state.modalSelectedIconId);
+    dom.workspaceModalIconPreview?.replaceChildren(createWorkspaceIconSvg(meta.id, 20));
+    if (dom.workspaceModalIconLabel) {
+        dom.workspaceModalIconLabel.textContent = meta.label;
+    }
+    dom.workspaceModalIconBtn.setAttribute("aria-expanded", state.modalIconPickerOpen ? "true" : "false");
+    if (dom.workspaceModalIconGrid) {
+        dom.workspaceModalIconGrid.hidden = !state.modalIconPickerOpen;
+    }
+    if (state.modalIconPickerOpen && dom.workspaceModalIconCells) {
+        const grid = buildIconGridElement(meta.id, dom.workspaceModalIconCaption, (chosenId) => {
+            state.modalSelectedIconId = chosenId;
+            state.modalIconPickerOpen = false;
+            renderWorkspaceModalIconPicker();
+        });
+        dom.workspaceModalIconCells.replaceChildren(...grid.childNodes);
+    }
 }
 
 function renderTabStrip() {
@@ -343,7 +727,8 @@ function renderEmptyState() {
 }
 
 function renderAllChrome() {
-    renderWorkspaceSelect();
+    renderWorkspaceButton();
+    renderWorkspacePopover();
     renderTabStrip();
     renderExitBanner();
     renderEmptyState();
@@ -383,10 +768,6 @@ function syncTerminalAttachment() {
             authoritativeSize: size,
         });
         return;
-    }
-
-    if (size) {
-        terminalPane.applyAuthoritativeSize(size.cols, size.rows);
     }
 }
 
@@ -459,6 +840,15 @@ function handleStateSnapshot(msg) {
     if (!state.workspaces.some((w) => w.id === state.viewedWorkspaceId)) {
         state.viewedWorkspaceId = state.workspaces[0]?.id ?? null;
     }
+    if (state.iconPickerWsId && !state.workspaces.some((w) => w.id === state.iconPickerWsId)) {
+        state.iconPickerWsId = null;
+    }
+    if (state.renamingWsId && !state.workspaces.some((w) => w.id === state.renamingWsId)) {
+        state.renamingWsId = null;
+    }
+    if (state.confirmDeleteWsId && !state.workspaces.some((w) => w.id === state.confirmDeleteWsId)) {
+        state.confirmDeleteWsId = null;
+    }
 
     const ws = getViewedWorkspace();
     if (!ws) {
@@ -493,6 +883,7 @@ function handleServerControl(msg, { isReconnect }) {
     switch (msg.type) {
         case "welcome": {
             showErrorBanner("");
+            terminalPane?.handleServerWelcome(msg);
             state.pendingReconnectAttach = Boolean(isReconnect);
             if (!isReconnect) {
                 state.attachedTabId = null;
@@ -511,6 +902,7 @@ function handleServerControl(msg, { isReconnect }) {
                     cell_w_px: msg.cell_w_px,
                     cell_h_px: msg.cell_h_px,
                 });
+                // Control-plane TabResized updates metadata ONLY; never resizes attached xterm out-of-band.
                 terminalPane?.handleTabResized(msg);
             }
             break;
@@ -605,7 +997,7 @@ function createTabInWorkspace(workspaceId) {
     });
 }
 
-function createWorkspace(name) {
+function createWorkspace(name, iconId = DEFAULT_WORKSPACE_ICON_ID) {
     if (!wsClient?.isConnected()) {
         return;
     }
@@ -617,11 +1009,12 @@ function createWorkspace(name) {
         cell_h_px: 16,
     };
     const trimmed = typeof name === "string" ? name.trim() : "";
+    const icon = resolveWorkspaceIcon(iconId).id;
     wsClient.sendControl({
         type: "create_workspace",
         name: trimmed || null,
         color: "#89b4fa",
-        icon: "terminal",
+        icon,
         cwd: null,
         cols: target.cols,
         rows: target.rows,
@@ -631,7 +1024,11 @@ function createWorkspace(name) {
 }
 
 function openWorkspaceModal() {
+    closeWorkspacePopover();
     dom.workspaceNameInput.value = "";
+    state.modalSelectedIconId = DEFAULT_WORKSPACE_ICON_ID;
+    state.modalIconPickerOpen = false;
+    renderWorkspaceModalIconPicker();
     dom.workspaceModal.hidden = false;
     dom.workspaceNameInput.focus();
 }
@@ -639,6 +1036,8 @@ function openWorkspaceModal() {
 function closeWorkspaceModal() {
     dom.workspaceModal.hidden = true;
     dom.workspaceNameInput.value = "";
+    state.modalIconPickerOpen = false;
+    renderWorkspaceModalIconPicker();
 }
 
 function openPasteModal() {
@@ -702,6 +1101,7 @@ function startSession() {
             onStatusChange(status) {
                 updateWsStatusDot(status);
                 renderTabStrip();
+                renderWorkspacePopover();
             },
             onControl(msg, meta) {
                 handleServerControl(msg, meta);
@@ -750,7 +1150,8 @@ function teardownSession(loginError = "") {
     state.pendingNewTabWsId = null;
 
     wsClient?.disconnect();
-    terminalPane?.attachTab(null);
+    terminalPane?.resetSessionState();
+    closeWorkspacePopover();
     closeWorkspaceModal();
     closePasteModal();
     showErrorBanner("");
@@ -787,14 +1188,37 @@ dom.loginForm.addEventListener("submit", async (e) => {
     }
 });
 
-dom.wsSelect.addEventListener("change", () => {
-    if (dom.wsSelect.value) {
-        selectWorkspace(dom.wsSelect.value);
+dom.wsPickerBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (state.popoverOpen) {
+        closeWorkspacePopover();
+    } else {
+        openWorkspacePopover();
     }
 });
 
-dom.newWsBtn.addEventListener("click", () => {
+dom.wsPopoverNewBtn.addEventListener("click", () => {
     openWorkspaceModal();
+});
+
+dom.workspaceModalIconBtn.addEventListener("click", () => {
+    state.modalIconPickerOpen = !state.modalIconPickerOpen;
+    renderWorkspaceModalIconPicker();
+});
+
+document.addEventListener("click", (e) => {
+    if (!state.popoverOpen) {
+        return;
+    }
+    const target = e.target;
+    if (
+        dom.wsPopover &&
+        dom.wsPickerBtn &&
+        !dom.wsPopover.contains(target) &&
+        !dom.wsPickerBtn.contains(target)
+    ) {
+        closeWorkspacePopover();
+    }
 });
 
 dom.newTabBtn.addEventListener("click", () => {
@@ -856,7 +1280,7 @@ dom.errorDismissBtn.addEventListener("click", () => {
 });
 
 dom.terminalStage.addEventListener("pointerdown", () => {
-    if (state.viewedTabId) {
+    if (state.viewedTabId && !state.popoverOpen) {
         terminalPane?.focus();
     }
 });
@@ -864,8 +1288,9 @@ dom.terminalStage.addEventListener("pointerdown", () => {
 dom.workspaceForm.addEventListener("submit", (e) => {
     e.preventDefault();
     const name = dom.workspaceNameInput.value;
+    const iconId = state.modalSelectedIconId;
     closeWorkspaceModal();
-    createWorkspace(name);
+    createWorkspace(name, iconId);
 });
 
 dom.workspaceCancelBtn.addEventListener("click", () => {
@@ -903,6 +1328,8 @@ document.addEventListener("keydown", (e) => {
             closeWorkspaceModal();
         } else if (!dom.pasteModal.hidden) {
             closePasteModal();
+        } else if (state.popoverOpen) {
+            closeWorkspacePopover({ restoreFocus: true });
         }
     }
 });
@@ -919,7 +1346,12 @@ if (darkMediaQuery) {
     darkMediaQuery.addEventListener?.("change", onSchemeChange);
 }
 
-globalThis.addEventListener("resize", syncViewportHeight);
+globalThis.addEventListener("resize", () => {
+    syncViewportHeight();
+    if (state.popoverOpen) {
+        positionWorkspacePopover();
+    }
+});
 globalThis.visualViewport?.addEventListener("resize", syncViewportHeight);
 globalThis.addEventListener("online", () => {
     if (state.sessionActive && wsClient && !wsClient.isConnected()) {
@@ -927,11 +1359,20 @@ globalThis.addEventListener("online", () => {
     }
 });
 
-// Boot: probe authentication status via GET /_remote/status
+// Boot: preload inline SVG icon sprite and probe authentication status via GET /_remote/status
 async function boot() {
     syncThemeColorMeta();
     syncViewportHeight();
     updateWsStatusDot("disconnected");
+    renderWorkspaceButton();
+    ensureIconSpriteLoaded()
+        .then(() => {
+            renderWorkspaceButton();
+            if (state.popoverOpen) {
+                renderWorkspacePopover();
+            }
+        })
+        .catch(() => {});
 
     try {
         const res = await fetchRemoteStatus();

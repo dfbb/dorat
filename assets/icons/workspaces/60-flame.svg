@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="i60_outer" x1="0.25" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="35%" stop-color="#FB7185"/>
+      <stop offset="62%" stop-color="#EF4444"/>
+      <stop offset="100%" stop-color="#DC2626"/>
+    </linearGradient>
+    <linearGradient id="i60_inner" x1="0.3" y1="0" x2="0.7" y2="1">
+      <stop offset="0%" stop-color="#FEF9C3"/>
+      <stop offset="45%" stop-color="#FDE047"/>
+      <stop offset="85%" stop-color="#FACC15"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer vivid coral-orange flame silhouette -->
+  <path d="M16.8 3.8 C19.8 7.4 25.2 12.2 25.2 18.8 C25.2 24.1 21.1 28 16 28 C10.9 28 6.8 24.1 6.8 18.8 C6.8 15.4 8.4 12.6 10.2 10.6 C10.1 12.7 11.1 14 12.2 14.3 C11.4 10.4 13.8 6.4 16.8 3.8 Z" fill="url(#i60_outer)"/>
+
+  <!-- Subtle left specular flame highlight & right crimson bevel -->
+  <path d="M16.4 6.2 C14.6 8.6 13.5 11.6 13.8 14.6" fill="none" stroke="#FDE047" stroke-opacity="0.55" stroke-width="1.2" stroke-linecap="round"/>
+  <path d="M23.8 17.8 C23.8 22.8 20.3 26.6 15.8 26.6" fill="none" stroke="#991B1B" stroke-opacity="0.35" stroke-width="1.4" stroke-linecap="round"/>
+
+  <!-- Bright golden-yellow inner flame tongue -->
+  <path d="M16.2 13 C18.4 15.8 20.8 18.4 20.8 21.6 C20.8 24.6 18.6 26.8 16 26.8 C13.4 26.8 11.2 24.6 11.2 21.6 C11.2 18.8 13.4 15.8 16.2 13 Z" fill="url(#i60_inner)"/>
+
+  <!-- Luminous cream-white hot core -->
+  <path d="M16 18.8 C17.3 20.6 18.2 21.9 18.2 23.4 C18.2 24.8 17.2 25.8 16 25.8 C14.8 25.8 13.8 24.8 13.8 23.4 C13.8 21.9 14.7 20.6 16 18.8 Z" fill="#FEF9C3" fill-opacity="0.92"/>
+
+  <!-- Primary flame outline -->
+  <path d="M16.8 3.8 C19.8 7.4 25.2 12.2 25.2 18.8 C25.2 24.1 21.1 28 16 28 C10.9 28 6.8 24.1 6.8 18.8 C6.8 15.4 8.4 12.6 10.2 10.6 C10.1 12.7 11.1 14 12.2 14.3 C11.4 10.4 13.8 6.4 16.8 3.8 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

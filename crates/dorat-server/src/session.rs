@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
 use dorat_core::protocol::{
-    ServerControl, SnapshotPhase, TabGridSize, WireFrame,
+    MAX_FRAME_LEN, ProtocolError, ServerControl, SnapshotPhase, TabGridSize, WireFrame,
+    try_encode_frame,
 };
 use dorat_core::ring::{SeqEventRing, SeqPayload};
 use dorat_core::theme::GhosttyTheme;
@@ -17,10 +18,13 @@ use dorat_vt::{
 };
 use tokio::sync::{Notify, mpsc};
 
-/// Maximum queued high-priority live frames per client connection before eviction.
-pub const MAX_OUTBOUND_FRAMES: usize = 512;
-/// Maximum queued high-priority live bytes per client connection before eviction (4 MiB).
+/// Maximum queued high-priority live frames per client connection before backpressure shedding/eviction.
+pub const MAX_OUTBOUND_FRAMES: usize = 4096;
+/// Maximum queued high-priority live bytes per client connection before backpressure shedding/eviction (4 MiB).
 pub const MAX_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum consecutive `high_prio` frames popped while `history_cursors` is non-empty
+/// before fairly interleaving one lazy `HistoryRecord` (or `Finish`) chunk.
+pub const HISTORY_INTERLEAVE_INTERVAL: usize = 8;
 /// Maximum concurrent in-flight snapshot memory across all connected clients (64 MiB).
 pub const MAX_GLOBAL_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 /// Continuation byte budget passed to `libghostty-vt` terminals.
@@ -116,7 +120,8 @@ impl Drop for SnapshotBudgetLease {
 /// Lazy cursor over record-aligned history chunks in a `FramedSnapshot`.
 ///
 /// History chunks are NEVER pre-enqueued into the bounded 4 MiB live queue;
-/// `ClientOutbound` pulls the next chunk only when `high_prio` is empty.
+/// `ClientOutbound` lazily pulls the next chunk when `high_prio` is empty or
+/// after `HISTORY_INTERLEAVE_INTERVAL` consecutive live frames for fairness.
 #[derive(Debug)]
 pub struct HistoryCursor {
     pub tab_id: TabId,
@@ -164,7 +169,10 @@ fn approx_frame_bytes(frame: &WireFrame) -> usize {
 struct OutboundState {
     high_prio: VecDeque<(WireFrame, usize)>,
     high_prio_bytes: usize,
+    pending_ready_count: usize,
     history_cursors: VecDeque<HistoryCursor>,
+    consecutive_high_prio: usize,
+    lagged_tabs: HashSet<TabId>,
     closing_frame: Option<WireFrame>,
     closed: bool,
     evicted: bool,
@@ -188,12 +196,13 @@ pub struct ClientSender {
 
 /// Consumer handle owned by a connection writer task (IPC/WS) or test harness.
 ///
-/// Yields `high_prio` frames strictly before lazily stepping `HistoryCursor` chunks.
+/// Prioritizes `high_prio` frames while fairly interleaving lazy `HistoryCursor`
+/// chunks every `HISTORY_INTERLEAVE_INTERVAL` consecutive live frames.
 pub struct ClientOutbound {
     shared: Arc<OutboundShared>,
 }
 
-/// Creates a paired `(ClientSender, ClientOutbound)` with the default 512-frame / 4 MiB live caps.
+/// Creates a paired `(ClientSender, ClientOutbound)` with the default 4096-frame / 4 MiB live caps.
 pub fn create_client_outbound() -> (ClientSender, ClientOutbound) {
     create_client_outbound_with_limits(MAX_OUTBOUND_FRAMES, MAX_OUTBOUND_BYTES)
 }
@@ -207,7 +216,10 @@ pub fn create_client_outbound_with_limits(
         state: Mutex::new(OutboundState {
             high_prio: VecDeque::new(),
             high_prio_bytes: 0,
+            pending_ready_count: 0,
             history_cursors: VecDeque::new(),
+            consecutive_high_prio: 0,
+            lagged_tabs: HashSet::new(),
             closing_frame: None,
             closed: false,
             evicted: false,
@@ -225,6 +237,157 @@ pub fn create_client_outbound_with_limits(
 }
 
 impl ClientSender {
+    fn is_initial_sync_frame(frame: &WireFrame) -> bool {
+        matches!(
+            frame,
+            WireFrame::SnapshotChunk { .. } | WireFrame::FormatterSync { .. }
+        )
+    }
+
+    fn is_ready_chunk(frame: &WireFrame) -> bool {
+        matches!(
+            frame,
+            WireFrame::SnapshotChunk {
+                phase: SnapshotPhase::Ready,
+                ..
+            }
+        )
+    }
+
+    fn frame_tab_id(frame: &WireFrame) -> Option<&str> {
+        match frame {
+            WireFrame::PtyOutput { tab_id, .. }
+            | WireFrame::PtyResizeEvent { tab_id, .. }
+            | WireFrame::SnapshotChunk { tab_id, .. }
+            | WireFrame::FormatterSync { tab_id, .. } => Some(tab_id.as_str()),
+            WireFrame::ControlJson(_) | WireFrame::PtyInput { .. } => None,
+        }
+    }
+
+    fn live_tab_frame_id(frame: &WireFrame) -> Option<&str> {
+        match frame {
+            WireFrame::PtyOutput { tab_id, .. } | WireFrame::PtyResizeEvent { tab_id, .. } => {
+                Some(tab_id.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    fn can_fit_locked(shared: &OutboundShared, state: &OutboundState, live_cost: usize) -> bool {
+        state.high_prio.len() < shared.max_frames
+            && (live_cost == 0
+                || state.high_prio_bytes.saturating_add(live_cost) <= shared.max_bytes)
+    }
+
+    fn push_unchecked_locked(state: &mut OutboundState, frame: WireFrame, live_cost: usize) {
+        if Self::is_ready_chunk(&frame) {
+            state.pending_ready_count = state.pending_ready_count.saturating_add(1);
+        }
+        state.high_prio.push_back((frame, live_cost));
+        state.high_prio_bytes = state.high_prio_bytes.saturating_add(live_cost);
+    }
+
+    /// Drops all queued frames and lazy history cursors belonging to `tab_id`.
+    fn drop_tab_frames_locked(state: &mut OutboundState, tab_id: &str) {
+        let mut retained = VecDeque::with_capacity(state.high_prio.len());
+        while let Some((frame, cost)) = state.high_prio.pop_front() {
+            if Self::frame_tab_id(&frame) == Some(tab_id) {
+                state.high_prio_bytes = state.high_prio_bytes.saturating_sub(cost);
+                if Self::is_ready_chunk(&frame) {
+                    state.pending_ready_count = state.pending_ready_count.saturating_sub(1);
+                }
+            } else {
+                retained.push_back((frame, cost));
+            }
+        }
+        state.high_prio = retained;
+        state.history_cursors.retain(|c| c.tab_id != tab_id);
+    }
+
+    /// Sheds all tabs that currently have live `PtyOutput`/`PtyResizeEvent` frames queued
+    /// (excluding `skip_tab_id`), marking each lagged and releasing their snapshot budgets.
+    fn shed_live_tabs_locked(state: &mut OutboundState, skip_tab_id: Option<&str>) -> Vec<TabId> {
+        let mut shed_tabs = Vec::new();
+        let mut seen = HashSet::new();
+        for (frame, _) in &state.high_prio {
+            if let Some(tid) = Self::live_tab_frame_id(frame)
+                && skip_tab_id != Some(tid)
+                && seen.insert(tid.to_string())
+            {
+                shed_tabs.push(tid.to_string());
+            }
+        }
+        for tid in &shed_tabs {
+            Self::drop_tab_frames_locked(state, tid);
+            state.lagged_tabs.insert(tid.clone());
+        }
+        shed_tabs
+    }
+
+    fn build_resync_frame(tab_id: &str, reason: &str) -> Option<(WireFrame, usize)> {
+        let resync = ServerControl::ResyncRequired {
+            tab_id: tab_id.to_string(),
+            reason: reason.to_string(),
+            oldest_available_seq: None,
+        };
+        let frame = WireFrame::server_control(&resync).ok()?;
+        let cost = approx_frame_bytes(&frame);
+        Some((frame, cost))
+    }
+
+    /// Enqueues `ResyncRequired` notices for a list of shed tabs if headroom permits,
+    /// collapsing to a single wildcard `tab_id: ""` notice if individual frames won't all fit.
+    /// Returns `false` if even a single wildcard `ResyncRequired` cannot fit.
+    fn enqueue_resync_notices_locked(
+        shared: &OutboundShared,
+        state: &mut OutboundState,
+        tab_ids: &[TabId],
+        reason: &str,
+    ) -> bool {
+        if tab_ids.is_empty() {
+            return true;
+        }
+        let mut encoded = Vec::with_capacity(tab_ids.len());
+        let mut total_cost = 0usize;
+        for tid in tab_ids {
+            if let Some((f, c)) = Self::build_resync_frame(tid, reason) {
+                total_cost = total_cost.saturating_add(c);
+                encoded.push((f, c));
+            }
+        }
+        if state.high_prio.len().saturating_add(encoded.len()) <= shared.max_frames
+            && state.high_prio_bytes.saturating_add(total_cost) <= shared.max_bytes
+        {
+            for (f, c) in encoded {
+                Self::push_unchecked_locked(state, f, c);
+            }
+            return true;
+        }
+        if let Some((wildcard, c)) = Self::build_resync_frame("", reason)
+            && Self::can_fit_locked(shared, state, c)
+        {
+            Self::push_unchecked_locked(state, wildcard, c);
+            return true;
+        }
+        false
+    }
+
+    fn evict_connection_locked(state: &mut OutboundState, overflow_tab_id: Option<&str>) {
+        state.evicted = true;
+        state.high_prio.clear();
+        state.high_prio_bytes = 0;
+        state.pending_ready_count = 0;
+        // Drop any in-flight history cursors immediately to release global snapshot budget.
+        state.history_cursors.clear();
+        state.consecutive_high_prio = 0;
+        let resync = ServerControl::ResyncRequired {
+            tab_id: overflow_tab_id.unwrap_or_default().to_string(),
+            reason: "slow client outbound queue overflow".to_string(),
+            oldest_available_seq: None,
+        };
+        state.closing_frame = WireFrame::server_control(&resync).ok();
+    }
+
     fn push_high_prio_locked(
         shared: &OutboundShared,
         state: &mut OutboundState,
@@ -234,30 +397,100 @@ impl ClientSender {
         if state.closed || state.evicted {
             return false;
         }
-        let cost = approx_frame_bytes(&frame);
-        if state.high_prio.len() >= shared.max_frames
-            || state.high_prio_bytes.saturating_add(cost) > shared.max_bytes
-        {
-            state.evicted = true;
-            state.high_prio.clear();
-            state.high_prio_bytes = 0;
-            // Drop any in-flight history cursors immediately to release global snapshot budget.
-            state.history_cursors.clear();
-            let resync = ServerControl::ResyncRequired {
-                tab_id: overflow_tab_id.unwrap_or_default().to_string(),
-                reason: "slow client outbound queue overflow".to_string(),
-                oldest_available_seq: None,
-            };
-            state.closing_frame = WireFrame::server_control(&resync).ok();
+
+        // 1. Live per-tab data plane (`PtyOutput` / `PtyResizeEvent`):
+        //    on overflow, shed THAT tab only and emit `ResyncRequired { tab_id }` instead of
+        //    killing the entire client connection for a noisy background tab.
+        if let Some(tab_id_str) = Self::live_tab_frame_id(&frame) {
+            let tab_id = tab_id_str.to_string();
+            if state.lagged_tabs.contains(&tab_id) {
+                return false;
+            }
+            let cost = approx_frame_bytes(&frame);
+            if Self::can_fit_locked(shared, state, cost) {
+                Self::push_unchecked_locked(state, frame, cost);
+                return true;
+            }
+
+            Self::drop_tab_frames_locked(state, &tab_id);
+            state.lagged_tabs.insert(tab_id.clone());
+
+            let mut shed_list = vec![tab_id.clone()];
+            if Self::enqueue_resync_notices_locked(
+                shared,
+                state,
+                &shed_list,
+                "slow client tab queue overflow",
+            ) {
+                return false;
+            }
+
+            // Another noisy tab filled the queue; shed other live tabs too before evicting.
+            let other_shed = Self::shed_live_tabs_locked(state, Some(&tab_id));
+            shed_list.extend(other_shed);
+            if Self::enqueue_resync_notices_locked(
+                shared,
+                state,
+                &shed_list,
+                "slow client tab queue overflow",
+            ) {
+                return false;
+            }
+
+            // Even after shedding all live output, control frames exceed queue limits -> evict.
+            Self::evict_connection_locked(state, Some(&tab_id));
             return false;
         }
-        state.high_prio.push_back((frame, cost));
-        state.high_prio_bytes += cost;
-        true
+
+        // 2. Initial sync frames (`SnapshotChunk` / `FormatterSync`):
+        //    bypass the 4 MiB live-stream `max_bytes` quota (`live_cost = 0`) so wide/colorful
+        //    initial sync frames never trigger an infinite eviction-reconnect loop.
+        if Self::is_initial_sync_frame(&frame) {
+            if Self::can_fit_locked(shared, state, 0) {
+                Self::push_unchecked_locked(state, frame, 0);
+                return true;
+            }
+            let shed = Self::shed_live_tabs_locked(state, overflow_tab_id);
+            if Self::can_fit_locked(shared, state, 0) {
+                Self::push_unchecked_locked(state, frame, 0);
+                let _ = Self::enqueue_resync_notices_locked(
+                    shared,
+                    state,
+                    &shed,
+                    "slow client tab queue overflow",
+                );
+                return true;
+            }
+            Self::evict_connection_locked(state, overflow_tab_id);
+            return false;
+        }
+
+        // 3. Control frames: shed live `PtyOutput`/`PtyResizeEvent` first; only evict the
+        //    entire connection if control frames still exceed limits after shedding live output.
+        let cost = approx_frame_bytes(&frame);
+        if Self::can_fit_locked(shared, state, cost) {
+            Self::push_unchecked_locked(state, frame, cost);
+            return true;
+        }
+
+        let shed = Self::shed_live_tabs_locked(state, None);
+        if Self::can_fit_locked(shared, state, cost) {
+            Self::push_unchecked_locked(state, frame, cost);
+            let _ = Self::enqueue_resync_notices_locked(
+                shared,
+                state,
+                &shed,
+                "slow client tab queue overflow",
+            );
+            return true;
+        }
+
+        Self::evict_connection_locked(state, overflow_tab_id);
+        false
     }
 
     /// Enqueues a high-priority frame (control, live output, live resize, Ready, FormatterSync).
-    /// Returns `false` if the client is already closed or was just evicted for backpressure.
+    /// Returns `false` if the client is closed/evicted or the target tab was shed for backpressure.
     pub fn enqueue_high_prio(&self, frame: WireFrame, overflow_tab_id: Option<&str>) -> bool {
         let ok = {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -278,8 +511,8 @@ impl ClientSender {
         }
     }
 
-    /// Atomically enqueues `SnapshotPhase::Ready` into `high_prio` and registers the
-    /// lazy `HistoryCursor` (NOT counted in `high_prio` bytes/frames!).
+    /// Atomically clears stale frames/lagged state for `tab_id`, enqueues `SnapshotPhase::Ready`
+    /// into `high_prio` (bypassing the 4 MiB live byte cap), and registers the lazy `HistoryCursor`.
     pub fn enqueue_snapshot_ready_and_history(
         &self,
         tab_id: &str,
@@ -291,7 +524,8 @@ impl ClientSender {
             if state.closed || state.evicted {
                 false
             } else {
-                state.history_cursors.retain(|c| c.tab_id != tab_id);
+                state.lagged_tabs.remove(tab_id);
+                Self::drop_tab_frames_locked(&mut state, tab_id);
                 if Self::push_high_prio_locked(
                     &self.shared,
                     &mut state,
@@ -310,14 +544,16 @@ impl ClientSender {
         ok
     }
 
-    /// Cancels any stale `HistoryCursor` for `tab_id` and enqueues `FormatterSync`.
+    /// Clears stale frames/lagged state for `tab_id` and enqueues `FormatterSync`
+    /// (bypassing the 4 MiB live byte cap).
     pub fn enqueue_formatter_sync(&self, tab_id: &str, frame: WireFrame) -> bool {
         let ok = {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.closed || state.evicted {
                 false
             } else {
-                state.history_cursors.retain(|c| c.tab_id != tab_id);
+                state.lagged_tabs.remove(tab_id);
+                Self::drop_tab_frames_locked(&mut state, tab_id);
                 Self::push_high_prio_locked(&self.shared, &mut state, frame, Some(tab_id))
             }
         };
@@ -325,25 +561,65 @@ impl ClientSender {
         ok
     }
 
-    /// Cancels any stale `HistoryCursor` for `tab_id` and enqueues incremental catch-up frames.
+    /// Returns the actual remaining `(frames, bytes)` headroom in `high_prio`.
+    pub fn remaining_high_prio_headroom(&self) -> (usize, usize) {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || state.evicted {
+            return (0, 0);
+        }
+        (
+            self.shared.max_frames.saturating_sub(state.high_prio.len()),
+            self.shared
+                .max_bytes
+                .saturating_sub(state.high_prio_bytes),
+        )
+    }
+
+    /// Atomically enqueues incremental catch-up frames ONLY if they fit within the actual
+    /// remaining `high_prio` frame and byte headroom. Returns `false` without evicting if
+    /// headroom is insufficient so the caller can fall back to full Snapshot/FormatterSync.
     pub fn enqueue_catchup_frames(&self, tab_id: &str, frames: Vec<WireFrame>) -> bool {
         let ok = {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.closed || state.evicted {
                 false
             } else {
-                state.history_cursors.retain(|c| c.tab_id != tab_id);
-                let mut all_ok = true;
-                for frame in frames {
-                    if !Self::push_high_prio_locked(&self.shared, &mut state, frame, Some(tab_id)) {
-                        all_ok = false;
-                        break;
+                let needed_frames = frames.len();
+                let needed_bytes: usize = frames
+                    .iter()
+                    .map(|f| {
+                        if Self::is_initial_sync_frame(f) {
+                            0
+                        } else {
+                            approx_frame_bytes(f)
+                        }
+                    })
+                    .sum();
+                let rem_frames = self.shared.max_frames.saturating_sub(state.high_prio.len());
+                let rem_bytes = self
+                    .shared
+                    .max_bytes
+                    .saturating_sub(state.high_prio_bytes);
+                if needed_frames > rem_frames || needed_bytes > rem_bytes {
+                    false
+                } else {
+                    state.lagged_tabs.remove(tab_id);
+                    state.history_cursors.retain(|c| c.tab_id != tab_id);
+                    for frame in frames {
+                        let cost = if Self::is_initial_sync_frame(&frame) {
+                            0
+                        } else {
+                            approx_frame_bytes(&frame)
+                        };
+                        Self::push_unchecked_locked(&mut state, frame, cost);
                     }
+                    true
                 }
-                all_ok
             }
         };
-        self.shared.notify.notify_waiters();
+        if ok {
+            self.shared.notify.notify_waiters();
+        }
         ok
     }
 
@@ -351,6 +627,13 @@ impl ClientSender {
     pub fn cancel_history_for_tab(&self, tab_id: &str) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.history_cursors.retain(|c| c.tab_id != tab_id);
+        state.lagged_tabs.remove(tab_id);
+    }
+
+    /// Returns whether `tab_id` is currently marked lagged pending client re-attach.
+    pub fn is_tab_lagged(&self, tab_id: &str) -> bool {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.lagged_tabs.contains(tab_id)
     }
 
     /// Closes the outbound stream immediately, dropping queued frames and history cursors.
@@ -366,7 +649,10 @@ impl ClientSender {
             state.closed = true;
             state.high_prio.clear();
             state.high_prio_bytes = 0;
+            state.pending_ready_count = 0;
             state.history_cursors.clear();
+            state.consecutive_high_prio = 0;
+            state.lagged_tabs.clear();
             if final_frame.is_some() {
                 state.closing_frame = final_frame;
             }
@@ -392,6 +678,53 @@ enum PullOutcome {
 }
 
 impl ClientOutbound {
+    fn poll_next_history_locked(state: &mut OutboundState) -> Option<WireFrame> {
+        if state.history_cursors.is_empty() {
+            return None;
+        }
+        let ready_idx = if state.pending_ready_count == 0 {
+            0
+        } else {
+            state.history_cursors.iter().position(|cursor| {
+                !state.high_prio.iter().any(|(f, _)| {
+                    matches!(
+                        f,
+                        WireFrame::SnapshotChunk {
+                            tab_id,
+                            sync_id,
+                            phase: SnapshotPhase::Ready,
+                            ..
+                        } if *tab_id == cursor.tab_id && *sync_id == cursor.sync_id
+                    )
+                })
+            })?
+        };
+
+        if let Some(cursor) = state.history_cursors.get_mut(ready_idx)
+            && let Some(chunk_slice) = cursor.snapshot.history_chunk(cursor.next_idx)
+        {
+            let data = Bytes::copy_from_slice(chunk_slice);
+            cursor.next_idx += 1;
+            return Some(WireFrame::SnapshotChunk {
+                tab_id: cursor.tab_id.clone(),
+                sync_id: cursor.sync_id,
+                snapshot_seq: cursor.snapshot_seq,
+                phase: SnapshotPhase::HistoryRecord,
+                data,
+            });
+        }
+
+        // All history records emitted: remove cursor (releasing SnapshotBudgetLease) and send Finish.
+        let finished = state.history_cursors.remove(ready_idx)?;
+        Some(WireFrame::SnapshotChunk {
+            tab_id: finished.tab_id,
+            sync_id: finished.sync_id,
+            snapshot_seq: finished.snapshot_seq,
+            phase: SnapshotPhase::Finish,
+            data: Bytes::new(),
+        })
+    }
+
     fn poll_pull_locked(state: &mut OutboundState) -> PullOutcome {
         if state.evicted || state.closed {
             if let Some(final_frame) = state.closing_frame.take() {
@@ -400,36 +733,35 @@ impl ClientOutbound {
             return PullOutcome::Closed;
         }
 
-        // Strict priority: ALL live/control frames preempt lazy history chunks.
+        // Fair interleaving: after K consecutive high_prio frames while lazy history is
+        // queued (and its Ready frame has already been emitted), emit 1 history chunk
+        // (or Finish) so continuous output can never starve scrollback or leak snapshot budget.
+        if state.consecutive_high_prio >= HISTORY_INTERLEAVE_INTERVAL
+            && let Some(hist_frame) = Self::poll_next_history_locked(state)
+        {
+            state.consecutive_high_prio = 0;
+            return PullOutcome::Frame(hist_frame);
+        }
+
         if let Some((frame, cost)) = state.high_prio.pop_front() {
             state.high_prio_bytes = state.high_prio_bytes.saturating_sub(cost);
+            if ClientSender::is_ready_chunk(&frame) {
+                state.pending_ready_count = state.pending_ready_count.saturating_sub(1);
+            }
+            if !state.history_cursors.is_empty() {
+                state.consecutive_high_prio = state.consecutive_high_prio.saturating_add(1);
+            } else {
+                state.consecutive_high_prio = 0;
+            }
             return PullOutcome::Frame(frame);
         }
 
-        // Only when high_prio is empty do we lazily emit one HistoryRecord or Finish.
-        if let Some(cursor) = state.history_cursors.front_mut() {
-            if let Some(chunk_slice) = cursor.snapshot.history_chunk(cursor.next_idx) {
-                let data = Bytes::copy_from_slice(chunk_slice);
-                cursor.next_idx += 1;
-                return PullOutcome::Frame(WireFrame::SnapshotChunk {
-                    tab_id: cursor.tab_id.clone(),
-                    sync_id: cursor.sync_id,
-                    snapshot_seq: cursor.snapshot_seq,
-                    phase: SnapshotPhase::HistoryRecord,
-                    data,
-                });
-            }
-            // All history records emitted: pop cursor (releasing SnapshotBudgetLease) and send Finish.
-            let finished = state.history_cursors.pop_front().unwrap();
-            return PullOutcome::Frame(WireFrame::SnapshotChunk {
-                tab_id: finished.tab_id,
-                sync_id: finished.sync_id,
-                snapshot_seq: finished.snapshot_seq,
-                phase: SnapshotPhase::Finish,
-                data: Bytes::new(),
-            });
+        if let Some(hist_frame) = Self::poll_next_history_locked(state) {
+            state.consecutive_high_prio = 0;
+            return PullOutcome::Frame(hist_frame);
         }
 
+        state.consecutive_high_prio = 0;
         PullOutcome::Empty
     }
 
@@ -667,10 +999,11 @@ impl TabSession {
         std::mem::replace(&mut *guard, pty)
     }
 
-    /// Marks this tab closed, clears subscribers, and extracts the current `PtyHandle`
-    /// for asynchronous teardown.
+    /// Marks this tab closed, clears subscribers, unblocks any blocked PTY writer thread
+    /// via `pty.shutdown()`, and extracts the current `PtyHandle` for asynchronous teardown.
     pub fn close_and_take_pty(&self) -> Option<Arc<PtyHandle>> {
         self.closed.store(true, Ordering::Release);
+        self.ground_notify.notify_waiters();
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             for sub in inner.subscribers.values() {
@@ -679,7 +1012,11 @@ impl TabSession {
             inner.subscribers.clear();
             inner.focused_clients.clear();
         }
-        self.replace_pty(None)
+        let pty = self.replace_pty(None);
+        if let Some(ref handle) = pty {
+            handle.shutdown();
+        }
+        pty
     }
 
     /// Attaches an observer tap receiving a copy of all bytes written to this tab's PTY writer queue.
@@ -840,8 +1177,10 @@ impl TabSession {
         std::mem::take(&mut *evs)
     }
 
-    /// Resizes PTY + authoritative `Terminal`, appends `PtyResizeEvent` to `SeqEventRing`,
-    /// and notifies all attached subscribers. Returns `Ok(Some((new_size, seq)))` if the size changed.
+    /// Resizes authoritative `Terminal`, appends `PtyResizeEvent` to `SeqEventRing`,
+    /// notifies all attached subscribers, and ONLY THEN resizes the OS PTY (`SIGWINCH`)
+    /// so child redraw output can never overtake `PtyResizeEvent`.
+    /// Returns `Ok(Some((new_size, seq)))` if the size changed.
     pub fn resize(
         &self,
         cols: u16,
@@ -856,38 +1195,22 @@ impl TabSession {
             cell_h_px: cell_h_px.max(1),
         };
 
-        // Serialize concurrent resizes so PTY ioctl and authoritative Terminal always observe identical order.
+        // Serialize concurrent resizes so authoritative Terminal + SeqEventRing and OS PTY
+        // ioctl always observe identical order, and SIGWINCH output never overtakes PtyResizeEvent.
         let _order_guard = self
             .pty_resize_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if inner.size == new_size {
-                return Ok(None);
-            }
-        }
-
-        // Resize OS PTY outside `TabInner` lock.
-        let pty_handle = self
-            .current_pty
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(pty) = pty_handle
-            && let Err(e) = pty.resize(PtySize {
-                cols: new_size.cols,
-                rows: new_size.rows,
-                cell_w_px: new_size.cell_w_px,
-                cell_h_px: new_size.cell_h_px,
-            })
-        {
-            tracing::debug!(tab_id = %self.id, error = %e, "pty resize ioctl failed");
+        if self.is_closed() {
+            return Ok(None);
         }
 
         let seq = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.size == new_size {
+                return Ok(None);
+            }
             inner.terminal.resize(
                 new_size.cols,
                 new_size.rows,
@@ -922,6 +1245,24 @@ impl TabSession {
             }
             seq
         };
+
+        // Resize OS PTY strictly AFTER committing VT resize and broadcasting PtyResizeEvent
+        // (outside `TabInner` lock so ioctl never blocks VT output processing).
+        let pty_handle = self
+            .current_pty
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(pty) = pty_handle
+            && let Err(e) = pty.resize(PtySize {
+                cols: new_size.cols,
+                rows: new_size.rows,
+                cell_w_px: new_size.cell_w_px,
+                cell_h_px: new_size.cell_h_px,
+            })
+        {
+            tracing::debug!(tab_id = %self.id, error = %e, "pty resize ioctl failed");
+        }
 
         self.touch_activity();
         Ok(Some((new_size, seq)))
@@ -982,21 +1323,24 @@ impl TabSession {
         // Attempt 1: incremental catch-up or primary sync under TabInner lock.
         let need_ground_wait = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_closed() {
+                return Ok(());
+            }
 
-            // 1. Try incremental catch-up if caller supplied `last_seq`.
+            // 1. Try incremental catch-up if caller supplied `last_seq` and remaining
+            //    `high_prio` headroom can hold all catch-up frames atomically.
             if let Some(after_seq) = last_seq
                 && let Ok(events) = inner.ring.events_since(after_seq)
             {
+                let (rem_frames, rem_bytes) = sender.remaining_high_prio_headroom();
                 let total_bytes: usize = events
                     .iter()
                     .map(|ev| match &ev.payload {
-                        SeqPayload::Output(b) => b.len(),
-                        SeqPayload::Resize { .. } => 24,
+                        SeqPayload::Output(b) => 11 + self.id.len() + b.len(),
+                        SeqPayload::Resize { .. } => 23 + self.id.len(),
                     })
                     .sum();
-                if events.len() <= MAX_OUTBOUND_FRAMES / 2
-                    && total_bytes <= MAX_OUTBOUND_BYTES / 2
-                {
+                if events.len() <= rem_frames && total_bytes <= rem_bytes {
                     let frames: Vec<WireFrame> = events
                         .into_iter()
                         .map(|ev| match ev.payload {
@@ -1029,8 +1373,12 @@ impl TabSession {
                                 last_sent_seq: cur_seq,
                             },
                         );
+                        return Ok(());
                     }
-                    return Ok(());
+                    if sender.is_closed_or_evicted() {
+                        return Ok(());
+                    }
+                    // Remaining headroom shrank concurrently; fall through to full initial sync.
                 }
             }
 
@@ -1072,12 +1420,13 @@ impl TabSession {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
 
-                if self
-                    .inner
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .terminal
-                    .is_vt_ground()
+                if self.is_closed()
+                    || self
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .terminal
+                        .is_vt_ground()
                 {
                     break;
                 }
@@ -1093,8 +1442,12 @@ impl TabSession {
                 }
             }
 
-            // Re-acquire TabInner lock and retry encode_snapshot_framed once; else fallback without continuation.
+            // Re-acquire TabInner lock and re-check `is_closed()` BEFORE adding subscriber or
+            // leasing snapshot budget so a tab closed mid-wait never leaks subscriptions/budget.
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_closed() {
+                return Ok(());
+            }
             if inner.terminal.is_vt_ground()
                 && let Ok(snap) = inner.terminal.encode_snapshot_framed()
             {
@@ -1128,6 +1481,25 @@ impl TabSession {
         snap: FramedSnapshot,
         snapshot_budget: &Arc<SnapshotBudget>,
     ) -> Result<(), VtError> {
+        let snapshot_seq = inner.ring.current_seq();
+        let ready_bytes = Bytes::copy_from_slice(snap.ready_bytes());
+        let ready_frame = WireFrame::SnapshotChunk {
+            tab_id: self.id.clone(),
+            sync_id,
+            snapshot_seq,
+            phase: SnapshotPhase::Ready,
+            data: ready_bytes,
+        };
+        if let Err(ProtocolError::FrameTooLarge { len }) = try_encode_frame(&ready_frame) {
+            tracing::warn!(
+                tab_id = %self.id,
+                encoded_len = len,
+                max_frame_len = MAX_FRAME_LEN,
+                "SnapshotPhase::Ready exceeded MAX_FRAME_LEN; falling back to FormatterSync"
+            );
+            return self.finish_attach_formatter_locked(inner, client_id, sender, sync_id, true);
+        }
+
         let total_bytes = snap.total_bytes();
         let Some(lease) = snapshot_budget.try_acquire(total_bytes) else {
             tracing::warn!(
@@ -1139,15 +1511,6 @@ impl TabSession {
             return self.finish_attach_formatter_locked(inner, client_id, sender, sync_id, true);
         };
 
-        let snapshot_seq = inner.ring.current_seq();
-        let ready_bytes = Bytes::copy_from_slice(snap.ready_bytes());
-        let ready_frame = WireFrame::SnapshotChunk {
-            tab_id: self.id.clone(),
-            sync_id,
-            snapshot_seq,
-            phase: SnapshotPhase::Ready,
-            data: ready_bytes,
-        };
         let cursor = HistoryCursor::new(
             self.id.clone(),
             sync_id,
@@ -1180,26 +1543,58 @@ impl TabSession {
     ) -> Result<(), VtError> {
         let seq = inner.ring.current_seq();
         let (cols, rows) = inner.terminal.size();
-        let replay = match inner.terminal.format_vt_replay(
-            FORMATTER_MAX_SCROLLBACK_ROWS,
-            false,
-            append_continuation,
-        ) {
-            Ok(bytes) => bytes,
-            Err(_) if append_continuation => {
-                inner
-                    .terminal
-                    .format_vt_replay(FORMATTER_MAX_SCROLLBACK_ROWS, false, false)?
+        let mut max_sb = FORMATTER_MAX_SCROLLBACK_ROWS;
+        let frame = loop {
+            let replay = match inner
+                .terminal
+                .format_vt_replay(max_sb, false, append_continuation)
+            {
+                Ok(bytes) => bytes,
+                Err(_) if append_continuation => {
+                    inner.terminal.format_vt_replay(max_sb, false, false)?
+                }
+                Err(e) => return Err(e),
+            };
+            let candidate = WireFrame::FormatterSync {
+                tab_id: self.id.clone(),
+                sync_id,
+                seq,
+                cols,
+                rows,
+                data: Bytes::from(replay),
+            };
+            match try_encode_frame(&candidate) {
+                Ok(_) => break candidate,
+                Err(ProtocolError::FrameTooLarge { len }) if max_sb > 0 => {
+                    let next_sb = max_sb / 2;
+                    tracing::warn!(
+                        tab_id = %self.id,
+                        encoded_len = len,
+                        max_frame_len = MAX_FRAME_LEN,
+                        prev_scrollback_rows = max_sb,
+                        next_scrollback_rows = next_sb,
+                        "FormatterSync exceeded MAX_FRAME_LEN; halving max_scrollback_rows"
+                    );
+                    max_sb = next_sb;
+                }
+                Err(ProtocolError::FrameTooLarge { len }) => {
+                    tracing::warn!(
+                        tab_id = %self.id,
+                        encoded_len = len,
+                        max_frame_len = MAX_FRAME_LEN,
+                        "FormatterSync still exceeded MAX_FRAME_LEN at 0 scrollback rows; sending empty fallback"
+                    );
+                    break WireFrame::FormatterSync {
+                        tab_id: self.id.clone(),
+                        sync_id,
+                        seq,
+                        cols,
+                        rows,
+                        data: Bytes::new(),
+                    };
+                }
+                Err(_) => break candidate,
             }
-            Err(e) => return Err(e),
-        };
-        let frame = WireFrame::FormatterSync {
-            tab_id: self.id.clone(),
-            sync_id,
-            seq,
-            cols,
-            rows,
-            data: Bytes::from(replay),
         };
 
         if sender.enqueue_formatter_sync(&self.id, frame) {
@@ -1212,5 +1607,19 @@ impl TabSession {
             );
         }
         Ok(())
+    }
+}
+
+impl Drop for TabSession {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        if let Some(pty) = self
+            .current_pty
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            pty.shutdown();
+        }
     }
 }

@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="i26_cover" x1="10%" y1="5%" x2="90%" y2="95%">
+      <stop offset="0%" stop-color="#4ADE80"/>
+      <stop offset="32%" stop-color="#22C55E"/>
+      <stop offset="72%" stop-color="#16A34A"/>
+      <stop offset="100%" stop-color="#15803D"/>
+    </linearGradient>
+    <linearGradient id="i26_spine" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#15803D"/>
+      <stop offset="50%" stop-color="#16A34A"/>
+      <stop offset="100%" stop-color="#14532D"/>
+    </linearGradient>
+    <linearGradient id="i26_pages" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFDF8"/>
+      <stop offset="60%" stop-color="#F5F2EA"/>
+      <stop offset="100%" stop-color="#C6BFB0"/>
+    </linearGradient>
+    <linearGradient id="i26_gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FDE047"/>
+      <stop offset="55%" stop-color="#FACC15"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="i26_ribbon" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FB7185"/>
+      <stop offset="55%" stop-color="#EF4444"/>
+      <stop offset="100%" stop-color="#DC2626"/>
+    </linearGradient>
+  </defs>
+  <!-- Grounding shadow -->
+  <ellipse cx="16.2" cy="27.2" rx="9.8" ry="1.2" fill="#1E2430" opacity="0.16"/>
+  <!-- Cream Page Block (visible along bottom edge) -->
+  <path d="M 6.4 22.8 C 6.4 24.4 7.5 25.7 9.2 25.6 L 25.0 24.3 V 20.5 L 8.8 21.8 Z" fill="url(#i26_pages)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <!-- Subtle page edge groove line -->
+  <line x1="9.2" y1="23.6" x2="23.6" y2="22.4" stroke="#C6BFB0" stroke-width="1.0" stroke-linecap="round"/>
+  <!-- Red Ribbon Bookmark hanging from bottom pages -->
+  <path d="M 18.6 23.0 L 18.6 28.4 L 20.4 26.8 L 22.2 28.4 L 22.2 22.7 Z" fill="url(#i26_ribbon)" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round"/>
+  <!-- Hardcover Spine (left curved binding) -->
+  <path d="M 6.2 7.2 C 6.2 6.0 7.2 5.3 8.8 5.2 L 9.8 5.1 V 22.0 L 8.8 22.1 C 7.2 22.2 6.2 23.0 6.2 24.1 Z" fill="url(#i26_spine)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <!-- Angled Forest-Emerald Front Hardcover -->
+  <path d="M 9.0 5.2 L 24.2 4.0 C 25.1 3.9 25.6 4.5 25.6 5.4 V 19.6 C 25.6 20.4 25.0 21.0 24.2 21.1 L 9.0 22.3 Z" fill="url(#i26_cover)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <!-- Top-left specular highlight on cover -->
+  <path d="M 10.6 6.5 L 23.8 5.5" stroke="#86EFAC" stroke-width="1.1" stroke-linecap="round" opacity="0.75"/>
+  <!-- Gold Spine Bands -->
+  <line x1="6.8" y1="9.6" x2="8.8" y2="9.4" stroke="#FACC15" stroke-width="1.5" stroke-linecap="round"/>
+  <line x1="6.8" y1="18.2" x2="8.8" y2="18.0" stroke="#FACC15" stroke-width="1.5" stroke-linecap="round"/>
+  <!-- Gold Cover Title Plaque & Accent Rule -->
+  <path d="M 12.2 8.7 L 22.4 7.9 V 12.5 L 12.2 13.3 Z" fill="url(#i26_gold)" stroke="#1E2430" stroke-width="1.25" stroke-linejoin="round"/>
+  <line x1="13.8" y1="15.7" x2="20.8" y2="15.1" stroke="#FDE047" stroke-width="1.4" stroke-linecap="round"/>
+</svg>

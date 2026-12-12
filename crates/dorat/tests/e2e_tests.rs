@@ -135,7 +135,7 @@ async fn recv_control(
 async fn raw_http_request(addr: &str, req: &str) -> String {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream.write_all(req.as_bytes()).await.unwrap();
-    let _ = stream.shutdown().await;
+    stream.flush().await.unwrap();
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.unwrap();
     String::from_utf8_lossy(&buf).into_owned()

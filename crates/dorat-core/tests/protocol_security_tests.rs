@@ -941,6 +941,7 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
             vt_build_id: "vt-1.1.0-aarch64-apple-darwin-nokitty".to_string(),
             server_version: "0.1.0".to_string(),
             server_pid: 4242,
+            server_instance_id: "inst-a1b2c3d4".to_string(),
             resize_pull_scrollback: true,
             scrollback_max_bytes: 8 * 1024 * 1024,
             continuation_max_bytes: 65536,
@@ -1030,4 +1031,35 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
         let back: ServerControl = serde_json::from_str(&json).unwrap();
         assert_eq!(back, msg);
     }
+
+    // Legacy Welcome JSON omitting server_instance_id deserializes with empty default.
+    let legacy_welcome_json = r#"{
+        "type": "welcome",
+        "protocol_version": 1,
+        "vt_build_id": "vt-1.1.0-test",
+        "server_version": "0.1.0",
+        "server_pid": 999,
+        "resize_pull_scrollback": true,
+        "scrollback_max_bytes": 1048576,
+        "continuation_max_bytes": 65536,
+        "is_local": true,
+        "client_id": 7
+    }"#;
+    let decoded_legacy: ServerControl = serde_json::from_str(legacy_welcome_json).unwrap();
+    assert_eq!(
+        decoded_legacy,
+        ServerControl::Welcome {
+            protocol_version: 1,
+            vt_build_id: "vt-1.1.0-test".to_string(),
+            server_version: "0.1.0".to_string(),
+            server_pid: 999,
+            server_instance_id: String::new(),
+            resize_pull_scrollback: true,
+            scrollback_max_bytes: 1_048_576,
+            continuation_max_bytes: 65_536,
+            is_local: true,
+            conpty_fallback: false,
+            client_id: 7,
+        }
+    );
 }

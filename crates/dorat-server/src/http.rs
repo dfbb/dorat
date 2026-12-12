@@ -9,6 +9,7 @@ use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -64,14 +65,24 @@ pub struct RemoteHttpHandle {
     listen_addr: String,
     bound_addr: SocketAddr,
     shutdown_tx: Option<watch::Sender<bool>>,
+    http_shutting_down: Arc<AtomicBool>,
 }
 
 impl RemoteHttpHandle {
     pub fn new(bound_addr: SocketAddr, shutdown_tx: watch::Sender<bool>) -> Self {
+        Self::with_shutdown_flag(bound_addr, shutdown_tx, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn with_shutdown_flag(
+        bound_addr: SocketAddr,
+        shutdown_tx: watch::Sender<bool>,
+        http_shutting_down: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             listen_addr: bound_addr.to_string(),
             bound_addr,
             shutdown_tx: Some(shutdown_tx),
+            http_shutting_down,
         }
     }
 
@@ -85,8 +96,15 @@ impl RemoteHttpHandle {
         self.bound_addr
     }
 
+    /// Marks this HTTP listener as shutting down/rebinding so active WebSockets close with
+    /// `CloseCode::Away (1001)` rather than `CloseCode::Policy (1008)`.
+    pub fn mark_shutting_down(&self) {
+        self.http_shutting_down.store(true, Ordering::Release);
+    }
+
     /// Signals the HTTP/WS accept loop and active connections to shut down.
     pub fn shutdown(mut self) {
+        self.http_shutting_down.store(true, Ordering::Release);
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
@@ -95,6 +113,7 @@ impl RemoteHttpHandle {
 
 impl Drop for RemoteHttpHandle {
     fn drop(&mut self) {
+        self.http_shutting_down.store(true, Ordering::Release);
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
@@ -175,12 +194,25 @@ pub async fn spawn_remote_http(
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let accept_shutdown_tx = shutdown_tx.clone();
+    let http_shutting_down = Arc::new(AtomicBool::new(false));
+    let accept_http_shutting_down = Arc::clone(&http_shutting_down);
 
     tokio::spawn(async move {
-        run_accept_loop(listener, manager, accept_shutdown_tx, shutdown_rx).await;
+        run_accept_loop(
+            listener,
+            manager,
+            accept_shutdown_tx,
+            shutdown_rx,
+            accept_http_shutting_down,
+        )
+        .await;
     });
 
-    Ok(RemoteHttpHandle::new(bound_addr, shutdown_tx))
+    Ok(RemoteHttpHandle::with_shutdown_flag(
+        bound_addr,
+        shutdown_tx,
+        http_shutting_down,
+    ))
 }
 
 async fn run_accept_loop(
@@ -188,15 +220,18 @@ async fn run_accept_loop(
     manager: Arc<ServerManager>,
     shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
+    http_shutting_down: Arc<AtomicBool>,
 ) {
     let mut conn_tasks: JoinSet<()> = JoinSet::new();
 
     loop {
         tokio::select! {
             _ = wait_for_shutdown(&mut shutdown_rx) => {
+                http_shutting_down.store(true, Ordering::Release);
                 break;
             }
             _ = manager.shutdown_notified() => {
+                http_shutting_down.store(true, Ordering::Release);
                 let _ = shutdown_tx.send(true);
                 break;
             }
@@ -206,8 +241,16 @@ async fn run_accept_loop(
                         let _ = stream.set_nodelay(true);
                         let mgr = Arc::clone(&manager);
                         let conn_shutdown = shutdown_rx.clone();
+                        let conn_http_shutting_down = Arc::clone(&http_shutting_down);
                         conn_tasks.spawn(async move {
-                            serve_tcp_connection(stream, peer_addr, mgr, conn_shutdown).await;
+                            serve_tcp_connection(
+                                stream,
+                                peer_addr,
+                                mgr,
+                                conn_shutdown,
+                                conn_http_shutting_down,
+                            )
+                            .await;
                         });
                     }
                     Err(e) => {
@@ -243,18 +286,21 @@ async fn serve_tcp_connection(
     peer_addr: SocketAddr,
     manager: Arc<ServerManager>,
     mut shutdown_rx: watch::Receiver<bool>,
+    http_shutting_down: Arc<AtomicBool>,
 ) {
     let io = TokioIo::new(stream);
     let peer_ip = peer_addr.ip();
     let svc_mgr = Arc::clone(&manager);
     let svc_shutdown = shutdown_rx.clone();
+    let svc_http_shutting_down = Arc::clone(&http_shutting_down);
 
     let service = service_fn(move |req: Request<Incoming>| {
         let mgr = Arc::clone(&svc_mgr);
         let ws_shutdown = svc_shutdown.clone();
+        let ws_http_shutting_down = Arc::clone(&svc_http_shutting_down);
         async move {
             Ok::<Response<Full<Bytes>>, Infallible>(
-                handle_http_request(req, peer_ip, mgr, ws_shutdown).await,
+                handle_http_request(req, peer_ip, mgr, ws_shutdown, ws_http_shutting_down).await,
             )
         }
     });
@@ -282,6 +328,7 @@ async fn handle_http_request(
     peer_ip: IpAddr,
     manager: Arc<ServerManager>,
     shutdown_rx: watch::Receiver<bool>,
+    http_shutting_down: Arc<AtomicBool>,
 ) -> Response<Full<Bytes>> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -291,7 +338,7 @@ async fn handle_http_request(
         "/_remote/status" => handle_remote_status(&method, &sec, &manager),
         "/_remote/login" => handle_remote_login(req, &method, &sec, &manager).await,
         "/_remote/logout" => handle_remote_logout(&method, &sec, &manager),
-        "/ws" => handle_ws_upgrade(req, &method, &sec, manager, shutdown_rx),
+        "/ws" => handle_ws_upgrade(req, &method, &sec, manager, shutdown_rx, http_shutting_down),
         p if p.starts_with("/_remote/") => {
             json_error_response(StatusCode::NOT_FOUND, "unknown remote endpoint")
         }
@@ -459,6 +506,7 @@ fn handle_ws_upgrade(
     sec: &RequestSecurityContext,
     manager: Arc<ServerManager>,
     shutdown_rx: watch::Receiver<bool>,
+    http_shutting_down: Arc<AtomicBool>,
 ) -> Response<Full<Bytes>> {
     if method != Method::GET {
         return method_not_allowed("GET");
@@ -546,6 +594,7 @@ fn handle_ws_upgrade(
                     ws_auth,
                     upgrade_mgr,
                     shutdown_rx,
+                    http_shutting_down,
                 )
                 .await;
             }
@@ -579,6 +628,7 @@ async fn drive_websocket_session(
     ws_auth: WsAuth,
     manager: Arc<ServerManager>,
     mut shutdown_rx: watch::Receiver<bool>,
+    http_shutting_down: Arc<AtomicBool>,
 ) {
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let (pong_tx, mut pong_rx) = mpsc::channel::<Bytes>(8);
@@ -586,6 +636,7 @@ async fn drive_websocket_session(
     let auth_kind = ws_auth.client_kind();
     let session_token = ws_auth.session_token();
     let writer_mgr = Arc::clone(&manager);
+    let writer_http_shutting_down = Arc::clone(&http_shutting_down);
 
     let mut writer_task = tokio::spawn(async move {
         let mut pong_closed = false;
@@ -628,6 +679,7 @@ async fn drive_websocket_session(
                                 &outbound,
                                 &writer_mgr,
                                 session_token.as_deref(),
+                                writer_http_shutting_down.load(Ordering::Acquire),
                             );
                             let _ = tokio::time::timeout(
                                 WS_CLOSE_FLUSH_TIMEOUT,
@@ -651,6 +703,7 @@ async fn drive_websocket_session(
                 break;
             }
             _ = wait_for_shutdown(&mut shutdown_rx) => {
+                http_shutting_down.store(true, Ordering::Release);
                 manager.disconnect_client(client_id);
                 break;
             }
@@ -702,10 +755,14 @@ async fn drive_websocket_session(
     }
 }
 
-fn select_server_close_frame(
+/// Selects the RFC 6455 close code sent when the server terminates a WebSocket session:
+/// - `CloseCode::Away (1001)` for slow-client eviction, server shutdown, or HTTP listener rebind/shutdown
+/// - `CloseCode::Policy (1008)` strictly for authentication / session revocation
+pub fn select_server_close_frame(
     outbound: &ClientOutbound,
     manager: &ServerManager,
     session_token: Option<&str>,
+    http_shutting_down: bool,
 ) -> CloseFrame {
     if outbound.is_evicted() {
         return CloseFrame {
@@ -723,6 +780,12 @@ fn select_server_close_frame(
         return CloseFrame {
             code: CloseCode::Policy,
             reason: "session revoked".into(),
+        };
+    }
+    if http_shutting_down {
+        return CloseFrame {
+            code: CloseCode::Away,
+            reason: "remote listener shutting down".into(),
         };
     }
     CloseFrame {

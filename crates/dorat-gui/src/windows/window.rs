@@ -5,13 +5,15 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use dorat_client::{
-    ChromeLayout, ChromeViewState, ClientAction, ClientRuntime, Endpoint, HitTarget,
-    PlatformChrome, PopoverAction, SceneFrame,
+    ChromeLayout, ChromeViewState, ClientAction, ClientRuntime, EXIT_BANNER_HEIGHT, Endpoint,
+    HitTarget, PlatformChrome, PopoverAction, RenderKey, SceneFrame, TERMINAL_BOTTOM_PADDING_PT,
+    TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics, min_desktop_window_size,
 };
 use dorat_core::config::{Config, load_config_lenient};
 use dorat_core::protocol::ClientKind;
@@ -42,39 +44,48 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW,
-    DefWindowProcW, DestroyWindow, DispatchMessageW, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO,
-    FlashWindowEx, GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetMessageW, GetSystemMenu,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HICON, HMENU,
-    IDC_ARROW, IDCANCEL, IDOK, IsDialogMessageW, IsZoomed, LoadCursorW, MB_OK, MSG,
-    NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassExW, SC_CLOSE, SC_MAXIMIZE,
-    SC_MINIMIZE, SC_RESTORE, SIZE_MINIMIZED, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME,
+    CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateIconFromResourceEx,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FLASHW_TIMERNOFG,
+    FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GWLP_USERDATA, GetClientRect, GetForegroundWindow,
+    GetMessageW, GetSystemMenu, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, HICON, HMENU, IDC_ARROW, IDCANCEL, IDOK, IMAGE_ICON,
+    IsDialogMessageW, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MB_OK,
+    MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassExW, SC_CLOSE,
+    SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MINIMIZED, SM_CXICON,
+    SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXSMICON, SM_CYICON, SM_CYSIZEFRAME, SM_CYSMICON,
     SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
-    WM_EXITSIZEMOVE, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
-    WM_NCRBUTTONUP, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SETFONT,
-    WM_SIZE, WM_SIZING, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW, WS_POPUP,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+    WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_NOREDIRECTIONBITMAP,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{BOOL, HRESULT, PCSTR, PCWSTR, s, w};
 
+use crate::icons_atlas::APP_ICON_ICO;
 use crate::win_chrome::{
     HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, WinRect, classify_nc_hit_test,
     compute_maximize_client_rect, vk_to_ghostty_key,
 };
-use crate::windows::d3d11::D3d11Renderer;
+use crate::windows::d3d11::{D3d11Renderer, PresentOutcome};
 use crate::{GuiEndpoint, GuiError, GuiLaunchOpts};
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("DoratMainWindowClass");
 const PROMPT_CLASS_NAME: PCWSTR = w!("DoratPromptDialogClass");
 const WM_WAKE: u32 = WM_APP + 1;
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const TIMER_WAKE_RETRY: usize = 1;
+const TIMER_SYNC_HOLD: usize = 2;
+const TIMER_OCCLUSION: usize = 3;
+const WAKE_RETRY_MS: u32 = 16;
+const OCCLUSION_POLL_MS: u32 = 250;
 const CF_UNICODETEXT_FMT: u32 = 13;
 const WHEEL_DELTA_I32: i32 = 120;
 const DEFAULT_WIN_W_DIP: f32 = 1040.0;
@@ -95,6 +106,116 @@ pub fn set_launch_opts(opts: GuiLaunchOpts) {
     LAUNCH_OPTS.with(|slot| *slot.borrow_mut() = Some(opts));
 }
 
+/// Loads the application's large (`hIcon`) and small (`hIconSm`) Win32 icons from the PE
+/// `RT_GROUP_ICON` resource (ID `1`, embedded by `crates/dorat/build.rs`), falling back to
+/// in-memory decoding of `APP_ICON_ICO` when running as a bare/test binary without `.res` linked.
+fn load_app_icons(hinstance: HINSTANCE) -> (HICON, HICON) {
+    let cx_big = unsafe { GetSystemMetrics(SM_CXICON) };
+    let cy_big = unsafe { GetSystemMetrics(SM_CYICON) };
+    let cx_sm = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    let cy_sm = unsafe { GetSystemMetrics(SM_CYSMICON) };
+
+    let big_w = if cx_big > 0 { cx_big } else { 32 };
+    let big_h = if cy_big > 0 { cy_big } else { 32 };
+    let sm_w = if cx_sm > 0 { cx_sm } else { 16 };
+    let sm_h = if cy_sm > 0 { cy_sm } else { 16 };
+
+    let icon_big = load_icon_from_resource_or_ico(hinstance, big_w, big_h);
+    let icon_sm = load_icon_from_resource_or_ico(hinstance, sm_w, sm_h);
+    (icon_big, icon_sm)
+}
+
+fn load_icon_from_resource_or_ico(hinstance: HINSTANCE, target_w: i32, target_h: i32) -> HICON {
+    // Win32 `MAKEINTRESOURCEW(1)` references `RT_GROUP_ICON` ID `1` embedded by `crates/dorat/build.rs`.
+    let res_id = PCWSTR(std::ptr::without_provenance::<u16>(1));
+    if let Ok(handle) = unsafe {
+        LoadImageW(
+            Some(hinstance),
+            res_id,
+            IMAGE_ICON,
+            target_w,
+            target_h,
+            LR_DEFAULTCOLOR,
+        )
+    } && !handle.is_invalid()
+    {
+        return HICON(handle.0);
+    }
+
+    load_icon_from_ico_bytes(APP_ICON_ICO, target_w, target_h).unwrap_or_default()
+}
+
+fn load_icon_from_ico_bytes(ico: &[u8], target_w: i32, target_h: i32) -> Option<HICON> {
+    if ico.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([ico[0], ico[1]]);
+    let ico_type = u16::from_le_bytes([ico[2], ico[3]]);
+    let count = usize::from(u16::from_le_bytes([ico[4], ico[5]]));
+    if reserved != 0 || ico_type != 1 || count == 0 || ico.len() < 6 + count * 16 {
+        return None;
+    }
+
+    let mut best_slice: Option<&[u8]> = None;
+    let mut best_key: Option<(u8, i32, i32)> = None;
+
+    for idx in 0..count {
+        let off = 6 + idx * 16;
+        let w = if ico[off] == 0 { 256 } else { i32::from(ico[off]) };
+        let h = if ico[off + 1] == 0 {
+            256
+        } else {
+            i32::from(ico[off + 1])
+        };
+        let bytes_in_res =
+            u32::from_le_bytes([ico[off + 8], ico[off + 9], ico[off + 10], ico[off + 11]])
+                as usize;
+        let img_offset =
+            u32::from_le_bytes([ico[off + 12], ico[off + 13], ico[off + 14], ico[off + 15]])
+                as usize;
+        let Some(end) = img_offset.checked_add(bytes_in_res) else {
+            continue;
+        };
+        if bytes_in_res == 0 || end > ico.len() {
+            continue;
+        }
+
+        // Priority: 0 = exact match, 1 = smallest entry >= target (clean downscale),
+        // 2 = closest smaller entry (preferring larger dimensions).
+        let diff = (w - target_w).abs() + (h - target_h).abs();
+        let key = if w == target_w && h == target_h {
+            (0u8, 0, -w)
+        } else if w >= target_w && h >= target_h {
+            (1u8, diff, w)
+        } else {
+            (2u8, diff, -w)
+        };
+
+        if best_key.is_none_or(|cur| key < cur) {
+            best_key = Some(key);
+            best_slice = Some(&ico[img_offset..end]);
+        }
+    }
+
+    let img_data = best_slice?;
+    let icon = unsafe {
+        CreateIconFromResourceEx(
+            img_data,
+            true,
+            0x0003_0000,
+            target_w,
+            target_h,
+            LR_DEFAULTCOLOR,
+        )
+        .ok()?
+    };
+    if icon.is_invalid() {
+        None
+    } else {
+        Some(icon)
+    }
+}
+
 pub fn register_window_class() -> Result<(), GuiError> {
     let already = CLASS_REGISTERED.with(|flag| *flag.borrow());
     if already {
@@ -103,20 +224,21 @@ pub fn register_window_class() -> Result<(), GuiError> {
 
     let hinstance = current_hinstance()?;
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
+    let (icon_big, icon_sm) = load_app_icons(hinstance);
 
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+        style: CS_DBLCLKS,
         lpfnWndProc: Some(wnd_proc),
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: hinstance,
-        hIcon: HICON::default(),
+        hIcon: icon_big,
         hCursor: cursor,
         hbrBackground: Default::default(),
         lpszMenuName: PCWSTR::null(),
         lpszClassName: WINDOW_CLASS_NAME,
-        hIconSm: HICON::default(),
+        hIconSm: icon_sm,
     };
 
     let atom = unsafe { RegisterClassExW(&wc) };
@@ -129,17 +251,17 @@ pub fn register_window_class() -> Result<(), GuiError> {
 }
 
 struct CreateInit {
-    state: Option<Box<WindowState>>,
+    state: Option<Box<RefCell<WindowState>>>,
 }
 
 pub fn spawn_window(opts: GuiLaunchOpts) -> Result<HWND, GuiError> {
     let hinstance = current_hinstance()?;
     let (config, _warnings) = load_config_lenient(&opts.config_path);
 
-    // Ownership transfer slot: `WM_NCCREATE` takes `state` into `GWLP_USERDATA`; if creation
-    // fails before `WM_NCCREATE`, `init` drops it cleanly with zero risk of double-free.
+    // Ownership transfer slot: `WM_NCCREATE` moves `Box<RefCell<WindowState>>` into
+    // `GWLP_USERDATA`; if creation fails before `WM_NCCREATE`, `init` drops it cleanly.
     let mut init = CreateInit {
-        state: Some(Box::new(WindowState::new(opts, config))),
+        state: Some(Box::new(RefCell::new(WindowState::new(opts, config)))),
     };
 
     // Always create with WS_EX_NOREDIRECTIONBITMAP so DirectComposition owns presentation
@@ -176,14 +298,11 @@ pub fn spawn_window(opts: GuiLaunchOpts) -> Result<HWND, GuiError> {
 
     // Initialize DWM frame extension, D3D11/DirectComposition renderer, and ClientRuntime.
     let init_res = unsafe {
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
-        if ptr.is_null() {
+        with_state_mut(hwnd, |state| state.initialize_after_create(hwnd)).unwrap_or_else(|| {
             Err(GuiError::Platform(
                 "window state missing after CreateWindowExW".to_string(),
             ))
-        } else {
-            (*ptr).initialize_after_create(hwnd)
-        }
+        })
     };
 
     if let Err(err) = init_res {
@@ -194,6 +313,9 @@ pub fn spawn_window(opts: GuiLaunchOpts) -> Result<HWND, GuiError> {
     }
 
     ACTIVE_WINDOWS.with(|list| list.borrow_mut().push(hwnd.0 as isize));
+
+    // Ensure initial window meets the desktop 80×25 minimum at current DPI & font size.
+    enforce_min_window_size_if_needed(hwnd);
 
     unsafe {
         let _ = SetWindowPos(
@@ -219,6 +341,122 @@ fn current_hinstance() -> Result<HINSTANCE, GuiError> {
     Ok(HINSTANCE(module.0))
 }
 
+/// Safe scoped helpers for borrowing `Box<RefCell<WindowState>>` stored in `GWLP_USERDATA`.
+/// Callers MUST drop the borrow (exit the closure) before invoking any reentrant Win32 API.
+unsafe fn with_state_mut<R>(hwnd: HWND, f: impl FnOnce(&mut WindowState) -> R) -> Option<R> {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WindowState> };
+    if ptr.is_null() {
+        return None;
+    }
+    let cell = unsafe { &*ptr };
+    match cell.try_borrow_mut() {
+        Ok(mut guard) => Some(f(&mut guard)),
+        Err(_) => {
+            tracing::warn!("skipped reentrant mutable borrow of WindowState");
+            None
+        }
+    }
+}
+
+unsafe fn with_state_ref<R>(hwnd: HWND, f: impl FnOnce(&WindowState) -> R) -> Option<R> {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WindowState> };
+    if ptr.is_null() {
+        return None;
+    }
+    let cell = unsafe { &*ptr };
+    match cell.try_borrow() {
+        Ok(guard) => Some(f(&guard)),
+        Err(_) => {
+            tracing::warn!("skipped reentrant shared borrow of WindowState");
+            None
+        }
+    }
+}
+
+fn kill_window_timers(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_WAKE_RETRY);
+        let _ = KillTimer(Some(hwnd), TIMER_SYNC_HOLD);
+        let _ = KillTimer(Some(hwnd), TIMER_OCCLUSION);
+    }
+}
+
+/// Enlarges the window (if not maximized) when its current client area is smaller than the
+/// desktop `80×25` minimum track size (e.g. after a font size increase, DPI change, or exit
+/// banner appearing). Must be called OUTSIDE any `RefCell<WindowState>` borrow.
+fn enforce_min_window_size_if_needed(hwnd: HWND) {
+    if unsafe { IsZoomed(hwnd).as_bool() } {
+        return;
+    }
+    let target = unsafe {
+        with_state_ref(hwnd, |state| {
+            let (min_w_px, min_h_px) = state.min_track_size_px();
+            let cur_w = state.phys_w as i32;
+            let cur_h = state.phys_h as i32;
+            if cur_w < min_w_px || cur_h < min_h_px {
+                Some((cur_w.max(min_w_px), cur_h.max(min_h_px)))
+            } else {
+                None
+            }
+        })
+        .flatten()
+    };
+    if let Some((target_w, target_h)) = target {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                target_w,
+                target_h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+struct WakeDeferred {
+    open_new_window: bool,
+    close_self: bool,
+    quit_all: bool,
+    enforce_min_size: bool,
+    bell: bool,
+    flash_if_unfocused: bool,
+    clipboard_texts: Vec<String>,
+    open_paths: Vec<PathBuf>,
+    rename_workspaces: Vec<(String, String)>,
+}
+
+enum KeyDeferred {
+    None,
+    SpawnSiblingWindow,
+    CopyClipboard(String),
+    PasteClipboard,
+}
+
+#[derive(Clone, Copy)]
+enum MouseDeferred {
+    None,
+    SetCapture,
+    ReleaseCapture,
+}
+
+enum DblClickDeferred {
+    Mouse(MouseDeferred),
+    RenameTab {
+        tab_id: String,
+        current_title: String,
+    },
+}
+
+struct NcUpDeferred {
+    handled: bool,
+    show_cmd: Option<SHOW_WINDOW_CMD>,
+    post_close: bool,
+}
+
 struct WindowState {
     opts: GuiLaunchOpts,
     config: Config,
@@ -230,14 +468,25 @@ struct WindowState {
     renderer: Option<D3d11Renderer>,
     runtime: Option<ClientRuntime>,
     wake_pending: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+
+    submitted_gen: u64,
+    submitted_key: Option<RenderKey>,
+    needs_surface_repaint: bool,
+    occlusion_timer_armed: bool,
+    sync_hold_timer_armed: bool,
+    minimized: bool,
 
     last_chrome: ChromeLayout,
     last_cursor_dip: (f32, f32, f32),
+    last_mouse_dip: (f32, f32),
     in_size_move: bool,
     focused: bool,
     mouse_buttons_down: u8,
+    terminal_mouse_captured: bool,
     pressed_caption_btn: Option<isize>,
     tracking_nc_mouse: bool,
+    tracking_client_mouse: bool,
 
     ime_preedit: Option<String>,
     pending_high_surrogate: Option<u16>,
@@ -267,13 +516,23 @@ impl WindowState {
             renderer: None,
             runtime: None,
             wake_pending: Arc::new(AtomicBool::new(false)),
+            alive: Arc::new(AtomicBool::new(true)),
+            submitted_gen: 0,
+            submitted_key: None,
+            needs_surface_repaint: true,
+            occlusion_timer_armed: false,
+            sync_hold_timer_armed: false,
+            minimized: false,
             last_chrome: default_chrome,
             last_cursor_dip: (0.0, 36.0, 16.0),
+            last_mouse_dip: (0.0, 0.0),
             in_size_move: false,
             focused: true,
             mouse_buttons_down: 0,
+            terminal_mouse_captured: false,
             pressed_caption_btn: None,
             tracking_nc_mouse: false,
+            tracking_client_mouse: false,
             ime_preedit: None,
             pending_high_surrogate: None,
             suppress_next_char: false,
@@ -305,15 +564,23 @@ impl WindowState {
         let (endpoint, client_kind) = build_client_endpoint(&self.opts.endpoint);
         let wake_hwnd_raw = hwnd.0 as isize;
         let wake_pending = Arc::clone(&self.wake_pending);
+        let alive = Arc::clone(&self.alive);
         let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if !wake_pending.swap(true, Ordering::AcqRel) {
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(wake_hwnd_raw as *mut c_void)),
-                        WM_WAKE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
+            if !alive.load(Ordering::SeqCst) {
+                return;
+            }
+            if !wake_pending.swap(true, Ordering::SeqCst) {
+                let target = HWND(wake_hwnd_raw as *mut c_void);
+                let res = unsafe { PostMessageW(Some(target), WM_WAKE, WPARAM(0), LPARAM(0)) };
+                if res.is_err() {
+                    // Never allow `wake_pending` to lock permanently `true` if the Win32 queue
+                    // rejects `PostMessageW`; immediately clear and arm a 16ms retry timer.
+                    wake_pending.store(false, Ordering::SeqCst);
+                    if alive.load(Ordering::SeqCst) {
+                        unsafe {
+                            let _ = SetTimer(Some(target), TIMER_WAKE_RETRY, WAKE_RETRY_MS, None);
+                        }
+                    }
                 }
             }
         });
@@ -331,7 +598,8 @@ impl WindowState {
         runtime.on_window_resize(view_px, cell_px);
         self.runtime = Some(runtime);
 
-        self.render_now(true, 1);
+        self.needs_surface_repaint = true;
+        let _ = self.render_if_needed(true);
         Ok(())
     }
 
@@ -364,10 +632,54 @@ impl WindowState {
             .unwrap_or((8.0, 16.0))
     }
 
+    fn has_exit_banner(&self) -> bool {
+        self.last_chrome.exit_banner.is_some()
+    }
+
+    /// Computes the exact minimum physical window track size `(width_px, height_px)` enforcing
+    /// `80×25` unscaled desktop terminal cells plus chrome, padding, and optional exit banner.
+    fn min_track_size_px(&self) -> (i32, i32) {
+        let (cell_w_pt, cell_h_pt) = self.cell_size_dip();
+        let (min_w_pt, min_h_pt) = min_desktop_window_size(
+            TopBarMetrics::default(),
+            cell_w_pt,
+            cell_h_pt,
+            self.has_exit_banner(),
+        );
+        let min_w_px = ((min_w_pt * self.dpi_scale).ceil() as i32).max(100);
+        let min_h_px = ((min_h_pt * self.dpi_scale).ceil() as i32).max(100);
+        (min_w_px, min_h_px)
+    }
+
+    /// Computes the exact logical terminal viewport `(w_dip, h_dip)` consistent with
+    /// `ChromeLayout::compute`: subtracts top bar, optional exit banner, top/bottom padding,
+    /// and left/right side padding.
+    fn terminal_viewport_dip(&self) -> (f32, f32) {
+        let (win_w_dip, win_h_dip) = self.win_size_dip();
+        let bar_h = if self.last_chrome.topbar_rect.h > 0.0 {
+            self.last_chrome.topbar_rect.h
+        } else {
+            TopBarMetrics::default().height_pt
+        };
+        let banner_h = if self.has_exit_banner() {
+            EXIT_BANNER_HEIGHT
+        } else {
+            0.0
+        };
+        let term_w_dip = (win_w_dip - TERMINAL_SIDE_PADDING_PT * 2.0).max(1.0);
+        let term_h_dip = (win_h_dip
+            - bar_h
+            - banner_h
+            - TERMINAL_TOP_PADDING_PT
+            - TERMINAL_BOTTOM_PADDING_PT)
+            .max(1.0);
+        (term_w_dip, term_h_dip)
+    }
+
     fn terminal_metrics_px(&self) -> ((f32, f32), (f32, f32)) {
-        let vp = self.last_chrome.terminal_viewport;
-        let view_w_px = (vp.w * self.dpi_scale).max(1.0);
-        let view_h_px = (vp.h * self.dpi_scale).max(1.0);
+        let (term_w_dip, term_h_dip) = self.terminal_viewport_dip();
+        let view_w_px = (term_w_dip * self.dpi_scale).max(1.0);
+        let view_h_px = (term_h_dip * self.dpi_scale).max(1.0);
         let (cell_w_px, cell_h_px) = self
             .renderer
             .as_ref()
@@ -392,48 +704,211 @@ impl WindowState {
         }
     }
 
-    fn render_now(&mut self, force: bool, sync_interval: u32) {
+    fn arm_occlusion_timer(&mut self) {
+        if !self.occlusion_timer_armed {
+            let id = unsafe { SetTimer(Some(self.hwnd), TIMER_OCCLUSION, OCCLUSION_POLL_MS, None) };
+            if id != 0 {
+                self.occlusion_timer_armed = true;
+            }
+        }
+    }
+
+    fn disarm_occlusion_timer(&mut self) {
+        if self.occlusion_timer_armed {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_OCCLUSION);
+            }
+            self.occlusion_timer_armed = false;
+        }
+    }
+
+    fn arm_sync_hold_timer(&mut self, delay_ms: u32) {
+        let clamped = delay_ms.clamp(1, 1000);
+        let id = unsafe { SetTimer(Some(self.hwnd), TIMER_SYNC_HOLD, clamped, None) };
+        if id != 0 {
+            self.sync_hold_timer_armed = true;
+        }
+    }
+
+    fn disarm_sync_hold_timer(&mut self) {
+        if self.sync_hold_timer_armed {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_SYNC_HOLD);
+            }
+            self.sync_hold_timer_armed = false;
+        }
+    }
+
+    fn rebuild_renderer(&mut self) -> bool {
+        // Release the existing DirectComposition target FIRST so `CreateTargetForHwnd` does not
+        // fail with `DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED`.
+        self.renderer = None;
+        self.refresh_dpi_and_client_rect();
+        match D3d11Renderer::new(
+            self.hwnd,
+            self.phys_w,
+            self.phys_h,
+            self.dpi_scale,
+            &self.config.font_family,
+            self.config.font_size,
+        ) {
+            Ok(renderer) => {
+                self.renderer = Some(renderer);
+                self.needs_surface_repaint = true;
+                let (view_px, cell_px) = self.terminal_metrics_px();
+                if let Some(rt) = &self.runtime {
+                    rt.on_window_resize(view_px, cell_px);
+                }
+                true
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to rebuild D3D11 renderer");
+                false
+            }
+        }
+    }
+
+    /// Two-phase non-destructive scene preparation & presentation.
+    ///
+    /// Advances `submitted_gen`/`submitted_key` and clears `needs_surface_repaint` ONLY when
+    /// `D3d11Renderer::render()` returns `Ok(PresentOutcome::Presented)`. Returns `true` when
+    /// an abnormal-exit banner newly appeared so the caller can enforce the updated min height
+    /// outside the `RefCell` borrow.
+    fn render_if_needed(&mut self, force: bool) -> bool {
+        if self.minimized {
+            if force {
+                self.needs_surface_repaint = true;
+            }
+            return false;
+        }
+
+        let force_render = force || self.needs_surface_repaint;
         let (win_w_dip, win_h_dip) = self.win_size_dip();
         let (cell_w_dip, cell_h_dip) = self.cell_size_dip();
         let preedit = self.ime_preedit.as_deref();
 
-        let scene: Option<SceneFrame> = {
+        let (prepared, sync_deadline) = {
             let Some(rt) = &self.runtime else {
-                return;
+                return false;
             };
-            if force {
-                rt.render_scene_force(
+            if !force_render {
+                let key = rt.make_render_key(
                     PlatformChrome::Windows,
                     win_w_dip,
                     win_h_dip,
+                    self.dpi_scale,
                     cell_w_dip,
                     cell_h_dip,
                     preedit,
-                )
-            } else {
-                rt.poll_scene(
-                    PlatformChrome::Windows,
-                    win_w_dip,
-                    win_h_dip,
-                    cell_w_dip,
-                    cell_h_dip,
-                    preedit,
-                )
+                );
+                if !rt.has_pending_render(self.submitted_gen, self.submitted_key.as_ref(), &key) {
+                    return false;
+                }
             }
+            let prepared = rt.prepare_scene(
+                PlatformChrome::Windows,
+                win_w_dip,
+                win_h_dip,
+                self.dpi_scale,
+                cell_w_dip,
+                cell_h_dip,
+                preedit,
+                self.submitted_gen,
+                self.submitted_key.as_ref(),
+                force_render,
+            );
+            let deadline = if prepared.is_none() {
+                rt.sync_hold_deadline()
+            } else {
+                None
+            };
+            (prepared, deadline)
         };
 
-        let Some(scene) = scene else {
-            return;
+        let Some(prepared) = prepared else {
+            if let Some(deadline) = sync_deadline {
+                let ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .clamp(1, 1000) as u32;
+                self.arm_sync_hold_timer(ms);
+            }
+            return false;
         };
 
-        self.last_chrome = scene.chrome.clone();
-        self.update_cursor_anchor_from_scene(&scene);
+        self.disarm_sync_hold_timer();
 
-        if let Some(renderer) = &mut self.renderer
-            && let Err(e) = renderer.render(&scene, sync_interval)
-        {
-            tracing::warn!(error = %e, "D3D11 frame render failed");
+        let had_banner = self.has_exit_banner();
+        self.last_chrome = prepared.scene.chrome.clone();
+        let banner_appeared = !had_banner && self.has_exit_banner();
+        self.update_cursor_anchor_from_scene(&prepared.scene);
+
+        if self.renderer.is_none() && !self.rebuild_renderer() {
+            self.needs_surface_repaint = true;
+            self.arm_occlusion_timer();
+            return banner_appeared;
         }
+
+        let outcome = self
+            .renderer
+            .as_mut()
+            .expect("renderer ensured above")
+            .render(&prepared.scene);
+
+        match outcome {
+            Ok(PresentOutcome::Presented) => {
+                self.submitted_gen = prepared.dirty_gen;
+                self.submitted_key = Some(prepared.key);
+                self.needs_surface_repaint = false;
+                self.disarm_occlusion_timer();
+            }
+            Ok(PresentOutcome::Occluded) => {
+                self.needs_surface_repaint = true;
+                self.arm_occlusion_timer();
+            }
+            Ok(PresentOutcome::DeviceLost) | Err(_) => {
+                if let Err(err) = outcome {
+                    tracing::warn!(error = %err, "D3D11 frame render failed; rebuilding renderer");
+                } else {
+                    tracing::warn!("D3D11 device lost during Present; rebuilding renderer");
+                }
+                self.needs_surface_repaint = true;
+                self.disarm_occlusion_timer();
+                if self.rebuild_renderer() {
+                    let retry = self
+                        .renderer
+                        .as_mut()
+                        .expect("rebuilt renderer present")
+                        .render(&prepared.scene);
+                    match retry {
+                        Ok(PresentOutcome::Presented) => {
+                            self.submitted_gen = prepared.dirty_gen;
+                            self.submitted_key = Some(prepared.key);
+                            self.needs_surface_repaint = false;
+                            self.disarm_occlusion_timer();
+                        }
+                        Ok(PresentOutcome::Occluded) => {
+                            self.needs_surface_repaint = true;
+                            self.arm_occlusion_timer();
+                        }
+                        Ok(PresentOutcome::DeviceLost) | Err(_) => {
+                            if let Err(err) = retry {
+                                tracing::warn!(
+                                    error = %err,
+                                    "D3D11 retry render after rebuild failed"
+                                );
+                            }
+                            self.needs_surface_repaint = true;
+                            self.arm_occlusion_timer();
+                        }
+                    }
+                } else {
+                    self.arm_occlusion_timer();
+                }
+            }
+        }
+
+        banner_appeared
     }
 
     fn update_cursor_anchor_from_scene(&mut self, scene: &SceneFrame) {
@@ -455,45 +930,45 @@ impl WindowState {
         self.last_cursor_dip = (cx, cy, scaled_ch);
     }
 
-    fn handle_wake(&mut self) -> Vec<(String, String)> {
-        self.wake_pending.store(false, Ordering::Release);
+    fn handle_wake(&mut self) -> WakeDeferred {
+        // Dekker-safe SeqCst store BEFORE draining actions and reading monotonic `dirty_gen`.
+        self.wake_pending.store(false, Ordering::SeqCst);
         let actions = match &self.runtime {
             Some(rt) => rt.poll_actions(),
             None => Vec::new(),
         };
 
-        let mut need_redraw = false;
-        let mut close_self = false;
-        let mut quit_all = false;
-        let mut open_new_window = false;
-        let mut rename_workspaces: Vec<(String, String)> = Vec::new();
+        let mut deferred = WakeDeferred::default();
 
         for action in actions {
             match action {
                 ClientAction::Redraw => {
-                    need_redraw = true;
+                    // Abolished `Redraw` gate: `render_if_needed(false)` unconditionally checks
+                    // `needs_surface_repaint || runtime.has_pending_render(...)`.
                 }
                 ClientAction::OpenNewWindow => {
-                    open_new_window = true;
+                    deferred.open_new_window = true;
                 }
                 ClientAction::CopyClipboard(text) => {
-                    write_clipboard_text(self.hwnd, &text);
+                    deferred.clipboard_texts.push(text);
                 }
                 ClientAction::OpenConfigFile(path) => {
-                    open_path_in_shell(self.hwnd, &path);
+                    deferred.open_paths.push(path);
                 }
                 ClientAction::Bell => {
-                    system_bell();
+                    deferred.bell = true;
                 }
                 ClientAction::Notify { title, body } => {
                     tracing::info!(%title, %body, "desktop notification");
-                    flash_window_if_unfocused(self.hwnd);
+                    deferred.flash_if_unfocused = true;
                 }
                 ClientAction::PromptRenameWorkspace {
                     workspace_id,
                     current_name,
                 } => {
-                    rename_workspaces.push((workspace_id, current_name));
+                    deferred
+                        .rename_workspaces
+                        .push((workspace_id, current_name));
                 }
                 ClientAction::ConfigChanged(new_cfg) => {
                     let font_changed = new_cfg.font_family != self.config.font_family
@@ -501,56 +976,51 @@ impl WindowState {
                     let theme_changed = new_cfg.theme != self.config.theme;
                     self.config = new_cfg;
                     if font_changed {
-                        if let Some(renderer) = &mut self.renderer
-                            && let Err(e) = renderer.update_font(
-                                &self.config.font_family,
-                                self.config.font_size,
-                                self.dpi_scale,
-                            )
-                        {
-                            tracing::warn!(error = %e, "failed to reload DirectWrite font");
+                        let font_ok = match &mut self.renderer {
+                            Some(renderer) => renderer
+                                .update_font(
+                                    &self.config.font_family,
+                                    self.config.font_size,
+                                    self.dpi_scale,
+                                )
+                                .is_ok(),
+                            None => false,
+                        };
+                        if !font_ok {
+                            tracing::warn!(
+                                "failed to reload DirectWrite font/atlas; rebuilding D3D11 renderer"
+                            );
+                            let _ = self.rebuild_renderer();
                         }
                         let (view_px, cell_px) = self.terminal_metrics_px();
                         if let Some(rt) = &self.runtime {
                             rt.on_window_resize(view_px, cell_px);
                         }
+                        deferred.enforce_min_size = true;
                     }
                     if theme_changed {
                         self.apply_dwm_dark_mode();
                     }
-                    // Opacity changes flow straight through SceneFrame::clear_color[3] into
-                    // DXGI_ALPHA_MODE_PREMULTIPLIED DirectComposition without recreating HWND.
-                    need_redraw = true;
+                    // Opacity / theme / font changes always trigger a repaint through the
+                    // two-phase contract without recreating HWND.
+                    self.needs_surface_repaint = true;
                 }
                 ClientAction::CloseWindow => {
-                    close_self = true;
+                    deferred.close_self = true;
                 }
                 ClientAction::QuitGuiOnly | ClientAction::QuitAllDone => {
-                    quit_all = true;
+                    deferred.quit_all = true;
                 }
             }
         }
 
-        if open_new_window {
-            spawn_sibling_window();
+        if !deferred.quit_all && !deferred.close_self && self.render_if_needed(false) {
+            deferred.enforce_min_size = true;
         }
-        if quit_all {
-            close_all_windows();
-            return Vec::new();
-        }
-        if close_self {
-            unsafe {
-                let _ = DestroyWindow(self.hwnd);
-            }
-            return Vec::new();
-        }
-        if need_redraw {
-            self.render_now(false, 1);
-        }
-        rename_workspaces
+        deferred
     }
 
-    fn handle_nc_calc_size(&mut self, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    fn handle_nc_calc_size(&self, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if wparam.0 == 0 || lparam.0 == 0 {
             return LRESULT(0);
         }
@@ -631,83 +1101,100 @@ impl WindowState {
         LRESULT(hit)
     }
 
-    fn handle_dpi_changed(&mut self, wparam: WPARAM, lparam: LPARAM) {
-        let new_dpi = ((wparam.0 >> 16) & 0xFFFF) as u32;
+    fn apply_dpi_change_before_resize(&mut self, new_dpi: u32) {
         if new_dpi > 0 {
             self.dpi = new_dpi;
             self.dpi_scale = (new_dpi as f32 / 96.0).max(0.5);
         }
-
-        if lparam.0 != 0 {
-            let suggested = unsafe { &*(lparam.0 as *const RECT) };
-            unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    None,
-                    suggested.left,
-                    suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-            }
+        let font_ok = match &mut self.renderer {
+            Some(renderer) => renderer
+                .update_font(
+                    &self.config.font_family,
+                    self.config.font_size,
+                    self.dpi_scale,
+                )
+                .is_ok(),
+            None => false,
+        };
+        if !font_ok {
+            tracing::warn!("failed to reload font on DPI change; rebuilding D3D11 renderer");
+            let _ = self.rebuild_renderer();
         }
+        self.needs_surface_repaint = true;
+    }
 
+    fn finish_dpi_change_after_resize(&mut self) -> bool {
         self.refresh_dpi_and_client_rect();
-        if let Some(renderer) = &mut self.renderer {
-            let _ = renderer.update_font(
-                &self.config.font_family,
-                self.config.font_size,
-                self.dpi_scale,
-            );
-            let _ = renderer.resize(self.phys_w, self.phys_h);
+        let resize_ok = match &mut self.renderer {
+            Some(renderer) => renderer.resize(self.phys_w, self.phys_h).is_ok(),
+            None => false,
+        };
+        if !resize_ok {
+            let _ = self.rebuild_renderer();
         }
         let (view_px, cell_px) = self.terminal_metrics_px();
         if let Some(rt) = &self.runtime {
             rt.on_window_resize(view_px, cell_px);
         }
-        self.render_now(true, 1);
+        self.needs_surface_repaint = true;
+        self.render_if_needed(true)
     }
 
-    fn handle_size(&mut self, wparam: WPARAM, lparam: LPARAM) {
+    fn handle_size(&mut self, wparam: WPARAM, lparam: LPARAM) -> bool {
         if wparam.0 == SIZE_MINIMIZED as usize {
-            return;
+            self.minimized = true;
+            self.needs_surface_repaint = true;
+            return false;
         }
         let new_w = (lparam.0 & 0xFFFF) as u32;
         let new_h = ((lparam.0 >> 16) & 0xFFFF) as u32;
         if new_w == 0 || new_h == 0 {
-            return;
+            return false;
         }
+        self.minimized = false;
         self.phys_w = new_w;
         self.phys_h = new_h;
-        if let Some(renderer) = &mut self.renderer {
-            let _ = renderer.resize(new_w, new_h);
+        self.needs_surface_repaint = true;
+
+        let resize_ok = match &mut self.renderer {
+            Some(renderer) => renderer.resize(new_w, new_h).is_ok(),
+            None => false,
+        };
+        if !resize_ok {
+            tracing::warn!("D3D11 swap chain resize failed; rebuilding renderer");
+            let _ = self.rebuild_renderer();
         }
-        // Recompute chrome viewport bounds before reporting terminal size to runtime.
-        let (win_w_dip, win_h_dip) = self.win_size_dip();
-        let bar_h = self.last_chrome.topbar_rect.h;
-        let banner_h = self
-            .last_chrome
-            .exit_banner
-            .as_ref()
-            .map_or(0.0, |b| b.rect.h);
-        let term_h_dip = (win_h_dip - bar_h - banner_h).max(1.0);
-        let view_px = (win_w_dip * self.dpi_scale, term_h_dip * self.dpi_scale);
-        let (_, cell_px) = self.terminal_metrics_px();
+
+        // Report consistent padded terminal viewport metrics to ClientRuntime.
+        let (view_px, cell_px) = self.terminal_metrics_px();
         if let Some(rt) = &self.runtime {
             rt.on_window_resize(view_px, cell_px);
         }
-        let sync = if self.in_size_move { 0 } else { 1 };
-        self.render_now(true, sync);
+        self.render_if_needed(true)
     }
 
-    fn handle_focus(&mut self, focused: bool) {
+    fn handle_focus(&mut self, focused: bool) -> bool {
+        if self.focused == focused {
+            return false;
+        }
         self.focused = focused;
         let (view_px, cell_px) = self.terminal_metrics_px();
         if let Some(rt) = &self.runtime {
             rt.on_focus_change(focused, view_px, cell_px);
         }
-        self.render_now(false, 1);
+        self.render_if_needed(false)
+    }
+
+    fn handle_capture_changed(&mut self) {
+        let was_captured = self.terminal_mouse_captured;
+        self.terminal_mouse_captured = false;
+        self.mouse_buttons_down = 0;
+        self.dragging_tab_id = None;
+        self.pressed_caption_btn = None;
+        if was_captured {
+            let (lx, ly) = self.last_mouse_dip;
+            self.forward_terminal_mouse(MouseAction::Release, Some(MouseButton::Left), lx, ly);
+        }
     }
 
     fn handle_ime_start_composition(&mut self) {
@@ -791,12 +1278,13 @@ impl WindowState {
         }
 
         if handled {
-            self.render_now(true, 1);
+            self.needs_surface_repaint = true;
+            let _ = self.render_if_needed(true);
         }
         handled
     }
 
-    fn handle_key_down(&mut self, wparam: WPARAM, lparam: LPARAM) -> bool {
+    fn handle_key_down(&mut self, wparam: WPARAM, lparam: LPARAM) -> (bool, KeyDeferred) {
         let vk = (wparam.0 & 0xFFFF) as u16;
         let extended = ((lparam.0 >> 24) & 1) != 0;
         let is_repeat = ((lparam.0 >> 30) & 1) != 0;
@@ -807,17 +1295,16 @@ impl WindowState {
 
         // Ignore pure modifier-key presses for shortcut dispatch.
         if is_modifier_vk(vk) {
-            return false;
+            return (false, KeyDeferred::None);
         }
 
         // Application shortcuts (Windows standard Ctrl+Shift+* and Ctrl+1..9).
         if ctrl && shift && !alt {
             match vk {
                 0x4E => {
-                    // Ctrl+Shift+N: open new window
-                    spawn_sibling_window();
+                    // Ctrl+Shift+N: open new window (deferred outside RefCell borrow)
                     self.suppress_next_char = true;
-                    return true;
+                    return (true, KeyDeferred::SpawnSiblingWindow);
                 }
                 0x54 => {
                     // Ctrl+Shift+T: new tab
@@ -825,7 +1312,7 @@ impl WindowState {
                         rt.create_tab();
                     }
                     self.suppress_next_char = true;
-                    return true;
+                    return (true, KeyDeferred::None);
                 }
                 0x57 => {
                     // Ctrl+Shift+W: close active tab
@@ -833,27 +1320,21 @@ impl WindowState {
                         rt.close_active_tab();
                     }
                     self.suppress_next_char = true;
-                    return true;
+                    return (true, KeyDeferred::None);
                 }
                 0x43 => {
-                    // Ctrl+Shift+C: copy selection
-                    if let Some(rt) = &self.runtime
-                        && let Some(text) = rt.copy_selection()
-                    {
-                        write_clipboard_text(self.hwnd, &text);
-                    }
+                    // Ctrl+Shift+C: copy selection (clipboard write deferred outside borrow)
+                    let copied = self.runtime.as_ref().and_then(|rt| rt.copy_selection());
                     self.suppress_next_char = true;
-                    return true;
+                    return (
+                        true,
+                        copied.map_or(KeyDeferred::None, KeyDeferred::CopyClipboard),
+                    );
                 }
                 0x56 => {
-                    // Ctrl+Shift+V: paste clipboard
-                    if let Some(text) = read_clipboard_text(self.hwnd)
-                        && let Some(rt) = &self.runtime
-                    {
-                        rt.send_paste(&text);
-                    }
+                    // Ctrl+Shift+V: paste clipboard (clipboard read deferred outside borrow)
                     self.suppress_next_char = true;
-                    return true;
+                    return (true, KeyDeferred::PasteClipboard);
                 }
                 _ => {}
             }
@@ -867,7 +1348,7 @@ impl WindowState {
                     rt.select_tab_index(idx);
                 }
                 self.suppress_next_char = true;
-                return true;
+                return (true, KeyDeferred::None);
             }
             // Ctrl+= / Ctrl+- / Ctrl+0: font size adjust
             let font_action = match vk {
@@ -882,7 +1363,7 @@ impl WindowState {
                     rt.handle_hit_target(HitTarget::PopoverItem(act), view_px, cell_px);
                 }
                 self.suppress_next_char = true;
-                return true;
+                return (true, KeyDeferred::None);
             }
         }
 
@@ -893,7 +1374,7 @@ impl WindowState {
                 rt.on_scroll(delta);
             }
             self.suppress_next_char = true;
-            return true;
+            return (true, KeyDeferred::None);
         }
 
         let ghostty_key = vk_to_ghostty_key(vk, extended);
@@ -925,11 +1406,11 @@ impl WindowState {
                 });
             }
             self.suppress_next_char = true;
-            return true;
+            return (true, KeyDeferred::None);
         }
 
         self.suppress_next_char = false;
-        false
+        (false, KeyDeferred::None)
     }
 
     fn handle_key_up(&mut self, wparam: WPARAM, lparam: LPARAM) {
@@ -1012,8 +1493,9 @@ impl WindowState {
         button: MouseButton,
         pressed: bool,
         lparam: LPARAM,
-    ) {
+    ) -> MouseDeferred {
         let (lx, ly) = self.client_pos_dip(lparam);
+        self.last_mouse_dip = (lx, ly);
         let bit = match button {
             MouseButton::Left => 1u8,
             MouseButton::Right => 2u8,
@@ -1027,6 +1509,7 @@ impl WindowState {
         }
 
         let target = self.last_chrome.hit_test(lx, ly);
+        let mut deferred = MouseDeferred::None;
 
         // Handle chrome clicks on left button press.
         if button == MouseButton::Left {
@@ -1039,7 +1522,7 @@ impl WindowState {
                     if let Some(rt) = &self.runtime {
                         rt.handle_hit_target(target, view_px, cell_px);
                     }
-                    return;
+                    return MouseDeferred::None;
                 }
                 // Dismiss open popover when clicking terminal area.
                 if self.last_chrome.popover.is_some() {
@@ -1048,9 +1531,8 @@ impl WindowState {
                         rt.handle_hit_target(HitTarget::Terminal, view_px, cell_px);
                     }
                 }
-                unsafe {
-                    let _ = SetCapture(self.hwnd);
-                }
+                self.terminal_mouse_captured = true;
+                deferred = MouseDeferred::SetCapture;
             } else {
                 if let Some(drag_id) = self.dragging_tab_id.take() {
                     if let Some(target_idx) = self
@@ -1067,14 +1549,16 @@ impl WindowState {
                             rt.reorder_tab(ws_id, drag_id, target_idx);
                         }
                     }
-                    return;
+                    return MouseDeferred::None;
                 }
-                if self.mouse_buttons_down == 0 {
-                    unsafe {
-                        let _ = ReleaseCapture();
-                    }
+                if self.mouse_buttons_down == 0 && self.terminal_mouse_captured {
+                    self.terminal_mouse_captured = false;
+                    deferred = MouseDeferred::ReleaseCapture;
                 }
             }
+        } else if !pressed && self.mouse_buttons_down == 0 && self.terminal_mouse_captured {
+            self.terminal_mouse_captured = false;
+            deferred = MouseDeferred::ReleaseCapture;
         }
 
         self.forward_terminal_mouse(
@@ -1087,25 +1571,32 @@ impl WindowState {
             lx,
             ly,
         );
+        deferred
     }
 
-    fn handle_mouse_move(&mut self, lparam: LPARAM) {
+    fn handle_mouse_move(&mut self, lparam: LPARAM) -> bool {
         let (lx, ly) = self.client_pos_dip(lparam);
-        if self.dragging_tab_id.is_some() {
-            return;
+        self.last_mouse_dip = (lx, ly);
+
+        let hit = self.last_chrome.hit_test(lx, ly);
+        let hovered = match &hit {
+            HitTarget::Terminal | HitTarget::WindowDrag | HitTarget::None => None,
+            _ => Some(hit.clone()),
+        };
+        if let Some(rt) = &self.runtime {
+            rt.set_hovered_target(hovered);
         }
-        self.forward_terminal_mouse(MouseAction::Motion, None, lx, ly);
+
+        if self.dragging_tab_id.is_none()
+            && (self.terminal_mouse_captured || matches!(hit, HitTarget::Terminal))
+        {
+            self.forward_terminal_mouse(MouseAction::Motion, None, lx, ly);
+        }
+
+        !self.tracking_client_mouse
     }
 
     fn handle_mouse_wheel(&mut self, wparam: WPARAM, lparam: LPARAM) {
-        let delta = ((wparam.0 >> 16) as i16) as i32;
-        self.wheel_accum += delta;
-        let notches = self.wheel_accum / WHEEL_DELTA_I32;
-        if notches == 0 {
-            return;
-        }
-        self.wheel_accum -= notches * WHEEL_DELTA_I32;
-
         // WM_MOUSEWHEEL lparam carries screen coordinates -> convert to client logical coords.
         let sx = (lparam.0 & 0xFFFF) as i16 as i32;
         let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -1113,6 +1604,21 @@ impl WindowState {
         let _ = unsafe { ScreenToClient(self.hwnd, &mut pt) };
         let lx = pt.x as f32 / self.dpi_scale;
         let ly = pt.y as f32 / self.dpi_scale;
+
+        // Only scroll the terminal when the pointer is over the terminal viewport (never
+        // scroll through open popovers or the fused top bar).
+        if !matches!(self.last_chrome.hit_test(lx, ly), HitTarget::Terminal) {
+            self.wheel_accum = 0;
+            return;
+        }
+
+        let delta = ((wparam.0 >> 16) as i16) as i32;
+        self.wheel_accum += delta;
+        let notches = self.wheel_accum / WHEEL_DELTA_I32;
+        if notches == 0 {
+            return;
+        }
+        self.wheel_accum -= notches * WHEEL_DELTA_I32;
 
         let button = if notches > 0 {
             MouseButton::WheelUp
@@ -1178,79 +1684,211 @@ impl WindowState {
         false
     }
 
-    fn handle_nc_lbutton_up(&mut self, wparam: WPARAM) -> bool {
+    fn handle_nc_lbutton_up(&mut self, wparam: WPARAM) -> NcUpDeferred {
         let hit = wparam.0 as isize;
         let pressed = self.pressed_caption_btn.take();
         if !matches!(hit, HTMINBUTTON | HTMAXBUTTON | HTCLOSE) {
-            return false;
+            return NcUpDeferred {
+                handled: false,
+                show_cmd: None,
+                post_close: false,
+            };
         }
+        let mut show_cmd = None;
+        let mut post_close = false;
         if pressed == Some(hit) {
+            match hit {
+                HTMINBUTTON => show_cmd = Some(SW_MINIMIZE),
+                HTMAXBUTTON => {
+                    show_cmd = Some(if unsafe { IsZoomed(self.hwnd).as_bool() } {
+                        SW_RESTORE
+                    } else {
+                        SW_MAXIMIZE
+                    });
+                }
+                HTCLOSE => post_close = true,
+                _ => {}
+            }
+        }
+        NcUpDeferred {
+            handled: true,
+            show_cmd,
+            post_close,
+        }
+    }
+
+    fn handle_nc_mouse_move(&mut self, wparam: WPARAM) -> bool {
+        let hit = wparam.0 as isize;
+        let hover = match hit {
+            HTMINBUTTON => Some(HitTarget::CaptionMin),
+            HTMAXBUTTON => Some(HitTarget::CaptionMax),
+            HTCLOSE => Some(HitTarget::CaptionClose),
+            _ => None,
+        };
+        if let Some(rt) = &self.runtime {
+            rt.set_hovered_target(hover);
+        }
+        matches!(hit, HTMINBUTTON | HTMAXBUTTON | HTCLOSE) && !self.tracking_nc_mouse
+    }
+}
+
+fn handle_nc_rbutton_up(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> bool {
+    if wparam.0 as isize != HTCAPTION {
+        return false;
+    }
+    let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+    let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    unsafe {
+        let hmenu = GetSystemMenu(hwnd, false);
+        if !hmenu.is_invalid() {
+            let cmd = TrackPopupMenu(
+                hmenu,
+                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                sx,
+                sy,
+                Some(0),
+                hwnd,
+                None,
+            );
+            if cmd.0 != 0 {
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_SYSCOMMAND,
+                    WPARAM(cmd.0 as usize),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+    true
+}
+
+fn apply_mouse_deferred(hwnd: HWND, deferred: MouseDeferred) {
+    match deferred {
+        MouseDeferred::None => {}
+        MouseDeferred::SetCapture => unsafe {
+            let _ = SetCapture(hwnd);
+        },
+        MouseDeferred::ReleaseCapture => unsafe {
+            let _ = ReleaseCapture();
+        },
+    }
+}
+
+fn dispatch_wake(hwnd: HWND) {
+    let Some(deferred) = (unsafe { with_state_mut(hwnd, |state| state.handle_wake()) }) else {
+        return;
+    };
+
+    for text in deferred.clipboard_texts {
+        write_clipboard_text(hwnd, &text);
+    }
+    for path in deferred.open_paths {
+        open_path_in_shell(hwnd, &path);
+    }
+    if deferred.bell {
+        system_bell();
+    }
+    if deferred.flash_if_unfocused {
+        flash_window_if_unfocused(hwnd);
+    }
+    if deferred.open_new_window {
+        spawn_sibling_window();
+    }
+    if deferred.quit_all {
+        close_all_windows();
+        return;
+    }
+    if deferred.close_self {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return;
+    }
+    if deferred.enforce_min_size {
+        enforce_min_window_size_if_needed(hwnd);
+    }
+    for (workspace_id, current_name) in deferred.rename_workspaces {
+        if let Some(new_name) = prompt_text_input(
+            hwnd,
+            "Rename Workspace",
+            "Enter a name for this workspace (leave empty for unnamed):",
+            &current_name,
+        ) {
             unsafe {
-                match hit {
-                    HTMINBUTTON => {
-                        let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+                with_state_ref(hwnd, |state| {
+                    if let Some(rt) = &state.runtime {
+                        rt.rename_workspace(workspace_id, new_name);
                     }
-                    HTMAXBUTTON => {
-                        if IsZoomed(self.hwnd).as_bool() {
-                            let _ = ShowWindow(self.hwnd, SW_RESTORE);
-                        } else {
-                            let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
+                });
+            }
+        }
+    }
+}
+
+fn dispatch_timer(hwnd: HWND, timer_id: usize) {
+    match timer_id {
+        TIMER_WAKE_RETRY => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_WAKE_RETRY);
+            }
+            dispatch_wake(hwnd);
+        }
+        TIMER_SYNC_HOLD => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_SYNC_HOLD);
+            }
+            let banner_appeared = unsafe {
+                with_state_mut(hwnd, |state| {
+                    state.sync_hold_timer_armed = false;
+                    state.render_if_needed(false)
+                })
+                .unwrap_or(false)
+            };
+            if banner_appeared {
+                enforce_min_window_size_if_needed(hwnd);
+            }
+        }
+        TIMER_OCCLUSION => {
+            let banner_appeared = unsafe {
+                with_state_mut(hwnd, |state| {
+                    if state.renderer.is_none() {
+                        if state.rebuild_renderer() {
+                            state.disarm_occlusion_timer();
+                            return state.render_if_needed(true);
+                        }
+                        return false;
+                    }
+                    let outcome = state
+                        .renderer
+                        .as_ref()
+                        .expect("renderer checked above")
+                        .test_occlusion();
+                    match outcome {
+                        PresentOutcome::Occluded => false,
+                        PresentOutcome::Presented => {
+                            state.disarm_occlusion_timer();
+                            state.needs_surface_repaint = true;
+                            state.render_if_needed(true)
+                        }
+                        PresentOutcome::DeviceLost => {
+                            state.disarm_occlusion_timer();
+                            if state.rebuild_renderer() {
+                                state.render_if_needed(true)
+                            } else {
+                                state.arm_occlusion_timer();
+                                false
+                            }
                         }
                     }
-                    HTCLOSE => {
-                        let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        true
-    }
-
-    fn handle_nc_mouse_move(&mut self, wparam: WPARAM) {
-        let hit = wparam.0 as isize;
-        if matches!(hit, HTMINBUTTON | HTMAXBUTTON | HTCLOSE) && !self.tracking_nc_mouse {
-            let mut tme = TRACKMOUSEEVENT {
-                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE | TME_NONCLIENT,
-                hwndTrack: self.hwnd,
-                dwHoverTime: 0,
+                })
+                .unwrap_or(false)
             };
-            if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
-                self.tracking_nc_mouse = true;
+            if banner_appeared {
+                enforce_min_window_size_if_needed(hwnd);
             }
         }
-    }
-
-    fn handle_nc_rbutton_up(&self, wparam: WPARAM, lparam: LPARAM) -> bool {
-        if wparam.0 as isize != HTCAPTION {
-            return false;
-        }
-        let sx = (lparam.0 & 0xFFFF) as i16 as i32;
-        let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-        unsafe {
-            let hmenu = GetSystemMenu(self.hwnd, false);
-            if !hmenu.is_invalid() {
-                let cmd = TrackPopupMenu(
-                    hmenu,
-                    TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
-                    sx,
-                    sy,
-                    Some(0),
-                    self.hwnd,
-                    None,
-                );
-                if cmd.0 != 0 {
-                    let _ = PostMessageW(
-                        Some(self.hwnd),
-                        WM_SYSCOMMAND,
-                        WPARAM(cmd.0 as usize),
-                        LPARAM(0),
-                    );
-                }
-            }
-        }
-        true
+        _ => {}
     }
 }
 
@@ -1264,10 +1902,10 @@ unsafe extern "system" fn wnd_proc(
         let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
         let init_ptr = cs.lpCreateParams as *mut CreateInit;
         if !init_ptr.is_null()
-            && let Some(mut state) = unsafe { (*init_ptr).state.take() }
+            && let Some(cell) = unsafe { (*init_ptr).state.take() }
         {
-            state.hwnd = hwnd;
-            let raw = Box::into_raw(state);
+            cell.borrow_mut().hwnd = hwnd;
+            let raw = Box::into_raw(cell);
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
             }
@@ -1275,224 +1913,447 @@ unsafe extern "system" fn wnd_proc(
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
 
-    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState };
+    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<WindowState> };
     if state_ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
 
-    // Handle messages that may launch a nested modal dialog BEFORE taking `&mut WindowState`,
-    // guaranteeing zero mutable-reference aliasing across re-entrant Win32 dispatch.
-    if msg == WM_LBUTTONDBLCLK {
-        let tab_rename = {
-            let state = unsafe { &mut *state_ptr };
-            let (lx, ly) = state.client_pos_dip(lparam);
-            match state.last_chrome.hit_test(lx, ly) {
-                HitTarget::Tab(tab_id) => {
-                    let current_title = state
-                        .last_chrome
-                        .tabs
-                        .iter()
-                        .find(|t| t.tab_id == tab_id)
-                        .map(|t| t.title.clone())
-                        .unwrap_or_default();
-                    Some((tab_id, current_title))
-                }
-                _ => {
-                    state.handle_mouse_button(MouseButton::Left, true, lparam);
-                    None
-                }
-            }
-        };
-        if let Some((tab_id, current_title)) = tab_rename
-            && let Some(new_title) = prompt_text_input(
-                hwnd,
-                "Rename Tab",
-                "Enter a custom title for this tab (leave empty to reset):",
-                &current_title,
-            )
-        {
-            let fresh_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState };
-            if !fresh_ptr.is_null()
-                && let Some(rt) = unsafe { &(*fresh_ptr).runtime }
-            {
-                rt.rename_tab(tab_id, new_title);
-            }
-        }
-        return LRESULT(0);
-    }
-
-    if msg == WM_WAKE {
-        let rename_workspaces = {
-            let state = unsafe { &mut *state_ptr };
-            state.handle_wake()
-        };
-        for (workspace_id, current_name) in rename_workspaces {
-            if let Some(new_name) = prompt_text_input(
-                hwnd,
-                "Rename Workspace",
-                "Enter a name for this workspace (leave empty for unnamed):",
-                &current_name,
-            ) {
-                let fresh_ptr =
-                    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState };
-                if !fresh_ptr.is_null()
-                    && let Some(rt) = unsafe { &(*fresh_ptr).runtime }
-                {
-                    rt.rename_workspace(workspace_id, new_name);
-                }
-            }
-        }
-        return LRESULT(0);
-    }
-
-    let state = unsafe { &mut *state_ptr };
-
     match msg {
         WM_CREATE => LRESULT(0),
         WM_ERASEBKGND => LRESULT(1),
-        WM_NCCALCSIZE => state.handle_nc_calc_size(wparam, lparam),
-        WM_NCHITTEST => state.handle_nc_hit_test(lparam),
+        WM_GETMINMAXINFO => {
+            if lparam.0 != 0 {
+                let min_size = unsafe { with_state_ref(hwnd, |state| state.min_track_size_px()) };
+                if let Some((min_w_px, min_h_px)) = min_size {
+                    let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+                    mmi.ptMinTrackSize.x = min_w_px.max(100);
+                    mmi.ptMinTrackSize.y = min_h_px.max(100);
+                    return LRESULT(0);
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_NCCALCSIZE => unsafe {
+            with_state_ref(hwnd, |state| state.handle_nc_calc_size(wparam, lparam))
+                .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
+        },
+        WM_NCHITTEST => unsafe {
+            with_state_ref(hwnd, |state| state.handle_nc_hit_test(lparam))
+                .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
+        },
         WM_NCMOUSEMOVE => {
-            state.handle_nc_mouse_move(wparam);
+            let need_track = unsafe {
+                with_state_mut(hwnd, |state| state.handle_nc_mouse_move(wparam)).unwrap_or(false)
+            };
+            if need_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE | TME_NONCLIENT,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+                    unsafe {
+                        with_state_mut(hwnd, |state| {
+                            state.tracking_nc_mouse = true;
+                        });
+                    }
+                }
+            }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_NCMOUSELEAVE => {
-            state.tracking_nc_mouse = false;
-            state.pressed_caption_btn = None;
+            unsafe {
+                with_state_mut(hwnd, |state| {
+                    state.tracking_nc_mouse = false;
+                    state.pressed_caption_btn = None;
+                    if let Some(rt) = &state.runtime {
+                        rt.set_hovered_target(None);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE_MSG => {
+            unsafe {
+                with_state_mut(hwnd, |state| {
+                    state.tracking_client_mouse = false;
+                    if let Some(rt) = &state.runtime {
+                        rt.set_hovered_target(None);
+                    }
+                });
+            }
             LRESULT(0)
         }
         WM_NCLBUTTONDOWN => {
-            if state.handle_nc_lbutton_down(wparam) {
+            let handled = unsafe {
+                with_state_mut(hwnd, |state| state.handle_nc_lbutton_down(wparam)).unwrap_or(false)
+            };
+            if handled {
                 LRESULT(0)
             } else {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
         }
         WM_NCLBUTTONUP => {
-            if state.handle_nc_lbutton_up(wparam) {
+            let action = unsafe {
+                with_state_mut(hwnd, |state| state.handle_nc_lbutton_up(wparam)).unwrap_or(
+                    NcUpDeferred {
+                        handled: false,
+                        show_cmd: None,
+                        post_close: false,
+                    },
+                )
+            };
+            if let Some(cmd) = action.show_cmd {
+                unsafe {
+                    let _ = ShowWindow(hwnd, cmd);
+                }
+            }
+            if action.post_close {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+            if action.handled {
                 LRESULT(0)
             } else {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
         }
         WM_NCRBUTTONUP => {
-            if state.handle_nc_rbutton_up(wparam, lparam) {
+            if handle_nc_rbutton_up(hwnd, wparam, lparam) {
                 LRESULT(0)
             } else {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
         }
         WM_DPICHANGED => {
-            state.handle_dpi_changed(wparam, lparam);
+            let new_dpi = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            let suggested = if lparam.0 != 0 {
+                Some(unsafe { *(lparam.0 as *const RECT) })
+            } else {
+                None
+            };
+            unsafe {
+                with_state_mut(hwnd, |state| state.apply_dpi_change_before_resize(new_dpi));
+            }
+            if let Some(suggested) = suggested {
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            enforce_min_window_size_if_needed(hwnd);
+            let banner_appeared = unsafe {
+                with_state_mut(hwnd, |state| state.finish_dpi_change_after_resize())
+                    .unwrap_or(false)
+            };
+            if banner_appeared {
+                enforce_min_window_size_if_needed(hwnd);
+            }
             LRESULT(0)
         }
         WM_ENTERSIZEMOVE => {
-            state.in_size_move = true;
+            unsafe {
+                with_state_mut(hwnd, |state| {
+                    state.in_size_move = true;
+                });
+            }
             LRESULT(0)
         }
         WM_EXITSIZEMOVE => {
-            state.in_size_move = false;
-            state.render_now(true, 1);
+            let banner_appeared = unsafe {
+                with_state_mut(hwnd, |state| {
+                    state.in_size_move = false;
+                    state.render_if_needed(false)
+                })
+                .unwrap_or(false)
+            };
+            if banner_appeared {
+                enforce_min_window_size_if_needed(hwnd);
+            }
             LRESULT(0)
         }
         WM_SIZE => {
-            state.handle_size(wparam, lparam);
-            LRESULT(0)
-        }
-        WM_SIZING => {
-            // Keep DirectComposition surface synchronized during modal resize drag.
-            state.refresh_dpi_and_client_rect();
-            if let Some(renderer) = &mut state.renderer {
-                let _ = renderer.resize(state.phys_w, state.phys_h);
+            let banner_appeared = unsafe {
+                with_state_mut(hwnd, |state| state.handle_size(wparam, lparam)).unwrap_or(false)
+            };
+            if banner_appeared {
+                enforce_min_window_size_if_needed(hwnd);
             }
-            state.render_now(true, 0);
-            LRESULT(1)
+            LRESULT(0)
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             unsafe {
                 let _ = BeginPaint(hwnd, &mut ps);
             }
-            state.render_now(true, if state.in_size_move { 0 } else { 1 });
+            let banner_appeared = unsafe {
+                with_state_mut(hwnd, |state| {
+                    state.needs_surface_repaint = true;
+                    state.render_if_needed(true)
+                })
+                .unwrap_or(false)
+            };
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
             }
+            if banner_appeared {
+                enforce_min_window_size_if_needed(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_WAKE => {
+            dispatch_wake(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            dispatch_timer(hwnd, wparam.0);
             LRESULT(0)
         }
         WM_SETFOCUS => {
-            state.handle_focus(true);
+            let banner_appeared = unsafe {
+                with_state_mut(hwnd, |state| state.handle_focus(true)).unwrap_or(false)
+            };
+            if banner_appeared {
+                enforce_min_window_size_if_needed(hwnd);
+            }
             LRESULT(0)
         }
         WM_KILLFOCUS => {
-            state.handle_focus(false);
+            let banner_appeared = unsafe {
+                with_state_mut(hwnd, |state| state.handle_focus(false)).unwrap_or(false)
+            };
+            if banner_appeared {
+                enforce_min_window_size_if_needed(hwnd);
+            }
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            let active = (wparam.0 & 0xFFFF) != 0;
-            state.handle_focus(active);
+            let active = (wparam.0 & 0xFFFF) != 0 && ((wparam.0 >> 16) & 0xFFFF) == 0;
+            let banner_appeared = unsafe {
+                with_state_mut(hwnd, |state| state.handle_focus(active)).unwrap_or(false)
+            };
+            if banner_appeared {
+                enforce_min_window_size_if_needed(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            unsafe {
+                with_state_mut(hwnd, |state| state.handle_capture_changed());
+            }
             LRESULT(0)
         }
         WM_IME_STARTCOMPOSITION => {
-            state.handle_ime_start_composition();
+            unsafe {
+                with_state_mut(hwnd, |state| state.handle_ime_start_composition());
+            }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_IME_COMPOSITION => {
-            if state.handle_ime_composition(lparam) {
+            let handled = unsafe {
+                with_state_mut(hwnd, |state| state.handle_ime_composition(lparam)).unwrap_or(false)
+            };
+            if handled {
                 LRESULT(0)
             } else {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
         }
         WM_IME_ENDCOMPOSITION => {
-            state.ime_preedit = None;
-            state.render_now(true, 1);
+            unsafe {
+                with_state_mut(hwnd, |state| {
+                    state.ime_preedit = None;
+                    state.needs_surface_repaint = true;
+                    let _ = state.render_if_needed(true);
+                });
+            }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
-            if state.handle_key_down(wparam, lparam) {
+            let (handled, deferred) = unsafe {
+                with_state_mut(hwnd, |state| state.handle_key_down(wparam, lparam))
+                    .unwrap_or((false, KeyDeferred::None))
+            };
+            match deferred {
+                KeyDeferred::None => {}
+                KeyDeferred::SpawnSiblingWindow => spawn_sibling_window(),
+                KeyDeferred::CopyClipboard(text) => write_clipboard_text(hwnd, &text),
+                KeyDeferred::PasteClipboard => {
+                    if let Some(text) = read_clipboard_text(hwnd) {
+                        unsafe {
+                            with_state_ref(hwnd, |state| {
+                                if let Some(rt) = &state.runtime {
+                                    rt.send_paste(&text);
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            if handled {
                 LRESULT(0)
             } else {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
         }
         WM_KEYUP | WM_SYSKEYUP => {
-            state.handle_key_up(wparam, lparam);
+            unsafe {
+                with_state_mut(hwnd, |state| state.handle_key_up(wparam, lparam));
+            }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CHAR | WM_SYSCHAR => {
-            state.handle_char(wparam);
+            unsafe {
+                with_state_mut(hwnd, |state| state.handle_char(wparam));
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            let deferred = unsafe {
+                with_state_mut(hwnd, |state| {
+                    let (lx, ly) = state.client_pos_dip(lparam);
+                    match state.last_chrome.hit_test(lx, ly) {
+                        HitTarget::Tab(tab_id) => {
+                            let current_title = state
+                                .last_chrome
+                                .tabs
+                                .iter()
+                                .find(|t| t.tab_id == tab_id)
+                                .map(|t| t.title.clone())
+                                .unwrap_or_default();
+                            DblClickDeferred::RenameTab {
+                                tab_id,
+                                current_title,
+                            }
+                        }
+                        _ => DblClickDeferred::Mouse(state.handle_mouse_button(
+                            MouseButton::Left,
+                            true,
+                            lparam,
+                        )),
+                    }
+                })
+            };
+            match deferred {
+                Some(DblClickDeferred::Mouse(mouse_def)) => apply_mouse_deferred(hwnd, mouse_def),
+                Some(DblClickDeferred::RenameTab {
+                    tab_id,
+                    current_title,
+                }) => {
+                    if let Some(new_title) = prompt_text_input(
+                        hwnd,
+                        "Rename Tab",
+                        "Enter a custom title for this tab (leave empty to reset):",
+                        &current_title,
+                    ) {
+                        unsafe {
+                            with_state_ref(hwnd, |state| {
+                                if let Some(rt) = &state.runtime {
+                                    rt.rename_tab(tab_id, new_title);
+                                }
+                            });
+                        }
+                    }
+                }
+                None => {}
+            }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            state.handle_mouse_button(MouseButton::Left, true, lparam);
+            let def = unsafe {
+                with_state_mut(hwnd, |state| {
+                    state.handle_mouse_button(MouseButton::Left, true, lparam)
+                })
+                .unwrap_or(MouseDeferred::None)
+            };
+            apply_mouse_deferred(hwnd, def);
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            state.handle_mouse_button(MouseButton::Left, false, lparam);
+            let def = unsafe {
+                with_state_mut(hwnd, |state| {
+                    state.handle_mouse_button(MouseButton::Left, false, lparam)
+                })
+                .unwrap_or(MouseDeferred::None)
+            };
+            apply_mouse_deferred(hwnd, def);
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
-            state.handle_mouse_button(MouseButton::Right, true, lparam);
+            let def = unsafe {
+                with_state_mut(hwnd, |state| {
+                    state.handle_mouse_button(MouseButton::Right, true, lparam)
+                })
+                .unwrap_or(MouseDeferred::None)
+            };
+            apply_mouse_deferred(hwnd, def);
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            state.handle_mouse_button(MouseButton::Right, false, lparam);
+            let def = unsafe {
+                with_state_mut(hwnd, |state| {
+                    state.handle_mouse_button(MouseButton::Right, false, lparam)
+                })
+                .unwrap_or(MouseDeferred::None)
+            };
+            apply_mouse_deferred(hwnd, def);
             LRESULT(0)
         }
         WM_MBUTTONDOWN => {
-            state.handle_mouse_button(MouseButton::Middle, true, lparam);
+            let def = unsafe {
+                with_state_mut(hwnd, |state| {
+                    state.handle_mouse_button(MouseButton::Middle, true, lparam)
+                })
+                .unwrap_or(MouseDeferred::None)
+            };
+            apply_mouse_deferred(hwnd, def);
             LRESULT(0)
         }
         WM_MBUTTONUP => {
-            state.handle_mouse_button(MouseButton::Middle, false, lparam);
+            let def = unsafe {
+                with_state_mut(hwnd, |state| {
+                    state.handle_mouse_button(MouseButton::Middle, false, lparam)
+                })
+                .unwrap_or(MouseDeferred::None)
+            };
+            apply_mouse_deferred(hwnd, def);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            state.handle_mouse_move(lparam);
+            let need_track = unsafe {
+                with_state_mut(hwnd, |state| state.handle_mouse_move(lparam)).unwrap_or(false)
+            };
+            if need_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+                    unsafe {
+                        with_state_mut(hwnd, |state| {
+                            state.tracking_client_mouse = true;
+                        });
+                    }
+                }
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            state.handle_mouse_wheel(wparam, lparam);
+            unsafe {
+                with_state_mut(hwnd, |state| state.handle_mouse_wheel(wparam, lparam));
+            }
             LRESULT(0)
         }
         WM_SYSCOMMAND => {
@@ -1511,14 +2372,41 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            kill_window_timers(hwnd);
+
+            let mut runtime_to_close: Option<ClientRuntime> = None;
+            let can_drop = {
+                let cell = unsafe { &*state_ptr };
+                match cell.try_borrow_mut() {
+                    Ok(mut state) => {
+                        state.alive.store(false, Ordering::SeqCst);
+                        state.occlusion_timer_armed = false;
+                        state.sync_hold_timer_armed = false;
+                        runtime_to_close = state.runtime.take();
+                        true
+                    }
+                    Err(_) => {
+                        tracing::error!(
+                            "WM_DESTROY encountered active WindowState borrow; skipping unsafe drop"
+                        );
+                        false
+                    }
+                }
+            };
+
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
-            let boxed = unsafe { Box::from_raw(state_ptr) };
-            if let Some(rt) = &boxed.runtime {
+
+            // Drop `Box<RefCell<WindowState>>` ONLY when no borrow is active, releasing
+            // DirectComposition / D3D11 resources cleanly while the HWND is still tearing down.
+            if can_drop {
+                let boxed = unsafe { Box::from_raw(state_ptr) };
+                drop(boxed);
+            }
+            if let Some(rt) = runtime_to_close {
                 rt.close();
             }
-            drop(boxed);
 
             let remaining = ACTIVE_WINDOWS.with(|list| {
                 let mut v = list.borrow_mut();
@@ -1844,42 +2732,59 @@ unsafe extern "system" fn prompt_dialog_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PromptDialogState };
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PromptDialogState> };
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let state = unsafe { &mut *ptr };
-    match msg {
+    let handled = match msg {
         WM_COMMAND => {
             let ctrl_id = (wparam.0 & 0xFFFF) as i32;
             if ctrl_id == IDOK.0 {
-                let len = unsafe { GetWindowTextLengthW(state.edit_hwnd) };
-                if len > 0 {
-                    let mut buf = vec![0u16; (len as usize) + 1];
-                    let copied = unsafe { GetWindowTextW(state.edit_hwnd, &mut buf) };
-                    if copied > 0 {
-                        state.result = String::from_utf16_lossy(&buf[..copied as usize]);
+                let edit_hwnd = unsafe { (*ptr).try_borrow().ok().map(|s| s.edit_hwnd) };
+                if let Some(edit_hwnd) = edit_hwnd {
+                    let len = unsafe { GetWindowTextLengthW(edit_hwnd) };
+                    let text = if len > 0 {
+                        let mut buf = vec![0u16; (len as usize) + 1];
+                        let copied = unsafe { GetWindowTextW(edit_hwnd, &mut buf) };
+                        if copied > 0 {
+                            String::from_utf16_lossy(&buf[..copied as usize])
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    };
+                    if let Ok(mut state) = unsafe { (*ptr).try_borrow_mut() } {
+                        state.result = text;
+                        state.accepted = true;
+                        state.done = true;
                     }
-                } else {
-                    state.result.clear();
                 }
-                state.accepted = true;
-                state.done = true;
-                LRESULT(0)
+                true
             } else if ctrl_id == IDCANCEL.0 {
-                state.accepted = false;
-                state.done = true;
-                LRESULT(0)
+                if let Ok(mut state) = unsafe { (*ptr).try_borrow_mut() } {
+                    state.accepted = false;
+                    state.done = true;
+                }
+                true
             } else {
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                false
             }
         }
         WM_CLOSE => {
-            state.accepted = false;
-            state.done = true;
-            LRESULT(0)
+            if let Ok(mut state) = unsafe { (*ptr).try_borrow_mut() } {
+                state.accepted = false;
+                state.done = true;
+            }
+            true
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        _ => false,
+    };
+
+    if handled {
+        LRESULT(0)
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 }
 
@@ -2027,12 +2932,12 @@ fn prompt_text_input(
         set_font(cancel_btn);
     }
 
-    let state_ptr = Box::into_raw(Box::new(PromptDialogState {
+    let state_ptr = Box::into_raw(Box::new(RefCell::new(PromptDialogState {
         edit_hwnd,
         accepted: false,
         done: false,
         result: String::new(),
-    }));
+    })));
     unsafe {
         SetWindowLongPtrW(dlg, GWLP_USERDATA, state_ptr as isize);
         let _ = EnableWindow(owner, false);
@@ -2048,7 +2953,7 @@ fn prompt_text_input(
 
     let mut msg = MSG::default();
     loop {
-        if unsafe { (*state_ptr).done } {
+        if unsafe { (*state_ptr).borrow().done } {
             break;
         }
         let rc = unsafe { GetMessageW(&mut msg, None, 0, 0) };
@@ -2074,7 +2979,7 @@ fn prompt_text_input(
         let _ = DestroyWindow(dlg);
         let _ = SetForegroundWindow(owner);
     }
-    let prompt_state = unsafe { Box::from_raw(state_ptr) };
+    let prompt_state = unsafe { Box::from_raw(state_ptr) }.into_inner();
 
     if prompt_state.accepted {
         let trimmed = prompt_state.result.trim();

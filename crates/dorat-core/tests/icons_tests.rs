@@ -1,0 +1,63 @@
+use std::collections::HashSet;
+
+use dorat_core::icons::{
+    DEFAULT_WORKSPACE_ICON_ID, WORKSPACE_ICON_COUNT, WORKSPACE_ICONS, is_valid_workspace_icon,
+    normalize_workspace_icon_id, resolve_workspace_icon, workspace_icon_index,
+};
+
+#[test]
+fn test_workspace_icons_registry_integrity_and_fallbacks() {
+    assert_eq!(WORKSPACE_ICON_COUNT, 64);
+    assert_eq!(WORKSPACE_ICONS.len(), WORKSPACE_ICON_COUNT);
+    assert_eq!(DEFAULT_WORKSPACE_ICON_ID, "terminal");
+    assert_eq!(WORKSPACE_ICONS[0].id, DEFAULT_WORKSPACE_ICON_ID);
+    assert_eq!(WORKSPACE_ICONS[63].id, "compass");
+
+    let mut seen_ids = HashSet::with_capacity(WORKSPACE_ICON_COUNT);
+    for (pos, icon) in WORKSPACE_ICONS.iter().enumerate() {
+        assert_eq!(icon.index as usize, pos, "icon index must match array position");
+        assert!(!icon.id.is_empty(), "icon id must be non-empty");
+        assert!(!icon.label.is_empty(), "icon label must be non-empty");
+        assert!(!icon.category.is_empty(), "icon category must be non-empty");
+        assert!(
+            seen_ids.insert(icon.id),
+            "duplicate workspace icon id: {}",
+            icon.id
+        );
+
+        assert!(is_valid_workspace_icon(icon.id));
+        assert_eq!(resolve_workspace_icon(icon.id), icon);
+        assert_eq!(normalize_workspace_icon_id(icon.id), icon.id);
+        assert_eq!(workspace_icon_index(icon.id), icon.index);
+    }
+    assert_eq!(seen_ids.len(), 64);
+
+    // Spot-check category boundaries.
+    assert_eq!(resolve_workspace_icon("terminal").category, "Coding");
+    assert_eq!(resolve_workspace_icon("server").index, 8);
+    assert_eq!(resolve_workspace_icon("server").category, "Infra");
+    assert_eq!(resolve_workspace_icon("robot").index, 16);
+    assert_eq!(resolve_workspace_icon("robot").category, "AI & Data");
+    assert_eq!(resolve_workspace_icon("folder").index, 24);
+    assert_eq!(resolve_workspace_icon("folder").category, "Docs");
+    assert_eq!(resolve_workspace_icon("palette").index, 32);
+    assert_eq!(resolve_workspace_icon("palette").category, "Creative");
+    assert_eq!(resolve_workspace_icon("chat").index, 40);
+    assert_eq!(resolve_workspace_icon("chat").category, "Comms");
+    assert_eq!(resolve_workspace_icon("briefcase").index, 48);
+    assert_eq!(resolve_workspace_icon("briefcase").category, "Business");
+    assert_eq!(resolve_workspace_icon("home").index, 56);
+    assert_eq!(resolve_workspace_icon("home").category, "Focus");
+
+    // Empty, whitespace, and unknown IDs fall back to index 0 ("terminal").
+    for invalid in ["", "   ", "unknown", "Terminal", "note", "00-terminal"] {
+        assert!(!is_valid_workspace_icon(invalid));
+        assert_eq!(resolve_workspace_icon(invalid), &WORKSPACE_ICONS[0]);
+        assert_eq!(normalize_workspace_icon_id(invalid), "terminal");
+        assert_eq!(workspace_icon_index(invalid), 0);
+    }
+
+    // Trimmed valid slug still resolves cleanly via resolve/normalize helpers.
+    assert_eq!(normalize_workspace_icon_id("  git-branch  "), "git-branch");
+    assert_eq!(workspace_icon_index("  git-branch  "), 2);
+}

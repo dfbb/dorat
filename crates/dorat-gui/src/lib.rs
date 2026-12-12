@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use thiserror::Error;
 
+pub mod icons_atlas;
 pub mod win_chrome;
 
 #[cfg(target_os = "macos")]

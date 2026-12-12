@@ -143,6 +143,12 @@ impl RenderState {
         })
     }
 
+    /// Marks all render-state dirty flags (global + per-row) as consumed so
+    /// subsequent idle `update()` calls report `RenderDirty::Clean`.
+    pub fn clean(&mut self) -> Result<(), VtError> {
+        VtError::check(unsafe { sys::ghostty_render_state_clean(self.state) })
+    }
+
     pub fn update(&mut self, term: &Terminal) -> Result<RenderFrame, VtError> {
         VtError::check(unsafe { sys::ghostty_render_state_update(self.state, term.raw) })?;
 
@@ -389,7 +395,7 @@ impl RenderState {
             _ => CursorStyle::Block,
         };
 
-        Ok(RenderFrame {
+        let frame = RenderFrame {
             cols,
             rows,
             dirty,
@@ -407,7 +413,9 @@ impl RenderState {
             default_bg,
             cursor_color,
             rows_data,
-        })
+        };
+        self.clean()?;
+        Ok(frame)
     }
 
     fn read_cell_grapheme(&mut self) -> SmallVec<[char; 4]> {

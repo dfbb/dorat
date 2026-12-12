@@ -1,8 +1,9 @@
 use std::sync::{Arc, Mutex};
 
 use dorat_vt::{
-    KeyAction, KeyEncoder, KeyInput, Mods, RenderState, Rgb, SnapshotError, SnapshotRestore,
-    Terminal, TerminalConfig, TerminalEvent, ThemeColors, default_palette_256, vt_build_id,
+    KeyAction, KeyEncoder, KeyInput, Mods, RenderDirty, RenderState, Rgb, SnapshotError,
+    SnapshotRestore, Terminal, TerminalConfig, TerminalEvent, ThemeColors, default_palette_256,
+    vt_build_id,
 };
 
 #[test]
@@ -221,4 +222,53 @@ fn test_render_state_graphemes_and_default_theme_preserves_dynamic_osc() {
     let grapheme_str: String = first_cell.grapheme.iter().collect();
     assert_eq!(grapheme_str, "\u{1f468}\u{200d}\u{1f4bb}");
     assert_eq!(first_cell.cell_span, 2);
+}
+
+#[test]
+fn test_render_state_cleans_dirty_between_idle_updates() {
+    let mut term = Terminal::new(TerminalConfig::default(), None).expect("term");
+    let mut rs = RenderState::new().expect("render state");
+
+    // Initial update captures full screen and cleans render state afterwards.
+    let first = rs.update(&term).expect("first update");
+    assert_eq!(first.dirty, RenderDirty::Full);
+
+    // Second update with no new writes must report Clean and no dirty rows.
+    let idle = rs.update(&term).expect("idle update");
+    assert_eq!(idle.dirty, RenderDirty::Clean);
+    assert!(
+        idle.rows_data.iter().all(|row| !row.dirty),
+        "idle update must have all rows clean"
+    );
+
+    // Writing to the terminal must report Partial/Full with the modified row dirty.
+    term.vt_write(b"hello dirty row");
+    let after_write = rs.update(&term).expect("update after write");
+    assert!(
+        matches!(after_write.dirty, RenderDirty::Partial | RenderDirty::Full),
+        "expected Partial or Full after write, got {:?}",
+        after_write.dirty
+    );
+    assert!(after_write.rows_data[0].dirty);
+
+    // Subsequent idle update returns to Clean again, and explicit clean() is idempotent.
+    let idle_again = rs.update(&term).expect("second idle update");
+    assert_eq!(idle_again.dirty, RenderDirty::Clean);
+    assert!(idle_again.rows_data.iter().all(|row| !row.dirty));
+    rs.clean().expect("explicit idempotent clean");
+}
+
+#[test]
+fn test_synchronized_output_mode_2026() {
+    let mut term = Terminal::new(TerminalConfig::default(), None).expect("term");
+    assert!(!term.is_synchronized_output_enabled());
+
+    term.vt_write(b"\x1b[?2026h");
+    assert!(term.is_synchronized_output_enabled());
+
+    term.vt_write(b"buffered frame");
+    assert!(term.is_synchronized_output_enabled());
+
+    term.vt_write(b"\x1b[?2026l");
+    assert!(!term.is_synchronized_output_enabled());
 }

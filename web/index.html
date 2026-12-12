@@ -11,6 +11,7 @@
     <meta name="color-scheme" content="dark light" />
     <meta id="theme-color-meta" name="theme-color" content="#0d1117" />
     <title>dorat</title>
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="stylesheet" href="./vendor/xterm.css" />
     <link rel="stylesheet" href="./style.css" />
 </head>
@@ -18,7 +19,7 @@
     <main id="login-view" class="login-view" hidden>
         <section class="login-card" aria-label="dorat remote login">
             <div class="login-brand">
-                <span class="brand-mark" aria-hidden="true">◈</span>
+                <img src="./favicon.svg" class="brand-icon" alt="dorat" width="36" height="36" />
                 <h1 class="login-title">dorat</h1>
             </div>
             <p class="login-subtitle">Enter your remote password to attach to host sessions.</p>
@@ -41,15 +42,16 @@
     <div id="app-view" class="app-view" hidden>
         <header id="topbar" class="topbar">
             <div class="topbar-ws">
-                <span id="ws-color-dot" class="ws-color-dot" aria-hidden="true"></span>
-                <select id="ws-select" class="ws-select" aria-label="Workspace"></select>
                 <button
-                    id="new-ws-btn"
-                    class="btn btn-icon"
+                    id="ws-picker-btn"
+                    class="btn ws-picker-btn"
                     type="button"
-                    title="New Workspace"
-                    aria-label="New Workspace"
-                >◈+</button>
+                    title="Workspaces"
+                    aria-label="Workspaces"
+                    aria-haspopup="dialog"
+                    aria-expanded="false"
+                    aria-controls="ws-popover"
+                ></button>
             </div>
 
             <div id="tab-strip" class="tab-strip" role="tablist" aria-label="Tabs">
@@ -128,6 +130,25 @@
         </section>
 
         <footer id="keypad-container" class="keypad-container"></footer>
+
+        <div
+            id="ws-popover"
+            class="ws-popover"
+            role="dialog"
+            aria-label="Workspaces"
+            hidden
+        >
+            <div class="ws-popover-header">
+                <span class="ws-popover-title">Workspaces</span>
+                <span class="ws-popover-hint">Click icon to customize</span>
+            </div>
+            <div id="ws-popover-list" class="ws-popover-list"></div>
+            <div class="ws-popover-footer">
+                <button id="ws-popover-new-btn" class="btn btn-primary ws-popover-new-btn" type="button">
+                    + New Workspace
+                </button>
+            </div>
+        </div>
     </div>
 
     <div
@@ -148,6 +169,31 @@
                 maxlength="64"
                 placeholder="Workspace name (optional)"
             />
+            <div class="modal-icon-section">
+                <div class="modal-icon-row">
+                    <button
+                        id="workspace-modal-icon-btn"
+                        class="btn modal-icon-trigger"
+                        type="button"
+                        aria-expanded="false"
+                        aria-controls="workspace-modal-icon-grid"
+                    >
+                        <span id="workspace-modal-icon-preview" class="modal-icon-preview"></span>
+                        <span id="workspace-modal-icon-label" class="modal-icon-label">Terminal</span>
+                        <span class="modal-icon-chevron" aria-hidden="true">▾</span>
+                    </button>
+                    <span class="modal-icon-hint">Icon (optional)</span>
+                </div>
+                <div id="workspace-modal-icon-grid" class="ws-icon-picker-panel" hidden>
+                    <div id="workspace-modal-icon-caption" class="ws-icon-picker-caption">Terminal · Coding</div>
+                    <div
+                        id="workspace-modal-icon-cells"
+                        class="ws-icon-grid"
+                        role="grid"
+                        aria-label="Choose workspace icon"
+                    ></div>
+                </div>
+            </div>
             <div class="modal-actions">
                 <button id="workspace-cancel-btn" class="btn" type="button">Cancel</button>
                 <button id="workspace-create-btn" class="btn btn-primary" type="submit">Create</button>

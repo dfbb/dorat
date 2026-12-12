@@ -8,6 +8,7 @@ license.workspace = true
 dorat-core.workspace = true
 dorat-vt.workspace = true
 dorat-client.workspace = true
+flate2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 smallvec.workspace = true

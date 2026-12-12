@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="i29_body" x1="12%" y1="5%" x2="88%" y2="95%">
+      <stop offset="0%" stop-color="#F5F2EA"/>
+      <stop offset="55%" stop-color="#E4DFD3"/>
+      <stop offset="100%" stop-color="#C6BFB0"/>
+    </linearGradient>
+    <linearGradient id="i29_drawer" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFDF9"/>
+      <stop offset="50%" stop-color="#EFECE3"/>
+      <stop offset="100%" stop-color="#D5CFC0"/>
+    </linearGradient>
+    <linearGradient id="i29_pull" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#E4DFD3"/>
+      <stop offset="50%" stop-color="#9CA3AF"/>
+      <stop offset="100%" stop-color="#64748B"/>
+    </linearGradient>
+  </defs>
+  <!-- Grounding shadow -->
+  <ellipse cx="16" cy="28.4" rx="10.2" ry="1.0" fill="#1E2430" opacity="0.16"/>
+  <!-- Cabinet Feet -->
+  <rect x="7.4" y="26.2" width="3.0" height="2.0" rx="0.6" fill="#2B3445" stroke="#1E2430" stroke-width="1.3"/>
+  <rect x="21.6" y="26.2" width="3.0" height="2.0" rx="0.6" fill="#2B3445" stroke="#1E2430" stroke-width="1.3"/>
+  <!-- Classic Beige-Platinum Cabinet Shell -->
+  <rect x="5.4" y="4.2" width="21.2" height="22.8" rx="2.2" fill="url(#i29_body)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <!-- Top-left platinum highlight bevel -->
+  <path d="M 7.4 5.6 H 24.6 M 6.8 6.4 V 25.0" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.8"/>
+  <!-- Top Filing Drawer -->
+  <rect x="7.8" y="6.8" width="16.4" height="8.4" rx="1.2" fill="url(#i29_drawer)" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round"/>
+  <!-- Top Index Card Label -->
+  <rect x="12.2" y="8.4" width="7.6" height="2.7" rx="0.5" fill="#FFFFFF" stroke="#2B3445" stroke-width="1.0"/>
+  <line x1="13.8" y1="9.75" x2="18.2" y2="9.75" stroke="#3B82F6" stroke-width="1.0" stroke-linecap="round"/>
+  <!-- Top Steel Handle Pull -->
+  <rect x="12.6" y="12.3" width="6.8" height="1.8" rx="0.9" fill="url(#i29_pull)" stroke="#1E2430" stroke-width="1.1"/>
+  <!-- Bottom Filing Drawer -->
+  <rect x="7.8" y="16.8" width="16.4" height="8.4" rx="1.2" fill="url(#i29_drawer)" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round"/>
+  <!-- Bottom Index Card Label -->
+  <rect x="12.2" y="18.4" width="7.6" height="2.7" rx="0.5" fill="#FFFFFF" stroke="#2B3445" stroke-width="1.0"/>
+  <line x1="13.8" y1="19.75" x2="18.2" y2="19.75" stroke="#3B82F6" stroke-width="1.0" stroke-linecap="round"/>
+  <!-- Bottom Steel Handle Pull -->
+  <rect x="12.6" y="22.3" width="6.8" height="1.8" rx="0.9" fill="url(#i29_pull)" stroke="#1E2430" stroke-width="1.1"/>
+</svg>

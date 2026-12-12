@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="i44_cream" x1="0.2" y1="0.1" x2="0.8" y2="0.95">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="45%" stop-color="#F5F2EA"/>
+      <stop offset="100%" stop-color="#C6BFB0"/>
+    </linearGradient>
+    <linearGradient id="i44_coral" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#FB7185"/>
+      <stop offset="50%" stop-color="#EF4444"/>
+      <stop offset="100%" stop-color="#DC2626"/>
+    </linearGradient>
+    <linearGradient id="i44_handle" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="55%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#1E2430"/>
+    </linearGradient>
+    <linearGradient id="i44_mouth" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#991B1B"/>
+      <stop offset="100%" stop-color="#1E2430"/>
+    </linearGradient>
+    <clipPath id="i44_horn_clip">
+      <path d="M 7.4 13.0 L 19.0 6.2 L 21.4 21.8 L 8.4 18.8 Z"/>
+    </clipPath>
+  </defs>
+  <path fill="url(#i44_handle)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" d="M 8.0 17.6 L 11.7 18.4 L 13.3 25.0 C 13.5 25.9 12.9 26.8 12.0 27.0 L 10.4 27.2 C 9.5 27.3 8.7 26.7 8.5 25.8 L 7.0 18.5 Z"/>
+  <line x1="8.7" y1="19.6" x2="9.9" y2="25.2" stroke="#94A3B8" stroke-width="0.95" stroke-linecap="round" opacity="0.55"/>
+  <path fill="url(#i44_coral)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" d="M 5.4 13.4 L 7.6 13.0 L 8.6 18.8 L 6.4 19.2 C 5.1 19.4 4.2 18.4 4.1 17.1 L 4.0 15.6 C 3.9 14.5 4.5 13.6 5.4 13.4 Z"/>
+  <g clip-path="url(#i44_horn_clip)">
+    <rect x="6" y="5" width="17" height="18" fill="url(#i44_cream)"/>
+    <polygon points="15.2,7.6 19.5,5.5 22.0,22.4 17.3,21.2" fill="url(#i44_coral)"/>
+    <line x1="15.2" y1="7.6" x2="17.3" y2="21.2" stroke="#1E2430" stroke-width="1.2"/>
+    <line x1="8.8" y1="13.4" x2="17.6" y2="8.4" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" opacity="0.72"/>
+  </g>
+  <path fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" d="M 7.4 13.0 L 19.0 6.2 L 21.4 21.8 L 8.4 18.8 Z"/>
+  <ellipse cx="20.2" cy="14.0" rx="1.95" ry="7.9" transform="rotate(-9 20.2 14.0)" fill="url(#i44_mouth)" stroke="#1E2430" stroke-width="1.5"/>
+  <g fill="none" stroke-linecap="round">
+    <path d="M 23.6 10.6 A 4.8 4.8 0 0 1 24.4 16.8" stroke="#1E2430" stroke-width="3.2"/>
+    <path d="M 23.6 10.6 A 4.8 4.8 0 0 1 24.4 16.8" stroke="#FACC15" stroke-width="1.6"/>
+    <path d="M 25.8 8.3 A 7.8 7.8 0 0 1 27.0 18.6" stroke="#1E2430" stroke-width="3.2"/>
+    <path d="M 25.8 8.3 A 7.8 7.8 0 0 1 27.0 18.6" stroke="#FACC15" stroke-width="1.6"/>
+  </g>
+</svg>

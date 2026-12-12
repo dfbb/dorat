@@ -991,6 +991,15 @@ fn is_default_emoji_presentation(cp: u32) -> bool {
     )
 }
 
+/// Snapshot of `AtlasPacker` cursor state used to roll back a region allocation if Direct2D
+/// color-glyph rasterization fails and falls back to ClearType.
+#[derive(Clone, Copy)]
+struct PackerCheckpoint {
+    cursor_x: u32,
+    cursor_y: u32,
+    shelf_h: u32,
+}
+
 /// Simple shelf packer for the RGBA8 glyph atlas with dynamic doubling growth.
 struct AtlasPacker {
     size: u32,
@@ -1007,6 +1016,34 @@ impl AtlasPacker {
             cursor_y: ATLAS_PADDING,
             shelf_h: 0,
         }
+    }
+
+    fn checkpoint(&self) -> PackerCheckpoint {
+        PackerCheckpoint {
+            cursor_x: self.cursor_x,
+            cursor_y: self.cursor_y,
+            shelf_h: self.shelf_h,
+        }
+    }
+
+    fn restore(&mut self, cp: PackerCheckpoint) {
+        self.cursor_x = cp.cursor_x;
+        self.cursor_y = cp.cursor_y;
+        self.shelf_h = cp.shelf_h;
+    }
+
+    fn can_alloc(&self, w: u32, h: u32) -> bool {
+        if w == 0 || h == 0 || w + ATLAS_PADDING * 2 > self.size || h + ATLAS_PADDING * 2 > self.size
+        {
+            return false;
+        }
+        let mut cx = self.cursor_x;
+        let mut cy = self.cursor_y;
+        if cx + w + ATLAS_PADDING > self.size {
+            cx = ATLAS_PADDING;
+            cy = cy.saturating_add(self.shelf_h).saturating_add(ATLAS_PADDING);
+        }
+        cx + w + ATLAS_PADDING <= self.size && cy + h + ATLAS_PADDING <= self.size
     }
 
     fn alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
@@ -1107,19 +1144,38 @@ impl GlyphAtlas {
         &self.gpu.srv
     }
 
-    pub fn clear(&mut self, font: &DWriteFontContext) {
-        self.cache.clear();
-        self.packer.reset();
-        self.generation = self.generation.wrapping_add(1);
-        if let Ok(gpu) = create_atlas_gpu(
+    pub fn clear(&mut self, font: &DWriteFontContext) -> Result<(), GuiError> {
+        let gpu = create_atlas_gpu(
             &self.device,
             self.packer.size,
             self.d2d_factory.as_ref(),
             font.rendering_params(),
             font.metrics().dpi_scale,
-        ) {
-            self.gpu = gpu;
+        )?;
+        self.gpu = gpu;
+        self.cache.clear();
+        self.packer.reset();
+        self.generation = self.generation.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Read-only lookup of an already-rasterized glyph entry (never invokes Direct2D or mutates
+    /// GPU resources, so it is safe to call while D3D11 render targets are bound).
+    pub fn get_cached(
+        &self,
+        grapheme: &[char],
+        bold: bool,
+        italic: bool,
+    ) -> Option<AtlasEntry> {
+        if grapheme.is_empty() {
+            return None;
         }
+        let key = AtlasCacheKey {
+            grapheme: SmallVec::from_slice(grapheme),
+            bold,
+            italic,
+        };
+        self.cache.get(&key).copied()
     }
 
     pub fn get_or_rasterize(
@@ -1152,9 +1208,9 @@ impl GlyphAtlas {
         Some(entry)
     }
 
-    fn allocate_region(&mut self, w: u32, h: u32, font: &DWriteFontContext) -> Option<(u32, u32)> {
-        if let Some(pos) = self.packer.alloc(w, h) {
-            return Some(pos);
+    fn prepare_allocation_space(&mut self, w: u32, h: u32, font: &DWriteFontContext) -> bool {
+        if self.packer.can_alloc(w, h) {
+            return true;
         }
 
         // Grow texture up to MAX_ATLAS_SIZE (1024 -> 2048 -> 4096), preserving existing glyphs.
@@ -1164,14 +1220,24 @@ impl GlyphAtlas {
             if !self.grow_texture(old_size, new_size, font) {
                 break;
             }
-            if let Some(pos) = self.packer.alloc(w, h) {
-                return Some(pos);
+            if self.packer.can_alloc(w, h) {
+                return true;
             }
         }
 
         // Atlas reached 4096×4096 and filled up: bump generation and allocate a fresh texture so
         // callers rebuild the current frame's glyph UV instances cleanly.
-        self.clear(font);
+        if let Err(err) = self.clear(font) {
+            tracing::warn!(error = %err, "failed to recreate full D3D11 glyph atlas");
+            return false;
+        }
+        self.packer.can_alloc(w, h)
+    }
+
+    fn allocate_region(&mut self, w: u32, h: u32, font: &DWriteFontContext) -> Option<(u32, u32)> {
+        if !self.prepare_allocation_space(w, h, font) {
+            return None;
+        }
         self.packer.alloc(w, h)
     }
 
@@ -1458,9 +1524,35 @@ impl GlyphAtlas {
             return None;
         }
 
-        let (ax, ay) = self.allocate_region(w, h, font)?;
+        // Acquire the second color-glyph enumerator BEFORE touching the atlas so any failure
+        // falls back to ClearType without wasting an atlas slot or triggering atlas growth.
+        let draw_enum = unsafe {
+            factory4
+                .TranslateColorGlyphRun(
+                    d2d_vec2(0.0, 0.0),
+                    &run.raw,
+                    None,
+                    all_formats,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                    None,
+                    0,
+                )
+                .ok()?
+        };
 
-        // Re-borrow D2D objects after `allocate_region` (which may have grown/recreated the texture).
+        if !self.prepare_allocation_space(w, h, font) {
+            return None;
+        }
+
+        // Verify D2D objects are still available after any texture grow/recreate BEFORE consuming
+        // space in the shelf packer.
+        if self.gpu.d2d_rt.is_none() || self.gpu.d2d_brush.is_none() {
+            return None;
+        }
+
+        let checkpoint = self.packer.checkpoint();
+        let (ax, ay) = self.packer.alloc(w, h)?;
+
         let rt = self.gpu.d2d_rt.as_ref()?;
         let brush = self.gpu.d2d_brush.as_ref()?;
         let dc4 = self.gpu.d2d_dc4.as_ref();
@@ -1480,71 +1572,69 @@ impl GlyphAtlas {
 
         let base_x = ax as f32 - left as f32;
         let base_y = ay as f32 - top as f32;
+        let mut drew_any = false;
 
-        unsafe {
+        let end_res = unsafe {
             rt.BeginDraw();
             rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
             rt.Clear(Some(&transparent));
 
-            if let Ok(enum1) = factory4.TranslateColorGlyphRun(
-                d2d_vec2(0.0, 0.0),
-                &run.raw,
-                None,
-                all_formats,
-                DWRITE_MEASURING_MODE_NATURAL,
-                None,
-                0,
-            ) {
-                let bitmap_mask = DWRITE_GLYPH_IMAGE_FORMATS_PNG
-                    | DWRITE_GLYPH_IMAGE_FORMATS_JPEG
-                    | DWRITE_GLYPH_IMAGE_FORMATS_TIFF
-                    | DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8;
+            let bitmap_mask = DWRITE_GLYPH_IMAGE_FORMATS_PNG
+                | DWRITE_GLYPH_IMAGE_FORMATS_JPEG
+                | DWRITE_GLYPH_IMAGE_FORMATS_TIFF
+                | DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8;
 
-                while enum1.MoveNext().map(|b| b.as_bool()).unwrap_or(false) {
-                    let Ok(cr_ptr) = enum1.GetCurrentRun() else {
-                        continue;
-                    };
-                    if cr_ptr.is_null() {
-                        continue;
-                    }
-                    let cr = &*cr_ptr;
-                    let base = &cr.Base;
-                    let layer_origin =
-                        d2d_vec2(base_x + base.baselineOriginX, base_y + base.baselineOriginY);
+            while draw_enum.MoveNext().map(|b| b.as_bool()).unwrap_or(false) {
+                let Ok(cr_ptr) = draw_enum.GetCurrentRun() else {
+                    continue;
+                };
+                if cr_ptr.is_null() {
+                    continue;
+                }
+                let cr = &*cr_ptr;
+                let base = &cr.Base;
+                let layer_origin =
+                    d2d_vec2(base_x + base.baselineOriginX, base_y + base.baselineOriginY);
 
-                    let is_bitmap = (cr.glyphImageFormat.0 & bitmap_mask.0) != 0;
-                    if is_bitmap && let Some(dc4) = dc4 {
-                        dc4.DrawColorBitmapGlyphRun(
-                            cr.glyphImageFormat,
-                            layer_origin,
-                            &base.glyphRun,
-                            cr.measuringMode,
-                            D2D1_COLOR_BITMAP_GLYPH_SNAP_OPTION_DEFAULT,
-                        );
+                let is_bitmap = (cr.glyphImageFormat.0 & bitmap_mask.0) != 0;
+                if is_bitmap && let Some(dc4) = dc4 {
+                    dc4.DrawColorBitmapGlyphRun(
+                        cr.glyphImageFormat,
+                        layer_origin,
+                        &base.glyphRun,
+                        cr.measuringMode,
+                        D2D1_COLOR_BITMAP_GLYPH_SNAP_OPTION_DEFAULT,
+                    );
+                    drew_any = true;
+                } else if !is_bitmap {
+                    let color = if base.paletteIndex == DWRITE_NO_PALETTE_INDEX {
+                        D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 1.0,
+                        }
                     } else {
-                        let color = if base.paletteIndex == DWRITE_NO_PALETTE_INDEX {
-                            D2D1_COLOR_F {
-                                r: 1.0,
-                                g: 1.0,
-                                b: 1.0,
-                                a: 1.0,
-                            }
-                        } else {
-                            D2D1_COLOR_F {
-                                r: base.runColor.r,
-                                g: base.runColor.g,
-                                b: base.runColor.b,
-                                a: base.runColor.a,
-                            }
-                        };
-                        brush.SetColor(&color);
-                        rt.DrawGlyphRun(layer_origin, &base.glyphRun, brush, cr.measuringMode);
-                    }
+                        D2D1_COLOR_F {
+                            r: base.runColor.r,
+                            g: base.runColor.g,
+                            b: base.runColor.b,
+                            a: base.runColor.a,
+                        }
+                    };
+                    brush.SetColor(&color);
+                    rt.DrawGlyphRun(layer_origin, &base.glyphRun, brush, cr.measuringMode);
+                    drew_any = true;
                 }
             }
 
             rt.PopAxisAlignedClip();
-            rt.EndDraw(None, None).ok()?;
+            rt.EndDraw(None, None)
+        };
+
+        if end_res.is_err() || !drew_any {
+            self.packer.restore(checkpoint);
+            return None;
         }
 
         Some(AtlasEntry {

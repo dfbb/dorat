@@ -560,6 +560,7 @@ test("createTerminalPane resizes on initial attach, skips resize on auto-reconne
         stageEl,
         mountEl,
         wsClient: wsStub,
+        allowScale: true,
         TerminalImpl: StubTerminal,
         FitAddonImpl: class { activate() {} dispose() {} },
     });
@@ -574,7 +575,7 @@ test("createTerminalPane resizes on initial attach, skips resize on auto-reconne
     assert.equal(calls.resize[0].rows, 71);
     assert.equal(calls.resize[0].reason, "web_initial_attach");
 
-    // 2. Receive FormatterSync & PtyOutput (server has desktop size 160x45)
+    // 2. Receive FormatterSync & contiguous PtyOutput (server has desktop size 160x45)
     pane.handleWireFrame({
         kind: "formatter_sync",
         tab_id: "tab-1",
@@ -587,16 +588,16 @@ test("createTerminalPane resizes on initial attach, skips resize on auto-reconne
     pane.handleWireFrame({
         kind: "pty_output",
         tab_id: "tab-1",
-        seq: 105,
+        seq: 101,
         data: new TextEncoder().encode(" live"),
     });
     assert.deepEqual(pane.getAuthoritativeSize(), { cols: 160, rows: 45 });
     assert.match(mountEl.style.transform, /scale\(/);
 
-    // 3. Auto-reconnect -> sends AttachTab with lastSeq=105 and MUST NOT send ResizeTab!
+    // 3. Auto-reconnect -> sends AttachTab with lastSeq=101 and MUST NOT send ResizeTab!
     pane.attachTab("tab-1", { isReconnect: true, authoritativeSize: { cols: 160, rows: 45 } });
     assert.equal(calls.attach.length, 2);
-    assert.deepEqual(calls.attach[1], { tabId: "tab-1", lastSeq: 105, preferSnapshot: false });
+    assert.deepEqual(calls.attach[1], { tabId: "tab-1", lastSeq: 101, preferSnapshot: false });
     assert.equal(calls.resize.length, 1, "auto-reconnect must NOT send ResizeTab");
 
     // 4. Explicit manual Fit button -> sends ResizeTab(reason:"manual_fit")
@@ -820,15 +821,17 @@ test("createTerminalPane.handleTabResized does not advance lastSeqByTab or drop 
         data: new TextEncoder().encode("init"),
     });
 
-    // Control-plane TabResized arrives at seq=103 before reconnect AttachTab
+    // Control-plane TabResized arrives at seq=103 before reconnect AttachTab:
+    // MUST NOT advance lastSeqByTab and MUST NOT resize attached terminal out-of-band!
     pane.handleTabResized({ tab_id: "tab-1", cols: 120, rows: 40, seq: 103 });
-    assert.deepEqual(pane.getAuthoritativeSize(), { cols: 120, rows: 40 });
+    assert.deepEqual(pane.getAuthoritativeSize(), { cols: 80, rows: 25 });
 
     // Reconnect AttachTab MUST still carry lastSeq=100 (NOT 103!)
     pane.attachTab("tab-1", { isReconnect: true, authoritativeSize: { cols: 120, rows: 40 } });
     assert.equal(calls.attach[1].lastSeq, 100);
+    assert.deepEqual(pane.getAuthoritativeSize(), { cols: 80, rows: 25 });
 
-    // Subsequent PtyOutput 101..102 must NOT be dropped!
+    // Subsequent PtyOutput 101..102 must NOT be dropped, and ordered PtyResizeEvent 103 resizes afterwards!
     pane.handleWireFrame({
         kind: "pty_output",
         tab_id: "tab-1",
@@ -841,16 +844,32 @@ test("createTerminalPane.handleTabResized does not advance lastSeqByTab or drop 
         seq: 102,
         data: new TextEncoder().encode("BBB"),
     });
+    pane.handleWireFrame({
+        kind: "pty_resize",
+        tab_id: "tab-1",
+        seq: 103,
+        cols: 120,
+        rows: 40,
+        cell_w_px: 8,
+        cell_h_px: 16,
+    });
     assert.deepEqual(calls.written, ["init", "AAA", "BBB"]);
+    assert.deepEqual(pane.getAuthoritativeSize(), { cols: 120, rows: 40 });
 
     pane.dispose();
 });
 
-test("web/index.html is 100% offline with zero external CDN URLs", () => {
+test("web/index.html is 100% offline with zero external CDN URLs, favicon, and icon-only workspace picker", () => {
     const dir = path.dirname(fileURLToPath(import.meta.url));
     const html = fs.readFileSync(path.join(dir, "..", "index.html"), "utf8");
     assert.doesNotMatch(html, /https?:\/\//i, "index.html must not reference external CDN URLs");
     assert.match(html, /href="\.\/vendor\/xterm\.css"/);
     assert.match(html, /href="\.\/style\.css"/);
     assert.match(html, /src="\.\/js\/app\.js"/);
+    assert.match(html, /rel="icon"[^>]*href="\.\/favicon\.svg"/);
+    assert.match(html, /src="\.\/favicon\.svg"[^>]*class="brand-icon"/);
+    assert.match(html, /id="ws-picker-btn"/);
+    assert.match(html, /id="ws-popover"/);
+    assert.doesNotMatch(html, /id="ws-select"/);
+    assert.doesNotMatch(html, /id="ws-color-dot"/);
 });

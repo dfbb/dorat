@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="i28_board" x1="10%" y1="5%" x2="90%" y2="95%">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="55%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#B45309"/>
+    </linearGradient>
+    <linearGradient id="i28_paper" x1="10%" y1="5%" x2="90%" y2="95%">
+      <stop offset="0%" stop-color="#FFFDF8"/>
+      <stop offset="65%" stop-color="#F5F2EA"/>
+      <stop offset="100%" stop-color="#E4DFD3"/>
+    </linearGradient>
+    <linearGradient id="i28_clip" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="48%" stop-color="#E4DFD3"/>
+      <stop offset="100%" stop-color="#9CA3AF"/>
+    </linearGradient>
+  </defs>
+  <!-- Subtle grounding shadow -->
+  <rect x="5.8" y="7.4" width="21.8" height="21.4" rx="2.6" fill="#1E2430" opacity="0.15"/>
+  <!-- Warm Wood/Amber Clipboard Backing -->
+  <rect x="5.0" y="6.4" width="22.0" height="21.6" rx="2.6" fill="url(#i28_board)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <path d="M 7.2 7.8 H 10.8 M 6.4 8.6 V 25.8" stroke="#FDE047" stroke-width="1.1" stroke-linecap="round" opacity="0.55"/>
+  <!-- Crisp Cream Paper Sheet -->
+  <rect x="7.8" y="9.2" width="16.4" height="16.4" rx="1.1" fill="url(#i28_paper)" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round"/>
+  <!-- Silver Top Clip & Hanging Arch -->
+  <path d="M 13.4 6.6 A 2.6 2.6 0 0 1 18.6 6.6" fill="url(#i28_clip)" stroke="#1E2430" stroke-width="1.5" stroke-linecap="round"/>
+  <rect x="11.0" y="6.2" width="10.0" height="4.2" rx="1.4" fill="url(#i28_clip)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <circle cx="16.0" cy="6.2" r="0.9" fill="#1E2430"/>
+  <line x1="12.6" y1="7.5" x2="19.4" y2="7.5" stroke="#FFFFFF" stroke-width="0.9" stroke-linecap="round" opacity="0.8"/>
+  <!-- Two Emerald Checkmarks + Task Lines -->
+  <path d="M 10.1 15.2 L 11.7 16.9 L 14.7 13.5" fill="none" stroke="#16A34A" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="16.7" y1="15.3" x2="21.9" y2="15.3" stroke="#2B3445" stroke-width="1.7" stroke-linecap="round"/>
+  <path d="M 10.1 20.8 L 11.7 22.5 L 14.7 19.1" fill="none" stroke="#16A34A" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="16.7" y1="20.9" x2="21.9" y2="20.9" stroke="#2B3445" stroke-width="1.7" stroke-linecap="round"/>
+</svg>

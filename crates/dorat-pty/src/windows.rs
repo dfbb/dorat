@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crate::{PtyExitStatus, PtyOutputMsg, PtySize, PtySpawnOpts};
 
@@ -48,11 +49,14 @@ const OPEN_EXISTING: DWORD = 3;
 
 const INFINITE: DWORD = 0xFFFF_FFFF;
 const WAIT_OBJECT_0: DWORD = 0;
+const WAIT_TIMEOUT: DWORD = 0x0000_0102;
 const ERROR_IO_PENDING: DWORD = 997;
 const ERROR_OPERATION_ABORTED: DWORD = 995;
 
 const CHILD_EXIT_GRACE_MS: DWORD = 1000;
 const CHILD_TERMINATE_WAIT_MS: DWORD = 500;
+const DRAIN_IDLE_TIMEOUT: Duration = Duration::from_millis(200);
+const DRAIN_MAX_TOTAL: Duration = Duration::from_secs(5);
 const READ_BUF_SIZE: usize = 128 * 1024;
 
 static PIPE_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -174,6 +178,8 @@ unsafe extern "system" {
         bInitialState: BOOL,
         lpName: *const WCHAR,
     ) -> HANDLE;
+    fn SetEvent(hEvent: HANDLE) -> BOOL;
+    fn ResetEvent(hEvent: HANDLE) -> BOOL;
 
     fn InitializeProcThreadAttributeList(
         lpAttributeList: *mut c_void,
@@ -228,6 +234,12 @@ unsafe extern "system" {
     fn CancelIoEx(hFile: HANDLE, lpOverlapped: *mut Overlapped) -> BOOL;
 
     fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
+    fn WaitForMultipleObjects(
+        nCount: DWORD,
+        lpHandles: *const HANDLE,
+        bWaitAll: BOOL,
+        dwMilliseconds: DWORD,
+    ) -> DWORD;
     fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut DWORD) -> BOOL;
     fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) -> BOOL;
     fn CloseHandle(hObject: HANDLE) -> BOOL;
@@ -482,6 +494,7 @@ pub(crate) struct WindowsPty {
     pipe_in_write: SendHandle,
     pipe_out_read: SendHandle,
     read_event: SendHandle,
+    exit_event: SendHandle,
     process_handle: SendHandle,
     thread_handle: SendHandle,
     child_pid: u32,
@@ -560,6 +573,13 @@ impl WindowsPty {
         }
         let read_event = OwnedHandle(read_event_raw);
 
+        let exit_event_raw =
+            unsafe { CreateEventW(std::ptr::null(), 1 /* TRUE */, 0 /* FALSE */, std::ptr::null()) };
+        if exit_event_raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let exit_event = OwnedHandle(exit_event_raw);
+
         // 3. Create PseudoConsole (try flag 0x8 first, fallback to 0).
         let size = make_coord(opts.size);
         let mut hpc: HPCON = std::ptr::null_mut();
@@ -633,11 +653,20 @@ impl WindowsPty {
         //    (e.g. OpenConsole DA1) are delivered immediately without stalling startup.
         let pipe_out_send = SendHandle(pipe_out_read.raw());
         let read_event_send = SendHandle(read_event.raw());
+        let exit_event_read = SendHandle(exit_event.raw());
+        let use_post_exit_drain = !api.is_fallback;
         let shared_read = Arc::clone(&shared);
         let read_thread = match thread::Builder::new()
             .name("dorat-pty-read".to_string())
             .spawn(move || {
-                read_loop(pipe_out_send, read_event_send, shared_read, on_output);
+                read_loop(
+                    pipe_out_send,
+                    read_event_send,
+                    exit_event_read,
+                    use_post_exit_drain,
+                    shared_read,
+                    on_output,
+                );
             }) {
             Ok(t) => t,
             Err(err) => {
@@ -696,6 +725,7 @@ impl WindowsPty {
             shared.teardown_abort.store(true, Ordering::Release);
             shared.exit_cv.notify_all();
             unsafe {
+                let _ = SetEvent(exit_event.raw());
                 let _ = CancelIoEx(pipe_out_read.raw(), std::ptr::null_mut());
             }
             let _ = read_thread.join();
@@ -728,17 +758,19 @@ impl WindowsPty {
         // 9. Start wait thread (WaitForSingleObject + GetExitCodeProcess; on kernel32 fallback,
         //    closes the PseudoConsole while read_thread drains the output pipe to EOF).
         let proc_send = SendHandle(process_handle.raw());
+        let exit_event_wait = SendHandle(exit_event.raw());
         let shared_wait = Arc::clone(&shared);
         let wait_thread = match thread::Builder::new()
             .name("dorat-pty-wait".to_string())
             .spawn(move || {
-                wait_loop(proc_send, shared_wait, api);
+                wait_loop(proc_send, exit_event_wait, shared_wait, api);
             }) {
             Ok(t) => t,
             Err(err) => {
                 shared.teardown_abort.store(true, Ordering::Release);
                 shared.exit_cv.notify_all();
                 unsafe {
+                    let _ = SetEvent(exit_event.raw());
                     let _ = TerminateProcess(process_handle.raw(), 1);
                     let _ = CancelIoEx(pipe_out_read.raw(), std::ptr::null_mut());
                 }
@@ -754,6 +786,7 @@ impl WindowsPty {
             pipe_in_write: SendHandle(pipe_in_write.into_raw()),
             pipe_out_read: SendHandle(pipe_out_read.into_raw()),
             read_event: SendHandle(read_event.into_raw()),
+            exit_event: SendHandle(exit_event.into_raw()),
             process_handle: SendHandle(process_handle.into_raw()),
             thread_handle: SendHandle(thread_handle.into_raw()),
             child_pid,
@@ -769,9 +802,21 @@ impl WindowsPty {
         if data.is_empty() {
             return Ok(());
         }
+        if self.shared.teardown_abort.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "pty handle is shutting down",
+            ));
+        }
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut offset = 0usize;
         while offset < data.len() {
+            if self.shared.teardown_abort.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "pty handle is shutting down",
+                ));
+            }
             let chunk_len = (data.len() - offset).min(DWORD::MAX as usize) as DWORD;
             let mut written: DWORD = 0;
             let ok = unsafe {
@@ -784,6 +829,12 @@ impl WindowsPty {
                 )
             };
             if ok == 0 {
+                if self.shared.teardown_abort.load(Ordering::Acquire) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "pty handle is shutting down",
+                    ));
+                }
                 return Err(io::Error::last_os_error());
             }
             if written == 0 {
@@ -847,10 +898,20 @@ impl WindowsPty {
             }
         }
 
+        // Set teardown_abort BEFORE CancelIoEx so aborted reads never emit Exited ahead of
+        // in-flight bytes, and unblock any writer thread stuck in WriteFile.
+        self.shutdown();
+        Ok(())
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.shared.teardown_abort.store(true, Ordering::Release);
+        self.shared.exit_cv.notify_all();
         unsafe {
+            let _ = SetEvent(self.exit_event.0);
+            let _ = CancelIoEx(self.pipe_in_write.0, std::ptr::null_mut());
             let _ = CancelIoEx(self.pipe_out_read.0, std::ptr::null_mut());
         }
-        Ok(())
     }
 
     pub(crate) fn is_conpty_fallback(&self) -> bool {
@@ -868,12 +929,7 @@ impl Drop for WindowsPty {
             let _ = self.kill();
         }
 
-        self.shared.teardown_abort.store(true, Ordering::Release);
-        self.shared.exit_cv.notify_all();
-
-        unsafe {
-            let _ = CancelIoEx(self.pipe_out_read.0, std::ptr::null_mut());
-        }
+        self.shutdown();
 
         if let Some(handle) = self
             .read_thread
@@ -906,6 +962,7 @@ impl Drop for WindowsPty {
         }
 
         unsafe {
+            let _ = CloseHandle(self.exit_event.0);
             let _ = CloseHandle(self.process_handle.0);
             let _ = CloseHandle(self.thread_handle.0);
         }
@@ -924,7 +981,12 @@ fn close_hpc_once(shared: &WinShared, api: ConPtyApi) {
     }
 }
 
-fn wait_loop(process_handle: SendHandle, shared: Arc<WinShared>, api: ConPtyApi) {
+fn wait_loop(
+    process_handle: SendHandle,
+    exit_event: SendHandle,
+    shared: Arc<WinShared>,
+    api: ConPtyApi,
+) {
     unsafe {
         let _ = WaitForSingleObject(process_handle.0, INFINITE);
     }
@@ -949,6 +1011,10 @@ fn wait_loop(process_handle: SendHandle, shared: Arc<WinShared>, api: ConPtyApi)
         shared.exit_cv.notify_all();
     }
 
+    unsafe {
+        let _ = SetEvent(exit_event.0);
+    }
+
     // In kernel32.dll fallback mode there is no ConptyReleasePseudoConsole, so conhost keeps
     // the output pipe open until ClosePseudoConsole is called. Calling it here on wait_thread
     // while read_thread actively drains the output pipe flushes remaining bytes and causes EOF.
@@ -960,15 +1026,42 @@ fn wait_loop(process_handle: SendHandle, shared: Arc<WinShared>, api: ConPtyApi)
 fn read_loop<F>(
     pipe: SendHandle,
     read_event: SendHandle,
+    exit_event: SendHandle,
+    use_post_exit_drain: bool,
     shared: Arc<WinShared>,
     mut on_output: F,
 ) where
     F: FnMut(PtyOutputMsg) + Send + 'static,
 {
     let mut buf = vec![0u8; READ_BUF_SIZE];
-    loop {
+    let mut exit_observed = false;
+    let mut idle_deadline: Option<Instant> = None;
+    let mut hard_deadline: Option<Instant> = None;
+
+    'outer: loop {
         if shared.teardown_abort.load(Ordering::Acquire) {
             return;
+        }
+
+        if use_post_exit_drain {
+            if !exit_observed && shared.child_exited.load(Ordering::Acquire) {
+                let now = Instant::now();
+                exit_observed = true;
+                idle_deadline = Some(now + DRAIN_IDLE_TIMEOUT);
+                hard_deadline = Some(now + DRAIN_MAX_TOTAL);
+            }
+            if exit_observed {
+                let now = Instant::now();
+                let idle = idle_deadline.unwrap_or(now);
+                let hard = hard_deadline.unwrap_or(now);
+                if now >= idle.min(hard) {
+                    break;
+                }
+            }
+        }
+
+        unsafe {
+            let _ = ResetEvent(read_event.0);
         }
         let mut overlapped = Overlapped {
             internal: 0,
@@ -987,25 +1080,127 @@ fn read_loop<F>(
                 &mut overlapped,
             )
         };
+        let mut drain_expired = false;
         if ok == 0 {
             let err = unsafe { GetLastError() };
-            if err == ERROR_OPERATION_ABORTED {
+            if err == ERROR_OPERATION_ABORTED || err != ERROR_IO_PENDING {
                 break;
             }
-            if err != ERROR_IO_PENDING {
-                break;
-            }
-            let wait_ok = unsafe {
-                GetOverlappedResult(pipe.0, &mut overlapped, &mut bytes_read, 1 /* TRUE */)
-            };
-            if wait_ok == 0 {
-                break;
+            if !use_post_exit_drain {
+                let wait_ok = unsafe {
+                    GetOverlappedResult(pipe.0, &mut overlapped, &mut bytes_read, 1 /* TRUE */)
+                };
+                if wait_ok == 0 {
+                    break;
+                }
+            } else {
+                let wait_ok = loop {
+                    if shared.teardown_abort.load(Ordering::Acquire) {
+                        unsafe {
+                            let _ = CancelIoEx(pipe.0, &mut overlapped);
+                            let _ = GetOverlappedResult(
+                                pipe.0,
+                                &mut overlapped,
+                                &mut bytes_read,
+                                1,
+                            );
+                        }
+                        return;
+                    }
+                    if !exit_observed {
+                        let handles = [read_event.0, exit_event.0];
+                        let rc = unsafe {
+                            WaitForMultipleObjects(2, handles.as_ptr(), 0 /* FALSE */, INFINITE)
+                        };
+                        if rc == WAIT_OBJECT_0 {
+                            break unsafe {
+                                GetOverlappedResult(pipe.0, &mut overlapped, &mut bytes_read, 1)
+                            };
+                        } else if rc == WAIT_OBJECT_0 + 1 {
+                            if shared.teardown_abort.load(Ordering::Acquire) {
+                                unsafe {
+                                    let _ = CancelIoEx(pipe.0, &mut overlapped);
+                                    let _ = GetOverlappedResult(
+                                        pipe.0,
+                                        &mut overlapped,
+                                        &mut bytes_read,
+                                        1,
+                                    );
+                                }
+                                return;
+                            }
+                            let now = Instant::now();
+                            exit_observed = true;
+                            idle_deadline = Some(now + DRAIN_IDLE_TIMEOUT);
+                            hard_deadline = Some(now + DRAIN_MAX_TOTAL);
+                            continue;
+                        } else {
+                            unsafe {
+                                let _ = CancelIoEx(pipe.0, &mut overlapped);
+                                let _ = GetOverlappedResult(
+                                    pipe.0,
+                                    &mut overlapped,
+                                    &mut bytes_read,
+                                    1,
+                                );
+                            }
+                            break 'outer;
+                        }
+                    } else {
+                        let now = Instant::now();
+                        let idle = idle_deadline.unwrap_or(now);
+                        let hard = hard_deadline.unwrap_or(now);
+                        let deadline = idle.min(hard);
+                        if now >= deadline {
+                            drain_expired = true;
+                            unsafe {
+                                let _ = CancelIoEx(pipe.0, &mut overlapped);
+                            }
+                            break unsafe {
+                                GetOverlappedResult(pipe.0, &mut overlapped, &mut bytes_read, 1)
+                            };
+                        }
+                        let remaining_ms = deadline
+                            .saturating_duration_since(now)
+                            .as_millis()
+                            .clamp(1, (INFINITE - 1) as u128)
+                            as DWORD;
+                        let rc = unsafe { WaitForSingleObject(read_event.0, remaining_ms) };
+                        if rc == WAIT_OBJECT_0 {
+                            break unsafe {
+                                GetOverlappedResult(pipe.0, &mut overlapped, &mut bytes_read, 1)
+                            };
+                        } else if rc == WAIT_TIMEOUT {
+                            continue;
+                        } else {
+                            unsafe {
+                                let _ = CancelIoEx(pipe.0, &mut overlapped);
+                                let _ = GetOverlappedResult(
+                                    pipe.0,
+                                    &mut overlapped,
+                                    &mut bytes_read,
+                                    1,
+                                );
+                            }
+                            break 'outer;
+                        }
+                    }
+                };
+                if wait_ok == 0 {
+                    break;
+                }
             }
         }
         if bytes_read == 0 || shared.teardown_abort.load(Ordering::Acquire) {
             break;
         }
         on_output(PtyOutputMsg::Data(buf[..bytes_read as usize].to_vec()));
+        if drain_expired {
+            break;
+        }
+        if exit_observed {
+            idle_deadline = Some(Instant::now() + DRAIN_IDLE_TIMEOUT);
+        }
     }
 
     if shared.teardown_abort.load(Ordering::Acquire) {

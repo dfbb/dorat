@@ -466,6 +466,59 @@ fn test_missing_shell_returns_error_and_missing_cwd_falls_back_to_home() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn test_shutdown_unblocks_blocked_write_all_holding_arc() {
+    use std::io::ErrorKind;
+
+    let collector = Collector::default();
+    let opts = PtySpawnOpts {
+        shell: Some("/bin/sh".to_string()),
+        args: vec![
+            "-c".to_string(),
+            "stty raw -echo; printf 'WRITE_BLOCK_READY\\n'; sleep 30".to_string(),
+        ],
+        cwd: None,
+        env: Vec::new(),
+        size: PtySize::default(),
+    };
+
+    let pty = Arc::new(spawn_pty(opts, collector.callback()).expect("spawn_pty failed"));
+    assert!(
+        collector.wait_for_output("WRITE_BLOCK_READY", Duration::from_secs(5)),
+        "child did not reach ready state: {:?}",
+        collector.output_text()
+    );
+
+    let pty_writer = Arc::clone(&pty);
+    let writer = std::thread::spawn(move || {
+        // 2 MiB exceeds kernel PTY input buffer while child sleeps without reading stdin,
+        // forcing write_all() to block in poll([master_fd, shutdown_pipe_rd]).
+        let payload = vec![b'X'; 2 * 1024 * 1024];
+        pty_writer.write_all(&payload)
+    });
+
+    std::thread::sleep(Duration::from_millis(80));
+    let start = Instant::now();
+    pty.shutdown();
+    // Idempotent second call must also succeed safely.
+    pty.shutdown();
+
+    let res = writer.join().expect("writer thread panicked");
+    let elapsed = start.elapsed();
+    let err = res.expect_err("expected write_all to abort on shutdown");
+    assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "shutdown took too long to unblock write_all: {:?}",
+        elapsed
+    );
+
+    // Subsequent writes after shutdown immediately fail with BrokenPipe.
+    let after = pty.write_all(b"hi").expect_err("write after shutdown must fail");
+    assert_eq!(after.kind(), ErrorKind::BrokenPipe);
+}
+
 #[cfg(windows)]
 #[test]
 fn test_pty_echo_resize_and_clean_exit_zero() {

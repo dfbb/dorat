@@ -14,14 +14,16 @@ pub use box_drawing::{
     is_procedural_glyph,
 };
 pub use chrome::{
-    ChromeButton, ChromeLayout, ChromeViewState, EmptyStateLayout, ExitBannerLayout, HitTarget,
-    PlatformChrome, PopoverAction, PopoverKind, PopoverLayout, RectF, TERMINAL_TOP_PADDING_PT,
-    TabChromeItem, TopBarMetrics,
+    ChromeButton, ChromeLayout, ChromeViewState, EXIT_BANNER_HEIGHT, EmptyStateLayout,
+    ExitBannerLayout, HitTarget, PlatformChrome, PopoverAction, PopoverKind, PopoverLayout, RectF,
+    TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TabChromeItem,
+    TopBarMetrics, min_desktop_window_size,
 };
-pub use render_scene::{GlyphRequest, QuadInstance, SceneFrame, build_scene};
-pub use runtime::{ClientAction, ClientError, ClientRuntime};
+pub use render_scene::{GlyphRequest, IconInstance, QuadInstance, SceneFrame, build_scene};
+pub use runtime::{ClientAction, ClientError, ClientRuntime, PreparedScene, RenderKey};
 pub use session_view::{
-    ClientViewError, MAX_BACKGROUND_LRU_REPLICAS, MAX_LIVE_REPLICAS, ViewEffects, WindowSessionView,
+    ClientViewError, MAX_BACKGROUND_LRU_REPLICAS, MAX_LIVE_REPLICAS, SYNC_OUTPUT_MAX_HOLD,
+    ViewEffects, WindowSessionView,
 };
 pub use transport::{
     ClientTransport, Endpoint, ReconnectPolicy, TransportError, TransportReceiver, TransportSender,

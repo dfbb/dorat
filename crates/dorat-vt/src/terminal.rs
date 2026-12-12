@@ -484,6 +484,22 @@ impl Terminal {
         rc == sys::GHOSTTY_SUCCESS && cfg.value
     }
 
+    /// Returns `true` when DEC private mode 2026 (Synchronized Output / BSU-ESU) is active.
+    pub fn is_synchronized_output_enabled(&self) -> bool {
+        let mut cfg = sys::GhosttyTerminalModeConfig {
+            mode: sys::GHOSTTY_MODE_SYNCHRONIZED_OUTPUT,
+            value: false,
+        };
+        let rc = unsafe {
+            sys::ghostty_terminal_get(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_DATA_MODE,
+                (&mut cfg as *mut sys::GhosttyTerminalModeConfig).cast(),
+            )
+        };
+        rc == sys::GHOSTTY_SUCCESS && cfg.value
+    }
+
     pub fn is_vt_ground(&self) -> bool {
         let mut ground = true;
         let rc = unsafe {

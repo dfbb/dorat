@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="i39_shaft" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F1F5F9"/>
+      <stop offset="46%" stop-color="#CBD5E1"/>
+      <stop offset="100%" stop-color="#94A3B8"/>
+    </linearGradient>
+    <linearGradient id="i39_cream" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="55%" stop-color="#F5F2EA"/>
+      <stop offset="100%" stop-color="#D6CFC2"/>
+    </linearGradient>
+    <linearGradient id="i39_star" x1="0.15" y1="0.05" x2="0.85" y2="0.95">
+      <stop offset="0%" stop-color="#FEF08A"/>
+      <stop offset="45%" stop-color="#FACC15"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <radialGradient id="i39_glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#FDE047" stop-opacity="0.55"/>
+      <stop offset="65%" stop-color="#FACC15" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FACC15" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="i39_shaft_clip">
+      <rect x="1.0" y="13.7" width="20.2" height="4.6" rx="2.0"/>
+    </clipPath>
+  </defs>
+  <circle cx="21.0" cy="10.8" r="7.5" fill="url(#i39_glow)"/>
+  <g transform="rotate(-45 16 16)">
+    <g clip-path="url(#i39_shaft_clip)">
+      <rect x="1.0" y="13.7" width="20.2" height="4.6" fill="url(#i39_shaft)"/>
+      <rect x="1.0" y="13.7" width="4.8" height="4.6" fill="url(#i39_cream)"/>
+      <rect x="16.2" y="13.7" width="5.0" height="4.6" fill="url(#i39_cream)"/>
+      <line x1="5.8" y1="13.7" x2="5.8" y2="18.3" stroke="#1E2430" stroke-width="1.15"/>
+      <line x1="16.2" y1="13.7" x2="16.2" y2="18.3" stroke="#1E2430" stroke-width="1.15"/>
+      <rect x="2.0" y="14.3" width="18.2" height="1.25" rx="0.6" fill="#FFFFFF" opacity="0.85"/>
+    </g>
+    <rect x="1.0" y="13.7" width="20.2" height="4.6" rx="2.0" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  </g>
+  <polygon fill="url(#i39_star)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round" points="21.0,4.1 22.73,8.41 27.37,8.73 23.81,11.71 24.94,16.22 21.0,13.75 17.06,16.22 18.19,11.71 14.63,8.73 19.27,8.41"/>
+  <polygon fill="#FEF9C3" opacity="0.72" points="21.0,5.8 22.0,8.7 20.1,9.9 18.1,9.0 19.9,8.7"/>
+  <path fill="#4ADE80" stroke="#1E2430" stroke-width="1.15" stroke-linejoin="round" d="M 9.6 5.9 Q 10.2 8.2 12.5 8.8 Q 10.2 9.4 9.6 11.7 Q 9.0 9.4 6.7 8.8 Q 9.0 8.2 9.6 5.9 Z"/>
+  <path fill="#4ADE80" stroke="#1E2430" stroke-width="1.15" stroke-linejoin="round" d="M 24.4 19.3 Q 24.9 21.3 26.9 21.8 Q 24.9 22.3 24.4 24.3 Q 23.9 22.3 21.9 21.8 Q 23.9 21.3 24.4 19.3 Z"/>
+</svg>

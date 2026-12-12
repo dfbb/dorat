@@ -613,6 +613,10 @@ export function createWsClient({
         sock.binaryType = "arraybuffer";
         ws = sock;
 
+        const connIsReconnect = currentConnIsReconnect;
+        let decodeChain = Promise.resolve();
+        let pendingAsyncFrames = 0;
+
         sock.addEventListener("open", () => {
             if (ws !== sock || gen !== generation) {
                 return;
@@ -635,15 +639,50 @@ export function createWsClient({
             }
             const data = ev?.data;
             if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
-                handleIncomingBytes(data, currentConnIsReconnect);
-            } else if (data && typeof data.arrayBuffer === "function") {
-                data.arrayBuffer()
-                    .then((buf) => {
+                if (pendingAsyncFrames === 0) {
+                    handleIncomingBytes(data, connIsReconnect);
+                    return;
+                }
+                pendingAsyncFrames += 1;
+                decodeChain = decodeChain
+                    .then(() => {
                         if (ws === sock && gen === generation) {
-                            handleIncomingBytes(buf, currentConnIsReconnect);
+                            handleIncomingBytes(data, connIsReconnect);
                         }
                     })
-                    .catch((err) => onError?.(err));
+                    .catch((err) => {
+                        if (ws === sock && gen === generation) {
+                            onError?.(err);
+                        }
+                    })
+                    .finally(() => {
+                        pendingAsyncFrames = Math.max(0, pendingAsyncFrames - 1);
+                    });
+            } else if (data && typeof data.arrayBuffer === "function") {
+                let bufPromise;
+                try {
+                    bufPromise = Promise.resolve(data.arrayBuffer());
+                } catch (err) {
+                    bufPromise = Promise.reject(err);
+                }
+                // Prevent unhandled rejection before decodeChain attaches its handler.
+                bufPromise.catch(() => {});
+                pendingAsyncFrames += 1;
+                decodeChain = decodeChain
+                    .then(() => bufPromise)
+                    .then((buf) => {
+                        if (ws === sock && gen === generation) {
+                            handleIncomingBytes(buf, connIsReconnect);
+                        }
+                    })
+                    .catch((err) => {
+                        if (ws === sock && gen === generation) {
+                            onError?.(err);
+                        }
+                    })
+                    .finally(() => {
+                        pendingAsyncFrames = Math.max(0, pendingAsyncFrames - 1);
+                    });
             }
         });
 
