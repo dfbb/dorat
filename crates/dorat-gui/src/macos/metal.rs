@@ -4,7 +4,7 @@
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -258,6 +258,7 @@ pub struct MetalRenderer {
     slots: [Option<SurfaceSlot>; MAX_SURFACE_SLOTS],
     shown_slot: Option<usize>,
     present_seq: u64,
+    presented_seq: Arc<AtomicU64>,
     in_flight_sem: DispatchRetained<DispatchSemaphore>,
     frame_deferred: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
@@ -336,6 +337,7 @@ impl MetalRenderer {
             slots: [None, None, None],
             shown_slot: None,
             present_seq: 0,
+            presented_seq: Arc::new(AtomicU64::new(0)),
             in_flight_sem: DispatchSemaphore::new(MAX_SURFACE_SLOTS as isize),
             frame_deferred: Arc::new(AtomicBool::new(false)),
             alive: Arc::new(AtomicBool::new(true)),
@@ -384,6 +386,22 @@ impl MetalRenderer {
         scene: &SceneFrame,
     ) -> Result<Option<OffscreenFrame>, GuiError> {
         self.render_internal(scene, None, true, None, true)
+    }
+
+    /// Renders `scene` offscreen with an optional deferred-frame wake callback (used by tests to
+    /// verify burst-deferral wakeup semantics without initializing AppKit).
+    pub fn render_offscreen_with_wake(
+        &mut self,
+        scene: &SceneFrame,
+        on_deferred_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Option<OffscreenFrame>, GuiError> {
+        self.render_internal(scene, None, true, on_deferred_wake, true)
+    }
+
+    /// Returns whether the previous render attempt was deferred due to all `IOSurface` slots
+    /// being busy.
+    pub fn is_frame_deferred(&self) -> bool {
+        self.frame_deferred.load(Ordering::Acquire)
     }
 
     /// Renders `scene` into the next available `IOSurface` slot and schedules `CALayer.contents`
@@ -655,7 +673,8 @@ impl MetalRenderer {
         // Step 3: Non-blocking completion handler signaling semaphores and updating CALayer.contents.
         slot.in_flight.store(true, Ordering::Release);
         self.present_seq = self.present_seq.wrapping_add(1);
-        slot.last_present_seq = self.present_seq;
+        let frame_seq = self.present_seq;
+        slot.last_present_seq = frame_seq;
         self.shown_slot = Some(slot_idx);
 
         let completed_sem = DispatchSemaphore::new(0);
@@ -664,6 +683,7 @@ impl MetalRenderer {
         let slot_in_flight_cb = Arc::clone(&slot.in_flight);
         let deferred_cb = Arc::clone(&self.frame_deferred);
         let alive_cb = Arc::clone(&self.alive);
+        let presented_seq_cb = Arc::clone(&self.presented_seq);
 
         // Transfer retained raw pointers safely across completion boundary (consumed once on main queue).
         let layer_ptr = Arc::new(AtomicUsize::new(
@@ -680,14 +700,18 @@ impl MetalRenderer {
 
         let block = RcBlock::new(
             move |_cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                slot_in_flight_cb.store(false, Ordering::Release);
                 completed_sem_cb.signal();
-                in_flight_sem_cb.signal();
 
                 let raw_layer = layer_ptr.swap(0, Ordering::AcqRel);
                 let raw_surface = surface_for_layer_ptr.swap(0, Ordering::AcqRel);
                 if raw_layer != 0 && raw_surface != 0 {
                     let alive_main = Arc::clone(&alive_cb);
+                    let presented_seq_main = Arc::clone(&presented_seq_cb);
+                    let slot_in_flight_main = Arc::clone(&slot_in_flight_cb);
+                    let in_flight_sem_main = in_flight_sem_cb.clone();
+                    let deferred_main = Arc::clone(&deferred_cb);
+                    let wake_main = on_deferred_wake.clone();
+
                     DispatchQueue::main().exec_async(move || {
                         let layer_obj =
                             unsafe { Retained::from_raw(raw_layer as *mut CALayer) };
@@ -696,7 +720,11 @@ impl MetalRenderer {
                                 raw_surface as *mut IOSurfaceRef,
                             ))
                         };
-                        if alive_main.load(Ordering::Acquire)
+                        // Monotonic presentation guard: an older GPU completion handler must
+                        // never overwrite a newer frame already installed on CALayer.contents.
+                        let prev_seq = presented_seq_main.fetch_max(frame_seq, Ordering::AcqRel);
+                        if frame_seq > prev_seq
+                            && alive_main.load(Ordering::Acquire)
                             && let Some(layer_ref) = layer_obj.as_deref()
                         {
                             CATransaction::begin();
@@ -712,13 +740,30 @@ impl MetalRenderer {
                         }
                         drop(surf_obj);
                         drop(layer_obj);
-                    });
-                }
 
-                if deferred_cb.swap(false, Ordering::AcqRel)
-                    && let Some(wake) = &on_deferred_wake
-                {
-                    wake();
+                        // Release slot & semaphore AFTER CALayer.contents has been updated so
+                        // `acquire_slot` cannot recycle this IOSurface before presentation, and
+                        // any deferred retry immediately observes the newly freed slot.
+                        slot_in_flight_main.store(false, Ordering::Release);
+                        in_flight_sem_main.signal();
+
+                        if deferred_main.swap(false, Ordering::AcqRel)
+                            && alive_main.load(Ordering::Acquire)
+                            && let Some(wake) = &wake_main
+                        {
+                            wake();
+                        }
+                    });
+                } else {
+                    // Headless offscreen path (no CALayer / main RunLoop): release immediately.
+                    slot_in_flight_cb.store(false, Ordering::Release);
+                    in_flight_sem_cb.signal();
+
+                    if deferred_cb.swap(false, Ordering::AcqRel)
+                        && let Some(wake) = &on_deferred_wake
+                    {
+                        wake();
+                    }
                 }
             },
         );

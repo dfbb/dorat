@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchTime};
 use dorat_client::{
     ChromeLayout, ClientAction, ClientRuntime, Endpoint, HitTarget, PlatformChrome, PopoverAction,
     RectF, TERMINAL_TOP_PADDING_PT,
@@ -40,6 +40,7 @@ use crate::{GuiEndpoint, GuiError, GuiLaunchOpts};
 
 const DEFAULT_WINDOW_W: f64 = 1040.0;
 const DEFAULT_WINDOW_H: f64 = 680.0;
+const DEFERRED_RETRY_NS: i64 = 8_000_000; // 8ms (~1 frame at 120Hz) one-shot vsync retry when all IOSurfaces are in use
 
 // ---------------------------------------------------------------------------
 // Global Main-Thread Application & Window State
@@ -54,6 +55,8 @@ struct WindowEntry {
     runtime: Arc<ClientRuntime>,
     renderer: MetalRenderer,
     wake_pending: Arc<AtomicBool>,
+    pending_deferred_frame: bool,
+    deferred_retry_scheduled: Arc<AtomicBool>,
     config: Config,
     preedit: String,
     marked_selected: NSRange,
@@ -63,6 +66,7 @@ struct WindowEntry {
     scroll_accum_px: f64,
     drag_tab: Option<(WorkspaceId, TabId)>,
     last_reorder_target: Option<usize>,
+    drag_window: Option<(NSPoint, NSPoint)>,
     mouse_in_terminal: bool,
     any_mouse_button_down: bool,
 }
@@ -526,6 +530,8 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
         runtime,
         renderer,
         wake_pending,
+        pending_deferred_frame: false,
+        deferred_retry_scheduled: Arc::new(AtomicBool::new(false)),
         config: local_config,
         preedit: String::new(),
         marked_selected: NSRange::new(0, 0),
@@ -535,6 +541,7 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
         scroll_accum_px: 0.0,
         drag_tab: None,
         last_reorder_target: None,
+        drag_window: None,
         mouse_in_terminal: false,
         any_mouse_button_down: false,
     };
@@ -560,6 +567,25 @@ fn make_window_waker(window_id: u64, wake_pending: Arc<AtomicBool>) -> Arc<dyn F
     })
 }
 
+/// Schedules a single coalesced one-shot main-queue wakeup after ~1 vsync (8ms) when all
+/// `IOSurface` slots are currently held by Metal/WindowServer. Zero timers run while idle.
+fn schedule_deferred_retry(
+    window_id: u64,
+    retry_scheduled: Arc<AtomicBool>,
+    wake_pending: Arc<AtomicBool>,
+) {
+    if retry_scheduled.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let when = DispatchTime::NOW.time(DEFERRED_RETRY_NS);
+    let _ = DispatchQueue::main().after(when, move || {
+        retry_scheduled.store(false, Ordering::Release);
+        if !wake_pending.swap(true, Ordering::AcqRel) {
+            process_window_wake(window_id);
+        }
+    });
+}
+
 fn apply_window_opacity(window: &NSWindow, opacity: f32) {
     if opacity < 0.999 {
         window.setOpaque(false);
@@ -580,19 +606,19 @@ fn process_window_wake(window_id: u64) {
         return;
     };
 
-    let actions = with_app_state(|state| {
+    let wake_state = with_app_state(|state| {
         let entry = state.windows.get_mut(&window_id)?;
         entry.wake_pending.store(false, Ordering::Release);
-        Some(entry.runtime.poll_actions())
+        Some((entry.runtime.poll_actions(), entry.pending_deferred_frame))
     })
     .flatten();
 
-    let Some(actions) = actions else {
+    let Some((actions, had_deferred_frame)) = wake_state else {
         return;
     };
 
-    let mut need_redraw = false;
-    let mut force_redraw = false;
+    let mut need_redraw = had_deferred_frame;
+    let mut force_redraw = had_deferred_frame;
     let mut open_windows = 0usize;
     let mut close_this = false;
     let mut terminate_app = false;
@@ -728,7 +754,8 @@ fn render_window(window_id: u64, force: bool) {
             Some(entry.preedit.as_str())
         };
 
-        let scene = if force {
+        let force_build = force || entry.pending_deferred_frame;
+        let scene = if force_build {
             entry.runtime.render_scene_force(
                 PlatformChrome::MacOs,
                 win_w,
@@ -766,12 +793,28 @@ fn render_window(window_id: u64, force: bool) {
 
         let opaque = entry.config.opacity >= 0.999;
         let deferred_wake = make_window_waker(entry.id, Arc::clone(&entry.wake_pending));
-        if let Err(e) =
-            entry
-                .renderer
-                .render_to_layer(&scene, &entry.layer, opaque, Some(deferred_wake))
+        match entry
+            .renderer
+            .render_to_layer(&scene, &entry.layer, opaque, Some(deferred_wake))
         {
-            tracing::warn!(error = %e, "Metal render_to_layer failed");
+            Ok(true) => {
+                entry.pending_deferred_frame = false;
+            }
+            Ok(false) => {
+                // All 3 IOSurface slots are currently in-flight or held by WindowServer.
+                // Mark this window as needing a forced rebuild on the next wakeup (both via
+                // Metal's completion handler AND an 8ms one-shot vsync retry in case 0 GPU
+                // command buffers remain in-flight while WindowServer holds IOSurfaceIsInUse).
+                entry.pending_deferred_frame = true;
+                schedule_deferred_retry(
+                    entry.id,
+                    Arc::clone(&entry.deferred_retry_scheduled),
+                    Arc::clone(&entry.wake_pending),
+                );
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Metal render_to_layer failed");
+            }
         }
     });
 }
@@ -904,6 +947,11 @@ define_class!(
     unsafe impl NSObjectProtocol for DoratAppDelegate {}
 
     unsafe impl NSApplicationDelegate for DoratAppDelegate {
+        #[unsafe(method(applicationSupportsSecureRestorableState:))]
+        fn supports_secure_restorable_state(&self, _app: &NSApplication) -> bool {
+            true
+        }
+
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn should_terminate_after_last_window_closed(&self, _sender: &NSApplication) -> bool {
             true
@@ -1114,7 +1162,7 @@ fn entry_viewport_and_cell(entry: &WindowEntry) -> ((f32, f32), (f32, f32)) {
         .map(|c| (c.terminal_viewport.w, c.terminal_viewport.h))
         .unwrap_or((
             (bounds.size.width as f32).max(1.0),
-            (bounds.size.height as f32 - 36.0).max(1.0),
+            (bounds.size.height as f32 - 36.0 - TERMINAL_TOP_PADDING_PT).max(1.0),
         ));
     let m = entry.renderer.font_metrics();
     (vp, (m.cell_w_pt(), m.cell_h_pt()))
@@ -1171,7 +1219,7 @@ define_class!(
                     let bounds = entry.view.bounds();
                     let vp = (
                         (bounds.size.width as f32).max(1.0),
-                        (bounds.size.height as f32 - 36.0).max(1.0),
+                        (bounds.size.height as f32 - 36.0 - TERMINAL_TOP_PADDING_PT).max(1.0),
                     );
                     let m = entry.renderer.font_metrics();
                     entry.runtime.on_window_resize(vp, (m.cell_w_pt(), m.cell_h_pt()));
@@ -1253,6 +1301,11 @@ define_class!(
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
             true
+        }
+
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn mouse_down_can_move_window(&self) -> bool {
+            false
         }
 
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
@@ -1353,7 +1406,6 @@ define_class!(
 
             enum MouseDownOutcome {
                 None,
-                WindowDrag(Retained<NSWindow>),
                 Zoom(Retained<NSWindow>),
                 RenameTab {
                     tab_id: TabId,
@@ -1368,6 +1420,7 @@ define_class!(
                 };
                 entry.any_mouse_button_down = true;
                 entry.drag_tab = None;
+                entry.drag_window = None;
                 entry.mouse_in_terminal = false;
 
                 let (vp_size, cell_pt) = entry_viewport_and_cell(entry);
@@ -1385,7 +1438,12 @@ define_class!(
                         if click_count == 2 {
                             MouseDownOutcome::Zoom(entry.window.clone())
                         } else {
-                            MouseDownOutcome::WindowDrag(entry.window.clone())
+                            // Track manual drag origin instead of calling performWindowDragWithEvent:,
+                            // which emits `Warning: Window move completed without beginning` on macOS
+                            // 15+/26+/27+ with FullSizeContentView custom titlebars.
+                            entry.drag_window =
+                                Some((NSEvent::mouseLocation(), entry.window.frame().origin));
+                            MouseDownOutcome::None
                         }
                     }
                     HitTarget::Terminal => {
@@ -1443,7 +1501,6 @@ define_class!(
 
             match outcome {
                 MouseDownOutcome::None => {}
-                MouseDownOutcome::WindowDrag(win) => win.performWindowDragWithEvent(event),
                 MouseDownOutcome::Zoom(win) => win.zoom(None),
                 MouseDownOutcome::RenameTab {
                     tab_id,
@@ -1465,10 +1522,17 @@ define_class!(
             let (x, y) = self.event_point_top_left(event);
             let mods = nsevent_mods_to_ghostty(event.modifierFlags());
 
-            with_app_state(|state| {
-                let Some(entry) = state.windows.get_mut(&wid) else {
-                    return;
-                };
+            let window_move = with_app_state(|state| {
+                let entry = state.windows.get_mut(&wid)?;
+                if let Some((start_mouse, start_origin)) = entry.drag_window {
+                    let cur = NSEvent::mouseLocation();
+                    let (nx, ny) = compute_window_drag_origin(
+                        (start_mouse.x, start_mouse.y),
+                        (cur.x, cur.y),
+                        (start_origin.x, start_origin.y),
+                    );
+                    return Some((entry.window.clone(), NSPoint::new(nx, ny)));
+                }
                 if let Some((ref ws_id, ref tab_id)) = entry.drag_tab {
                     if let Some(chrome) = &entry.last_chrome
                         && let Some((new_idx, target_tab)) = chrome
@@ -1484,7 +1548,7 @@ define_class!(
                             .runtime
                             .reorder_tab(ws_id.clone(), tab_id.clone(), new_idx);
                     }
-                    return;
+                    return None;
                 }
                 if entry.mouse_in_terminal {
                     let (_, cell_pt) = entry_viewport_and_cell(entry);
@@ -1503,7 +1567,13 @@ define_class!(
                         entry.runtime.send_mouse(input, (vp.w, vp.h), cell_pt);
                     }
                 }
-            });
+                None
+            })
+            .flatten();
+
+            if let Some((win, new_origin)) = window_move {
+                win.setFrameOrigin(new_origin);
+            }
         }
 
         #[unsafe(method(mouseUp:))]
@@ -1843,6 +1913,7 @@ impl DoratView {
             if action == MouseAction::Release {
                 entry.drag_tab = None;
                 entry.last_reorder_target = None;
+                entry.drag_window = None;
                 entry.any_mouse_button_down = false;
                 entry.mouse_in_terminal = false;
             } else if action == MouseAction::Press {
@@ -1870,6 +1941,17 @@ impl DoratView {
             entry.runtime.send_mouse(input, (vp.w, vp.h), cell_pt);
         });
     }
+}
+
+pub fn compute_window_drag_origin(
+    start_mouse: (f64, f64),
+    current_mouse: (f64, f64),
+    start_origin: (f64, f64),
+) -> (f64, f64) {
+    (
+        start_origin.0 + (current_mouse.0 - start_mouse.0),
+        start_origin.1 + (current_mouse.1 - start_mouse.1),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

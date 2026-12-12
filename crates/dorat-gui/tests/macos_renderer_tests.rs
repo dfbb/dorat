@@ -1,6 +1,8 @@
 #![cfg(target_os = "macos")]
 
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use dorat_client::{ChromeLayout, ChromeViewState, PlatformChrome, build_scene};
@@ -9,7 +11,7 @@ use dorat_core::theme::{derive_chrome_palette, resolve_theme_spec};
 use dorat_core::workspace::{TabExitState, TabMeta, Workspace};
 use dorat_gui::macos::font::{CoreTextFontAtlas, INITIAL_ATLAS_SIZE};
 use dorat_gui::macos::metal::{MAX_SURFACE_SLOTS, MetalRenderer};
-use dorat_gui::macos::window::macos_keycode_to_ghostty_key;
+use dorat_gui::macos::window::{compute_window_drag_origin, macos_keycode_to_ghostty_key};
 use dorat_vt::{RenderState, Terminal, TerminalConfig};
 
 fn pixel_bgra(buf: &[u8], bpr: usize, x: u32, y: u32) -> [u8; 4] {
@@ -289,5 +291,147 @@ fn test_coretext_fallback_and_atlas_dynamic_growth() {
         "gray atlas should grow from 1024 to >=2048 when full (size={}, grows={})",
         atlas.gray_atlas_size(),
         atlas.gray_grows()
+    );
+}
+
+/// Regression test for rapid burst output (`df`-style line-buffered bursts):
+/// when all 3 `IOSurface` slots saturate mid-burst, deferred frames must never be permanently
+/// dropped — the completion callback must signal `on_deferred_wake` and a subsequent render
+/// must succeed and present the final scene contents cleanly.
+#[test]
+fn test_metal_burst_deferral_signals_wake_and_presents_final_frame() {
+    let scale = 2.0_f32;
+    let mut renderer =
+        MetalRenderer::new("Menlo", 14.0, scale).expect("MetalRenderer::new should succeed");
+    let metrics = renderer.font_metrics();
+
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 80,
+            rows: 25,
+            cell_w_px: metrics.cell_w_px,
+            cell_h_px: metrics.cell_h_px,
+            scrollback_max_bytes: 1024 * 1024,
+            continuation_max_bytes: 65536,
+            resize_pull_scrollback: true,
+            enable_write_pty: false,
+            is_dark: true,
+        },
+        None,
+    )
+    .expect("create VT terminal");
+    let mut render_state = RenderState::new().expect("create RenderState");
+
+    let theme_mid = resolve_theme_spec("Catppuccin Mocha", true, &[]);
+    let palette_mid = derive_chrome_palette(&theme_mid);
+    let theme_final = resolve_theme_spec("Catppuccin Latte", false, &[]);
+    let palette_final = derive_chrome_palette(&theme_final);
+    assert_ne!(theme_mid.background, theme_final.background);
+
+    let win_w = 800.0_f32;
+    let win_h = 520.0_f32;
+    let chrome = ChromeLayout::compute(PlatformChrome::MacOs, win_w, win_h, &ChromeViewState::default());
+
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let wake_cb: Arc<dyn Fn() + Send + Sync> = {
+        let wc = Arc::clone(&wake_count);
+        Arc::new(move || {
+            wc.fetch_add(1, Ordering::AcqRel);
+        })
+    };
+
+    // Rapidly fire a burst of 24 frames (simulating line-buffered `df` output) without awaiting
+    // GPU completion between frames. Some frames will saturate the 3-slot IOSurface pool and
+    // return `Ok(None)` (deferred).
+    let mut frames = Vec::new();
+    let mut deferred_hits = 0usize;
+    for i in 0..24 {
+        term.vt_write(format!("filesystem-{i:02}  1000000  500000  500000  50%  /mnt/{i}\r\n").as_bytes());
+        let vt_frame = render_state.update(&term).expect("update RenderState");
+        let scene = build_scene(
+            Some(&vt_frame),
+            chrome.clone(),
+            &theme_mid,
+            &palette_mid,
+            metrics.cell_w_pt(),
+            metrics.cell_h_pt(),
+            1.0,
+            true,
+            None,
+        );
+        match renderer
+            .render_offscreen_with_wake(&scene, Some(Arc::clone(&wake_cb)))
+            .expect("render_offscreen_with_wake should not error")
+        {
+            Some(f) => frames.push(f),
+            None => deferred_hits += 1,
+        }
+    }
+
+    // Drain all in-flight frames so completion handlers run and signal deferred wake.
+    for f in &frames {
+        assert!(
+            f.wait_completed(Duration::from_secs(5)),
+            "in-flight GPU frame must complete"
+        );
+    }
+    if deferred_hits > 0 {
+        // Give the completion handler a short moment to fire `wake_cb` after signaling sem.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while wake_count.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            wake_count.load(Ordering::Acquire) >= 1,
+            "deferred burst frame must trigger deferred wake callback (deferred_hits={deferred_hits})"
+        );
+    }
+
+    // Now render the final distinct frame (simulating forced rebuild after deferred wakeup) and
+    // confirm its pixels land on the IOSurface (not stuck on an earlier intermediate frame).
+    term.vt_write(b"prompt:~ > \r\n");
+    let final_vt = render_state.update(&term).expect("update final RenderState");
+    let final_scene = build_scene(
+        Some(&final_vt),
+        chrome,
+        &theme_final,
+        &palette_final,
+        metrics.cell_w_pt(),
+        metrics.cell_h_pt(),
+        1.0,
+        true,
+        None,
+    );
+    let final_frame = renderer
+        .render_offscreen_with_wake(&final_scene, Some(Arc::clone(&wake_cb)))
+        .expect("final render should succeed")
+        .expect("slot must be available after burst drains");
+    assert!(final_frame.wait_completed(Duration::from_secs(5)));
+    let (_w, _h, bpr, pixels) = final_frame
+        .read_pixels_bgra()
+        .expect("final frame readback should succeed");
+    let topbar_px = pixel_bgra(&pixels, bpr, (20.0 * scale) as u32, (10.0 * scale) as u32);
+    assert!(
+        rgb_close(topbar_px, palette_final.bar_bg, 3),
+        "final frame must show updated final topbar {:?}, got {:?} (deferred_hits={deferred_hits}, wakes={})",
+        palette_final.bar_bg,
+        topbar_px,
+        wake_count.load(Ordering::Acquire)
+    );
+    let bottom_text: String = final_vt
+        .rows_data
+        .iter()
+        .flat_map(|r| r.cells.iter())
+        .flat_map(|c| c.grapheme.iter())
+        .collect();
+    assert!(
+        bottom_text.contains("prompt:~ >"),
+        "final VT render state must include final scrolled prompt"
+    );
+
+    // Also verify manual window drag coordinate math used to avoid performWindowDragWithEvent warnings.
+    assert_eq!(
+        compute_window_drag_origin((100.0, 200.0), (145.0, 175.0), (50.0, 80.0)),
+        (95.0, 55.0)
     );
 }
