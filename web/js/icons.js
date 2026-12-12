@@ -170,6 +170,40 @@ export function isValidWorkspaceIcon(id) {
     return typeof id === "string" && ICON_BY_ID.has(id.trim());
 }
 
+/**
+ * Pick a uniformly random preset workspace icon slug, preferring icons not already
+ * present in `usedIds`. Falls back to all 64 preset icons once every icon is in use.
+ */
+export function pickRandomWorkspaceIconId(usedIds = []) {
+    const used = new Set();
+    if (Array.isArray(usedIds) || usedIds instanceof Set) {
+        for (const id of usedIds) {
+            if (typeof id === "string" && id.trim()) {
+                used.add(id.trim());
+            }
+        }
+    }
+    const candidates = WORKSPACE_ICONS.filter((entry) => !used.has(entry.id));
+    const pool = candidates.length > 0 ? candidates : WORKSPACE_ICONS;
+    let idx = 0;
+    if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
+        const buf = new Uint32Array(1);
+        const limit = 0x1_0000_0000 - (0x1_0000_0000 % pool.length);
+        let r = 0;
+        for (let attempt = 0; attempt < 16; attempt++) {
+            globalThis.crypto.getRandomValues(buf);
+            r = buf[0];
+            if (r < limit) {
+                break;
+            }
+        }
+        idx = r % pool.length;
+    } else {
+        idx = Math.floor(Math.random() * pool.length);
+    }
+    return pool[idx].id;
+}
+
 let spriteLoadPromise = null;
 let uiSpriteLoadPromise = null;
 

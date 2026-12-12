@@ -453,19 +453,53 @@ impl WindowSessionView {
         Some(workspace_icon_index(&active_ws.icon))
     }
 
-    /// Toggles the inline 64-icon picker for `ws_id` inside the Workspace popover.
+    /// Opens or closes the foreground 64-icon picker modal for `ws_id`.
     pub fn toggle_workspace_icon_picker(&mut self, ws_id: WorkspaceId) {
-        if self.icon_picker_workspace.as_deref() == Some(ws_id.as_str()) {
+        let already_open_for_ws = matches!(
+            &self.active_modal,
+            ActiveModal::WorkspaceIconPicker { workspace_id, .. } if workspace_id == &ws_id
+        );
+        if already_open_for_ws {
+            let mut eff = ViewEffects::default();
+            self.replace_active_modal(ActiveModal::None, &mut eff);
             self.icon_picker_workspace = None;
         } else {
-            self.icon_picker_workspace = Some(ws_id);
-            self.pending_delete_workspace = None;
+            let _ = self.open_workspace_icon_picker(ws_id);
         }
-        self.mark_dirty();
+    }
+
+    /// Opens the foreground self-drawn 64-icon picker modal for `workspace_id`.
+    pub fn open_workspace_icon_picker(&mut self, workspace_id: WorkspaceId) -> ViewEffects {
+        let mut eff = ViewEffects::default();
+        let Some(ws) = self.workspaces.iter().find(|w| w.id == workspace_id).cloned() else {
+            return eff;
+        };
+        let workspace_name = ws
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or("(Unnamed)")
+            .to_string();
+        self.active_popover = PopoverKind::None;
+        self.context_menu = None;
+        self.inline_tab_rename = None;
+        self.icon_picker_workspace = None;
+        self.pending_delete_workspace = None;
+        self.replace_active_modal(
+            ActiveModal::WorkspaceIconPicker {
+                workspace_id,
+                workspace_name,
+                current_icon: ws.icon,
+                scroll_y: 0.0,
+            },
+            &mut eff,
+        );
+        eff
     }
 
     /// Applies a chosen preset workspace icon, emitting `ClientControl::UpdateWorkspace`
-    /// and closing the inline icon picker.
+    /// and closing the icon picker modal.
     pub fn select_workspace_icon(&mut self, ws_id: WorkspaceId, icon_id: &str) -> Vec<WireFrame> {
         let normalized = normalize_workspace_icon_id(icon_id);
         let mut outbound = Vec::new();
@@ -481,7 +515,12 @@ impl WindowSessionView {
             ws.icon = normalized.to_string();
         }
         self.icon_picker_workspace = None;
-        self.mark_dirty();
+        if matches!(self.active_modal, ActiveModal::WorkspaceIconPicker { .. }) {
+            let mut eff = ViewEffects::default();
+            self.replace_active_modal(ActiveModal::None, &mut eff);
+        } else {
+            self.mark_dirty();
+        }
         outbound
     }
 
@@ -889,6 +928,11 @@ impl WindowSessionView {
                     && !self.workspaces.iter().any(|w| w.id == picker_ws)
                 {
                     self.icon_picker_workspace = None;
+                }
+                if let ActiveModal::WorkspaceIconPicker { workspace_id, .. } = &self.active_modal
+                    && !self.workspaces.iter().any(|w| w.id == *workspace_id)
+                {
+                    self.replace_active_modal(ActiveModal::None, effects);
                 }
                 if let Some(del_ws) = self.pending_delete_workspace.as_deref()
                     && !self.workspaces.iter().any(|w| w.id == del_ws)
@@ -2532,11 +2576,7 @@ impl WindowSessionView {
         let Some(tab) = self.tabs.get(tab_id) else {
             return false;
         };
-        let initial = tab
-            .custom_title
-            .as_deref()
-            .unwrap_or(&tab.title)
-            .to_string();
+        let initial = tab.display_title().to_string();
         let mut field = TextFieldState::new(initial).with_placeholder("Tab title");
         field.select_all();
         self.active_popover = PopoverKind::None;
@@ -2598,7 +2638,8 @@ impl WindowSessionView {
         let changed = match &mut self.active_modal {
             ActiveModal::Settings { scroll_y, .. }
             | ActiveModal::ThemeBrowser { scroll_y, .. }
-            | ActiveModal::FontBrowser { scroll_y, .. } => {
+            | ActiveModal::FontBrowser { scroll_y, .. }
+            | ActiveModal::WorkspaceIconPicker { scroll_y, .. } => {
                 let next = (*scroll_y + delta_y_pt).clamp(0.0, max_scroll);
                 if (next - *scroll_y).abs() > 0.01 {
                     *scroll_y = next;

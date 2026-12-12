@@ -7,11 +7,7 @@
 use dorat_core::Rgb;
 use dorat_core::config::Config;
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
-use dorat_core::icons::{
-    DEFAULT_WORKSPACE_ICON_ID, UiIconId, WORKSPACE_ICONS, resolve_workspace_icon,
-    workspace_icon_index,
-};
-use dorat_core::theme::parse_color;
+use dorat_core::icons::{UiIconId, resolve_workspace_icon, workspace_icon_index};
 use dorat_core::workspace::{TabExitState, TabId, TabMeta, Workspace, WorkspaceId};
 
 use crate::content_processor::CellSpan;
@@ -800,14 +796,6 @@ impl ChromeLayout {
     }
 }
 
-fn format_icon_notice(meta: &dorat_core::icons::WorkspaceIconMeta) -> String {
-    if meta.id == DEFAULT_WORKSPACE_ICON_ID {
-        format!("Icon: {} \u{00B7} {} (Default)", meta.label, meta.category)
-    } else {
-        format!("Icon: {} \u{00B7} {}", meta.label, meta.category)
-    }
-}
-
 fn build_workspace_popover(
     anchor_x: f32,
     anchor_y: f32,
@@ -822,32 +810,13 @@ fn build_workspace_popover(
     let row_h = 28.0_f32;
     let gap = 4.0_f32;
     let mut items = Vec::new();
-    let mut notices = Vec::new();
+    let notices = Vec::new();
 
-    if let Some(picker_ws_id) = state.icon_picker_workspace.as_deref()
-        && let Some(ws) = state.workspaces.iter().find(|w| w.id == picker_ws_id)
-    {
-        let hovered_icon_meta = match &state.hovered_target {
-            Some(HitTarget::PopoverItem(PopoverAction::SelectWorkspaceIcon(hid, icon_id)))
-                if hid == picker_ws_id =>
-            {
-                Some(resolve_workspace_icon(icon_id))
-            }
-            _ => None,
-        };
-        let active_meta = hovered_icon_meta.unwrap_or_else(|| resolve_workspace_icon(&ws.icon));
-        notices.push(format_icon_notice(active_meta));
-    }
-
-    let mut y = if notices.is_empty() {
-        anchor_y + 30.0
-    } else {
-        anchor_y + 28.0 + (notices.len() as f32) * 18.0 + 4.0
-    };
+    let mut y = anchor_y + 30.0;
 
     let icon_btn_w = 24.0_f32;
     let small_w = 22.0_f32;
-    let select_w = (inner_w - icon_btn_w - small_w * 4.0 - gap * 5.0).max(56.0);
+    let select_w = (inner_w - icon_btn_w - small_w * 2.0 - gap * 3.0).max(56.0);
 
     for ws in &state.workspaces {
         let is_active = state.active_workspace_id.as_deref() == Some(ws.id.as_str());
@@ -857,11 +826,9 @@ fn build_workspace_popover(
             .filter(|n| !n.trim().is_empty())
             .unwrap_or("(Unnamed)");
         let label = format!("{name} ({})", ws.tab_ids.len());
-        let dot = parse_color(&ws.color).unwrap_or(Rgb::new(0x89, 0xB4, 0xFA));
         let ws_icon_meta = resolve_workspace_icon(&ws.icon);
-        let picker_open_for_ws = state.icon_picker_workspace.as_deref() == Some(ws.id.as_str());
 
-        // Workspace preset icon button (Workspace atlas)
+        // Workspace preset icon button (clicking opens the foreground icon picker modal)
         let icon_toggle_target =
             HitTarget::PopoverItem(PopoverAction::ToggleWorkspaceIconPicker(ws.id.clone()));
         items.push(ChromeButton {
@@ -870,7 +837,7 @@ fn build_workspace_popover(
             sublabel: Some("Change Icon".to_string()),
             target: icon_toggle_target.clone(),
             enabled: true,
-            active: picker_open_for_ws,
+            active: false,
             hovered: state.hovered_target.as_ref() == Some(&icon_toggle_target),
             danger: false,
             color_dot: None,
@@ -889,12 +856,12 @@ fn build_workspace_popover(
             active: is_active,
             hovered: state.hovered_target.as_ref() == Some(&select_target),
             danger: false,
-            color_dot: Some(dot),
+            color_dot: None,
             icon_index: None,
             icon_atlas: IconAtlasKind::Workspace,
         });
 
-        // Modern Macintosh UI SVG action buttons: Rename, Color, IconGrid, Trash
+        // Modern Macintosh UI SVG action buttons: Rename, Trash
         let rename_target = HitTarget::PopoverItem(PopoverAction::RenameWorkspace(ws.id.clone()));
         items.push(ChromeButton {
             rect: RectF::new(select_x + select_w + gap, y, small_w, row_h),
@@ -910,52 +877,10 @@ fn build_workspace_popover(
             icon_atlas: IconAtlasKind::Ui,
         });
 
-        let color_target =
-            HitTarget::PopoverItem(PopoverAction::CycleWorkspaceColor(ws.id.clone()));
-        items.push(ChromeButton {
-            rect: RectF::new(select_x + select_w + small_w + gap * 2.0, y, small_w, row_h),
-            label: String::new(),
-            sublabel: Some("Color".to_string()),
-            target: color_target.clone(),
-            enabled: true,
-            active: false,
-            hovered: state.hovered_target.as_ref() == Some(&color_target),
-            danger: false,
-            color_dot: None,
-            icon_index: Some(UiIconId::Palette.index()),
-            icon_atlas: IconAtlasKind::Ui,
-        });
-
-        let icon_grid_target =
-            HitTarget::PopoverItem(PopoverAction::ToggleWorkspaceIconPicker(ws.id.clone()));
-        items.push(ChromeButton {
-            rect: RectF::new(
-                select_x + select_w + small_w * 2.0 + gap * 3.0,
-                y,
-                small_w,
-                row_h,
-            ),
-            label: String::new(),
-            sublabel: Some("Icon".to_string()),
-            target: icon_grid_target.clone(),
-            enabled: true,
-            active: picker_open_for_ws,
-            hovered: state.hovered_target.as_ref() == Some(&icon_grid_target),
-            danger: false,
-            color_dot: None,
-            icon_index: Some(UiIconId::IconGrid.index()),
-            icon_atlas: IconAtlasKind::Ui,
-        });
-
         let delete_target =
             HitTarget::PopoverItem(PopoverAction::DeleteWorkspaceRequest(ws.id.clone()));
         items.push(ChromeButton {
-            rect: RectF::new(
-                select_x + select_w + small_w * 3.0 + gap * 4.0,
-                y,
-                small_w,
-                row_h,
-            ),
+            rect: RectF::new(select_x + select_w + small_w + gap * 2.0, y, small_w, row_h),
             label: String::new(),
             sublabel: Some("Delete".to_string()),
             target: delete_target.clone(),
@@ -968,40 +893,6 @@ fn build_workspace_popover(
             icon_atlas: IconAtlasKind::Ui,
         });
         y += row_h + gap;
-
-        // 8x8 grid of all 64 preset workspace icons directly below the active picker row.
-        if picker_open_for_ws {
-            const GRID_COLS: usize = 8;
-            let tile_gap = 4.0_f32;
-            let tile_sz = ((inner_w - tile_gap * (GRID_COLS as f32 - 1.0)) / GRID_COLS as f32)
-                .clamp(20.0, 30.0);
-            let resolved_current_id = ws_icon_meta.id;
-            for (idx, meta) in WORKSPACE_ICONS.iter().enumerate() {
-                let row_i = idx / GRID_COLS;
-                let col_i = idx % GRID_COLS;
-                let tx = pop_x + pad + (col_i as f32) * (tile_sz + tile_gap);
-                let ty = y + (row_i as f32) * (tile_sz + tile_gap);
-                let target = HitTarget::PopoverItem(PopoverAction::SelectWorkspaceIcon(
-                    ws.id.clone(),
-                    meta.id.to_string(),
-                ));
-                items.push(ChromeButton {
-                    rect: RectF::new(tx, ty, tile_sz, tile_sz),
-                    label: String::new(),
-                    sublabel: Some(meta.label.to_string()),
-                    target: target.clone(),
-                    enabled: true,
-                    active: resolved_current_id == meta.id,
-                    hovered: state.hovered_target.as_ref() == Some(&target),
-                    danger: false,
-                    color_dot: None,
-                    icon_index: Some(meta.index),
-                    icon_atlas: IconAtlasKind::Workspace,
-                });
-            }
-            let grid_rows = WORKSPACE_ICONS.len().div_ceil(GRID_COLS) as f32;
-            y += grid_rows * tile_sz + (grid_rows - 1.0).max(0.0) * tile_gap + gap;
-        }
     }
 
     // "+ New Workspace" button at bottom (with UI Plus icon)

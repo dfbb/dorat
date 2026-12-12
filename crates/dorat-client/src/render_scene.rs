@@ -12,8 +12,8 @@ use smallvec::SmallVec;
 use crate::box_drawing::box_drawing_rects;
 use crate::chrome::{ChromeButton, ChromeLayout, RectF};
 use crate::modals::{
-    ContextMenuLayout, ModalButtonVisual, ModalFontRowVisual, ModalLabelVisual, ModalLayout,
-    ModalSectionCard, ModalSwatchCardVisual, ModalTextFieldVisual,
+    ContextMenuLayout, ModalButtonVisual, ModalFontRowVisual, ModalIconTileVisual,
+    ModalLabelVisual, ModalLayout, ModalSectionCard, ModalSwatchCardVisual, ModalTextFieldVisual,
 };
 use crate::text_field::{TextFieldState, is_wide_ui_char, measure_prefix_width};
 
@@ -1203,6 +1203,14 @@ fn emit_modal(
                 &mut scroll_layer.glyphs,
             );
         }
+        for tile in &modal.scroll_icon_tiles {
+            emit_modal_icon_tile(
+                tile,
+                palette,
+                &mut scroll_layer.quads,
+                &mut scroll_layer.icons,
+            );
+        }
 
         // Thin scrollbar track + thumb when content overflows viewport
         let max_scroll = modal.max_scroll();
@@ -1405,6 +1413,49 @@ fn emit_modal_label(
         ui_scale,
         glyphs,
     );
+}
+
+fn emit_modal_icon_tile(
+    tile: &ModalIconTileVisual,
+    palette: &ChromePalette,
+    quads: &mut Vec<QuadInstance>,
+    icons: &mut Vec<IconInstance>,
+) {
+    if tile.selected {
+        quads.push(QuadInstance {
+            x: tile.rect.x - 1.0,
+            y: tile.rect.y - 1.0,
+            w: tile.rect.w + 2.0,
+            h: tile.rect.h + 2.0,
+            color: palette.accent.to_f32_rgba(0.95),
+            radius: 7.0,
+        });
+    }
+    let bg = if tile.selected {
+        palette.accent.to_f32_rgba(0.28)
+    } else if tile.hovered {
+        palette.tab_hover_bg.to_f32_rgba(0.75)
+    } else {
+        palette.tab_hover_bg.to_f32_rgba(0.32)
+    };
+    quads.push(QuadInstance {
+        x: tile.rect.x,
+        y: tile.rect.y,
+        w: tile.rect.w,
+        h: tile.rect.h,
+        color: bg,
+        radius: 6.0,
+    });
+    let sz = (tile.rect.w.min(tile.rect.h) - 10.0).clamp(16.0, 26.0);
+    icons.push(IconInstance {
+        x: tile.rect.x + (tile.rect.w - sz) * 0.5,
+        y: tile.rect.y + (tile.rect.h - sz) * 0.5,
+        w: sz,
+        h: sz,
+        icon_index: tile.icon_index,
+        alpha: 1.0,
+        atlas: IconAtlasKind::Workspace,
+    });
 }
 
 fn emit_modal_button(

@@ -13,7 +13,7 @@ pub type WorkspaceId = String;
 pub type TabId = String;
 
 const DEFAULT_WORKSPACE_COLOR: &str = "#89b4fa";
-const DEFAULT_TAB_TITLE: &str = "Terminal";
+pub const DEFAULT_TAB_TITLE: &str = "Terminal";
 const PERSISTENCE_VERSION: u32 = 1;
 const STATE_PERSISTENCE_VERSION: u32 = 2;
 
@@ -47,9 +47,51 @@ pub struct TabMeta {
     pub rows: u16,
 }
 
+/// Extracts the last non-empty path component from a directory path (`/` or `\` separated)
+/// for use as a concise tab title fallback when a child program clears OSC 0/2.
+fn cwd_display_leaf(cwd: &str) -> Option<&str> {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed.trim_end_matches(['/', '\\']);
+    if stripped.is_empty() {
+        return Some(if trimmed.starts_with('\\') { "\\" } else { "/" });
+    }
+    let leaf = stripped
+        .rsplit(['/', '\\'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(leaf)
+}
+
+/// Computes a non-empty default tab title from an optional working directory,
+/// falling back to [`DEFAULT_TAB_TITLE`] (`"Terminal"`).
+pub fn default_tab_title_for_cwd(cwd: Option<&str>) -> String {
+    cwd.and_then(cwd_display_leaf)
+        .unwrap_or(DEFAULT_TAB_TITLE)
+        .to_string()
+}
+
 impl TabMeta {
     pub fn display_title(&self) -> &str {
-        self.custom_title.as_deref().unwrap_or(&self.title)
+        if let Some(custom) = self
+            .custom_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return custom;
+        }
+        let title = self.title.trim();
+        if !title.is_empty() {
+            return title;
+        }
+        if let Some(leaf) = self.cwd.as_deref().and_then(cwd_display_leaf) {
+            return leaf;
+        }
+        DEFAULT_TAB_TITLE
     }
 
     /// Returns normalized `(cols, rows)`, falling back to `80×25` whenever either dimension is `0`.
@@ -616,7 +658,19 @@ impl WorkspaceStore {
             .tabs
             .get_mut(tab_id)
             .ok_or_else(|| StoreError::TabNotFound(tab_id.to_string()))?;
-        tab.title = title;
+        let cleaned: String = title
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .to_string();
+        tab.title = if cleaned.is_empty() {
+            // TUI programs (e.g. coding agents like codex) often clear OSC 0/2 or pop an
+            // empty title stack on exit; restore a clean non-empty fallback instead of blanking the tab.
+            default_tab_title_for_cwd(tab.cwd.as_deref())
+        } else {
+            cleaned
+        };
         Ok(())
     }
 

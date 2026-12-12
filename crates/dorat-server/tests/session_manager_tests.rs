@@ -3980,3 +3980,139 @@ async fn test_checkpoint_rebaseline_after_history_reenable_and_clear_history_cac
         mgr2.shutdown();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_create_workspace_with_empty_icon_assigns_random_unused_preset() {
+    let tmp = TempDirGuard::new("create-ws-random-icon");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+    let mgr = ServerManager::new(opts).expect("create server manager");
+
+    let (cid, _out) = mgr.register_client(true, None);
+    mgr.process_client_control(
+        cid,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateWorkspace {
+            name: Some("AutoIcon".to_string()),
+            color: String::new(),
+            icon: String::new(),
+            cwd: None,
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let (wss, _, _) = mgr.workspaces_snapshot();
+    let created = wss
+        .iter()
+        .find(|w| w.name.as_deref() == Some("AutoIcon"))
+        .expect("AutoIcon workspace created");
+    assert!(
+        dorat_core::icons::is_valid_workspace_icon(&created.icon),
+        "expected valid preset icon, got {:?}",
+        created.icon
+    );
+    assert_ne!(
+        created.icon, "terminal",
+        "server must assign an unused random icon when CreateWorkspace omits icon"
+    );
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_osc_empty_title_after_coding_agent_exit_never_leaves_blank_tab_title() {
+    let tmp = TempDirGuard::new("agent-exit-empty-title");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+    let mgr = ServerManager::new(opts).expect("create server manager");
+
+    let (_, tabs, _) = mgr.workspaces_snapshot();
+    let tab_id = tabs[0].id.clone();
+
+    // Case 1: Tab has CWD via OSC 7 -> coding agent sets OSC 0 title -> exits clearing with OSC 0;\x07.
+    mgr.inject_tab_output(
+        &tab_id,
+        b"\x1b]7;file://localhost/tmp/agent-proj\x07\x1b]0;codex: editing\x07".to_vec(),
+    );
+    let (_, tabs_running, _) = mgr.workspaces_snapshot();
+    assert_eq!(tabs_running[0].title, "codex: editing");
+
+    mgr.inject_tab_output(&tab_id, b"\x1b]0;\x07".to_vec());
+    let (_, tabs_after_osc_clear, _) = mgr.workspaces_snapshot();
+    assert_eq!(
+        tabs_after_osc_clear[0].title, "agent-proj",
+        "empty OSC 0 on agent exit must restore CWD leaf instead of blank title"
+    );
+
+    // Case 2: New tab with NO CWD -> agent pushes empty title (CSI 22;0t), sets OSC 2, then pops (CSI 23;0t).
+    let (cid, _out) = mgr.register_client(true, None);
+    mgr.process_client_control(
+        cid,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    let (wss, _, _) = mgr.workspaces_snapshot();
+    let ws_id = wss[0].id.clone();
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateTab {
+            workspace_id: ws_id,
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+    let (_, all_tabs, _) = mgr.workspaces_snapshot();
+    let tab2_id = all_tabs
+        .iter()
+        .find(|t| t.id != tab_id)
+        .expect("second tab created")
+        .id
+        .clone();
+
+    mgr.inject_tab_output(&tab2_id, b"\x1b]2;claude-code\x07".to_vec());
+    let (_, tabs_mid, _) = mgr.workspaces_snapshot();
+    let t2_mid = tabs_mid.iter().find(|t| t.id == tab2_id).unwrap();
+    assert_eq!(t2_mid.title, "claude-code");
+
+    // Agent clears title with empty OSC 2 (BEL) or whitespace OSC 0 (ST) on exit -> restores "Terminal".
+    mgr.inject_tab_output(&tab2_id, b"\x1b]2;\x07".to_vec());
+    let (_, tabs_clear, _) = mgr.workspaces_snapshot();
+    let t2_clear = tabs_clear.iter().find(|t| t.id == tab2_id).unwrap();
+    assert_eq!(t2_clear.title, "Terminal");
+    assert_eq!(t2_clear.display_title(), "Terminal");
+
+    mgr.inject_tab_output(&tab2_id, b"\x1b]0;   \x1b\\".to_vec());
+    let (_, tabs_ws, _) = mgr.workspaces_snapshot();
+    let t2_ws = tabs_ws.iter().find(|t| t.id == tab2_id).unwrap();
+    assert_eq!(t2_ws.title, "Terminal");
+
+    mgr.shutdown();
+}

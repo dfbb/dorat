@@ -2733,80 +2733,93 @@ fn test_icon_only_workspace_button_and_64_icon_picker() {
     assert_eq!(ws_icons2.len(), 1);
     assert_eq!(ws_icons2[0].icon_index, rocket_idx);
 
-    // 3. Open Workspace popover and toggle inline 64-icon picker for ws-2.
+    // 3. Clicking workspace icon opens foreground WorkspaceIconPicker modal (NEVER inline in popover).
     view.active_popover = PopoverKind::Workspace;
     view.toggle_workspace_icon_picker("ws-2".to_string());
     let scene_picker = view
         .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
         .unwrap();
-    let pop = scene_picker
-        .chrome
-        .popover
-        .as_ref()
-        .expect("workspace popover open");
     assert!(
-        pop.notices
+        scene_picker.chrome.popover.is_none(),
+        "opening foreground icon picker modal must close the workspace dropdown popover"
+    );
+    let modal = scene_picker
+        .chrome
+        .modal
+        .as_ref()
+        .expect("foreground WorkspaceIconPicker modal open");
+    assert!(
+        modal
+            .static_labels
             .iter()
-            .any(|n| n.contains("Deploy") && n.contains("Coding")),
-        "expected selected icon notice, got: {:?}",
-        pop.notices
+            .any(|l| l.text.contains("Deploy") && l.text.contains("Coding")),
+        "expected selected icon caption in modal, got: {:?}",
+        modal.static_labels
     );
-
-    let picker_tiles: Vec<_> = pop
-        .items
-        .iter()
-        .filter(|btn| {
-            matches!(
-                btn.target,
-                HitTarget::PopoverItem(PopoverAction::SelectWorkspaceIcon(ref wid, _)) if wid == "ws-2"
-            )
-        })
-        .collect();
     assert_eq!(
-        picker_tiles.len(),
+        modal.scroll_icon_tiles.len(),
         WORKSPACE_ICON_COUNT,
-        "workspace icon picker must render all 64 preset icons"
+        "foreground workspace icon picker modal must render all 64 preset icons"
     );
-    for (i, tile) in picker_tiles.iter().enumerate() {
-        assert!(tile.label.is_empty());
-        assert_eq!(tile.icon_index, Some(WORKSPACE_ICONS[i].index));
-        assert_eq!(tile.active, WORKSPACE_ICONS[i].id == "rocket");
+    for (i, tile) in modal.scroll_icon_tiles.iter().enumerate() {
+        assert_eq!(tile.icon_index, WORKSPACE_ICONS[i].index);
+        assert_eq!(tile.selected, WORKSPACE_ICONS[i].id == "rocket");
+        assert_eq!(
+            tile.target,
+            ModalAction::WorkspaceIconPickerSelect(
+                "ws-2".to_string(),
+                WORKSPACE_ICONS[i].id.to_string()
+            )
+        );
     }
-    // 1 topbar ws icon + 2 row icon buttons + 64 picker tiles = 67 Workspace overlay icons!
+    // 1 topbar ws icon in base overlay + 64 picker tiles inside scissored modal scroll layer!
     let ws_icons_picker = scene_picker
         .overlay_icons
         .iter()
+        .chain(scene_picker.overlay_layers.iter().flat_map(|l| l.icons.iter()))
         .filter(|i| i.atlas == IconAtlasKind::Workspace)
         .count();
-    assert_eq!(ws_icons_picker, 1 + 2 + WORKSPACE_ICON_COUNT);
-    // Plus UI icons for topbar (Settings, Plus, Close) + popover row actions (Rename, Palette, IconGrid, Trash x 2) + New Workspace Plus
-    let ui_icons_picker = scene_picker
-        .overlay_icons
-        .iter()
-        .filter(|i| i.atlas == IconAtlasKind::Ui)
-        .count();
-    assert!(ui_icons_picker >= 12);
+    assert_eq!(ws_icons_picker, 1 + WORKSPACE_ICON_COUNT);
 
-    // Hovering an icon tile updates the notice line.
-    assert!(view.set_hovered_target(Some(HitTarget::PopoverItem(
-        PopoverAction::SelectWorkspaceIcon("ws-2".to_string(), "robot".to_string()),
+    // Hovering an icon tile in the modal updates the live caption line.
+    assert!(view.set_hovered_target(Some(HitTarget::ModalItem(
+        ModalAction::WorkspaceIconPickerSelect("ws-2".to_string(), "robot".to_string()),
     ))));
     let scene_hover = view
         .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
         .unwrap();
-    let pop_hover = scene_hover.chrome.popover.as_ref().unwrap();
+    let modal_hover = scene_hover.chrome.modal.as_ref().unwrap();
     assert!(
-        pop_hover
-            .notices
+        modal_hover
+            .static_labels
             .iter()
-            .any(|n| n.contains("AI Agent") && n.contains("AI & Data")),
-        "expected hovered icon label+category notice, got: {:?}",
-        pop_hover.notices
+            .any(|l| l.text.contains("AI Agent") && l.text.contains("AI & Data")),
+        "expected hovered icon label+category caption, got: {:?}",
+        modal_hover.static_labels
     );
 
-    // 4. Selecting an icon emits ClientControl::UpdateWorkspace { icon: Some(...) } and closes picker!
+    // On a short window, the foreground modal strictly clamps inside the viewport and supports scrolling.
+    let scene_tiny = view
+        .build_scene(PlatformChrome::MacOs, 420.0, 240.0, 8.0, 16.0, None)
+        .unwrap();
+    let modal_tiny = scene_tiny.chrome.modal.as_ref().unwrap();
+    assert!(modal_tiny.modal_rect.right() <= 420.0 && modal_tiny.modal_rect.bottom() <= 240.0);
+    assert!(
+        modal_tiny.max_scroll() > 0.0,
+        "foreground icon picker must scroll on short windows instead of overflowing off-screen"
+    );
+    let mx = modal_tiny.modal_rect.x + modal_tiny.modal_rect.w * 0.5;
+    let my = modal_tiny.modal_rect.y + modal_tiny.modal_rect.h * 0.5;
+    assert!(view.handle_modal_scroll(mx, my, 48.0));
+    let scene_scrolled = view
+        .build_scene(PlatformChrome::MacOs, 420.0, 240.0, 8.0, 16.0, None)
+        .unwrap();
+    assert!(scene_scrolled.chrome.modal.as_ref().unwrap().scroll_y > 0.0);
+
+    // 4. Selecting an icon emits ClientControl::UpdateWorkspace { icon: Some(...) } and closes modal!
     let out = view.select_workspace_icon("ws-2".to_string(), "brain");
     assert!(view.icon_picker_workspace.is_none());
+    assert!(!view.active_modal.is_open());
     assert!(out.iter().any(|f| matches!(
         f.parse_client_control().ok().flatten(),
         Some(ClientControl::UpdateWorkspace {

@@ -5,7 +5,8 @@ use dorat_core::grid::{
     compute_viewport_transform, inverse_map_point,
 };
 use dorat_core::workspace::{
-    CloseTabOutcome, StoreError, TabExitState, WorkspaceStore, parse_osc7_uri_to_local_path,
+    CloseTabOutcome, StoreError, TabExitState, TabMeta, WorkspaceStore,
+    parse_osc7_uri_to_local_path,
 };
 
 #[test]
@@ -683,4 +684,54 @@ fn test_workspace_icon_normalization_on_create_update_and_load() {
     assert_eq!(loaded.workspace("ws-3").unwrap().icon, "terminal");
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_empty_tab_title_after_agent_exit_restores_fallback_title() {
+    let mut store = WorkspaceStore::new_empty();
+    let (_ws, tab_id) = store.create_workspace(Some("Dev".into()), "#89b4fa".into(), "code".into());
+    assert_eq!(store.tab(&tab_id).unwrap().display_title(), "Terminal");
+
+    // 1. Coding agent (e.g. codex) sets a title, then clears it with empty OSC 0; on exit.
+    //    With no CWD set, title falls back to "Terminal" (never empty).
+    store
+        .set_tab_title(&tab_id, "codex — thinking".into())
+        .unwrap();
+    assert_eq!(
+        store.tab(&tab_id).unwrap().display_title(),
+        "codex — thinking"
+    );
+    store.set_tab_title(&tab_id, String::new()).unwrap();
+    assert_eq!(store.tab(&tab_id).unwrap().title, "Terminal");
+    assert_eq!(store.tab(&tab_id).unwrap().display_title(), "Terminal");
+
+    // 2. Whitespace / control-only titles also restore fallback cleanly.
+    store
+        .set_tab_cwd(&tab_id, Some("/Users/dfbb/Sites/apps/dorat/".into()))
+        .unwrap();
+    store.set_tab_title(&tab_id, "codex".into()).unwrap();
+    assert_eq!(store.tab(&tab_id).unwrap().display_title(), "codex");
+    store.set_tab_title(&tab_id, "  \x07\t ".into()).unwrap();
+    assert_eq!(store.tab(&tab_id).unwrap().title, "dorat");
+    assert_eq!(store.tab(&tab_id).unwrap().display_title(), "dorat");
+
+    // 3. Defense-in-depth: TabMeta::display_title never returns empty even if raw title is blank.
+    let blank_with_cwd = TabMeta {
+        id: "t-blank".into(),
+        workspace_id: "ws-1".into(),
+        title: "   ".into(),
+        custom_title: None,
+        cwd: Some(r"C:\work\my-agent\".into()),
+        exit_state: TabExitState::Running,
+        attention: false,
+        cols: 80,
+        rows: 25,
+    };
+    assert_eq!(blank_with_cwd.display_title(), "my-agent");
+
+    let blank_no_cwd = TabMeta {
+        cwd: None,
+        ..blank_with_cwd
+    };
+    assert_eq!(blank_no_cwd.display_title(), "Terminal");
 }

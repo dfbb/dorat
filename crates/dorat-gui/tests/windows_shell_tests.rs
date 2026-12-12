@@ -1,9 +1,10 @@
 use std::collections::HashSet;
 
 use dorat_client::{
-    ActiveModal, ChromeLayout, ChromeViewState, EXIT_BANNER_HEIGHT, HitTarget, PlatformChrome,
-    PopoverAction, PopoverKind, RectF, SettingsCategory, SettingsFields, TERMINAL_BOTTOM_PADDING_PT,
-    TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics, min_desktop_window_size,
+    ActiveModal, ChromeLayout, ChromeViewState, EXIT_BANNER_HEIGHT, HitTarget, ModalAction,
+    PlatformChrome, PopoverKind, RectF, SettingsCategory, SettingsFields,
+    TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics,
+    min_desktop_window_size,
 };
 use dorat_core::config::Config;
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
@@ -585,8 +586,12 @@ fn test_windows_chrome_icon_only_workspace_and_64_icon_picker_hit_test() {
             attention: false,
         }],
         active_tab_id: Some("tab-1".to_string()),
-        popover: PopoverKind::Workspace,
-        icon_picker_workspace: Some("ws-1".to_string()),
+        active_modal: ActiveModal::WorkspaceIconPicker {
+            workspace_id: "ws-1".to_string(),
+            workspace_name: "Work".to_string(),
+            current_icon: "terminal".to_string(),
+            scroll_y: 0.0,
+        },
         ..ChromeViewState::default()
     };
 
@@ -594,20 +599,19 @@ fn test_windows_chrome_icon_only_workspace_and_64_icon_picker_hit_test() {
     assert!(chrome.workspace_button.label.is_empty());
     assert_eq!(chrome.workspace_button.icon_index, Some(0));
 
-    let pop = chrome.popover.as_ref().expect("workspace popover open");
-    let icon_tiles: Vec<_> = pop
-        .items
-        .iter()
-        .filter(|b| matches!(b.target, HitTarget::PopoverItem(PopoverAction::SelectWorkspaceIcon(_, _))))
-        .collect();
-    assert_eq!(icon_tiles.len(), WORKSPACE_ICON_COUNT);
+    let modal_ref = chrome.modal.as_ref().expect("foreground icon picker modal");
+    assert_eq!(modal_ref.scroll_icon_tiles.len(), WORKSPACE_ICON_COUNT);
 
-    for tile in icon_tiles {
+    for tile in &modal_ref.scroll_icon_tiles {
         let (tx, ty) = center(tile.rect);
+        assert!(matches!(
+            chrome.hit_test(tx, ty),
+            HitTarget::ModalItem(ModalAction::WorkspaceIconPickerSelect(ref wid, _)) if wid == "ws-1"
+        ));
         assert_eq!(
             classify_nc_hit_test(tx, ty, win_w, win_h, false, 6.0, &chrome),
             HTCLIENT,
-            "64-icon picker tile must classify as HTCLIENT at ({tx}, {ty})"
+            "64-icon picker modal tile must classify as HTCLIENT at ({tx}, {ty})"
         );
     }
 }

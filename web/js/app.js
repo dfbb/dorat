@@ -5,6 +5,7 @@ import {
     DEFAULT_WORKSPACE_ICON_ID,
     WORKSPACE_ICONS,
     resolveWorkspaceIcon,
+    pickRandomWorkspaceIconId,
     ensureIconSpriteLoaded,
     ensureUiIconSpriteLoaded,
     createWorkspaceIconSvg,
@@ -182,6 +183,17 @@ export function formatTabTitle(tab, index = 0) {
     if (tab?.title && tab.title.trim()) {
         return tab.title.trim();
     }
+    if (typeof tab?.cwd === "string" && tab.cwd.trim()) {
+        const trimmed = tab.cwd.trim();
+        const stripped = trimmed.replace(/[\\/]+$/, "");
+        if (!stripped) {
+            return trimmed.startsWith("\\") ? "\\" : "/";
+        }
+        const parts = stripped.split(/[\\/]/).filter(Boolean);
+        if (parts.length > 0) {
+            return parts[parts.length - 1];
+        }
+    }
     return `Tab ${index + 1}`;
 }
 
@@ -206,7 +218,7 @@ export function createInitialViewState() {
         serverInfo: null,
         popoverOpen: false,
         iconPickerWsId: null,
-        colorPickerWsId: null,
+        reopenPopoverAfterWorkspaceModal: false,
         renamingTabId: null,
         renamingDraftValue: null,
         renameModalWsId: null,
@@ -279,9 +291,6 @@ export function reconcileStateSnapshot(targetState, msg) {
 
     if (targetState.iconPickerWsId && !nextWorkspaces.some((w) => w.id === targetState.iconPickerWsId)) {
         targetState.iconPickerWsId = null;
-    }
-    if (targetState.colorPickerWsId && !nextWorkspaces.some((w) => w.id === targetState.colorPickerWsId)) {
-        targetState.colorPickerWsId = null;
     }
     if (targetState.renameModalWsId && !nextWorkspaces.some((w) => w.id === targetState.renameModalWsId)) {
         targetState.renameModalWsId = null;
@@ -723,6 +732,12 @@ function initApp() {
         wsRenameInput: document.getElementById("ws-rename-input"),
         wsRenameCancelBtn: document.getElementById("ws-rename-cancel-btn"),
 
+        wsIconModal: document.getElementById("ws-icon-modal"),
+        wsIconModalTitle: document.getElementById("ws-icon-modal-title"),
+        wsIconModalCaption: document.getElementById("ws-icon-modal-caption"),
+        wsIconModalGrid: document.getElementById("ws-icon-modal-grid"),
+        wsIconModalCancelBtn: document.getElementById("ws-icon-modal-cancel-btn"),
+
         confirmDeleteModal: document.getElementById("confirm-delete-modal"),
         confirmDeleteTitle: document.getElementById("confirm-delete-title"),
         confirmDeleteMessage: document.getElementById("confirm-delete-message"),
@@ -1072,7 +1087,6 @@ function initApp() {
         }
         state.popoverOpen = false;
         state.iconPickerWsId = null;
-        state.colorPickerWsId = null;
         renderWorkspaceButton();
         if (dom.wsPopover) {
             dom.wsPopover.hidden = true;
@@ -1095,20 +1109,6 @@ function initApp() {
         });
         state.iconPickerWsId = null;
         renderWorkspaceButton();
-        renderWorkspacePopover();
-    }
-
-    function updateWorkspaceColor(workspaceId, color) {
-        const ws = state.workspaces.find((w) => w.id === workspaceId);
-        if (ws) {
-            ws.color = color;
-        }
-        wsClient?.sendControl({
-            type: "update_workspace",
-            workspace_id: workspaceId,
-            color,
-        });
-        state.colorPickerWsId = null;
         renderWorkspacePopover();
     }
 
@@ -1143,6 +1143,35 @@ function initApp() {
         state.renameModalWsId = null;
         dom.wsRenameModal.hidden = true;
         dom.wsRenameInput.value = "";
+    }
+
+    function openWorkspaceIconModal(ws, index = 0) {
+        if (!ws || !dom.wsIconModal || !dom.wsIconModalGrid) {
+            return;
+        }
+        closeWorkspacePopover();
+        closeContextMenu();
+        state.iconPickerWsId = ws.id;
+        const iconMeta = resolveWorkspaceIcon(ws.icon);
+        const wsLabel = formatWorkspaceLabel(ws, index);
+        if (dom.wsIconModalTitle) {
+            dom.wsIconModalTitle.textContent = `Choose Icon — ${wsLabel}`;
+        }
+        const grid = buildIconGridElement(iconMeta.id, dom.wsIconModalCaption, (chosenId) => {
+            updateWorkspaceIcon(ws.id, chosenId);
+            closeWorkspaceIconModal();
+        });
+        dom.wsIconModalGrid.replaceChildren(grid);
+        dom.wsIconModal.hidden = false;
+        dom.wsIconModalCancelBtn?.focus();
+    }
+
+    function closeWorkspaceIconModal() {
+        state.iconPickerWsId = null;
+        if (dom.wsIconModal) {
+            dom.wsIconModal.hidden = true;
+        }
+        dom.wsIconModalGrid?.replaceChildren();
     }
 
     function openNoticeModal(title, message) {
@@ -1296,8 +1325,6 @@ function initApp() {
         for (let i = 0; i < state.workspaces.length; i++) {
             const ws = state.workspaces[i];
             const isActive = ws.id === state.viewedWorkspaceId;
-            const isIconPickerOpen = state.iconPickerWsId === ws.id;
-            const isColorPickerOpen = state.colorPickerWsId === ws.id;
             const wsLabel = formatWorkspaceLabel(ws, i);
             const tabCount = Array.isArray(ws.tab_ids) ? ws.tab_ids.length : 0;
             const iconMeta = resolveWorkspaceIcon(ws.icon);
@@ -1312,16 +1339,12 @@ function initApp() {
             const iconBtn = document.createElement("button");
             iconBtn.type = "button";
             iconBtn.className = "ws-row-icon-btn";
-            iconBtn.classList.toggle("is-picker-open", isIconPickerOpen);
             iconBtn.title = `Change icon (${iconMeta.label})`;
             iconBtn.setAttribute("aria-label", `Change icon for ${wsLabel}`);
-            iconBtn.setAttribute("aria-expanded", isIconPickerOpen ? "true" : "false");
             iconBtn.appendChild(createWorkspaceIconSvg(iconMeta.id, 20));
             iconBtn.addEventListener("click", (e) => {
                 e.stopPropagation();
-                state.iconPickerWsId = isIconPickerOpen ? null : ws.id;
-                state.colorPickerWsId = null;
-                renderWorkspacePopover();
+                openWorkspaceIconModal(ws, i);
             });
             row.appendChild(iconBtn);
 
@@ -1360,38 +1383,6 @@ function initApp() {
                 openWorkspaceRenameModal(ws);
             });
 
-            const colorBtn = document.createElement("button");
-            colorBtn.type = "button";
-            colorBtn.className = "ws-row-action-btn";
-            colorBtn.classList.toggle("is-active", isColorPickerOpen);
-            colorBtn.title = "Change workspace color";
-            colorBtn.setAttribute("aria-label", `Change color for ${wsLabel}`);
-            colorBtn.setAttribute("aria-expanded", isColorPickerOpen ? "true" : "false");
-            colorBtn.appendChild(createUiIconSvg("palette", 15));
-            colorBtn.disabled = !connected;
-            colorBtn.addEventListener("click", (e) => {
-                e.stopPropagation();
-                state.colorPickerWsId = isColorPickerOpen ? null : ws.id;
-                state.iconPickerWsId = null;
-                renderWorkspacePopover();
-            });
-
-            const iconGridBtn = document.createElement("button");
-            iconGridBtn.type = "button";
-            iconGridBtn.className = "ws-row-action-btn";
-            iconGridBtn.classList.toggle("is-active", isIconPickerOpen);
-            iconGridBtn.title = "Choose workspace icon";
-            iconGridBtn.setAttribute("aria-label", `Choose icon for ${wsLabel}`);
-            iconGridBtn.setAttribute("aria-expanded", isIconPickerOpen ? "true" : "false");
-            iconGridBtn.appendChild(createUiIconSvg("icon-grid", 15));
-            iconGridBtn.disabled = !connected;
-            iconGridBtn.addEventListener("click", (e) => {
-                e.stopPropagation();
-                state.iconPickerWsId = isIconPickerOpen ? null : ws.id;
-                state.colorPickerWsId = null;
-                renderWorkspacePopover();
-            });
-
             const deleteBtn = document.createElement("button");
             deleteBtn.type = "button";
             deleteBtn.className = "ws-row-action-btn is-danger";
@@ -1404,57 +1395,9 @@ function initApp() {
                 requestWorkspaceDelete(ws, i);
             });
 
-            actions.append(renameBtn, colorBtn, iconGridBtn, deleteBtn);
+            actions.append(renameBtn, deleteBtn);
             row.appendChild(actions);
             group.appendChild(row);
-
-            if (isColorPickerOpen) {
-                const panel = document.createElement("div");
-                panel.className = "ws-color-picker-panel";
-                panel.addEventListener("click", (e) => e.stopPropagation());
-
-                const label = document.createElement("span");
-                label.className = "ws-color-picker-label";
-                label.textContent = "Color";
-
-                const swatches = document.createElement("div");
-                swatches.className = "ws-color-swatches";
-                for (const hex of WORKSPACE_COLORS) {
-                    const sw = document.createElement("button");
-                    sw.type = "button";
-                    sw.className = "ws-color-swatch";
-                    const selected = (ws.color || "").toLowerCase() === hex.toLowerCase();
-                    sw.classList.toggle("is-selected", selected);
-                    sw.style.backgroundColor = hex;
-                    sw.title = hex;
-                    sw.setAttribute("aria-label", `Set workspace color ${hex}`);
-                    sw.setAttribute("aria-pressed", selected ? "true" : "false");
-                    sw.addEventListener("click", (e) => {
-                        e.stopPropagation();
-                        updateWorkspaceColor(ws.id, hex);
-                    });
-                    swatches.appendChild(sw);
-                }
-
-                panel.append(label, swatches);
-                group.appendChild(panel);
-            }
-
-            if (isIconPickerOpen) {
-                const panel = document.createElement("div");
-                panel.className = "ws-icon-picker-panel";
-                panel.addEventListener("click", (e) => e.stopPropagation());
-
-                const caption = document.createElement("div");
-                caption.className = "ws-icon-picker-caption";
-
-                const grid = buildIconGridElement(iconMeta.id, caption, (chosenId) => {
-                    updateWorkspaceIcon(ws.id, chosenId);
-                });
-
-                panel.append(caption, grid);
-                group.appendChild(panel);
-            }
 
             fragment.appendChild(group);
         }
@@ -1794,7 +1737,7 @@ function initApp() {
         });
     }
 
-    function createWorkspace(name, iconId = DEFAULT_WORKSPACE_ICON_ID) {
+    function createWorkspace(name, iconId) {
         if (!wsClient?.isConnected()) {
             return;
         }
@@ -1806,12 +1749,15 @@ function initApp() {
             cell_h_px: 16,
         };
         const trimmed = typeof name === "string" ? name.trim() : "";
-        const icon = resolveWorkspaceIcon(iconId).id;
+        const chosenIcon =
+            typeof iconId === "string" && iconId.trim()
+                ? resolveWorkspaceIcon(iconId).id
+                : pickRandomWorkspaceIconId(state.workspaces.map((w) => w.icon));
         wsClient.sendControl({
             type: "create_workspace",
             name: trimmed || null,
             color: WORKSPACE_COLORS[0],
-            icon,
+            icon: chosenIcon,
             cwd: null,
             cols: target.cols,
             rows: target.rows,
@@ -1820,11 +1766,12 @@ function initApp() {
         });
     }
 
-    function openWorkspaceModal() {
+    function openWorkspaceModal({ reopenPopover = false } = {}) {
         closeWorkspacePopover();
         closeContextMenu();
+        state.reopenPopoverAfterWorkspaceModal = Boolean(reopenPopover);
         dom.workspaceNameInput.value = "";
-        state.modalSelectedIconId = DEFAULT_WORKSPACE_ICON_ID;
+        state.modalSelectedIconId = pickRandomWorkspaceIconId(state.workspaces.map((w) => w.icon));
         state.modalIconPickerOpen = false;
         renderWorkspaceModalIconPicker();
         dom.workspaceModal.hidden = false;
@@ -1996,8 +1943,9 @@ function initApp() {
         }
     });
 
-    dom.wsPopoverNewBtn.addEventListener("click", () => {
-        openWorkspaceModal();
+    dom.wsPopoverNewBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openWorkspaceModal({ reopenPopover: true });
     });
 
     dom.workspaceModalIconBtn.addEventListener("click", () => {
@@ -2155,16 +2103,23 @@ function initApp() {
         e.preventDefault();
         const name = dom.workspaceNameInput.value;
         const iconId = state.modalSelectedIconId;
+        const shouldReopen = state.reopenPopoverAfterWorkspaceModal;
+        state.reopenPopoverAfterWorkspaceModal = false;
         closeWorkspaceModal();
         createWorkspace(name, iconId);
+        if (shouldReopen) {
+            openWorkspacePopover();
+        }
     });
 
     dom.workspaceCancelBtn.addEventListener("click", () => {
+        state.reopenPopoverAfterWorkspaceModal = false;
         closeWorkspaceModal();
     });
 
     dom.workspaceModal.addEventListener("click", (e) => {
         if (e.target === dom.workspaceModal) {
+            state.reopenPopoverAfterWorkspaceModal = false;
             closeWorkspaceModal();
         }
     });
@@ -2263,6 +2218,16 @@ function initApp() {
         }
     });
 
+    dom.wsIconModalCancelBtn?.addEventListener("click", () => {
+        closeWorkspaceIconModal();
+    });
+
+    dom.wsIconModal?.addEventListener("click", (e) => {
+        if (e.target === dom.wsIconModal) {
+            closeWorkspaceIconModal();
+        }
+    });
+
     document.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
             if (state.contextMenu) {
@@ -2274,6 +2239,8 @@ function initApp() {
                 closeConfirmDeleteModal();
             } else if (!dom.wsRenameModal.hidden) {
                 closeWorkspaceRenameModal();
+            } else if (dom.wsIconModal && !dom.wsIconModal.hidden) {
+                closeWorkspaceIconModal();
             } else if (!dom.settingsModal.hidden) {
                 closeSettingsModal();
             } else if (!dom.workspaceModal.hidden) {

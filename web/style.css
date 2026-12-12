@@ -1057,6 +1057,22 @@ select {
     color: var(--text-muted);
     font-size: 13px;
     line-height: 1.5;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+.ws-icon-modal-card {
+    max-width: 400px;
+}
+
+.ws-icon-modal-grid {
+    max-height: min(56vh, 360px);
+    overflow-y: auto;
+    margin: 8px 0 14px;
+    padding: 4px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--bg);
 }
 
 .paste-textarea {

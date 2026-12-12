@@ -11,7 +11,9 @@ use dorat_core::config::{
 };
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
 use dorat_core::history_format::{compact_shell_history, is_safe_tab_id};
-use dorat_core::icons::{DEFAULT_WORKSPACE_ICON_ID, normalize_workspace_icon_id};
+use dorat_core::icons::{
+    DEFAULT_WORKSPACE_ICON_ID, normalize_workspace_icon_id, pick_random_workspace_icon_id,
+};
 use dorat_core::protocol::{
     ClientControl, ClientKind, PROTOCOL_VERSION, ResizeReason, ServerControl, TabGridSize,
     WireFrame, read_ipc_frame, write_ipc_frame,
@@ -1375,7 +1377,6 @@ impl ServerManager {
                 } else {
                     color
                 };
-                let icon = normalize_workspace_icon_id(&icon).to_string();
                 let size = TabGridSize {
                     cols: cols.unwrap_or(MIN_COLS).max(MIN_COLS),
                     rows: rows.unwrap_or(MIN_ROWS).max(MIN_ROWS),
@@ -1384,6 +1385,13 @@ impl ServerManager {
                 };
                 let (ws_id, tab_id) = {
                     let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                    let icon = if icon.trim().is_empty() {
+                        let used: Vec<&str> =
+                            store.workspaces().iter().map(|w| w.icon.as_str()).collect();
+                        pick_random_workspace_icon_id(&used).to_string()
+                    } else {
+                        normalize_workspace_icon_id(&icon).to_string()
+                    };
                     let (ws_id, tab_id) = store.create_workspace(name, color, icon);
                     if let Some(ref c) = cwd {
                         let _ = store.set_tab_cwd(&tab_id, Some(c.clone()));

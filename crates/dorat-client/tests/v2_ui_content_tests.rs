@@ -7,10 +7,12 @@ use bytes::Bytes;
 use dorat_client::{
     ActiveModal, ClientAction, ClientRuntime, ContentAction, ContextMenuAction, ContextMenuState,
     Endpoint, HitTarget, IconAtlasKind, LogicalLineCache, ModalAction, PlatformChrome,
-    PopoverAction, SettingsCategory, SettingsFieldId, SettingsFields, TextFieldKeyResult,
-    TextFieldState, ThemeTargetMode, WindowSessionView, build_search_url, match_at,
+    PopoverAction, PopoverKind, SettingsCategory, SettingsFieldId, SettingsFields,
+    TextFieldKeyResult, TextFieldState, ThemeTargetMode, WindowSessionView, build_search_url,
+    match_at,
 };
 use dorat_core::config::{Config, ConfigPatch, UrlClickMode, effective_scrollback_max_bytes};
+use dorat_core::icons::UiIconId;
 use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods};
 use dorat_core::protocol::{
     ClientControl, ClientKind, PROTOCOL_VERSION, ServerControl, WireFrame, decode_frame,
@@ -1692,4 +1694,285 @@ fn test_active_workspace_icon_index_tracks_switch_and_icon_picker() {
     // Switch back to ws1 -> returns to default "terminal" (0).
     let _ = view.select_workspace("ws1".to_string(), (800.0, 500.0), (8.0, 16.0));
     assert_eq!(view.active_workspace_icon_index(), Some(0));
+}
+
+#[test]
+fn test_delete_workspace_modals_wrap_long_messages_without_truncation() {
+    let long_cjk_name = "超长工作区名称-Workspace-With-Very-Long-Name-For-Wrap-Check";
+    let h = MockWsHarness::spawn(
+        "ws-delete-wrap",
+        Config::default(),
+        vec![
+            make_workspace("ws-busy", Some("(Unnamed)"), &["t1"]),
+            make_workspace("ws-empty-long", Some(long_cjk_name), &[]),
+        ],
+        vec![make_tab("t1", "ws-busy", "Shell")],
+        b"OK",
+    );
+
+    // 1. Non-empty workspace -> "Cannot Delete Workspace" Notice must auto-wrap across >=2 lines
+    //    so "Close all tabs first." is never truncated off the right edge.
+    h.runtime.handle_hit_target(
+        HitTarget::PopoverItem(PopoverAction::DeleteWorkspaceRequest("ws-busy".to_string())),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let scene_notice = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap()
+        .scene;
+    let notice = scene_notice.chrome.modal.as_ref().expect("Notice modal");
+    assert_eq!(notice.title, "Cannot Delete Workspace");
+    assert!(
+        notice.static_labels.len() >= 2,
+        "expected wrapped multi-line Notice labels, got: {:?}",
+        notice
+            .static_labels
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+    );
+    let notice_joined = notice
+        .static_labels
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        notice_joined.contains("Close all tabs first."),
+        "wrapped Notice must preserve full message, got: {notice_joined}"
+    );
+    let ok_top = notice.static_buttons[0].rect.y;
+    for lbl in &notice.static_labels {
+        let advance = 7.5 * lbl.scale;
+        let line_w: f32 = lbl
+            .text
+            .chars()
+            .map(|c| advance * if (c as u32) >= 0x1100 { 2.0 } else { 1.0 })
+            .sum();
+        assert!(
+            line_w <= lbl.max_w + 0.01,
+            "wrapped Notice line '{}' width {line_w:.1} exceeds max_w {:.1}",
+            lbl.text,
+            lbl.max_w
+        );
+        assert!(
+            lbl.y + 16.0 <= ok_top,
+            "wrapped Notice line at y={} overlaps OK button at y={ok_top}",
+            lbl.y
+        );
+    }
+
+    // Dismiss Notice, then open ConfirmDeleteWorkspace for a long CJK/ASCII workspace name.
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::DismissNotice),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    h.runtime.handle_hit_target(
+        HitTarget::PopoverItem(PopoverAction::DeleteWorkspaceRequest(
+            "ws-empty-long".to_string(),
+        )),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let scene_confirm = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap()
+        .scene;
+    let confirm = scene_confirm
+        .chrome
+        .modal
+        .as_ref()
+        .expect("ConfirmDeleteWorkspace modal");
+    assert_eq!(confirm.title, "Delete Workspace");
+    assert!(
+        confirm.static_labels.len() >= 2,
+        "expected wrapped ConfirmDeleteWorkspace labels for long CJK/ASCII name, got: {:?}",
+        confirm
+            .static_labels
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+    );
+    let confirm_btn_top = confirm.static_buttons[0].rect.y;
+    for lbl in &confirm.static_labels {
+        let advance = 7.5 * lbl.scale;
+        let line_w: f32 = lbl
+            .text
+            .chars()
+            .map(|c| advance * if (c as u32) >= 0x1100 { 2.0 } else { 1.0 })
+            .sum();
+        assert!(
+            line_w <= lbl.max_w + 0.01,
+            "wrapped ConfirmDeleteWorkspace line '{}' width {line_w:.1} exceeds max_w {:.1}",
+            lbl.text,
+            lbl.max_w
+        );
+        assert!(
+            lbl.y + 16.0 <= confirm_btn_top,
+            "wrapped ConfirmDeleteWorkspace line at y={} overlaps buttons at y={confirm_btn_top}",
+            lbl.y
+        );
+    }
+}
+
+#[test]
+fn test_workspace_popover_cleanup_keeps_open_on_create_and_assigns_random_icon() {
+    let mut ws1 = make_workspace("ws-1", Some("Main"), &["t1"]);
+    ws1.icon = "terminal".to_string();
+    let h = MockWsHarness::spawn(
+        "ws-popover-fixes",
+        Config::default(),
+        vec![ws1],
+        vec![make_tab("t1", "ws-1", "Shell")],
+        b"OK",
+    );
+    h.received_controls.lock().unwrap().clear();
+
+    // Open workspace dropdown popover.
+    h.runtime.handle_hit_target(HitTarget::WorkspaceButton, (1024.0, 684.0), (8.0, 16.0));
+    let scene_open = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap()
+        .scene;
+    let pop = scene_open
+        .chrome
+        .popover
+        .as_ref()
+        .expect("workspace popover open");
+    assert_eq!(pop.kind, PopoverKind::Workspace);
+
+    // 1. No color indicator dot ("提示球"), no Palette button, no redundant IconGrid button.
+    for btn in &pop.items {
+        assert!(
+            btn.color_dot.is_none(),
+            "workspace popover item {:?} must not render color_dot",
+            btn.target
+        );
+        if btn.icon_atlas == IconAtlasKind::Ui {
+            assert_ne!(
+                btn.icon_index,
+                Some(UiIconId::Palette.index()),
+                "workspace row must not render color-cycle Palette button"
+            );
+            assert_ne!(
+                btn.icon_index,
+                Some(UiIconId::IconGrid.index()),
+                "workspace row must not render redundant IconGrid button"
+            );
+        }
+    }
+    // Direct click on the workspace preset icon STILL opens the icon picker.
+    let icon_toggles: Vec<_> = pop
+        .items
+        .iter()
+        .filter(|b| {
+            b.target
+                == HitTarget::PopoverItem(PopoverAction::ToggleWorkspaceIconPicker(
+                    "ws-1".to_string(),
+                ))
+        })
+        .collect();
+    assert_eq!(
+        icon_toggles.len(),
+        1,
+        "only the left workspace preset icon button should toggle the icon picker"
+    );
+    assert_eq!(icon_toggles[0].icon_atlas, IconAtlasKind::Workspace);
+
+    // 2. Clicking "+ New Workspace" MUST keep the workspace dropdown open!
+    h.runtime.handle_hit_target(
+        HitTarget::PopoverItem(PopoverAction::CreateWorkspace),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let scene_after_create = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap()
+        .scene;
+    let pop_after = scene_after_create
+        .chrome
+        .popover
+        .as_ref()
+        .expect("workspace popover MUST remain open after clicking New Workspace");
+    assert_eq!(pop_after.kind, PopoverKind::Workspace);
+
+    // 3. CreateWorkspace MUST assign a valid random preset icon avoiding the existing "terminal" icon.
+    assert!(
+        h.wait_for_control(|c| matches!(c, ClientControl::CreateWorkspace { .. })),
+        "CreateWorkspace control frame emitted"
+    );
+    let created_icon = h
+        .received_controls
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|c| match c {
+            ClientControl::CreateWorkspace { icon, .. } => Some(icon.clone()),
+            _ => None,
+        })
+        .expect("CreateWorkspace icon recorded");
+    assert!(
+        dorat_core::icons::is_valid_workspace_icon(&created_icon),
+        "created workspace icon must be a valid preset icon, got {created_icon:?}"
+    );
+    assert_ne!(
+        created_icon, "terminal",
+        "newly created workspace should pick a random unused preset icon instead of hardcoding terminal"
+    );
+
+    // 4. Clicking a workspace's preset icon opens the foreground WorkspaceIconPicker modal
+    //    (NOT expanding inline inside the popover), and picking an icon sends UpdateWorkspace & closes it.
+    h.received_controls.lock().unwrap().clear();
+    h.runtime.handle_hit_target(
+        HitTarget::PopoverItem(PopoverAction::ToggleWorkspaceIconPicker("ws-1".to_string())),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let scene_modal = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap()
+        .scene;
+    assert!(
+        scene_modal.chrome.popover.is_none(),
+        "popover closes when foreground icon picker modal opens"
+    );
+    let icon_modal = scene_modal
+        .chrome
+        .modal
+        .as_ref()
+        .expect("foreground WorkspaceIconPicker modal open");
+    assert_eq!(icon_modal.scroll_icon_tiles.len(), dorat_core::icons::WORKSPACE_ICON_COUNT);
+
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::WorkspaceIconPickerSelect(
+            "ws-1".to_string(),
+            "compass".to_string(),
+        )),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    assert!(
+        h.wait_for_control(|c| matches!(
+            c,
+            ClientControl::UpdateWorkspace {
+                workspace_id,
+                icon: Some(icon),
+                ..
+            } if workspace_id == "ws-1" && icon == "compass"
+        )),
+        "selecting icon in foreground modal must emit UpdateWorkspace"
+    );
+    let scene_closed = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap()
+        .scene;
+    assert!(scene_closed.chrome.modal.is_none());
 }

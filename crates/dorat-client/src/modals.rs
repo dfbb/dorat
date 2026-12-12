@@ -15,14 +15,16 @@ use dorat_core::config::{
     MAX_HISTORY_SHELL_MAX_ENTRIES, MAX_OPACITY, MAX_SCROLLBACK_MAX_BYTES, MIN_FONT_SIZE,
     MIN_OPACITY, UrlClickMode, is_valid_search_url_template,
 };
-use dorat_core::icons::UiIconId;
+use dorat_core::icons::{
+    DEFAULT_WORKSPACE_ICON_ID, UiIconId, WORKSPACE_ICONS, resolve_workspace_icon,
+};
 use dorat_core::keybindings::{KeyActionId, KeyBinding};
 use dorat_core::security::MIN_REMOTE_PASSWORD_LEN;
 use dorat_core::theme::resolve_theme_spec;
 use dorat_core::workspace::{TabId, WorkspaceId};
 
 use crate::chrome::{HitTarget, RectF};
-use crate::text_field::TextFieldState;
+use crate::text_field::{TextFieldState, is_wide_ui_char};
 
 /// Six macOS System Settings sidebar categories covering every `config.toml` option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -546,6 +548,12 @@ pub enum ActiveModal {
         workspace_id: WorkspaceId,
         field: TextFieldState,
     },
+    WorkspaceIconPicker {
+        workspace_id: WorkspaceId,
+        workspace_name: String,
+        current_icon: String,
+        scroll_y: f32,
+    },
     ConfirmDeleteWorkspace {
         workspace_id: WorkspaceId,
         workspace_name: String,
@@ -680,6 +688,8 @@ pub enum ModalAction {
     WorkspaceRenameFocusField,
     WorkspaceRenameConfirm,
     WorkspaceRenameCancel,
+    WorkspaceIconPickerSelect(WorkspaceId, String),
+    WorkspaceIconPickerCancel,
     DeleteWorkspaceConfirm(WorkspaceId),
     DeleteWorkspaceCancel,
     QuitStopServerConfirm,
@@ -749,6 +759,17 @@ pub struct ModalFontRowVisual {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ModalIconTileVisual {
+    pub rect: RectF,
+    pub icon_index: u8,
+    pub label: String,
+    pub category: String,
+    pub selected: bool,
+    pub hovered: bool,
+    pub target: ModalAction,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModalLayout {
     pub backdrop_dismissible: bool,
     pub modal_rect: RectF,
@@ -768,6 +789,7 @@ pub struct ModalLayout {
     pub scroll_fields: Vec<ModalTextFieldVisual>,
     pub scroll_swatches: Vec<ModalSwatchCardVisual>,
     pub scroll_font_rows: Vec<ModalFontRowVisual>,
+    pub scroll_icon_tiles: Vec<ModalIconTileVisual>,
     pub font_preview_rect: Option<RectF>,
     pub font_preview_name: Option<String>,
     pub font_preview_size: f32,
@@ -820,6 +842,11 @@ impl ModalLayout {
             for fr in &self.scroll_font_rows {
                 if fr.rect.contains(x, y) {
                     return HitTarget::ModalItem(fr.target.clone());
+                }
+            }
+            for tile in &self.scroll_icon_tiles {
+                if tile.rect.contains(x, y) {
+                    return HitTarget::ModalItem(tile.target.clone());
                 }
             }
         }
@@ -969,6 +996,18 @@ pub fn compute_modal_layout(input: &ModalLayoutInput<'_>) -> Option<ModalLayout>
             preview_font,
         )),
         ActiveModal::WorkspaceRename { field, .. } => Some(build_workspace_rename_modal(input, field)),
+        ActiveModal::WorkspaceIconPicker {
+            workspace_id,
+            workspace_name,
+            current_icon,
+            scroll_y,
+        } => Some(build_workspace_icon_picker_modal(
+            input,
+            workspace_id,
+            workspace_name,
+            current_icon,
+            *scroll_y,
+        )),
         ActiveModal::ConfirmDeleteWorkspace {
             workspace_id,
             workspace_name,
@@ -1949,6 +1988,7 @@ fn build_settings_modal(
         scroll_fields,
         scroll_swatches: Vec::new(),
         scroll_font_rows: Vec::new(),
+        scroll_icon_tiles: Vec::new(),
         font_preview_rect: None,
         font_preview_name: None,
         font_preview_size: input.config.font_size,
@@ -2291,6 +2331,7 @@ fn build_theme_browser_modal(
         scroll_fields: Vec::new(),
         scroll_swatches,
         scroll_font_rows: Vec::new(),
+        scroll_icon_tiles: Vec::new(),
         font_preview_rect: None,
         font_preview_name: None,
         font_preview_size: input.config.font_size,
@@ -2440,6 +2481,7 @@ fn build_font_browser_modal(
         scroll_fields: Vec::new(),
         scroll_swatches: Vec::new(),
         scroll_font_rows,
+        scroll_icon_tiles: Vec::new(),
         font_preview_rect,
         font_preview_name: Some(preview_font.to_string()),
         font_preview_size: input.config.font_size,
@@ -2517,10 +2559,273 @@ fn build_workspace_rename_modal(
         scroll_fields: Vec::new(),
         scroll_swatches: Vec::new(),
         scroll_font_rows: Vec::new(),
+        scroll_icon_tiles: Vec::new(),
         font_preview_rect: None,
         font_preview_name: None,
         font_preview_size: input.config.font_size,
     }
+}
+
+fn format_workspace_icon_caption(meta: &dorat_core::icons::WorkspaceIconMeta) -> String {
+    if meta.id == DEFAULT_WORKSPACE_ICON_ID {
+        format!("Icon: {} \u{00B7} {} (Default)", meta.label, meta.category)
+    } else {
+        format!("Icon: {} \u{00B7} {}", meta.label, meta.category)
+    }
+}
+
+fn build_workspace_icon_picker_modal(
+    input: &ModalLayoutInput<'_>,
+    workspace_id: &str,
+    workspace_name: &str,
+    current_icon: &str,
+    raw_scroll_y: f32,
+) -> ModalLayout {
+    let modal_rect = clamp_modal_rect(404.0, 468.0, input.win_w, input.win_h);
+    let pad = 12.0_f32;
+    let header_h = 34.0_f32.min(modal_rect.h);
+    let caption_h = 22.0_f32;
+    let footer_h = 40.0_f32.min((modal_rect.h - header_h).max(0.0));
+    let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
+
+    let close_sz = 22.0_f32;
+    let close_button = (modal_rect.w >= 40.0 && header_h >= 24.0).then(|| ModalButtonVisual {
+        rect: RectF::new(
+            modal_rect.right() - close_sz - 8.0,
+            modal_rect.y + (header_h - close_sz) * 0.5,
+            close_sz,
+            close_sz,
+        ),
+        label: String::new(),
+        target: ModalAction::WorkspaceIconPickerCancel,
+        enabled: true,
+        active: false,
+        hovered: is_modal_hovered(input.hovered_target, &ModalAction::WorkspaceIconPickerCancel),
+        danger: false,
+        ui_icon: Some(UiIconId::Close),
+    });
+
+    let current_meta = resolve_workspace_icon(current_icon);
+    let hovered_meta = match input.hovered_target {
+        Some(HitTarget::ModalItem(ModalAction::WorkspaceIconPickerSelect(hid, icon_id)))
+            if hid == workspace_id =>
+        {
+            Some(resolve_workspace_icon(icon_id))
+        }
+        _ => None,
+    };
+    let active_meta = hovered_meta.unwrap_or(current_meta);
+
+    let static_labels = vec![ModalLabelVisual {
+        x: modal_rect.x + pad,
+        y: modal_rect.y + header_h + 6.0,
+        max_w: inner_w,
+        text: format_workspace_icon_caption(active_meta),
+        bold: false,
+        muted: true,
+        danger: false,
+        scale: 0.84,
+    }];
+
+    let vp_y = modal_rect.y + header_h + caption_h + 6.0;
+    let vp_bottom = (modal_rect.bottom() - footer_h).max(vp_y);
+    let vp = RectF::new(
+        modal_rect.x + pad,
+        vp_y,
+        inner_w,
+        (vp_bottom - vp_y).max(0.0),
+    );
+
+    let grid_cols: usize = if vp.w >= 260.0 { 8 } else { 4 };
+    let tile_gap = 6.0_f32;
+    let scrollbar_reserve = 8.0_f32;
+    let grid_w = (vp.w - scrollbar_reserve).max(40.0);
+    let tile_sz = ((grid_w - tile_gap * (grid_cols as f32 - 1.0)) / grid_cols as f32).clamp(24.0, 38.0);
+    let total_grid_w = (grid_cols as f32) * tile_sz + (grid_cols.saturating_sub(1) as f32) * tile_gap;
+    let grid_x0 = vp.x + ((grid_w - total_grid_w) * 0.5).max(0.0);
+    let grid_rows = WORKSPACE_ICONS.len().div_ceil(grid_cols);
+    let scroll_content_h =
+        4.0 + (grid_rows as f32) * tile_sz + (grid_rows.saturating_sub(1) as f32) * tile_gap + 4.0;
+
+    let max_scroll = (scroll_content_h - vp.h).max(0.0);
+    let clamped_scroll = if raw_scroll_y.is_finite() {
+        raw_scroll_y.clamp(0.0, max_scroll)
+    } else {
+        0.0
+    };
+
+    let mut scroll_icon_tiles = Vec::with_capacity(WORKSPACE_ICONS.len());
+    for (idx, meta) in WORKSPACE_ICONS.iter().enumerate() {
+        let row_i = idx / grid_cols;
+        let col_i = idx % grid_cols;
+        let tx = grid_x0 + (col_i as f32) * (tile_sz + tile_gap);
+        let ty = vp.y + 4.0 + (row_i as f32) * (tile_sz + tile_gap) - clamped_scroll;
+        let target = ModalAction::WorkspaceIconPickerSelect(
+            workspace_id.to_string(),
+            meta.id.to_string(),
+        );
+        scroll_icon_tiles.push(ModalIconTileVisual {
+            rect: RectF::new(tx, ty, tile_sz, tile_sz),
+            icon_index: meta.index,
+            label: meta.label.to_string(),
+            category: meta.category.to_string(),
+            selected: current_meta.id == meta.id,
+            hovered: is_modal_hovered(input.hovered_target, &target),
+            target,
+        });
+    }
+
+    let btn_h = 26.0_f32;
+    let btn_w = 88.0_f32.min(inner_w).max(0.0);
+    let btn_y = (modal_rect.bottom() - btn_h - 8.0).max(vp.bottom() + 4.0);
+    let static_buttons = vec![ModalButtonVisual {
+        rect: RectF::new(modal_rect.right() - btn_w - 12.0, btn_y, btn_w, btn_h),
+        label: "Cancel".to_string(),
+        target: ModalAction::WorkspaceIconPickerCancel,
+        enabled: true,
+        active: false,
+        hovered: is_modal_hovered(input.hovered_target, &ModalAction::WorkspaceIconPickerCancel),
+        danger: false,
+        ui_icon: None,
+    }];
+
+    let title = if workspace_name.trim().is_empty() || workspace_name == "(Unnamed)" {
+        "Choose Workspace Icon".to_string()
+    } else {
+        format!("Choose Icon \u{2014} {workspace_name}")
+    };
+
+    ModalLayout {
+        backdrop_dismissible: true,
+        modal_rect,
+        title,
+        close_button,
+        sidebar_rect: None,
+        static_cards: Vec::new(),
+        static_labels,
+        static_buttons,
+        static_fields: Vec::new(),
+        scroll_viewport: Some(vp),
+        scroll_content_h,
+        scroll_y: clamped_scroll,
+        scroll_cards: Vec::new(),
+        scroll_labels: Vec::new(),
+        scroll_buttons: Vec::new(),
+        scroll_fields: Vec::new(),
+        scroll_swatches: Vec::new(),
+        scroll_font_rows: Vec::new(),
+        scroll_icon_tiles,
+        font_preview_rect: None,
+        font_preview_name: None,
+        font_preview_size: input.config.font_size,
+    }
+}
+
+/// Wraps modal prose to fit inside `max_w` logical points using the same glyph advance
+/// model as `render_scene::emit_scrolled_ui_text` (`7.5 * scale * span`).
+fn wrap_modal_text(text: &str, max_w: f32, scale: f32) -> Vec<String> {
+    let advance = (7.5 * scale).max(1.0);
+    if max_w <= advance || text.is_empty() {
+        return if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![text.to_string()]
+        };
+    }
+
+    let char_w = |ch: char| -> f32 {
+        advance * if is_wide_ui_char(ch) { 2.0 } else { 1.0 }
+    };
+    let str_w = |s: &str| -> f32 { s.chars().map(char_w).sum() };
+
+    let mut lines = Vec::new();
+    for raw_para in text.split('\n') {
+        let para = raw_para.trim_end_matches('\r');
+        if para.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+
+        let mut cur = String::new();
+        let mut cur_w = 0.0_f32;
+        let mut last_space_byte: Option<usize> = None;
+
+        for ch in para.chars() {
+            let is_ws = ch == ' ' || ch == '\t';
+            if is_ws && cur.is_empty() {
+                continue;
+            }
+            let w = char_w(ch);
+
+            if cur_w + w <= max_w + 0.001 {
+                if is_ws {
+                    last_space_byte = Some(cur.len());
+                }
+                cur.push(ch);
+                cur_w += w;
+                continue;
+            }
+
+            if cur.is_empty() {
+                // Pathologically narrow max_w smaller than one wide char: emit char to guarantee progress.
+                cur.push(ch);
+                lines.push(std::mem::take(&mut cur));
+                cur_w = 0.0;
+                last_space_byte = None;
+                continue;
+            }
+
+            if is_ws {
+                let flushed = cur.trim_end().to_string();
+                if !flushed.is_empty() {
+                    lines.push(flushed);
+                }
+                cur.clear();
+                cur_w = 0.0;
+                last_space_byte = None;
+                continue;
+            }
+
+            if let Some(split_at) = last_space_byte {
+                let head = cur[..split_at].trim_end().to_string();
+                let tail = cur[split_at..].trim_start().to_string();
+                if !head.is_empty() {
+                    lines.push(head);
+                }
+                cur = tail;
+                cur_w = str_w(&cur);
+                last_space_byte = None;
+
+                if cur_w + w <= max_w + 0.001 {
+                    cur.push(ch);
+                    cur_w += w;
+                } else {
+                    if !cur.is_empty() {
+                        lines.push(std::mem::take(&mut cur));
+                    }
+                    cur.push(ch);
+                    cur_w = w;
+                }
+            } else {
+                // No whitespace break point on this line (e.g. CJK prose or long unbroken token).
+                let flushed = cur.trim_end().to_string();
+                if !flushed.is_empty() {
+                    lines.push(flushed);
+                }
+                cur.clear();
+                cur.push(ch);
+                cur_w = w;
+                last_space_byte = None;
+            }
+        }
+
+        let tail = cur.trim_end().to_string();
+        if !tail.is_empty() {
+            lines.push(tail);
+        }
+    }
+
+    lines
 }
 
 fn build_confirm_delete_workspace_modal(
@@ -2528,24 +2833,41 @@ fn build_confirm_delete_workspace_modal(
     workspace_id: &str,
     workspace_name: &str,
 ) -> ModalLayout {
-    let modal_rect = clamp_modal_rect(400.0, 156.0, input.win_w, input.win_h);
+    let desired_w = 400.0_f32;
     let pad = 12.0_f32;
-    let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
-
-    let static_labels = vec![ModalLabelVisual {
-        x: modal_rect.x + pad,
-        y: modal_rect.y + 44.0,
-        max_w: inner_w,
-        text: format!("Delete empty workspace \"{workspace_name}\"?"),
-        bold: false,
-        muted: false,
-        danger: false,
-        scale: 0.9,
-    }];
-
+    let scale = 0.9_f32;
+    let line_h = 20.0_f32;
     let btn_h = 28.0_f32;
+
+    let preview_w = clamp_modal_rect(desired_w, 156.0, input.win_w, input.win_h).w;
+    let preview_inner_w = (preview_w - pad * 2.0).max(0.0);
+    let message = format!("Delete empty workspace \"{workspace_name}\"?");
+    let wrapped = wrap_modal_text(&message, preview_inner_w, scale);
+    let needed_h = (44.0 + (wrapped.len().max(1) as f32) * line_h + 16.0 + btn_h + 12.0).max(156.0);
+
+    let modal_rect = clamp_modal_rect(desired_w, needed_h, input.win_w, input.win_h);
+    let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
     let btn_w = 96.0_f32.min((inner_w - 8.0) * 0.5).max(0.0);
     let btn_y = (modal_rect.bottom() - btn_h - 12.0).max(modal_rect.y + 76.0);
+
+    let mut static_labels = Vec::with_capacity(wrapped.len());
+    for (idx, line) in wrapped.into_iter().enumerate() {
+        let y = modal_rect.y + 44.0 + (idx as f32) * line_h;
+        if idx > 0 && y + 16.0 > btn_y - 4.0 {
+            break;
+        }
+        static_labels.push(ModalLabelVisual {
+            x: modal_rect.x + pad,
+            y,
+            max_w: inner_w,
+            text: line,
+            bold: false,
+            muted: false,
+            danger: false,
+            scale,
+        });
+    }
+
     let confirm_act = ModalAction::DeleteWorkspaceConfirm(workspace_id.to_string());
     let static_buttons = vec![
         ModalButtonVisual {
@@ -2589,6 +2911,7 @@ fn build_confirm_delete_workspace_modal(
         scroll_fields: Vec::new(),
         scroll_swatches: Vec::new(),
         scroll_font_rows: Vec::new(),
+        scroll_icon_tiles: Vec::new(),
         font_preview_rect: None,
         font_preview_name: None,
         font_preview_size: input.config.font_size,
@@ -2596,36 +2919,72 @@ fn build_confirm_delete_workspace_modal(
 }
 
 fn build_confirm_quit_stop_server_modal(input: &ModalLayoutInput<'_>) -> ModalLayout {
-    let modal_rect = clamp_modal_rect(420.0, 164.0, input.win_w, input.win_h);
+    let desired_w = 420.0_f32;
     let pad = 12.0_f32;
-    let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
+    let btn_h = 28.0_f32;
+    let primary_scale = 0.9_f32;
+    let secondary_scale = 0.82_f32;
+    let primary_lh = 20.0_f32;
+    let secondary_lh = 18.0_f32;
 
-    let static_labels = vec![
-        ModalLabelVisual {
+    let preview_w = clamp_modal_rect(desired_w, 164.0, input.win_w, input.win_h).w;
+    let preview_inner_w = (preview_w - pad * 2.0).max(0.0);
+    let primary_lines = wrap_modal_text(
+        "Stop the local dorat server and close all live tabs?",
+        preview_inner_w,
+        primary_scale,
+    );
+    let secondary_lines = wrap_modal_text(
+        "Running shell processes in all workspaces will terminate.",
+        preview_inner_w,
+        secondary_scale,
+    );
+    let body_h = (primary_lines.len().max(1) as f32) * primary_lh
+        + 4.0
+        + (secondary_lines.len().max(1) as f32) * secondary_lh;
+    let needed_h = (42.0 + body_h + 16.0 + btn_h + 12.0).max(164.0);
+
+    let modal_rect = clamp_modal_rect(desired_w, needed_h, input.win_w, input.win_h);
+    let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
+    let btn_w = 112.0_f32.min((inner_w - 8.0) * 0.5).max(0.0);
+    let btn_y = (modal_rect.bottom() - btn_h - 12.0).max(modal_rect.y + 92.0);
+
+    let mut static_labels = Vec::with_capacity(primary_lines.len() + secondary_lines.len());
+    let mut y = modal_rect.y + 42.0;
+    for (idx, line) in primary_lines.into_iter().enumerate() {
+        if idx > 0 && y + 16.0 > btn_y - 4.0 {
+            break;
+        }
+        static_labels.push(ModalLabelVisual {
             x: modal_rect.x + pad,
-            y: modal_rect.y + 42.0,
+            y,
             max_w: inner_w,
-            text: "Stop the local dorat server and close all live tabs?".to_string(),
+            text: line,
             bold: false,
             muted: false,
             danger: false,
-            scale: 0.9,
-        },
-        ModalLabelVisual {
+            scale: primary_scale,
+        });
+        y += primary_lh;
+    }
+    y += 4.0;
+    for line in secondary_lines {
+        if y + 15.0 > btn_y - 4.0 {
+            break;
+        }
+        static_labels.push(ModalLabelVisual {
             x: modal_rect.x + pad,
-            y: modal_rect.y + 66.0,
+            y,
             max_w: inner_w,
-            text: "Running shell processes in all workspaces will terminate.".to_string(),
+            text: line,
             bold: false,
             muted: true,
             danger: false,
-            scale: 0.82,
-        },
-    ];
+            scale: secondary_scale,
+        });
+        y += secondary_lh;
+    }
 
-    let btn_h = 28.0_f32;
-    let btn_w = 112.0_f32.min((inner_w - 8.0) * 0.5).max(0.0);
-    let btn_y = (modal_rect.bottom() - btn_h - 12.0).max(modal_rect.y + 92.0);
     let static_buttons = vec![
         ModalButtonVisual {
             rect: RectF::new(modal_rect.right() - btn_w * 2.0 - 20.0, btn_y, btn_w, btn_h),
@@ -2668,6 +3027,7 @@ fn build_confirm_quit_stop_server_modal(input: &ModalLayoutInput<'_>) -> ModalLa
         scroll_fields: Vec::new(),
         scroll_swatches: Vec::new(),
         scroll_font_rows: Vec::new(),
+        scroll_icon_tiles: Vec::new(),
         font_preview_rect: None,
         font_preview_name: None,
         font_preview_size: input.config.font_size,
@@ -2675,24 +3035,40 @@ fn build_confirm_quit_stop_server_modal(input: &ModalLayoutInput<'_>) -> ModalLa
 }
 
 fn build_notice_modal(input: &ModalLayoutInput<'_>, title: &str, message: &str) -> ModalLayout {
-    let modal_rect = clamp_modal_rect(400.0, 156.0, input.win_w, input.win_h);
+    let desired_w = 400.0_f32;
     let pad = 12.0_f32;
-    let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
-
-    let static_labels = vec![ModalLabelVisual {
-        x: modal_rect.x + pad,
-        y: modal_rect.y + 44.0,
-        max_w: inner_w,
-        text: message.to_string(),
-        bold: false,
-        muted: false,
-        danger: false,
-        scale: 0.88,
-    }];
-
+    let scale = 0.88_f32;
+    let line_h = 20.0_f32;
     let btn_h = 28.0_f32;
+
+    let preview_w = clamp_modal_rect(desired_w, 156.0, input.win_w, input.win_h).w;
+    let preview_inner_w = (preview_w - pad * 2.0).max(0.0);
+    let wrapped = wrap_modal_text(message, preview_inner_w, scale);
+    let needed_h = (44.0 + (wrapped.len().max(1) as f32) * line_h + 16.0 + btn_h + 12.0).max(156.0);
+
+    let modal_rect = clamp_modal_rect(desired_w, needed_h, input.win_w, input.win_h);
+    let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
     let btn_w = 84.0_f32.min(inner_w).max(0.0);
     let btn_y = (modal_rect.bottom() - btn_h - 12.0).max(modal_rect.y + 76.0);
+
+    let mut static_labels = Vec::with_capacity(wrapped.len());
+    for (idx, line) in wrapped.into_iter().enumerate() {
+        let y = modal_rect.y + 44.0 + (idx as f32) * line_h;
+        if idx > 0 && y + 16.0 > btn_y - 4.0 {
+            break;
+        }
+        static_labels.push(ModalLabelVisual {
+            x: modal_rect.x + pad,
+            y,
+            max_w: inner_w,
+            text: line,
+            bold: false,
+            muted: false,
+            danger: false,
+            scale,
+        });
+    }
+
     let static_buttons = vec![ModalButtonVisual {
         rect: RectF::new(modal_rect.right() - btn_w - 12.0, btn_y, btn_w, btn_h),
         label: "OK".to_string(),
@@ -2723,6 +3099,7 @@ fn build_notice_modal(input: &ModalLayoutInput<'_>, title: &str, message: &str) 
         scroll_fields: Vec::new(),
         scroll_swatches: Vec::new(),
         scroll_font_rows: Vec::new(),
+        scroll_icon_tiles: Vec::new(),
         font_preview_rect: None,
         font_preview_name: None,
         font_preview_size: input.config.font_size,

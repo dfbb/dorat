@@ -30,8 +30,9 @@ pub use content_processor::{
 };
 pub use modals::{
     ActiveModal, ContextMenuAction, ContextMenuItemLayout, ContextMenuLayout, ContextMenuState,
-    InlineTabRename, ModalAction, ModalButtonVisual, ModalFontRowVisual, ModalLabelVisual,
-    ModalLayout, ModalLayoutInput, ModalSectionCard, ModalSwatchCardVisual, ModalTextFieldVisual,
+    InlineTabRename, ModalAction, ModalButtonVisual, ModalFontRowVisual, ModalIconTileVisual,
+    ModalLabelVisual, ModalLayout, ModalLayoutInput, ModalSectionCard, ModalSwatchCardVisual,
+    ModalTextFieldVisual,
     SettingsCategory, SettingsFieldId, SettingsFields, ThemeFilter, ThemeSwatchPreview,
     ThemeTargetMode, build_theme_swatches, clamp_modal_rect, compose_theme_spec,
     compute_context_menu_layout, compute_modal_layout,

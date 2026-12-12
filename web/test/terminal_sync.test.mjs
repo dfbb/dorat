@@ -22,6 +22,7 @@ import {
     resolveWorkspaceIcon,
     normalizeWorkspaceIconId,
     isValidWorkspaceIcon,
+    pickRandomWorkspaceIconId,
     resolveUiIcon,
     isValidUiIcon,
     ensureIconSpriteLoaded,
@@ -43,6 +44,7 @@ import {
     evaluateWorkspaceDelete,
     performCloseActiveTab,
     normalizeTabCustomTitle,
+    formatTabTitle,
     computeContextMenuPosition,
     createTabStripController,
 } from "../js/app.js";
@@ -1552,4 +1554,48 @@ test("inline tab rename preserves renamingTabId, renamingDraftValue, focus, and 
     assert.equal(state.renamingTabId, null);
     assert.equal(state.renamingDraftValue, null);
     assert.equal(tabListEl.querySelector(".tab-rename-input"), null);
+});
+
+test("pickRandomWorkspaceIconId avoids used icons and workspace popover omits color/icon-grid action buttons", () => {
+    const drawn = new Set();
+    for (let i = 0; i < 24; i++) {
+        const id = pickRandomWorkspaceIconId([]);
+        assert.equal(isValidWorkspaceIcon(id), true);
+        drawn.add(id);
+    }
+    assert.ok(drawn.size >= 2, "random icon picker must not return a constant icon");
+
+    // Excluding 63 of 64 icons deterministically picks the remaining unused one.
+    const used63 = WORKSPACE_ICONS.slice(1).map((entry) => entry.id);
+    for (let i = 0; i < 6; i++) {
+        assert.equal(pickRandomWorkspaceIconId(used63), WORKSPACE_ICONS[0].id);
+    }
+
+    // Excluding "terminal" avoids returning "terminal".
+    for (let i = 0; i < 12; i++) {
+        const picked = pickRandomWorkspaceIconId(["terminal"]);
+        assert.equal(isValidWorkspaceIcon(picked), true);
+        assert.notEqual(picked, "terminal");
+    }
+
+    // Exhausted 64-icon list still falls back to a valid icon.
+    const all64 = WORKSPACE_ICONS.map((entry) => entry.id);
+    assert.equal(isValidWorkspaceIcon(pickRandomWorkspaceIconId(all64)), true);
+
+    // Verify web/js/app.js workspace popover rows omit color-picker and redundant icon-grid buttons,
+    // and open the foreground #ws-icon-modal instead of expanding inline inside the popover.
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const appSrc = fs.readFileSync(path.join(dir, "..", "js", "app.js"), "utf8");
+    const htmlSrc = fs.readFileSync(path.join(dir, "..", "index.html"), "utf8");
+    assert.doesNotMatch(appSrc, /createUiIconSvg\("palette"/);
+    assert.doesNotMatch(appSrc, /createUiIconSvg\("icon-grid"/);
+    assert.doesNotMatch(appSrc, /ws-color-picker-panel/);
+    assert.match(appSrc, /actions\.append\(renameBtn,\s*deleteBtn\)/);
+    assert.match(appSrc, /openWorkspaceIconModal\(ws,\s*i\)/);
+    assert.match(htmlSrc, /id="ws-icon-modal"/);
+
+    // formatTabTitle falls back to cwd basename or Tab N when agent exit clears tab.title.
+    assert.equal(formatTabTitle({ title: "", custom_title: null, cwd: "/Users/dfbb/Sites/apps/dorat/" }, 0), "dorat");
+    assert.equal(formatTabTitle({ title: "   ", custom_title: null, cwd: null }, 2), "Tab 3");
+    assert.equal(formatTabTitle({ title: "", custom_title: "Pinned", cwd: "/tmp/x" }, 0), "Pinned");
 });

@@ -15,7 +15,7 @@ use dorat_core::config::{
     update_config_in_place_batch,
 };
 use dorat_core::grid::compute_desktop_target_grid;
-use dorat_core::icons::DEFAULT_WORKSPACE_ICON_ID;
+use dorat_core::icons::pick_random_workspace_icon_id;
 use dorat_core::keybindings::{KeyActionId, KeyBinding, KeyCode, KeyMods, KeybindingsConfig};
 use dorat_core::protocol::{ClientControl, ClientKind, ProtocolError, WireFrame};
 use dorat_core::security::MIN_REMOTE_PASSWORD_LEN;
@@ -1012,6 +1012,14 @@ impl ClientRuntime {
                 view.replace_active_modal(ActiveModal::None, &mut eff);
                 actions.extend(eff.actions);
             }
+            ModalAction::WorkspaceIconPickerSelect(ws_id, icon_id) => {
+                outbound.extend(view.select_workspace_icon(ws_id, &icon_id));
+            }
+            ModalAction::WorkspaceIconPickerCancel => {
+                let mut eff = ViewEffects::default();
+                view.replace_active_modal(ActiveModal::None, &mut eff);
+                actions.extend(eff.actions);
+            }
             ModalAction::DeleteWorkspaceConfirm(ws_id) => {
                 let mut eff = ViewEffects::default();
                 view.replace_active_modal(ActiveModal::None, &mut eff);
@@ -1096,14 +1104,17 @@ impl ClientRuntime {
                 outbound.extend(view.select_workspace(ws_id, view_px, cell_px));
             }
             PopoverAction::CreateWorkspace => {
-                view.active_popover = PopoverKind::None;
+                // Keep the workspace dropdown menu open so the newly created workspace appears in place.
                 view.pending_delete_workspace = None;
                 view.icon_picker_workspace = None;
                 let target = compute_desktop_target_grid(view_px.0, view_px.1, cell_px.0, cell_px.1);
+                let used_icons: Vec<&str> =
+                    view.workspaces.iter().map(|w| w.icon.as_str()).collect();
+                let icon = pick_random_workspace_icon_id(&used_icons).to_string();
                 if let Ok(f) = WireFrame::client_control(&ClientControl::CreateWorkspace {
                     name: None,
                     color: WORKSPACE_COLOR_CYCLE[0].to_string(),
-                    icon: DEFAULT_WORKSPACE_ICON_ID.to_string(),
+                    icon,
                     cwd: None,
                     cols: Some(target.cols),
                     rows: Some(target.rows),
@@ -1137,7 +1148,7 @@ impl ClientRuntime {
                 view.mark_dirty();
             }
             PopoverAction::ToggleWorkspaceIconPicker(ws_id) => {
-                view.toggle_workspace_icon_picker(ws_id);
+                actions.extend(view.open_workspace_icon_picker(ws_id).actions);
             }
             PopoverAction::SelectWorkspaceIcon(ws_id, icon_id) => {
                 outbound.extend(view.select_workspace_icon(ws_id, &icon_id));
@@ -2260,10 +2271,12 @@ impl ClientRuntime {
             let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
             let (view_px, cell_px) = view.last_viewport_metrics();
             let target = compute_desktop_target_grid(view_px.0, view_px.1, cell_px.0, cell_px.1);
+            let used_icons: Vec<&str> = view.workspaces.iter().map(|w| w.icon.as_str()).collect();
+            let icon = pick_random_workspace_icon_id(&used_icons).to_string();
             if let Ok(f) = WireFrame::client_control(&ClientControl::CreateWorkspace {
                 name,
                 color: WORKSPACE_COLOR_CYCLE[0].to_string(),
-                icon: DEFAULT_WORKSPACE_ICON_ID.to_string(),
+                icon,
                 cwd: None,
                 cols: Some(target.cols),
                 rows: Some(target.rows),
@@ -2383,17 +2396,21 @@ fn enqueue_create_tab(
         }) {
             outbound.push(f);
         }
-    } else if let Ok(f) = WireFrame::client_control(&ClientControl::CreateWorkspace {
-        name: None,
-        color: WORKSPACE_COLOR_CYCLE[0].to_string(),
-        icon: DEFAULT_WORKSPACE_ICON_ID.to_string(),
-        cwd: None,
-        cols: Some(target.cols),
-        rows: Some(target.rows),
-        cell_w_px: Some(cw),
-        cell_h_px: Some(ch),
-    }) {
-        outbound.push(f);
+    } else {
+        let used_icons: Vec<&str> = view.workspaces.iter().map(|w| w.icon.as_str()).collect();
+        let icon = pick_random_workspace_icon_id(&used_icons).to_string();
+        if let Ok(f) = WireFrame::client_control(&ClientControl::CreateWorkspace {
+            name: None,
+            color: WORKSPACE_COLOR_CYCLE[0].to_string(),
+            icon,
+            cwd: None,
+            cols: Some(target.cols),
+            rows: Some(target.rows),
+            cell_w_px: Some(cw),
+            cell_h_px: Some(ch),
+        }) {
+            outbound.push(f);
+        }
     }
 }
 

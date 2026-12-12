@@ -120,6 +120,63 @@ pub fn is_valid_workspace_icon(id: &str) -> bool {
     WORKSPACE_ICONS.iter().any(|icon| icon.id == id)
 }
 
+fn next_random_u32() -> u32 {
+    let mut buf = [0u8; 4];
+    if getrandom::fill(&mut buf).is_ok() {
+        return u32::from_ne_bytes(buf);
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut x = nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    x as u32
+}
+
+fn random_index(len: usize) -> usize {
+    debug_assert!(len > 0);
+    let n = len as u32;
+    let limit = u32::MAX - (u32::MAX % n);
+    for _ in 0..16 {
+        let r = next_random_u32();
+        if r < limit {
+            return (r % n) as usize;
+        }
+    }
+    (next_random_u32() % n) as usize
+}
+
+/// Picks a uniformly random built-in workspace preset icon slug from all 64 presets.
+pub fn random_workspace_icon_id() -> &'static str {
+    WORKSPACE_ICONS[random_index(WORKSPACE_ICON_COUNT)].id
+}
+
+/// Picks a uniformly random built-in workspace preset icon slug, preferring icons not
+/// already present in `exclude`. Falls back to all 64 presets once every icon is used.
+pub fn pick_random_workspace_icon_id(exclude: &[&str]) -> &'static str {
+    let mut candidates = [&WORKSPACE_ICONS[0]; WORKSPACE_ICON_COUNT];
+    let mut count = 0usize;
+    for meta in &WORKSPACE_ICONS {
+        if !exclude.iter().any(|used| used.trim() == meta.id) {
+            candidates[count] = meta;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return random_workspace_icon_id();
+    }
+    candidates[random_index(count)].id
+}
+
 /// Total number of built-in modern Macintosh SVG UI control icons.
 pub const UI_ICON_COUNT: usize = 16;
 
