@@ -14,7 +14,9 @@ use dorat_core::protocol::{
     ClientControl, ClientKind, PROTOCOL_VERSION, ResizeReason, ServerControl, SnapshotPhase,
     WireFrame,
 };
-use dorat_core::security::normalize_remote_host;
+use dorat_core::security::{
+    REMOTE_PASSWORD_GENERATED_LEN, normalize_remote_host, validate_password_strength,
+};
 use dorat_core::workspace::WorkspaceStore;
 use dorat_server::is_local_server_running;
 use futures_util::StreamExt;
@@ -70,6 +72,7 @@ impl IsolatedEnv {
             .env("DORAT_HISTORY_DIR", &self.history_dir)
             .env("HOME", &self.home_dir)
             .env("BASH_SILENCE_DEPRECATION_WARNING", "1")
+            .env("DORAT_DISABLE_CLOUDFLARE_TUNNEL", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -112,6 +115,7 @@ impl IsolatedEnv {
             .env("DORAT_STATE_DIR", &self.state_dir)
             .env("DORAT_HISTORY_DIR", &self.history_dir)
             .env("HOME", &self.home_dir)
+            .env("DORAT_DISABLE_CLOUDFLARE_TUNNEL", "1")
             .output()
             .expect("run dorat cli")
     }
@@ -1261,4 +1265,204 @@ async fn test_e2e_v2_cold_start_double_crash_histfile_wal_repair_delete_guard_an
     drop(tx3);
     drop(rx3);
     assert!(env.run_cli(&["server", "stop"]).status.success());
+}
+
+#[test]
+fn test_e2e_first_run_materializes_high_strength_remote_password() {
+    let mut env = IsolatedEnv::new("first-run-pw");
+    let cfg_path = env.config_dir.join("config.toml");
+    assert!(
+        !cfg_path.exists(),
+        "fresh config dir must not contain config.toml before first launch"
+    );
+
+    env.spawn_server();
+
+    assert!(
+        cfg_path.exists(),
+        "first dorat server launch must materialize {}",
+        cfg_path.display()
+    );
+    let (cfg, warnings) = load_config_lenient(&cfg_path);
+    assert!(
+        warnings.is_empty(),
+        "materialized config.toml must parse cleanly; warnings: {warnings:?}"
+    );
+    assert!(
+        !cfg.remote.enabled,
+        "first-run config must keep remote.enabled = false"
+    );
+    assert_eq!(
+        cfg.remote.password.len(),
+        REMOTE_PASSWORD_GENERATED_LEN,
+        "first-run remote.password must be 32 chars"
+    );
+    assert!(
+        cfg.remote
+            .password
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "first-run remote.password must be URL-safe ASCII"
+    );
+    assert!(
+        validate_password_strength(&cfg.remote.password).is_ok(),
+        "first-run remote.password must pass validate_password_strength"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&cfg_path)
+            .expect("stat config.toml")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "first-run config.toml with generated password must have mode 0o600, got {mode:o}"
+        );
+    }
+
+    // Status output must never leak the generated remote password.
+    let status = env.run_cli(&["server", "status"]);
+    assert!(status.status.success());
+    let status_out = String::from_utf8_lossy(&status.stdout);
+    assert!(status_out.contains("dorat server: running"));
+    assert!(!status_out.contains(&cfg.remote.password));
+
+    // Subsequent launches must preserve the existing password verbatim.
+    assert!(env.run_cli(&["server", "stop"]).status.success());
+    env.spawn_server();
+    let (cfg_after, warnings_after) = load_config_lenient(&cfg_path);
+    assert!(warnings_after.is_empty());
+    assert_eq!(
+        cfg_after.remote.password, cfg.remote.password,
+        "existing config.toml remote.password must never be overwritten on subsequent launches"
+    );
+    assert!(env.run_cli(&["server", "stop"]).status.success());
+}
+
+#[test]
+fn test_e2e_remote_host_non_loopback_never_uses_local_config_password() {
+    let env = IsolatedEnv::new("remote-auth-iso");
+    let local_pw = "LocalOnlySecretPassword012345678";
+    assert_eq!(local_pw.len(), REMOTE_PASSWORD_GENERATED_LEN);
+    env.write_config(&format!(
+        "[remote]\n\
+         enabled = false\n\
+         password = \"{local_pw}\"\n"
+    ));
+
+    // 1. Non-loopback host without #token= or DORAT_REMOTE_PASSWORD must exit 2 immediately
+    //    and NEVER fall back to or leak local config.toml remote.password.
+    let out = Command::new(IsolatedEnv::bin())
+        .args(["--remote-host", "https://example.invalid"])
+        .env("DORAT_CONFIG_DIR", &env.config_dir)
+        .env("DORAT_STATE_DIR", &env.state_dir)
+        .env("DORAT_HISTORY_DIR", &env.history_dir)
+        .env("HOME", &env.home_dir)
+        .env("DORAT_DISABLE_CLOUDFLARE_TUNNEL", "1")
+        .env_remove("DORAT_REMOTE_PASSWORD")
+        .output()
+        .expect("run dorat --remote-host");
+
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit code 2, got {:?}; stderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stderr.contains("#token="),
+        "stderr should instruct passing #token=: {stderr}"
+    );
+    assert!(
+        stderr.contains("DORAT_REMOTE_PASSWORD"),
+        "stderr should instruct setting DORAT_REMOTE_PASSWORD: {stderr}"
+    );
+    assert!(
+        !stderr.contains(local_pw) && !stdout.contains(local_pw),
+        "local config password must never appear in stdout/stderr"
+    );
+
+    // 2. First-run auto-generated password on a fresh empty config dir must ALSO never be
+    //    used as a fallback for non-loopback --remote-host.
+    let fresh_env = IsolatedEnv::new("remote-auth-fresh");
+    let fresh_out = Command::new(IsolatedEnv::bin())
+        .args(["--remote-host", "https://example.invalid"])
+        .env("DORAT_CONFIG_DIR", &fresh_env.config_dir)
+        .env("DORAT_STATE_DIR", &fresh_env.state_dir)
+        .env("DORAT_HISTORY_DIR", &fresh_env.history_dir)
+        .env("HOME", &fresh_env.home_dir)
+        .env("DORAT_DISABLE_CLOUDFLARE_TUNNEL", "1")
+        .env_remove("DORAT_REMOTE_PASSWORD")
+        .output()
+        .expect("run dorat --remote-host on fresh config dir");
+    assert_eq!(fresh_out.status.code(), Some(2));
+    let (fresh_cfg, _) = load_config_lenient(&fresh_env.config_dir.join("config.toml"));
+    assert_eq!(fresh_cfg.remote.password.len(), REMOTE_PASSWORD_GENERATED_LEN);
+    let fresh_stderr = String::from_utf8_lossy(&fresh_out.stderr);
+    let fresh_stdout = String::from_utf8_lossy(&fresh_out.stdout);
+    assert!(
+        !fresh_stderr.contains(&fresh_cfg.remote.password)
+            && !fresh_stdout.contains(&fresh_cfg.remote.password),
+        "freshly generated local password must never leak in stdout/stderr"
+    );
+
+    // 3. Invalid --remote-host carrying a #token= secret must exit 2 and strip the fragment
+    //    from stderr so the secret is NEVER echoed back.
+    let leaked_secret = "SECRET_SHOULD_NOT_LEAK";
+    let bad_url = format!("https://example.invalid/#token={leaked_secret}&extra=1");
+    let bad_out = Command::new(IsolatedEnv::bin())
+        .args(["--remote-host", &bad_url])
+        .env("DORAT_CONFIG_DIR", &env.config_dir)
+        .env("DORAT_STATE_DIR", &env.state_dir)
+        .env("DORAT_HISTORY_DIR", &env.history_dir)
+        .env("HOME", &env.home_dir)
+        .env("DORAT_DISABLE_CLOUDFLARE_TUNNEL", "1")
+        .env_remove("DORAT_REMOTE_PASSWORD")
+        .output()
+        .expect("run dorat --remote-host with invalid fragment");
+
+    assert_eq!(
+        bad_out.status.code(),
+        Some(2),
+        "expected exit code 2 for invalid --remote-host fragment"
+    );
+    let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
+    let bad_stdout = String::from_utf8_lossy(&bad_out.stdout);
+    assert!(
+        !bad_stderr.contains(leaked_secret) && !bad_stdout.contains(leaked_secret),
+        "stderr/stdout must NEVER leak #token secret; stderr: {bad_stderr}"
+    );
+    assert!(
+        bad_stderr.contains("invalid --remote-host `https://example.invalid/`"),
+        "stderr should include sanitized base URL without fragment; stderr: {bad_stderr}"
+    );
+
+    // 4. Non-loopback plaintext HTTP with #token= (even with --allow-insecure-http) must
+    //    exit 2 and never leak the token.
+    let http_secret = "PLAIN_HTTP_SECRET_SHOULD_NOT_LEAK";
+    let http_url = format!("http://example.invalid:31577/#token={http_secret}");
+    let http_out = Command::new(IsolatedEnv::bin())
+        .args(["--remote-host", &http_url, "--allow-insecure-http"])
+        .env("DORAT_CONFIG_DIR", &env.config_dir)
+        .env("DORAT_STATE_DIR", &env.state_dir)
+        .env("DORAT_HISTORY_DIR", &env.history_dir)
+        .env("HOME", &env.home_dir)
+        .env("DORAT_DISABLE_CLOUDFLARE_TUNNEL", "1")
+        .env_remove("DORAT_REMOTE_PASSWORD")
+        .output()
+        .expect("run dorat --remote-host with plaintext http #token");
+
+    assert_eq!(http_out.status.code(), Some(2));
+    let http_stderr = String::from_utf8_lossy(&http_out.stderr);
+    let http_stdout = String::from_utf8_lossy(&http_out.stdout);
+    assert!(
+        !http_stderr.contains(http_secret) && !http_stdout.contains(http_secret),
+        "stderr/stdout must NEVER leak plaintext HTTP #token secret; stderr: {http_stderr}"
+    );
 }

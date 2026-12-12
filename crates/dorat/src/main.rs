@@ -1,5 +1,6 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
+use std::fmt;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -8,8 +9,10 @@ use dorat_core::config::{
     Config, default_config_path, load_config_lenient, update_config_in_place_batch,
 };
 use dorat_core::ipc_path::history_dir;
-use dorat_core::protocol::{ClientControl, ServerControl};
-use dorat_core::security::{SecurityError, normalize_remote_host};
+use dorat_core::protocol::{ClientControl, RemoteTunnelState, ServerControl};
+use dorat_core::security::{
+    SecurityError, generate_remote_password, parse_remote_host_with_token, strip_url_fragment,
+};
 use dorat_gui::{GuiEndpoint, GuiLaunchOpts};
 use dorat_server::{
     ServerOpts, ensure_local_server_running_with_history_dir, is_local_server_running, run_server,
@@ -18,7 +21,6 @@ use dorat_server::{
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-#[derive(Debug)]
 enum CliCommand {
     LocalGui,
     RemoteGui {
@@ -31,6 +33,28 @@ enum CliCommand {
     ServerRestart,
     Version,
     Help,
+}
+
+impl fmt::Debug for CliCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LocalGui => f.write_str("LocalGui"),
+            Self::RemoteGui {
+                host,
+                allow_insecure_http,
+            } => f
+                .debug_struct("RemoteGui")
+                .field("host", &strip_url_fragment(host))
+                .field("allow_insecure_http", allow_insecure_http)
+                .finish(),
+            Self::ServerRun => f.write_str("ServerRun"),
+            Self::ServerStatus => f.write_str("ServerStatus"),
+            Self::ServerStop => f.write_str("ServerStop"),
+            Self::ServerRestart => f.write_str("ServerRestart"),
+            Self::Version => f.write_str("Version"),
+            Self::Help => f.write_str("Help"),
+        }
+    }
 }
 
 fn parse_args() -> Result<CliCommand, String> {
@@ -79,7 +103,7 @@ fn parse_args() -> Result<CliCommand, String> {
                 allow_insecure_http = true;
             }
             other => {
-                return Err(format!("unknown argument: {other}"));
+                return Err(format!("unknown argument: {}", strip_url_fragment(other)));
             }
         }
         i += 1;
@@ -105,17 +129,19 @@ fn print_help() {
            dorat                                         Launch local GUI (auto-starts server)\n\
            dorat --remote-host <url> [--allow-insecure-http]\n\
                                                          Connect GUI to a remote dorat server\n\
+                                                         (supports https://<host>/#token=<secret>)\n\
            dorat server                                  Run headless background server\n\
            dorat server status|stop|restart              Manage local background server\n\
            dorat --version                               Print version and libghostty-vt build ID\n\
            dorat --help                                  Show this help\n\
          \n\
          ENVIRONMENT:\n\
-           DORAT_CONFIG_DIR      Override config directory\n\
-           DORAT_STATE_DIR       Override runtime/state directory\n\
-           DORAT_HISTORY_DIR     Override persistent history/session directory\n\
-           DORAT_REMOTE_PASSWORD Password for --remote-host (overrides config.toml)\n\
-           DORAT_WEB_DIR         Serve Web terminal assets from disk (dev override)"
+           DORAT_CONFIG_DIR                 Override config directory\n\
+           DORAT_STATE_DIR                  Override runtime/state directory\n\
+           DORAT_HISTORY_DIR                Override persistent history/session directory\n\
+           DORAT_REMOTE_PASSWORD            Password for --remote-host (overrides #token= / config.toml)\n\
+           DORAT_DISABLE_CLOUDFLARE_TUNNEL  Set to 1 to disable Cloudflare Quick Tunnel in dorat server\n\
+           DORAT_WEB_DIR                    Serve Web terminal assets from disk (dev override)"
     );
 }
 
@@ -129,7 +155,9 @@ fn init_tracing() {
 }
 
 /// Best-effort materialization of a complete default `config.toml` (all keys & tables)
-/// on first launch when no config file exists yet. Non-fatal if the directory is read-only.
+/// on first launch when no config file exists yet, pre-populated with a high-strength
+/// 32-character `remote.password` (`0o600` on Unix) while keeping `remote.enabled = false`.
+/// Non-fatal if the directory is read-only. Never overwrites an existing `config.toml`.
 fn ensure_initial_config_materialized(config_path: &Path) {
     let missing = matches!(
         std::fs::symlink_metadata(config_path),
@@ -138,7 +166,18 @@ fn ensure_initial_config_materialized(config_path: &Path) {
     if !missing {
         return;
     }
-    let cfg = Config::default();
+    let mut cfg = Config::default();
+    match generate_remote_password() {
+        Ok(pw) => {
+            cfg.remote.password = pw;
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "failed to generate initial remote password; continuing with empty password"
+            );
+        }
+    }
     if let Err(e) = update_config_in_place_batch(config_path, &cfg, &[]) {
         tracing::warn!(
             path = %config_path.display(),
@@ -146,6 +185,87 @@ fn ensure_initial_config_materialized(config_path: &Path) {
             "failed to materialize initial config.toml; continuing with in-memory defaults"
         );
     }
+}
+
+fn format_tunnel_status(remote_enabled: bool, remote_tunnel: &RemoteTunnelState) -> Option<String> {
+    match remote_tunnel {
+        RemoteTunnelState::Disabled => {
+            if remote_enabled {
+                Some("public=disabled".to_string())
+            } else {
+                None
+            }
+        }
+        RemoteTunnelState::Connecting { progress_pct, .. } => {
+            Some(format!("public=connecting({progress_pct}%)"))
+        }
+        RemoteTunnelState::Connected {
+            public_url, rtt_ms, ..
+        } => {
+            let safe_url = strip_url_fragment(public_url);
+            match rtt_ms {
+                Some(rtt) => Some(format!("public={safe_url} rtt={rtt}ms")),
+                None => Some(format!("public={safe_url}")),
+            }
+        }
+        RemoteTunnelState::Reconnecting { attempt, .. } => {
+            Some(format!("public=reconnecting(#{attempt})"))
+        }
+        RemoteTunnelState::Error { .. } => Some("public=error".to_string()),
+    }
+}
+
+fn format_server_status_report(report: &ServerControl) -> Option<String> {
+    let ServerControl::ServerStatusReport {
+        pid,
+        uptime_secs,
+        workspace_count,
+        tab_count,
+        local_clients,
+        remote_clients,
+        remote_enabled,
+        remote_listen_addr,
+        conpty_fallback,
+        remote_tunnel,
+        ..
+    } = report
+    else {
+        return None;
+    };
+
+    let remote_info = if *remote_enabled {
+        remote_listen_addr.as_deref().unwrap_or("enabled")
+    } else {
+        "disabled"
+    };
+    let tunnel_suffix = format_tunnel_status(*remote_enabled, remote_tunnel)
+        .map(|s| format!(", {s}"))
+        .unwrap_or_default();
+
+    Some(format!(
+        "dorat server: running (pid={pid}, uptime={uptime_secs}s, \
+         workspaces={workspace_count}, tabs={tab_count}, \
+         clients={local_clients} local/{remote_clients} remote, remote={remote_info}{tunnel_suffix}, \
+         conpty_fallback={conpty_fallback})"
+    ))
+}
+
+fn resolve_remote_password(
+    env_password: Option<String>,
+    url_token: Option<String>,
+    local_config_password: &str,
+    is_loopback: bool,
+) -> Option<String> {
+    if let Some(pw) = env_password.filter(|s| !s.is_empty()) {
+        return Some(pw);
+    }
+    if let Some(tok) = url_token.filter(|s| !s.is_empty()) {
+        return Some(tok);
+    }
+    if is_loopback && !local_config_password.is_empty() {
+        return Some(local_config_password.to_string());
+    }
+    None
 }
 
 fn main() -> ExitCode {
@@ -185,10 +305,13 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let enable_cloudflare_tunnel =
+                std::env::var("DORAT_DISABLE_CLOUDFLARE_TUNNEL").ok().as_deref() != Some("1");
             let opts = ServerOpts {
                 config_path,
                 state_dir,
                 history_dir: hist_dir,
+                enable_cloudflare_tunnel,
                 ..ServerOpts::default()
             };
             match rt.block_on(run_server(opts)) {
@@ -210,31 +333,14 @@ fn main() -> ExitCode {
                 &state_dir,
                 ClientControl::QueryServerStatus,
             )) {
-                Ok(ServerControl::ServerStatusReport {
-                    pid,
-                    uptime_secs,
-                    workspace_count,
-                    tab_count,
-                    local_clients,
-                    remote_clients,
-                    remote_enabled,
-                    remote_listen_addr,
-                    conpty_fallback,
-                    ..
-                }) => {
-                    let remote_info = if remote_enabled {
-                        remote_listen_addr.as_deref().unwrap_or("enabled")
+                Ok(report @ ServerControl::ServerStatusReport { .. }) => {
+                    if let Some(line) = format_server_status_report(&report) {
+                        println!("{line}");
+                        ExitCode::SUCCESS
                     } else {
-                        "disabled"
-                    };
-                    println!(
-                        "dorat server: running (pid={pid}, uptime={uptime_secs}s, \
-                         workspaces={workspace_count}, tabs={tab_count}, \
-                         clients={} local/{} remote, remote={remote_info}, \
-                         conpty_fallback={conpty_fallback})",
-                        local_clients, remote_clients
-                    );
-                    ExitCode::SUCCESS
+                        eprintln!("unexpected server status response");
+                        ExitCode::FAILURE
+                    }
                 }
                 Ok(other) => {
                     eprintln!("unexpected server status response: {other:?}");
@@ -355,21 +461,25 @@ fn main() -> ExitCode {
             allow_insecure_http,
         } => {
             init_tracing();
-            let normalized = match normalize_remote_host(&host, allow_insecure_http) {
-                Ok(url) => url,
-                Err(SecurityError::InsecureNonLoopbackHttp { host: bad_host }) => {
-                    eprintln!(
-                        "SECURITY ERROR: refusing to send remote password over plaintext HTTP/WS \
-                         to non-loopback host `{bad_host}`.\n\
-                         Use `https://` or pass `--allow-insecure-http` explicitly."
-                    );
-                    return ExitCode::from(2);
-                }
-                Err(e) => {
-                    eprintln!("invalid --remote-host `{host}`: {e}");
-                    return ExitCode::from(2);
-                }
-            };
+            let (normalized, url_token) =
+                match parse_remote_host_with_token(&host, allow_insecure_http) {
+                    Ok(parsed) => parsed,
+                    Err(SecurityError::InsecureNonLoopbackHttp { host: bad_host }) => {
+                        eprintln!(
+                            "SECURITY ERROR: refusing to send remote password over plaintext HTTP/WS \
+                             to non-loopback host `{bad_host}`.\n\
+                             Use `https://` or pass `--allow-insecure-http` explicitly."
+                        );
+                        return ExitCode::from(2);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "invalid --remote-host `{}`: {e}",
+                            strip_url_fragment(&host)
+                        );
+                        return ExitCode::from(2);
+                    }
+                };
 
             if !normalized.is_tls && !normalized.is_loopback {
                 tracing::warn!(
@@ -381,19 +491,31 @@ fn main() -> ExitCode {
             let config_path = default_config_path();
             ensure_initial_config_materialized(&config_path);
             let (cfg, _warnings) = load_config_lenient(&config_path);
-            let password = std::env::var("DORAT_REMOTE_PASSWORD")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| cfg.remote.password.clone());
-
-            if password.is_empty() {
-                eprintln!(
-                    "error: no remote password configured. Set DORAT_REMOTE_PASSWORD or \
-                     `remote.password` in {}",
-                    config_path.display()
-                );
-                return ExitCode::from(2);
-            }
+            let password = match resolve_remote_password(
+                std::env::var("DORAT_REMOTE_PASSWORD").ok(),
+                url_token,
+                &cfg.remote.password,
+                normalized.is_loopback,
+            ) {
+                Some(pw) => pw,
+                None => {
+                    if normalized.is_loopback {
+                        eprintln!(
+                            "error: no remote password configured. Pass `https://<host>/#token=<secret>`, \
+                             set DORAT_REMOTE_PASSWORD, or set `remote.password` in {}",
+                            config_path.display()
+                        );
+                    } else {
+                        eprintln!(
+                            "error: remote password is required for non-loopback host `{}` \
+                             (local config.toml remote.password is never sent to external hosts).\n\
+                             Pass `https://<host>/#token=<secret>` or set DORAT_REMOTE_PASSWORD.",
+                            normalized.http_base
+                        );
+                    }
+                    return ExitCode::from(2);
+                }
+            };
 
             let opts = GuiLaunchOpts {
                 endpoint: GuiEndpoint::Remote {
@@ -424,4 +546,251 @@ fn wait_until_stopped(state_dir: &Path, timeout: Duration) -> bool {
         std::thread::sleep(Duration::from_millis(25));
     }
     !is_local_server_running(state_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dorat_core::protocol::TunnelStage;
+    use dorat_core::security::{
+        REMOTE_PASSWORD_GENERATED_LEN, normalize_remote_host, validate_password_strength,
+    };
+
+    fn make_status_report(
+        remote_enabled: bool,
+        remote_listen_addr: Option<&str>,
+        remote_tunnel: RemoteTunnelState,
+    ) -> ServerControl {
+        ServerControl::ServerStatusReport {
+            pid: 4242,
+            version: "0.1.0".to_string(),
+            vt_build_id: "vt-test".to_string(),
+            workspace_count: 1,
+            tab_count: 2,
+            local_clients: 1,
+            remote_clients: 0,
+            remote_enabled,
+            remote_listen_addr: remote_listen_addr.map(str::to_string),
+            conpty_fallback: false,
+            uptime_secs: 99,
+            remote_tunnel,
+            remote_tunnel_logs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_cli_command_and_gui_endpoint_redacted_debug() {
+        let secret_token = "TOKEN_SECRET_SHOULD_NOT_APPEAR_999";
+        let cmd = CliCommand::RemoteGui {
+            host: format!("https://bright-otter.trycloudflare.com/#token={secret_token}"),
+            allow_insecure_http: false,
+        };
+        let cmd_dbg = format!("{cmd:?}");
+        assert!(
+            cmd_dbg.contains("https://bright-otter.trycloudflare.com/"),
+            "CliCommand Debug should preserve safe base URL: {cmd_dbg}"
+        );
+        assert!(
+            !cmd_dbg.contains(secret_token) && !cmd_dbg.contains("#token="),
+            "CliCommand Debug must strip #token fragment: {cmd_dbg}"
+        );
+
+        let url = normalize_remote_host("https://bright-otter.trycloudflare.com", false).unwrap();
+        let secret_pw = "PASSWORD_SECRET_SHOULD_NOT_APPEAR_888";
+        let ep = GuiEndpoint::Remote {
+            url,
+            password: secret_pw.to_string(),
+        };
+        let ep_dbg = format!("{ep:?}");
+        assert!(
+            ep_dbg.contains("[REDACTED]"),
+            "GuiEndpoint::Remote Debug must show [REDACTED]: {ep_dbg}"
+        );
+        assert!(
+            !ep_dbg.contains(secret_pw),
+            "GuiEndpoint::Remote Debug must never leak password: {ep_dbg}"
+        );
+    }
+
+    #[test]
+    fn test_server_status_formatting_for_all_tunnel_states() {
+        let disabled = make_status_report(false, None, RemoteTunnelState::Disabled);
+        let disabled_line = format_server_status_report(&disabled).unwrap();
+        assert!(disabled_line.contains("remote=disabled"));
+        assert!(!disabled_line.contains("public="));
+
+        let remote_on_tunnel_off = make_status_report(
+            true,
+            Some("127.0.0.1:31577"),
+            RemoteTunnelState::Disabled,
+        );
+        let remote_on_tunnel_off_line = format_server_status_report(&remote_on_tunnel_off).unwrap();
+        assert!(remote_on_tunnel_off_line.contains("remote=127.0.0.1:31577"));
+        assert!(remote_on_tunnel_off_line.contains("public=disabled"));
+
+        let connected_rtt = make_status_report(
+            true,
+            Some("127.0.0.1:31577"),
+            RemoteTunnelState::Connected {
+                public_url: "https://bright-otter.trycloudflare.com".to_string(),
+                edge_colo: Some("SJC".to_string()),
+                rtt_ms: Some(38),
+            },
+        );
+        let connected_rtt_line = format_server_status_report(&connected_rtt).unwrap();
+        assert!(
+            connected_rtt_line.contains("public=https://bright-otter.trycloudflare.com rtt=38ms"),
+            "got: {connected_rtt_line}"
+        );
+        assert!(!connected_rtt_line.contains("#token="));
+
+        let connected_no_rtt = make_status_report(
+            true,
+            Some("127.0.0.1:31577"),
+            RemoteTunnelState::Connected {
+                public_url: "https://bright-otter.trycloudflare.com".to_string(),
+                edge_colo: None,
+                rtt_ms: None,
+            },
+        );
+        let connected_no_rtt_line = format_server_status_report(&connected_no_rtt).unwrap();
+        assert!(
+            connected_no_rtt_line.contains("public=https://bright-otter.trycloudflare.com,"),
+            "got: {connected_no_rtt_line}"
+        );
+        assert!(!connected_no_rtt_line.contains("rtt="));
+
+        let connecting = make_status_report(
+            true,
+            Some("127.0.0.1:31577"),
+            RemoteTunnelState::Connecting {
+                stage: TunnelStage::ConnectingQuic,
+                progress_pct: 65,
+                detail: "Connecting QUIC...".to_string(),
+            },
+        );
+        let connecting_line = format_server_status_report(&connecting).unwrap();
+        assert!(
+            connecting_line.contains("public=connecting(65%)"),
+            "got: {connecting_line}"
+        );
+
+        let reconnecting = make_status_report(
+            true,
+            Some("127.0.0.1:31577"),
+            RemoteTunnelState::Reconnecting {
+                public_url: Some("https://bright-otter.trycloudflare.com".to_string()),
+                stage: TunnelStage::Backoff,
+                progress_pct: 40,
+                attempt: 2,
+                last_error: "timed out".to_string(),
+            },
+        );
+        let reconnecting_line = format_server_status_report(&reconnecting).unwrap();
+        assert!(
+            reconnecting_line.contains("public=reconnecting(#2)"),
+            "got: {reconnecting_line}"
+        );
+
+        let errored = make_status_report(
+            false,
+            None,
+            RemoteTunnelState::Error {
+                message: "config.toml is read-only".to_string(),
+                retry_in_secs: None,
+            },
+        );
+        let errored_line = format_server_status_report(&errored).unwrap();
+        assert!(
+            errored_line.contains("public=error"),
+            "got: {errored_line}"
+        );
+    }
+
+    #[test]
+    fn test_resolve_remote_password_precedence_and_non_loopback_isolation() {
+        let local_pw = "LocalMachineAutoGeneratedPass123";
+
+        // Non-loopback NEVER falls back to local config password.
+        assert_eq!(
+            resolve_remote_password(None, None, local_pw, false),
+            None
+        );
+        assert_eq!(
+            resolve_remote_password(Some(String::new()), None, local_pw, false),
+            None
+        );
+        assert_eq!(
+            resolve_remote_password(None, Some("url-token-secret".to_string()), local_pw, false)
+                .as_deref(),
+            Some("url-token-secret")
+        );
+        assert_eq!(
+            resolve_remote_password(
+                Some("env-override-secret".to_string()),
+                Some("url-token-secret".to_string()),
+                local_pw,
+                false,
+            )
+            .as_deref(),
+            Some("env-override-secret")
+        );
+
+        // Loopback allows fallback: env > url_token > local config.toml.
+        assert_eq!(
+            resolve_remote_password(None, None, local_pw, true).as_deref(),
+            Some(local_pw)
+        );
+        assert_eq!(
+            resolve_remote_password(None, Some("url-token-secret".to_string()), local_pw, true)
+                .as_deref(),
+            Some("url-token-secret")
+        );
+        assert_eq!(
+            resolve_remote_password(
+                Some("env-override-secret".to_string()),
+                Some("url-token-secret".to_string()),
+                local_pw,
+                true,
+            )
+            .as_deref(),
+            Some("env-override-secret")
+        );
+    }
+
+    #[test]
+    fn test_ensure_initial_config_materialized_populates_and_preserves_password() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "dorat-main-init-cfg-{}-{nanos}",
+            std::process::id()
+        ));
+        let cfg_path = dir.join("config.toml");
+
+        ensure_initial_config_materialized(&cfg_path);
+        assert!(cfg_path.exists());
+        let (cfg1, warnings1) = load_config_lenient(&cfg_path);
+        assert!(warnings1.is_empty(), "unexpected warnings: {warnings1:?}");
+        assert!(!cfg1.remote.enabled);
+        assert_eq!(cfg1.remote.password.len(), REMOTE_PASSWORD_GENERATED_LEN);
+        assert!(validate_password_strength(&cfg1.remote.password).is_ok());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Calling again must leave existing config & password untouched.
+        ensure_initial_config_materialized(&cfg_path);
+        let (cfg2, warnings2) = load_config_lenient(&cfg_path);
+        assert!(warnings2.is_empty());
+        assert_eq!(cfg2.remote.password, cfg1.remote.password);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

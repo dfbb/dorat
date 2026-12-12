@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -11,7 +12,7 @@ pub mod macos;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum GuiEndpoint {
     Local {
         state_dir: PathBuf,
@@ -20,6 +21,22 @@ pub enum GuiEndpoint {
         url: dorat_core::security::NormalizedRemoteUrl,
         password: String,
     },
+}
+
+impl fmt::Debug for GuiEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Local { state_dir } => f
+                .debug_struct("Local")
+                .field("state_dir", state_dir)
+                .finish(),
+            Self::Remote { url, password: _ } => f
+                .debug_struct("Remote")
+                .field("url", url)
+                .field("password", &"[REDACTED]")
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -60,5 +77,41 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
     {
         let _ = opts;
         Err(GuiError::UnsupportedPlatform)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gui_endpoint_debug_redacts_remote_password() {
+        let url = dorat_core::security::normalize_remote_host("https://demo.trycloudflare.com", false)
+            .expect("valid https url");
+        let secret = "SuperSecretGuiPassword_0123456789";
+        let ep = GuiEndpoint::Remote {
+            url,
+            password: secret.to_string(),
+        };
+        let rendered = format!("{ep:?}");
+        assert!(
+            rendered.contains("[REDACTED]"),
+            "GuiEndpoint::Remote Debug must mask password: {rendered}"
+        );
+        assert!(
+            !rendered.contains(secret),
+            "GuiEndpoint::Remote Debug must never leak password: {rendered}"
+        );
+        assert!(
+            rendered.contains("https://demo.trycloudflare.com"),
+            "GuiEndpoint::Remote Debug should preserve url: {rendered}"
+        );
+
+        let local = GuiEndpoint::Local {
+            state_dir: PathBuf::from("/tmp/dorat-state"),
+        };
+        let local_rendered = format!("{local:?}");
+        assert!(local_rendered.contains("Local"));
+        assert!(local_rendered.contains("/tmp/dorat-state"));
     }
 }
