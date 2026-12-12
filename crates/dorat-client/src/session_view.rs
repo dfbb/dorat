@@ -16,7 +16,7 @@ use dorat_core::grid::{
     MIN_COLS, MIN_ROWS, ViewportTransform, compute_desktop_target_grid, compute_viewport_transform,
     inverse_map_point,
 };
-use dorat_core::icons::normalize_workspace_icon_id;
+use dorat_core::icons::{normalize_workspace_icon_id, workspace_icon_index};
 use dorat_core::keybindings::KeyMods;
 use dorat_core::protocol::{
     ClientControl, ClientKind, PROTOCOL_VERSION, ProtocolError, ResizeReason, ServerControl,
@@ -440,6 +440,17 @@ impl WindowSessionView {
 
     pub fn server_instance_id(&self) -> Option<&str> {
         self.last_server_instance_id.as_deref()
+    }
+
+    /// Returns the 0..63 preset icon index of this window's active workspace,
+    /// matching `chrome::build_layout`'s fallback to the first workspace.
+    pub fn active_workspace_icon_index(&self) -> Option<u8> {
+        let active_ws = self
+            .viewed_workspace_id
+            .as_deref()
+            .and_then(|id| self.workspaces.iter().find(|w| w.id == id))
+            .or_else(|| self.workspaces.first())?;
+        Some(workspace_icon_index(&active_ws.icon))
     }
 
     /// Toggles the inline 64-icon picker for `ws_id` inside the Workspace popover.

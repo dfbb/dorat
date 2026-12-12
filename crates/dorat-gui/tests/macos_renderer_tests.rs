@@ -16,7 +16,10 @@ use dorat_core::theme::{derive_chrome_palette, resolve_theme_spec};
 use dorat_core::workspace::{TabExitState, TabMeta, Workspace};
 use dorat_gui::macos::font::{CoreTextFontAtlas, INITIAL_ATLAS_SIZE, enumerate_monospace_fonts};
 use dorat_gui::macos::metal::{MAX_SURFACE_SLOTS, MetalRenderer};
-use dorat_gui::macos::window::{compute_window_drag_origin, macos_keycode_to_ghostty_key};
+use dorat_gui::macos::window::{
+    compute_window_drag_origin, decode_workspace_app_icon_image, macos_keycode_to_ghostty_key,
+    resolve_active_macos_app_icon_index,
+};
 use dorat_vt::{RenderState, Terminal, TerminalConfig};
 use smallvec::smallvec;
 
@@ -881,4 +884,26 @@ fn test_coretext_enumerate_monospace_fonts() {
         fonts.windows(2).all(|w| w[0] < w[1]),
         "enumerate_monospace_fonts must be strictly sorted and deduplicated"
     );
+}
+
+/// Verifies dynamic macOS Dock/application icon resolution and real AppKit `NSImage::initWithData`
+/// decoding for all 64 workspace icons (0 = default dorat icon, 1..63 = upscaled 128x128 PNGs).
+#[test]
+fn test_macos_workspace_app_icon_resolution_and_nsimage_decode() {
+    assert_eq!(resolve_active_macos_app_icon_index(None, None), 0);
+    assert_eq!(resolve_active_macos_app_icon_index(Some(7), Some(14)), 7);
+    assert_eq!(resolve_active_macos_app_icon_index(None, Some(14)), 14);
+    assert_eq!(resolve_active_macos_app_icon_index(Some(0), Some(14)), 0);
+    assert_eq!(resolve_active_macos_app_icon_index(Some(200), Some(14)), 0);
+
+    for idx in 0..64u8 {
+        let image = decode_workspace_app_icon_image(idx)
+            .unwrap_or_else(|| panic!("NSImage decode failed for workspace icon index {idx}"));
+        let sz = image.size();
+        assert_eq!(
+            (sz.width as u32, sz.height as u32),
+            (128, 128),
+            "workspace app icon {idx} must decode to 128x128 NSImage"
+        );
+    }
 }

@@ -2203,6 +2203,11 @@ impl ClientRuntime {
         view.viewed_workspace_id.clone()
     }
 
+    pub fn active_workspace_icon_index(&self) -> Option<u8> {
+        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.active_workspace_icon_index()
+    }
+
     pub fn rename_tab(&self, tab_id: impl AsRef<str>, custom_title: Option<String>) {
         let normalized = custom_title.and_then(|s| {
             let t = s.trim();

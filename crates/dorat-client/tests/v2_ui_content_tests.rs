@@ -1653,3 +1653,43 @@ fn test_active_tab_content_change_clears_stale_hovered_url_and_context_menu_cons
     // Once dismissed (and no modal open), scroll returns false so terminal can scroll normally.
     assert!(!view.handle_modal_scroll(100.0, 120.0, 24.0));
 }
+
+#[test]
+fn test_active_workspace_icon_index_tracks_switch_and_icon_picker() {
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    assert_eq!(view.active_workspace_icon_index(), None);
+
+    let mut ws1 = make_workspace("ws1", Some("Main"), &["t1"]);
+    ws1.icon = "terminal".to_string();
+    let mut ws2 = make_workspace("ws2", Some("Deploy"), &["t2"]);
+    ws2.icon = "rocket".to_string();
+
+    let _ = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![ws1, ws2],
+                tabs: vec![
+                    make_tab("t1", "ws1", "One"),
+                    make_tab("t2", "ws2", "Two"),
+                ],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws1".to_string()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+    assert_eq!(view.active_workspace_icon_index(), Some(0)); // "terminal"
+
+    // Switch to ws2 -> active workspace icon index immediately switches to "rocket" (7).
+    let _ = view.select_workspace("ws2".to_string(), (800.0, 500.0), (8.0, 16.0));
+    assert_eq!(view.active_workspace_icon_index(), Some(7));
+
+    // Change ws2's icon in picker -> active workspace icon index updates immediately to "coffee" (62).
+    let _ = view.select_workspace_icon("ws2".to_string(), "coffee");
+    assert_eq!(view.active_workspace_icon_index(), Some(62));
+
+    // Switch back to ws1 -> returns to default "terminal" (0).
+    let _ = view.select_workspace("ws1".to_string(), (800.0, 500.0), (8.0, 16.0));
+    assert_eq!(view.active_workspace_icon_index(), Some(0));
+}

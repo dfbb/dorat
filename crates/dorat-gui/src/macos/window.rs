@@ -18,6 +18,7 @@ use dorat_client::{
 };
 use dorat_core::config::{Config, load_config_lenient};
 use dorat_core::history_format::{WindowGeometry, load_window_geometry, save_window_geometry};
+use dorat_core::icons::WORKSPACE_ICON_COUNT;
 use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods, KeybindingsConfig};
 use dorat_core::protocol::ClientKind;
 use dorat_core::workspace::{TabId, WorkspaceId};
@@ -39,7 +40,7 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::CALayer;
 
-use crate::icons_atlas::APP_ICON_PNG_128;
+use crate::icons_atlas::app_icon_png_for_workspace;
 use crate::macos::metal::MetalRenderer;
 use crate::window_state::{MonitorWorkArea, clamp_geometry_to_monitors, open_external_url};
 use crate::{GuiEndpoint, GuiError, GuiLaunchOpts};
@@ -124,6 +125,8 @@ struct AppState {
     cascade_point: NSPoint,
     windows: HashMap<u64, WindowEntry>,
     active_window_id: Option<u64>,
+    applied_app_icon: Option<u8>,
+    app_icon_cache: HashMap<u8, Retained<NSImage>>,
     cached_monospace_fonts: Option<Vec<String>>,
     geometry_save_seq: u64,
     menu_handler: Option<Retained<DoratMenuHandler>>,
@@ -155,7 +158,14 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
 
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-    install_application_icon(&app);
+    let default_icon = install_application_icon(&app);
+    let mut app_icon_cache = HashMap::new();
+    let applied_app_icon = if let Some(img) = default_icon {
+        app_icon_cache.insert(0, img);
+        Some(0)
+    } else {
+        None
+    };
 
     let (endpoint, client_kind) = convert_endpoint(&opts.endpoint);
     let is_remote = client_kind != ClientKind::LocalDesktop;
@@ -182,6 +192,8 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
             cascade_point: NSPoint::new(0.0, 0.0),
             windows: HashMap::new(),
             active_window_id: None,
+            applied_app_icon,
+            app_icon_cache,
             cached_monospace_fonts: None,
             geometry_save_seq: 0,
             menu_handler: Some(menu_handler),
@@ -218,9 +230,70 @@ fn disable_press_and_hold() {
     defaults.setBool_forKey(false, &key);
 }
 
-fn install_application_icon(app: &NSApplication) {
-    let data = NSData::with_bytes(APP_ICON_PNG_128);
-    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+fn install_application_icon(app: &NSApplication) -> Option<Retained<NSImage>> {
+    let image = decode_workspace_app_icon_image(0)?;
+    unsafe {
+        app.setApplicationIconImage(Some(&image));
+    }
+    Some(image)
+}
+
+/// Resolves which preset workspace icon index (`0..63`, `0` = default dorat app icon) the macOS
+/// Dock/application icon should display given the active key window's icon and an optional
+/// fallback window icon.
+pub fn resolve_active_macos_app_icon_index(
+    active_window_icon: Option<u8>,
+    fallback_window_icon: Option<u8>,
+) -> u8 {
+    let raw = active_window_icon.or(fallback_window_icon).unwrap_or(0);
+    if (raw as usize) < WORKSPACE_ICON_COUNT {
+        raw
+    } else {
+        0
+    }
+}
+
+/// Decodes the macOS `NSImage` for workspace icon index `icon_index` (`0` = default `dorat` icon,
+/// `1..63` = upscaled `128x128` Macintosh workspace icon PNG from the embedded atlas).
+pub fn decode_workspace_app_icon_image(icon_index: u8) -> Option<Retained<NSImage>> {
+    let png = app_icon_png_for_workspace(Some(icon_index));
+    let data = NSData::with_bytes(&png);
+    NSImage::initWithData(NSImage::alloc(), &data)
+}
+
+fn sync_application_icon_for_active_window(mtm: MainThreadMarker) {
+    let next_image: Option<Retained<NSImage>> = with_app_state(|state| {
+        let active_icon = state
+            .active_window_id
+            .and_then(|wid| state.windows.get(&wid))
+            .and_then(|e| e.runtime.active_workspace_icon_index());
+        let fallback_icon = if active_icon.is_some() {
+            None
+        } else {
+            state
+                .windows
+                .values()
+                .next()
+                .and_then(|e| e.runtime.active_workspace_icon_index())
+        };
+        let target_idx = resolve_active_macos_app_icon_index(active_icon, fallback_icon);
+        if state.applied_app_icon == Some(target_idx) {
+            return None;
+        }
+        let image = if let Some(cached) = state.app_icon_cache.get(&target_idx) {
+            cached.clone()
+        } else {
+            let img = decode_workspace_app_icon_image(target_idx)?;
+            state.app_icon_cache.insert(target_idx, img.clone());
+            img
+        };
+        state.applied_app_icon = Some(target_idx);
+        Some(image)
+    })
+    .flatten();
+
+    if let Some(image) = next_image {
+        let app = NSApplication::sharedApplication(mtm);
         unsafe {
             app.setApplicationIconImage(Some(&image));
         }
@@ -854,6 +927,7 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
     });
 
     window.makeKeyAndOrderFront(None);
+    sync_application_icon_for_active_window(mtm);
     render_window(window_id, true);
 
     Ok(window_id)
@@ -1216,6 +1290,7 @@ fn process_window_wake(window_id: u64) {
         return;
     }
     if minimize_this {
+        sync_application_icon_for_active_window(mtm);
         let win = with_app_state(|s| s.windows.get(&window_id).map(|e| e.window.clone())).flatten();
         if let Some(w) = win {
             w.miniaturize(None);
@@ -1223,6 +1298,7 @@ fn process_window_wake(window_id: u64) {
         return;
     }
 
+    sync_application_icon_for_active_window(mtm);
     render_window(window_id, false);
 }
 
@@ -1568,6 +1644,9 @@ fn render_window(window_id: u64, force: bool) {
 
     if let Some((window, cell_w_pt, cell_h_pt, has_exit_banner)) = min_size_update {
         apply_min_window_size(&window, cell_w_pt, cell_h_pt, has_exit_banner);
+    }
+    if let Some(mtm) = MainThreadMarker::new() {
+        sync_application_icon_for_active_window(mtm);
     }
 }
 
@@ -1969,6 +2048,9 @@ define_class!(
                     entry.runtime.on_focus_change(true, vp, cell);
                 }
             });
+            if let Some(mtm) = MainThreadMarker::new() {
+                sync_application_icon_for_active_window(mtm);
+            }
             render_window(wid, false);
         }
 
@@ -2076,6 +2158,9 @@ define_class!(
             .flatten();
             if let Some(entry) = removed {
                 entry.runtime.close();
+            }
+            if let Some(mtm) = MainThreadMarker::new() {
+                sync_application_icon_for_active_window(mtm);
             }
         }
     }
