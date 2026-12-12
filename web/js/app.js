@@ -521,7 +521,7 @@ export function createTabStripController({
         const elapsed = Math.max(0, nowMs - animEpochMs);
         const remainder = elapsed % intervalMs;
         const remaining = intervalMs - remainder;
-        return Math.max(1, Math.ceil(remaining));
+        return Math.min(intervalMs, Math.max(1, Math.floor(remaining) + 1));
     }
 
     function collectStatusIconElements(root) {

@@ -909,3 +909,194 @@ fn test_local_shell_cd_codex_title_never_triggers_agent_fallback() {
     });
     assert_eq!(ssh_tracker.detected_agent(), None);
 }
+
+#[test]
+fn test_stale_osc94_remove_cleared_on_new_turn_prevents_claude_silence_false_done() {
+    // Review Important #1: Turn 1 finishes with OSC 9;4;0 ("4;0"); Turn 2 starts working
+    // without emitting 9;4;3 and goes silent for 5s -> stale "4;0" must NOT trigger Done.
+    let t0 = Instant::now();
+    let claude_fg = Some(fg_proc("claude", None, false));
+    let mut tracker = TabAgentStatusTracker::new();
+
+    // Turn 1: working -> OSC 9;4;0 -> debounced Done -> user acknowledges.
+    with_ctx(
+        t0,
+        true,
+        claude_fg.clone(),
+        "✳ Thinking… (2s · esc to interrupt)\n",
+        |ctx| {
+            tracker.on_focus_changed(true, ctx);
+            assert_eq!(tracker.note_pty_output(ctx), TabAgentStatus::Working);
+        },
+    );
+    with_ctx(t0 + Duration::from_millis(200), true, claude_fg.clone(), "Done.\n", |ctx| {
+        assert_eq!(
+            tracker.on_progress_report(ProgressReportState::Remove, None, ctx),
+            TabAgentStatus::Working
+        );
+    });
+    with_ctx(t0 + Duration::from_millis(700), true, claude_fg.clone(), "Done.\n", |ctx| {
+        assert_eq!(tracker.on_timer_tick(ctx), TabAgentStatus::Done);
+        assert_eq!(tracker.on_pty_input(b"next\r", ctx), TabAgentStatus::Idle);
+    });
+
+    // Turn 2: enters Working via spinner (NO 9;4;3 sent), then goes silent with plain text for 5s.
+    with_ctx(
+        t0 + Duration::from_millis(1000),
+        true,
+        claude_fg.clone(),
+        "✳ Working… (1s · esc to interrupt)\n",
+        |ctx| {
+            assert_eq!(tracker.note_pty_output(ctx), TabAgentStatus::Working);
+        },
+    );
+    with_ctx(
+        t0 + Duration::from_millis(1500),
+        true,
+        claude_fg.clone(),
+        "Running cargo test...\n",
+        |ctx| {
+            assert_eq!(tracker.note_pty_output(ctx), TabAgentStatus::Working);
+        },
+    );
+    with_ctx(
+        t0 + Duration::from_millis(6500),
+        true,
+        claude_fg.clone(),
+        "Running cargo test...\n",
+        |ctx| {
+            assert_eq!(tracker.on_timer_tick(ctx), TabAgentStatus::Working);
+        },
+    );
+
+    // Repeating OSC 9;4;0 at the end of Turn 2 must still trigger completion rescan & debounce.
+    with_ctx(t0 + Duration::from_millis(7000), true, claude_fg.clone(), "All done.\n", |ctx| {
+        assert_eq!(
+            tracker.on_progress_report(ProgressReportState::Remove, None, ctx),
+            TabAgentStatus::Working
+        );
+    });
+    with_ctx(t0 + Duration::from_millis(7500), true, claude_fg, "All done.\n", |ctx| {
+        assert_eq!(tracker.on_timer_tick(ctx), TabAgentStatus::Done);
+    });
+}
+
+#[test]
+fn test_interleaved_pty_output_before_focus_callback_still_dismisses_unread_done() {
+    // Review Important #2: if `note_pty_output` sees `ctx.is_focused == true` before
+    // `on_focus_changed(true)` runs, it must NOT swallow the false->true focus edge.
+    let t0 = Instant::now();
+    let codex_fg = Some(fg_proc("codex", None, false));
+    let mut tracker = TabAgentStatusTracker::new();
+
+    with_ctx(t0, false, codex_fg.clone(), "", |ctx| {
+        tracker.on_program_status(osc_report("", ProgramStatusState::Working), ctx);
+        assert_eq!(
+            tracker.on_program_status(osc_report("", ProgramStatusState::Done), ctx),
+            TabAgentStatus::Done
+        );
+    });
+
+    // Interleaved output arrives while `ctx.is_focused` is already true, before `on_focus_changed(true)`.
+    with_ctx(t0 + Duration::from_millis(200), true, codex_fg.clone(), "redraw\n", |ctx| {
+        assert_eq!(tracker.note_pty_output(ctx), TabAgentStatus::Done);
+    });
+
+    // Now `on_focus_changed(true)` runs and MUST still see `became_focused == true` -> Idle.
+    with_ctx(t0 + Duration::from_millis(205), true, codex_fg, "redraw\n", |ctx| {
+        assert_eq!(tracker.on_focus_changed(true, ctx), TabAgentStatus::Idle);
+    });
+}
+
+#[test]
+fn test_blocked_after_working_transitions_to_working_on_silence_and_done_on_visible_idle() {
+    // Review Important #3: approving a mid-turn Blocked prompt must stay Working during
+    // silent execution and converge to Done (not Idle) if it settles straight to visible_idle.
+    let t0 = Instant::now();
+    let codex_fg = Some(fg_proc("codex", None, false));
+
+    // Subcase A: Working -> Blocked -> silent execution (!visible_idle) -> stays Working.
+    let mut t_silent = TabAgentStatusTracker::new();
+    with_ctx(t0, false, codex_fg.clone(), "• Working (3s • esc to interrupt)\n", |ctx| {
+        assert_eq!(t_silent.note_pty_output(ctx), TabAgentStatus::Working);
+    });
+    with_ctx(
+        t0 + Duration::from_millis(200),
+        false,
+        codex_fg.clone(),
+        "Allow command?\nPress enter to confirm or esc to cancel\n",
+        |ctx| {
+            assert_eq!(t_silent.note_pty_output(ctx), TabAgentStatus::Blocked);
+        },
+    );
+    with_ctx(
+        t0 + Duration::from_millis(400),
+        false,
+        codex_fg.clone(),
+        "Compiling dorat...\n",
+        |ctx| {
+            assert_eq!(t_silent.note_pty_output(ctx), TabAgentStatus::Working);
+        },
+    );
+
+    // Subcase B: Working -> Blocked -> straight to visible_idle (`› `) -> debounces to Done.
+    let mut t_fast = TabAgentStatusTracker::new();
+    with_ctx(t0, false, codex_fg.clone(), "• Working (3s • esc to interrupt)\n", |ctx| {
+        assert_eq!(t_fast.note_pty_output(ctx), TabAgentStatus::Working);
+    });
+    with_ctx(
+        t0 + Duration::from_millis(200),
+        false,
+        codex_fg.clone(),
+        "Allow command?\nPress enter to confirm or esc to cancel\n",
+        |ctx| {
+            assert_eq!(t_fast.note_pty_output(ctx), TabAgentStatus::Blocked);
+        },
+    );
+    with_ctx(t0 + Duration::from_millis(400), false, codex_fg.clone(), "• Done\n› \n", |ctx| {
+        assert_eq!(t_fast.note_pty_output(ctx), TabAgentStatus::Blocked);
+    });
+    with_ctx(t0 + Duration::from_millis(900), false, codex_fg, "• Done\n› \n", |ctx| {
+        assert_eq!(t_fast.on_timer_tick(ctx), TabAgentStatus::Done);
+    });
+}
+
+#[test]
+fn test_buttonless_mouse_motion_and_unfocused_input_do_not_dismiss_done() {
+    // Review Important #4: DEC ?1003 buttonless SGR/X10 hover moves must NOT clear Done,
+    // while real clicks, wheel scrolls, and focused keystrokes DO clear Done.
+    assert!(!is_real_user_pty_input(b"\x1b[<35;12;34M"));
+    assert!(!is_real_user_pty_input(b"\x1b[<39;12;34M")); // Shift + hover
+    assert!(!is_real_user_pty_input(b"\x1b[<35;1;1M\x1b[I\x1b[M\x43\x21\x22"));
+    assert!(is_real_user_pty_input(b"\x1b[<0;12;34M")); // left click
+    assert!(is_real_user_pty_input(b"\x1b[<32;12;34M")); // left drag
+    assert!(is_real_user_pty_input(b"\x1b[<35;12;34m")); // release
+    assert!(is_real_user_pty_input(b"\x1b[<64;12;34M")); // wheel up
+
+    let t0 = Instant::now();
+    let codex_fg = Some(fg_proc("codex", None, false));
+    let mut tracker = TabAgentStatusTracker::new();
+    with_ctx(t0, true, codex_fg.clone(), "", |ctx| {
+        tracker.on_focus_changed(true, ctx);
+        tracker.on_program_status(osc_report("", ProgramStatusState::Done), ctx);
+        assert_eq!(
+            tracker.on_pty_input(b"\x1b[<35;10;20M", ctx),
+            TabAgentStatus::Done
+        );
+        assert_eq!(
+            tracker.on_pty_input(b"\x1b[M\x43\x21\x22", ctx),
+            TabAgentStatus::Done
+        );
+    });
+    // Unfocused real input does not dismiss background unread Done.
+    with_ctx(t0 + Duration::from_millis(50), false, codex_fg.clone(), "", |ctx| {
+        assert_eq!(tracker.on_pty_input(b"a", ctx), TabAgentStatus::Done);
+    });
+    // Focused click / keystroke dismisses Done -> Idle.
+    with_ctx(t0 + Duration::from_millis(100), true, codex_fg, "", |ctx| {
+        assert_eq!(
+            tracker.on_pty_input(b"\x1b[<0;10;20M", ctx),
+            TabAgentStatus::Idle
+        );
+    });
+}

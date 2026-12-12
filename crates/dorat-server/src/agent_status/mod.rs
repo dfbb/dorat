@@ -99,8 +99,58 @@ pub enum TrackerTimerHint {
     After(Duration),
 }
 
-/// Returns `true` only when `data` contains real user input rather than an empty frame
-/// or pure DEC `?1004` focus report escape sequences (`\x1b[I` / `\x1b[O`).
+/// Strips a single buttonless SGR mouse-move sequence (`\x1b[<Cb;Cx;CyM` where
+/// `(Cb & !0b0001_1100) == 35`, i.e., motion bit 32 + no-button 3 with optional Shift/Alt/Ctrl).
+/// Strictly preserves clicks (`0..=2`), drags (`32..=34`), releases (`m`), and wheel (`>=64`).
+fn strip_sgr_buttonless_mouse_move(data: &[u8]) -> Option<&[u8]> {
+    let body = data.strip_prefix(b"\x1b[<")?;
+    let mut i = 0usize;
+    let mut nums = [0u32; 3];
+    for (part_idx, slot) in nums.iter_mut().enumerate() {
+        let start = i;
+        let mut val: u32 = 0;
+        while i < body.len() && body[i].is_ascii_digit() {
+            val = val.checked_mul(10)?.checked_add(u32::from(body[i] - b'0'))?;
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        *slot = val;
+        if part_idx < 2 {
+            if body.get(i) != Some(&b';') {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    if body.get(i) != Some(&b'M') {
+        return None;
+    }
+    let cb = nums[0];
+    if (cb & !0b0001_1100) == 35 {
+        Some(&body[i + 1..])
+    } else {
+        None
+    }
+}
+
+/// Strips a single buttonless X10 6-byte mouse-move sequence (`\x1b[M<cb><cx><cy>`).
+fn strip_x10_buttonless_mouse_move(data: &[u8]) -> Option<&[u8]> {
+    if data.len() < 6 || !data.starts_with(b"\x1b[M") {
+        return None;
+    }
+    let cb = data[3];
+    if cb >= 32 && ((cb - 32) & !0b0001_1100) == 35 {
+        Some(&data[6..])
+    } else {
+        None
+    }
+}
+
+/// Returns `true` only when `data` contains real user input rather than an empty frame,
+/// DEC `?1004` focus report escape sequences (`\x1b[I` / `\x1b[O`), or DEC `?1003`
+/// buttonless hover mouse-move sequences (SGR/X10).
 pub fn is_real_user_pty_input(data: &[u8]) -> bool {
     if data.is_empty() {
         return false;
@@ -110,6 +160,10 @@ pub fn is_real_user_pty_input(data: &[u8]) -> bool {
         if let Some(after) = rest.strip_prefix(b"\x1b[I") {
             rest = after;
         } else if let Some(after) = rest.strip_prefix(b"\x1b[O") {
+            rest = after;
+        } else if let Some(after) = strip_sgr_buttonless_mouse_move(rest) {
+            rest = after;
+        } else if let Some(after) = strip_x10_buttonless_mouse_move(rest) {
             rest = after;
         } else {
             return true;
@@ -309,7 +363,6 @@ impl TabAgentStatusTracker {
         report: ProgramStatusReport,
         ctx: &EvalContext<'_>,
     ) -> TabAgentStatus {
-        self.was_focused = ctx.is_focused;
         if self.root_pty_exited_abnormal {
             return self.status();
         }
@@ -333,6 +386,7 @@ impl TabAgentStatusTracker {
             self.visible_idle_since = None;
             self.pending_screen_rescan = false;
             self.last_bottom_error = false;
+            self.osc_progress.clear();
             self.screen_state = TabAgentStatus::None;
             return self.status();
         }
@@ -349,10 +403,16 @@ impl TabAgentStatusTracker {
 
         match state {
             ProgramStatusState::Working => {
+                if self.osc_progress.starts_with("4;0") {
+                    self.osc_progress.clear();
+                }
                 self.has_worked_in_turn = true;
                 self.presentation.on_active_signal();
             }
             ProgramStatusState::Blocked => {
+                if self.osc_progress.starts_with("4;0") {
+                    self.osc_progress.clear();
+                }
                 self.presentation.on_active_signal();
             }
             ProgramStatusState::Done => {
@@ -379,7 +439,6 @@ impl TabAgentStatusTracker {
         ev: SemanticPromptEvent,
         ctx: &EvalContext<'_>,
     ) -> TabAgentStatus {
-        self.was_focused = ctx.is_focused;
         if self.root_pty_exited_abnormal {
             return self.status();
         }
@@ -429,25 +488,25 @@ impl TabAgentStatusTracker {
         progress: Option<u8>,
         ctx: &EvalContext<'_>,
     ) -> TabAgentStatus {
-        self.was_focused = ctx.is_focused;
         if self.root_pty_exited_abnormal {
             return self.status();
         }
 
         let formatted = format_osc_progress(state, progress);
-        if self.osc_progress != formatted {
-            self.osc_progress = formatted;
-            if !self.is_osc_active() && self.agent.is_some() {
-                self.pending_screen_rescan = true;
-                self.maybe_classify_screen(ctx);
-            }
+        let changed = self.osc_progress != formatted;
+        self.osc_progress = formatted;
+        if (changed || state == ProgressReportState::Remove)
+            && !self.is_osc_active()
+            && self.agent.is_some()
+        {
+            self.pending_screen_rescan = true;
+            self.maybe_classify_screen(ctx);
         }
         self.status()
     }
 
     /// Records the raw `TerminalEvent::TitleChanged` value (BEFORE any `TabMeta.title` CWD fallback).
     pub fn on_title_changed(&mut self, raw_title: &str, ctx: &EvalContext<'_>) -> TabAgentStatus {
-        self.was_focused = ctx.is_focused;
         self.raw_osc_title.clear();
         self.raw_osc_title.push_str(raw_title);
 
@@ -485,7 +544,6 @@ impl TabAgentStatusTracker {
 
     /// Called on every non-empty PTY output chunk (independent of whether `TerminalEvent`s fired).
     pub fn note_pty_output(&mut self, ctx: &EvalContext<'_>) -> TabAgentStatus {
-        self.was_focused = ctx.is_focused;
         if self.root_pty_exited_abnormal {
             return self.status();
         }
@@ -517,7 +575,6 @@ impl TabAgentStatusTracker {
 
     /// Invoked by the demand-only per-tab watchdog when [`TrackerTimerHint::After`] elapses.
     pub fn on_timer_tick(&mut self, ctx: &EvalContext<'_>) -> TabAgentStatus {
-        self.was_focused = ctx.is_focused;
         if self.root_pty_exited_abnormal {
             return self.status();
         }
@@ -580,7 +637,6 @@ impl TabAgentStatusTracker {
 
     /// Handles `WireFrame::PtyInput` (Option A foreground dismissal on real user input).
     pub fn on_pty_input(&mut self, data: &[u8], ctx: &EvalContext<'_>) -> TabAgentStatus {
-        self.was_focused = ctx.is_focused;
         if self.root_pty_exited_abnormal {
             return self.status();
         }
@@ -588,7 +644,7 @@ impl TabAgentStatusTracker {
             return self.status();
         }
 
-        if self.presentation.latched.is_some() {
+        if ctx.is_focused && self.presentation.latched.is_some() {
             if self.is_osc_active() || self.agent.is_some() {
                 self.refresh_identity(ctx, false);
             }
@@ -602,9 +658,8 @@ impl TabAgentStatusTracker {
     pub fn on_root_pty_exit(
         &mut self,
         is_clean_zero: bool,
-        ctx: &EvalContext<'_>,
+        _ctx: &EvalContext<'_>,
     ) -> TabAgentStatus {
-        self.was_focused = ctx.is_focused;
         self.osc_store.clear_all();
         self.clear_screen_agent_state();
         self.pending_identity_check = false;
@@ -677,6 +732,7 @@ impl TabAgentStatusTracker {
         self.visible_idle_since = None;
         self.pending_screen_rescan = false;
         self.last_bottom_error = false;
+        self.osc_progress.clear();
     }
 
     fn refresh_identity(&mut self, ctx: &EvalContext<'_>, allow_title_miss_increment: bool) {
@@ -712,6 +768,7 @@ impl TabAgentStatusTracker {
                         self.screen_state = TabAgentStatus::None;
                         self.visible_idle_since = None;
                         self.last_bottom_error = false;
+                        self.osc_progress.clear();
                     }
                     self.agent = Some(app);
                     self.identity = IdentitySource::Process;
@@ -800,7 +857,10 @@ impl TabAgentStatusTracker {
 
         if raw.skip_state_update {
             // Transcript viewer / model picker overlay: preserve previous state untouched.
-            if self.screen_state == TabAgentStatus::Working {
+            if matches!(
+                self.screen_state,
+                TabAgentStatus::Working | TabAgentStatus::Blocked
+            ) {
                 self.visible_idle_since = None;
             }
             return;
@@ -808,6 +868,9 @@ impl TabAgentStatusTracker {
 
         match raw.state {
             ManifestState::Working => {
+                if self.osc_progress.starts_with("4;0") {
+                    self.osc_progress.clear();
+                }
                 self.visible_idle_since = None;
                 self.last_bottom_error = false;
                 self.has_worked_in_turn = true;
@@ -816,6 +879,9 @@ impl TabAgentStatusTracker {
             }
             ManifestState::Blocked => {
                 // Zero debounce for Blocked so authorization prompts appear immediately.
+                if self.osc_progress.starts_with("4;0") {
+                    self.osc_progress.clear();
+                }
                 self.visible_idle_since = None;
                 self.last_bottom_error = false;
                 self.screen_state = TabAgentStatus::Blocked;
@@ -866,8 +932,33 @@ impl TabAgentStatusTracker {
                         }
                     }
                     TabAgentStatus::Blocked => {
-                        self.visible_idle_since = None;
-                        self.screen_state = TabAgentStatus::Idle;
+                        if !self.has_worked_in_turn {
+                            // Startup trust/update prompt dismissed before any work started.
+                            self.visible_idle_since = None;
+                            self.screen_state = TabAgentStatus::Idle;
+                        } else if !visible_idle {
+                            // Approved mid-turn command running silently (`!visible_idle`):
+                            // resume Working instead of flashing sleep `zzz`.
+                            self.visible_idle_since = None;
+                            self.screen_state = TabAgentStatus::Working;
+                        } else {
+                            // Approved mid-turn prompt settled straight to visible idle within
+                            // one scan window: apply the same 450ms debounce before committing Done.
+                            match self.visible_idle_since {
+                                None => {
+                                    self.visible_idle_since = Some(ctx.now);
+                                }
+                                Some(first_seen) => {
+                                    if ctx.now.saturating_duration_since(first_seen)
+                                        >= VISIBLE_IDLE_DEBOUNCE
+                                    {
+                                        self.visible_idle_since = None;
+                                        self.screen_state = TabAgentStatus::Idle;
+                                        self.presentation.on_terminal_signal(TabAgentStatus::Done);
+                                    }
+                                }
+                            }
+                        }
                     }
                     TabAgentStatus::None
                     | TabAgentStatus::Idle

@@ -448,8 +448,12 @@ impl WindowSessionView {
     /// - `Some(250)` (4 FPS) if any visible tab is `Idle` (and none are fast-tier);
     /// - `None` if all visible tabs are `None` or the workspace is empty (zero timers).
     pub fn active_animation_interval_ms(&self) -> Option<u64> {
+        let renaming_id = self.inline_tab_rename.as_ref().map(|r| r.tab_id.as_str());
         let mut min_step: Option<u64> = None;
         for tab in self.viewed_workspace_tab_metas() {
+            if renaming_id == Some(tab.id.as_str()) {
+                continue;
+            }
             if let Some(step) = status_anim_step_ms(tab.agent_status) {
                 min_step = Some(match min_step {
                     Some(cur) => cur.min(step),
@@ -480,10 +484,14 @@ impl WindowSessionView {
     /// Computes a deterministic signature of currently visible tabs' `(status, frame_index)`
     /// at `now`. Always returns `0` when no visible tab in the active workspace is animating.
     pub fn status_anim_signature_at(&self, now: Instant) -> u64 {
+        let renaming_id = self.inline_tab_rename.as_ref().map(|r| r.tab_id.as_str());
         let elapsed_ms = self.status_anim_elapsed_ms_at(now);
         let mut has_any = false;
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for (idx, tab) in self.viewed_workspace_tab_metas().enumerate() {
+            if renaming_id == Some(tab.id.as_str()) {
+                continue;
+            }
             if let Some(frame_idx) = status_anim_frame_at_elapsed(tab.agent_status, elapsed_ms) {
                 has_any = true;
                 for b in (idx as u32).to_le_bytes() {

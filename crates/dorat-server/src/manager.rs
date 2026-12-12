@@ -1816,8 +1816,8 @@ impl ServerManager {
         }
         if is_focused {
             tab.set_client_focus(client_id, true);
-            self.clear_tab_attention_if_set(tab_id);
             self.notify_tab_focus_changed(tab_id);
+            self.clear_tab_attention_if_set(tab_id);
         }
 
         // Strict Dormant wake step 1: attach & synchronize the client FIRST so restored screen
