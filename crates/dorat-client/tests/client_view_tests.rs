@@ -3107,7 +3107,7 @@ fn test_settings_remote_modal_renders_progress_status_latency_error_and_logs() {
         modal_disabled
             .scroll_cards
             .iter()
-            .any(|c| c.title.as_deref() == Some("Tunnel Log"))
+            .any(|c| c.title.as_deref() == Some("Tunnel Log (UTC)"))
     );
     let toggle = modal_disabled
         .scroll_buttons

@@ -387,7 +387,6 @@ async fn run_supervisor(mut ctx: SupervisorContext) {
                 Err(err) if err.is_fatal() => {
                     let msg = sanitize_log_message(&err.to_string());
                     ctx.log(TunnelLogLevel::Error, format!("Fatal tunnel error: {msg}"));
-                    ctx.sync_retry_marker();
                     ctx.set_state(RemoteTunnelState::Error {
                         message: msg,
                         retry_in_secs: None,
@@ -416,7 +415,6 @@ async fn run_supervisor(mut ctx: SupervisorContext) {
                             "Unable to reach Cloudflare: {last_error_msg}"
                         ));
                         ctx.log(TunnelLogLevel::Error, &error_msg);
-                        ctx.sync_retry_marker();
                         ctx.set_state(RemoteTunnelState::Error {
                             message: error_msg,
                             retry_in_secs: Some(timings.outage_retry_in_secs),
@@ -448,7 +446,6 @@ async fn run_supervisor(mut ctx: SupervisorContext) {
                             .saturating_mul(1u32 << exp_shift);
                         let delay = err.retry_after().map(|d| d.max(exp_delay)).unwrap_or(exp_delay);
 
-                        ctx.sync_retry_marker();
                         ctx.set_state(RemoteTunnelState::Reconnecting {
                             public_url: None,
                             stage: TunnelStage::Backoff,
@@ -571,7 +568,6 @@ async fn run_supervisor(mut ctx: SupervisorContext) {
             Err(err) if err.is_fatal() => {
                 let msg = sanitize_log_message(&err.to_string());
                 ctx.log(TunnelLogLevel::Error, format!("Fatal QUIC setup error: {msg}"));
-                ctx.sync_retry_marker();
                 ctx.set_state(RemoteTunnelState::Error {
                     message: msg,
                     retry_in_secs: None,
@@ -711,7 +707,6 @@ async fn run_supervisor(mut ctx: SupervisorContext) {
                         "Unable to establish Cloudflare tunnel: {last_error_msg}"
                     ));
                     ctx.log(TunnelLogLevel::Error, &error_msg);
-                    ctx.sync_retry_marker();
                     ctx.set_state(RemoteTunnelState::Error {
                         message: error_msg,
                         retry_in_secs: Some(timings.outage_retry_in_secs),
@@ -725,7 +720,6 @@ async fn run_supervisor(mut ctx: SupervisorContext) {
                         WaitOutcome::Elapsed => {}
                     }
                 } else {
-                    ctx.sync_retry_marker();
                     ctx.set_state(RemoteTunnelState::Reconnecting {
                         public_url: None,
                         stage: TunnelStage::Backoff,
@@ -772,6 +766,7 @@ async fn run_supervisor(mut ctx: SupervisorContext) {
         consecutive_failed_cycles = 0;
         edupconn_rotations = 0;
         last_error_msg.clear();
+        ctx.sync_retry_marker();
 
         let edge_colo = if details.location_name.trim().is_empty() {
             None
@@ -898,7 +893,6 @@ async fn handle_phase2_failure(
             delay = delay.max(clamped);
         }
 
-        ctx.sync_retry_marker();
         ctx.set_state(RemoteTunnelState::Reconnecting {
             public_url: prev_url,
             stage: TunnelStage::Backoff,
@@ -937,7 +931,6 @@ async fn handle_phase2_failure(
             *last_error_msg
         ));
         ctx.log(TunnelLogLevel::Error, &error_msg);
-        ctx.sync_retry_marker();
         ctx.set_state(RemoteTunnelState::Error {
             message: error_msg,
             retry_in_secs: Some(timings.outage_retry_in_secs),
@@ -951,7 +944,6 @@ async fn handle_phase2_failure(
             WaitOutcome::Elapsed => {}
         }
     } else {
-        ctx.sync_retry_marker();
         ctx.set_state(RemoteTunnelState::Reconnecting {
             public_url: None,
             stage: TunnelStage::Backoff,

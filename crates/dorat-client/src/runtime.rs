@@ -1388,9 +1388,31 @@ impl ClientRuntime {
             ..
         } = &mut view.active_modal
         {
+            // When Remote Access is active and the user cleared the password field and clicked
+            // Save, atomically generate a fresh 32-char password immediately so we avoid a
+            // double-write race with the server and keep the focused input synchronized.
+            let mut auto_pw_notice = false;
+            if !is_remote && current_cfg.remote.enabled && fields.remote_password.text.is_empty() {
+                match generate_remote_password() {
+                    Ok(generated) => {
+                        fields.remote_password.set_text(&generated);
+                        auto_pw_notice = true;
+                    }
+                    Err(err) => {
+                        let msg = format!("Failed to generate remote password: {err}");
+                        *save_feedback = Some(format!("Error: {msg}"));
+                        view.mark_dirty();
+                        return;
+                    }
+                }
+            }
             match fields.validate_and_collect_patches(&current_cfg, is_remote) {
                 Ok(patches) => {
-                    *save_feedback = Some("Saved".to_string());
+                    *save_feedback = Some(if auto_pw_notice {
+                        "Saved (generated new remote password)".to_string()
+                    } else {
+                        "Saved".to_string()
+                    });
                     Ok(patches)
                 }
                 Err(err) => {
@@ -3251,7 +3273,11 @@ fn reload_client_config_and_themes(
         .iter()
         .any(|w| w.key == "<syntax>" || w.key == "<file>");
     for w in &warnings {
-        tracing::warn!(key = %w.key, message = %w.message, "client config reload warning");
+        if w.key == "<syntax>" {
+            tracing::warn!("client config.toml has TOML syntax error");
+        } else {
+            tracing::warn!(key = %w.key, message = %w.message, "client config reload warning");
+        }
     }
     if has_fatal_parse_error {
         tracing::warn!("skipping client hot-reload while config.toml has syntax/read errors");

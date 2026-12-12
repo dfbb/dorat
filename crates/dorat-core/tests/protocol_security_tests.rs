@@ -1509,14 +1509,31 @@ fn test_ensure_remote_password_populated() {
         assert_eq!(mode, 0o600, "existing 0o644 config must be tightened to 0o600");
     }
 
-    // 5. Invalid TOML syntax -> fail-closed SyntaxError, password stays empty, file untouched
+    // 5. Invalid TOML syntax -> fail-closed SyntaxError, password stays empty, file untouched,
+    //    and error text MUST NOT echo raw password lines from config.toml.
     let bad_path = dir.join("broken.toml");
-    let bad_content = "[remote\nenabled = true\n";
+    let bad_content = "[remote]\npassword = \"SECRET_PW\\q\"\nenabled = true\n";
     fs::write(&bad_path, bad_content).unwrap();
+    let (_parsed_bad, bad_warnings) = dorat_core::config::parse_config_lenient(bad_content);
+    assert!(
+        bad_warnings.iter().any(|w| w.key == "<syntax>"),
+        "expected <syntax> warning for malformed TOML"
+    );
+    for w in &bad_warnings {
+        assert!(
+            !w.message.contains("SECRET_PW"),
+            "TOML parse warning leaked raw password line: {}",
+            w.message
+        );
+    }
     let mut bad_cfg = Config::default();
     let bad_err = ensure_remote_password_populated(&bad_path, &mut bad_cfg)
         .expect_err("syntax-error config.toml MUST fail closed");
     assert!(matches!(bad_err, ConfigWriteError::SyntaxError(_)));
+    assert!(
+        !bad_err.to_string().contains("SECRET_PW"),
+        "ConfigWriteError::SyntaxError leaked raw password line: {bad_err}"
+    );
     assert!(bad_cfg.remote.password.is_empty());
     assert_eq!(fs::read_to_string(&bad_path).unwrap(), bad_content);
 

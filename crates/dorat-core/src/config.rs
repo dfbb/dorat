@@ -321,7 +321,7 @@ pub fn parse_config_lenient(text: &str) -> (Config, Vec<ConfigWarning>) {
                 Config::default(),
                 vec![ConfigWarning {
                     key: "<syntax>".to_string(),
-                    message: format!("TOML syntax error: {e}"),
+                    message: format!("TOML syntax error: {}", e.message()),
                 }],
             );
         }
@@ -702,7 +702,7 @@ pub fn update_config_in_place_batch(
             let clean = existing.strip_prefix('\u{FEFF}').unwrap_or(&existing);
             clean
                 .parse::<DocumentMut>()
-                .map_err(|e| ConfigWriteError::SyntaxError(e.to_string()))?
+                .map_err(|e| ConfigWriteError::SyntaxError(e.message().to_string()))?
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => new_default_document(),
         Err(e) => return Err(ConfigWriteError::Io(e)),

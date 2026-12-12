@@ -202,11 +202,18 @@ async fn provision_quick_tunnel_inner() -> Result<QuickTunnelCredentials, Tunnel
         .await
         .map_err(|e| TunnelError::ProvisionNetwork(format!("HTTP/1.1 handshake failed: {e}")))?;
 
-    let conn_driver = tokio::spawn(async move {
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    let _conn_driver = AbortOnDrop(tokio::spawn(async move {
         if let Err(e) = conn.await {
             tracing::debug!(error = %e, "quick tunnel provisioning HTTP connection closed");
         }
-    });
+    }));
 
     let user_agent = format!("dorat/{}", env!("CARGO_PKG_VERSION"));
     let request = Request::builder()
@@ -244,7 +251,7 @@ async fn provision_quick_tunnel_inner() -> Result<QuickTunnelCredentials, Tunnel
         })?
         .to_bytes();
 
-    conn_driver.abort();
+    drop(_conn_driver);
 
     if !status.is_success() {
         return Err(classify_provision_http_status(

@@ -2264,7 +2264,7 @@ fn build_settings_modal(
 
                 scroll_cards.push(ModalSectionCard {
                     rect: RectF::new(0.0, log_card_y, content_w, cy - log_card_y),
-                    title: Some("Tunnel Log".to_string()),
+                    title: Some("Tunnel Log (UTC)".to_string()),
                 });
             }
         }

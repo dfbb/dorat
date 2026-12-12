@@ -309,12 +309,18 @@ pub async fn write_framed_message<W: AsyncWrite + Unpin>(
 // Safe Multi-Segment Reader
 // ============================================================================
 
+const MAX_METADATA_ENTRIES: usize = 1024;
+const MAX_CAP_TABLE_ENTRIES: usize = 1024;
+
 struct TraversalBudget {
     remaining_words: usize,
 }
 
 impl TraversalBudget {
-    fn new(limit_words: usize) -> Self {
+    fn for_frame(frame_bytes: usize) -> Self {
+        let limit_words = (frame_bytes / 8)
+            .saturating_mul(8)
+            .clamp(1024, MAX_TRAVERSAL_WORDS);
         Self {
             remaining_words: limit_words,
         }
@@ -500,6 +506,7 @@ impl StructRef {
         ptr_idx: usize,
         budget: &mut TraversalBudget,
         depth: usize,
+        max_elems: usize,
     ) -> Result<Vec<StructRef>, TunnelError> {
         match self.resolve_ptr(msg, ptr_idx, budget, depth)? {
             ResolvedPtr::Null => Ok(Vec::new()),
@@ -510,6 +517,11 @@ impl StructRef {
                 data_words,
                 ptr_words,
             } => {
+                if count > max_elems {
+                    return Err(TunnelError::Capnp(format!(
+                        "composite list element count {count} exceeds limit {max_elems}"
+                    )));
+                }
                 let stride = data_words + ptr_words;
                 let mut out = Vec::with_capacity(count);
                 for i in 0..count {
@@ -797,7 +809,7 @@ impl<'a> WireMessage<'a> {
                             "composite list extends past end of segment".into(),
                         ));
                     }
-                    budget.charge(1usize.saturating_add(content_words).max(elem_count.div_ceil(8).max(1)))?;
+                    budget.charge(1usize.saturating_add(content_words).max(elem_count).max(1))?;
                     Ok(ResolvedPtr::CompositeList {
                         seg,
                         first_elem_word,
@@ -822,7 +834,7 @@ impl<'a> WireMessage<'a> {
                         return Err(TunnelError::Capnp("list extends past end of segment".into()));
                     }
                     let charge = if elem_size == 0 {
-                        count_or_words.div_ceil(8).max(1)
+                        count_or_words.max(1)
                     } else {
                         words.max(1)
                     };
@@ -1174,11 +1186,11 @@ pub fn encode_connect_request(req: &ConnectRequest) -> Vec<u8> {
 /// Decodes `ConnectRequest` from framed Cap'n Proto bytes.
 pub fn decode_connect_request(bytes: &[u8]) -> Result<ConnectRequest, TunnelError> {
     let msg = WireMessage::parse(bytes)?;
-    let mut budget = TraversalBudget::new(MAX_TRAVERSAL_WORDS);
+    let mut budget = TraversalBudget::for_frame(bytes.len());
     let root = msg.root_struct(&mut budget)?;
     let connection_type = ConnectionType::from_u16(root.read_u16(&msg, 0))?;
     let dest = root.read_text(&msg, 0, &mut budget, 1)?;
-    let raw_meta = root.read_composite_list(&msg, 1, &mut budget, 1)?;
+    let raw_meta = root.read_composite_list(&msg, 1, &mut budget, 1, MAX_METADATA_ENTRIES)?;
     let mut metadata = Vec::with_capacity(raw_meta.len());
     for entry in raw_meta {
         let key = entry.read_text(&msg, 0, &mut budget, 2)?;
@@ -1214,10 +1226,10 @@ pub fn encode_connect_response(resp: &ConnectResponse) -> Vec<u8> {
 /// Decodes `ConnectResponse` from framed Cap'n Proto bytes.
 pub fn decode_connect_response(bytes: &[u8]) -> Result<ConnectResponse, TunnelError> {
     let msg = WireMessage::parse(bytes)?;
-    let mut budget = TraversalBudget::new(MAX_TRAVERSAL_WORDS);
+    let mut budget = TraversalBudget::for_frame(bytes.len());
     let root = msg.root_struct(&mut budget)?;
     let error = root.read_text(&msg, 0, &mut budget, 1)?;
-    let raw_meta = root.read_composite_list(&msg, 1, &mut budget, 1)?;
+    let raw_meta = root.read_composite_list(&msg, 1, &mut budget, 1, MAX_METADATA_ENTRIES)?;
     let mut metadata = Vec::with_capacity(raw_meta.len());
     for entry in raw_meta {
         let key = entry.read_text(&msg, 0, &mut budget, 2)?;
@@ -1451,7 +1463,7 @@ pub fn encode_abort(reason: &str, error_type: u16) -> Vec<u8> {
 /// Decodes a top-level `rpc::Message` from framed Cap'n Proto bytes.
 pub fn decode_rpc_message(bytes: &[u8]) -> Result<RpcMessage, TunnelError> {
     let msg = WireMessage::parse(bytes)?;
-    let mut budget = TraversalBudget::new(MAX_TRAVERSAL_WORDS);
+    let mut budget = TraversalBudget::for_frame(bytes.len());
     let root = msg.root_struct(&mut budget)?;
     let tag = root.read_u16(&msg, 0);
 
@@ -1494,7 +1506,13 @@ pub fn decode_rpc_message(bytes: &[u8]) -> Result<RpcMessage, TunnelError> {
                         ResolvedPtr::Capability(idx) => Some(idx),
                         _ => None,
                     };
-                    let raw_caps = payload.read_composite_list(&msg, 1, &mut budget, 3)?;
+                    let raw_caps = payload.read_composite_list(
+                        &msg,
+                        1,
+                        &mut budget,
+                        3,
+                        MAX_CAP_TABLE_ENTRIES,
+                    )?;
                     let mut cap_table = Vec::with_capacity(raw_caps.len());
                     for cap in raw_caps {
                         let cap_tag = cap.read_u16(&msg, 0);
@@ -1561,7 +1579,7 @@ pub fn decode_register_connection_params_from_call(
     bytes: &[u8],
 ) -> Result<RegisterConnectionParams, TunnelError> {
     let msg = WireMessage::parse(bytes)?;
-    let mut budget = TraversalBudget::new(MAX_TRAVERSAL_WORDS);
+    let mut budget = TraversalBudget::for_frame(bytes.len());
     let root = msg.root_struct(&mut budget)?;
     if root.read_u16(&msg, 0) != 2 {
         return Err(TunnelError::Capnp("expected rpc::Message::call".into()));
@@ -1616,7 +1634,7 @@ pub fn decode_register_connection_response_from_return(
     bytes: &[u8],
 ) -> Result<ConnectionResponse, TunnelError> {
     let msg = WireMessage::parse(bytes)?;
-    let mut budget = TraversalBudget::new(MAX_TRAVERSAL_WORDS);
+    let mut budget = TraversalBudget::for_frame(bytes.len());
     let root = msg.root_struct(&mut budget)?;
     if root.read_u16(&msg, 0) != 3 {
         return Err(TunnelError::Capnp("expected rpc::Message::return".into()));
@@ -1945,5 +1963,36 @@ mod tests {
         write_framed_message(&mut client, &msg).await.unwrap();
         let err = read_framed_message(&mut server, 8).await.unwrap_err();
         assert!(matches!(err, TunnelError::Capnp(_)));
+    }
+
+    #[test]
+    fn test_zero_stride_composite_list_rejected_by_budget() {
+        // Craft a 48-byte framed ConnectRequest whose metadata composite list declares
+        // 67_000_000 zero-sized elements (data_words=0, ptr_words=0, content_words=0).
+        // Per Cap'n Proto amplification-attack protection, every element must charge >= 1 word,
+        // so this frame MUST fail TraversalBudget before any Vec::with_capacity allocation.
+        let mut seg0 = vec![0u64; 5];
+        // Word 0: root struct pointer -> word 1, data=1, ptrs=2
+        seg0[0] = (1u64 << 32) | (2u64 << 48);
+        // Word 1: data word (type = 0 Http)
+        // Word 2: ptr[0] (dest = null)
+        // Word 3: ptr[1] (metadata = composite list at offset 0 -> word 4, content_words = 0)
+        seg0[3] = 1u64 | (7u64 << 32);
+        // Word 4: composite tag word (elem_count = 67_000_000, data_words = 0, ptr_words = 0)
+        seg0[4] = 67_000_000u64 << 2;
+
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&0u32.to_le_bytes()); // 1 segment
+        framed.extend_from_slice(&(seg0.len() as u32).to_le_bytes());
+        for w in seg0 {
+            framed.extend_from_slice(&w.to_le_bytes());
+        }
+
+        let err = decode_connect_request(&framed)
+            .expect_err("zero-stride composite list amplification frame must be rejected");
+        assert!(
+            matches!(err, TunnelError::Capnp(ref msg) if msg.contains("budget")),
+            "expected traversal budget rejection, got {err:?}"
+        );
     }
 }

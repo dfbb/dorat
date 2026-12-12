@@ -549,9 +549,8 @@ fn parse_request_parts(connect: &ConnectRequest) -> Result<(Method, Uri, HeaderM
 
     for (key, val) in &connect.metadata {
         if key == HTTP_METHOD_KEY {
-            if let Ok(parsed) = Method::from_bytes(val.as_bytes()) {
-                method = parsed;
-            }
+            method = Method::from_bytes(val.as_bytes())
+                .map_err(|e| format!("invalid HttpMethod: {e}"))?;
         } else if key == HTTP_HOST_KEY {
             if let Ok(hv) = HeaderValue::from_str(val) {
                 headers.insert(header::HOST, hv);
