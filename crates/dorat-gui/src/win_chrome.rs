@@ -6,6 +6,7 @@
 //! (`HTMAXBUTTON`), maximize inset boundaries, and shader integrity on macOS CI as well as Windows.
 
 use dorat_client::{ChromeLayout, HitTarget};
+use dorat_core::keybindings::KeyCode;
 
 // ---- Win32 WM_NCHITTEST return codes (winuser.h) ----
 
@@ -110,7 +111,8 @@ pub fn compute_maximize_client_rect(
 ///    - `HitTarget::CaptionMin` -> `HTMINBUTTON`
 ///    - `HitTarget::CaptionClose` -> `HTCLOSE`
 ///    - `HitTarget::WindowDrag` -> `HTCAPTION`
-///    - Everything else (tabs, close buttons, workspace, `⚙`, `+`, popovers, terminal) -> `HTCLIENT`.
+///    - Everything else (tabs, close buttons, workspace, settings, `+`, popovers, modals,
+///      context menus, inline rename, terminal) -> `HTCLIENT`.
 pub fn classify_nc_hit_test(
     client_x: f32,
     client_y: f32,
@@ -156,18 +158,7 @@ pub fn classify_nc_hit_test(
         HitTarget::CaptionMin => HTMINBUTTON,
         HitTarget::CaptionClose => HTCLOSE,
         HitTarget::WindowDrag => HTCAPTION,
-        HitTarget::None
-        | HitTarget::TrafficLights
-        | HitTarget::WorkspaceButton
-        | HitTarget::SettingsButton
-        | HitTarget::Tab(_)
-        | HitTarget::TabClose(_)
-        | HitTarget::NewTabButton
-        | HitTarget::ExitBannerRestart(_)
-        | HitTarget::EmptyStateNewTab
-        | HitTarget::PopoverBackground
-        | HitTarget::PopoverItem(_)
-        | HitTarget::Terminal => HTCLIENT,
+        _ => HTCLIENT,
     }
 }
 
@@ -262,5 +253,151 @@ pub fn vk_to_ghostty_key(vk: u16, extended: bool) -> i32 {
         0x13 => 150,                       // VK_PAUSE -> PAUSE
 
         _ => 0, // GHOSTTY_KEY_UNIDENTIFIED
+    }
+}
+
+/// Maps a Win32 Virtual-Key code (`VK_*`) to a platform-agnostic [`KeyCode`] for keybinding
+/// matching and shortcut recording on Windows.
+///
+/// Preserves dedicated numpad key variants (`VK_ADD` -> `KeyCode::NumpadAdd`,
+/// `VK_SUBTRACT` -> `KeyCode::NumpadSubtract`, `VK_NUMPAD0` -> `KeyCode::Numpad0`) so
+/// `KeybindingsConfig::match_binding` handles both exact bindings and numpad equivalents.
+pub fn win32_vk_to_key_code(vk: u32) -> Option<KeyCode> {
+    match vk {
+        // Writing system digits '0'..'9' (VK 0x30..=0x39)
+        0x30..=0x39 => Some(KeyCode::Char((b'0' + (vk - 0x30) as u8) as char)),
+        // Writing system letters 'A'..'Z' (VK 0x41..=0x5A) -> normalized lowercase ASCII
+        0x41..=0x5A => Some(KeyCode::Char((b'a' + (vk - 0x41) as u8) as char)),
+
+        // OEM punctuation (US layout)
+        0xBA => Some(KeyCode::Char(';')),  // VK_OEM_1
+        0xBB => Some(KeyCode::Char('=')),  // VK_OEM_PLUS ('=' / '+')
+        0xBC => Some(KeyCode::Char(',')),  // VK_OEM_COMMA
+        0xBD => Some(KeyCode::Char('-')),  // VK_OEM_MINUS
+        0xBE => Some(KeyCode::Char('.')),  // VK_OEM_PERIOD
+        0xBF => Some(KeyCode::Char('/')),  // VK_OEM_2
+        0xC0 => Some(KeyCode::Char('`')),  // VK_OEM_3
+        0xDB => Some(KeyCode::Char('[')),  // VK_OEM_4
+        0xDC => Some(KeyCode::Char('\\')), // VK_OEM_5
+        0xDD => Some(KeyCode::Char(']')),  // VK_OEM_6
+        0xDE => Some(KeyCode::Char('\'')), // VK_OEM_7
+
+        // Functional, editing & navigation keys
+        0x08 => Some(KeyCode::Backspace),  // VK_BACK
+        0x09 => Some(KeyCode::Tab),        // VK_TAB
+        0x0D => Some(KeyCode::Enter),      // VK_RETURN
+        0x1B => Some(KeyCode::Escape),     // VK_ESCAPE
+        0x20 => Some(KeyCode::Space),      // VK_SPACE
+        0x21 => Some(KeyCode::PageUp),     // VK_PRIOR
+        0x22 => Some(KeyCode::PageDown),   // VK_NEXT
+        0x23 => Some(KeyCode::End),        // VK_END
+        0x24 => Some(KeyCode::Home),       // VK_HOME
+        0x25 => Some(KeyCode::ArrowLeft),  // VK_LEFT
+        0x26 => Some(KeyCode::ArrowUp),    // VK_UP
+        0x27 => Some(KeyCode::ArrowRight), // VK_RIGHT
+        0x28 => Some(KeyCode::ArrowDown),  // VK_DOWN
+        0x2D => Some(KeyCode::Insert),     // VK_INSERT
+        0x2E => Some(KeyCode::Delete),     // VK_DELETE
+
+        // Numpad equivalents
+        0x60 => Some(KeyCode::Numpad0),        // VK_NUMPAD0
+        0x6B => Some(KeyCode::NumpadAdd),      // VK_ADD
+        0x6D => Some(KeyCode::NumpadSubtract), // VK_SUBTRACT
+
+        // Function keys F1..F24 (VK_F1=0x70 .. VK_F24=0x87)
+        0x70..=0x87 => Some(KeyCode::F((vk - 0x70 + 1) as u8)),
+
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dorat_core::keybindings::{KeyActionId, KeyMods, KeybindingsConfig};
+
+    #[test]
+    fn win32_vk_to_key_code_maps_alnum_navigation_punctuation_and_function_keys() {
+        assert_eq!(win32_vk_to_key_code(0x41), Some(KeyCode::Char('a')));
+        assert_eq!(win32_vk_to_key_code(0x5A), Some(KeyCode::Char('z')));
+        assert_eq!(win32_vk_to_key_code(0x30), Some(KeyCode::Char('0')));
+        assert_eq!(win32_vk_to_key_code(0x39), Some(KeyCode::Char('9')));
+
+        assert_eq!(win32_vk_to_key_code(0xBB), Some(KeyCode::Char('='))); // VK_OEM_PLUS
+        assert_eq!(win32_vk_to_key_code(0xBD), Some(KeyCode::Char('-'))); // VK_OEM_MINUS
+        assert_eq!(win32_vk_to_key_code(0xBC), Some(KeyCode::Char(','))); // VK_OEM_COMMA
+        assert_eq!(win32_vk_to_key_code(0xBE), Some(KeyCode::Char('.'))); // VK_OEM_PERIOD
+
+        assert_eq!(win32_vk_to_key_code(0x08), Some(KeyCode::Backspace));
+        assert_eq!(win32_vk_to_key_code(0x09), Some(KeyCode::Tab));
+        assert_eq!(win32_vk_to_key_code(0x0D), Some(KeyCode::Enter));
+        assert_eq!(win32_vk_to_key_code(0x1B), Some(KeyCode::Escape));
+        assert_eq!(win32_vk_to_key_code(0x20), Some(KeyCode::Space));
+        assert_eq!(win32_vk_to_key_code(0x21), Some(KeyCode::PageUp));
+        assert_eq!(win32_vk_to_key_code(0x22), Some(KeyCode::PageDown));
+        assert_eq!(win32_vk_to_key_code(0x23), Some(KeyCode::End));
+        assert_eq!(win32_vk_to_key_code(0x24), Some(KeyCode::Home));
+        assert_eq!(win32_vk_to_key_code(0x25), Some(KeyCode::ArrowLeft));
+        assert_eq!(win32_vk_to_key_code(0x26), Some(KeyCode::ArrowUp));
+        assert_eq!(win32_vk_to_key_code(0x27), Some(KeyCode::ArrowRight));
+        assert_eq!(win32_vk_to_key_code(0x28), Some(KeyCode::ArrowDown));
+        assert_eq!(win32_vk_to_key_code(0x2D), Some(KeyCode::Insert));
+        assert_eq!(win32_vk_to_key_code(0x2E), Some(KeyCode::Delete));
+
+        assert_eq!(win32_vk_to_key_code(0x70), Some(KeyCode::F(1)));
+        assert_eq!(win32_vk_to_key_code(0x7B), Some(KeyCode::F(12)));
+        assert_eq!(win32_vk_to_key_code(0x87), Some(KeyCode::F(24)));
+
+        // Pure modifier & unmapped VK codes return None
+        assert_eq!(win32_vk_to_key_code(0x10), None); // VK_SHIFT
+        assert_eq!(win32_vk_to_key_code(0x11), None); // VK_CONTROL
+        assert_eq!(win32_vk_to_key_code(0x12), None); // VK_MENU
+        assert_eq!(win32_vk_to_key_code(0x00), None);
+        assert_eq!(win32_vk_to_key_code(0x1_0000), None);
+    }
+
+    #[test]
+    fn win32_vk_to_key_code_numpad_equivalents_match_windows_default_bindings() {
+        assert_eq!(win32_vk_to_key_code(0x6B), Some(KeyCode::NumpadAdd));
+        assert_eq!(win32_vk_to_key_code(0x6D), Some(KeyCode::NumpadSubtract));
+        assert_eq!(win32_vk_to_key_code(0x60), Some(KeyCode::Numpad0));
+
+        let defaults = KeybindingsConfig::platform_defaults(false);
+        assert_eq!(
+            defaults.match_binding(KeyMods::CTRL, win32_vk_to_key_code(0xBB).unwrap()),
+            Some(KeyActionId::FontSizeIncrease)
+        );
+        assert_eq!(
+            defaults.match_binding(KeyMods::CTRL, win32_vk_to_key_code(0x6B).unwrap()),
+            Some(KeyActionId::FontSizeIncrease)
+        );
+        assert_eq!(
+            defaults.match_binding(KeyMods::CTRL, win32_vk_to_key_code(0xBD).unwrap()),
+            Some(KeyActionId::FontSizeDecrease)
+        );
+        assert_eq!(
+            defaults.match_binding(KeyMods::CTRL, win32_vk_to_key_code(0x6D).unwrap()),
+            Some(KeyActionId::FontSizeDecrease)
+        );
+        assert_eq!(
+            defaults.match_binding(KeyMods::CTRL, win32_vk_to_key_code(0x30).unwrap()),
+            Some(KeyActionId::FontSizeReset)
+        );
+        assert_eq!(
+            defaults.match_binding(KeyMods::CTRL, win32_vk_to_key_code(0x60).unwrap()),
+            Some(KeyActionId::FontSizeReset)
+        );
+        assert_eq!(
+            defaults.match_binding(KeyMods::CTRL, win32_vk_to_key_code(0xBC).unwrap()),
+            Some(KeyActionId::OpenSettings)
+        );
+        assert_eq!(
+            defaults.match_binding(KeyMods::SHIFT, win32_vk_to_key_code(0x21).unwrap()),
+            Some(KeyActionId::ScrollPageUp)
+        );
+        assert_eq!(
+            defaults.match_binding(KeyMods::SHIFT, win32_vk_to_key_code(0x22).unwrap()),
+            Some(KeyActionId::ScrollPageDown)
+        );
     }
 }

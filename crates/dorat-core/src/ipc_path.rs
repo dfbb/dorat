@@ -59,6 +59,54 @@ pub fn state_dir() -> PathBuf {
     }
 }
 
+/// Returns persistent history & session state directory:
+/// 1. Honors non-empty `DORAT_HISTORY_DIR` env var first.
+/// 2. Else if `state_dir_override` is `Some(dir)`, returns `<dir>/history`.
+/// 3. Else if non-empty `DORAT_STATE_DIR` env var is set, returns `<DORAT_STATE_DIR>/history`.
+/// 4. Else returns `~/.dorat/history` (`%USERPROFILE%\.dorat\history` on Windows).
+pub fn history_dir(state_dir_override: Option<&Path>) -> PathBuf {
+    let env_history = std::env::var("DORAT_HISTORY_DIR").ok();
+    let env_state = std::env::var("DORAT_STATE_DIR").ok();
+    #[cfg(target_os = "windows")]
+    let env_home = std::env::var("USERPROFILE").ok();
+    #[cfg(not(target_os = "windows"))]
+    let env_home = std::env::var("HOME").ok();
+
+    resolve_history_dir(
+        env_history.as_deref(),
+        state_dir_override,
+        env_state.as_deref(),
+        env_home.as_deref(),
+    )
+}
+
+pub(crate) fn resolve_history_dir(
+    env_history_dir: Option<&str>,
+    state_dir_override: Option<&Path>,
+    env_state_dir: Option<&str>,
+    env_home: Option<&str>,
+) -> PathBuf {
+    if let Some(dir) = env_history_dir
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    if let Some(state_dir) = state_dir_override {
+        return state_dir.join("history");
+    }
+    if let Some(dir) = env_state_dir
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir).join("history");
+    }
+    if let Some(home) = env_home
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(".dorat").join("history");
+    }
+    PathBuf::from(".dorat").join("history")
+}
+
 /// Computes local IPC endpoint path for the given `state_dir`.
 ///
 /// - On Unix (macOS), guarantees `sun_path` fits safely under 104 bytes by
@@ -99,6 +147,46 @@ fn current_euid() -> u32 {
     }
     // SAFETY: POSIX `geteuid(2)` is always safe to call and never fails.
     unsafe { geteuid() }
+}
+
+#[cfg(test)]
+mod history_dir_tests {
+    use super::*;
+
+    #[test]
+    fn history_dir_precedence() {
+        let override_state = Path::new("/tmp/custom-state");
+        assert_eq!(
+            resolve_history_dir(
+                Some("/tmp/explicit-history"),
+                Some(override_state),
+                Some("/tmp/env-state"),
+                Some("/home/alice"),
+            ),
+            PathBuf::from("/tmp/explicit-history")
+        );
+        assert_eq!(
+            resolve_history_dir(
+                Some("   "),
+                Some(override_state),
+                Some("/tmp/env-state"),
+                Some("/home/alice"),
+            ),
+            PathBuf::from("/tmp/custom-state/history")
+        );
+        assert_eq!(
+            resolve_history_dir(None, None, Some("/tmp/env-state"), Some("/home/alice")),
+            PathBuf::from("/tmp/env-state/history")
+        );
+        assert_eq!(
+            resolve_history_dir(None, None, Some("  "), Some("/home/alice")),
+            PathBuf::from("/home/alice/.dorat/history")
+        );
+        assert_eq!(
+            resolve_history_dir(None, None, None, None),
+            PathBuf::from(".dorat/history")
+        );
+    }
 }
 
 #[cfg(all(test, unix))]

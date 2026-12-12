@@ -5,10 +5,17 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dorat_client::{ClientTransport, Endpoint};
+use dorat_core::config::load_config_lenient;
+use dorat_core::history_format::{
+    DWAL_HEADER_LEN, DWAL_MAGIC, HISTORY_FORMAT_VERSION, MAX_WAL_FRAME_BYTES, WalFrameKind,
+    decode_pty_output_wal_payload, read_checkpoint_file, read_wal_frames_and_repair,
+};
 use dorat_core::protocol::{
-    ClientControl, ClientKind, PROTOCOL_VERSION, ServerControl, SnapshotPhase, WireFrame,
+    ClientControl, ClientKind, PROTOCOL_VERSION, ResizeReason, ServerControl, SnapshotPhase,
+    WireFrame,
 };
 use dorat_core::security::normalize_remote_host;
+use dorat_core::workspace::WorkspaceStore;
 use dorat_server::is_local_server_running;
 use futures_util::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -20,6 +27,8 @@ struct IsolatedEnv {
     root: PathBuf,
     config_dir: PathBuf,
     state_dir: PathBuf,
+    history_dir: PathBuf,
+    home_dir: PathBuf,
     children: Vec<Child>,
 }
 
@@ -33,12 +42,18 @@ impl IsolatedEnv {
         let root = PathBuf::from(format!("/tmp/dorat-e2e-{name}-{nanos}"));
         let config_dir = root.join("cfg");
         let state_dir = root.join("st");
+        let history_dir = root.join("hist");
+        let home_dir = root.join("home");
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&history_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
         Self {
             root,
             config_dir,
             state_dir,
+            history_dir,
+            home_dir,
             children: Vec::new(),
         }
     }
@@ -52,6 +67,9 @@ impl IsolatedEnv {
             .arg("server")
             .env("DORAT_CONFIG_DIR", &self.config_dir)
             .env("DORAT_STATE_DIR", &self.state_dir)
+            .env("DORAT_HISTORY_DIR", &self.history_dir)
+            .env("HOME", &self.home_dir)
+            .env("BASH_SILENCE_DEPRECATION_WARNING", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -69,11 +87,31 @@ impl IsolatedEnv {
         panic!("dorat server failed to start within 6s");
     }
 
+    /// Simulates an abrupt server crash (`SIGKILL` on Unix) without graceful shutdown compaction.
+    fn kill_server_hard(&mut self) {
+        for c in &mut self.children {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        self.children.clear();
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if !is_local_server_running(&self.state_dir) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("killed dorat server still appears reachable");
+    }
+
     fn run_cli(&self, args: &[&str]) -> std::process::Output {
         Command::new(Self::bin())
             .args(args)
             .env("DORAT_CONFIG_DIR", &self.config_dir)
             .env("DORAT_STATE_DIR", &self.state_dir)
+            .env("DORAT_HISTORY_DIR", &self.history_dir)
+            .env("HOME", &self.home_dir)
             .output()
             .expect("run dorat cli")
     }
@@ -92,6 +130,8 @@ impl Drop for IsolatedEnv {
             .args(["server", "stop"])
             .env("DORAT_CONFIG_DIR", &self.config_dir)
             .env("DORAT_STATE_DIR", &self.state_dir)
+            .env("DORAT_HISTORY_DIR", &self.history_dir)
+            .env("HOME", &self.home_dir)
             .output();
         for c in &mut self.children {
             let _ = c.kill();
@@ -178,6 +218,26 @@ fn test_e2e_server_cli_status_and_stop() {
     assert!(!st0.status.success());
 
     env.spawn_server();
+
+    // First launch when config.toml is absent must materialize a full default config.toml.
+    let cfg_path = env.config_dir.join("config.toml");
+    assert!(
+        cfg_path.exists(),
+        "first server launch must materialize full config.toml at {}",
+        cfg_path.display()
+    );
+    let raw_cfg = std::fs::read_to_string(&cfg_path).expect("read materialized config.toml");
+    for section in ["[history]", "[content]", "[remote]", "[keybindings]"] {
+        assert!(
+            raw_cfg.contains(section),
+            "materialized config.toml missing {section}:\n{raw_cfg}"
+        );
+    }
+    let (_parsed_cfg, cfg_warnings) = load_config_lenient(&cfg_path);
+    assert!(
+        cfg_warnings.is_empty(),
+        "materialized config.toml must parse cleanly; warnings: {cfg_warnings:?}"
+    );
 
     let st1 = env.run_cli(&["server", "status"]);
     assert!(st1.status.success(), "stderr: {}", String::from_utf8_lossy(&st1.stderr));
@@ -529,4 +589,676 @@ async fn test_e2e_remote_ws_auth_snapshot_and_logout_disconnect() {
 
     // Ensure no secret leaked into workspace state dir
     let _ = Path::new(&env.state_dir);
+}
+
+fn decode_ready_snapshot_text(data: &[u8]) -> String {
+    let restore = dorat_vt::SnapshotRestore::from_ready_chunk(data, true, 65536)
+        .expect("decode SnapshotChunk(Ready)");
+    let mut rs = dorat_vt::RenderState::new().expect("create RenderState");
+    let frame = rs.update(restore.terminal()).expect("update RenderState");
+    frame
+        .rows_data
+        .iter()
+        .map(|r| {
+            r.cells
+                .iter()
+                .flat_map(|c| c.grapheme.iter())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Read-only inspection of `screen.ckpt.zlib` and `screen.wal` (never mutates files while the
+/// server holds open handles) to verify whether `marker` has been flushed to disk.
+fn persisted_screen_contains_marker(tab_dir: &Path, marker: &str) -> bool {
+    let ckpt_path = tab_dir.join("screen.ckpt.zlib");
+    if let Ok((_hdr, replay)) = read_checkpoint_file(&ckpt_path)
+        && String::from_utf8_lossy(&replay).contains(marker)
+    {
+        return true;
+    }
+
+    let wal_path = tab_dir.join("screen.wal");
+    let Ok(bytes) = std::fs::read(&wal_path) else {
+        return false;
+    };
+
+    let mut combined = String::new();
+    let mut offset = 0usize;
+    while offset + DWAL_HEADER_LEN <= bytes.len() {
+        let hdr = &bytes[offset..offset + DWAL_HEADER_LEN];
+        if hdr[0..4] != DWAL_MAGIC || hdr[4] != HISTORY_FORMAT_VERSION {
+            break;
+        }
+        let Ok(kind) = WalFrameKind::try_from(hdr[5]) else {
+            break;
+        };
+        let payload_len = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]) as usize;
+        if payload_len > MAX_WAL_FRAME_BYTES {
+            break;
+        }
+        let Some(frame_len) = DWAL_HEADER_LEN.checked_add(payload_len) else {
+            break;
+        };
+        if offset + frame_len > bytes.len() {
+            break;
+        }
+        if kind == WalFrameKind::PtyOutputZlib
+            && let Ok(raw) = decode_pty_output_wal_payload(
+                &bytes[offset + DWAL_HEADER_LEN..offset + frame_len],
+            )
+        {
+            combined.push_str(&String::from_utf8_lossy(&raw));
+        }
+        offset += frame_len;
+    }
+
+    combined.contains(marker)
+}
+
+async fn recv_ready_snapshot_text(
+    rx: &mut dorat_client::TransportReceiver,
+    expected_tab_id: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(Some(WireFrame::SnapshotChunk {
+                tab_id,
+                phase: SnapshotPhase::Ready,
+                data,
+                ..
+            }))) if tab_id == expected_tab_id => {
+                return Some(decode_ready_snapshot_text(&data));
+            }
+            Ok(Ok(Some(_))) => continue,
+            _ => return None,
+        }
+    }
+    None
+}
+
+async fn wait_for_pty_output_marker(
+    rx: &mut dorat_client::TransportReceiver,
+    expected_tab_id: &str,
+    marker: &str,
+    timeout: Duration,
+) -> bool {
+    let mut acc = String::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(Some(WireFrame::PtyOutput { tab_id, data, .. })))
+                if tab_id == expected_tab_id =>
+            {
+                acc.push_str(&String::from_utf8_lossy(&data));
+                if acc.contains(marker) {
+                    return true;
+                }
+            }
+            Ok(Ok(Some(_))) => continue,
+            _ => break,
+        }
+    }
+    false
+}
+
+#[tokio::test]
+async fn test_e2e_v2_cold_start_double_crash_histfile_wal_repair_delete_guard_and_clear_cache() {
+    let mut env = IsolatedEnv::new("v2");
+    let bash_path = if Path::new("/bin/bash").is_file() {
+        "/bin/bash"
+    } else {
+        "/bin/sh"
+    };
+    env.write_config(&format!(
+        "shell = \"{bash_path}\"\n\
+         [history]\n\
+         enabled = true\n\
+         screen_max_lines = 5000\n\
+         shell_max_entries = 2000\n\
+         [content]\n\
+         search_url_template = \"https://duckduckgo.com/?q={{query}}\"\n"
+    ));
+    env.spawn_server();
+
+    let endpoint = Endpoint::Local {
+        state_dir: env.state_dir.clone(),
+    };
+
+    // --- Phase 1: Connect client #1, verify Welcome, build unnamed + named + 0-tab empty workspaces ---
+    let t1 = ClientTransport::connect(&endpoint).await.expect("connect ipc #1");
+    let (mut tx1, mut rx1) = t1.split();
+    tx1.send(&send_ctrl(&ClientControl::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        vt_build_id: Some(dorat_vt::vt_build_id().to_string()),
+        client_kind: ClientKind::LocalDesktop,
+        supports_snapshot: true,
+        dark: Some(true),
+    }))
+    .await
+    .unwrap();
+
+    let welcome1 = recv_control(&mut rx1, Duration::from_secs(3))
+        .await
+        .expect("welcome #1");
+    match welcome1 {
+        ServerControl::Welcome {
+            search_url_template,
+            ..
+        } => {
+            assert_eq!(
+                search_url_template.as_deref(),
+                Some("https://duckduckgo.com/?q={query}")
+            );
+        }
+        other => panic!("expected Welcome, got {other:?}"),
+    }
+
+    let init_snap = recv_control(&mut rx1, Duration::from_secs(3))
+        .await
+        .expect("initial StateSnapshot");
+    let (unnamed_ws_id, unnamed_tab_id) = match init_snap {
+        ServerControl::StateSnapshot { workspaces, .. } => {
+            assert_eq!(workspaces.len(), 1);
+            assert!(workspaces[0].name.is_none());
+            (workspaces[0].id.clone(), workspaces[0].tab_ids[0].clone())
+        }
+        other => panic!("expected initial StateSnapshot, got {other:?}"),
+    };
+
+    // Create named workspace "NamedWork" with explicit custom size 110x34.
+    tx1.send(&send_ctrl(&ClientControl::CreateWorkspace {
+        name: Some("NamedWork".to_string()),
+        color: "#a6e3a1".to_string(),
+        icon: "code".to_string(),
+        cwd: None,
+        cols: Some(110),
+        rows: Some(34),
+        cell_w_px: Some(8),
+        cell_h_px: Some(16),
+    }))
+    .await
+    .unwrap();
+
+    let (named_ws_id, named_tab_id) = {
+        let mut found = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Some(ServerControl::StateSnapshot { workspaces, .. }) =
+                recv_control(&mut rx1, Duration::from_secs(2)).await
+                && let Some(ws) = workspaces
+                    .iter()
+                    .find(|w| w.name.as_deref() == Some("NamedWork"))
+            {
+                found = Some((ws.id.clone(), ws.tab_ids[0].clone()));
+                break;
+            }
+        }
+        found.expect("NamedWork workspace created")
+    };
+
+    // Create workspace "EmptyWs", verify non-empty DeleteWorkspace is blocked, then close its tab -> 0-tab empty.
+    tx1.send(&send_ctrl(&ClientControl::CreateWorkspace {
+        name: Some("EmptyWs".to_string()),
+        color: "#f9e2af".to_string(),
+        icon: "folder".to_string(),
+        cwd: None,
+        cols: Some(80),
+        rows: Some(25),
+        cell_w_px: Some(8),
+        cell_h_px: Some(16),
+    }))
+    .await
+    .unwrap();
+
+    let (empty_ws_id, empty_tab_id) = {
+        let mut found = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Some(ServerControl::StateSnapshot { workspaces, .. }) =
+                recv_control(&mut rx1, Duration::from_secs(2)).await
+                && let Some(ws) = workspaces
+                    .iter()
+                    .find(|w| w.name.as_deref() == Some("EmptyWs"))
+            {
+                found = Some((ws.id.clone(), ws.tab_ids[0].clone()));
+                break;
+            }
+        }
+        found.expect("EmptyWs workspace created")
+    };
+
+    // DeleteWorkspace MUST be blocked with `workspace_not_empty` while active tabs remain.
+    tx1.send(&send_ctrl(&ClientControl::DeleteWorkspace {
+        workspace_id: empty_ws_id.clone(),
+    }))
+    .await
+    .unwrap();
+    let mut saw_not_empty_err = false;
+    let err_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < err_deadline {
+        if let Some(ServerControl::Error { code, .. }) =
+            recv_control(&mut rx1, Duration::from_secs(2)).await
+            && code == "workspace_not_empty"
+        {
+            saw_not_empty_err = true;
+            break;
+        }
+    }
+    assert!(
+        saw_not_empty_err,
+        "DeleteWorkspace on non-empty workspace must return workspace_not_empty error"
+    );
+
+    // Close the sole tab of EmptyWs -> EmptyWs must remain alive with 0 tabs!
+    tx1.send(&send_ctrl(&ClientControl::CloseTab {
+        tab_id: empty_tab_id,
+    }))
+    .await
+    .unwrap();
+    let mut empty_ws_verified = false;
+    let empty_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < empty_deadline {
+        if let Some(ServerControl::StateSnapshot { workspaces, .. }) =
+            recv_control(&mut rx1, Duration::from_secs(2)).await
+            && let Some(ws) = workspaces.iter().find(|w| w.id == empty_ws_id)
+            && ws.tab_ids.is_empty()
+        {
+            empty_ws_verified = true;
+            break;
+        }
+    }
+    assert!(
+        empty_ws_verified,
+        "closing the last tab must preserve 0-tab empty workspace"
+    );
+
+    // Attach to NamedWork's tab (setting active_workspace_id = named_ws_id and 110x34 size).
+    tx1.send(&send_ctrl(&ClientControl::AttachTab {
+        tab_id: named_tab_id.clone(),
+        last_seq: None,
+        prefer_snapshot: true,
+        cols: Some(110),
+        rows: Some(34),
+        cell_w_px: Some(8),
+        cell_h_px: Some(16),
+        reason: Some(ResizeReason::DesktopFocus),
+    }))
+    .await
+    .unwrap();
+    let _ = recv_ready_snapshot_text(&mut rx1, &named_tab_id, Duration::from_secs(4))
+        .await
+        .expect("initial Ready snapshot for named_tab_id");
+
+    // Emit Crash #1 marker (constructed via %s so raw stdin echo cannot falsely satisfy it)
+    // and trigger Bash isolated HISTFILE write via PROMPT_COMMAND (`history -a`).
+    tx1.send(&WireFrame::PtyInput {
+        tab_id: named_tab_id.clone(),
+        data: Bytes::from_static(
+            b"printf 'E2E_CRASH1_%s_ALPHA HIST=%s\\n' MARKER \"$HISTFILE\"\necho E2E_HIST_ISOLATED_CMD_77\n",
+        ),
+    })
+    .await
+    .unwrap();
+    assert!(
+        wait_for_pty_output_marker(
+            &mut rx1,
+            &named_tab_id,
+            "E2E_CRASH1_MARKER_ALPHA",
+            Duration::from_secs(6),
+        )
+        .await,
+        "expected Crash #1 live PTY output"
+    );
+
+    let named_tab_dir = env.history_dir.join(&named_tab_id);
+    let named_histfile = named_tab_dir.join("shell_history");
+    let unnamed_histfile = env.history_dir.join(&unnamed_tab_id).join("shell_history");
+
+    if bash_path == "/bin/bash" {
+        let hist_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut hist_ok = false;
+        while tokio::time::Instant::now() < hist_deadline {
+            if let Ok(content) = std::fs::read_to_string(&named_histfile)
+                && content.contains("E2E_HIST_ISOLATED_CMD_77")
+            {
+                hist_ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            hist_ok,
+            "expected isolated per-tab shell_history at {} to record Bash command",
+            named_histfile.display()
+        );
+        let unnamed_hist_content = std::fs::read_to_string(&unnamed_histfile).unwrap_or_default();
+        assert!(
+            !unnamed_hist_content.contains("E2E_HIST_ISOLATED_CMD_77"),
+            "other tab's shell_history must remain strictly isolated"
+        );
+    }
+
+    // Wait deterministically for debounced state.json and coalesced screen.wal to reach disk.
+    let state_path = env.history_dir.join("state.json");
+    let flush_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut disk_ready = false;
+    while tokio::time::Instant::now() < flush_deadline {
+        let state_ok = WorkspaceStore::load_all_state(&state_path).ok().is_some_and(
+            |(store, active_ws)| {
+                let wss = store.workspaces();
+                active_ws.as_deref() == Some(named_ws_id.as_str())
+                    && wss.len() == 3
+                    && wss.iter().any(|w| w.id == unnamed_ws_id && w.name.is_none())
+                    && wss.iter().any(|w| w.id == empty_ws_id && w.tab_ids.is_empty())
+                    && store
+                        .tab(&named_tab_id)
+                        .is_some_and(|t| t.cols == 110 && t.rows == 34)
+            },
+        );
+        let wal_ok = persisted_screen_contains_marker(&named_tab_dir, "E2E_CRASH1_MARKER_ALPHA");
+        if state_ok && wal_ok {
+            disk_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        disk_ready,
+        "state.json and screen.wal must flush before simulated Crash #1"
+    );
+
+    drop(tx1);
+    drop(rx1);
+
+    // --- Phase 2: Simulated Crash #1 (SIGKILL) + Append Corrupt Trailing WAL Frame ---
+    env.kill_server_hard();
+
+    let wal_path = named_tab_dir.join("screen.wal");
+    let good_wal_len = std::fs::metadata(&wal_path)
+        .expect("screen.wal must exist after Crash #1")
+        .len();
+    assert!(good_wal_len > 0);
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&wal_path)
+            .unwrap();
+        f.write_all(b"DWAL\x01\x01\x00\x00corrupt_partial_tail_frame")
+            .unwrap();
+        f.flush().unwrap();
+    }
+    assert!(std::fs::metadata(&wal_path).unwrap().len() > good_wal_len);
+
+    // --- Phase 3: Cold-start Server #2 -> Self-heal WAL, restore all 3 workspaces + screen history ---
+    env.spawn_server();
+
+    // Server #2 startup must have self-healed the corrupt trailing WAL frame back to good_wal_len.
+    let (_frames_after_heal, repaired_again) = read_wal_frames_and_repair(&wal_path).unwrap();
+    assert!(
+        !repaired_again,
+        "server cold-start must already have truncated trailing corrupt WAL bytes"
+    );
+    assert_eq!(
+        std::fs::metadata(&wal_path).unwrap().len(),
+        good_wal_len,
+        "healed screen.wal length must match last valid frame offset"
+    );
+
+    let t2 = ClientTransport::connect(&endpoint)
+        .await
+        .expect("connect ipc #2 after Crash #1");
+    let (mut tx2, mut rx2) = t2.split();
+    tx2.send(&send_ctrl(&ClientControl::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        vt_build_id: Some(dorat_vt::vt_build_id().to_string()),
+        client_kind: ClientKind::LocalDesktop,
+        supports_snapshot: true,
+        dark: Some(true),
+    }))
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        recv_control(&mut rx2, Duration::from_secs(3)).await,
+        Some(ServerControl::Welcome { .. })
+    ));
+    let snap2 = recv_control(&mut rx2, Duration::from_secs(3))
+        .await
+        .expect("StateSnapshot after Crash #1");
+    match snap2 {
+        ServerControl::StateSnapshot {
+            workspaces,
+            tabs,
+            tab_sizes,
+            active_workspace_id,
+        } => {
+            assert_eq!(
+                workspaces.len(),
+                3,
+                "unnamed + named + 0-tab empty workspaces must all restore; got {workspaces:?}"
+            );
+            assert!(
+                workspaces
+                    .iter()
+                    .any(|w| w.id == unnamed_ws_id && w.name.is_none() && w.tab_ids.len() == 1),
+                "unnamed workspace must restore across restart"
+            );
+            assert!(
+                workspaces.iter().any(|w| {
+                    w.id == named_ws_id
+                        && w.name.as_deref() == Some("NamedWork")
+                        && w.tab_ids.len() == 1
+                        && w.tab_ids[0] == named_tab_id
+                }),
+                "named workspace NamedWork must restore across restart"
+            );
+            assert!(
+                workspaces.iter().any(|w| {
+                    w.id == empty_ws_id
+                        && w.name.as_deref() == Some("EmptyWs")
+                        && w.tab_ids.is_empty()
+                }),
+                "0-tab empty workspace EmptyWs must restore across restart"
+            );
+            assert_eq!(
+                active_workspace_id.as_deref(),
+                Some(named_ws_id.as_str()),
+                "StateSnapshot.active_workspace_id must restore persisted active workspace"
+            );
+            let restored_tab = tabs
+                .iter()
+                .find(|t| t.id == named_tab_id)
+                .expect("named_tab_id in restored tabs");
+            assert_eq!((restored_tab.cols, restored_tab.rows), (110, 34));
+            let restored_size = tab_sizes
+                .get(&named_tab_id)
+                .expect("named_tab_id in tab_sizes");
+            assert_eq!((restored_size.cols, restored_size.rows), (110, 34));
+        }
+        other => panic!("expected StateSnapshot after Crash #1, got {other:?}"),
+    }
+
+    // Attach to Dormant named_tab_id -> verifies screen history replay & wakes PTY.
+    tx2.send(&send_ctrl(&ClientControl::AttachTab {
+        tab_id: named_tab_id.clone(),
+        last_seq: None,
+        prefer_snapshot: true,
+        cols: Some(110),
+        rows: Some(34),
+        cell_w_px: Some(8),
+        cell_h_px: Some(16),
+        reason: Some(ResizeReason::DesktopFocus),
+    }))
+    .await
+    .unwrap();
+
+    let text_after_crash1 = recv_ready_snapshot_text(&mut rx2, &named_tab_id, Duration::from_secs(5))
+        .await
+        .expect("Ready snapshot after Crash #1");
+    assert!(
+        text_after_crash1.contains("E2E_CRASH1_MARKER_ALPHA"),
+        "restored screen after Crash #1 must replay persisted marker; got:\n{text_after_crash1}"
+    );
+
+    // --- Phase 4: Double-Crash Sequence Continuity (restore -> new output -> crash again -> restore) ---
+    tx2.send(&WireFrame::PtyInput {
+        tab_id: named_tab_id.clone(),
+        data: Bytes::from_static(b"printf 'E2E_CRASH2_%s_BETA\\n' MARKER\n"),
+    })
+    .await
+    .unwrap();
+    assert!(
+        wait_for_pty_output_marker(
+            &mut rx2,
+            &named_tab_id,
+            "E2E_CRASH2_MARKER_BETA",
+            Duration::from_secs(6),
+        )
+        .await,
+        "expected Crash #2 live PTY output"
+    );
+
+    let wal2_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut crash2_flushed = false;
+    while tokio::time::Instant::now() < wal2_deadline {
+        if persisted_screen_contains_marker(&named_tab_dir, "E2E_CRASH2_MARKER_BETA") {
+            crash2_flushed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        crash2_flushed,
+        "new output after Crash #1 must persist to WAL with monotonic seq before Crash #2"
+    );
+
+    drop(tx2);
+    drop(rx2);
+    env.kill_server_hard();
+
+    // --- Phase 5: Server #3 -> Verify BOTH Crash #1 & Crash #2 markers survive, empty delete & ClearHistoryCache ---
+    env.spawn_server();
+
+    let t3 = ClientTransport::connect(&endpoint)
+        .await
+        .expect("connect ipc #3 after Crash #2");
+    let (mut tx3, mut rx3) = t3.split();
+    tx3.send(&send_ctrl(&ClientControl::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        vt_build_id: Some(dorat_vt::vt_build_id().to_string()),
+        client_kind: ClientKind::LocalDesktop,
+        supports_snapshot: true,
+        dark: Some(true),
+    }))
+    .await
+    .unwrap();
+    let _ = recv_control(&mut rx3, Duration::from_secs(3))
+        .await
+        .expect("welcome #3");
+    let _ = recv_control(&mut rx3, Duration::from_secs(3))
+        .await
+        .expect("snapshot #3");
+
+    tx3.send(&send_ctrl(&ClientControl::AttachTab {
+        tab_id: named_tab_id.clone(),
+        last_seq: None,
+        prefer_snapshot: true,
+        cols: Some(110),
+        rows: Some(34),
+        cell_w_px: Some(8),
+        cell_h_px: Some(16),
+        reason: Some(ResizeReason::DesktopFocus),
+    }))
+    .await
+    .unwrap();
+    let text_after_crash2 = recv_ready_snapshot_text(&mut rx3, &named_tab_id, Duration::from_secs(5))
+        .await
+        .expect("Ready snapshot after Crash #2");
+    assert!(
+        text_after_crash2.contains("E2E_CRASH1_MARKER_ALPHA")
+            && text_after_crash2.contains("E2E_CRASH2_MARKER_BETA"),
+        "double-crash recovery must retain BOTH Crash #1 and Crash #2 markers; got:\n{text_after_crash2}"
+    );
+
+    // DeleteWorkspace MUST succeed on the 0-tab empty workspace.
+    tx3.send(&send_ctrl(&ClientControl::DeleteWorkspace {
+        workspace_id: empty_ws_id.clone(),
+    }))
+    .await
+    .unwrap();
+    let mut empty_ws_deleted = false;
+    let del_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < del_deadline {
+        match recv_control(&mut rx3, Duration::from_secs(2)).await {
+            Some(ServerControl::Error { code, message }) => {
+                panic!("unexpected error deleting empty workspace: {code}: {message}");
+            }
+            Some(ServerControl::StateSnapshot { workspaces, .. })
+                if !workspaces.iter().any(|w| w.id == empty_ws_id) =>
+            {
+                empty_ws_deleted = true;
+                break;
+            }
+            Some(_) => continue,
+            None => break,
+        }
+    }
+    assert!(
+        empty_ws_deleted,
+        "DeleteWorkspace must succeed on 0-tab empty workspace"
+    );
+
+    // ClearHistoryCache must delete per-tab screen/shell history while preserving state.json.
+    assert!(named_tab_dir.exists(), "tab history dir must exist prior to ClearHistoryCache");
+    assert!(state_path.exists(), "state.json must exist prior to ClearHistoryCache");
+
+    tx3.send(&send_ctrl(&ClientControl::ClearHistoryCache))
+        .await
+        .unwrap();
+    tx3.send(&send_ctrl(&ClientControl::Ping { nonce: 9001 }))
+        .await
+        .unwrap();
+
+    let mut clear_acked = false;
+    let clear_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < clear_deadline {
+        match recv_control(&mut rx3, Duration::from_secs(2)).await {
+            Some(ServerControl::Error { code, message }) => {
+                panic!("unexpected error on ClearHistoryCache: {code}: {message}");
+            }
+            Some(ServerControl::Pong { nonce: 9001 }) => {
+                clear_acked = true;
+                break;
+            }
+            Some(_) => continue,
+            None => break,
+        }
+    }
+    assert!(clear_acked, "expected Pong barrier after ClearHistoryCache");
+    assert!(
+        !named_tab_dir.exists(),
+        "ClearHistoryCache must remove per-tab history directory {}",
+        named_tab_dir.display()
+    );
+    assert!(
+        state_path.exists(),
+        "ClearHistoryCache must preserve state.json"
+    );
+
+    drop(tx3);
+    drop(rx3);
+    assert!(env.run_cli(&["server", "stop"]).status.success());
 }

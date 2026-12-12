@@ -1,15 +1,17 @@
 pub mod builtin_themes;
 pub mod config;
 pub mod grid;
+pub mod history_format;
 pub mod icons;
 pub mod ipc_path;
+pub mod keybindings;
 pub mod protocol;
 pub mod ring;
 pub mod security;
 pub mod theme;
 pub mod workspace;
 
-pub use ipc_path::{config_dir, local_ipc_endpoint, state_dir};
+pub use ipc_path::{config_dir, history_dir, local_ipc_endpoint, state_dir};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub struct Rgb {

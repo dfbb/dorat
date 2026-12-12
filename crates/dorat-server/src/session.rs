@@ -1,10 +1,16 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use dorat_core::config::DEFAULT_HISTORY_SCREEN_MAX_LINES;
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
+use dorat_core::history_format::{
+    WalFrameKind, decode_pty_output_wal_payload, decode_resize_wal_payload, read_checkpoint_file,
+    read_wal_frames_and_repair,
+};
 use dorat_core::protocol::{
     MAX_FRAME_LEN, ProtocolError, ServerControl, SnapshotPhase, TabGridSize, WireFrame,
     try_encode_frame,
@@ -17,6 +23,8 @@ use dorat_vt::{
     FramedSnapshot, SnapshotError, Terminal, TerminalConfig, TerminalEvent, ThemeColors, VtError,
 };
 use tokio::sync::{Notify, mpsc};
+
+use crate::history::{CaptureOutcome, CapturedCheckpoint, HistoryWriter};
 
 /// Maximum queued high-priority live frames per client connection before backpressure shedding/eviction.
 pub const MAX_OUTBOUND_FRAMES: usize = 4096;
@@ -33,8 +41,9 @@ pub const CONTINUATION_MAX_BYTES: usize = 65_536;
 pub const DEFAULT_EVENT_RING_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum wait for VT parser to reach ground state after `ContinuationOverflow`.
 pub const CONTINUATION_GROUND_WAIT: Duration = Duration::from_millis(500);
-/// Maximum scrollback rows exported on `FormatterSync` path.
-pub const FORMATTER_MAX_SCROLLBACK_ROWS: usize = 2000;
+/// Default maximum scrollback rows exported on `FormatterSync` path (dynamically overridden
+/// per-tab from `config.history.screen_max_lines`).
+pub const FORMATTER_MAX_SCROLLBACK_ROWS: usize = DEFAULT_HISTORY_SCREEN_MAX_LINES;
 /// Idle duration after which background tabs undergo incremental scrollback compression.
 pub const IDLE_COMPRESS_AFTER: Duration = Duration::from_secs(30);
 
@@ -843,6 +852,7 @@ struct TabInner {
     terminal: Terminal,
     ring: SeqEventRing,
     size: TabGridSize,
+    screen_max_lines: usize,
     subscribers: HashMap<u64, SubscriberEntry>,
     focused_clients: HashSet<u64>,
     conpty_fallback: bool,
@@ -857,48 +867,39 @@ pub struct TabSession {
     pty_resize_lock: Mutex<()>,
     pty_gen: AtomicU64,
     pty_write_tap: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
+    history_writer: Option<HistoryWriter>,
     inner: Mutex<TabInner>,
     pending_events: Arc<Mutex<Vec<TerminalEvent>>>,
     ground_notify: Arc<Notify>,
     next_sync_id: AtomicU64,
     last_activity: Mutex<Instant>,
+    last_cwd_sample: Mutex<Option<Instant>>,
+    last_sampled_os_cwd: Mutex<Option<PathBuf>>,
+    dormant: AtomicBool,
     closed: AtomicBool,
 }
 
-impl TabSession {
-    pub fn new(
-        id: TabId,
-        size: TabGridSize,
-        scrollback_max_bytes: usize,
-        theme: &ThemeColors,
-    ) -> Result<Arc<Self>, VtError> {
-        let cols = size.cols.max(MIN_COLS);
-        let rows = size.rows.max(MIN_ROWS);
-        let cell_w_px = size.cell_w_px.max(1);
-        let cell_h_px = size.cell_h_px.max(1);
-        let clamped_size = TabGridSize {
-            cols,
-            rows,
-            cell_w_px,
-            cell_h_px,
-        };
+type PtyWriterParts = (
+    mpsc::UnboundedSender<Vec<u8>>,
+    Arc<Mutex<Option<Arc<PtyHandle>>>>,
+    Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
+);
 
-        let (pty_write_tx, mut pty_write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let current_pty: Arc<Mutex<Option<Arc<PtyHandle>>>> = Arc::new(Mutex::new(None));
-        let pty_write_tap: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>> =
-            Arc::new(Mutex::new(None));
-        let pending_events: Arc<Mutex<Vec<TerminalEvent>>> = Arc::new(Mutex::new(Vec::new()));
+fn spawn_pty_writer_thread(id: &str) -> PtyWriterParts {
+    let (pty_write_tx, mut pty_write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let current_pty: Arc<Mutex<Option<Arc<PtyHandle>>>> = Arc::new(Mutex::new(None));
+    let pty_write_tap: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>> =
+        Arc::new(Mutex::new(None));
 
-        // Spawn dedicated per-tab PTY writer thread. ALL writes (user PtyInput,
-        // TerminalEvent::WritePty, and ?1004 focus sequences) serialize through this
-        // single FIFO queue and NEVER block while holding `TabInner` lock.
-        let writer_pty = Arc::clone(&current_pty);
-        let writer_tap = Arc::clone(&pty_write_tap);
-        let thread_name = format!(
-            "dorat-ptywr-{}",
-            id.chars().take(12).collect::<String>()
-        );
-        let _ = std::thread::Builder::new().name(thread_name).spawn(move || {
+    // Spawn dedicated per-tab PTY writer thread. ALL writes (user PtyInput,
+    // TerminalEvent::WritePty, and ?1004 focus sequences) serialize through this
+    // single FIFO queue and NEVER block while holding `TabInner` lock.
+    let writer_pty = Arc::clone(&current_pty);
+    let writer_tap = Arc::clone(&pty_write_tap);
+    let thread_name = format!("dorat-ptywr-{}", id.chars().take(12).collect::<String>());
+    let _ = std::thread::Builder::new()
+        .name(thread_name)
+        .spawn(move || {
             while let Some(bytes) = pty_write_rx.blocking_recv() {
                 if bytes.is_empty() {
                     continue;
@@ -906,7 +907,10 @@ impl TabSession {
                 if let Some(tap) = writer_tap.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     let _ = tap.send(bytes.clone());
                 }
-                let handle = writer_pty.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let handle = writer_pty
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 if let Some(pty) = handle
                     && let Err(e) = pty.write_all(&bytes)
                 {
@@ -915,13 +919,35 @@ impl TabSession {
             }
         });
 
+    (pty_write_tx, current_pty, pty_write_tap)
+}
+
+impl TabSession {
+    pub fn new(
+        id: TabId,
+        size: TabGridSize,
+        scrollback_max_bytes: usize,
+        screen_max_lines: usize,
+        theme: &ThemeColors,
+        history_writer: Option<HistoryWriter>,
+    ) -> Result<Arc<Self>, VtError> {
+        let clamped_size = TabGridSize {
+            cols: size.cols.max(MIN_COLS),
+            rows: size.rows.max(MIN_ROWS),
+            cell_w_px: size.cell_w_px.max(1),
+            cell_h_px: size.cell_h_px.max(1),
+        };
+
+        let (pty_write_tx, current_pty, pty_write_tap) = spawn_pty_writer_thread(&id);
+        let pending_events: Arc<Mutex<Vec<TerminalEvent>>> = Arc::new(Mutex::new(Vec::new()));
+
         let cb_write_tx = pty_write_tx.clone();
         let cb_events = Arc::clone(&pending_events);
         let term_cfg = TerminalConfig {
-            cols,
-            rows,
-            cell_w_px,
-            cell_h_px,
+            cols: clamped_size.cols,
+            rows: clamped_size.rows,
+            cell_w_px: clamped_size.cell_w_px,
+            cell_h_px: clamped_size.cell_h_px,
             scrollback_max_bytes,
             continuation_max_bytes: CONTINUATION_MAX_BYTES,
             resize_pull_scrollback: !cfg!(target_os = "windows"),
@@ -953,10 +979,12 @@ impl TabSession {
             pty_resize_lock: Mutex::new(()),
             pty_gen: AtomicU64::new(0),
             pty_write_tap,
+            history_writer,
             inner: Mutex::new(TabInner {
                 terminal,
                 ring: SeqEventRing::new(DEFAULT_EVENT_RING_BYTES),
                 size: clamped_size,
+                screen_max_lines,
                 subscribers: HashMap::new(),
                 focused_clients: HashSet::new(),
                 conpty_fallback: false,
@@ -965,8 +993,387 @@ impl TabSession {
             ground_notify: Arc::new(Notify::new()),
             next_sync_id: AtomicU64::new(1),
             last_activity: Mutex::new(Instant::now()),
+            last_cwd_sample: Mutex::new(None),
+            last_sampled_os_cwd: Mutex::new(None),
+            dormant: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         }))
+    }
+
+    /// Creates a restored `Dormant` `TabSession` (no OS PTY spawned yet).
+    ///
+    /// When `tab_history_dir` is `Some(dir)`:
+    /// - Replays `screen.ckpt.zlib` (deleting/ignoring cleanly if corrupt) and valid `screen.wal`
+    ///   frames strictly after `ckpt.last_seq` in silent mode (`enable_write_pty = false`).
+    /// - Resumes `SeqEventRing` from `max(ckpt.last_seq, last_valid_wal_seq)` so subsequent live
+    ///   PTY output strictly exceeds prior checkpoint/WAL sequence numbers.
+    /// - Exits alt-screen FIRST before reading primary-screen `(cx, cy)`, resets all TUI modes
+    ///   (`DECSTBM` + mouse/paste/focus/Kitty-kbd/SGR), restores cursor via `CUP`, drains any
+    ///   pending events, and re-enables `set_write_pty_enabled(true)` before waking.
+    pub fn new_dormant(
+        id: TabId,
+        size: TabGridSize,
+        scrollback_max_bytes: usize,
+        screen_max_lines: usize,
+        theme: &ThemeColors,
+        tab_history_dir: Option<&Path>,
+        history_writer: Option<HistoryWriter>,
+    ) -> Result<Arc<Self>, VtError> {
+        let clamped_size = TabGridSize {
+            cols: size.cols.max(MIN_COLS),
+            rows: size.rows.max(MIN_ROWS),
+            cell_w_px: size.cell_w_px.max(1),
+            cell_h_px: size.cell_h_px.max(1),
+        };
+
+        let (pty_write_tx, current_pty, pty_write_tap) = spawn_pty_writer_thread(&id);
+        let pending_events: Arc<Mutex<Vec<TerminalEvent>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let cb_write_tx = pty_write_tx.clone();
+        let cb_events = Arc::clone(&pending_events);
+        let term_cfg = TerminalConfig {
+            cols: clamped_size.cols,
+            rows: clamped_size.rows,
+            cell_w_px: clamped_size.cell_w_px,
+            cell_h_px: clamped_size.cell_h_px,
+            scrollback_max_bytes,
+            continuation_max_bytes: CONTINUATION_MAX_BYTES,
+            resize_pull_scrollback: !cfg!(target_os = "windows"),
+            // Silent replay mode: suppress WritePty, Bell, OSC 9, OSC 52, Title/Pwd callbacks!
+            enable_write_pty: false,
+            is_dark: theme.is_dark,
+        };
+
+        let mut terminal = Terminal::new(
+            term_cfg,
+            Some(Box::new(move |ev| match ev {
+                TerminalEvent::WritePty(bytes) => {
+                    let _ = cb_write_tx.send(bytes);
+                }
+                other => {
+                    cb_events
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(other);
+                }
+            })),
+        )?;
+        terminal.apply_default_theme(theme)?;
+
+        let mut ckpt_last_seq: u64 = 0;
+        let mut max_replayed_seq: u64 = 0;
+        let mut current_size = clamped_size;
+
+        if let Some(dir) = tab_history_dir {
+            let ckpt_path = dir.join("screen.ckpt.zlib");
+            if ckpt_path.exists() {
+                match read_checkpoint_file(&ckpt_path) {
+                    Ok((hdr, raw_replay)) => {
+                        if hdr.cols > 0 && hdr.rows > 0 {
+                            let nc = hdr.cols.max(MIN_COLS);
+                            let nr = hdr.rows.max(MIN_ROWS);
+                            if (nc, nr) != (current_size.cols, current_size.rows)
+                                && terminal
+                                    .resize(nc, nr, current_size.cell_w_px, current_size.cell_h_px)
+                                    .is_ok()
+                            {
+                                current_size.cols = nc;
+                                current_size.rows = nr;
+                            }
+                        }
+                        terminal.vt_write(&raw_replay);
+                        ckpt_last_seq = hdr.last_seq;
+                        max_replayed_seq = max_replayed_seq.max(hdr.last_seq);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            tab_id = %id,
+                            path = %ckpt_path.display(),
+                            error = %e,
+                            "corrupt screen.ckpt.zlib; removing and continuing cleanly"
+                        );
+                        let _ = std::fs::remove_file(&ckpt_path);
+                    }
+                }
+            }
+
+            let wal_path = dir.join("screen.wal");
+            match read_wal_frames_and_repair(&wal_path) {
+                Ok((frames, repaired)) => {
+                    if repaired {
+                        tracing::warn!(
+                            tab_id = %id,
+                            path = %wal_path.display(),
+                            "repaired truncated or corrupt trailing WAL frame"
+                        );
+                    }
+                    for frame in frames {
+                        max_replayed_seq = max_replayed_seq.max(frame.seq);
+                        if frame.seq <= ckpt_last_seq {
+                            continue;
+                        }
+                        match frame.kind {
+                            WalFrameKind::PtyOutputZlib => {
+                                match decode_pty_output_wal_payload(&frame.payload) {
+                                    Ok(raw) => terminal.vt_write(&raw),
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            tab_id = %id,
+                                            seq = frame.seq,
+                                            error = %e,
+                                            "corrupt WAL zlib payload; stopping WAL replay"
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                            WalFrameKind::Resize => match decode_resize_wal_payload(&frame.payload) {
+                                Ok((c, r)) => {
+                                    let nc = c.max(MIN_COLS);
+                                    let nr = r.max(MIN_ROWS);
+                                    if terminal
+                                        .resize(
+                                            nc,
+                                            nr,
+                                            current_size.cell_w_px,
+                                            current_size.cell_h_px,
+                                        )
+                                        .is_ok()
+                                    {
+                                        current_size.cols = nc;
+                                        current_size.rows = nr;
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        tab_id = %id,
+                                        seq = frame.seq,
+                                        error = %e,
+                                        "corrupt WAL resize payload; ignoring frame"
+                                    );
+                                }
+                            },
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        tab_id = %id,
+                        path = %wal_path.display(),
+                        error = %e,
+                        "failed to read screen.wal; ignoring cleanly"
+                    );
+                }
+            }
+        }
+
+        // Abort any incomplete escape/CSI/OSC sequence left by a mid-sequence crash.
+        if !terminal.is_vt_ground() {
+            terminal.vt_write(b"\x18");
+        }
+
+        // CRITICAL alt-screen cursor order:
+        // 1. Exit alternate screen FIRST so the primary screen & its cursor are active.
+        //    In Ghostty, `?1049l` unconditionally calls `restoreCursor()`, so only emit
+        //    `?1049l` when currently in alt-screen with mode 1049 active; otherwise exit
+        //    `?1047`/`?47` without clobbering the primary cursor with an uninitialized DECSC.
+        if terminal.is_alt_screen() {
+            if terminal.is_mode_enabled(1049, false) {
+                terminal.vt_write(b"\x1b[?1049l\x1b[?1047l\x1b[?47l");
+            } else {
+                terminal.vt_write(b"\x1b[?1047l\x1b[?47l");
+            }
+        }
+        // 2. Read primary-screen cursor position (0-indexed) BEFORE DECSTBM (\x1b[r) homes it.
+        let (cx, cy) = terminal.cursor_position();
+        // 3. Feed full TUI mode reset sequence.
+        terminal.vt_write(
+            b"\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[?2026l\x1b[<u\x1b(B\x0f\x1b[r\x1b[?25h\x1b[0m",
+        );
+        // 4. Restore primary-screen cursor via 1-indexed CUP so new shell prompts do not overwrite row 0.
+        let cup = format!("\x1b[{};{}H", usize::from(cy) + 1, usize::from(cx) + 1);
+        terminal.vt_write(cup.as_bytes());
+        // 5. Drain any pending events collected during silent replay.
+        pending_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        // 6. Re-enable WritePty & notification callbacks so live shell queries receive responses on wake.
+        terminal.set_write_pty_enabled(true)?;
+
+        if let Some(ref hw) = history_writer
+            && ckpt_last_seq > 0
+        {
+            hw.init_tab_ckpt_seq(&id, ckpt_last_seq);
+        }
+
+        Ok(Arc::new(Self {
+            id,
+            pty_write_tx,
+            current_pty,
+            pty_resize_lock: Mutex::new(()),
+            pty_gen: AtomicU64::new(0),
+            pty_write_tap,
+            history_writer,
+            inner: Mutex::new(TabInner {
+                terminal,
+                ring: SeqEventRing::new_with_start_seq(DEFAULT_EVENT_RING_BYTES, max_replayed_seq),
+                size: current_size,
+                screen_max_lines,
+                subscribers: HashMap::new(),
+                focused_clients: HashSet::new(),
+                conpty_fallback: false,
+            }),
+            pending_events,
+            ground_notify: Arc::new(Notify::new()),
+            next_sync_id: AtomicU64::new(1),
+            last_activity: Mutex::new(Instant::now()),
+            last_cwd_sample: Mutex::new(None),
+            last_sampled_os_cwd: Mutex::new(None),
+            dormant: AtomicBool::new(true),
+            closed: AtomicBool::new(false),
+        }))
+    }
+
+    pub fn is_dormant(&self) -> bool {
+        self.dormant.load(Ordering::Acquire)
+    }
+
+    /// Atomically clears the `dormant` flag, returning `true` only to the single winner
+    /// responsible for waking this tab's PTY.
+    pub fn clear_dormant(&self) -> bool {
+        self.dormant.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn set_dormant(&self, dormant: bool) {
+        self.dormant.store(dormant, Ordering::Release);
+    }
+
+    pub fn has_live_pty(&self) -> bool {
+        self.current_pty
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    pub fn cursor_position(&self) -> (u16, u16) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .terminal
+            .cursor_position()
+    }
+
+    pub fn is_alt_screen(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .terminal
+            .is_alt_screen()
+    }
+
+    pub fn is_mouse_tracking_enabled(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .terminal
+            .is_mouse_tracking_enabled()
+    }
+
+    /// Samples the foreground process CWD from the live PTY handle off-lock (macOS `proc_pidinfo`).
+    pub fn foreground_cwd(&self) -> Option<PathBuf> {
+        let pty = self
+            .current_pty
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        pty.foreground_cwd()
+    }
+
+    /// Seeds the baseline OS foreground CWD right after PTY spawn so subsequent real `cd` changes
+    /// are detected without clobbering OSC 7 updates when the local OS cwd is unchanged.
+    pub fn reset_os_cwd_baseline(&self, initial_cwd: Option<PathBuf>) {
+        let normalized = initial_cwd.map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+        *self
+            .last_sampled_os_cwd
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = normalized;
+    }
+
+    /// Records the latest sampled OS foreground CWD and returns `true` ONLY when a previous
+    /// baseline existed and the OS CWD actually changed from it.
+    pub fn record_sampled_os_cwd(&self, os_cwd: PathBuf) -> bool {
+        let normalized = std::fs::canonicalize(&os_cwd).unwrap_or(os_cwd);
+        let mut guard = self
+            .last_sampled_os_cwd
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let changed = match guard.as_ref() {
+            Some(prev) => prev != &normalized,
+            None => false,
+        };
+        *guard = Some(normalized);
+        changed
+    }
+
+    /// Throttle gate (`>= min_interval`) for periodic foreground CWD sampling on tab switch.
+    pub fn should_sample_cwd(&self, min_interval: Duration) -> bool {
+        let mut guard = self
+            .last_cwd_sample
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(last) = *guard
+            && now.duration_since(last) < min_interval
+        {
+            return false;
+        }
+        *guard = Some(now);
+        true
+    }
+
+    /// Captures an atomic primary-screen checkpoint under `TabInner` lock.
+    ///
+    /// When `allow_alt_screen == false` (normal threshold compaction), returns `AltScreen` or
+    /// `NotGround` instead of capturing unless `!term.is_alt_screen() && term.is_vt_ground()`.
+    /// When `allow_alt_screen == true` (graceful shutdown), uses single-pass
+    /// `format_primary_screen_replay` so alt-screen tabs still preserve their primary history.
+    pub fn capture_primary_checkpoint(
+        &self,
+        max_lines: usize,
+        allow_alt_screen: bool,
+    ) -> CaptureOutcome {
+        if self.is_closed() {
+            return CaptureOutcome::MissingOrClosed;
+        }
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !allow_alt_screen {
+            if inner.terminal.is_alt_screen() {
+                return CaptureOutcome::AltScreen;
+            }
+            if !inner.terminal.is_vt_ground() {
+                return CaptureOutcome::NotGround;
+            }
+        }
+        let last_seq = inner.ring.current_seq();
+        let (cols, rows) = inner.terminal.size();
+        match inner.terminal.format_primary_screen_replay(max_lines) {
+            Ok(replay) => CaptureOutcome::Captured(CapturedCheckpoint {
+                last_seq,
+                cols,
+                rows,
+                max_lines: u32::try_from(max_lines).unwrap_or(u32::MAX),
+                replay,
+            }),
+            Err(e) => {
+                tracing::warn!(
+                    tab_id = %self.id,
+                    error = %e,
+                    "failed to format primary screen replay for checkpoint"
+                );
+                CaptureOutcome::Error
+            }
+        }
     }
 
     pub fn id(&self) -> &str {
@@ -1109,15 +1516,18 @@ impl TabSession {
             .extract_selection_text((0, 0), (cols - 1, rows - 1))
     }
 
-    /// Applies updated host theme colors and scrollback limit to the authoritative terminal.
+    /// Applies updated host theme colors, scrollback byte limit, and dynamic `screen_max_lines`
+    /// to the authoritative terminal.
     pub fn apply_config_update(
         &self,
         theme: &ThemeColors,
         scrollback_max_bytes: usize,
+        screen_max_lines: usize,
     ) -> Result<(), VtError> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.terminal.apply_default_theme(theme)?;
         inner.terminal.set_scrollback_max_bytes(scrollback_max_bytes)?;
+        inner.screen_max_lines = screen_max_lines;
         Ok(())
     }
 
@@ -1147,9 +1557,15 @@ impl TabSession {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.terminal.vt_write(&bytes);
             is_ground = inner.terminal.is_vt_ground();
+            let is_alt_screen = inner.terminal.is_alt_screen();
 
             let payload = Bytes::from(bytes);
             let seq = inner.ring.push_output(payload.clone());
+            if let Some(ref hw) = self.history_writer {
+                // Non-blocking try_send inside TabInner lock guarantees strict FIFO seq order
+                // between PtyOutput and Resize WAL events with zero blocking disk I/O.
+                hw.record_output(&self.id, seq, payload.clone(), is_alt_screen);
+            }
             let frame = WireFrame::PtyOutput {
                 tab_id: self.id.clone(),
                 seq,
@@ -1224,6 +1640,9 @@ impl TabSession {
                 new_size.cell_w_px,
                 new_size.cell_h_px,
             );
+            if let Some(ref hw) = self.history_writer {
+                hw.record_resize(&self.id, seq, new_size.cols, new_size.rows);
+            }
             let frame = WireFrame::PtyResizeEvent {
                 tab_id: self.id.clone(),
                 seq,
@@ -1543,7 +1962,7 @@ impl TabSession {
     ) -> Result<(), VtError> {
         let seq = inner.ring.current_seq();
         let (cols, rows) = inner.terminal.size();
-        let mut max_sb = FORMATTER_MAX_SCROLLBACK_ROWS;
+        let mut max_sb = inner.screen_max_lines;
         let frame = loop {
             let replay = match inner
                 .terminal

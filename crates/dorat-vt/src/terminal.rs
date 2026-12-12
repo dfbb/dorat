@@ -25,6 +25,23 @@ impl VtError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RowWrapFlags {
+    pub wrap: bool,
+    pub wrap_continuation: bool,
+    pub has_hyperlink: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewportCellInfo {
+    /// Primary codepoint of the cell (`' '` for empty or background-only cells).
+    pub codepoint: char,
+    pub col: u16,
+    pub wide_spacer: bool,
+    pub has_hyperlink: bool,
+    pub underlined: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ThemeColors {
     pub fg: Rgb,
@@ -270,11 +287,13 @@ impl Terminal {
                     on_render_hold as sys::GhosttyTerminalRenderHoldFn as *const c_void,
                 ))?;
             } else {
-                // Silent client replica: never answer queries back to PTY.
+                // Silent mode (client replica or dormant history replay): never answer queries or emit alerts.
                 for opt in [
                     sys::GHOSTTY_TERMINAL_OPT_WRITE_PTY,
                     sys::GHOSTTY_TERMINAL_OPT_SIZE,
                     sys::GHOSTTY_TERMINAL_OPT_COLOR_SCHEME,
+                    sys::GHOSTTY_TERMINAL_OPT_TITLE_CHANGED,
+                    sys::GHOSTTY_TERMINAL_OPT_PWD_CHANGED,
                     sys::GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,
                     sys::GHOSTTY_TERMINAL_OPT_BELL,
                     sys::GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION,
@@ -289,6 +308,15 @@ impl Terminal {
             }
         }
         Ok(())
+    }
+
+    /// Toggles PTY query response and notification callbacks (`WritePty`, `Size`,
+    /// `ColorScheme`, `Bell`, `TitleChanged`, `PwdChanged`, `ClipboardWrite`,
+    /// `DesktopNotification`).
+    ///
+    /// Pass `false` during silent checkpoint/WAL replay, then `true` before waking a live PTY.
+    pub fn set_write_pty_enabled(&mut self, enabled: bool) -> Result<(), VtError> {
+        self.install_callbacks(enabled)
     }
 
     pub fn set_scrollback_max_bytes(&mut self, bytes: usize) -> Result<(), VtError> {
@@ -512,6 +540,250 @@ impl Terminal {
         rc == sys::GHOSTTY_SUCCESS && ground
     }
 
+    /// Returns `true` when the alternate screen buffer is currently active.
+    pub fn is_alt_screen(&self) -> bool {
+        let mut screen: sys::GhosttyTerminalScreen = sys::GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+        let rc = unsafe {
+            sys::ghostty_terminal_get(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN,
+                (&mut screen as *mut sys::GhosttyTerminalScreen).cast(),
+            )
+        };
+        rc == sys::GHOSTTY_SUCCESS && screen == sys::GHOSTTY_TERMINAL_SCREEN_ALTERNATE
+    }
+
+    /// Returns `true` when any mouse tracking mode (`?9`, `?1000`, `?1002`, `?1003`) is active.
+    pub fn is_mouse_tracking_enabled(&self) -> bool {
+        let mut tracking = false;
+        let rc = unsafe {
+            sys::ghostty_terminal_get(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING,
+                (&mut tracking as *mut bool).cast(),
+            )
+        };
+        rc == sys::GHOSTTY_SUCCESS && tracking
+    }
+
+    /// Returns the 0-indexed `(col, row)` cursor position within the active screen area.
+    pub fn cursor_position(&self) -> (u16, u16) {
+        let mut x: u16 = 0;
+        let mut y: u16 = 0;
+        unsafe {
+            let _ = sys::ghostty_terminal_get(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_DATA_CURSOR_X,
+                (&mut x as *mut u16).cast(),
+            );
+            let _ = sys::ghostty_terminal_get(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_DATA_CURSOR_Y,
+                (&mut y as *mut u16).cast(),
+            );
+        }
+        (x, y)
+    }
+
+    /// Reads soft-wrap and hyperlink row flags for a single viewport row.
+    pub fn viewport_row_flags(&self, viewport_y: u16) -> Option<RowWrapFlags> {
+        let (cols, rows) = self.size();
+        if cols == 0 || viewport_y >= rows {
+            return None;
+        }
+        let point = sys::GhosttyPoint {
+            tag: sys::GHOSTTY_POINT_TAG_VIEWPORT,
+            value: sys::GhosttyPointValue {
+                coordinate: sys::GhosttyPointCoordinate {
+                    x: 0,
+                    y: viewport_y as u32,
+                },
+            },
+        };
+        let mut grid_ref = sys::GhosttyGridRef::default();
+        if unsafe { sys::ghostty_terminal_grid_ref(self.raw, point, &mut grid_ref) }
+            != sys::GHOSTTY_SUCCESS
+        {
+            return None;
+        }
+        let mut row: sys::GhosttyRow = 0;
+        if unsafe { sys::ghostty_grid_ref_row(&grid_ref, &mut row) } != sys::GHOSTTY_SUCCESS {
+            return None;
+        }
+        let mut wrap = false;
+        let mut wrap_continuation = false;
+        let mut has_hyperlink = false;
+        unsafe {
+            let _ = sys::ghostty_row_get(
+                row,
+                sys::GHOSTTY_ROW_DATA_WRAP,
+                (&mut wrap as *mut bool).cast(),
+            );
+            let _ = sys::ghostty_row_get(
+                row,
+                sys::GHOSTTY_ROW_DATA_WRAP_CONTINUATION,
+                (&mut wrap_continuation as *mut bool).cast(),
+            );
+            let _ = sys::ghostty_row_get(
+                row,
+                sys::GHOSTTY_ROW_DATA_HYPERLINK,
+                (&mut has_hyperlink as *mut bool).cast(),
+            );
+        }
+        Some(RowWrapFlags {
+            wrap,
+            wrap_continuation,
+            has_hyperlink,
+        })
+    }
+
+    /// Reads the OSC 8 hyperlink URI for a single viewport cell, or `None` if absent.
+    pub fn viewport_cell_hyperlink_uri(&self, col: u16, viewport_y: u16) -> Option<String> {
+        let (cols, rows) = self.size();
+        if col >= cols || viewport_y >= rows {
+            return None;
+        }
+        let point = sys::GhosttyPoint {
+            tag: sys::GHOSTTY_POINT_TAG_VIEWPORT,
+            value: sys::GhosttyPointValue {
+                coordinate: sys::GhosttyPointCoordinate {
+                    x: col,
+                    y: viewport_y as u32,
+                },
+            },
+        };
+        let mut grid_ref = sys::GhosttyGridRef::default();
+        if unsafe { sys::ghostty_terminal_grid_ref(self.raw, point, &mut grid_ref) }
+            != sys::GHOSTTY_SUCCESS
+        {
+            return None;
+        }
+
+        let mut stack_buf = [0u8; 256];
+        let mut written: usize = 0;
+        let rc = unsafe {
+            sys::ghostty_grid_ref_hyperlink_uri(
+                &grid_ref,
+                stack_buf.as_mut_ptr(),
+                stack_buf.len(),
+                &mut written,
+            )
+        };
+        if rc == sys::GHOSTTY_SUCCESS {
+            if written == 0 {
+                return None;
+            }
+            return Some(String::from_utf8_lossy(&stack_buf[..written]).into_owned());
+        }
+        if rc == sys::GHOSTTY_OUT_OF_SPACE && written > 0 {
+            let mut buf = vec![0u8; written];
+            let mut written2: usize = 0;
+            let rc2 = unsafe {
+                sys::ghostty_grid_ref_hyperlink_uri(
+                    &grid_ref,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut written2,
+                )
+            };
+            if rc2 == sys::GHOSTTY_SUCCESS && written2 > 0 {
+                buf.truncate(written2);
+                return Some(
+                    String::from_utf8(buf)
+                        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+                );
+            }
+        }
+        None
+    }
+
+    /// Extracts cell metadata for a single viewport row on demand (no full-screen scan).
+    pub fn viewport_row_cells(&self, viewport_y: u16) -> Vec<ViewportCellInfo> {
+        let (cols, rows) = self.size();
+        if cols == 0 || viewport_y >= rows {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(cols as usize);
+        for col in 0..cols {
+            let point = sys::GhosttyPoint {
+                tag: sys::GHOSTTY_POINT_TAG_VIEWPORT,
+                value: sys::GhosttyPointValue {
+                    coordinate: sys::GhosttyPointCoordinate {
+                        x: col,
+                        y: viewport_y as u32,
+                    },
+                },
+            };
+            let mut grid_ref = sys::GhosttyGridRef::default();
+            if unsafe { sys::ghostty_terminal_grid_ref(self.raw, point, &mut grid_ref) }
+                != sys::GHOSTTY_SUCCESS
+            {
+                continue;
+            }
+            let mut raw_cell: sys::GhosttyCell = 0;
+            if unsafe { sys::ghostty_grid_ref_cell(&grid_ref, &mut raw_cell) }
+                != sys::GHOSTTY_SUCCESS
+            {
+                continue;
+            }
+
+            let mut cp: u32 = 0;
+            let mut wide: sys::GhosttyCellWide = sys::GHOSTTY_CELL_WIDE_NARROW;
+            let mut has_hyperlink = false;
+            let mut has_styling = false;
+            unsafe {
+                let _ = sys::ghostty_cell_get(
+                    raw_cell,
+                    sys::GHOSTTY_CELL_DATA_WIDE,
+                    (&mut wide as *mut sys::GhosttyCellWide).cast(),
+                );
+                if wide == sys::GHOSTTY_CELL_WIDE_SPACER_HEAD {
+                    continue;
+                }
+                let _ = sys::ghostty_cell_get(
+                    raw_cell,
+                    sys::GHOSTTY_CELL_DATA_CODEPOINT,
+                    (&mut cp as *mut u32).cast(),
+                );
+                let _ = sys::ghostty_cell_get(
+                    raw_cell,
+                    sys::GHOSTTY_CELL_DATA_HAS_HYPERLINK,
+                    (&mut has_hyperlink as *mut bool).cast(),
+                );
+                let _ = sys::ghostty_cell_get(
+                    raw_cell,
+                    sys::GHOSTTY_CELL_DATA_HAS_STYLING,
+                    (&mut has_styling as *mut bool).cast(),
+                );
+            }
+
+            let underlined = if has_styling {
+                let mut style = sys::GhosttyStyle::default();
+                let rc = unsafe { sys::ghostty_grid_ref_style(&grid_ref, &mut style) };
+                rc == sys::GHOSTTY_SUCCESS
+                    && (style.flags & sys::GHOSTTY_STYLE_UNDERLINE_MASK) != 0
+            } else {
+                false
+            };
+
+            let codepoint = if cp == 0 {
+                ' '
+            } else {
+                char::from_u32(cp).unwrap_or(' ')
+            };
+            let wide_spacer = wide == sys::GHOSTTY_CELL_WIDE_SPACER_TAIL;
+
+            out.push(ViewportCellInfo {
+                codepoint,
+                col,
+                wide_spacer,
+                has_hyperlink,
+                underlined,
+            });
+        }
+        out
+    }
+
     pub fn continuation_bytes(&self) -> Result<Vec<u8>, VtError> {
         let mut ptr_out: *mut u8 = ptr::null_mut();
         let mut len_out: usize = 0;
@@ -552,6 +824,13 @@ impl Terminal {
         append_continuation: bool,
     ) -> Result<Vec<u8>, VtError> {
         crate::formatter::format_vt_replay(self, max_scrollback_rows, include_palette, append_continuation)
+    }
+
+    pub fn format_primary_screen_replay(
+        &self,
+        max_scrollback_rows: usize,
+    ) -> Result<Vec<u8>, VtError> {
+        crate::formatter::format_primary_screen_replay(self, max_scrollback_rows)
     }
 
     pub fn set_selection_viewport(

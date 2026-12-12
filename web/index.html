@@ -62,7 +62,7 @@
                     type="button"
                     title="New Tab"
                     aria-label="New Tab"
-                >+</button>
+                ></button>
             </div>
 
             <div class="topbar-actions">
@@ -96,6 +96,15 @@
                 >
                     <span class="status-dot" aria-hidden="true"></span>
                 </button>
+                <button
+                    id="settings-btn"
+                    class="btn btn-icon"
+                    type="button"
+                    title="Settings"
+                    aria-label="Settings"
+                    aria-haspopup="dialog"
+                    aria-controls="settings-modal"
+                ></button>
                 <button
                     id="logout-btn"
                     class="btn btn-icon"
@@ -140,7 +149,7 @@
         >
             <div class="ws-popover-header">
                 <span class="ws-popover-title">Workspaces</span>
-                <span class="ws-popover-hint">Click icon to customize</span>
+                <span class="ws-popover-hint">Double-click tab to rename</span>
             </div>
             <div id="ws-popover-list" class="ws-popover-list"></div>
             <div class="ws-popover-footer">
@@ -148,6 +157,17 @@
                     + New Workspace
                 </button>
             </div>
+        </div>
+
+        <div
+            id="context-menu"
+            class="context-menu"
+            role="menu"
+            aria-label="Selection actions"
+            hidden
+        >
+            <button id="ctx-copy-btn" class="context-menu-item" type="button" role="menuitem"></button>
+            <button id="ctx-search-btn" class="context-menu-item" type="button" role="menuitem"></button>
         </div>
     </div>
 
@@ -161,7 +181,7 @@
     >
         <form id="workspace-form" class="modal-card">
             <h2 id="workspace-modal-title" class="modal-title">New Workspace</h2>
-            <p class="modal-message">Leave name empty for a temporary workspace, or enter a name to persist it.</p>
+            <p class="modal-message">Leave name empty for an unnamed workspace, or enter a custom name.</p>
             <input
                 id="workspace-name-input"
                 class="login-input"
@@ -223,6 +243,123 @@
                 <button id="paste-send-btn" class="btn btn-primary" type="submit">Send</button>
             </div>
         </form>
+    </div>
+
+    <div
+        id="ws-rename-modal"
+        class="modal-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="ws-rename-modal-title"
+        hidden
+    >
+        <form id="ws-rename-form" class="modal-card">
+            <h2 id="ws-rename-modal-title" class="modal-title">Rename Workspace</h2>
+            <p class="modal-message">Enter a new name, or leave blank for an unnamed workspace.</p>
+            <input
+                id="ws-rename-input"
+                class="login-input"
+                type="text"
+                maxlength="64"
+                placeholder="Workspace name (optional)"
+            />
+            <div class="modal-actions">
+                <button id="ws-rename-cancel-btn" class="btn" type="button">Cancel</button>
+                <button id="ws-rename-save-btn" class="btn btn-primary" type="submit">Save</button>
+            </div>
+        </form>
+    </div>
+
+    <div
+        id="confirm-delete-modal"
+        class="modal-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="confirm-delete-title"
+        hidden
+    >
+        <div class="modal-card">
+            <h2 id="confirm-delete-title" class="modal-title">Delete Workspace</h2>
+            <p id="confirm-delete-message" class="modal-message"></p>
+            <div class="modal-actions">
+                <button id="confirm-delete-cancel-btn" class="btn" type="button">Cancel</button>
+                <button id="confirm-delete-confirm-btn" class="btn btn-danger" type="button">Delete</button>
+            </div>
+        </div>
+    </div>
+
+    <div
+        id="notice-modal"
+        class="modal-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="notice-title"
+        hidden
+    >
+        <div class="modal-card">
+            <h2 id="notice-title" class="modal-title">Notice</h2>
+            <p id="notice-message" class="modal-message"></p>
+            <div class="modal-actions">
+                <button id="notice-ok-btn" class="btn btn-primary" type="button">OK</button>
+            </div>
+        </div>
+    </div>
+
+    <div
+        id="settings-modal"
+        class="modal-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-modal-title"
+        hidden
+    >
+        <div class="modal-card settings-card">
+            <div class="settings-header">
+                <h2 id="settings-modal-title" class="modal-title">Web Client Settings</h2>
+                <button
+                    id="settings-close-btn"
+                    class="btn btn-icon settings-close-btn"
+                    type="button"
+                    title="Close settings"
+                    aria-label="Close settings"
+                ></button>
+            </div>
+            <div class="settings-section">
+                <div class="settings-row">
+                    <div class="settings-label-col">
+                        <span class="settings-row-title">Terminal Font Size</span>
+                        <span class="settings-row-desc">Saved locally in this browser</span>
+                    </div>
+                    <div class="settings-control-group">
+                        <button id="settings-font-dec-btn" class="btn btn-chip" type="button" aria-label="Decrease font size">A-</button>
+                        <span id="settings-font-value" class="settings-value-pill">14px</span>
+                        <button id="settings-font-inc-btn" class="btn btn-chip" type="button" aria-label="Increase font size">A+</button>
+                        <button id="settings-font-reset-btn" class="btn btn-chip" type="button">Reset</button>
+                    </div>
+                </div>
+                <div class="settings-row">
+                    <div class="settings-label-col">
+                        <span class="settings-row-title">Remote Grid Size</span>
+                        <span class="settings-row-desc">Match server PTY grid to this viewport</span>
+                    </div>
+                    <button id="settings-fit-btn" class="btn btn-accent btn-chip" type="button">Fit PTY</button>
+                </div>
+            </div>
+            <div class="settings-section">
+                <div class="settings-row settings-row-stacked">
+                    <span class="settings-row-title">Selection Search URL Template</span>
+                    <code id="settings-search-template" class="settings-code-value"></code>
+                    <span class="settings-row-desc">Configured on host via config.toml [content].search_url_template</span>
+                </div>
+                <div class="settings-row settings-row-stacked">
+                    <span class="settings-row-title">Host Session</span>
+                    <span id="settings-server-info" class="settings-row-desc">Not connected</span>
+                </div>
+            </div>
+            <div class="modal-actions">
+                <button id="settings-done-btn" class="btn btn-primary" type="button">Done</button>
+            </div>
+        </div>
     </div>
 
     <script type="module" src="./js/app.js"></script>

@@ -5,8 +5,8 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 
-use dorat_client::{GlyphRequest, IconInstance, QuadInstance, SceneFrame};
-use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HMODULE, HWND, S_OK};
+use dorat_client::{GlyphRequest, IconAtlasKind, IconInstance, QuadInstance, RectF, SceneFrame};
+use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HMODULE, HWND, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
@@ -45,7 +45,8 @@ use windows::core::{BOOL, Interface, PCSTR, s};
 
 use crate::GuiError;
 use crate::icons_atlas::{
-    ICON_ATLAS_DIM, ICON_TILE_PX, workspace_icon_atlas_bgra, workspace_icon_uv_px,
+    ICON_ATLAS_DIM, ICON_TILE_PX, UI_ICON_ATLAS_DIM, UI_ICON_TILE_PX, ui_icon_atlas_bgra,
+    ui_icon_uv_px, workspace_icon_atlas_bgra, workspace_icon_uv_px,
 };
 use crate::win_chrome::SHADERS_HLSL;
 use crate::windows::font::{DWriteFontContext, FontMetrics, GlyphAtlas};
@@ -103,6 +104,9 @@ pub struct D3d11Renderer {
     #[allow(dead_code)]
     icon_texture: ID3D11Texture2D,
     icon_srv: ID3D11ShaderResourceView,
+    #[allow(dead_code)]
+    ui_icon_texture: ID3D11Texture2D,
+    ui_icon_srv: ID3D11ShaderResourceView,
 
     vs_quad: ID3D11VertexShader,
     ps_quad: ID3D11PixelShader,
@@ -213,7 +217,10 @@ impl D3d11Renderer {
         }
 
         let rtv = create_backbuffer_rtv(&device, &swap_chain)?;
-        let (icon_texture, icon_srv) = create_icon_atlas(&device)?;
+        let (icon_texture, icon_srv) =
+            create_icon_atlas(&device, ICON_ATLAS_DIM, workspace_icon_atlas_bgra(), "workspace")?;
+        let (ui_icon_texture, ui_icon_srv) =
+            create_icon_atlas(&device, UI_ICON_ATLAS_DIM, ui_icon_atlas_bgra(), "ui")?;
 
         // Compile HLSL entrypoints.
         let vs_quad_blob = compile_shader(SHADERS_HLSL, s!("vs_quad"), s!("vs_4_0"))?;
@@ -381,6 +388,8 @@ impl D3d11Renderer {
             rtv: Some(rtv),
             icon_texture,
             icon_srv,
+            ui_icon_texture,
+            ui_icon_srv,
             vs_quad,
             ps_quad,
             quad_layout,
@@ -480,15 +489,22 @@ impl D3d11Renderer {
         }
     }
 
-    /// Pre-rasterizes every glyph referenced by both terminal and overlay passes BEFORE binding
-    /// any D3D11 render target or pipeline state, ensuring Direct2D `BeginDraw`/`EndDraw` (color
-    /// Emoji) and atlas resets never clobber the active `ID3D11DeviceContext` state.
+    /// Pre-rasterizes every glyph referenced by terminal, base overlay, and all scissored
+    /// overlay layers BEFORE binding any D3D11 render target or pipeline state, ensuring
+    /// Direct2D `BeginDraw`/`EndDraw` (color Emoji) and 4096 atlas resets never clobber the
+    /// active `ID3D11DeviceContext` state.
     fn prerasterize_scene_glyphs(&mut self, scene: &SceneFrame) {
-        for _round in 0..2 {
+        for _round in 0..3 {
             let start_gen = self.atlas.generation();
             let mut reset_mid_frame = false;
 
-            for req in scene.glyphs.iter().chain(scene.overlay_glyphs.iter()) {
+            let all_glyphs = scene
+                .glyphs
+                .iter()
+                .chain(scene.overlay_glyphs.iter())
+                .chain(scene.overlay_layers.iter().flat_map(|l| l.glyphs.iter()));
+
+            for req in all_glyphs {
                 if req.grapheme.is_empty() {
                     continue;
                 }
@@ -510,15 +526,53 @@ impl D3d11Renderer {
         }
     }
 
-    /// Renders a complete `SceneFrame` (terminal grid + chrome + popovers + 64-icon atlas)
-    /// and presents it to DirectComposition.
+    fn full_scissor_rect(&self) -> RECT {
+        RECT {
+            left: 0,
+            top: 0,
+            right: self.phys_w as i32,
+            bottom: self.phys_h as i32,
+        }
+    }
+
+    fn clamp_scissor_rect(&self, clip: RectF) -> Option<RECT> {
+        if !clip.x.is_finite()
+            || !clip.y.is_finite()
+            || !clip.w.is_finite()
+            || !clip.h.is_finite()
+            || clip.w <= 0.0
+            || clip.h <= 0.0
+        {
+            return None;
+        }
+        let dpi = self.dpi_scale;
+        let max_w = self.phys_w as i32;
+        let max_h = self.phys_h as i32;
+        let left = (clip.x * dpi).floor().clamp(0.0, max_w as f32) as i32;
+        let top = (clip.y * dpi).floor().clamp(0.0, max_h as f32) as i32;
+        let right = ((clip.x + clip.w) * dpi).ceil().clamp(0.0, max_w as f32) as i32;
+        let bottom = ((clip.y + clip.h) * dpi).ceil().clamp(0.0, max_h as f32) as i32;
+        if left >= right || top >= bottom {
+            None
+        } else {
+            Some(RECT {
+                left,
+                top,
+                right,
+                bottom,
+            })
+        }
+    }
+
+    /// Renders a complete `SceneFrame` (terminal grid + chrome + popovers + icon atlases +
+    /// hardware-scissored overlay layers) and presents it to DirectComposition.
     pub fn render(&mut self, scene: &SceneFrame) -> Result<PresentOutcome, GuiError> {
         let Some(rtv) = self.rtv.clone() else {
             return Ok(PresentOutcome::DeviceLost);
         };
 
-        // Pre-rasterize all terminal + overlay glyphs BEFORE touching D3D11 OM/RS/IA state so
-        // Direct2D color Emoji rendering cannot clobber bound RTV/viewport/rasterizer state.
+        // Pre-rasterize all terminal + overlay + modal glyphs BEFORE touching D3D11 OM/RS/IA state
+        // so Direct2D color Emoji rendering cannot clobber bound RTV/viewport/rasterizer state.
         self.prerasterize_scene_glyphs(scene);
 
         // Premultiply clear color for DXGI_ALPHA_MODE_PREMULTIPLIED DirectComposition transparency.
@@ -538,11 +592,13 @@ impl D3d11Renderer {
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
+        let full_scissor = self.full_scissor_rect();
 
         unsafe {
             self.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             self.ctx.RSSetState(&self.rasterizer_state);
             self.ctx.RSSetViewports(Some(&[viewport]));
+            self.ctx.RSSetScissorRects(Some(&[full_scissor]));
             self.ctx.ClearRenderTargetView(&rtv, &clear);
             self.ctx
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -566,8 +622,41 @@ impl D3d11Renderer {
         // Pass 4: Chrome / top bar / popover / IME preedit glyphs.
         self.draw_glyphs(&scene.overlay_glyphs, false, 1.0)?;
 
-        // Pass 5: 64-icon modernized Macintosh workspace sprite atlas instances.
+        // Pass 5: Base overlay icons (64-icon workspace atlas & 16-icon UI atlas).
         self.draw_icons(&scene.overlay_icons)?;
+
+        // Pass 6: Hardware-scissored overlay layers (inline rename, modals, scrollable panels,
+        // context menus), skipping zero-area/out-of-bounds clamped scissor rectangles.
+        for layer in &scene.overlay_layers {
+            if layer.is_empty() {
+                continue;
+            }
+            let scissor = match layer.clip_rect {
+                Some(rect) => match self.clamp_scissor_rect(rect) {
+                    Some(r) => r,
+                    None => continue,
+                },
+                None => full_scissor,
+            };
+            unsafe {
+                self.ctx.RSSetScissorRects(Some(&[scissor]));
+            }
+            if !layer.quads.is_empty() {
+                self.upload_constants(1.0, glyph_atlas_dim)?;
+                self.draw_quads(&layer.quads)?;
+            }
+            if !layer.glyphs.is_empty() {
+                self.draw_glyphs(&layer.glyphs, false, 1.0)?;
+            }
+            if !layer.icons.is_empty() {
+                self.draw_icons(&layer.icons)?;
+            }
+            if layer.clip_rect.is_some() {
+                unsafe {
+                    self.ctx.RSSetScissorRects(Some(&[full_scissor]));
+                }
+            }
+        }
 
         let hr = unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) };
         if hr == DXGI_STATUS_OCCLUDED {
@@ -816,7 +905,30 @@ impl D3d11Renderer {
             return Ok(());
         }
 
+        let mut idx = 0;
+        while idx < icons.len() {
+            let kind = icons[idx].atlas;
+            let start = idx;
+            while idx < icons.len() && icons[idx].atlas == kind {
+                idx += 1;
+            }
+            self.draw_icon_batch(&icons[start..idx], kind)?;
+        }
+
+        Ok(())
+    }
+
+    fn draw_icon_batch(
+        &mut self,
+        icons: &[IconInstance],
+        kind: IconAtlasKind,
+    ) -> Result<(), GuiError> {
         let dpi = self.dpi_scale;
+        let (atlas_dim, tile_px) = match kind {
+            IconAtlasKind::Workspace => (ICON_ATLAS_DIM as f32, ICON_TILE_PX as f32),
+            IconAtlasKind::Ui => (UI_ICON_ATLAS_DIM as f32, UI_ICON_TILE_PX as f32),
+        };
+
         self.color_glyph_scratch.clear();
         self.color_glyph_scratch.reserve(icons.len());
 
@@ -824,12 +936,15 @@ impl D3d11Renderer {
             if icon.w <= 0.0 || icon.h <= 0.0 {
                 continue;
             }
-            let (ux, uy) = workspace_icon_uv_px(icon.icon_index);
+            let (ux, uy) = match kind {
+                IconAtlasKind::Workspace => workspace_icon_uv_px(icon.icon_index),
+                IconAtlasKind::Ui => ui_icon_uv_px(icon.icon_index),
+            };
             self.color_glyph_scratch.push(GlyphGpuInstance {
                 pos: [icon.x * dpi, icon.y * dpi],
                 size: [icon.w * dpi, icon.h * dpi],
                 uv_pos: [ux, uy],
-                uv_size: [ICON_TILE_PX as f32, ICON_TILE_PX as f32],
+                uv_size: [tile_px, tile_px],
                 fg_color: [1.0, 1.0, 1.0, icon.alpha.clamp(0.0, 1.0)],
             });
         }
@@ -839,10 +954,14 @@ impl D3d11Renderer {
         }
 
         let count = self.color_glyph_scratch.len();
-        self.upload_constants(1.0, ICON_ATLAS_DIM as f32)?;
+        self.upload_constants(1.0, atlas_dim)?;
         self.upload_glyph_instances_from_color()?;
 
-        let srvs = [Some(self.icon_srv.clone())];
+        let srv = match kind {
+            IconAtlasKind::Workspace => self.icon_srv.clone(),
+            IconAtlasKind::Ui => self.ui_icon_srv.clone(),
+        };
+        let srvs = [Some(srv)];
         let samplers = [Some(self.linear_sampler.clone())];
 
         unsafe {
@@ -948,11 +1067,13 @@ fn create_d3d11_device(
 
 fn create_icon_atlas(
     device: &ID3D11Device,
+    dim: u32,
+    bytes: &[u8],
+    label: &str,
 ) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView), GuiError> {
-    let bytes = workspace_icon_atlas_bgra();
     let desc = D3D11_TEXTURE2D_DESC {
-        Width: ICON_ATLAS_DIM,
-        Height: ICON_ATLAS_DIM,
+        Width: dim,
+        Height: dim,
         MipLevels: 1,
         ArraySize: 1,
         Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -967,7 +1088,7 @@ fn create_icon_atlas(
     };
     let init_data = D3D11_SUBRESOURCE_DATA {
         pSysMem: bytes.as_ptr() as *const c_void,
-        SysMemPitch: ICON_ATLAS_DIM * 4,
+        SysMemPitch: dim * 4,
         SysMemSlicePitch: 0,
     };
 
@@ -975,21 +1096,28 @@ fn create_icon_atlas(
     unsafe {
         device
             .CreateTexture2D(&desc, Some(&init_data), Some(&mut tex_opt))
-            .map_err(|e| GuiError::Platform(format!("CreateTexture2D icon atlas failed: {e}")))?;
+            .map_err(|e| {
+                GuiError::Platform(format!("CreateTexture2D {label} icon atlas failed: {e}"))
+            })?;
     }
-    let texture = tex_opt
-        .ok_or_else(|| GuiError::Platform("CreateTexture2D icon atlas returned null".to_string()))?;
+    let texture = tex_opt.ok_or_else(|| {
+        GuiError::Platform(format!("CreateTexture2D {label} icon atlas returned null"))
+    })?;
 
     let mut srv_opt: Option<ID3D11ShaderResourceView> = None;
     unsafe {
         device
             .CreateShaderResourceView(&texture, None, Some(&mut srv_opt))
             .map_err(|e| {
-                GuiError::Platform(format!("CreateShaderResourceView icon atlas failed: {e}"))
+                GuiError::Platform(format!(
+                    "CreateShaderResourceView {label} icon atlas failed: {e}"
+                ))
             })?;
     }
     let srv = srv_opt.ok_or_else(|| {
-        GuiError::Platform("CreateShaderResourceView icon atlas returned null".to_string())
+        GuiError::Platform(format!(
+            "CreateShaderResourceView {label} icon atlas returned null"
+        ))
     })?;
 
     Ok((texture, srv))
@@ -1118,7 +1246,7 @@ fn create_rasterizer_state(device: &ID3D11Device) -> Result<ID3D11RasterizerStat
         DepthBiasClamp: 0.0,
         SlopeScaledDepthBias: 0.0,
         DepthClipEnable: BOOL(0),
-        ScissorEnable: BOOL(0),
+        ScissorEnable: BOOL(1),
         MultisampleEnable: BOOL(0),
         AntialiasedLineEnable: BOOL(0),
     };

@@ -6,246 +6,176 @@ import {
     WORKSPACE_ICONS,
     resolveWorkspaceIcon,
     ensureIconSpriteLoaded,
+    ensureUiIconSpriteLoaded,
     createWorkspaceIconSvg,
+    createUiIconSvg,
 } from "./icons.js";
 
-const dom = {
-    themeColorMeta: document.getElementById("theme-color-meta"),
-    loginView: document.getElementById("login-view"),
-    loginForm: document.getElementById("login-form"),
-    loginPassword: document.getElementById("login-password"),
-    loginSubmit: document.getElementById("login-submit"),
-    loginError: document.getElementById("login-error"),
+export const DEFAULT_SEARCH_URL_TEMPLATE = "https://www.google.com/search?q={query}";
+export const MAX_SEARCH_QUERY_BYTES = 2048;
+export const WORKSPACE_COLORS = Object.freeze([
+    "#89b4fa",
+    "#a6e3a1",
+    "#f9e2af",
+    "#f38ba8",
+    "#cba6f7",
+    "#94e2d5",
+    "#fab387",
+]);
 
-    appView: document.getElementById("app-view"),
-    wsPickerBtn: document.getElementById("ws-picker-btn"),
-    wsPopover: document.getElementById("ws-popover"),
-    wsPopoverList: document.getElementById("ws-popover-list"),
-    wsPopoverNewBtn: document.getElementById("ws-popover-new-btn"),
-    tabList: document.getElementById("tab-list"),
-    newTabBtn: document.getElementById("new-tab-btn"),
-    fontDecBtn: document.getElementById("font-dec-btn"),
-    fontIncBtn: document.getElementById("font-inc-btn"),
-    fitBtn: document.getElementById("fit-btn"),
-    wsStatusDot: document.getElementById("ws-status-dot"),
-    logoutBtn: document.getElementById("logout-btn"),
+const DEFAULT_WEB_FONT_SIZE = 14;
+const utf8Encoder = new TextEncoder();
 
-    exitBanner: document.getElementById("exit-banner"),
-    exitBannerText: document.getElementById("exit-banner-text"),
-    exitRestartBtn: document.getElementById("exit-restart-btn"),
-
-    errorBanner: document.getElementById("error-banner"),
-    errorBannerText: document.getElementById("error-banner-text"),
-    errorDismissBtn: document.getElementById("error-dismiss-btn"),
-
-    terminalStage: document.getElementById("terminal-stage"),
-    terminalMount: document.getElementById("terminal-mount"),
-    emptyState: document.getElementById("empty-state"),
-    emptyStateTitle: document.getElementById("empty-state-title"),
-    emptyStateDesc: document.getElementById("empty-state-desc"),
-    emptyActionBtn: document.getElementById("empty-action-btn"),
-
-    keypadContainer: document.getElementById("keypad-container"),
-
-    workspaceModal: document.getElementById("workspace-modal"),
-    workspaceForm: document.getElementById("workspace-form"),
-    workspaceNameInput: document.getElementById("workspace-name-input"),
-    workspaceModalIconBtn: document.getElementById("workspace-modal-icon-btn"),
-    workspaceModalIconPreview: document.getElementById("workspace-modal-icon-preview"),
-    workspaceModalIconLabel: document.getElementById("workspace-modal-icon-label"),
-    workspaceModalIconGrid: document.getElementById("workspace-modal-icon-grid"),
-    workspaceModalIconCaption: document.getElementById("workspace-modal-icon-caption"),
-    workspaceModalIconCells: document.getElementById("workspace-modal-icon-cells"),
-    workspaceCancelBtn: document.getElementById("workspace-cancel-btn"),
-
-    pasteModal: document.getElementById("paste-modal"),
-    pasteForm: document.getElementById("paste-form"),
-    pasteTextarea: document.getElementById("paste-textarea"),
-    pasteCancelBtn: document.getElementById("paste-cancel-btn"),
-};
-
-const darkMediaQuery = globalThis.matchMedia?.("(prefers-color-scheme: dark)") ?? null;
-
-function isDarkPreferred() {
-    return darkMediaQuery ? darkMediaQuery.matches : true;
-}
-
-function syncThemeColorMeta() {
-    if (dom.themeColorMeta) {
-        dom.themeColorMeta.content = isDarkPreferred() ? "#0d1117" : "#ffffff";
+/**
+ * Validate a search URL template:
+ * - Strict `http://` or `https://` scheme allowlist (rejects `javascript:`, `file:`, `data:`, etc.)
+ * - Must contain `{query}` placeholder
+ * - Must not contain ASCII control characters or whitespace
+ * - Must parse as a valid HTTP(S) URL with a non-empty hostname
+ */
+export function isValidSearchUrlTemplate(template) {
+    if (typeof template !== "string") {
+        return false;
     }
-}
-
-function syncViewportHeight() {
-    const vv = globalThis.visualViewport;
-    const height = vv ? vv.height : globalThis.innerHeight;
-    document.documentElement.style.setProperty("--app-height", `${Math.round(height)}px`);
-    if (vv && globalThis.scrollY !== 0) {
-        globalThis.scrollTo(0, 0);
+    const trimmed = template.trim();
+    if (!trimmed || !trimmed.includes("{query}")) {
+        return false;
     }
-    terminalPane?.applyViewportTransform();
-}
-
-async function readErrorDetails(resp, fallback) {
-    let message = fallback;
-    let retryAfter = null;
-    const retryHeader = resp.headers?.get("Retry-After");
-    if (retryHeader && /^\d+$/.test(retryHeader.trim())) {
-        retryAfter = Number(retryHeader.trim());
+    if (/[\u0000-\u0020\u007f]/.test(trimmed)) {
+        return false;
+    }
+    if (!/^https?:\/\//i.test(trimmed)) {
+        return false;
     }
     try {
-        const json = await resp.json();
-        if (json) {
-            if (typeof json.error === "string" && json.error) {
-                message = json.error;
-            } else if (typeof json.message === "string" && json.message) {
-                message = json.message;
-            }
-            if (typeof json.retry_after_secs === "number") {
-                retryAfter = json.retry_after_secs;
-            }
+        const probe = new URL(trimmed.replaceAll("{query}", "dorat"));
+        if (probe.protocol !== "http:" && probe.protocol !== "https:") {
+            return false;
         }
+        return Boolean(probe.hostname);
     } catch {
-        // Non-JSON response body.
+        return false;
     }
-    const err = new Error(message);
-    err.status = resp.status;
-    err.retryAfter = retryAfter;
-    return err;
 }
 
-async function fetchRemoteStatus() {
-    const resp = await fetch("/_remote/status", {
-        method: "GET",
-        credentials: "same-origin",
-        cache: "no-store",
-    });
-    if (resp.status === 401) {
-        return { authenticated: false, status: null };
+/**
+ * Normalize selected text for external search:
+ * trim, collapse newlines/whitespace into single spaces, and truncate safely
+ * to at most `maxBytes` UTF-8 bytes without splitting multi-byte code points.
+ */
+export function normalizeSearchQuery(query, maxBytes = MAX_SEARCH_QUERY_BYTES) {
+    if (typeof query !== "string") {
+        return "";
     }
-    if (!resp.ok) {
-        throw await readErrorDetails(resp, `Status check failed (${resp.status})`);
+    const collapsed = query.trim().replace(/\s+/g, " ");
+    if (!collapsed) {
+        return "";
     }
-    let json = null;
+    if (utf8Encoder.encode(collapsed).byteLength <= maxBytes) {
+        return collapsed;
+    }
+    let out = "";
+    let usedBytes = 0;
+    for (const ch of collapsed) {
+        const chBytes = utf8Encoder.encode(ch).byteLength;
+        if (usedBytes + chBytes > maxBytes) {
+            break;
+        }
+        out += ch;
+        usedBytes += chBytes;
+    }
+    return out.trimEnd();
+}
+
+/**
+ * Strict RFC 3986 percent-encoding using `encodeURIComponent` plus escaping `! ' ( ) *`.
+ */
+export function encodeRfc3986(input) {
+    return encodeURIComponent(String(input)).replace(
+        /[!'()*]/g,
+        (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+    );
+}
+
+/**
+ * Build a validated external search URL from `template` and raw selected `query`.
+ * Returns `null` if the template fails the strict `http://`/`https://` allowlist
+ * or if the normalized query is empty.
+ */
+export function buildSearchUrl(template, query) {
+    if (!isValidSearchUrlTemplate(template)) {
+        return null;
+    }
+    const normalized = normalizeSearchQuery(query);
+    if (!normalized) {
+        return null;
+    }
+    const encoded = encodeRfc3986(normalized);
+    const url = template.trim().replaceAll("{query}", encoded);
+    if (/[\u0000-\u0020\u007f]/.test(url)) {
+        return null;
+    }
     try {
-        json = await resp.json();
+        const parsed = new URL(url);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            return null;
+        }
+        if (!parsed.hostname) {
+            return null;
+        }
+        return url;
     } catch {
-        json = null;
-    }
-    const authenticated =
-        json && typeof json.authenticated === "boolean" ? json.authenticated : true;
-    return { authenticated, status: json };
-}
-
-async function postLogin(password) {
-    const resp = await fetch("/_remote/login", {
-        method: "POST",
-        credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ password }),
-    });
-    if (!resp.ok) {
-        throw await readErrorDetails(resp, `Login failed (${resp.status})`);
-    }
-    try {
-        return await resp.json();
-    } catch {
-        return { ok: true };
+        return null;
     }
 }
 
-async function postLogout() {
-    const resp = await fetch("/_remote/logout", {
-        method: "POST",
-        credentials: "same-origin",
-    });
-    if (!resp.ok && resp.status !== 401) {
-        throw await readErrorDetails(resp, `Logout failed (${resp.status})`);
+/**
+ * Resolve `Welcome.search_url_template`, falling back to `DEFAULT_SEARCH_URL_TEMPLATE`
+ * only when omitted or blank. Non-empty strings are kept so `buildSearchUrl` enforces
+ * the strict `http://`/`https://` scheme allowlist explicitly.
+ */
+export function resolveWelcomeSearchTemplate(welcomeMsg) {
+    const raw = welcomeMsg?.search_url_template;
+    if (typeof raw === "string" && raw.trim().length > 0) {
+        return raw.trim();
     }
+    return DEFAULT_SEARCH_URL_TEMPLATE;
 }
 
-// Local per-client view state (Decision 2A: independent of desktop windows)
-const state = {
-    sessionActive: false,
-    workspaces: [],
-    tabsById: new Map(),
-    tabSizes: new Map(),
-    viewedWorkspaceId: null,
-    viewedTabId: null,
-    attachedTabId: null,
-    pendingReconnectAttach: false,
-    pendingNewWorkspacePrevIds: null,
-    pendingNewTabPrevIds: null,
-    pendingNewTabWsId: null,
-    popoverOpen: false,
-    iconPickerWsId: null,
-    renamingWsId: null,
-    confirmDeleteWsId: null,
-    modalSelectedIconId: DEFAULT_WORKSPACE_ICON_ID,
-    modalIconPickerOpen: false,
-};
-
-let wsClient = null;
-let terminalPane = null;
-let keypad = null;
-
-function showLoginView(errorMessage = "") {
-    dom.appView.hidden = true;
-    dom.loginView.hidden = false;
-    if (errorMessage) {
-        dom.loginError.textContent = errorMessage;
-        dom.loginError.hidden = false;
-    } else {
-        dom.loginError.textContent = "";
-        dom.loginError.hidden = true;
+/**
+ * Open an external search URL safely in a new tab with `noopener,noreferrer`.
+ */
+export function openExternalSearchUrl(template, query, openImpl = globalThis.open) {
+    const url = buildSearchUrl(template, query);
+    if (!url) {
+        return { ok: false, url: null };
     }
-    dom.loginPassword.focus();
-}
-
-function showAppView() {
-    dom.loginView.hidden = true;
-    dom.appView.hidden = false;
-}
-
-function showErrorBanner(message) {
-    if (!message) {
-        dom.errorBanner.hidden = true;
-        dom.errorBannerText.textContent = "";
-        return;
+    if (typeof openImpl === "function") {
+        openImpl(url, "_blank", "noopener,noreferrer");
     }
-    dom.errorBannerText.textContent = message;
-    dom.errorBanner.hidden = false;
+    return { ok: true, url };
 }
 
-function updateWsStatusDot(status) {
-    const labels = {
-        connected: "Connected",
-        connecting: "Connecting...",
-        reconnecting: "Reconnecting (click to retry now)",
-        disconnected: "Disconnected (click to reconnect)",
-    };
-    const label = labels[status] || labels.disconnected;
-    dom.wsStatusDot.dataset.status = status || "disconnected";
-    dom.wsStatusDot.title = label;
-    dom.wsStatusDot.setAttribute("aria-label", `Connection status: ${label}`);
+/**
+ * Normalize an inline tab rename input string: trimmed non-empty string, or `null`
+ * to clear custom title and restore shell dynamic title.
+ */
+export function normalizeTabCustomTitle(rawTitle) {
+    if (typeof rawTitle !== "string") {
+        return null;
+    }
+    const trimmed = rawTitle.trim();
+    return trimmed.length > 0 ? trimmed : null;
 }
 
-function getViewedWorkspace() {
-    return state.workspaces.find((w) => w.id === state.viewedWorkspaceId) ?? null;
-}
-
-function getViewedTab() {
-    return state.viewedTabId ? state.tabsById.get(state.viewedTabId) ?? null : null;
-}
-
-function formatWorkspaceLabel(ws, index) {
-    if (ws.name && ws.name.trim()) {
+export function formatWorkspaceLabel(ws, index = 0) {
+    if (ws?.name && ws.name.trim()) {
         return ws.name.trim();
     }
     return `Workspace ${index + 1}`;
 }
 
-function formatTabTitle(tab, index) {
+export function formatTabTitle(tab, index = 0) {
     if (tab?.custom_title && tab.custom_title.trim()) {
         return tab.custom_title.trim();
     }
@@ -255,270 +185,1146 @@ function formatTabTitle(tab, index) {
     return `Tab ${index + 1}`;
 }
 
-function formatIconCaption(iconMeta) {
-    return `${iconMeta.label} · ${iconMeta.category}`;
+/**
+ * Create a fresh local view state (independent of desktop windows after initial connect).
+ */
+export function createInitialViewState() {
+    return {
+        sessionActive: false,
+        hasReceivedInitialSnapshot: false,
+        workspaces: [],
+        tabsById: new Map(),
+        tabSizes: new Map(),
+        viewedWorkspaceId: null,
+        viewedTabId: null,
+        attachedTabId: null,
+        pendingReconnectAttach: false,
+        pendingNewWorkspacePrevIds: null,
+        pendingNewTabPrevIds: null,
+        pendingNewTabWsId: null,
+        searchUrlTemplate: DEFAULT_SEARCH_URL_TEMPLATE,
+        serverInfo: null,
+        popoverOpen: false,
+        iconPickerWsId: null,
+        colorPickerWsId: null,
+        renamingTabId: null,
+        renamingDraftValue: null,
+        renameModalWsId: null,
+        confirmDeleteModalWsId: null,
+        noticeModal: null,
+        settingsModalOpen: false,
+        contextMenu: null,
+        modalSelectedIconId: DEFAULT_WORKSPACE_ICON_ID,
+        modalIconPickerOpen: false,
+    };
 }
 
-function buildIconGridElement(selectedIconId, captionEl, onSelect) {
-    const activeMeta = resolveWorkspaceIcon(selectedIconId);
-    if (captionEl) {
-        captionEl.textContent = formatIconCaption(activeMeta);
+/**
+ * Reconcile an incoming `StateSnapshot` against local per-client view state:
+ * - Honors `StateSnapshot.active_workspace_id` on initial connection.
+ * - Preserves independent local workspace focus on subsequent snapshots while that workspace exists.
+ * - Supports 0-tab empty workspaces cleanly without switching away or closing the view.
+ */
+export function reconcileStateSnapshot(targetState, msg) {
+    const nextWorkspaces = Array.isArray(msg?.workspaces) ? msg.workspaces : [];
+    const nextTabs = Array.isArray(msg?.tabs) ? msg.tabs : [];
+    const nextTabSizes = msg?.tab_sizes && typeof msg.tab_sizes === "object" ? msg.tab_sizes : {};
+    const snapshotActiveWsId =
+        typeof msg?.active_workspace_id === "string" && msg.active_workspace_id.length > 0
+            ? msg.active_workspace_id
+            : null;
+
+    targetState.workspaces = nextWorkspaces;
+    targetState.tabsById.clear();
+    for (const tab of nextTabs) {
+        if (tab?.id) {
+            targetState.tabsById.set(tab.id, tab);
+        }
     }
-    const grid = document.createElement("div");
-    grid.className = "ws-icon-grid";
-    grid.setAttribute("role", "grid");
-    grid.setAttribute("aria-label", "Choose workspace icon");
+    targetState.tabSizes.clear();
+    for (const [tabId, size] of Object.entries(nextTabSizes)) {
+        if (size && size.cols > 0 && size.rows > 0) {
+            targetState.tabSizes.set(tabId, size);
+        }
+    }
 
-    for (const icon of WORKSPACE_ICONS) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "ws-icon-cell";
-        const isSelected = icon.id === activeMeta.id;
-        btn.classList.toggle("is-selected", isSelected);
-        btn.title = `${icon.label} (${icon.category})`;
-        btn.setAttribute("aria-label", icon.label);
-        btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
-        btn.dataset.iconId = icon.id;
-        btn.appendChild(createWorkspaceIconSvg(icon.id, 20));
+    // If user just created a workspace, switch local view to it automatically.
+    let switchedToCreatedWs = false;
+    if (targetState.pendingNewWorkspacePrevIds) {
+        const createdWs = nextWorkspaces.find((w) => !targetState.pendingNewWorkspacePrevIds.has(w.id));
+        if (createdWs) {
+            targetState.viewedWorkspaceId = createdWs.id;
+            targetState.viewedTabId = createdWs.tab_ids?.[0] ?? null;
+            targetState.pendingNewWorkspacePrevIds = null;
+            switchedToCreatedWs = true;
+        }
+    }
 
-        if (captionEl) {
-            const showHovered = () => {
-                captionEl.textContent = formatIconCaption(icon);
-            };
-            const restoreActive = () => {
-                captionEl.textContent = formatIconCaption(activeMeta);
-            };
-            btn.addEventListener("mouseenter", showHovered);
-            btn.addEventListener("focus", showHovered);
-            btn.addEventListener("mouseleave", restoreActive);
-            btn.addEventListener("blur", restoreActive);
+    const isInitialSnapshot = !targetState.hasReceivedInitialSnapshot;
+    targetState.hasReceivedInitialSnapshot = true;
+
+    const hasSnapshotActive =
+        Boolean(snapshotActiveWsId) && nextWorkspaces.some((w) => w.id === snapshotActiveWsId);
+
+    if (!switchedToCreatedWs) {
+        if (isInitialSnapshot && hasSnapshotActive) {
+            // Honor persisted active_workspace_id on first connection.
+            targetState.viewedWorkspaceId = snapshotActiveWsId;
+        } else if (!nextWorkspaces.some((w) => w.id === targetState.viewedWorkspaceId)) {
+            targetState.viewedWorkspaceId = hasSnapshotActive
+                ? snapshotActiveWsId
+                : (nextWorkspaces[0]?.id ?? null);
+        }
+    }
+
+    if (targetState.iconPickerWsId && !nextWorkspaces.some((w) => w.id === targetState.iconPickerWsId)) {
+        targetState.iconPickerWsId = null;
+    }
+    if (targetState.colorPickerWsId && !nextWorkspaces.some((w) => w.id === targetState.colorPickerWsId)) {
+        targetState.colorPickerWsId = null;
+    }
+    if (targetState.renameModalWsId && !nextWorkspaces.some((w) => w.id === targetState.renameModalWsId)) {
+        targetState.renameModalWsId = null;
+    }
+    if (
+        targetState.confirmDeleteModalWsId &&
+        !nextWorkspaces.some((w) => w.id === targetState.confirmDeleteModalWsId)
+    ) {
+        targetState.confirmDeleteModalWsId = null;
+    }
+    if (targetState.renamingTabId && !targetState.tabsById.has(targetState.renamingTabId)) {
+        targetState.renamingTabId = null;
+        targetState.renamingDraftValue = null;
+    }
+
+    const ws = nextWorkspaces.find((w) => w.id === targetState.viewedWorkspaceId) ?? null;
+    if (!ws) {
+        targetState.viewedTabId = null;
+        targetState.renamingTabId = null;
+        targetState.renamingDraftValue = null;
+    } else {
+        const wsTabIds = Array.isArray(ws.tab_ids) ? ws.tab_ids : [];
+        if (targetState.renamingTabId && !wsTabIds.includes(targetState.renamingTabId)) {
+            targetState.renamingTabId = null;
+            targetState.renamingDraftValue = null;
+        }
+        // If user just created a tab in this workspace, switch local view to it.
+        if (targetState.pendingNewTabPrevIds && targetState.pendingNewTabWsId === ws.id) {
+            const createdTabId = wsTabIds.find((id) => !targetState.pendingNewTabPrevIds.has(id));
+            if (createdTabId) {
+                targetState.viewedTabId = createdTabId;
+                targetState.pendingNewTabPrevIds = null;
+                targetState.pendingNewTabWsId = null;
+            }
+        }
+        if (wsTabIds.length === 0) {
+            // Preserve 0-tab empty workspace cleanly without closing or switching away.
+            targetState.viewedTabId = null;
+        } else if (!wsTabIds.includes(targetState.viewedTabId)) {
+            targetState.viewedTabId =
+                (ws.last_active_tab_id && wsTabIds.includes(ws.last_active_tab_id)
+                    ? ws.last_active_tab_id
+                    : wsTabIds[0]) ?? null;
+        }
+    }
+
+    return {
+        viewedWorkspaceId: targetState.viewedWorkspaceId,
+        viewedTabId: targetState.viewedTabId,
+        isEmptyWorkspace: Boolean(ws && (!Array.isArray(ws.tab_ids) || ws.tab_ids.length === 0)),
+    };
+}
+
+/**
+ * Evaluate whether deleting workspace `ws` is permitted or must display a self-drawn notice:
+ * - `ws.tab_ids.length > 0` -> blocked (`kind: "notice"`), instructing user to close all tabs first.
+ * - `ws.tab_ids.length === 0` -> permitted (`kind: "confirm"`), requiring self-drawn confirmation modal.
+ */
+export function evaluateWorkspaceDelete(ws, index = 0) {
+    const activeTabs = Array.isArray(ws?.tab_ids) ? ws.tab_ids.length : 0;
+    const workspaceName = formatWorkspaceLabel(ws, index);
+    if (activeTabs > 0) {
+        const tabWord = activeTabs === 1 ? "active tab" : "active tabs";
+        return {
+            allowed: false,
+            kind: "notice",
+            activeTabs,
+            workspaceId: ws?.id ?? null,
+            workspaceName,
+            title: "Cannot Delete Workspace",
+            message: `"${workspaceName}" still has ${activeTabs} ${tabWord}. Close all tabs in this workspace before deleting it.`,
+        };
+    }
+    return {
+        allowed: true,
+        kind: "confirm",
+        activeTabs: 0,
+        workspaceId: ws?.id ?? null,
+        workspaceName,
+        title: "Delete Workspace",
+        message: `Delete empty workspace "${workspaceName}"?`,
+    };
+}
+
+/**
+ * Execute `CloseTab` for the currently viewed tab.
+ * Strictly a no-op when the active workspace has 0 tabs (never closes view or sends empty tab_id).
+ */
+export function performCloseActiveTab(targetState, sendControl) {
+    const tabId = targetState?.viewedTabId;
+    if (!tabId || !targetState?.tabsById?.has(tabId)) {
+        return false;
+    }
+    sendControl?.({ type: "close_tab", tab_id: tabId });
+    return true;
+}
+
+/**
+ * Clamp/flip context menu coordinates so the menu stays completely inside the viewport.
+ */
+export function computeContextMenuPosition(clientX, clientY, menuW, menuH, viewW, viewH, margin = 8) {
+    const safeViewW = Math.max(margin * 2, Number(viewW) || 360);
+    const safeViewH = Math.max(margin * 2, Number(viewH) || 360);
+    const safeMenuW = Math.max(0, Number(menuW) || 176);
+    const safeMenuH = Math.max(0, Number(menuH) || 76);
+
+    let x = Number(clientX) || margin;
+    let y = Number(clientY) || margin;
+
+    if (x + safeMenuW + margin > safeViewW) {
+        x = Math.max(margin, safeViewW - safeMenuW - margin);
+    }
+    if (y + safeMenuH + margin > safeViewH) {
+        y = Math.max(margin, safeViewH - safeMenuH - margin);
+    }
+    return {
+        left: Math.max(margin, Math.round(x)),
+        top: Math.max(margin, Math.round(y)),
+    };
+}
+
+/**
+ * Create a tab strip renderer and inline-rename controller that preserves active
+ * rename state (`state.renamingTabId`, `state.renamingDraftValue`), focus, and
+ * selection range across `renderTabStrip()` DOM re-renders triggered by incoming
+ * server updates (`state_snapshot`, `tab_title`, `tab_cwd`, `tab_attention`, etc.).
+ */
+export function createTabStripController({
+    state,
+    tabListEl,
+    newTabBtnEl = null,
+    fitBtnEl = null,
+    isConnected = () => true,
+    onBeforeBeginRename = null,
+    onSelectTab = null,
+    onCloseTab = null,
+    onRenameTab = null,
+    doc = globalThis.document,
+}) {
+    let isRerenderingTabStrip = false;
+    let activeRenameInput = null;
+    let activeRenameTabId = null;
+
+    function getViewedWorkspace() {
+        return state.workspaces.find((w) => w.id === state.viewedWorkspaceId) ?? null;
+    }
+
+    function getInitialRenameValue(tab) {
+        return tab?.custom_title?.trim() || tab?.title?.trim() || "";
+    }
+
+    function beginInlineTabRename(tabId) {
+        if (!tabId || !state.tabsById.has(tabId) || !isConnected()) {
+            return;
+        }
+        onBeforeBeginRename?.();
+        const tab = state.tabsById.get(tabId);
+        state.renamingTabId = tabId;
+        state.renamingDraftValue = getInitialRenameValue(tab);
+        renderTabStrip();
+    }
+
+    function commitInlineTabRename(tabId, rawValue) {
+        const customTitle = normalizeTabCustomTitle(rawValue);
+        const tab = state.tabsById.get(tabId);
+        if (tab) {
+            tab.custom_title = customTitle;
+        }
+        state.renamingTabId = null;
+        state.renamingDraftValue = null;
+        onRenameTab?.(tabId, customTitle);
+        renderTabStrip();
+    }
+
+    function cancelInlineTabRename() {
+        if (!state.renamingTabId) {
+            state.renamingDraftValue = null;
+            return;
+        }
+        state.renamingTabId = null;
+        state.renamingDraftValue = null;
+        renderTabStrip();
+    }
+
+    function renderTabStrip() {
+        const ws = getViewedWorkspace();
+        const tabIds = Array.isArray(ws?.tab_ids) ? ws.tab_ids : [];
+        const nodes = [];
+        let renameInputToFocus = null;
+
+        const prevInput =
+            typeof tabListEl.querySelector === "function"
+                ? tabListEl.querySelector(".tab-rename-input")
+                : activeRenameInput;
+        const wasRenamingSameTab = Boolean(
+            prevInput &&
+            state.renamingTabId &&
+            activeRenameTabId === state.renamingTabId,
+        );
+        const prevInputHadFocus = Boolean(
+            prevInput &&
+            state.renamingTabId &&
+            doc?.activeElement === prevInput,
+        );
+        let savedSelectionStart = null;
+        let savedSelectionEnd = null;
+        let savedSelectionDirection;
+        if (prevInputHadFocus && wasRenamingSameTab) {
+            if (typeof prevInput.selectionStart === "number") {
+                savedSelectionStart = prevInput.selectionStart;
+            }
+            if (typeof prevInput.selectionEnd === "number") {
+                savedSelectionEnd = prevInput.selectionEnd;
+            }
+            if (typeof prevInput.selectionDirection === "string") {
+                savedSelectionDirection = prevInput.selectionDirection;
+            }
         }
 
-        btn.addEventListener("click", (e) => {
-            e.stopPropagation();
-            onSelect(icon.id);
-        });
+        for (let i = 0; i < tabIds.length; i++) {
+            const tabId = tabIds[i];
+            const tab = state.tabsById.get(tabId);
+            const isActive = state.viewedTabId === tabId;
+            const isExited = tab?.exit_state?.kind === "exited_abnormal";
+            const hasAttention = Boolean(tab?.attention) && !isActive;
+            const isRenaming = state.renamingTabId === tabId;
 
-        grid.appendChild(btn);
-    }
+            const pill = doc.createElement("div");
+            pill.className = "tab-pill";
+            pill.classList.toggle("is-active", isActive);
+            pill.classList.toggle("is-exited", isExited);
+            pill.classList.toggle("is-renaming", isRenaming);
+            pill.setAttribute("role", "tab");
+            pill.setAttribute("aria-selected", isActive ? "true" : "false");
 
-    return grid;
-}
+            if (isRenaming) {
+                const draftValue =
+                    typeof state.renamingDraftValue === "string"
+                        ? state.renamingDraftValue
+                        : getInitialRenameValue(tab);
+                state.renamingDraftValue = draftValue;
 
-function positionWorkspacePopover() {
-    if (!dom.wsPopover || !dom.wsPickerBtn) {
-        return;
-    }
-    const rect = dom.wsPickerBtn.getBoundingClientRect?.();
-    if (!rect || (rect.width === 0 && rect.height === 0)) {
-        return;
-    }
-    const top = Math.max(8, Math.round(rect.bottom + 6));
-    const maxLeft = Math.max(8, (globalThis.innerWidth || 360) - 324);
-    const left = Math.min(maxLeft, Math.max(8, Math.round(rect.left)));
-    dom.wsPopover.style.top = `${top}px`;
-    dom.wsPopover.style.left = `${left}px`;
-}
+                const input = doc.createElement("input");
+                input.type = "text";
+                input.className = "tab-rename-input";
+                input.maxLength = 64;
+                input.value = draftValue;
+                input.placeholder = `Tab ${i + 1}`;
+                input.setAttribute("aria-label", "Rename tab");
 
-function renderWorkspaceButton() {
-    if (!dom.wsPickerBtn) {
-        return;
-    }
-    const currentWs = getViewedWorkspace();
-    const currentIdx = currentWs ? state.workspaces.indexOf(currentWs) : -1;
-    const iconMeta = resolveWorkspaceIcon(currentWs?.icon);
-    dom.wsPickerBtn.replaceChildren(createWorkspaceIconSvg(iconMeta.id, 20));
-
-    if (currentWs) {
-        const wsLabel = formatWorkspaceLabel(currentWs, Math.max(0, currentIdx));
-        const tabCount = Array.isArray(currentWs.tab_ids) ? currentWs.tab_ids.length : 0;
-        const tabWord = tabCount === 1 ? "tab" : "tabs";
-        dom.wsPickerBtn.title = `Workspace: ${wsLabel}`;
-        dom.wsPickerBtn.setAttribute("aria-label", `Workspace: ${wsLabel} (${tabCount} ${tabWord})`);
-    } else {
-        dom.wsPickerBtn.title = "Workspaces";
-        dom.wsPickerBtn.setAttribute("aria-label", "Workspaces");
-    }
-    dom.wsPickerBtn.setAttribute("aria-expanded", state.popoverOpen ? "true" : "false");
-    dom.wsPickerBtn.classList.toggle("is-open", state.popoverOpen);
-}
-
-function openWorkspacePopover() {
-    state.popoverOpen = true;
-    state.confirmDeleteWsId = null;
-    renderWorkspaceButton();
-    renderWorkspacePopover();
-    positionWorkspacePopover();
-}
-
-function closeWorkspacePopover({ restoreFocus = false } = {}) {
-    if (!state.popoverOpen && dom.wsPopover?.hidden) {
-        return;
-    }
-    state.popoverOpen = false;
-    state.iconPickerWsId = null;
-    state.renamingWsId = null;
-    state.confirmDeleteWsId = null;
-    renderWorkspaceButton();
-    if (dom.wsPopover) {
-        dom.wsPopover.hidden = true;
-    }
-    if (restoreFocus) {
-        dom.wsPickerBtn?.focus();
-    }
-}
-
-function updateWorkspaceIcon(workspaceId, iconId) {
-    const normalized = resolveWorkspaceIcon(iconId).id;
-    const ws = state.workspaces.find((w) => w.id === workspaceId);
-    if (ws) {
-        ws.icon = normalized;
-    }
-    wsClient?.sendControl({
-        type: "update_workspace",
-        workspace_id: workspaceId,
-        icon: normalized,
-    });
-    state.iconPickerWsId = null;
-    renderWorkspaceButton();
-    renderWorkspacePopover();
-}
-
-function renameWorkspace(workspaceId, nextName) {
-    const trimmed = typeof nextName === "string" ? nextName.trim() : "";
-    const ws = state.workspaces.find((w) => w.id === workspaceId);
-    if (ws) {
-        ws.name = trimmed || null;
-    }
-    wsClient?.sendControl({
-        type: "update_workspace",
-        workspace_id: workspaceId,
-        name: trimmed || null,
-    });
-    state.renamingWsId = null;
-    renderAllChrome();
-}
-
-function deleteWorkspace(workspaceId) {
-    wsClient?.sendControl({
-        type: "delete_workspace",
-        workspace_id: workspaceId,
-    });
-    if (state.iconPickerWsId === workspaceId) {
-        state.iconPickerWsId = null;
-    }
-    if (state.renamingWsId === workspaceId) {
-        state.renamingWsId = null;
-    }
-    state.confirmDeleteWsId = null;
-    renderWorkspacePopover();
-}
-
-function renderWorkspacePopover() {
-    if (!dom.wsPopover || !dom.wsPopoverList) {
-        return;
-    }
-    dom.wsPopover.hidden = !state.popoverOpen;
-    if (dom.wsPopoverNewBtn) {
-        dom.wsPopoverNewBtn.disabled = !wsClient?.isConnected();
-    }
-    if (!state.popoverOpen) {
-        return;
-    }
-
-    if (state.workspaces.length === 0) {
-        const empty = document.createElement("div");
-        empty.className = "ws-popover-empty";
-        empty.textContent = "No workspaces yet.";
-        dom.wsPopoverList.replaceChildren(empty);
-        return;
-    }
-
-    const fragment = document.createDocumentFragment();
-    let renameInputToFocus = null;
-
-    for (let i = 0; i < state.workspaces.length; i++) {
-        const ws = state.workspaces[i];
-        const isActive = ws.id === state.viewedWorkspaceId;
-        const isPickerOpen = state.iconPickerWsId === ws.id;
-        const isRenaming = state.renamingWsId === ws.id;
-        const isConfirmDelete = state.confirmDeleteWsId === ws.id;
-        const wsLabel = formatWorkspaceLabel(ws, i);
-        const tabCount = Array.isArray(ws.tab_ids) ? ws.tab_ids.length : 0;
-        const iconMeta = resolveWorkspaceIcon(ws.icon);
-
-        const group = document.createElement("div");
-        group.className = "ws-row-group";
-
-        const row = document.createElement("div");
-        row.className = "ws-row";
-        row.classList.toggle("is-active", isActive);
-
-        const iconBtn = document.createElement("button");
-        iconBtn.type = "button";
-        iconBtn.className = "ws-row-icon-btn";
-        iconBtn.classList.toggle("is-picker-open", isPickerOpen);
-        iconBtn.title = `Change icon (${iconMeta.label})`;
-        iconBtn.setAttribute("aria-label", `Change icon for ${wsLabel}`);
-        iconBtn.setAttribute("aria-expanded", isPickerOpen ? "true" : "false");
-        iconBtn.appendChild(createWorkspaceIconSvg(iconMeta.id, 20));
-        iconBtn.addEventListener("click", (e) => {
-            e.stopPropagation();
-            state.iconPickerWsId = isPickerOpen ? null : ws.id;
-            state.renamingWsId = null;
-            state.confirmDeleteWsId = null;
-            renderWorkspacePopover();
-        });
-        row.appendChild(iconBtn);
-
-        if (isRenaming) {
-            const form = document.createElement("form");
-            form.className = "ws-rename-form";
-            form.addEventListener("click", (e) => e.stopPropagation());
-
-            const input = document.createElement("input");
-            input.type = "text";
-            input.className = "ws-rename-input";
-            input.maxLength = 64;
-            input.value = ws.name || "";
-            input.placeholder = `Workspace ${i + 1}`;
-            input.setAttribute("aria-label", `Rename ${wsLabel}`);
-            input.addEventListener("keydown", (e) => {
-                if (e.key === "Escape") {
+                let settled = false;
+                input.addEventListener("input", () => {
+                    if (state.renamingTabId === tabId) {
+                        state.renamingDraftValue = input.value;
+                    }
+                });
+                input.addEventListener("keydown", (e) => {
                     e.stopPropagation();
-                    state.renamingWsId = null;
-                    renderWorkspacePopover();
+                    if (e.key === "Enter") {
+                        e.preventDefault();
+                        settled = true;
+                        commitInlineTabRename(tabId, input.value);
+                    } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        settled = true;
+                        cancelInlineTabRename();
+                    }
+                });
+                input.addEventListener("blur", () => {
+                    if (isRerenderingTabStrip || input !== activeRenameInput) {
+                        return;
+                    }
+                    if (!settled) {
+                        settled = true;
+                        cancelInlineTabRename();
+                    }
+                });
+                input.addEventListener("click", (e) => e.stopPropagation());
+                input.addEventListener("dblclick", (e) => e.stopPropagation());
+
+                pill.appendChild(input);
+                renameInputToFocus = input;
+            } else {
+                if (hasAttention) {
+                    const dot = doc.createElement("span");
+                    dot.className = "tab-attention-dot";
+                    dot.setAttribute("aria-label", "Attention");
+                    pill.appendChild(dot);
                 }
-            });
-            renameInputToFocus = input;
 
-            const saveBtn = document.createElement("button");
-            saveBtn.type = "submit";
-            saveBtn.className = "ws-row-action-btn";
-            saveBtn.title = "Save name";
-            saveBtn.setAttribute("aria-label", "Save workspace name");
-            saveBtn.textContent = "✓";
+                const selectBtn = doc.createElement("button");
+                selectBtn.type = "button";
+                selectBtn.className = "tab-select-btn";
+                selectBtn.textContent = formatTabTitle(tab, i);
+                selectBtn.title = tab?.cwd
+                    ? `${selectBtn.textContent} — ${tab.cwd} (double-click to rename)`
+                    : `${selectBtn.textContent} (double-click to rename)`;
+                selectBtn.addEventListener("click", () => {
+                    onSelectTab?.(tabId);
+                });
+                selectBtn.addEventListener("dblclick", (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    beginInlineTabRename(tabId);
+                });
 
-            const cancelBtn = document.createElement("button");
-            cancelBtn.type = "button";
-            cancelBtn.className = "ws-row-action-btn";
-            cancelBtn.title = "Cancel rename";
-            cancelBtn.setAttribute("aria-label", "Cancel rename");
-            cancelBtn.textContent = "✕";
-            cancelBtn.addEventListener("click", (e) => {
+                const closeBtn = doc.createElement("button");
+                closeBtn.type = "button";
+                closeBtn.className = "tab-close-btn";
+                closeBtn.appendChild(createUiIconSvg("close", 13, doc));
+                closeBtn.title = "Close tab";
+                closeBtn.setAttribute("aria-label", `Close ${selectBtn.textContent}`);
+                closeBtn.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                    onCloseTab?.(tabId);
+                });
+
+                pill.append(selectBtn, closeBtn);
+            }
+            nodes.push(pill);
+        }
+
+        isRerenderingTabStrip = true;
+        try {
+            tabListEl.replaceChildren(...nodes);
+            activeRenameInput = renameInputToFocus;
+            activeRenameTabId = renameInputToFocus ? state.renamingTabId : null;
+        } finally {
+            isRerenderingTabStrip = false;
+        }
+
+        const connected = Boolean(isConnected());
+        if (newTabBtnEl) {
+            newTabBtnEl.disabled = !ws || !connected;
+        }
+        if (fitBtnEl) {
+            fitBtnEl.disabled = !state.viewedTabId || !connected;
+        }
+
+        if (state.renamingTabId && renameInputToFocus) {
+            const restoredValue =
+                typeof state.renamingDraftValue === "string"
+                    ? state.renamingDraftValue
+                    : "";
+            renameInputToFocus.value = restoredValue;
+            renameInputToFocus.focus();
+            if (wasRenamingSameTab) {
+                if (savedSelectionStart !== null && savedSelectionEnd !== null) {
+                    const maxLen = restoredValue.length;
+                    const start = Math.max(0, Math.min(savedSelectionStart, maxLen));
+                    const end = Math.max(start, Math.min(savedSelectionEnd, maxLen));
+                    if (typeof renameInputToFocus.setSelectionRange === "function") {
+                        if (savedSelectionDirection) {
+                            renameInputToFocus.setSelectionRange(start, end, savedSelectionDirection);
+                        } else {
+                            renameInputToFocus.setSelectionRange(start, end);
+                        }
+                    } else {
+                        renameInputToFocus.selectionStart = start;
+                        renameInputToFocus.selectionEnd = end;
+                    }
+                }
+            } else {
+                renameInputToFocus.select?.();
+            }
+        }
+    }
+
+    return {
+        beginInlineTabRename,
+        commitInlineTabRename,
+        cancelInlineTabRename,
+        renderTabStrip,
+    };
+}
+
+function initApp() {
+    const dom = {
+        themeColorMeta: document.getElementById("theme-color-meta"),
+        loginView: document.getElementById("login-view"),
+        loginForm: document.getElementById("login-form"),
+        loginPassword: document.getElementById("login-password"),
+        loginSubmit: document.getElementById("login-submit"),
+        loginError: document.getElementById("login-error"),
+
+        appView: document.getElementById("app-view"),
+        wsPickerBtn: document.getElementById("ws-picker-btn"),
+        wsPopover: document.getElementById("ws-popover"),
+        wsPopoverList: document.getElementById("ws-popover-list"),
+        wsPopoverNewBtn: document.getElementById("ws-popover-new-btn"),
+        tabList: document.getElementById("tab-list"),
+        newTabBtn: document.getElementById("new-tab-btn"),
+        fontDecBtn: document.getElementById("font-dec-btn"),
+        fontIncBtn: document.getElementById("font-inc-btn"),
+        fitBtn: document.getElementById("fit-btn"),
+        wsStatusDot: document.getElementById("ws-status-dot"),
+        settingsBtn: document.getElementById("settings-btn"),
+        logoutBtn: document.getElementById("logout-btn"),
+
+        exitBanner: document.getElementById("exit-banner"),
+        exitBannerText: document.getElementById("exit-banner-text"),
+        exitRestartBtn: document.getElementById("exit-restart-btn"),
+
+        errorBanner: document.getElementById("error-banner"),
+        errorBannerText: document.getElementById("error-banner-text"),
+        errorDismissBtn: document.getElementById("error-dismiss-btn"),
+
+        terminalStage: document.getElementById("terminal-stage"),
+        terminalMount: document.getElementById("terminal-mount"),
+        emptyState: document.getElementById("empty-state"),
+        emptyStateTitle: document.getElementById("empty-state-title"),
+        emptyStateDesc: document.getElementById("empty-state-desc"),
+        emptyActionBtn: document.getElementById("empty-action-btn"),
+
+        keypadContainer: document.getElementById("keypad-container"),
+
+        contextMenu: document.getElementById("context-menu"),
+        ctxCopyBtn: document.getElementById("ctx-copy-btn"),
+        ctxSearchBtn: document.getElementById("ctx-search-btn"),
+
+        workspaceModal: document.getElementById("workspace-modal"),
+        workspaceForm: document.getElementById("workspace-form"),
+        workspaceNameInput: document.getElementById("workspace-name-input"),
+        workspaceModalIconBtn: document.getElementById("workspace-modal-icon-btn"),
+        workspaceModalIconPreview: document.getElementById("workspace-modal-icon-preview"),
+        workspaceModalIconLabel: document.getElementById("workspace-modal-icon-label"),
+        workspaceModalIconGrid: document.getElementById("workspace-modal-icon-grid"),
+        workspaceModalIconCaption: document.getElementById("workspace-modal-icon-caption"),
+        workspaceModalIconCells: document.getElementById("workspace-modal-icon-cells"),
+        workspaceCancelBtn: document.getElementById("workspace-cancel-btn"),
+
+        pasteModal: document.getElementById("paste-modal"),
+        pasteForm: document.getElementById("paste-form"),
+        pasteTextarea: document.getElementById("paste-textarea"),
+        pasteCancelBtn: document.getElementById("paste-cancel-btn"),
+
+        wsRenameModal: document.getElementById("ws-rename-modal"),
+        wsRenameForm: document.getElementById("ws-rename-form"),
+        wsRenameInput: document.getElementById("ws-rename-input"),
+        wsRenameCancelBtn: document.getElementById("ws-rename-cancel-btn"),
+
+        confirmDeleteModal: document.getElementById("confirm-delete-modal"),
+        confirmDeleteTitle: document.getElementById("confirm-delete-title"),
+        confirmDeleteMessage: document.getElementById("confirm-delete-message"),
+        confirmDeleteCancelBtn: document.getElementById("confirm-delete-cancel-btn"),
+        confirmDeleteConfirmBtn: document.getElementById("confirm-delete-confirm-btn"),
+
+        noticeModal: document.getElementById("notice-modal"),
+        noticeTitle: document.getElementById("notice-title"),
+        noticeMessage: document.getElementById("notice-message"),
+        noticeOkBtn: document.getElementById("notice-ok-btn"),
+
+        settingsModal: document.getElementById("settings-modal"),
+        settingsCloseBtn: document.getElementById("settings-close-btn"),
+        settingsDoneBtn: document.getElementById("settings-done-btn"),
+        settingsFontDecBtn: document.getElementById("settings-font-dec-btn"),
+        settingsFontIncBtn: document.getElementById("settings-font-inc-btn"),
+        settingsFontResetBtn: document.getElementById("settings-font-reset-btn"),
+        settingsFontValue: document.getElementById("settings-font-value"),
+        settingsFitBtn: document.getElementById("settings-fit-btn"),
+        settingsSearchTemplate: document.getElementById("settings-search-template"),
+        settingsServerInfo: document.getElementById("settings-server-info"),
+    };
+
+    const darkMediaQuery = globalThis.matchMedia?.("(prefers-color-scheme: dark)") ?? null;
+
+    function isDarkPreferred() {
+        return darkMediaQuery ? darkMediaQuery.matches : true;
+    }
+
+    function syncThemeColorMeta() {
+        if (dom.themeColorMeta) {
+            dom.themeColorMeta.content = isDarkPreferred() ? "#0d1117" : "#ffffff";
+        }
+    }
+
+    function syncViewportHeight() {
+        const vv = globalThis.visualViewport;
+        const height = vv ? vv.height : globalThis.innerHeight;
+        document.documentElement.style.setProperty("--app-height", `${Math.round(height)}px`);
+        if (vv && globalThis.scrollY !== 0) {
+            globalThis.scrollTo(0, 0);
+        }
+        terminalPane?.applyViewportTransform();
+    }
+
+    async function readErrorDetails(resp, fallback) {
+        let message = fallback;
+        let retryAfter = null;
+        const retryHeader = resp.headers?.get("Retry-After");
+        if (retryHeader && /^\d+$/.test(retryHeader.trim())) {
+            retryAfter = Number(retryHeader.trim());
+        }
+        try {
+            const json = await resp.json();
+            if (json) {
+                if (typeof json.error === "string" && json.error) {
+                    message = json.error;
+                } else if (typeof json.message === "string" && json.message) {
+                    message = json.message;
+                }
+                if (typeof json.retry_after_secs === "number") {
+                    retryAfter = json.retry_after_secs;
+                }
+            }
+        } catch {
+            // Non-JSON response body.
+        }
+        const err = new Error(message);
+        err.status = resp.status;
+        err.retryAfter = retryAfter;
+        return err;
+    }
+
+    async function fetchRemoteStatus() {
+        const resp = await fetch("/_remote/status", {
+            method: "GET",
+            credentials: "same-origin",
+            cache: "no-store",
+        });
+        if (resp.status === 401) {
+            return { authenticated: false, status: null };
+        }
+        if (!resp.ok) {
+            throw await readErrorDetails(resp, `Status check failed (${resp.status})`);
+        }
+        let json = null;
+        try {
+            json = await resp.json();
+        } catch {
+            json = null;
+        }
+        const authenticated =
+            json && typeof json.authenticated === "boolean" ? json.authenticated : true;
+        return { authenticated, status: json };
+    }
+
+    async function postLogin(password) {
+        const resp = await fetch("/_remote/login", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ password }),
+        });
+        if (!resp.ok) {
+            throw await readErrorDetails(resp, `Login failed (${resp.status})`);
+        }
+        try {
+            return await resp.json();
+        } catch {
+            return { ok: true };
+        }
+    }
+
+    async function postLogout() {
+        const resp = await fetch("/_remote/logout", {
+            method: "POST",
+            credentials: "same-origin",
+        });
+        if (!resp.ok && resp.status !== 401) {
+            throw await readErrorDetails(resp, `Logout failed (${resp.status})`);
+        }
+    }
+
+    async function copyTextToClipboard(text) {
+        if (!text) {
+            return false;
+        }
+        try {
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+                await navigator.clipboard.writeText(text);
+                return true;
+            }
+        } catch {
+            // Fallback below when Clipboard API is blocked over non-HTTPS origins.
+        }
+        try {
+            const ta = document.createElement("textarea");
+            ta.value = text;
+            ta.setAttribute("readonly", "readonly");
+            ta.style.position = "fixed";
+            ta.style.top = "-9999px";
+            ta.style.left = "-9999px";
+            document.body.appendChild(ta);
+            ta.select();
+            const ok = document.execCommand?.("copy") ?? false;
+            ta.remove();
+            return Boolean(ok);
+        } catch {
+            return false;
+        }
+    }
+
+    // Local per-client view state
+    const state = createInitialViewState();
+
+    let wsClient = null;
+    let terminalPane = null;
+    let keypad = null;
+
+    function isAnyModalOpen() {
+        return Boolean(
+            !dom.workspaceModal.hidden ||
+                !dom.pasteModal.hidden ||
+                !dom.wsRenameModal.hidden ||
+                !dom.confirmDeleteModal.hidden ||
+                !dom.noticeModal.hidden ||
+                !dom.settingsModal.hidden,
+        );
+    }
+
+    function renderStaticUiIcons() {
+        dom.newTabBtn?.replaceChildren(createUiIconSvg("plus", 16));
+        dom.settingsBtn?.replaceChildren(createUiIconSvg("settings", 16));
+        dom.settingsCloseBtn?.replaceChildren(createUiIconSvg("close", 14));
+
+        if (dom.wsPopoverNewBtn) {
+            const label = document.createElement("span");
+            label.textContent = "New Workspace";
+            dom.wsPopoverNewBtn.replaceChildren(createUiIconSvg("plus", 14), label);
+        }
+
+        if (dom.ctxCopyBtn) {
+            const label = document.createElement("span");
+            label.className = "context-menu-label";
+            label.textContent = "Copy";
+            dom.ctxCopyBtn.replaceChildren(createUiIconSvg("copy", 15), label);
+        }
+
+        if (dom.ctxSearchBtn) {
+            const label = document.createElement("span");
+            label.className = "context-menu-label";
+            label.textContent = "Search";
+            const ext = createUiIconSvg("external-link", 12);
+            ext.classList?.add("context-menu-trailing");
+            dom.ctxSearchBtn.replaceChildren(createUiIconSvg("search", 15), label, ext);
+        }
+    }
+
+    function showLoginView(errorMessage = "") {
+        dom.appView.hidden = true;
+        dom.loginView.hidden = false;
+        if (errorMessage) {
+            dom.loginError.textContent = errorMessage;
+            dom.loginError.hidden = false;
+        } else {
+            dom.loginError.textContent = "";
+            dom.loginError.hidden = true;
+        }
+        dom.loginPassword.focus();
+    }
+
+    function showAppView() {
+        dom.loginView.hidden = true;
+        dom.appView.hidden = false;
+    }
+
+    function showErrorBanner(message) {
+        if (!message) {
+            dom.errorBanner.hidden = true;
+            dom.errorBannerText.textContent = "";
+            return;
+        }
+        dom.errorBannerText.textContent = message;
+        dom.errorBanner.hidden = false;
+    }
+
+    function updateWsStatusDot(status) {
+        const labels = {
+            connected: "Connected",
+            connecting: "Connecting...",
+            reconnecting: "Reconnecting (click to retry now)",
+            disconnected: "Disconnected (click to reconnect)",
+        };
+        const label = labels[status] || labels.disconnected;
+        dom.wsStatusDot.dataset.status = status || "disconnected";
+        dom.wsStatusDot.title = label;
+        dom.wsStatusDot.setAttribute("aria-label", `Connection status: ${label}`);
+    }
+
+    function getViewedWorkspace() {
+        return state.workspaces.find((w) => w.id === state.viewedWorkspaceId) ?? null;
+    }
+
+    function getViewedTab() {
+        return state.viewedTabId ? (state.tabsById.get(state.viewedTabId) ?? null) : null;
+    }
+
+    function formatIconCaption(iconMeta) {
+        return `${iconMeta.label} · ${iconMeta.category}`;
+    }
+
+    function buildIconGridElement(selectedIconId, captionEl, onSelect) {
+        const activeMeta = resolveWorkspaceIcon(selectedIconId);
+        if (captionEl) {
+            captionEl.textContent = formatIconCaption(activeMeta);
+        }
+        const grid = document.createElement("div");
+        grid.className = "ws-icon-grid";
+        grid.setAttribute("role", "grid");
+        grid.setAttribute("aria-label", "Choose workspace icon");
+
+        for (const icon of WORKSPACE_ICONS) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "ws-icon-cell";
+            const isSelected = icon.id === activeMeta.id;
+            btn.classList.toggle("is-selected", isSelected);
+            btn.title = `${icon.label} (${icon.category})`;
+            btn.setAttribute("aria-label", icon.label);
+            btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
+            btn.dataset.iconId = icon.id;
+            btn.appendChild(createWorkspaceIconSvg(icon.id, 20));
+
+            if (captionEl) {
+                const showHovered = () => {
+                    captionEl.textContent = formatIconCaption(icon);
+                };
+                const restoreActive = () => {
+                    captionEl.textContent = formatIconCaption(activeMeta);
+                };
+                btn.addEventListener("mouseenter", showHovered);
+                btn.addEventListener("focus", showHovered);
+                btn.addEventListener("mouseleave", restoreActive);
+                btn.addEventListener("blur", restoreActive);
+            }
+
+            btn.addEventListener("click", (e) => {
                 e.stopPropagation();
-                state.renamingWsId = null;
+                onSelect(icon.id);
+            });
+
+            grid.appendChild(btn);
+        }
+
+        return grid;
+    }
+
+    function positionWorkspacePopover() {
+        if (!dom.wsPopover || !dom.wsPickerBtn) {
+            return;
+        }
+        const rect = dom.wsPickerBtn.getBoundingClientRect?.();
+        if (!rect || (rect.width === 0 && rect.height === 0)) {
+            return;
+        }
+        const top = Math.max(8, Math.round(rect.bottom + 6));
+        const maxLeft = Math.max(8, (globalThis.innerWidth || 360) - 324);
+        const left = Math.min(maxLeft, Math.max(8, Math.round(rect.left)));
+        dom.wsPopover.style.top = `${top}px`;
+        dom.wsPopover.style.left = `${left}px`;
+    }
+
+    function renderWorkspaceButton() {
+        if (!dom.wsPickerBtn) {
+            return;
+        }
+        const currentWs = getViewedWorkspace();
+        const currentIdx = currentWs ? state.workspaces.indexOf(currentWs) : -1;
+        const iconMeta = resolveWorkspaceIcon(currentWs?.icon);
+        dom.wsPickerBtn.replaceChildren(createWorkspaceIconSvg(iconMeta.id, 20));
+
+        if (currentWs) {
+            const wsLabel = formatWorkspaceLabel(currentWs, Math.max(0, currentIdx));
+            const tabCount = Array.isArray(currentWs.tab_ids) ? currentWs.tab_ids.length : 0;
+            const tabWord = tabCount === 1 ? "tab" : "tabs";
+            dom.wsPickerBtn.title = `Workspace: ${wsLabel}`;
+            dom.wsPickerBtn.setAttribute("aria-label", `Workspace: ${wsLabel} (${tabCount} ${tabWord})`);
+        } else {
+            dom.wsPickerBtn.title = "Workspaces";
+            dom.wsPickerBtn.setAttribute("aria-label", "Workspaces");
+        }
+        dom.wsPickerBtn.setAttribute("aria-expanded", state.popoverOpen ? "true" : "false");
+        dom.wsPickerBtn.classList.toggle("is-open", state.popoverOpen);
+    }
+
+    function openWorkspacePopover() {
+        closeContextMenu();
+        state.popoverOpen = true;
+        renderWorkspaceButton();
+        renderWorkspacePopover();
+        positionWorkspacePopover();
+    }
+
+    function closeWorkspacePopover({ restoreFocus = false } = {}) {
+        if (!state.popoverOpen && dom.wsPopover?.hidden) {
+            return;
+        }
+        state.popoverOpen = false;
+        state.iconPickerWsId = null;
+        state.colorPickerWsId = null;
+        renderWorkspaceButton();
+        if (dom.wsPopover) {
+            dom.wsPopover.hidden = true;
+        }
+        if (restoreFocus) {
+            dom.wsPickerBtn?.focus();
+        }
+    }
+
+    function updateWorkspaceIcon(workspaceId, iconId) {
+        const normalized = resolveWorkspaceIcon(iconId).id;
+        const ws = state.workspaces.find((w) => w.id === workspaceId);
+        if (ws) {
+            ws.icon = normalized;
+        }
+        wsClient?.sendControl({
+            type: "update_workspace",
+            workspace_id: workspaceId,
+            icon: normalized,
+        });
+        state.iconPickerWsId = null;
+        renderWorkspaceButton();
+        renderWorkspacePopover();
+    }
+
+    function updateWorkspaceColor(workspaceId, color) {
+        const ws = state.workspaces.find((w) => w.id === workspaceId);
+        if (ws) {
+            ws.color = color;
+        }
+        wsClient?.sendControl({
+            type: "update_workspace",
+            workspace_id: workspaceId,
+            color,
+        });
+        state.colorPickerWsId = null;
+        renderWorkspacePopover();
+    }
+
+    function commitWorkspaceRename(workspaceId, nextName) {
+        const trimmed = typeof nextName === "string" ? nextName.trim() : "";
+        const ws = state.workspaces.find((w) => w.id === workspaceId);
+        if (ws) {
+            ws.name = trimmed || null;
+        }
+        wsClient?.sendControl({
+            type: "update_workspace",
+            workspace_id: workspaceId,
+            name: trimmed || null,
+        });
+        renderAllChrome();
+    }
+
+    function openWorkspaceRenameModal(ws) {
+        if (!ws) {
+            return;
+        }
+        closeWorkspacePopover();
+        closeContextMenu();
+        state.renameModalWsId = ws.id;
+        dom.wsRenameInput.value = ws.name || "";
+        dom.wsRenameModal.hidden = false;
+        dom.wsRenameInput.focus();
+        dom.wsRenameInput.select();
+    }
+
+    function closeWorkspaceRenameModal() {
+        state.renameModalWsId = null;
+        dom.wsRenameModal.hidden = true;
+        dom.wsRenameInput.value = "";
+    }
+
+    function openNoticeModal(title, message) {
+        closeContextMenu();
+        state.noticeModal = { title, message };
+        dom.noticeTitle.textContent = title || "Notice";
+        dom.noticeMessage.textContent = message || "";
+        dom.noticeModal.hidden = false;
+        dom.noticeOkBtn.focus();
+    }
+
+    function closeNoticeModal() {
+        state.noticeModal = null;
+        dom.noticeModal.hidden = true;
+    }
+
+    function openConfirmDeleteModal(decision) {
+        closeWorkspacePopover();
+        closeContextMenu();
+        state.confirmDeleteModalWsId = decision.workspaceId;
+        dom.confirmDeleteTitle.textContent = decision.title;
+        dom.confirmDeleteMessage.textContent = decision.message;
+        dom.confirmDeleteModal.hidden = false;
+        dom.confirmDeleteCancelBtn.focus();
+    }
+
+    function closeConfirmDeleteModal() {
+        state.confirmDeleteModalWsId = null;
+        dom.confirmDeleteModal.hidden = true;
+    }
+
+    function requestWorkspaceDelete(ws, index) {
+        const decision = evaluateWorkspaceDelete(ws, index);
+        if (!decision.allowed) {
+            closeWorkspacePopover();
+            openNoticeModal(decision.title, decision.message);
+            return;
+        }
+        openConfirmDeleteModal(decision);
+    }
+
+    function confirmWorkspaceDelete() {
+        const workspaceId = state.confirmDeleteModalWsId;
+        closeConfirmDeleteModal();
+        if (!workspaceId || !wsClient?.isConnected()) {
+            return;
+        }
+        const ws = state.workspaces.find((w) => w.id === workspaceId);
+        if (ws && Array.isArray(ws.tab_ids) && ws.tab_ids.length > 0) {
+            const decision = evaluateWorkspaceDelete(ws, state.workspaces.indexOf(ws));
+            openNoticeModal(decision.title, decision.message);
+            return;
+        }
+        wsClient.sendControl({
+            type: "delete_workspace",
+            workspace_id: workspaceId,
+        });
+    }
+
+    function renderSettingsModalContent() {
+        const fontSize = terminalPane?.getFontSize?.() ?? DEFAULT_WEB_FONT_SIZE;
+        if (dom.settingsFontValue) {
+            dom.settingsFontValue.textContent = `${fontSize}px`;
+        }
+        if (dom.settingsSearchTemplate) {
+            dom.settingsSearchTemplate.textContent = state.searchUrlTemplate;
+        }
+        if (dom.settingsFitBtn) {
+            dom.settingsFitBtn.disabled = !state.viewedTabId || !wsClient?.isConnected();
+        }
+        if (dom.settingsServerInfo) {
+            if (state.serverInfo && wsClient?.isConnected()) {
+                const ver = state.serverInfo.serverVersion || "dorat";
+                const vt = state.serverInfo.vtBuildId ? ` · ${state.serverInfo.vtBuildId}` : "";
+                dom.settingsServerInfo.textContent = `Connected (${ver}${vt})`;
+            } else {
+                dom.settingsServerInfo.textContent = "Disconnected";
+            }
+        }
+    }
+
+    function openSettingsModal() {
+        closeWorkspacePopover();
+        closeContextMenu();
+        state.settingsModalOpen = true;
+        renderSettingsModalContent();
+        dom.settingsModal.hidden = false;
+        dom.settingsDoneBtn?.focus();
+    }
+
+    function closeSettingsModal() {
+        state.settingsModalOpen = false;
+        dom.settingsModal.hidden = true;
+    }
+
+    function openContextMenu(clientX, clientY, selectedText) {
+        if (!selectedText || !dom.contextMenu) {
+            return;
+        }
+        closeWorkspacePopover();
+        state.contextMenu = { selectedText };
+        dom.contextMenu.hidden = false;
+
+        const rect = dom.contextMenu.getBoundingClientRect?.() ?? { width: 176, height: 76 };
+        const pos = computeContextMenuPosition(
+            clientX,
+            clientY,
+            rect.width || 176,
+            rect.height || 76,
+            globalThis.innerWidth || 360,
+            globalThis.innerHeight || 360,
+        );
+        dom.contextMenu.style.left = `${pos.left}px`;
+        dom.contextMenu.style.top = `${pos.top}px`;
+        dom.ctxCopyBtn?.focus();
+    }
+
+    function closeContextMenu() {
+        if (!state.contextMenu && dom.contextMenu?.hidden) {
+            return;
+        }
+        state.contextMenu = null;
+        if (dom.contextMenu) {
+            dom.contextMenu.hidden = true;
+        }
+    }
+
+    function renderWorkspacePopover() {
+        if (!dom.wsPopover || !dom.wsPopoverList) {
+            return;
+        }
+        dom.wsPopover.hidden = !state.popoverOpen;
+        if (dom.wsPopoverNewBtn) {
+            dom.wsPopoverNewBtn.disabled = !wsClient?.isConnected();
+        }
+        if (!state.popoverOpen) {
+            return;
+        }
+
+        if (state.workspaces.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "ws-popover-empty";
+            empty.textContent = "No workspaces yet.";
+            dom.wsPopoverList.replaceChildren(empty);
+            return;
+        }
+
+        const fragment = document.createDocumentFragment();
+        const connected = Boolean(wsClient?.isConnected());
+
+        for (let i = 0; i < state.workspaces.length; i++) {
+            const ws = state.workspaces[i];
+            const isActive = ws.id === state.viewedWorkspaceId;
+            const isIconPickerOpen = state.iconPickerWsId === ws.id;
+            const isColorPickerOpen = state.colorPickerWsId === ws.id;
+            const wsLabel = formatWorkspaceLabel(ws, i);
+            const tabCount = Array.isArray(ws.tab_ids) ? ws.tab_ids.length : 0;
+            const iconMeta = resolveWorkspaceIcon(ws.icon);
+
+            const group = document.createElement("div");
+            group.className = "ws-row-group";
+
+            const row = document.createElement("div");
+            row.className = "ws-row";
+            row.classList.toggle("is-active", isActive);
+
+            const iconBtn = document.createElement("button");
+            iconBtn.type = "button";
+            iconBtn.className = "ws-row-icon-btn";
+            iconBtn.classList.toggle("is-picker-open", isIconPickerOpen);
+            iconBtn.title = `Change icon (${iconMeta.label})`;
+            iconBtn.setAttribute("aria-label", `Change icon for ${wsLabel}`);
+            iconBtn.setAttribute("aria-expanded", isIconPickerOpen ? "true" : "false");
+            iconBtn.appendChild(createWorkspaceIconSvg(iconMeta.id, 20));
+            iconBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                state.iconPickerWsId = isIconPickerOpen ? null : ws.id;
+                state.colorPickerWsId = null;
                 renderWorkspacePopover();
             });
+            row.appendChild(iconBtn);
 
-            form.addEventListener("submit", (e) => {
-                e.preventDefault();
-                renameWorkspace(ws.id, input.value);
-            });
-
-            form.append(input, saveBtn, cancelBtn);
-            row.appendChild(form);
-        } else {
             const mainBtn = document.createElement("button");
             mainBtn.type = "button";
             mainBtn.className = "ws-row-main";
@@ -547,843 +1353,1008 @@ function renderWorkspacePopover() {
             renameBtn.className = "ws-row-action-btn";
             renameBtn.title = "Rename workspace";
             renameBtn.setAttribute("aria-label", `Rename ${wsLabel}`);
-            renameBtn.textContent = "✎";
-            renameBtn.disabled = !wsClient?.isConnected();
+            renameBtn.appendChild(createUiIconSvg("rename", 15));
+            renameBtn.disabled = !connected;
             renameBtn.addEventListener("click", (e) => {
                 e.stopPropagation();
-                state.renamingWsId = ws.id;
+                openWorkspaceRenameModal(ws);
+            });
+
+            const colorBtn = document.createElement("button");
+            colorBtn.type = "button";
+            colorBtn.className = "ws-row-action-btn";
+            colorBtn.classList.toggle("is-active", isColorPickerOpen);
+            colorBtn.title = "Change workspace color";
+            colorBtn.setAttribute("aria-label", `Change color for ${wsLabel}`);
+            colorBtn.setAttribute("aria-expanded", isColorPickerOpen ? "true" : "false");
+            colorBtn.appendChild(createUiIconSvg("palette", 15));
+            colorBtn.disabled = !connected;
+            colorBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                state.colorPickerWsId = isColorPickerOpen ? null : ws.id;
                 state.iconPickerWsId = null;
-                state.confirmDeleteWsId = null;
+                renderWorkspacePopover();
+            });
+
+            const iconGridBtn = document.createElement("button");
+            iconGridBtn.type = "button";
+            iconGridBtn.className = "ws-row-action-btn";
+            iconGridBtn.classList.toggle("is-active", isIconPickerOpen);
+            iconGridBtn.title = "Choose workspace icon";
+            iconGridBtn.setAttribute("aria-label", `Choose icon for ${wsLabel}`);
+            iconGridBtn.setAttribute("aria-expanded", isIconPickerOpen ? "true" : "false");
+            iconGridBtn.appendChild(createUiIconSvg("icon-grid", 15));
+            iconGridBtn.disabled = !connected;
+            iconGridBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                state.iconPickerWsId = isIconPickerOpen ? null : ws.id;
+                state.colorPickerWsId = null;
                 renderWorkspacePopover();
             });
 
             const deleteBtn = document.createElement("button");
             deleteBtn.type = "button";
-            deleteBtn.className = isConfirmDelete
-                ? "ws-row-action-btn is-confirm"
-                : "ws-row-action-btn is-danger";
-            deleteBtn.title = isConfirmDelete ? "Click again to delete" : "Delete workspace";
-            deleteBtn.setAttribute(
-                "aria-label",
-                isConfirmDelete ? `Confirm delete ${wsLabel}` : `Delete ${wsLabel}`,
-            );
-            deleteBtn.textContent = isConfirmDelete ? "Sure?" : "×";
-            deleteBtn.disabled = !wsClient?.isConnected();
+            deleteBtn.className = "ws-row-action-btn is-danger";
+            deleteBtn.title = tabCount > 0 ? "Close all tabs before deleting" : "Delete workspace";
+            deleteBtn.setAttribute("aria-label", `Delete ${wsLabel}`);
+            deleteBtn.appendChild(createUiIconSvg("trash", 15));
+            deleteBtn.disabled = !connected;
             deleteBtn.addEventListener("click", (e) => {
                 e.stopPropagation();
-                if (isConfirmDelete) {
-                    deleteWorkspace(ws.id);
-                } else {
-                    state.confirmDeleteWsId = ws.id;
-                    state.iconPickerWsId = null;
-                    renderWorkspacePopover();
-                }
+                requestWorkspaceDelete(ws, i);
             });
 
-            actions.append(renameBtn, deleteBtn);
+            actions.append(renameBtn, colorBtn, iconGridBtn, deleteBtn);
             row.appendChild(actions);
-        }
+            group.appendChild(row);
 
-        group.appendChild(row);
+            if (isColorPickerOpen) {
+                const panel = document.createElement("div");
+                panel.className = "ws-color-picker-panel";
+                panel.addEventListener("click", (e) => e.stopPropagation());
 
-        if (isPickerOpen) {
-            const panel = document.createElement("div");
-            panel.className = "ws-icon-picker-panel";
-            panel.addEventListener("click", (e) => e.stopPropagation());
+                const label = document.createElement("span");
+                label.className = "ws-color-picker-label";
+                label.textContent = "Color";
 
-            const caption = document.createElement("div");
-            caption.className = "ws-icon-picker-caption";
+                const swatches = document.createElement("div");
+                swatches.className = "ws-color-swatches";
+                for (const hex of WORKSPACE_COLORS) {
+                    const sw = document.createElement("button");
+                    sw.type = "button";
+                    sw.className = "ws-color-swatch";
+                    const selected = (ws.color || "").toLowerCase() === hex.toLowerCase();
+                    sw.classList.toggle("is-selected", selected);
+                    sw.style.backgroundColor = hex;
+                    sw.title = hex;
+                    sw.setAttribute("aria-label", `Set workspace color ${hex}`);
+                    sw.setAttribute("aria-pressed", selected ? "true" : "false");
+                    sw.addEventListener("click", (e) => {
+                        e.stopPropagation();
+                        updateWorkspaceColor(ws.id, hex);
+                    });
+                    swatches.appendChild(sw);
+                }
 
-            const grid = buildIconGridElement(iconMeta.id, caption, (chosenId) => {
-                updateWorkspaceIcon(ws.id, chosenId);
-            });
-
-            panel.append(caption, grid);
-            group.appendChild(panel);
-        }
-
-        fragment.appendChild(group);
-    }
-
-    dom.wsPopoverList.replaceChildren(fragment);
-
-    if (renameInputToFocus) {
-        renameInputToFocus.focus();
-        renameInputToFocus.select();
-    }
-}
-
-function renderWorkspaceModalIconPicker() {
-    if (!dom.workspaceModalIconBtn) {
-        return;
-    }
-    const meta = resolveWorkspaceIcon(state.modalSelectedIconId);
-    dom.workspaceModalIconPreview?.replaceChildren(createWorkspaceIconSvg(meta.id, 20));
-    if (dom.workspaceModalIconLabel) {
-        dom.workspaceModalIconLabel.textContent = meta.label;
-    }
-    dom.workspaceModalIconBtn.setAttribute("aria-expanded", state.modalIconPickerOpen ? "true" : "false");
-    if (dom.workspaceModalIconGrid) {
-        dom.workspaceModalIconGrid.hidden = !state.modalIconPickerOpen;
-    }
-    if (state.modalIconPickerOpen && dom.workspaceModalIconCells) {
-        const grid = buildIconGridElement(meta.id, dom.workspaceModalIconCaption, (chosenId) => {
-            state.modalSelectedIconId = chosenId;
-            state.modalIconPickerOpen = false;
-            renderWorkspaceModalIconPicker();
-        });
-        dom.workspaceModalIconCells.replaceChildren(...grid.childNodes);
-    }
-}
-
-function renderTabStrip() {
-    const ws = getViewedWorkspace();
-    const tabIds = Array.isArray(ws?.tab_ids) ? ws.tab_ids : [];
-    const nodes = [];
-
-    for (let i = 0; i < tabIds.length; i++) {
-        const tabId = tabIds[i];
-        const tab = state.tabsById.get(tabId);
-        const isActive = state.viewedTabId === tabId;
-        const isExited = tab?.exit_state?.kind === "exited_abnormal";
-        const hasAttention = Boolean(tab?.attention) && !isActive;
-
-        const pill = document.createElement("div");
-        pill.className = "tab-pill";
-        pill.classList.toggle("is-active", isActive);
-        pill.classList.toggle("is-exited", isExited);
-        pill.setAttribute("role", "tab");
-        pill.setAttribute("aria-selected", isActive ? "true" : "false");
-
-        if (hasAttention) {
-            const dot = document.createElement("span");
-            dot.className = "tab-attention-dot";
-            dot.setAttribute("aria-label", "Attention");
-            pill.appendChild(dot);
-        }
-
-        const selectBtn = document.createElement("button");
-        selectBtn.type = "button";
-        selectBtn.className = "tab-select-btn";
-        selectBtn.textContent = formatTabTitle(tab, i);
-        selectBtn.title = tab?.cwd ? `${selectBtn.textContent} — ${tab.cwd}` : selectBtn.textContent;
-        selectBtn.addEventListener("click", () => {
-            selectTab(tabId);
-        });
-
-        const closeBtn = document.createElement("button");
-        closeBtn.type = "button";
-        closeBtn.className = "tab-close-btn";
-        closeBtn.textContent = "×";
-        closeBtn.title = "Close tab";
-        closeBtn.setAttribute("aria-label", `Close ${selectBtn.textContent}`);
-        closeBtn.addEventListener("click", (e) => {
-            e.stopPropagation();
-            wsClient?.sendControl({ type: "close_tab", tab_id: tabId });
-        });
-
-        pill.append(selectBtn, closeBtn);
-        nodes.push(pill);
-    }
-
-    dom.tabList.replaceChildren(...nodes);
-    dom.newTabBtn.disabled = !ws || !wsClient?.isConnected();
-    dom.fitBtn.disabled = !state.viewedTabId || !wsClient?.isConnected();
-}
-
-function renderExitBanner() {
-    const tab = getViewedTab();
-    if (!tab || tab.exit_state?.kind !== "exited_abnormal") {
-        dom.exitBanner.hidden = true;
-        dom.exitBannerText.textContent = "";
-        return;
-    }
-    const { code, signal } = tab.exit_state;
-    dom.exitBannerText.textContent = signal
-        ? `Process exited with signal ${signal} (code ${code})`
-        : `Process exited with code ${code}`;
-    dom.exitBanner.hidden = false;
-}
-
-function renderEmptyState() {
-    const ws = getViewedWorkspace();
-    const hasTab = Boolean(state.viewedTabId && state.tabsById.has(state.viewedTabId));
-    dom.emptyState.hidden = hasTab;
-    dom.terminalMount.hidden = !hasTab;
-    if (hasTab) {
-        return;
-    }
-
-    if (!ws) {
-        dom.emptyStateTitle.textContent = "No Workspaces";
-        dom.emptyStateDesc.textContent = "Create a workspace to start a new terminal session.";
-        dom.emptyActionBtn.textContent = "New Workspace";
-    } else {
-        const wsLabel = ws.name ? `"${ws.name}"` : "This workspace";
-        dom.emptyStateTitle.textContent = "No Tabs Open";
-        dom.emptyStateDesc.textContent = `${wsLabel} has no running tabs.`;
-        dom.emptyActionBtn.textContent = "New Tab";
-    }
-}
-
-function renderAllChrome() {
-    renderWorkspaceButton();
-    renderWorkspacePopover();
-    renderTabStrip();
-    renderExitBanner();
-    renderEmptyState();
-}
-
-function syncTerminalAttachment() {
-    if (!terminalPane || !wsClient?.isConnected()) {
-        return;
-    }
-
-    if (!state.viewedTabId) {
-        if (state.attachedTabId) {
-            terminalPane.attachTab(null);
-            state.attachedTabId = null;
-        }
-        state.pendingReconnectAttach = false;
-        return;
-    }
-
-    const size = state.tabSizes.get(state.viewedTabId) ?? null;
-
-    if (state.pendingReconnectAttach) {
-        state.pendingReconnectAttach = false;
-        state.attachedTabId = state.viewedTabId;
-        // Auto-reconnect NEVER hijacks desktop PTY dimensions.
-        terminalPane.attachTab(state.viewedTabId, {
-            isReconnect: true,
-            authoritativeSize: size,
-        });
-        return;
-    }
-
-    if (state.attachedTabId !== state.viewedTabId) {
-        state.attachedTabId = state.viewedTabId;
-        terminalPane.attachTab(state.viewedTabId, {
-            isReconnect: false,
-            authoritativeSize: size,
-        });
-        return;
-    }
-}
-
-function selectWorkspace(workspaceId) {
-    const ws = state.workspaces.find((w) => w.id === workspaceId);
-    if (!ws) {
-        return;
-    }
-    state.viewedWorkspaceId = ws.id;
-    const candidateTab =
-        (ws.last_active_tab_id && ws.tab_ids.includes(ws.last_active_tab_id)
-            ? ws.last_active_tab_id
-            : ws.tab_ids[0]) ?? null;
-    state.viewedTabId = candidateTab;
-    if (candidateTab) {
-        const tab = state.tabsById.get(candidateTab);
-        if (tab) {
-            tab.attention = false;
-        }
-    }
-    renderAllChrome();
-    syncTerminalAttachment();
-}
-
-function selectTab(tabId) {
-    const tab = state.tabsById.get(tabId);
-    if (!tab) {
-        return;
-    }
-    state.viewedWorkspaceId = tab.workspace_id;
-    state.viewedTabId = tabId;
-    tab.attention = false;
-    renderAllChrome();
-    syncTerminalAttachment();
-    if (!globalThis.matchMedia?.("(pointer: coarse)")?.matches) {
-        terminalPane?.focus();
-    }
-}
-
-function handleStateSnapshot(msg) {
-    const nextWorkspaces = Array.isArray(msg.workspaces) ? msg.workspaces : [];
-    const nextTabs = Array.isArray(msg.tabs) ? msg.tabs : [];
-    const nextTabSizes = msg.tab_sizes && typeof msg.tab_sizes === "object" ? msg.tab_sizes : {};
-
-    state.workspaces = nextWorkspaces;
-    state.tabsById.clear();
-    for (const tab of nextTabs) {
-        if (tab?.id) {
-            state.tabsById.set(tab.id, tab);
-        }
-    }
-    state.tabSizes.clear();
-    for (const [tabId, size] of Object.entries(nextTabSizes)) {
-        if (size && size.cols > 0 && size.rows > 0) {
-            state.tabSizes.set(tabId, size);
-        }
-    }
-
-    // If user just created a workspace, switch local view to it automatically.
-    if (state.pendingNewWorkspacePrevIds) {
-        const createdWs = nextWorkspaces.find((w) => !state.pendingNewWorkspacePrevIds.has(w.id));
-        if (createdWs) {
-            state.viewedWorkspaceId = createdWs.id;
-            state.viewedTabId = createdWs.tab_ids?.[0] ?? null;
-            state.pendingNewWorkspacePrevIds = null;
-        }
-    }
-
-    // Reconcile viewedWorkspaceId independently of other clients.
-    if (!state.workspaces.some((w) => w.id === state.viewedWorkspaceId)) {
-        state.viewedWorkspaceId = state.workspaces[0]?.id ?? null;
-    }
-    if (state.iconPickerWsId && !state.workspaces.some((w) => w.id === state.iconPickerWsId)) {
-        state.iconPickerWsId = null;
-    }
-    if (state.renamingWsId && !state.workspaces.some((w) => w.id === state.renamingWsId)) {
-        state.renamingWsId = null;
-    }
-    if (state.confirmDeleteWsId && !state.workspaces.some((w) => w.id === state.confirmDeleteWsId)) {
-        state.confirmDeleteWsId = null;
-    }
-
-    const ws = getViewedWorkspace();
-    if (!ws) {
-        state.viewedTabId = null;
-    } else {
-        // If user just created a tab in this workspace, switch local view to it.
-        if (state.pendingNewTabPrevIds && state.pendingNewTabWsId === ws.id) {
-            const createdTabId = ws.tab_ids.find((id) => !state.pendingNewTabPrevIds.has(id));
-            if (createdTabId) {
-                state.viewedTabId = createdTabId;
-                state.pendingNewTabPrevIds = null;
-                state.pendingNewTabWsId = null;
+                panel.append(label, swatches);
+                group.appendChild(panel);
             }
+
+            if (isIconPickerOpen) {
+                const panel = document.createElement("div");
+                panel.className = "ws-icon-picker-panel";
+                panel.addEventListener("click", (e) => e.stopPropagation());
+
+                const caption = document.createElement("div");
+                caption.className = "ws-icon-picker-caption";
+
+                const grid = buildIconGridElement(iconMeta.id, caption, (chosenId) => {
+                    updateWorkspaceIcon(ws.id, chosenId);
+                });
+
+                panel.append(caption, grid);
+                group.appendChild(panel);
+            }
+
+            fragment.appendChild(group);
         }
-        if (!ws.tab_ids.includes(state.viewedTabId)) {
-            state.viewedTabId =
-                (ws.last_active_tab_id && ws.tab_ids.includes(ws.last_active_tab_id)
-                    ? ws.last_active_tab_id
-                    : ws.tab_ids[0]) ?? null;
+
+        dom.wsPopoverList.replaceChildren(fragment);
+    }
+
+    function renderWorkspaceModalIconPicker() {
+        if (!dom.workspaceModalIconBtn) {
+            return;
+        }
+        const meta = resolveWorkspaceIcon(state.modalSelectedIconId);
+        dom.workspaceModalIconPreview?.replaceChildren(createWorkspaceIconSvg(meta.id, 20));
+        if (dom.workspaceModalIconLabel) {
+            dom.workspaceModalIconLabel.textContent = meta.label;
+        }
+        dom.workspaceModalIconBtn.setAttribute(
+            "aria-expanded",
+            state.modalIconPickerOpen ? "true" : "false",
+        );
+        if (dom.workspaceModalIconGrid) {
+            dom.workspaceModalIconGrid.hidden = !state.modalIconPickerOpen;
+        }
+        if (state.modalIconPickerOpen && dom.workspaceModalIconCells) {
+            const grid = buildIconGridElement(meta.id, dom.workspaceModalIconCaption, (chosenId) => {
+                state.modalSelectedIconId = chosenId;
+                state.modalIconPickerOpen = false;
+                renderWorkspaceModalIconPicker();
+            });
+            dom.workspaceModalIconCells.replaceChildren(...grid.childNodes);
         }
     }
 
-    renderAllChrome();
-    syncTerminalAttachment();
-}
+    const { renderTabStrip } = createTabStripController({
+        state,
+        tabListEl: dom.tabList,
+        newTabBtnEl: dom.newTabBtn,
+        fitBtnEl: dom.fitBtn,
+        isConnected: () => Boolean(wsClient?.isConnected()),
+        onBeforeBeginRename: () => closeContextMenu(),
+        onSelectTab: (tabId) => selectTab(tabId),
+        onCloseTab: (tabId) => {
+            wsClient?.sendControl({ type: "close_tab", tab_id: tabId });
+        },
+        onRenameTab: (tabId, customTitle) => {
+            wsClient?.sendControl({
+                type: "rename_tab",
+                tab_id: tabId,
+                custom_title: customTitle,
+            });
+        },
+        doc: document,
+    });
 
-function handleServerControl(msg, { isReconnect }) {
-    if (!msg || typeof msg.type !== "string") {
-        return;
+    function renderExitBanner() {
+        const tab = getViewedTab();
+        if (!tab || tab.exit_state?.kind !== "exited_abnormal") {
+            dom.exitBanner.hidden = true;
+            dom.exitBannerText.textContent = "";
+            return;
+        }
+        const { code, signal } = tab.exit_state;
+        dom.exitBannerText.textContent = signal
+            ? `Process exited with signal ${signal} (code ${code})`
+            : `Process exited with code ${code}`;
+        dom.exitBanner.hidden = false;
     }
 
-    switch (msg.type) {
-        case "welcome": {
-            showErrorBanner("");
-            terminalPane?.handleServerWelcome(msg);
-            state.pendingReconnectAttach = Boolean(isReconnect);
-            if (!isReconnect) {
+    function renderEmptyState() {
+        const ws = getViewedWorkspace();
+        const hasTab = Boolean(state.viewedTabId && state.tabsById.has(state.viewedTabId));
+        dom.emptyState.hidden = hasTab;
+        dom.terminalMount.hidden = !hasTab;
+        if (hasTab) {
+            return;
+        }
+
+        const labelSpan = document.createElement("span");
+        if (!ws) {
+            dom.emptyStateTitle.textContent = "No Workspaces";
+            dom.emptyStateDesc.textContent = "Create a workspace to start a new terminal session.";
+            labelSpan.textContent = "New Workspace";
+        } else {
+            const wsLabel = ws.name ? `"${ws.name}"` : "This workspace";
+            dom.emptyStateTitle.textContent = "No Tabs Open";
+            dom.emptyStateDesc.textContent = `${wsLabel} has no running tabs.`;
+            labelSpan.textContent = "New Tab";
+        }
+        dom.emptyActionBtn.classList.add("btn-with-icon");
+        dom.emptyActionBtn.replaceChildren(createUiIconSvg("plus", 14), labelSpan);
+    }
+
+    function renderAllChrome() {
+        renderWorkspaceButton();
+        renderWorkspacePopover();
+        renderTabStrip();
+        renderExitBanner();
+        renderEmptyState();
+        if (state.settingsModalOpen) {
+            renderSettingsModalContent();
+        }
+    }
+
+    function syncTerminalAttachment() {
+        if (!terminalPane || !wsClient?.isConnected()) {
+            return;
+        }
+
+        if (!state.viewedTabId) {
+            if (state.attachedTabId) {
+                terminalPane.attachTab(null);
                 state.attachedTabId = null;
             }
-            break;
+            state.pendingReconnectAttach = false;
+            return;
         }
-        case "state_snapshot": {
-            handleStateSnapshot(msg);
-            break;
+
+        const size = state.tabSizes.get(state.viewedTabId) ?? null;
+
+        if (state.pendingReconnectAttach) {
+            state.pendingReconnectAttach = false;
+            state.attachedTabId = state.viewedTabId;
+            // Auto-reconnect NEVER hijacks desktop PTY dimensions.
+            terminalPane.attachTab(state.viewedTabId, {
+                isReconnect: true,
+                authoritativeSize: size,
+            });
+            return;
         }
-        case "tab_resized": {
-            if (msg.tab_id && msg.cols > 0 && msg.rows > 0) {
-                state.tabSizes.set(msg.tab_id, {
-                    cols: msg.cols,
-                    rows: msg.rows,
-                    cell_w_px: msg.cell_w_px,
-                    cell_h_px: msg.cell_h_px,
-                });
-                // Control-plane TabResized updates metadata ONLY; never resizes attached xterm out-of-band.
-                terminalPane?.handleTabResized(msg);
-            }
-            break;
+
+        if (state.attachedTabId !== state.viewedTabId) {
+            state.attachedTabId = state.viewedTabId;
+            terminalPane.attachTab(state.viewedTabId, {
+                isReconnect: false,
+                authoritativeSize: size,
+            });
+            return;
         }
-        case "tab_exited": {
-            const tab = state.tabsById.get(msg.tab_id);
-            if (msg.auto_closed) {
-                wsClient?.sendControl({ type: "list_state" });
-            } else if (tab) {
-                tab.exit_state = {
-                    kind: "exited_abnormal",
-                    code: msg.code,
-                    signal: msg.signal ?? null,
-                };
-                renderTabStrip();
-                renderExitBanner();
-            }
-            break;
+    }
+
+    function selectWorkspace(workspaceId) {
+        const ws = state.workspaces.find((w) => w.id === workspaceId);
+        if (!ws) {
+            return;
         }
-        case "tab_attention": {
-            const tab = state.tabsById.get(msg.tab_id);
+        closeContextMenu();
+        state.renamingTabId = null;
+        state.renamingDraftValue = null;
+        state.viewedWorkspaceId = ws.id;
+        const tabIds = Array.isArray(ws.tab_ids) ? ws.tab_ids : [];
+        const candidateTab =
+            (ws.last_active_tab_id && tabIds.includes(ws.last_active_tab_id)
+                ? ws.last_active_tab_id
+                : tabIds[0]) ?? null;
+        state.viewedTabId = candidateTab;
+        if (candidateTab) {
+            const tab = state.tabsById.get(candidateTab);
             if (tab) {
-                tab.attention = Boolean(msg.attention);
-                renderTabStrip();
+                tab.attention = false;
             }
-            break;
         }
-        case "desktop_notification": {
-            const tab = state.tabsById.get(msg.tab_id);
-            if (tab && (msg.tab_id !== state.viewedTabId || document.hidden)) {
-                tab.attention = true;
-                renderTabStrip();
-            }
-            if (
-                document.hidden &&
-                typeof globalThis.Notification === "function" &&
-                globalThis.Notification.permission === "granted"
-            ) {
-                const n = new globalThis.Notification(msg.title || "dorat", {
-                    body: msg.body || "",
-                });
-                n.onclick = () => {
-                    globalThis.focus?.();
-                    if (msg.tab_id) {
-                        selectTab(msg.tab_id);
-                    }
+        renderAllChrome();
+        syncTerminalAttachment();
+    }
+
+    function selectTab(tabId) {
+        const tab = state.tabsById.get(tabId);
+        if (!tab) {
+            return;
+        }
+        closeContextMenu();
+        if (state.renamingTabId && state.renamingTabId !== tabId) {
+            state.renamingTabId = null;
+            state.renamingDraftValue = null;
+        }
+        state.viewedWorkspaceId = tab.workspace_id;
+        state.viewedTabId = tabId;
+        tab.attention = false;
+        renderAllChrome();
+        syncTerminalAttachment();
+        if (!globalThis.matchMedia?.("(pointer: coarse)")?.matches) {
+            terminalPane?.focus();
+        }
+    }
+
+    function handleStateSnapshot(msg) {
+        const prevRenameWsId = state.renameModalWsId;
+        const prevDeleteWsId = state.confirmDeleteModalWsId;
+
+        reconcileStateSnapshot(state, msg);
+
+        if (prevRenameWsId && !state.renameModalWsId) {
+            closeWorkspaceRenameModal();
+        }
+        if (prevDeleteWsId && !state.confirmDeleteModalWsId) {
+            closeConfirmDeleteModal();
+        }
+
+        renderAllChrome();
+        syncTerminalAttachment();
+    }
+
+    function handleServerControl(msg, { isReconnect }) {
+        if (!msg || typeof msg.type !== "string") {
+            return;
+        }
+
+        switch (msg.type) {
+            case "welcome": {
+                showErrorBanner("");
+                state.searchUrlTemplate = resolveWelcomeSearchTemplate(msg);
+                state.serverInfo = {
+                    serverVersion: msg.server_version ?? "",
+                    vtBuildId: msg.vt_build_id ?? "",
+                    serverPid: msg.server_pid ?? null,
                 };
-            }
-            break;
-        }
-        case "clipboard_write": {
-            if (typeof msg.text === "string" && navigator.clipboard?.writeText) {
-                navigator.clipboard.writeText(msg.text).catch(() => {});
-            }
-            break;
-        }
-        case "resync_required": {
-            terminalPane?.handleResyncRequired(msg);
-            break;
-        }
-        case "error": {
-            showErrorBanner(msg.message || msg.code || "Server error");
-            break;
-        }
-        default:
-            break;
-    }
-}
-
-function createTabInWorkspace(workspaceId) {
-    if (!workspaceId || !wsClient?.isConnected()) {
-        return;
-    }
-    const ws = state.workspaces.find((w) => w.id === workspaceId);
-    state.pendingNewTabPrevIds = new Set(ws?.tab_ids ?? []);
-    state.pendingNewTabWsId = workspaceId;
-
-    const target = terminalPane?.computeLocalTarget() ?? {
-        cols: 80,
-        rows: 25,
-        cell_w_px: 8,
-        cell_h_px: 16,
-    };
-    wsClient.sendControl({
-        type: "create_tab",
-        workspace_id: workspaceId,
-        cwd: null,
-        cols: target.cols,
-        rows: target.rows,
-        cell_w_px: target.cell_w_px,
-        cell_h_px: target.cell_h_px,
-    });
-}
-
-function createWorkspace(name, iconId = DEFAULT_WORKSPACE_ICON_ID) {
-    if (!wsClient?.isConnected()) {
-        return;
-    }
-    state.pendingNewWorkspacePrevIds = new Set(state.workspaces.map((w) => w.id));
-    const target = terminalPane?.computeLocalTarget() ?? {
-        cols: 80,
-        rows: 25,
-        cell_w_px: 8,
-        cell_h_px: 16,
-    };
-    const trimmed = typeof name === "string" ? name.trim() : "";
-    const icon = resolveWorkspaceIcon(iconId).id;
-    wsClient.sendControl({
-        type: "create_workspace",
-        name: trimmed || null,
-        color: "#89b4fa",
-        icon,
-        cwd: null,
-        cols: target.cols,
-        rows: target.rows,
-        cell_w_px: target.cell_w_px,
-        cell_h_px: target.cell_h_px,
-    });
-}
-
-function openWorkspaceModal() {
-    closeWorkspacePopover();
-    dom.workspaceNameInput.value = "";
-    state.modalSelectedIconId = DEFAULT_WORKSPACE_ICON_ID;
-    state.modalIconPickerOpen = false;
-    renderWorkspaceModalIconPicker();
-    dom.workspaceModal.hidden = false;
-    dom.workspaceNameInput.focus();
-}
-
-function closeWorkspaceModal() {
-    dom.workspaceModal.hidden = true;
-    dom.workspaceNameInput.value = "";
-    state.modalIconPickerOpen = false;
-    renderWorkspaceModalIconPicker();
-}
-
-function openPasteModal() {
-    dom.pasteTextarea.value = "";
-    dom.pasteModal.hidden = false;
-    dom.pasteTextarea.focus();
-}
-
-function closePasteModal() {
-    dom.pasteModal.hidden = true;
-    dom.pasteTextarea.value = "";
-    terminalPane?.focus();
-}
-
-async function handlePasteRequest() {
-    try {
-        if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
-            const text = await navigator.clipboard.readText();
-            if (text) {
-                terminalPane?.paste(text);
-                terminalPane?.focus();
-                return;
-            }
-        }
-    } catch {
-        // Fallback modal when browser blocks clipboard read on HTTP or mobile Safari.
-    }
-    openPasteModal();
-}
-
-function startSession() {
-    if (state.sessionActive) {
-        return;
-    }
-    state.sessionActive = true;
-    showAppView();
-    showErrorBanner("");
-    syncViewportHeight();
-
-    if (!keypad) {
-        keypad = mountKeypad(dom.keypadContainer, {
-            onSend(seq) {
-                terminalPane?.sendInput(seq);
-            },
-            onRequestPaste() {
-                handlePasteRequest();
-            },
-            onToggleCollapse() {
-                requestAnimationFrame(() => terminalPane?.applyViewportTransform());
-            },
-        });
-    }
-
-    if (!wsClient) {
-        wsClient = createWsClient({
-            getDark: isDarkPreferred,
-            checkAuth: async () => {
-                const res = await fetchRemoteStatus();
-                return res.authenticated;
-            },
-            onStatusChange(status) {
-                updateWsStatusDot(status);
-                renderTabStrip();
-                renderWorkspacePopover();
-            },
-            onControl(msg, meta) {
-                handleServerControl(msg, meta);
-            },
-            onFrame(frame) {
-                terminalPane?.handleWireFrame(frame);
-            },
-            onAuthLost() {
-                teardownSession("Session expired. Please log in again.");
-            },
-        });
-    }
-
-    if (!terminalPane) {
-        terminalPane = createTerminalPane({
-            stageEl: dom.terminalStage,
-            mountEl: dom.terminalMount,
-            wsClient,
-            isDark: isDarkPreferred(),
-            onInputTransform(str) {
-                return keypad ? keypad.consumeModifiers(str) : str;
-            },
-            onTransformChange(tf) {
-                if (tf && tf.cols > 0 && tf.rows > 0) {
-                    const pct = Math.round(tf.scale * 100);
-                    dom.fitBtn.title = `Fit server PTY to viewport (current ${tf.cols}×${tf.rows} @ ${pct}%)`;
+                terminalPane?.handleServerWelcome(msg);
+                state.pendingReconnectAttach = Boolean(isReconnect);
+                if (!isReconnect) {
+                    state.attachedTabId = null;
                 }
-            },
+                if (state.settingsModalOpen) {
+                    renderSettingsModalContent();
+                }
+                break;
+            }
+            case "state_snapshot": {
+                handleStateSnapshot(msg);
+                break;
+            }
+            case "tab_resized": {
+                if (msg.tab_id && msg.cols > 0 && msg.rows > 0) {
+                    state.tabSizes.set(msg.tab_id, {
+                        cols: msg.cols,
+                        rows: msg.rows,
+                        cell_w_px: msg.cell_w_px,
+                        cell_h_px: msg.cell_h_px,
+                    });
+                    terminalPane?.handleTabResized(msg);
+                }
+                break;
+            }
+            case "tab_exited": {
+                const tab = state.tabsById.get(msg.tab_id);
+                if (msg.auto_closed) {
+                    wsClient?.sendControl({ type: "list_state" });
+                } else if (tab) {
+                    tab.exit_state = {
+                        kind: "exited_abnormal",
+                        code: msg.code,
+                        signal: msg.signal ?? null,
+                    };
+                    renderTabStrip();
+                    renderExitBanner();
+                }
+                break;
+            }
+            case "tab_attention": {
+                const tab = state.tabsById.get(msg.tab_id);
+                if (tab) {
+                    tab.attention = Boolean(msg.attention);
+                    renderTabStrip();
+                }
+                break;
+            }
+            case "desktop_notification": {
+                const tab = state.tabsById.get(msg.tab_id);
+                if (tab && (msg.tab_id !== state.viewedTabId || document.hidden)) {
+                    tab.attention = true;
+                    renderTabStrip();
+                }
+                if (
+                    document.hidden &&
+                    typeof globalThis.Notification === "function" &&
+                    globalThis.Notification.permission === "granted"
+                ) {
+                    const n = new globalThis.Notification(msg.title || "dorat", {
+                        body: msg.body || "",
+                    });
+                    n.onclick = () => {
+                        globalThis.focus?.();
+                        if (msg.tab_id) {
+                            selectTab(msg.tab_id);
+                        }
+                    };
+                }
+                break;
+            }
+            case "clipboard_write": {
+                if (typeof msg.text === "string" && navigator.clipboard?.writeText) {
+                    navigator.clipboard.writeText(msg.text).catch(() => {});
+                }
+                break;
+            }
+            case "resync_required": {
+                terminalPane?.handleResyncRequired(msg);
+                break;
+            }
+            case "error": {
+                if (msg.code === "workspace_not_empty") {
+                    openNoticeModal(
+                        "Cannot Delete Workspace",
+                        msg.message || "Close all active tabs in this workspace before deleting it.",
+                    );
+                } else {
+                    showErrorBanner(msg.message || msg.code || "Server error");
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    function createTabInWorkspace(workspaceId) {
+        if (!workspaceId || !wsClient?.isConnected()) {
+            return;
+        }
+        const ws = state.workspaces.find((w) => w.id === workspaceId);
+        state.pendingNewTabPrevIds = new Set(ws?.tab_ids ?? []);
+        state.pendingNewTabWsId = workspaceId;
+
+        const target = terminalPane?.computeLocalTarget() ?? {
+            cols: 80,
+            rows: 25,
+            cell_w_px: 8,
+            cell_h_px: 16,
+        };
+        wsClient.sendControl({
+            type: "create_tab",
+            workspace_id: workspaceId,
+            cwd: null,
+            cols: target.cols,
+            rows: target.rows,
+            cell_w_px: target.cell_w_px,
+            cell_h_px: target.cell_h_px,
         });
     }
 
-    wsClient.connect();
-}
-
-function teardownSession(loginError = "") {
-    state.sessionActive = false;
-    state.workspaces = [];
-    state.tabsById.clear();
-    state.tabSizes.clear();
-    state.viewedWorkspaceId = null;
-    state.viewedTabId = null;
-    state.attachedTabId = null;
-    state.pendingReconnectAttach = false;
-    state.pendingNewWorkspacePrevIds = null;
-    state.pendingNewTabPrevIds = null;
-    state.pendingNewTabWsId = null;
-
-    wsClient?.disconnect();
-    terminalPane?.resetSessionState();
-    closeWorkspacePopover();
-    closeWorkspaceModal();
-    closePasteModal();
-    showErrorBanner("");
-    dom.exitBanner.hidden = true;
-    renderAllChrome();
-    showLoginView(loginError);
-}
-
-// Event bindings
-dom.loginForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const password = dom.loginPassword.value;
-    if (!password) {
-        return;
-    }
-    dom.loginSubmit.disabled = true;
-    dom.loginError.hidden = true;
-    try {
-        await postLogin(password);
-        dom.loginPassword.value = "";
-        startSession();
-    } catch (err) {
-        let msg = err?.message || "Login failed";
-        if (err?.status === 429 && err.retryAfter) {
-            msg = `Too many attempts. Try again in ${err.retryAfter}s.`;
-        } else if (err?.status === 401) {
-            msg = "Invalid password.";
+    function createWorkspace(name, iconId = DEFAULT_WORKSPACE_ICON_ID) {
+        if (!wsClient?.isConnected()) {
+            return;
         }
-        dom.loginError.textContent = msg;
-        dom.loginError.hidden = false;
-        dom.loginPassword.select();
-    } finally {
-        dom.loginSubmit.disabled = false;
+        state.pendingNewWorkspacePrevIds = new Set(state.workspaces.map((w) => w.id));
+        const target = terminalPane?.computeLocalTarget() ?? {
+            cols: 80,
+            rows: 25,
+            cell_w_px: 8,
+            cell_h_px: 16,
+        };
+        const trimmed = typeof name === "string" ? name.trim() : "";
+        const icon = resolveWorkspaceIcon(iconId).id;
+        wsClient.sendControl({
+            type: "create_workspace",
+            name: trimmed || null,
+            color: WORKSPACE_COLORS[0],
+            icon,
+            cwd: null,
+            cols: target.cols,
+            rows: target.rows,
+            cell_w_px: target.cell_w_px,
+            cell_h_px: target.cell_h_px,
+        });
     }
-});
 
-dom.wsPickerBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    if (state.popoverOpen) {
+    function openWorkspaceModal() {
         closeWorkspacePopover();
-    } else {
-        openWorkspacePopover();
+        closeContextMenu();
+        dom.workspaceNameInput.value = "";
+        state.modalSelectedIconId = DEFAULT_WORKSPACE_ICON_ID;
+        state.modalIconPickerOpen = false;
+        renderWorkspaceModalIconPicker();
+        dom.workspaceModal.hidden = false;
+        dom.workspaceNameInput.focus();
     }
-});
 
-dom.wsPopoverNewBtn.addEventListener("click", () => {
-    openWorkspaceModal();
-});
-
-dom.workspaceModalIconBtn.addEventListener("click", () => {
-    state.modalIconPickerOpen = !state.modalIconPickerOpen;
-    renderWorkspaceModalIconPicker();
-});
-
-document.addEventListener("click", (e) => {
-    if (!state.popoverOpen) {
-        return;
+    function closeWorkspaceModal() {
+        dom.workspaceModal.hidden = true;
+        dom.workspaceNameInput.value = "";
+        state.modalIconPickerOpen = false;
+        renderWorkspaceModalIconPicker();
     }
-    const target = e.target;
-    if (
-        dom.wsPopover &&
-        dom.wsPickerBtn &&
-        !dom.wsPopover.contains(target) &&
-        !dom.wsPickerBtn.contains(target)
-    ) {
-        closeWorkspacePopover();
+
+    function openPasteModal() {
+        closeContextMenu();
+        dom.pasteTextarea.value = "";
+        dom.pasteModal.hidden = false;
+        dom.pasteTextarea.focus();
     }
-});
 
-dom.newTabBtn.addEventListener("click", () => {
-    if (state.viewedWorkspaceId) {
-        createTabInWorkspace(state.viewedWorkspaceId);
-    } else {
-        openWorkspaceModal();
-    }
-});
-
-dom.emptyActionBtn.addEventListener("click", () => {
-    if (state.viewedWorkspaceId) {
-        createTabInWorkspace(state.viewedWorkspaceId);
-    } else {
-        openWorkspaceModal();
-    }
-});
-
-dom.fontDecBtn.addEventListener("click", () => {
-    if (!terminalPane) return;
-    terminalPane.setFontSize(terminalPane.getFontSize() - 1);
-});
-
-dom.fontIncBtn.addEventListener("click", () => {
-    if (!terminalPane) return;
-    terminalPane.setFontSize(terminalPane.getFontSize() + 1);
-});
-
-dom.fitBtn.addEventListener("click", () => {
-    terminalPane?.fitNow();
-    if (!globalThis.matchMedia?.("(pointer: coarse)")?.matches) {
+    function closePasteModal() {
+        dom.pasteModal.hidden = true;
+        dom.pasteTextarea.value = "";
         terminalPane?.focus();
     }
-});
 
-dom.wsStatusDot.addEventListener("click", () => {
-    if (wsClient && !wsClient.isConnected()) {
-        wsClient.reconnectNow();
-    }
-});
-
-dom.logoutBtn.addEventListener("click", async () => {
-    try {
-        await postLogout();
-    } catch {
-        // Proceed with local teardown even if logout request failed.
-    }
-    teardownSession("");
-});
-
-dom.exitRestartBtn.addEventListener("click", () => {
-    if (state.viewedTabId) {
-        wsClient?.sendControl({ type: "restart_tab", tab_id: state.viewedTabId });
-    }
-});
-
-dom.errorDismissBtn.addEventListener("click", () => {
-    showErrorBanner("");
-});
-
-dom.terminalStage.addEventListener("pointerdown", () => {
-    if (state.viewedTabId && !state.popoverOpen) {
-        terminalPane?.focus();
-    }
-});
-
-dom.workspaceForm.addEventListener("submit", (e) => {
-    e.preventDefault();
-    const name = dom.workspaceNameInput.value;
-    const iconId = state.modalSelectedIconId;
-    closeWorkspaceModal();
-    createWorkspace(name, iconId);
-});
-
-dom.workspaceCancelBtn.addEventListener("click", () => {
-    closeWorkspaceModal();
-});
-
-dom.workspaceModal.addEventListener("click", (e) => {
-    if (e.target === dom.workspaceModal) {
-        closeWorkspaceModal();
-    }
-});
-
-dom.pasteForm.addEventListener("submit", (e) => {
-    e.preventDefault();
-    const text = dom.pasteTextarea.value;
-    closePasteModal();
-    if (text) {
-        terminalPane?.paste(text);
-    }
-});
-
-dom.pasteCancelBtn.addEventListener("click", () => {
-    closePasteModal();
-});
-
-dom.pasteModal.addEventListener("click", (e) => {
-    if (e.target === dom.pasteModal) {
-        closePasteModal();
-    }
-});
-
-document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-        if (!dom.workspaceModal.hidden) {
-            closeWorkspaceModal();
-        } else if (!dom.pasteModal.hidden) {
-            closePasteModal();
-        } else if (state.popoverOpen) {
-            closeWorkspacePopover({ restoreFocus: true });
-        }
-    }
-});
-
-if (darkMediaQuery) {
-    const onSchemeChange = () => {
-        const dark = isDarkPreferred();
-        syncThemeColorMeta();
-        terminalPane?.setDarkMode(dark);
-        if (wsClient?.isConnected()) {
-            wsClient.setAppearance(dark);
-        }
-    };
-    darkMediaQuery.addEventListener?.("change", onSchemeChange);
-}
-
-globalThis.addEventListener("resize", () => {
-    syncViewportHeight();
-    if (state.popoverOpen) {
-        positionWorkspacePopover();
-    }
-});
-globalThis.visualViewport?.addEventListener("resize", syncViewportHeight);
-globalThis.addEventListener("online", () => {
-    if (state.sessionActive && wsClient && !wsClient.isConnected()) {
-        wsClient.reconnectNow();
-    }
-});
-
-// Boot: preload inline SVG icon sprite and probe authentication status via GET /_remote/status
-async function boot() {
-    syncThemeColorMeta();
-    syncViewportHeight();
-    updateWsStatusDot("disconnected");
-    renderWorkspaceButton();
-    ensureIconSpriteLoaded()
-        .then(() => {
-            renderWorkspaceButton();
-            if (state.popoverOpen) {
-                renderWorkspacePopover();
+    async function handlePasteRequest() {
+        try {
+            if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+                const text = await navigator.clipboard.readText();
+                if (text) {
+                    terminalPane?.paste(text);
+                    terminalPane?.focus();
+                    return;
+                }
             }
-        })
-        .catch(() => {});
-
-    try {
-        const res = await fetchRemoteStatus();
-        if (res.authenticated) {
-            startSession();
-        } else {
-            showLoginView("");
+        } catch {
+            // Fallback modal when browser blocks clipboard read on HTTP or mobile Safari.
         }
-    } catch (err) {
-        showLoginView(err?.message || "Unable to reach host server.");
+        openPasteModal();
     }
+
+    function startSession() {
+        if (state.sessionActive) {
+            return;
+        }
+        state.sessionActive = true;
+        state.hasReceivedInitialSnapshot = false;
+        showAppView();
+        showErrorBanner("");
+        syncViewportHeight();
+
+        if (!keypad) {
+            keypad = mountKeypad(dom.keypadContainer, {
+                onSend(seq) {
+                    terminalPane?.sendInput(seq);
+                },
+                onRequestPaste() {
+                    handlePasteRequest();
+                },
+                onToggleCollapse() {
+                    requestAnimationFrame(() => terminalPane?.applyViewportTransform());
+                },
+            });
+        }
+
+        if (!wsClient) {
+            wsClient = createWsClient({
+                getDark: isDarkPreferred,
+                checkAuth: async () => {
+                    const res = await fetchRemoteStatus();
+                    return res.authenticated;
+                },
+                onStatusChange(status) {
+                    updateWsStatusDot(status);
+                    renderTabStrip();
+                    renderWorkspacePopover();
+                    if (state.settingsModalOpen) {
+                        renderSettingsModalContent();
+                    }
+                },
+                onControl(msg, meta) {
+                    handleServerControl(msg, meta);
+                },
+                onFrame(frame) {
+                    terminalPane?.handleWireFrame(frame);
+                },
+                onAuthLost() {
+                    teardownSession("Session expired. Please log in again.");
+                },
+            });
+        }
+
+        if (!terminalPane) {
+            terminalPane = createTerminalPane({
+                stageEl: dom.terminalStage,
+                mountEl: dom.terminalMount,
+                wsClient,
+                isDark: isDarkPreferred(),
+                onInputTransform(str) {
+                    return keypad ? keypad.consumeModifiers(str) : str;
+                },
+                onTransformChange(tf) {
+                    if (tf && tf.cols > 0 && tf.rows > 0) {
+                        const pct = Math.round(tf.scale * 100);
+                        dom.fitBtn.title = `Fit server PTY to viewport (current ${tf.cols}×${tf.rows} @ ${pct}%)`;
+                    }
+                },
+            });
+        }
+
+        wsClient.connect();
+    }
+
+    function teardownSession(loginError = "") {
+        const fresh = createInitialViewState();
+        Object.assign(state, fresh);
+
+        wsClient?.disconnect();
+        terminalPane?.resetSessionState();
+        closeContextMenu();
+        closeWorkspacePopover();
+        closeWorkspaceModal();
+        closeWorkspaceRenameModal();
+        closeConfirmDeleteModal();
+        closeNoticeModal();
+        closeSettingsModal();
+        closePasteModal();
+        showErrorBanner("");
+        dom.exitBanner.hidden = true;
+        renderAllChrome();
+        showLoginView(loginError);
+    }
+
+    // Event bindings
+    dom.loginForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const password = dom.loginPassword.value;
+        if (!password) {
+            return;
+        }
+        dom.loginSubmit.disabled = true;
+        dom.loginError.hidden = true;
+        try {
+            await postLogin(password);
+            dom.loginPassword.value = "";
+            startSession();
+        } catch (err) {
+            let msg = err?.message || "Login failed";
+            if (err?.status === 429 && err.retryAfter) {
+                msg = `Too many attempts. Try again in ${err.retryAfter}s.`;
+            } else if (err?.status === 401) {
+                msg = "Invalid password.";
+            }
+            dom.loginError.textContent = msg;
+            dom.loginError.hidden = false;
+            dom.loginPassword.select();
+        } finally {
+            dom.loginSubmit.disabled = false;
+        }
+    });
+
+    dom.wsPickerBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (state.popoverOpen) {
+            closeWorkspacePopover();
+        } else {
+            openWorkspacePopover();
+        }
+    });
+
+    dom.wsPopoverNewBtn.addEventListener("click", () => {
+        openWorkspaceModal();
+    });
+
+    dom.workspaceModalIconBtn.addEventListener("click", () => {
+        state.modalIconPickerOpen = !state.modalIconPickerOpen;
+        renderWorkspaceModalIconPicker();
+    });
+
+    document.addEventListener("click", (e) => {
+        const target = e.target;
+        if (state.contextMenu && dom.contextMenu && !dom.contextMenu.contains(target)) {
+            closeContextMenu();
+        }
+        if (
+            state.popoverOpen &&
+            dom.wsPopover &&
+            dom.wsPickerBtn &&
+            !dom.wsPopover.contains(target) &&
+            !dom.wsPickerBtn.contains(target)
+        ) {
+            closeWorkspacePopover();
+        }
+    });
+
+    dom.newTabBtn.addEventListener("click", () => {
+        if (state.viewedWorkspaceId) {
+            createTabInWorkspace(state.viewedWorkspaceId);
+        } else {
+            openWorkspaceModal();
+        }
+    });
+
+    dom.emptyActionBtn.addEventListener("click", () => {
+        if (state.viewedWorkspaceId) {
+            createTabInWorkspace(state.viewedWorkspaceId);
+        } else {
+            openWorkspaceModal();
+        }
+    });
+
+    dom.fontDecBtn.addEventListener("click", () => {
+        if (!terminalPane) return;
+        terminalPane.setFontSize(terminalPane.getFontSize() - 1);
+        if (state.settingsModalOpen) renderSettingsModalContent();
+    });
+
+    dom.fontIncBtn.addEventListener("click", () => {
+        if (!terminalPane) return;
+        terminalPane.setFontSize(terminalPane.getFontSize() + 1);
+        if (state.settingsModalOpen) renderSettingsModalContent();
+    });
+
+    dom.fitBtn.addEventListener("click", () => {
+        terminalPane?.fitNow();
+        if (!globalThis.matchMedia?.("(pointer: coarse)")?.matches) {
+            terminalPane?.focus();
+        }
+    });
+
+    dom.wsStatusDot.addEventListener("click", () => {
+        if (wsClient && !wsClient.isConnected()) {
+            wsClient.reconnectNow();
+        }
+    });
+
+    dom.settingsBtn?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (state.settingsModalOpen) {
+            closeSettingsModal();
+        } else {
+            openSettingsModal();
+        }
+    });
+
+    dom.logoutBtn.addEventListener("click", async () => {
+        try {
+            await postLogout();
+        } catch {
+            // Proceed with local teardown even if logout request failed.
+        }
+        teardownSession("");
+    });
+
+    dom.exitRestartBtn.addEventListener("click", () => {
+        if (state.viewedTabId) {
+            wsClient?.sendControl({ type: "restart_tab", tab_id: state.viewedTabId });
+        }
+    });
+
+    dom.errorDismissBtn.addEventListener("click", () => {
+        showErrorBanner("");
+    });
+
+    dom.terminalStage.addEventListener("pointerdown", () => {
+        if (state.contextMenu) {
+            closeContextMenu();
+        }
+        if (state.viewedTabId && !state.popoverOpen && !isAnyModalOpen()) {
+            terminalPane?.focus();
+        }
+    });
+
+    dom.terminalStage.addEventListener("contextmenu", (e) => {
+        const selectedText = terminalPane?.getSelectedText?.() || "";
+        const mouseTracking = terminalPane?.isMouseTrackingEnabled?.() ?? false;
+        if (selectedText.length > 0 && (!mouseTracking || e.shiftKey)) {
+            e.preventDefault();
+            e.stopPropagation();
+            openContextMenu(e.clientX, e.clientY, selectedText);
+        } else {
+            closeContextMenu();
+        }
+    });
+
+    dom.ctxCopyBtn?.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const text = state.contextMenu?.selectedText || "";
+        closeContextMenu();
+        await copyTextToClipboard(text);
+        terminalPane?.focus();
+    });
+
+    dom.ctxSearchBtn?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const text = state.contextMenu?.selectedText || "";
+        closeContextMenu();
+        const res = openExternalSearchUrl(state.searchUrlTemplate, text);
+        if (!res.ok) {
+            openNoticeModal(
+                "Search Unavailable",
+                "Unable to build a safe external search URL. Verify [content].search_url_template uses http:// or https:// with {query}.",
+            );
+        } else {
+            terminalPane?.focus();
+        }
+    });
+
+    dom.contextMenu?.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            const items = [dom.ctxCopyBtn, dom.ctxSearchBtn].filter(Boolean);
+            const idx = items.indexOf(document.activeElement);
+            const nextIdx =
+                e.key === "ArrowDown"
+                    ? (idx + 1) % items.length
+                    : (idx - 1 + items.length) % items.length;
+            items[nextIdx]?.focus();
+        } else if (e.key === "Escape") {
+            e.preventDefault();
+            closeContextMenu();
+            terminalPane?.focus();
+        }
+    });
+
+    dom.workspaceForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const name = dom.workspaceNameInput.value;
+        const iconId = state.modalSelectedIconId;
+        closeWorkspaceModal();
+        createWorkspace(name, iconId);
+    });
+
+    dom.workspaceCancelBtn.addEventListener("click", () => {
+        closeWorkspaceModal();
+    });
+
+    dom.workspaceModal.addEventListener("click", (e) => {
+        if (e.target === dom.workspaceModal) {
+            closeWorkspaceModal();
+        }
+    });
+
+    dom.wsRenameForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const wsId = state.renameModalWsId;
+        const nextName = dom.wsRenameInput.value;
+        closeWorkspaceRenameModal();
+        if (wsId) {
+            commitWorkspaceRename(wsId, nextName);
+        }
+    });
+
+    dom.wsRenameCancelBtn.addEventListener("click", () => {
+        closeWorkspaceRenameModal();
+    });
+
+    dom.wsRenameModal.addEventListener("click", (e) => {
+        if (e.target === dom.wsRenameModal) {
+            closeWorkspaceRenameModal();
+        }
+    });
+
+    dom.confirmDeleteCancelBtn.addEventListener("click", () => {
+        closeConfirmDeleteModal();
+    });
+
+    dom.confirmDeleteConfirmBtn.addEventListener("click", () => {
+        confirmWorkspaceDelete();
+    });
+
+    dom.noticeOkBtn.addEventListener("click", () => {
+        closeNoticeModal();
+    });
+
+    dom.noticeModal.addEventListener("click", (e) => {
+        if (e.target === dom.noticeModal) {
+            closeNoticeModal();
+        }
+    });
+
+    dom.settingsCloseBtn?.addEventListener("click", () => {
+        closeSettingsModal();
+    });
+
+    dom.settingsDoneBtn?.addEventListener("click", () => {
+        closeSettingsModal();
+    });
+
+    dom.settingsModal?.addEventListener("click", (e) => {
+        if (e.target === dom.settingsModal) {
+            closeSettingsModal();
+        }
+    });
+
+    dom.settingsFontDecBtn?.addEventListener("click", () => {
+        if (!terminalPane) return;
+        terminalPane.setFontSize(terminalPane.getFontSize() - 1);
+        renderSettingsModalContent();
+    });
+
+    dom.settingsFontIncBtn?.addEventListener("click", () => {
+        if (!terminalPane) return;
+        terminalPane.setFontSize(terminalPane.getFontSize() + 1);
+        renderSettingsModalContent();
+    });
+
+    dom.settingsFontResetBtn?.addEventListener("click", () => {
+        if (!terminalPane) return;
+        terminalPane.setFontSize(DEFAULT_WEB_FONT_SIZE);
+        renderSettingsModalContent();
+    });
+
+    dom.settingsFitBtn?.addEventListener("click", () => {
+        terminalPane?.fitNow();
+        closeSettingsModal();
+    });
+
+    dom.pasteForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const text = dom.pasteTextarea.value;
+        closePasteModal();
+        if (text) {
+            terminalPane?.paste(text);
+        }
+    });
+
+    dom.pasteCancelBtn.addEventListener("click", () => {
+        closePasteModal();
+    });
+
+    dom.pasteModal.addEventListener("click", (e) => {
+        if (e.target === dom.pasteModal) {
+            closePasteModal();
+        }
+    });
+
+    document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+            if (state.contextMenu) {
+                closeContextMenu();
+                terminalPane?.focus();
+            } else if (!dom.noticeModal.hidden) {
+                closeNoticeModal();
+            } else if (!dom.confirmDeleteModal.hidden) {
+                closeConfirmDeleteModal();
+            } else if (!dom.wsRenameModal.hidden) {
+                closeWorkspaceRenameModal();
+            } else if (!dom.settingsModal.hidden) {
+                closeSettingsModal();
+            } else if (!dom.workspaceModal.hidden) {
+                closeWorkspaceModal();
+            } else if (!dom.pasteModal.hidden) {
+                closePasteModal();
+            } else if (state.popoverOpen) {
+                closeWorkspacePopover({ restoreFocus: true });
+            }
+        }
+    });
+
+    if (darkMediaQuery) {
+        const onSchemeChange = () => {
+            const dark = isDarkPreferred();
+            syncThemeColorMeta();
+            terminalPane?.setDarkMode(dark);
+            if (wsClient?.isConnected()) {
+                wsClient.setAppearance(dark);
+            }
+        };
+        darkMediaQuery.addEventListener?.("change", onSchemeChange);
+    }
+
+    globalThis.addEventListener("resize", () => {
+        syncViewportHeight();
+        closeContextMenu();
+        if (state.popoverOpen) {
+            positionWorkspacePopover();
+        }
+    });
+    globalThis.visualViewport?.addEventListener("resize", syncViewportHeight);
+    globalThis.addEventListener("online", () => {
+        if (state.sessionActive && wsClient && !wsClient.isConnected()) {
+            wsClient.reconnectNow();
+        }
+    });
+
+    // Boot: preload inline SVG sprites (workspace + UI icons) and probe auth via GET /_remote/status
+    async function boot() {
+        syncThemeColorMeta();
+        syncViewportHeight();
+        updateWsStatusDot("disconnected");
+        renderStaticUiIcons();
+        renderWorkspaceButton();
+
+        ensureIconSpriteLoaded()
+            .then(() => {
+                renderWorkspaceButton();
+                if (state.popoverOpen) {
+                    renderWorkspacePopover();
+                }
+            })
+            .catch(() => {});
+
+        ensureUiIconSpriteLoaded()
+            .then(() => {
+                renderStaticUiIcons();
+                renderAllChrome();
+            })
+            .catch(() => {});
+
+        try {
+            const res = await fetchRemoteStatus();
+            if (res.authenticated) {
+                startSession();
+            } else {
+                showLoginView("");
+            }
+        } catch (err) {
+            showLoginView(err?.message || "Unable to reach host server.");
+        }
+    }
+
+    boot();
 }
 
-boot();
+if (
+    typeof document !== "undefined" &&
+    typeof document.getElementById === "function" &&
+    document.getElementById("app-view")
+) {
+    initApp();
+}

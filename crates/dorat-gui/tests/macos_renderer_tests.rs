@@ -6,17 +6,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use dorat_client::{
-    ChromeLayout, ChromeViewState, IconInstance, PlatformChrome, SceneFrame, build_scene,
+    ChromeLayout, ChromeViewState, GlyphRequest, IconAtlasKind, IconInstance, OverlayLayer,
+    PlatformChrome, QuadInstance, RectF, SceneFrame, build_scene,
 };
 use dorat_core::Rgb;
 use dorat_core::grid::ViewportTransform;
-use dorat_core::icons::workspace_icon_index;
+use dorat_core::icons::{UiIconId, workspace_icon_index};
 use dorat_core::theme::{derive_chrome_palette, resolve_theme_spec};
 use dorat_core::workspace::{TabExitState, TabMeta, Workspace};
-use dorat_gui::macos::font::{CoreTextFontAtlas, INITIAL_ATLAS_SIZE};
+use dorat_gui::macos::font::{CoreTextFontAtlas, INITIAL_ATLAS_SIZE, enumerate_monospace_fonts};
 use dorat_gui::macos::metal::{MAX_SURFACE_SLOTS, MetalRenderer};
 use dorat_gui::macos::window::{compute_window_drag_origin, macos_keycode_to_ghostty_key};
 use dorat_vt::{RenderState, Terminal, TerminalConfig};
+use smallvec::smallvec;
 
 fn pixel_bgra(buf: &[u8], bpr: usize, x: u32, y: u32) -> [u8; 4] {
     let off = (y as usize) * bpr + (x as usize) * 4;
@@ -147,6 +149,8 @@ fn test_coretext_atlas_and_metal_iosurface_offscreen_render() {
             cwd: None,
             attention: false,
             exit_state: TabExitState::Running,
+            cols: 80,
+            rows: 25,
         }],
         active_tab_id: Some("tab-1".to_string()),
         ..ChromeViewState::default()
@@ -483,6 +487,7 @@ fn test_metal_renders_workspace_icons_from_atlas() {
                 h: 32.0,
                 icon_index: icon_terminal,
                 alpha: 1.0,
+                atlas: IconAtlasKind::Workspace,
             },
             IconInstance {
                 x: 100.0,
@@ -491,8 +496,11 @@ fn test_metal_renders_workspace_icons_from_atlas() {
                 h: 32.0,
                 icon_index: icon_rocket,
                 alpha: 1.0,
+                atlas: IconAtlasKind::Workspace,
             },
         ],
+        overlay_layers: Vec::new(),
+        ime_cursor_rect: None,
         terminal_viewport_transform: ViewportTransform::unscaled(80, 25, 8.0, 16.0),
         chrome,
     };
@@ -562,4 +570,315 @@ fn test_metal_renders_workspace_icons_from_atlas() {
             );
         }
     }
+}
+
+/// Verifies Metal hardware scissor clipping on `SceneFrame.overlay_layers`:
+/// 1. Pixels (both quads and glyphs) outside `clip_rect` are strictly discarded.
+/// 2. Zero-area (`w == 0`) and completely out-of-bounds `clip_rect` layers are skipped cleanly
+///    with zero Metal validation/GPU errors.
+/// 3. Full-surface scissor is restored after each clipped layer so subsequent unclipped layers
+///    render outside the previous clip rect.
+#[test]
+fn test_metal_overlay_layer_scissor_clipping_and_zero_area_skip() {
+    let scale = 2.0_f32;
+    let mut renderer =
+        MetalRenderer::new("Menlo", 14.0, scale).expect("MetalRenderer::new should succeed headless");
+
+    let win_w = 240.0_f32;
+    let win_h = 160.0_f32;
+    let chrome = ChromeLayout::compute(
+        PlatformChrome::MacOs,
+        win_w,
+        win_h,
+        &ChromeViewState::default(),
+    );
+
+    let scene = SceneFrame {
+        win_w,
+        win_h,
+        clear_color: [0.0, 0.0, 0.0, 1.0],
+        bg_quads: Vec::new(),
+        glyphs: Vec::new(),
+        overlay_quads: Vec::new(),
+        overlay_glyphs: Vec::new(),
+        overlay_icons: Vec::new(),
+        overlay_layers: vec![
+            // Layer 0: Clipped to [40..120, 30..90]pt with full-window red quad + inside/outside glyphs.
+            OverlayLayer {
+                clip_rect: Some(RectF::new(40.0, 30.0, 80.0, 60.0)),
+                quads: vec![QuadInstance {
+                    x: 0.0,
+                    y: 0.0,
+                    w: win_w,
+                    h: win_h,
+                    color: [1.0, 0.0, 0.0, 1.0],
+                    radius: 0.0,
+                }],
+                glyphs: vec![
+                    GlyphRequest {
+                        x: 50.0,
+                        y: 40.0,
+                        grapheme: smallvec!['W'],
+                        cell_span: 1,
+                        color: [1.0, 1.0, 1.0, 1.0],
+                        bold: false,
+                        italic: false,
+                        scale: 1.0,
+                    },
+                    GlyphRequest {
+                        x: 150.0,
+                        y: 40.0,
+                        grapheme: smallvec!['W'],
+                        cell_span: 1,
+                        color: [1.0, 1.0, 1.0, 1.0],
+                        bold: false,
+                        italic: false,
+                        scale: 1.0,
+                    },
+                ],
+                icons: Vec::new(),
+            },
+            // Layer 1: Zero-area clip rect must be skipped cleanly (never draw green or error).
+            OverlayLayer {
+                clip_rect: Some(RectF::new(10.0, 10.0, 0.0, 50.0)),
+                quads: vec![QuadInstance {
+                    x: 0.0,
+                    y: 0.0,
+                    w: win_w,
+                    h: win_h,
+                    color: [0.0, 1.0, 0.0, 1.0],
+                    radius: 0.0,
+                }],
+                glyphs: Vec::new(),
+                icons: Vec::new(),
+            },
+            // Layer 2: Out-of-bounds clip rect clamps to zero area and must skip cleanly.
+            OverlayLayer {
+                clip_rect: Some(RectF::new(500.0, 500.0, 40.0, 40.0)),
+                quads: vec![QuadInstance {
+                    x: 0.0,
+                    y: 0.0,
+                    w: win_w,
+                    h: win_h,
+                    color: [0.0, 1.0, 0.0, 1.0],
+                    radius: 0.0,
+                }],
+                glyphs: Vec::new(),
+                icons: Vec::new(),
+            },
+            // Layer 3: Unclipped layer after clipped layer verifies full-surface scissor restoration.
+            OverlayLayer {
+                clip_rect: None,
+                quads: vec![QuadInstance {
+                    x: 180.0,
+                    y: 110.0,
+                    w: 30.0,
+                    h: 30.0,
+                    color: [0.0, 0.0, 1.0, 1.0],
+                    radius: 0.0,
+                }],
+                glyphs: Vec::new(),
+                icons: Vec::new(),
+            },
+        ],
+        ime_cursor_rect: None,
+        terminal_viewport_transform: ViewportTransform::unscaled(80, 25, 8.0, 16.0),
+        chrome,
+    };
+
+    let frame = renderer
+        .render_offscreen(&scene)
+        .expect("render_offscreen with scissored overlay layers should succeed")
+        .expect("IOSurface slot should be available");
+    assert!(
+        frame.wait_completed(Duration::from_secs(5)),
+        "GPU completion semaphore must signal for scissored overlay layer render"
+    );
+    assert!(
+        !renderer.take_gpu_error_repaint(),
+        "Metal command buffer must complete cleanly without scissor validation error"
+    );
+
+    let (w_px, h_px, bpr, pixels) = frame
+        .read_pixels_bgra()
+        .expect("IOSurface readback should succeed");
+    assert_eq!(w_px, (win_w * scale).round() as u32);
+    assert_eq!(h_px, (win_h * scale).round() as u32);
+
+    // Inside Layer 0 clip rect (90pt, 70pt) -> pure red (away from glyph at 50,40).
+    let inside_red = pixel_bgra(&pixels, bpr, (90.0 * scale) as u32, (70.0 * scale) as u32);
+    assert!(
+        rgb_close(inside_red, Rgb::new(255, 0, 0), 2) && inside_red[3] >= 250,
+        "expected red inside Layer 0 clip_rect, got {inside_red:?}"
+    );
+
+    // Outside Layer 0 clip rect on all 4 sides (including where clipped glyph 'W' sits at 150,40) -> black.
+    for (pt_x, pt_y) in [
+        (10.0_f32, 50.0_f32),
+        (80.0, 10.0),
+        (154.0, 48.0),
+        (80.0, 120.0),
+    ] {
+        let px = pixel_bgra(&pixels, bpr, (pt_x * scale) as u32, (pt_y * scale) as u32);
+        assert!(
+            rgb_close(px, Rgb::new(0, 0, 0), 2),
+            "expected clipped-out region at ({pt_x}pt, {pt_y}pt) to stay black, got {px:?}"
+        );
+    }
+
+    // Inside Layer 0 glyph area (50..65pt, 40..60pt): white glyph 'W' must produce bright G/B pixels.
+    let mut glyph_pixels = 0usize;
+    for y in ((40.0 * scale) as u32)..((60.0 * scale) as u32) {
+        for x in ((50.0 * scale) as u32)..((65.0 * scale) as u32) {
+            let px = pixel_bgra(&pixels, bpr, x, y);
+            if px[0] > 40 && px[1] > 40 {
+                glyph_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        glyph_pixels > 10,
+        "expected visible white overlay_layer glyph pixels inside clip_rect, found only {glyph_pixels}"
+    );
+
+    // Inside Layer 3 unclipped blue quad (195pt, 125pt) -> pure blue (proves scissor restored).
+    let restored_blue = pixel_bgra(&pixels, bpr, (195.0 * scale) as u32, (125.0 * scale) as u32);
+    assert!(
+        rgb_close(restored_blue, Rgb::new(0, 0, 255), 2) && restored_blue[3] >= 250,
+        "expected blue in unclipped Layer 3 after scissor restore, got {restored_blue:?}"
+    );
+}
+
+/// Verifies the embedded 256x256 16-icon UI control atlas (`IconAtlasKind::Ui`) uploads cleanly
+/// to Metal and renders distinct non-background pixels for `UiIconId::Settings` (in base
+/// `overlay_icons`) and `UiIconId::Trash` (in `overlay_layers`).
+#[test]
+fn test_metal_renders_ui_icons_from_atlas() {
+    let scale = 2.0_f32;
+    let mut renderer =
+        MetalRenderer::new("Menlo", 14.0, scale).expect("MetalRenderer::new should succeed headless");
+
+    let win_w = 200.0_f32;
+    let win_h = 80.0_f32;
+    let chrome = ChromeLayout::compute(
+        PlatformChrome::MacOs,
+        win_w,
+        win_h,
+        &ChromeViewState::default(),
+    );
+
+    let scene = SceneFrame {
+        win_w,
+        win_h,
+        clear_color: [0.0, 0.0, 0.0, 1.0],
+        bg_quads: Vec::new(),
+        glyphs: Vec::new(),
+        overlay_quads: Vec::new(),
+        overlay_glyphs: Vec::new(),
+        overlay_icons: vec![IconInstance {
+            x: 20.0,
+            y: 20.0,
+            w: 32.0,
+            h: 32.0,
+            icon_index: UiIconId::Settings.index(),
+            alpha: 1.0,
+            atlas: IconAtlasKind::Ui,
+        }],
+        overlay_layers: vec![OverlayLayer {
+            clip_rect: None,
+            quads: Vec::new(),
+            glyphs: Vec::new(),
+            icons: vec![IconInstance {
+                x: 100.0,
+                y: 20.0,
+                w: 32.0,
+                h: 32.0,
+                icon_index: UiIconId::Trash.index(),
+                alpha: 1.0,
+                atlas: IconAtlasKind::Ui,
+            }],
+        }],
+        ime_cursor_rect: None,
+        terminal_viewport_transform: ViewportTransform::unscaled(80, 25, 8.0, 16.0),
+        chrome,
+    };
+
+    let frame = renderer
+        .render_offscreen(&scene)
+        .expect("render_offscreen with UI icons should succeed")
+        .expect("IOSurface slot should be available");
+    assert!(
+        frame.wait_completed(Duration::from_secs(5)),
+        "GPU completion semaphore must signal for UI icon atlas render"
+    );
+    assert!(
+        !renderer.take_gpu_error_repaint(),
+        "Metal command buffer must complete cleanly for UI icon atlas render"
+    );
+
+    let (_w_px, _h_px, bpr, pixels) = frame
+        .read_pixels_bgra()
+        .expect("IOSurface readback should succeed");
+
+    let patch_dim = (32.0 * scale) as u32;
+    let settings_x0 = (20.0 * scale) as u32;
+    let trash_x0 = (100.0 * scale) as u32;
+    let icon_y0 = (20.0 * scale) as u32;
+
+    let mut non_bg_settings = 0usize;
+    let mut non_bg_trash = 0usize;
+    let mut diff_pixels = 0usize;
+    for dy in 0..patch_dim {
+        for dx in 0..patch_dim {
+            let ps = pixel_bgra(&pixels, bpr, settings_x0 + dx, icon_y0 + dy);
+            let pt = pixel_bgra(&pixels, bpr, trash_x0 + dx, icon_y0 + dy);
+            if ps[0] > 10 || ps[1] > 10 || ps[2] > 10 {
+                non_bg_settings += 1;
+            }
+            if pt[0] > 10 || pt[1] > 10 || pt[2] > 10 {
+                non_bg_trash += 1;
+            }
+            if ps[0].abs_diff(pt[0]) > 8
+                || ps[1].abs_diff(pt[1]) > 8
+                || ps[2].abs_diff(pt[2]) > 8
+            {
+                diff_pixels += 1;
+            }
+        }
+    }
+
+    assert!(
+        non_bg_settings > 150,
+        "UiIconId::Settings should render non-background pixels, found only {non_bg_settings}"
+    );
+    assert!(
+        non_bg_trash > 150,
+        "UiIconId::Trash should render non-background pixels, found only {non_bg_trash}"
+    );
+    assert!(
+        diff_pixels > 150,
+        "UiIconId::Settings and UiIconId::Trash must produce distinct rendered pixels (diff={diff_pixels})"
+    );
+}
+
+/// Verifies CoreText monospace font enumeration works headless, returns deduplicated sorted
+/// family names, excludes hidden `.`-prefixed system fonts, and always includes `"Menlo"`.
+#[test]
+fn test_coretext_enumerate_monospace_fonts() {
+    let fonts = enumerate_monospace_fonts();
+    assert!(!fonts.is_empty(), "enumerate_monospace_fonts must not be empty");
+    assert!(
+        fonts.iter().any(|f| f == "Menlo"),
+        "enumerate_monospace_fonts must include Menlo (got {fonts:?})"
+    );
+    assert!(
+        fonts
+            .iter()
+            .all(|f| !f.trim().is_empty() && !f.starts_with('.')),
+        "enumerate_monospace_fonts must exclude empty and hidden '.'-prefixed fonts"
+    );
+    assert!(
+        fonts.windows(2).all(|w| w[0] < w[1]),
+        "enumerate_monospace_fonts must be strictly sorted and deduplicated"
+    );
 }

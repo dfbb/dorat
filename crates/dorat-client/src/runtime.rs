@@ -9,11 +9,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use dorat_core::config::{
-    Config, ConfigPatch, ConfigWriteError, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MAX_OPACITY,
-    MIN_FONT_SIZE, MIN_OPACITY, load_config_lenient, update_config_in_place,
+    Config, ConfigPatch, ConfigWriteError, DEFAULT_FONT_SIZE, MAX_FONT_SIZE,
+    MAX_HISTORY_SCREEN_MAX_LINES, MAX_HISTORY_SHELL_MAX_ENTRIES, MAX_OPACITY,
+    MAX_SCROLLBACK_MAX_BYTES, MIN_FONT_SIZE, MIN_OPACITY, load_config_lenient,
+    update_config_in_place_batch,
 };
 use dorat_core::grid::compute_desktop_target_grid;
 use dorat_core::icons::DEFAULT_WORKSPACE_ICON_ID;
+use dorat_core::keybindings::{KeyActionId, KeyBinding, KeyCode, KeyMods, KeybindingsConfig};
 use dorat_core::protocol::{ClientControl, ClientKind, ProtocolError, WireFrame};
 use dorat_core::security::MIN_REMOTE_PASSWORD_LEN;
 use dorat_core::workspace::{TabId, WorkspaceId};
@@ -23,8 +26,11 @@ use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 
 use crate::chrome::{HitTarget, PlatformChrome, PopoverAction, PopoverKind};
+use crate::content_processor::build_search_url;
+use crate::modals::{ActiveModal, ContextMenuAction, ModalAction, compose_theme_spec};
 use crate::render_scene::SceneFrame;
-use crate::session_view::{ClientViewError, WindowSessionView};
+use crate::session_view::{ClientViewError, ViewEffects, WindowSessionView};
+use crate::text_field::TextFieldKeyResult;
 use crate::transport::{ClientTransport, Endpoint, ReconnectPolicy, TransportError};
 
 const WORKSPACE_COLOR_CYCLE: &[&str] = &[
@@ -33,6 +39,7 @@ const WORKSPACE_COLOR_CYCLE: &[&str] = &[
 const CONFIG_RELOAD_DEBOUNCE: Duration = Duration::from_millis(200);
 const MAX_DIRECT_THEME_FILE_WATCHES: usize = 64;
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientAction {
     Redraw,
@@ -41,14 +48,15 @@ pub enum ClientAction {
     Notify { title: String, body: String },
     Bell,
     OpenConfigFile(PathBuf),
-    PromptRenameWorkspace {
-        workspace_id: String,
-        current_name: String,
-    },
     CloseWindow,
     QuitGuiOnly,
     QuitAllDone,
     ConfigChanged(Config),
+    OpenExternalUrl(String),
+    RequestFontList,
+    SetFontPreview(Option<String>),
+    SetCursorHand(bool),
+    MinimizeWindow,
 }
 
 #[derive(Debug, Error)]
@@ -368,7 +376,7 @@ impl ClientRuntime {
         std::mem::take(&mut *actions)
     }
 
-    /// Handles a clicked chrome or popover `HitTarget`.
+    /// Handles a clicked chrome, popover, modal, context-menu, or inline-rename `HitTarget`.
     pub fn handle_hit_target(
         &self,
         target: HitTarget,
@@ -383,8 +391,68 @@ impl ClientRuntime {
             let before_gen = view.dirty_gen();
             view.set_viewport_metrics(view_px, cell_px);
 
+            // Clicking anywhere outside an active inline tab rename field cancels editing cleanly.
+            if !matches!(target, HitTarget::InlineTabRenameField(_))
+                && view.inline_tab_rename.is_some()
+            {
+                view.inline_tab_rename = None;
+                view.mark_dirty();
+            }
+
             match target {
+                HitTarget::InlineTabRenameField(_) => {}
+                HitTarget::ContextMenuBackdrop => {
+                    if view.context_menu.take().is_some() {
+                        view.mark_dirty();
+                    }
+                }
+                HitTarget::ContextMenuItem(action) => {
+                    if let Some(menu) = view.context_menu.take() {
+                        match action {
+                            ContextMenuAction::Copy => {
+                                if !menu.selected_text.is_empty() {
+                                    new_actions.push(ClientAction::CopyClipboard(menu.selected_text));
+                                }
+                            }
+                            ContextMenuAction::Search => {
+                                if let Some(url) = build_search_url(
+                                    &view.local_config.content.search_url_template,
+                                    &menu.selected_text,
+                                ) {
+                                    new_actions.push(ClientAction::OpenExternalUrl(url));
+                                } else {
+                                    let mut eff = ViewEffects::default();
+                                    view.replace_active_modal(
+                                        ActiveModal::Notice {
+                                            title: "Invalid Search URL Template".to_string(),
+                                            message: "Check content.search_url_template in Settings (must be http(s):// containing {query}).".to_string(),
+                                        },
+                                        &mut eff,
+                                    );
+                                    new_actions.extend(eff.actions);
+                                }
+                            }
+                        }
+                        view.mark_dirty();
+                    }
+                }
+                HitTarget::ModalBackdrop => {
+                    self.dismiss_modal_if_allowed(view, false, &mut new_actions);
+                }
+                HitTarget::ModalSurface => {}
+                HitTarget::ModalItem(modal_action) => {
+                    self.apply_modal_action(
+                        view,
+                        modal_action,
+                        view_px,
+                        cell_px,
+                        &mut outbound,
+                        &mut new_actions,
+                        &mut trigger_shutdown,
+                    );
+                }
                 HitTarget::WorkspaceButton => {
+                    view.context_menu = None;
                     view.active_popover = if view.active_popover == PopoverKind::Workspace {
                         PopoverKind::None
                     } else {
@@ -396,21 +464,21 @@ impl ClientRuntime {
                     view.mark_dirty();
                 }
                 HitTarget::SettingsButton => {
-                    view.active_popover = if view.active_popover == PopoverKind::Settings {
-                        PopoverKind::None
+                    view.context_menu = None;
+                    if matches!(view.active_modal, ActiveModal::Settings { .. }) {
+                        let mut eff = ViewEffects::default();
+                        view.replace_active_modal(ActiveModal::None, &mut eff);
+                        new_actions.extend(eff.actions);
                     } else {
                         if let Ok(f) = WireFrame::client_control(&ClientControl::QueryServerStatus) {
                             outbound.push(f);
                         }
-                        PopoverKind::Settings
-                    };
-                    view.pending_delete_workspace = None;
-                    view.icon_picker_workspace = None;
-                    view.pending_stop_server_confirm = false;
-                    view.mark_dirty();
+                        new_actions.extend(view.open_settings().actions);
+                    }
                 }
                 HitTarget::Tab(tab_id) => {
                     view.active_popover = PopoverKind::None;
+                    view.context_menu = None;
                     view.pending_delete_workspace = None;
                     view.icon_picker_workspace = None;
                     view.pending_stop_server_confirm = false;
@@ -418,6 +486,7 @@ impl ClientRuntime {
                 }
                 HitTarget::TabClose(tab_id) => {
                     view.active_popover = PopoverKind::None;
+                    view.context_menu = None;
                     view.icon_picker_workspace = None;
                     if let Ok(f) = WireFrame::client_control(&ClientControl::CloseTab { tab_id }) {
                         outbound.push(f);
@@ -426,6 +495,7 @@ impl ClientRuntime {
                 }
                 HitTarget::NewTabButton | HitTarget::EmptyStateNewTab => {
                     view.active_popover = PopoverKind::None;
+                    view.context_menu = None;
                     view.icon_picker_workspace = None;
                     enqueue_create_tab(view, view_px, cell_px, &mut outbound);
                     view.mark_dirty();
@@ -464,6 +534,9 @@ impl ClientRuntime {
                         view.pending_stop_server_confirm = false;
                         view.mark_dirty();
                     }
+                    if view.context_menu.take().is_some() {
+                        view.mark_dirty();
+                    }
                 }
             }
             view.dirty_gen() != before_gen
@@ -482,6 +555,528 @@ impl ClientRuntime {
         }
         if dirtied || had_actions || trigger_shutdown {
             self.shared.wake();
+        }
+    }
+
+    fn dismiss_modal_if_allowed(
+        &self,
+        view: &mut WindowSessionView,
+        allow_dangerous_cancel: bool,
+        actions: &mut Vec<ClientAction>,
+    ) {
+        match &view.active_modal {
+            ActiveModal::None => return,
+            ActiveModal::ConfirmDeleteWorkspace { .. } | ActiveModal::ConfirmQuitStopServer
+                if !allow_dangerous_cancel =>
+            {
+                return;
+            }
+            _ => {}
+        }
+        let mut eff = ViewEffects::default();
+        view.replace_active_modal(ActiveModal::None, &mut eff);
+        actions.extend(eff.actions);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_modal_action(
+        &self,
+        view: &mut WindowSessionView,
+        action: ModalAction,
+        view_px: (f32, f32),
+        cell_px: (f32, f32),
+        outbound: &mut Vec<WireFrame>,
+        actions: &mut Vec<ClientAction>,
+        trigger_shutdown: &mut bool,
+    ) {
+        match action {
+            ModalAction::Close | ModalAction::DismissNotice => {
+                self.dismiss_modal_if_allowed(view, true, actions);
+            }
+            ModalAction::SelectSettingsCategory(cat) => {
+                if let ActiveModal::Settings {
+                    category,
+                    scroll_y,
+                    recording_action,
+                    pending_conflict,
+                    fields,
+                    confirm_clear_history,
+                    confirm_stop_server,
+                    ..
+                } = &mut view.active_modal
+                {
+                    *category = cat;
+                    *scroll_y = 0.0;
+                    *recording_action = None;
+                    *pending_conflict = None;
+                    fields.focused = None;
+                    *confirm_clear_history = false;
+                    *confirm_stop_server = false;
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::OpenThemeBrowser => {
+                actions.extend(view.open_theme_browser().actions);
+            }
+            ModalAction::OpenFontBrowser => {
+                actions.extend(view.open_font_browser().actions);
+                actions.push(ClientAction::RequestFontList);
+            }
+            ModalAction::FontSizeDecrease => {
+                let next = (view.local_config.font_size - 1.0).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+                self.persist_and_apply_config_patch(view, ConfigPatch::FontSize(next), actions);
+            }
+            ModalAction::FontSizeIncrease => {
+                let next = (view.local_config.font_size + 1.0).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+                self.persist_and_apply_config_patch(view, ConfigPatch::FontSize(next), actions);
+            }
+            ModalAction::FontSizeReset => {
+                self.persist_and_apply_config_patch(
+                    view,
+                    ConfigPatch::FontSize(DEFAULT_FONT_SIZE),
+                    actions,
+                );
+            }
+            ModalAction::OpacityDecrease => {
+                let raw = (view.local_config.opacity - 0.05).clamp(MIN_OPACITY, MAX_OPACITY);
+                let next = (raw * 20.0).round() / 20.0;
+                self.persist_and_apply_config_patch(view, ConfigPatch::Opacity(next), actions);
+            }
+            ModalAction::OpacityIncrease => {
+                let raw = (view.local_config.opacity + 0.05).clamp(MIN_OPACITY, MAX_OPACITY);
+                let next = (raw * 20.0).round() / 20.0;
+                self.persist_and_apply_config_patch(view, ConfigPatch::Opacity(next), actions);
+            }
+            ModalAction::FocusSettingsField(id) => {
+                if let ActiveModal::Settings {
+                    fields,
+                    recording_action,
+                    ..
+                } = &mut view.active_modal
+                {
+                    *recording_action = None;
+                    fields.focused = Some(id);
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::TogglePasswordReveal => {
+                if let ActiveModal::Settings { fields, .. } = &mut view.active_modal {
+                    fields.remote_password.toggle_reveal();
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::ToggleHistoryEnabled => {
+                let next = !view.local_config.history.enabled;
+                self.persist_and_apply_config_patch(view, ConfigPatch::HistoryEnabled(next), actions);
+            }
+            ModalAction::RequestClearHistoryCache => {
+                if !view.is_remote
+                    && let ActiveModal::Settings {
+                        confirm_clear_history,
+                        ..
+                    } = &mut view.active_modal
+                {
+                    *confirm_clear_history = true;
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::ConfirmClearHistoryCache => {
+                if !view.is_remote {
+                    if let ActiveModal::Settings {
+                        confirm_clear_history,
+                        save_feedback,
+                        ..
+                    } = &mut view.active_modal
+                    {
+                        *confirm_clear_history = false;
+                        *save_feedback = Some("History cache clear requested".to_string());
+                    }
+                    if let Ok(f) = WireFrame::client_control(&ClientControl::ClearHistoryCache) {
+                        outbound.push(f);
+                    }
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::CancelClearHistoryCache => {
+                if let ActiveModal::Settings {
+                    confirm_clear_history,
+                    ..
+                } = &mut view.active_modal
+                {
+                    *confirm_clear_history = false;
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::StartRecordKeybinding(act) => {
+                if let ActiveModal::Settings {
+                    recording_action,
+                    pending_conflict,
+                    fields,
+                    ..
+                } = &mut view.active_modal
+                {
+                    *recording_action = Some(act);
+                    *pending_conflict = None;
+                    fields.focused = None;
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::CancelRecordKeybinding => {
+                if let ActiveModal::Settings {
+                    recording_action, ..
+                } = &mut view.active_modal
+                {
+                    *recording_action = None;
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::ResetKeybinding(act) => {
+                let def = KeybindingsConfig::default_binding_for(act, view.is_macos);
+                if let ActiveModal::Settings {
+                    recording_action,
+                    pending_conflict,
+                    ..
+                } = &mut view.active_modal
+                {
+                    *recording_action = None;
+                    *pending_conflict = None;
+                }
+                self.persist_and_apply_config_patch(view, ConfigPatch::Keybinding(act, def), actions);
+            }
+            ModalAction::ResetAllKeybindings => {
+                if let ActiveModal::Settings {
+                    recording_action,
+                    pending_conflict,
+                    ..
+                } = &mut view.active_modal
+                {
+                    *recording_action = None;
+                    *pending_conflict = None;
+                }
+                self.persist_and_apply_config_patch(view, ConfigPatch::ResetAllKeybindings, actions);
+            }
+            ModalAction::ConfirmConflictReplace => {
+                let conflict = if let ActiveModal::Settings {
+                    pending_conflict, ..
+                } = &mut view.active_modal
+                {
+                    pending_conflict.take()
+                } else {
+                    None
+                };
+                if let Some((target_act, conflict_act, binding)) = conflict {
+                    self.persist_and_apply_config_patches(
+                        view,
+                        &[
+                            ConfigPatch::Keybinding(conflict_act, None),
+                            ConfigPatch::Keybinding(target_act, Some(binding)),
+                        ],
+                        actions,
+                    );
+                }
+            }
+            ModalAction::CancelConflict => {
+                if let ActiveModal::Settings {
+                    pending_conflict, ..
+                } = &mut view.active_modal
+                {
+                    *pending_conflict = None;
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::ToggleRemoteEnabled => {
+                if !view.is_remote {
+                    let pending_pw = if let ActiveModal::Settings { fields, .. } = &view.active_modal
+                    {
+                        fields.remote_password.text.clone()
+                    } else {
+                        view.local_config.remote.password.clone()
+                    };
+                    if pending_pw.chars().count() >= MIN_REMOTE_PASSWORD_LEN {
+                        let next = !view.local_config.remote.enabled;
+                        let mut patches = Vec::new();
+                        if pending_pw != view.local_config.remote.password {
+                            patches.push(ConfigPatch::RemotePassword(pending_pw));
+                        }
+                        patches.push(ConfigPatch::RemoteEnabled(next));
+                        self.persist_and_apply_config_patches(view, &patches, actions);
+                    }
+                }
+            }
+            ModalAction::ToggleRemoteAllowInsecureHttp => {
+                if !view.is_remote {
+                    let next = !view.local_config.remote.allow_insecure_http;
+                    self.persist_and_apply_config_patch(
+                        view,
+                        ConfigPatch::RemoteAllowInsecureHttp(next),
+                        actions,
+                    );
+                }
+            }
+            ModalAction::SetRemoteTrustedProxyPreset(preset) => {
+                if !view.is_remote {
+                    if let ActiveModal::Settings { fields, .. } = &mut view.active_modal {
+                        fields.remote_trusted_proxy.set_text(&preset);
+                    }
+                    self.persist_and_apply_config_patch(
+                        view,
+                        ConfigPatch::RemoteTrustedProxy(preset),
+                        actions,
+                    );
+                }
+            }
+            ModalAction::FitRemotePty => {
+                let mut eff = ViewEffects::default();
+                view.replace_active_modal(ActiveModal::None, &mut eff);
+                actions.extend(eff.actions);
+                outbound.extend(view.manual_fit(view_px, cell_px));
+            }
+            ModalAction::OpenConfigFile => {
+                actions.push(ClientAction::OpenConfigFile(self.config_path.clone()));
+            }
+            ModalAction::RequestStopServer => {
+                if !view.is_remote
+                    && let ActiveModal::Settings {
+                        confirm_stop_server,
+                        ..
+                    } = &mut view.active_modal
+                {
+                    *confirm_stop_server = true;
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::ConfirmStopServer => {
+                if !view.is_remote {
+                    let mut eff = ViewEffects::default();
+                    view.replace_active_modal(ActiveModal::None, &mut eff);
+                    actions.extend(eff.actions);
+                    *trigger_shutdown = true;
+                }
+            }
+            ModalAction::CancelStopServer => {
+                if let ActiveModal::Settings {
+                    confirm_stop_server,
+                    ..
+                } = &mut view.active_modal
+                {
+                    *confirm_stop_server = false;
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::SetSearchTemplatePreset(tpl) => {
+                if let ActiveModal::Settings { fields, .. } = &mut view.active_modal {
+                    fields.content_search_url_template.set_text(&tpl);
+                }
+                self.persist_and_apply_config_patch(view, ConfigPatch::SearchUrlTemplate(tpl), actions);
+            }
+            ModalAction::SetUrlClickMode(mode) => {
+                self.persist_and_apply_config_patch(view, ConfigPatch::UrlClickMode(mode), actions);
+            }
+            ModalAction::SaveSettings => {
+                self.commit_settings_fields(view, actions);
+            }
+            ModalAction::ThemeBrowserFocusSearch => {
+                if let ActiveModal::ThemeBrowser { search_focused, .. } = &mut view.active_modal {
+                    *search_focused = true;
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::ThemeBrowserSetFilter(f) => {
+                if let ActiveModal::ThemeBrowser {
+                    filter, scroll_y, ..
+                } = &mut view.active_modal
+                {
+                    *filter = f;
+                    *scroll_y = 0.0;
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::ThemeBrowserSetTargetMode(mode) => {
+                if let ActiveModal::ThemeBrowser { target_mode, .. } = &mut view.active_modal {
+                    *target_mode = mode;
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::ThemeBrowserSelectPreview(name) => {
+                let spec_opt = if let ActiveModal::ThemeBrowser {
+                    original_theme,
+                    target_mode,
+                    preview_theme,
+                    search_focused,
+                    ..
+                } = &mut view.active_modal
+                {
+                    *search_focused = false;
+                    let spec = compose_theme_spec(original_theme, &name, *target_mode);
+                    *preview_theme = spec.clone();
+                    Some(spec)
+                } else {
+                    None
+                };
+                if let Some(spec) = spec_opt {
+                    view.preview_theme_spec(&spec);
+                }
+            }
+            ModalAction::ThemeBrowserConfirm => {
+                let chosen = if let ActiveModal::ThemeBrowser { preview_theme, .. } =
+                    &view.active_modal
+                {
+                    Some(preview_theme.clone())
+                } else {
+                    None
+                };
+                view.active_modal = ActiveModal::None;
+                if let Some(spec) = chosen {
+                    self.persist_and_apply_config_patch(view, ConfigPatch::Theme(spec), actions);
+                } else {
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::ThemeBrowserCancel => {
+                self.dismiss_modal_if_allowed(view, true, actions);
+            }
+            ModalAction::FontBrowserFocusSearch => {
+                if let ActiveModal::FontBrowser { search_focused, .. } = &mut view.active_modal {
+                    *search_focused = true;
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::FontBrowserSelectPreview(font_name) => {
+                // Click-only live preview: emit SetFontPreview(Some(name)), NEVER ResizeTab!
+                if let ActiveModal::FontBrowser {
+                    preview_font,
+                    search_focused,
+                    ..
+                } = &mut view.active_modal
+                {
+                    *search_focused = false;
+                    *preview_font = font_name.clone();
+                    view.font_preview = Some(font_name.clone());
+                    view.mark_dirty();
+                    actions.push(ClientAction::SetFontPreview(Some(font_name)));
+                }
+            }
+            ModalAction::FontBrowserConfirm => {
+                let chosen = if let ActiveModal::FontBrowser { preview_font, .. } =
+                    &view.active_modal
+                {
+                    Some(preview_font.clone())
+                } else {
+                    None
+                };
+                view.active_modal = ActiveModal::None;
+                view.font_preview = None;
+                actions.push(ClientAction::SetFontPreview(None));
+                if let Some(font) = chosen {
+                    self.persist_and_apply_config_patch(view, ConfigPatch::FontFamily(font), actions);
+                } else {
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::FontBrowserCancel => {
+                self.dismiss_modal_if_allowed(view, true, actions);
+            }
+            ModalAction::WorkspaceRenameFocusField => {}
+            ModalAction::WorkspaceRenameConfirm => {
+                let submitted = if let ActiveModal::WorkspaceRename {
+                    workspace_id,
+                    field,
+                } = &view.active_modal
+                {
+                    let trimmed = field.text.trim();
+                    let name = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                    Some((workspace_id.clone(), name))
+                } else {
+                    None
+                };
+                let mut eff = ViewEffects::default();
+                view.replace_active_modal(ActiveModal::None, &mut eff);
+                actions.extend(eff.actions);
+                if let Some((workspace_id, name)) = submitted
+                    && let Ok(f) = WireFrame::client_control(&ClientControl::UpdateWorkspace {
+                        workspace_id,
+                        name: Some(name),
+                        color: None,
+                        icon: None,
+                    })
+                {
+                    outbound.push(f);
+                }
+            }
+            ModalAction::WorkspaceRenameCancel => {
+                let mut eff = ViewEffects::default();
+                view.replace_active_modal(ActiveModal::None, &mut eff);
+                actions.extend(eff.actions);
+            }
+            ModalAction::DeleteWorkspaceConfirm(ws_id) => {
+                let mut eff = ViewEffects::default();
+                view.replace_active_modal(ActiveModal::None, &mut eff);
+                actions.extend(eff.actions);
+                if let Ok(f) =
+                    WireFrame::client_control(&ClientControl::DeleteWorkspace { workspace_id: ws_id })
+                {
+                    outbound.push(f);
+                }
+            }
+            ModalAction::DeleteWorkspaceCancel => {
+                let mut eff = ViewEffects::default();
+                view.replace_active_modal(ActiveModal::None, &mut eff);
+                actions.extend(eff.actions);
+            }
+            ModalAction::QuitStopServerConfirm => {
+                let mut eff = ViewEffects::default();
+                view.replace_active_modal(ActiveModal::None, &mut eff);
+                actions.extend(eff.actions);
+                if !view.is_remote {
+                    *trigger_shutdown = true;
+                }
+            }
+            ModalAction::QuitStopServerCancel => {
+                let mut eff = ViewEffects::default();
+                view.replace_active_modal(ActiveModal::None, &mut eff);
+                actions.extend(eff.actions);
+            }
+        }
+    }
+
+    fn commit_settings_fields(
+        &self,
+        view: &mut WindowSessionView,
+        actions: &mut Vec<ClientAction>,
+    ) {
+        let is_remote = view.is_remote;
+        let current_cfg = view.local_config.clone();
+        let validation = if let ActiveModal::Settings {
+            fields,
+            save_feedback,
+            ..
+        } = &mut view.active_modal
+        {
+            match fields.validate_and_collect_patches(&current_cfg, is_remote) {
+                Ok(patches) => {
+                    *save_feedback = Some("Saved".to_string());
+                    Ok(patches)
+                }
+                Err(err) => {
+                    *save_feedback = Some(format!("Error: {err}"));
+                    Err(err)
+                }
+            }
+        } else {
+            return;
+        };
+
+        match validation {
+            Ok(patches) => {
+                self.persist_and_apply_config_patches(view, &patches, actions);
+            }
+            Err(_) => {
+                view.mark_dirty();
+            }
         }
     }
 
@@ -520,23 +1115,7 @@ impl ClientRuntime {
                 view.mark_dirty();
             }
             PopoverAction::RenameWorkspace(ws_id) => {
-                if let Some(ws) = view.workspaces.iter().find(|w| w.id == ws_id) {
-                    let current_name = ws
-                        .name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|n| !n.is_empty())
-                        .unwrap_or("")
-                        .to_string();
-                    view.active_popover = PopoverKind::None;
-                    view.pending_delete_workspace = None;
-                    view.icon_picker_workspace = None;
-                    actions.push(ClientAction::PromptRenameWorkspace {
-                        workspace_id: ws_id,
-                        current_name,
-                    });
-                }
-                view.mark_dirty();
+                actions.extend(view.open_workspace_rename(ws_id).actions);
             }
             PopoverAction::CycleWorkspaceColor(ws_id) => {
                 if let Some(ws) = view.workspaces.iter().find(|w| w.id == ws_id) {
@@ -564,24 +1143,7 @@ impl ClientRuntime {
                 outbound.extend(view.select_workspace_icon(ws_id, &icon_id));
             }
             PopoverAction::DeleteWorkspaceRequest(ws_id) => {
-                view.icon_picker_workspace = None;
-                let has_live_tabs = view
-                    .workspaces
-                    .iter()
-                    .find(|w| w.id == ws_id)
-                    .is_some_and(|w| !w.tab_ids.is_empty());
-                if has_live_tabs {
-                    view.pending_delete_workspace = Some(ws_id);
-                } else {
-                    view.pending_delete_workspace = None;
-                    view.active_popover = PopoverKind::None;
-                    if let Ok(f) =
-                        WireFrame::client_control(&ClientControl::DeleteWorkspace { workspace_id: ws_id })
-                    {
-                        outbound.push(f);
-                    }
-                }
-                view.mark_dirty();
+                actions.extend(view.open_delete_workspace_prompt(ws_id).actions);
             }
             PopoverAction::DeleteWorkspaceConfirm(ws_id) => {
                 view.pending_delete_workspace = None;
@@ -702,26 +1264,783 @@ impl ClientRuntime {
         patch: ConfigPatch,
         actions: &mut Vec<ClientAction>,
     ) {
-        if let Err(e) = update_config_in_place(&self.config_path, patch.clone()) {
+        self.persist_and_apply_config_patches(view, &[patch], actions);
+    }
+
+    fn persist_and_apply_config_patches(
+        &self,
+        view: &mut WindowSessionView,
+        patches: &[ConfigPatch],
+        actions: &mut Vec<ClientAction>,
+    ) {
+        if let Err(e) = update_config_in_place_batch(&self.config_path, &view.local_config, patches)
+        {
             view.status_message = Some(format!("Config save failed: {e}"));
+            if let ActiveModal::Settings { save_feedback, .. } = &mut view.active_modal {
+                *save_feedback = Some(format!("Config save failed: {e}"));
+            }
             view.mark_dirty();
             return;
         }
         view.status_message = None;
         let mut cfg = view.local_config.clone();
-        match patch {
-            ConfigPatch::Theme(t) => cfg.theme = t,
-            ConfigPatch::FontFamily(f) => cfg.font_family = f,
-            ConfigPatch::FontSize(sz) => cfg.font_size = sz.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
-            ConfigPatch::Opacity(op) => cfg.opacity = op.clamp(MIN_OPACITY, MAX_OPACITY),
-            ConfigPatch::RemoteEnabled(en) => cfg.remote.enabled = en,
+        for patch in patches {
+            apply_config_patch_in_memory(&mut cfg, patch.clone(), view.is_macos);
         }
         view.update_local_config(cfg.clone());
+        if patches
+            .iter()
+            .any(|p| matches!(p, ConfigPatch::ScrollbackMaxBytes(_)))
+            && let ActiveModal::Settings { fields, .. } = &mut view.active_modal
+        {
+            fields.scrollback_mb_initial = fields.scrollback_mb.text.clone();
+        }
         actions.push(ClientAction::ConfigChanged(cfg));
+    }
+
+    /// Returns `true` when an active modal text field or topbar inline tab rename
+    /// owns text/IME/clipboard input.
+    pub fn is_capturing_text_input(&self) -> bool {
+        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.is_capturing_text_input()
+    }
+
+    /// Returns `true` when any foreground modal, inline tab rename, or context menu is open.
+    pub fn has_open_modal(&self) -> bool {
+        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.is_capturing_input_modal()
+    }
+
+    /// Returns `true` when the Settings shortcut recorder is actively waiting for a chord.
+    pub fn is_recording_shortcut(&self) -> bool {
+        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.is_recording_shortcut()
+    }
+
+    /// Queries the active `KeybindingsConfig` for `(mods, key)`.
+    pub fn match_keybinding(&self, mods: KeyMods, key: KeyCode) -> Option<KeyActionId> {
+        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.local_config.keybindings.match_binding(mods, key)
+    }
+
+    /// Routes committed text / IME result text (`insertText:`, `WM_CHAR`, `GCS_RESULTSTR`).
+    /// Returns `true` when consumed by an active text field or open modal (never leaking to PTY).
+    pub fn handle_text_commit(&self, text: &str) -> bool {
+        let (consumed, dirtied) = self.shared.with_view_mut(|view| {
+            let before = view.dirty_gen();
+            if view.is_recording_shortcut() {
+                return (true, false);
+            }
+            if let Some(inline) = &mut view.inline_tab_rename {
+                inline.field.commit_text(text);
+                view.mark_dirty();
+                return (true, view.dirty_gen() != before);
+            }
+            if let Some(field) = view.active_modal.focused_text_field_mut() {
+                field.commit_text(text);
+                view.mark_dirty();
+                return (true, view.dirty_gen() != before);
+            }
+            if view.active_modal.is_open() || view.context_menu.is_some() {
+                return (true, false);
+            }
+            (false, false)
+        });
+        if dirtied {
+            self.shared.push_action(ClientAction::Redraw);
+            self.shared.wake();
+        }
+        consumed
+    }
+
+    /// Routes IME composition preedit text (`setMarkedText:`, `GCS_COMPSTR`).
+    /// Returns `true` when consumed by an active text field or open modal (never leaking to PTY).
+    pub fn handle_text_preedit(&self, preedit: &str) -> bool {
+        let (consumed, dirtied) = self.shared.with_view_mut(|view| {
+            let before = view.dirty_gen();
+            if view.is_recording_shortcut() {
+                return (true, false);
+            }
+            if let Some(inline) = &mut view.inline_tab_rename {
+                inline.field.set_preedit(preedit);
+                view.mark_dirty();
+                return (true, view.dirty_gen() != before);
+            }
+            if let Some(field) = view.active_modal.focused_text_field_mut() {
+                field.set_preedit(preedit);
+                view.mark_dirty();
+                return (true, view.dirty_gen() != before);
+            }
+            if view.active_modal.is_open() || view.context_menu.is_some() {
+                return (true, false);
+            }
+            (false, false)
+        });
+        if dirtied {
+            self.shared.push_action(ClientAction::Redraw);
+            self.shared.wake();
+        }
+        consumed
+    }
+
+    /// Clears active IME preedit (`unmarkText:`, `WM_IME_ENDCOMPOSITION`) without mutating text.
+    /// Returns `true` when handled by an active text field or open modal.
+    pub fn clear_text_preedit(&self) -> bool {
+        let (consumed, dirtied) = self.shared.with_view_mut(|view| {
+            let before = view.dirty_gen();
+            if let Some(inline) = &mut view.inline_tab_rename {
+                if inline.field.clear_preedit() {
+                    view.mark_dirty();
+                }
+                return (true, view.dirty_gen() != before);
+            }
+            if let Some(field) = view.active_modal.focused_text_field_mut() {
+                if field.clear_preedit() {
+                    view.mark_dirty();
+                }
+                return (true, view.dirty_gen() != before);
+            }
+            if view.active_modal.is_open() || view.context_menu.is_some() {
+                return (true, false);
+            }
+            (false, false)
+        });
+        if dirtied {
+            self.shared.push_action(ClientAction::Redraw);
+            self.shared.wake();
+        }
+        consumed
+    }
+
+    /// Routes pasted clipboard text (`Cmd/Ctrl+V`, `pasteClipboard:`).
+    /// Returns `true` when consumed by a focused text field or open modal (guaranteeing
+    /// password/modal pastes NEVER leak bytes into the background PTY).
+    pub fn handle_paste_text(&self, text: &str) -> bool {
+        let (consumed, dirtied) = self.shared.with_view_mut(|view| {
+            let before = view.dirty_gen();
+            if view.is_recording_shortcut() {
+                return (true, false);
+            }
+            if let Some(inline) = &mut view.inline_tab_rename {
+                if inline.field.paste(text) {
+                    view.mark_dirty();
+                }
+                return (true, view.dirty_gen() != before);
+            }
+            if let Some(field) = view.active_modal.focused_text_field_mut() {
+                if field.paste(text) {
+                    view.mark_dirty();
+                }
+                return (true, view.dirty_gen() != before);
+            }
+            if view.active_modal.is_open() || view.context_menu.is_some() {
+                return (true, false);
+            }
+            (false, false)
+        });
+        if dirtied {
+            self.shared.push_action(ClientAction::Redraw);
+            self.shared.wake();
+        }
+        consumed
+    }
+
+    /// Returns the selected text from either the focused UI text field (never exposing
+    /// masked passwords) or the active terminal selection when no modal is open.
+    pub fn handle_copy_request(&self) -> Option<String> {
+        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        if view.is_recording_shortcut() {
+            return None;
+        }
+        if let Some(inline) = &view.inline_tab_rename {
+            return inline.field.copy();
+        }
+        if let Some(field) = view.active_modal.focused_text_field() {
+            return field.copy();
+        }
+        if view.active_modal.is_open() {
+            return None;
+        }
+        view.copy_selection()
+    }
+
+    /// Unified keyboard dispatcher for shortcut recording, inline tab rename, open modals,
+    /// context menu navigation, popover dismissal, and all 24 configurable keybindings.
+    ///
+    /// Returns `true` when the key event was consumed by UI or a global shortcut (do NOT
+    /// forward to terminal PTY); returns `false` when it should proceed to terminal encoding.
+    pub fn handle_key_event(&self, mods: KeyMods, key: KeyCode, is_macos: bool) -> bool {
+        let mut outbound = Vec::new();
+        let mut new_actions = Vec::new();
+        let mut trigger_shutdown = false;
+
+        let (consumed, dirtied) = self.shared.with_view_mut(|view| {
+            let before = view.dirty_gen();
+            view.is_macos = is_macos;
+
+            // 1. Shortcut recorder captures ALL keystrokes.
+            if let ActiveModal::Settings {
+                recording_action: Some(rec_action),
+                ..
+            } = view.active_modal
+            {
+                if key == KeyCode::Escape {
+                    if let ActiveModal::Settings {
+                        recording_action, ..
+                    } = &mut view.active_modal
+                    {
+                        *recording_action = None;
+                        view.mark_dirty();
+                    }
+                    return (true, view.dirty_gen() != before);
+                }
+                if (key == KeyCode::Backspace || key == KeyCode::Delete) && mods.is_empty() {
+                    if let ActiveModal::Settings {
+                        recording_action,
+                        pending_conflict,
+                        ..
+                    } = &mut view.active_modal
+                    {
+                        *recording_action = None;
+                        *pending_conflict = None;
+                    }
+                    self.persist_and_apply_config_patch(
+                        view,
+                        ConfigPatch::Keybinding(rec_action, None),
+                        &mut new_actions,
+                    );
+                    return (true, view.dirty_gen() != before);
+                }
+                let candidate = KeyBinding::new(mods, key);
+                if let Some(conflict) = view
+                    .local_config
+                    .keybindings
+                    .find_conflict(rec_action, candidate)
+                {
+                    if let ActiveModal::Settings {
+                        recording_action,
+                        pending_conflict,
+                        ..
+                    } = &mut view.active_modal
+                    {
+                        *recording_action = None;
+                        *pending_conflict = Some((rec_action, conflict, candidate));
+                        view.mark_dirty();
+                    }
+                } else {
+                    if let ActiveModal::Settings {
+                        recording_action,
+                        pending_conflict,
+                        ..
+                    } = &mut view.active_modal
+                    {
+                        *recording_action = None;
+                        *pending_conflict = None;
+                    }
+                    self.persist_and_apply_config_patch(
+                        view,
+                        ConfigPatch::Keybinding(rec_action, Some(candidate)),
+                        &mut new_actions,
+                    );
+                }
+                return (true, view.dirty_gen() != before);
+            }
+
+            // 2. Inline topbar tab rename captures ALL keystrokes.
+            if view.inline_tab_rename.is_some() {
+                let res = view
+                    .inline_tab_rename
+                    .as_mut()
+                    .expect("checked some")
+                    .field
+                    .handle_key(mods, key, is_macos);
+                match res {
+                    TextFieldKeyResult::Submit => {
+                        if let Some(inline) = view.inline_tab_rename.take() {
+                            let trimmed = inline.field.text.trim();
+                            let custom_title = if trimmed.is_empty() {
+                                None
+                            } else {
+                                Some(trimmed.to_string())
+                            };
+                            if let Ok(f) = WireFrame::client_control(&ClientControl::RenameTab {
+                                tab_id: inline.tab_id,
+                                custom_title,
+                            }) {
+                                outbound.push(f);
+                            }
+                            view.mark_dirty();
+                        }
+                    }
+                    TextFieldKeyResult::Cancel => {
+                        view.inline_tab_rename = None;
+                        view.mark_dirty();
+                    }
+                    TextFieldKeyResult::Copy(text) => {
+                        new_actions.push(ClientAction::CopyClipboard(text));
+                        view.mark_dirty();
+                    }
+                    TextFieldKeyResult::Handled => {
+                        view.mark_dirty();
+                    }
+                    TextFieldKeyResult::RequestPaste | TextFieldKeyResult::Ignored => {}
+                }
+                return (true, view.dirty_gen() != before);
+            }
+
+            // 3. Open foreground modal captures ALL keystrokes (never leaks to PTY).
+            if view.active_modal.is_open() {
+                self.handle_modal_key(
+                    view,
+                    mods,
+                    key,
+                    is_macos,
+                    &mut outbound,
+                    &mut new_actions,
+                    &mut trigger_shutdown,
+                );
+                return (true, view.dirty_gen() != before);
+            }
+
+            // 4. Open selection context menu.
+            if let Some(menu) = &mut view.context_menu {
+                match key {
+                    KeyCode::Escape => {
+                        view.context_menu = None;
+                        view.mark_dirty();
+                    }
+                    KeyCode::ArrowUp | KeyCode::ArrowDown => {
+                        menu.hovered_idx = match menu.hovered_idx {
+                            Some(0) => Some(1),
+                            _ => Some(0),
+                        };
+                        view.mark_dirty();
+                    }
+                    KeyCode::Enter => {
+                        let idx = menu.hovered_idx.unwrap_or(0);
+                        let menu = view.context_menu.take().expect("checked some");
+                        if idx == 0 {
+                            if !menu.selected_text.is_empty() {
+                                new_actions.push(ClientAction::CopyClipboard(menu.selected_text));
+                            }
+                        } else if let Some(url) = build_search_url(
+                            &view.local_config.content.search_url_template,
+                            &menu.selected_text,
+                        ) {
+                            new_actions.push(ClientAction::OpenExternalUrl(url));
+                        } else {
+                            let mut eff = ViewEffects::default();
+                            view.replace_active_modal(
+                                ActiveModal::Notice {
+                                    title: "Invalid Search URL Template".to_string(),
+                                    message: "Check content.search_url_template in Settings.".to_string(),
+                                },
+                                &mut eff,
+                            );
+                            new_actions.extend(eff.actions);
+                        }
+                        view.mark_dirty();
+                    }
+                    _ => {
+                        view.context_menu = None;
+                        view.mark_dirty();
+                    }
+                }
+                return (true, view.dirty_gen() != before);
+            }
+
+            // 5. Escape closes open workspace/settings popover.
+            if view.active_popover != PopoverKind::None && key == KeyCode::Escape {
+                view.active_popover = PopoverKind::None;
+                view.icon_picker_workspace = None;
+                view.pending_delete_workspace = None;
+                view.mark_dirty();
+                return (true, view.dirty_gen() != before);
+            }
+
+            // 6. Global configurable keybindings (24 actions).
+            if let Some(action) = view.local_config.keybindings.match_binding(mods, key) {
+                let handled = self.dispatch_keybinding_action(
+                    view,
+                    action,
+                    mods,
+                    key,
+                    &mut outbound,
+                    &mut new_actions,
+                );
+                return (handled, view.dirty_gen() != before);
+            }
+
+            (false, false)
+        });
+
+        if trigger_shutdown {
+            self.request_shutdown_server();
+        }
+        self.enqueue_outbound(outbound);
+        let had_actions = !new_actions.is_empty();
+        if had_actions {
+            self.shared.push_actions(new_actions);
+        }
+        if dirtied {
+            self.shared.push_action(ClientAction::Redraw);
+        }
+        if dirtied || had_actions || trigger_shutdown {
+            self.shared.wake();
+        }
+        consumed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_modal_key(
+        &self,
+        view: &mut WindowSessionView,
+        mods: KeyMods,
+        key: KeyCode,
+        is_macos: bool,
+        outbound: &mut Vec<WireFrame>,
+        actions: &mut Vec<ClientAction>,
+        trigger_shutdown: &mut bool,
+    ) {
+        if key == KeyCode::Tab
+            && let ActiveModal::Settings {
+                category, fields, ..
+            } = &mut view.active_modal
+        {
+            fields.cycle_focus(*category, view.is_remote);
+            view.mark_dirty();
+            return;
+        }
+
+        if let Some(field) = view.active_modal.focused_text_field_mut() {
+            match field.handle_key(mods, key, is_macos) {
+                TextFieldKeyResult::Handled => {
+                    view.mark_dirty();
+                    return;
+                }
+                TextFieldKeyResult::Copy(text) => {
+                    actions.push(ClientAction::CopyClipboard(text));
+                    view.mark_dirty();
+                    return;
+                }
+                TextFieldKeyResult::Cancel => {
+                    self.dismiss_modal_if_allowed(view, true, actions);
+                    return;
+                }
+                TextFieldKeyResult::Submit => {
+                    match &view.active_modal {
+                        ActiveModal::WorkspaceRename { .. } => {
+                            let (view_px, cell_px) = view.last_viewport_metrics();
+                            self.apply_modal_action(
+                                view,
+                                ModalAction::WorkspaceRenameConfirm,
+                                view_px,
+                                cell_px,
+                                outbound,
+                                actions,
+                                trigger_shutdown,
+                            );
+                        }
+                        ActiveModal::Settings { .. } => {
+                            self.commit_settings_fields(view, actions);
+                        }
+                        ActiveModal::ThemeBrowser { .. } => {
+                            let (view_px, cell_px) = view.last_viewport_metrics();
+                            self.apply_modal_action(
+                                view,
+                                ModalAction::ThemeBrowserConfirm,
+                                view_px,
+                                cell_px,
+                                outbound,
+                                actions,
+                                trigger_shutdown,
+                            );
+                        }
+                        ActiveModal::FontBrowser { .. } => {
+                            let (view_px, cell_px) = view.last_viewport_metrics();
+                            self.apply_modal_action(
+                                view,
+                                ModalAction::FontBrowserConfirm,
+                                view_px,
+                                cell_px,
+                                outbound,
+                                actions,
+                                trigger_shutdown,
+                            );
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                TextFieldKeyResult::RequestPaste | TextFieldKeyResult::Ignored => {
+                    return;
+                }
+            }
+        }
+
+        match key {
+            KeyCode::Escape => {
+                self.dismiss_modal_if_allowed(view, true, actions);
+            }
+            KeyCode::Enter => {
+                let (view_px, cell_px) = view.last_viewport_metrics();
+                let act = match &view.active_modal {
+                    ActiveModal::Notice { .. } => Some(ModalAction::DismissNotice),
+                    ActiveModal::ConfirmDeleteWorkspace { workspace_id, .. } => {
+                        Some(ModalAction::DeleteWorkspaceConfirm(workspace_id.clone()))
+                    }
+                    ActiveModal::ConfirmQuitStopServer => Some(ModalAction::QuitStopServerConfirm),
+                    ActiveModal::ThemeBrowser { .. } => Some(ModalAction::ThemeBrowserConfirm),
+                    ActiveModal::FontBrowser { .. } => Some(ModalAction::FontBrowserConfirm),
+                    _ => None,
+                };
+                if let Some(a) = act {
+                    self.apply_modal_action(
+                        view,
+                        a,
+                        view_px,
+                        cell_px,
+                        outbound,
+                        actions,
+                        trigger_shutdown,
+                    );
+                }
+            }
+            KeyCode::ArrowDown | KeyCode::PageDown => {
+                let step = if key == KeyCode::PageDown { 120.0 } else { 32.0 };
+                let (w, h) = view.last_viewport_metrics().0;
+                let _ = view.handle_modal_scroll(w * 0.5, h * 0.5, step);
+            }
+            KeyCode::ArrowUp | KeyCode::PageUp => {
+                let step = if key == KeyCode::PageUp { -120.0 } else { -32.0 };
+                let (w, h) = view.last_viewport_metrics().0;
+                let _ = view.handle_modal_scroll(w * 0.5, h * 0.5, step);
+            }
+            _ => {}
+        }
+    }
+
+    fn dispatch_keybinding_action(
+        &self,
+        view: &mut WindowSessionView,
+        action: KeyActionId,
+        mods: KeyMods,
+        key: KeyCode,
+        outbound: &mut Vec<WireFrame>,
+        actions: &mut Vec<ClientAction>,
+    ) -> bool {
+        let (view_px, cell_px) = view.last_viewport_metrics();
+        match action {
+            KeyActionId::QuitGui => {
+                actions.push(ClientAction::QuitGuiOnly);
+                true
+            }
+            KeyActionId::QuitStopServer => {
+                if view.is_remote {
+                    actions.push(ClientAction::QuitGuiOnly);
+                } else {
+                    actions.extend(view.open_quit_stop_server_confirm().actions);
+                }
+                true
+            }
+            KeyActionId::NewWindow => {
+                actions.push(ClientAction::OpenNewWindow);
+                true
+            }
+            KeyActionId::MinimizeWindow => {
+                actions.push(ClientAction::MinimizeWindow);
+                true
+            }
+            KeyActionId::NewTab => {
+                view.active_popover = PopoverKind::None;
+                enqueue_create_tab(view, view_px, cell_px, outbound);
+                view.mark_dirty();
+                true
+            }
+            KeyActionId::CloseTab => {
+                // Safe no-op on 0-tab empty workspace.
+                if let Some(tab_id) = view.viewed_tab_id.clone()
+                    && let Ok(f) = WireFrame::client_control(&ClientControl::CloseTab { tab_id })
+                {
+                    outbound.push(f);
+                    view.mark_dirty();
+                }
+                true
+            }
+            KeyActionId::OpenSettings => {
+                if let Ok(f) = WireFrame::client_control(&ClientControl::QueryServerStatus) {
+                    outbound.push(f);
+                }
+                actions.extend(view.open_settings().actions);
+                true
+            }
+            KeyActionId::ToggleWorkspace => {
+                view.active_popover = if view.active_popover == PopoverKind::Workspace {
+                    PopoverKind::None
+                } else {
+                    PopoverKind::Workspace
+                };
+                view.icon_picker_workspace = None;
+                view.mark_dirty();
+                true
+            }
+            KeyActionId::Copy => {
+                if let Some(text) = view.copy_selection() {
+                    actions.push(ClientAction::CopyClipboard(text));
+                    true
+                } else {
+                    // If user bound Copy to bare Ctrl+C with no selection, let SIGINT reach PTY.
+                    !(mods == KeyMods::CTRL && key == KeyCode::Char('c'))
+                }
+            }
+            KeyActionId::Paste => {
+                // Clipboard read is owned by the native GUI shell (which calls `handle_paste_text`
+                // or `send_paste`); returning `false` lets GUI handle Paste via OS clipboard.
+                false
+            }
+            KeyActionId::FontSizeIncrease => {
+                let next = (view.local_config.font_size + 1.0).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+                self.persist_and_apply_config_patch(view, ConfigPatch::FontSize(next), actions);
+                true
+            }
+            KeyActionId::FontSizeDecrease => {
+                let next = (view.local_config.font_size - 1.0).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+                self.persist_and_apply_config_patch(view, ConfigPatch::FontSize(next), actions);
+                true
+            }
+            KeyActionId::FontSizeReset => {
+                self.persist_and_apply_config_patch(
+                    view,
+                    ConfigPatch::FontSize(DEFAULT_FONT_SIZE),
+                    actions,
+                );
+                true
+            }
+            KeyActionId::ScrollPageUp => {
+                let rows = view
+                    .viewed_tab_id
+                    .as_deref()
+                    .and_then(|tid| view.replica_terminal(tid))
+                    .map(|t| t.size().1)
+                    .unwrap_or(25);
+                let _ = view.on_scroll(-(rows.saturating_sub(1).max(1) as isize));
+                true
+            }
+            KeyActionId::ScrollPageDown => {
+                let rows = view
+                    .viewed_tab_id
+                    .as_deref()
+                    .and_then(|tid| view.replica_terminal(tid))
+                    .map(|t| t.size().1)
+                    .unwrap_or(25);
+                let _ = view.on_scroll(rows.saturating_sub(1).max(1) as isize);
+                true
+            }
+            other => {
+                if let Some(idx) = other.tab_index() {
+                    if let Some(tab_id) = view.viewed_workspace_tabs().get(idx).map(|t| t.id.clone())
+                    {
+                        outbound.extend(view.select_tab(tab_id, view_px, cell_px));
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Routes mouse-wheel / trackpad scroll deltas (`delta_y_pt > 0` scrolls down) to open
+    /// scrollable modals BEFORE terminal hit-testing. Returns `true` when consumed by a modal.
+    pub fn handle_modal_scroll(&self, x_pt: f32, y_pt: f32, delta_y_pt: f32) -> bool {
+        let (consumed, dirtied) = self.shared.with_view_mut(|view| {
+            let before = view.dirty_gen();
+            let consumed = view.handle_modal_scroll(x_pt, y_pt, delta_y_pt);
+            (consumed, view.dirty_gen() != before)
+        });
+        if dirtied {
+            self.shared.push_action(ClientAction::Redraw);
+            self.shared.wake();
+        }
+        consumed
+    }
+
+    /// Resets hovered URL underline and hand cursor (e.g., on `mouseExited:` / `WM_MOUSELEAVE`).
+    pub fn clear_url_hover(&self) {
+        let actions = self
+            .shared
+            .with_view_mut(|view| view.clear_url_hover());
+        if !actions.is_empty() {
+            self.shared.push_actions(actions);
+            self.shared.wake();
+        }
+    }
+
+    /// Updates the enumerated system monospace fonts list (used by `FontBrowser`).
+    pub fn set_available_fonts(&self, fonts: Vec<String>) {
+        let dirtied = self.shared.with_view_mut(|view| {
+            let before = view.dirty_gen();
+            view.set_available_fonts(fonts);
+            view.dirty_gen() != before
+        });
+        if dirtied {
+            self.shared.push_action(ClientAction::Redraw);
+            self.shared.wake();
+        }
+    }
+
+    /// Re-evaluates stationary URL hover highlight & hand cursor when modifiers change.
+    pub fn on_modifiers_changed(&self, mods: KeyMods) {
+        let actions = self
+            .shared
+            .with_view_mut(|view| view.on_modifiers_changed(mods));
+        if !actions.is_empty() {
+            self.shared.push_actions(actions);
+            self.shared.wake();
+        }
+    }
+
+    /// Opens the self-drawn "Quit & Stop Server" confirmation modal (replacing native `NSAlert`).
+    pub fn open_quit_stop_server_confirm(&self) {
+        let eff = self
+            .shared
+            .with_view_mut(|view| view.open_quit_stop_server_confirm());
+        if !eff.actions.is_empty() {
+            self.shared.push_actions(eff.actions);
+        }
+        self.shared.push_action(ClientAction::Redraw);
+        self.shared.wake();
+    }
+
+    /// Opens the macOS-style scrollable self-drawn Settings modal.
+    pub fn open_settings(&self) {
+        if let Ok(f) = WireFrame::client_control(&ClientControl::QueryServerStatus) {
+            let _ = self.outbound_tx.send(f);
+        }
+        let eff = self.shared.with_view_mut(|view| view.open_settings());
+        if !eff.actions.is_empty() {
+            self.shared.push_actions(eff.actions);
+        }
+        self.shared.push_action(ClientAction::Redraw);
+        self.shared.wake();
+    }
+
+    /// Enters inline double-click rename mode for `tab_id` inside its topbar tab pill.
+    pub fn begin_inline_tab_rename(&self, tab_id: &str) {
+        let started = self
+            .shared
+            .with_view_mut(|view| view.begin_inline_tab_rename(tab_id));
+        if started {
+            self.shared.push_action(ClientAction::Redraw);
+            self.shared.wake();
+        }
     }
 
     pub fn send_key(&self, input: KeyInput) {
         let (frame, dirtied) = self.shared.with_view_mut(|view| {
+            if view.is_capturing_input_modal() {
+                return (None, false);
+            }
             let before = view.dirty_gen();
             let frame = view.encode_key(input);
             let dirtied = view.dirty_gen() != before;
@@ -736,24 +2055,34 @@ impl ClientRuntime {
         }
     }
 
-    /// Encodes and sends a mouse event if terminal mouse reporting consumes it.
-    ///
-    /// Returns `true` when the active terminal's mouse protocol encoded and sent a frame,
-    /// or `false` otherwise (allowing GUI shells to fall back to local scrollback scrolling).
+    /// Encodes and sends a mouse event if terminal mouse reporting consumes it,
+    /// while collecting & forwarding all `ViewEffects.actions` (`SetCursorHand`,
+    /// `OpenExternalUrl`, `Redraw`, etc.) and waking the GUI event loop.
     pub fn send_mouse(&self, input: MouseInput, view_px: (f32, f32), cell_px: (f32, f32)) -> bool {
-        let (frame, dirtied) = self.shared.with_view_mut(|view| {
+        let (effects, dirtied) = self.shared.with_view_mut(|view| {
             let before = view.dirty_gen();
-            let f = view.encode_mouse(input, view_px, cell_px);
+            let effects = view.encode_mouse_with_effects(input, view_px, cell_px);
             let dirtied = view.dirty_gen() != before;
-            (f, dirtied)
+            (effects, dirtied)
         });
-        let sent = if let Some(f) = frame {
-            self.outbound_tx.send(f).is_ok()
-        } else {
-            false
-        };
+        let mut sent = false;
+        for f in effects.outbound {
+            if matches!(f, WireFrame::PtyInput { .. }) {
+                if self.outbound_tx.send(f).is_ok() {
+                    sent = true;
+                }
+            } else {
+                let _ = self.outbound_tx.send(f);
+            }
+        }
+        let had_actions = !effects.actions.is_empty();
+        if had_actions {
+            self.shared.push_actions(effects.actions);
+        }
         if dirtied {
             self.shared.push_action(ClientAction::Redraw);
+        }
+        if dirtied || had_actions {
             self.shared.wake();
         }
         sent
@@ -761,6 +2090,9 @@ impl ClientRuntime {
 
     pub fn send_paste(&self, text: &str) {
         let (frame, dirtied) = self.shared.with_view_mut(|view| {
+            if view.is_capturing_input_modal() {
+                return (None, false);
+            }
             let before = view.dirty_gen();
             let frame = view.encode_paste(text);
             let dirtied = view.dirty_gen() != before;
@@ -986,6 +2318,37 @@ impl ClientRuntime {
 impl Drop for ClientRuntime {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+fn apply_config_patch_in_memory(cfg: &mut Config, patch: ConfigPatch, is_macos: bool) {
+    match patch {
+        ConfigPatch::Theme(t) => cfg.theme = t,
+        ConfigPatch::FontFamily(f) => cfg.font_family = f,
+        ConfigPatch::FontSize(sz) => cfg.font_size = sz.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
+        ConfigPatch::Opacity(op) => cfg.opacity = op.clamp(MIN_OPACITY, MAX_OPACITY),
+        ConfigPatch::ScrollbackMaxBytes(b) => {
+            cfg.scrollback_max_bytes = b.min(MAX_SCROLLBACK_MAX_BYTES);
+        }
+        ConfigPatch::Shell(s) => cfg.shell = s,
+        ConfigPatch::HistoryEnabled(en) => cfg.history.enabled = en,
+        ConfigPatch::HistoryScreenMaxLines(l) => {
+            cfg.history.screen_max_lines = l.min(MAX_HISTORY_SCREEN_MAX_LINES);
+        }
+        ConfigPatch::HistoryShellMaxEntries(e) => {
+            cfg.history.shell_max_entries = e.min(MAX_HISTORY_SHELL_MAX_ENTRIES);
+        }
+        ConfigPatch::SearchUrlTemplate(t) => cfg.content.search_url_template = t,
+        ConfigPatch::UrlClickMode(m) => cfg.content.url_click_mode = m,
+        ConfigPatch::RemoteEnabled(en) => cfg.remote.enabled = en,
+        ConfigPatch::RemotePassword(pw) => cfg.remote.password = pw,
+        ConfigPatch::RemoteBindAddr(addr) => cfg.remote.bind_addr = addr,
+        ConfigPatch::RemotePort(port) => cfg.remote.port = port.max(1),
+        ConfigPatch::RemoteTrustedProxy(tp) => cfg.remote.trusted_proxy = tp,
+        ConfigPatch::RemoteTrustedProxyCidrs(cidrs) => cfg.remote.trusted_proxy_cidrs = cidrs,
+        ConfigPatch::RemoteAllowInsecureHttp(allow) => cfg.remote.allow_insecure_http = allow,
+        ConfigPatch::Keybinding(action, binding) => cfg.keybindings.set(action, binding),
+        ConfigPatch::ResetAllKeybindings => cfg.keybindings.reset_all(is_macos),
     }
 }
 

@@ -36,9 +36,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_RENDERING_MODE, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_SCRIPT_ANALYSIS,
     DWRITE_SHAPING_GLYPH_PROPERTIES, DWRITE_SHAPING_TEXT_PROPERTIES,
     DWRITE_TEXTURE_CLEARTYPE_3x1, DWriteCreateFactory, IDWriteFactory, IDWriteFactory2,
-    IDWriteFactory4, IDWriteFont, IDWriteFontCollection, IDWriteFontFace, IDWriteFontFallback,
-    IDWriteFontFamily, IDWriteLocalizedStrings, IDWriteRenderingParams, IDWriteTextAnalysisSource,
-    IDWriteTextAnalysisSource_Vtbl, IDWriteTextAnalyzer,
+    IDWriteFactory4, IDWriteFont, IDWriteFont1, IDWriteFontCollection, IDWriteFontFace,
+    IDWriteFontFallback, IDWriteFontFamily, IDWriteLocalizedStrings, IDWriteRenderingParams,
+    IDWriteTextAnalysisSource, IDWriteTextAnalysisSource_Vtbl, IDWriteTextAnalyzer,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISurface;
@@ -420,7 +420,62 @@ fn find_font_family(
 
 fn family_canonical_name(family: &IDWriteFontFamily) -> Option<String> {
     let names = unsafe { family.GetFamilyNames().ok()? };
+    let en_us = to_wide_null("en-us");
+    let mut index: u32 = 0;
+    let mut exists = BOOL(0);
+    if unsafe { names.FindLocaleName(PCWSTR(en_us.as_ptr()), &mut index, &mut exists) }.is_ok()
+        && exists.as_bool()
+        && let Some(name) = read_localized_string(&names, index)
+    {
+        return Some(name);
+    }
     read_localized_string(&names, 0)
+}
+
+/// Enumerates installed system monospace font families via DirectWrite
+/// (`IDWriteFactory::GetSystemFontCollection` + `IDWriteFont1::IsMonospacedFont`),
+/// deduplicated and sorted alphabetically, falling back to `["Consolas"]` if empty.
+pub fn enumerate_monospace_fonts() -> Vec<String> {
+    let mut fonts: Vec<String> = Vec::new();
+
+    if let Ok(factory) = unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }
+    {
+        let mut collection_opt: Option<IDWriteFontCollection> = None;
+        if unsafe { factory.GetSystemFontCollection(&mut collection_opt, false) }.is_ok()
+            && let Some(collection) = collection_opt
+        {
+            let count = unsafe { collection.GetFontFamilyCount() };
+            for i in 0..count {
+                let Ok(fam) = (unsafe { collection.GetFontFamily(i) }) else {
+                    continue;
+                };
+                if unsafe { fam.GetFontCount() } == 0 {
+                    continue;
+                }
+                let Ok(font) = (unsafe { fam.GetFont(0) }) else {
+                    continue;
+                };
+                let Ok(font1) = font.cast::<IDWriteFont1>() else {
+                    continue;
+                };
+                if unsafe { font1.IsMonospacedFont().as_bool() }
+                    && let Some(name) = family_canonical_name(&fam)
+                {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() {
+                        fonts.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    fonts.sort();
+    fonts.dedup();
+    if fonts.is_empty() {
+        fonts.push("Consolas".to_string());
+    }
+    fonts
 }
 
 fn load_styled_faces(family: &IDWriteFontFamily) -> Option<StyledChainFaces> {

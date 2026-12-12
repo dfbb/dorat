@@ -1,9 +1,9 @@
 use std::sync::{Arc, Mutex};
 
 use dorat_vt::{
-    KeyAction, KeyEncoder, KeyInput, Mods, RenderDirty, RenderState, Rgb, SnapshotError,
-    SnapshotRestore, Terminal, TerminalConfig, TerminalEvent, ThemeColors, default_palette_256,
-    vt_build_id,
+    KeyAction, KeyEncoder, KeyInput, Mods, RenderDirty, RenderState, Rgb, RowWrapFlags,
+    SnapshotError, SnapshotRestore, Terminal, TerminalConfig, TerminalEvent, ThemeColors,
+    default_palette_256, vt_build_id,
 };
 
 #[test]
@@ -271,4 +271,388 @@ fn test_synchronized_output_mode_2026() {
 
     term.vt_write(b"\x1b[?2026l");
     assert!(!term.is_synchronized_output_enabled());
+}
+
+#[test]
+fn test_viewport_cell_hyperlink_uri_short_and_long() {
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 40,
+            rows: 10,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("term");
+
+    let short_uri = "https://example.com/docs?q=1";
+    let long_uri = format!("https://example.com/long/{}", "x".repeat(320));
+
+    term.vt_write(format!("\x1b]8;;{short_uri}\x1b\\Click\x1b]8;;\x1b\\ plain\r\n").as_bytes());
+    term.vt_write(format!("\x1b]8;;{long_uri}\x1b\\Long\x1b]8;;\x1b\\").as_bytes());
+
+    let flags0 = term.viewport_row_flags(0).expect("row 0 flags");
+    assert!(flags0.has_hyperlink);
+
+    for col in 0..5 {
+        assert_eq!(
+            term.viewport_cell_hyperlink_uri(col, 0).as_deref(),
+            Some(short_uri),
+            "expected short OSC 8 URI at col {col}"
+        );
+    }
+    assert_eq!(term.viewport_cell_hyperlink_uri(5, 0), None);
+    assert_eq!(term.viewport_cell_hyperlink_uri(6, 0), None);
+
+    // >256B URI exercises the GHOSTTY_OUT_OF_SPACE second-call buffer resize path.
+    for col in 0..4 {
+        assert_eq!(
+            term.viewport_cell_hyperlink_uri(col, 1).as_deref(),
+            Some(long_uri.as_str()),
+            "expected long OSC 8 URI at col {col}"
+        );
+    }
+    assert_eq!(term.viewport_cell_hyperlink_uri(4, 1), None);
+
+    // Out-of-bounds queries must safely return None.
+    assert_eq!(term.viewport_cell_hyperlink_uri(40, 0), None);
+    assert_eq!(term.viewport_cell_hyperlink_uri(0, 10), None);
+
+    let row0_cells = term.viewport_row_cells(0);
+    assert_eq!(row0_cells.len(), 40);
+    assert!(row0_cells[0].has_hyperlink);
+    assert!(row0_cells[4].has_hyperlink);
+    assert!(!row0_cells[5].has_hyperlink);
+    assert!(!row0_cells[6].has_hyperlink);
+}
+
+#[test]
+fn test_viewport_row_cells_underline_and_wide_spacer() {
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 40,
+            rows: 10,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("term");
+
+    // Plain "ab", SGR 4 single underline "cd", SGR 4:3 curly underline "ef", SGR 24 reset "gh", CJK wide "中"
+    term.vt_write("ab\x1b[4mcd\x1b[4:3mef\x1b[24mgh中".as_bytes());
+
+    let cells = term.viewport_row_cells(0);
+    assert_eq!(cells.len(), 40);
+    for (i, c) in cells.iter().enumerate() {
+        assert_eq!(c.col as usize, i);
+    }
+
+    assert_eq!(cells[0].codepoint, 'a');
+    assert!(!cells[0].underlined);
+    assert_eq!(cells[1].codepoint, 'b');
+    assert!(!cells[1].underlined);
+
+    assert_eq!(cells[2].codepoint, 'c');
+    assert!(cells[2].underlined);
+    assert_eq!(cells[3].codepoint, 'd');
+    assert!(cells[3].underlined);
+
+    assert_eq!(cells[4].codepoint, 'e');
+    assert!(cells[4].underlined);
+    assert_eq!(cells[5].codepoint, 'f');
+    assert!(cells[5].underlined);
+
+    assert_eq!(cells[6].codepoint, 'g');
+    assert!(!cells[6].underlined);
+    assert_eq!(cells[7].codepoint, 'h');
+    assert!(!cells[7].underlined);
+
+    assert_eq!(cells[8].codepoint, '中');
+    assert!(!cells[8].wide_spacer);
+    assert!(cells[9].wide_spacer);
+
+    // Unwritten trailing cell maps to space and is not underlined.
+    assert_eq!(cells[15].codepoint, ' ');
+    assert!(!cells[15].underlined);
+
+    // Out-of-bounds row yields empty vec.
+    assert!(term.viewport_row_cells(10).is_empty());
+}
+
+#[test]
+fn test_viewport_row_cells_omits_wide_spacer_head_on_soft_wrap() {
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 10,
+            rows: 4,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("term");
+
+    // 9 narrow ASCII chars fill cols 0..=8; printing 2-column '中' forces a soft wrap:
+    // Ghostty places GHOSTTY_CELL_WIDE_SPACER_HEAD at (9, 0) and wraps '中' + SPACER_TAIL to (0..=1, 1).
+    term.vt_write("abcdefghi中".as_bytes());
+
+    let flags0 = term.viewport_row_flags(0).expect("row 0 flags");
+    assert!(flags0.wrap, "row 0 must soft-wrap before wrapped wide char");
+    let flags1 = term.viewport_row_flags(1).expect("row 1 flags");
+    assert!(flags1.wrap_continuation, "row 1 must be a wrap continuation");
+
+    let row0 = term.viewport_row_cells(0);
+    assert_eq!(
+        row0.len(),
+        9,
+        "SPACER_HEAD at col 9 must be omitted from viewport_row_cells"
+    );
+    assert_eq!(row0.last().unwrap().col, 8);
+    assert_eq!(row0.last().unwrap().codepoint, 'i');
+    assert!(!row0.last().unwrap().wide_spacer);
+    assert!(
+        row0.iter().all(|c| !c.wide_spacer && c.col < 9),
+        "no narrow row cell before wrapped wide char should carry wide_spacer or col 9"
+    );
+
+    let row1 = term.viewport_row_cells(1);
+    assert_eq!(row1.len(), 10);
+    assert_eq!(row1[0].col, 0);
+    assert_eq!(row1[0].codepoint, '中');
+    assert!(!row1[0].wide_spacer);
+    assert_eq!(row1[1].col, 1);
+    assert!(row1[1].wide_spacer, "SPACER_TAIL must still set wide_spacer = true");
+}
+
+#[test]
+fn test_viewport_row_flags_soft_wrap() {
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 20,
+            rows: 10,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("term");
+
+    let long_line = "a".repeat(35);
+    term.vt_write(format!("{long_line}\r\nshort").as_bytes());
+
+    assert_eq!(
+        term.viewport_row_flags(0),
+        Some(RowWrapFlags {
+            wrap: true,
+            wrap_continuation: false,
+            has_hyperlink: false,
+        })
+    );
+    assert_eq!(
+        term.viewport_row_flags(1),
+        Some(RowWrapFlags {
+            wrap: false,
+            wrap_continuation: true,
+            has_hyperlink: false,
+        })
+    );
+    assert_eq!(
+        term.viewport_row_flags(2),
+        Some(RowWrapFlags {
+            wrap: false,
+            wrap_continuation: false,
+            has_hyperlink: false,
+        })
+    );
+    assert_eq!(term.viewport_row_flags(10), None);
+}
+
+#[test]
+fn test_is_mouse_tracking_enabled_modes() {
+    let mut term = Terminal::new(TerminalConfig::default(), None).expect("term");
+    assert!(!term.is_mouse_tracking_enabled());
+
+    // ?1006h (SGR mouse format) alone does NOT enable mouse tracking.
+    term.vt_write(b"\x1b[?1006h");
+    assert!(!term.is_mouse_tracking_enabled());
+
+    for (on, off) in [
+        (b"\x1b[?9h".as_slice(), b"\x1b[?9l".as_slice()),
+        (b"\x1b[?1000h".as_slice(), b"\x1b[?1000l".as_slice()),
+        (b"\x1b[?1002h".as_slice(), b"\x1b[?1002l".as_slice()),
+        (b"\x1b[?1003h".as_slice(), b"\x1b[?1003l".as_slice()),
+    ] {
+        term.vt_write(on);
+        assert!(
+            term.is_mouse_tracking_enabled(),
+            "expected tracking enabled after {:?}",
+            String::from_utf8_lossy(on)
+        );
+        term.vt_write(off);
+        assert!(
+            !term.is_mouse_tracking_enabled(),
+            "expected tracking disabled after {:?} even with ?1006h active",
+            String::from_utf8_lossy(off)
+        );
+    }
+}
+
+#[test]
+fn test_cursor_position_tracks_prints_and_cup() {
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 40,
+            rows: 10,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("term");
+
+    assert_eq!(term.cursor_position(), (0, 0));
+
+    term.vt_write(b"hello");
+    assert_eq!(term.cursor_position(), (5, 0));
+
+    term.vt_write(b"\r\nabc");
+    assert_eq!(term.cursor_position(), (3, 1));
+
+    // CUP is 1-indexed (row 5, col 12 -> 0-indexed (11, 4))
+    term.vt_write(b"\x1b[5;12H");
+    assert_eq!(term.cursor_position(), (11, 4));
+}
+
+#[test]
+fn test_format_primary_screen_replay_while_in_alt_screen() {
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 40,
+            rows: 10,
+            scrollback_max_bytes: 2 * 1024 * 1024,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("term");
+
+    for i in 0..30 {
+        term.vt_write(format!("primary-line-{i:02}\r\n").as_bytes());
+    }
+    term.vt_write(b"primary-bottom-marker");
+    assert!(!term.is_alt_screen());
+
+    // Direct primary-screen replay fast path.
+    let direct_replay = term
+        .format_primary_screen_replay(50)
+        .expect("primary replay while on primary screen");
+    let direct_str = String::from_utf8_lossy(&direct_replay);
+    assert!(direct_str.contains("primary-line-00"));
+    assert!(direct_str.contains("primary-bottom-marker"));
+
+    // Enter alt screen (?1049h) and draw alt-only content.
+    term.vt_write(b"\x1b[?1049h\x1b[2J\x1b[Halt-screen-tui-only");
+    assert!(term.is_alt_screen());
+
+    let alt_replay = term
+        .format_primary_screen_replay(50)
+        .expect("primary replay while in alt screen");
+
+    // Original terminal must remain untouched on the alt screen.
+    assert!(term.is_alt_screen());
+
+    let replay_str = String::from_utf8_lossy(&alt_replay);
+    assert!(
+        replay_str.contains("primary-line-00"),
+        "expected primary scrollback preserved, got: {replay_str:?}"
+    );
+    assert!(
+        replay_str.contains("primary-bottom-marker"),
+        "expected primary active content preserved, got: {replay_str:?}"
+    );
+    assert!(
+        !replay_str.contains("alt-screen-tui-only"),
+        "alt-screen content must not leak into primary screen replay"
+    );
+
+    // Replaying into a fresh terminal restores primary screen + scrollback.
+    let mut restored = Terminal::new(
+        TerminalConfig {
+            cols: 40,
+            rows: 10,
+            scrollback_max_bytes: 2 * 1024 * 1024,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("restored");
+    restored.vt_write(&alt_replay);
+    assert!(!restored.is_alt_screen());
+    assert!(
+        restored.scrollback_rows() >= 20,
+        "expected restored scrollback rows >= 20, got {}",
+        restored.scrollback_rows()
+    );
+    let visible_text: String = (0..10)
+        .map(|y| {
+            restored
+                .viewport_row_cells(y)
+                .into_iter()
+                .map(|c| c.codepoint)
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        visible_text.contains("primary-bottom-marker"),
+        "expected visible restored screen to contain primary-bottom-marker, got:\n{visible_text}"
+    );
+}
+
+#[test]
+fn test_set_write_pty_enabled_toggle_for_silent_replay() {
+    let events = Arc::new(Mutex::new(Vec::<TerminalEvent>::new()));
+    let ev_clone = Arc::clone(&events);
+
+    let mut term = Terminal::new(
+        TerminalConfig {
+            enable_write_pty: false,
+            ..Default::default()
+        },
+        Some(Box::new(move |ev| {
+            ev_clone.lock().unwrap().push(ev);
+        })),
+    )
+    .expect("term");
+
+    // Silent replay phase: DA1, Bell, OSC 52, OSC 0 title must not emit callbacks.
+    term.vt_write(b"\x1b[c\x07\x1b]52;c;aGk=\x07\x1b]0;old-title\x07");
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "silent replay must emit no PTY/bell/clipboard/title events"
+    );
+
+    // Re-enable before waking live PTY.
+    term.set_write_pty_enabled(true).expect("enable write_pty");
+    term.vt_write(b"\x1b[c\x07");
+    {
+        let recorded = events.lock().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|e| matches!(e, TerminalEvent::WritePty(_))),
+            "expected WritePty response after set_write_pty_enabled(true)"
+        );
+        assert!(
+            recorded.iter().any(|e| matches!(e, TerminalEvent::Bell)),
+            "expected Bell after set_write_pty_enabled(true)"
+        );
+    }
+
+    // Can disable again symmetrically.
+    events.lock().unwrap().clear();
+    term.set_write_pty_enabled(false)
+        .expect("disable write_pty");
+    term.vt_write(b"\x1b[c\x07\x1b]0;suppressed\x07");
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "expected callbacks silenced again after set_write_pty_enabled(false)"
+    );
 }

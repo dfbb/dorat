@@ -5,12 +5,21 @@
 //! - Windows: `[ <ws-icon> ] [ ⚙ ] [ Tab 1 × ] [ Tab 2 × ] ... [WindowDrag gap] [ + ] [ — ][ □ ][ × ]`
 
 use dorat_core::Rgb;
+use dorat_core::config::Config;
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
 use dorat_core::icons::{
-    DEFAULT_WORKSPACE_ICON_ID, WORKSPACE_ICONS, resolve_workspace_icon, workspace_icon_index,
+    DEFAULT_WORKSPACE_ICON_ID, UiIconId, WORKSPACE_ICONS, resolve_workspace_icon,
+    workspace_icon_index,
 };
 use dorat_core::theme::parse_color;
 use dorat_core::workspace::{TabExitState, TabId, TabMeta, Workspace, WorkspaceId};
+
+use crate::content_processor::CellSpan;
+use crate::modals::{
+    ActiveModal, ContextMenuAction, ContextMenuLayout, ContextMenuState, InlineTabRename,
+    ModalAction, ModalLayout, ModalLayoutInput, compute_context_menu_layout, compute_modal_layout,
+};
+use crate::render_scene::IconAtlasKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlatformChrome {
@@ -86,7 +95,7 @@ pub enum PopoverAction {
     DeleteWorkspaceRequest(WorkspaceId),
     DeleteWorkspaceConfirm(WorkspaceId),
     DeleteWorkspaceCancel,
-    // Settings popover actions
+    // Settings popover actions (kept for backwards compatibility and shortcut helpers)
     SelectTheme(String),
     PrevTheme,
     NextTheme,
@@ -111,6 +120,7 @@ pub enum HitTarget {
     SettingsButton,
     Tab(TabId),
     TabClose(TabId),
+    InlineTabRenameField(TabId),
     NewTabButton,
     WindowDrag,
     CaptionMin,
@@ -120,6 +130,11 @@ pub enum HitTarget {
     EmptyStateNewTab,
     PopoverBackground,
     PopoverItem(PopoverAction),
+    ModalBackdrop,
+    ModalSurface,
+    ModalItem(ModalAction),
+    ContextMenuBackdrop,
+    ContextMenuItem(ContextMenuAction),
     Terminal,
 }
 
@@ -135,6 +150,7 @@ pub struct ChromeButton {
     pub danger: bool,
     pub color_dot: Option<Rgb>,
     pub icon_index: Option<u8>,
+    pub icon_atlas: IconAtlasKind,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -179,6 +195,13 @@ pub struct ChromeViewState {
     pub tabs: Vec<TabMeta>,
     pub active_tab_id: Option<TabId>,
     pub popover: PopoverKind,
+    pub active_modal: ActiveModal,
+    pub inline_tab_rename: Option<InlineTabRename>,
+    pub context_menu: Option<ContextMenuState>,
+    pub hovered_url_spans: Vec<CellSpan>,
+    pub config: Config,
+    pub history_dir_display: String,
+    pub is_macos: bool,
     pub is_remote: bool,
     pub remote_host_label: Option<String>,
     pub remote_listening: Option<String>,
@@ -208,6 +231,13 @@ impl Default for ChromeViewState {
             tabs: Vec::new(),
             active_tab_id: None,
             popover: PopoverKind::None,
+            active_modal: ActiveModal::None,
+            inline_tab_rename: None,
+            context_menu: None,
+            hovered_url_spans: Vec::new(),
+            config: Config::default(),
+            history_dir_display: "~/.dorat/history".to_string(),
+            is_macos: cfg!(target_os = "macos"),
             is_remote: false,
             remote_host_label: None,
             remote_listening: None,
@@ -249,6 +279,10 @@ pub struct ChromeLayout {
     pub exit_banner: Option<ExitBannerLayout>,
     pub empty_state: Option<EmptyStateLayout>,
     pub popover: Option<PopoverLayout>,
+    pub modal: Option<ModalLayout>,
+    pub inline_tab_rename: Option<InlineTabRename>,
+    pub context_menu: Option<ContextMenuLayout>,
+    pub hovered_url_spans: Vec<CellSpan>,
     pub terminal_viewport: RectF,
 }
 
@@ -331,7 +365,7 @@ impl ChromeLayout {
             PlatformChrome::Windows => None,
         };
 
-        // Active workspace icon-only entry button (no workspace name text in top bar).
+        // Active workspace icon-only entry button (Workspace 64-icon atlas).
         let active_ws = state
             .active_workspace_id
             .as_deref()
@@ -351,21 +385,30 @@ impl ChromeLayout {
             danger: false,
             color_dot: None,
             icon_index: Some(ws_icon_idx),
+            icon_atlas: IconAtlasKind::Workspace,
         };
         cursor_x = workspace_button.rect.right() + CTRL_GAP;
 
-        // Settings button: [ ⚙ ]
+        // Settings button using modern Macintosh UI SVG atlas (`UiIconId::Settings`).
+        let settings_active = state.popover == PopoverKind::Settings
+            || matches!(
+                state.active_modal,
+                ActiveModal::Settings { .. }
+                    | ActiveModal::ThemeBrowser { .. }
+                    | ActiveModal::FontBrowser { .. }
+            );
         let settings_button = ChromeButton {
             rect: RectF::new(cursor_x, btn_y, SETTINGS_BTN_W, BTN_H),
-            label: "\u{2699}".to_string(),
-            sublabel: None,
+            label: String::new(),
+            sublabel: Some("Settings".to_string()),
             target: HitTarget::SettingsButton,
             enabled: true,
-            active: state.popover == PopoverKind::Settings,
+            active: settings_active,
             hovered: state.hovered_target.as_ref() == Some(&HitTarget::SettingsButton),
             danger: false,
             color_dot: None,
-            icon_index: None,
+            icon_index: Some(UiIconId::Settings.index()),
+            icon_atlas: IconAtlasKind::Ui,
         };
         cursor_x = settings_button.rect.right() + 8.0;
 
@@ -386,6 +429,7 @@ impl ChromeLayout {
                     danger: false,
                     color_dot: None,
                     icon_index: None,
+                    icon_atlas: IconAtlasKind::Ui,
                 };
                 let c_max = ChromeButton {
                     rect: RectF::new(cap_x0 + each_w, 0.0, each_w, bar_h),
@@ -398,6 +442,7 @@ impl ChromeLayout {
                     danger: false,
                     color_dot: None,
                     icon_index: None,
+                    icon_atlas: IconAtlasKind::Ui,
                 };
                 let c_close = ChromeButton {
                     rect: RectF::new(cap_x0 + 2.0 * each_w, 0.0, each_w, bar_h),
@@ -410,6 +455,7 @@ impl ChromeLayout {
                     danger: true,
                     color_dot: None,
                     icon_index: None,
+                    icon_atlas: IconAtlasKind::Ui,
                 };
                 (Some(c_min), Some(c_max), Some(c_close), cap_x0 - 6.0)
             }
@@ -419,15 +465,16 @@ impl ChromeLayout {
         let new_tab_x = (right_edge - NEW_TAB_BTN_W).max(cursor_x);
         let new_tab_button = ChromeButton {
             rect: RectF::new(new_tab_x, btn_y, NEW_TAB_BTN_W, BTN_H),
-            label: "+".to_string(),
-            sublabel: None,
+            label: String::new(),
+            sublabel: Some("New Tab".to_string()),
             target: HitTarget::NewTabButton,
             enabled: true,
             active: false,
             hovered: state.hovered_target.as_ref() == Some(&HitTarget::NewTabButton),
             danger: false,
             color_dot: None,
-            icon_index: None,
+            icon_index: Some(UiIconId::Plus.index()),
+            icon_atlas: IconAtlasKind::Ui,
         };
 
         // Middle tab strip between settings_button and drag gap / new_tab_button
@@ -435,7 +482,6 @@ impl ChromeLayout {
         let strip_right = (new_tab_button.rect.x - 6.0).max(strip_left);
         let avail_strip_w = (strip_right - strip_left).max(0.0);
 
-        // Leave a minimum drag gap when space permits, while giving tabs generous room.
         let min_drag_reserve = if avail_strip_w > 240.0 { 36.0 } else { 0.0 };
         let tab_budget_w = (avail_strip_w - min_drag_reserve).max(0.0);
 
@@ -530,6 +576,7 @@ impl ChromeLayout {
                         danger: false,
                         color_dot: None,
                         icon_index: None,
+                        icon_atlas: IconAtlasKind::Ui,
                     },
                 })
             }
@@ -546,13 +593,13 @@ impl ChromeLayout {
         let term_w = (win_w - term_side_pad * 2.0).max(0.0);
         let terminal_viewport = RectF::new(term_x, term_y, term_w, term_h);
 
-        // Empty state for named empty workspaces (or remote with 0 tabs)
+        // Empty state for 0-tab workspaces (named or unnamed)
         let empty_state = if state.tabs.is_empty() && active_tab.is_none() {
             let msg = match active_ws.and_then(|w| w.name.as_deref()) {
                 Some(name) if !name.trim().is_empty() => format!("Workspace \"{name}\" has no tabs"),
                 _ => "No open tabs".to_string(),
             };
-            let btn_w = 120.0_f32;
+            let btn_w = 128.0_f32;
             let btn_h = 32.0_f32;
             let cx = terminal_viewport.x + (terminal_viewport.w - btn_w) * 0.5;
             let cy = terminal_viewport.y + (terminal_viewport.h - btn_h) * 0.5 + 16.0;
@@ -560,7 +607,7 @@ impl ChromeLayout {
                 message: msg,
                 new_tab_button: ChromeButton {
                     rect: RectF::new(cx.max(8.0), cy.max(term_y + 24.0), btn_w, btn_h),
-                    label: "+ New Tab".to_string(),
+                    label: "New Tab".to_string(),
                     sublabel: None,
                     target: HitTarget::EmptyStateNewTab,
                     enabled: true,
@@ -568,7 +615,8 @@ impl ChromeLayout {
                     hovered: state.hovered_target.as_ref() == Some(&HitTarget::EmptyStateNewTab),
                     danger: false,
                     color_dot: None,
-                    icon_index: None,
+                    icon_index: Some(UiIconId::Plus.index()),
+                    icon_atlas: IconAtlasKind::Ui,
                 },
             })
         } else {
@@ -578,13 +626,44 @@ impl ChromeLayout {
         // Popover overlays
         let popover = match state.popover {
             PopoverKind::None => None,
-            PopoverKind::Workspace => {
-                Some(build_workspace_popover(workspace_button.rect.x, bar_h + 4.0, win_w, win_h, state))
-            }
-            PopoverKind::Settings => {
-                Some(build_settings_popover(settings_button.rect.x, bar_h + 4.0, win_w, win_h, state))
-            }
+            PopoverKind::Workspace => Some(build_workspace_popover(
+                workspace_button.rect.x,
+                bar_h + 4.0,
+                win_w,
+                win_h,
+                state,
+            )),
+            PopoverKind::Settings => Some(build_settings_popover(
+                settings_button.rect.x,
+                bar_h + 4.0,
+                win_w,
+                win_h,
+                state,
+            )),
         };
+
+        // Foreground modal layout (strictly clamped inside win_w x win_h)
+        let modal_input = ModalLayoutInput {
+            modal: &state.active_modal,
+            win_w,
+            win_h,
+            is_macos: state.is_macos,
+            is_remote: state.is_remote,
+            remote_host_label: state.remote_host_label.as_deref(),
+            remote_listening: state.remote_listening.as_deref(),
+            connected_clients: state.connected_clients,
+            history_dir_display: &state.history_dir_display,
+            config: &state.config,
+            resolved_theme_name: &state.theme_name,
+            status_message: state.status_message.as_deref(),
+            hovered_target: state.hovered_target.as_ref(),
+        };
+        let modal = compute_modal_layout(&modal_input);
+
+        // Selection context menu layout
+        let context_menu = state.context_menu.as_ref().map(|menu| {
+            compute_context_menu_layout(menu, win_w, win_h, state.hovered_target.as_ref())
+        });
 
         Self {
             platform,
@@ -603,6 +682,10 @@ impl ChromeLayout {
             exit_banner,
             empty_state,
             popover,
+            modal,
+            inline_tab_rename: state.inline_tab_rename.clone(),
+            context_menu,
+            hovered_url_spans: state.hovered_url_spans.clone(),
             terminal_viewport,
         }
     }
@@ -612,13 +695,23 @@ impl ChromeLayout {
         self.terminal_viewport
     }
 
-    /// Hit-tests window-local coordinates `(x, y)` in logical points/pixels matching `compute`.
+    /// Hit-tests window-local coordinates `(x, y)` in logical points matching `compute`.
     pub fn hit_test(&self, x: f32, y: f32) -> HitTarget {
         if !x.is_finite() || !y.is_finite() {
             return HitTarget::None;
         }
 
-        // 1. Open popover captures clicks first.
+        // 0. Open selection context menu captures clicks first.
+        if let Some(menu) = &self.context_menu {
+            return menu.hit_test(x, y);
+        }
+
+        // 1. Open foreground modal captures all clicks before popovers/topbar/terminal.
+        if let Some(modal) = &self.modal {
+            return modal.hit_test(x, y);
+        }
+
+        // 2. Open popover captures clicks before topbar/terminal.
         if let Some(pop) = &self.popover {
             for item in &pop.items {
                 if item.rect.contains(x, y) {
@@ -633,7 +726,7 @@ impl ChromeLayout {
             }
         }
 
-        // 2. Top bar controls in exact order.
+        // 3. Top bar controls in exact order.
         if self.topbar_rect.contains(x, y) {
             if let Some(tl) = self.traffic_lights_rect
                 && tl.contains(x, y)
@@ -647,6 +740,12 @@ impl ChromeLayout {
                 return HitTarget::SettingsButton;
             }
             for tab in &self.tabs {
+                if let Some(inline) = &self.inline_tab_rename
+                    && inline.tab_id == tab.tab_id
+                    && tab.rect.contains(x, y)
+                {
+                    return HitTarget::InlineTabRenameField(tab.tab_id.clone());
+                }
                 if tab.close_rect.contains(x, y) {
                     return HitTarget::TabClose(tab.tab_id.clone());
                 }
@@ -675,7 +774,7 @@ impl ChromeLayout {
             return HitTarget::WindowDrag;
         }
 
-        // 3. Exit banner restart button.
+        // 4. Exit banner restart button.
         if let Some(banner) = &self.exit_banner {
             if banner.restart_button.rect.contains(x, y) {
                 return banner.restart_button.target.clone();
@@ -685,14 +784,14 @@ impl ChromeLayout {
             }
         }
 
-        // 4. Empty workspace CTA button.
+        // 5. Empty workspace CTA button.
         if let Some(empty) = &self.empty_state
             && empty.new_tab_button.rect.contains(x, y)
         {
             return HitTarget::EmptyStateNewTab;
         }
 
-        // 5. Terminal viewport.
+        // 6. Terminal viewport.
         if self.terminal_viewport.contains(x, y) {
             return HitTarget::Terminal;
         }
@@ -716,7 +815,7 @@ fn build_workspace_popover(
     win_h: f32,
     state: &ChromeViewState,
 ) -> PopoverLayout {
-    let pop_w = 288.0_f32.min((win_w - 16.0).max(200.0));
+    let pop_w = 316.0_f32.min((win_w - 16.0).max(200.0));
     let pop_x = anchor_x.clamp(8.0, (win_w - pop_w - 8.0).max(8.0));
     let pad = 10.0_f32;
     let inner_w = (pop_w - pad * 2.0).max(0.0);
@@ -724,18 +823,6 @@ fn build_workspace_popover(
     let gap = 4.0_f32;
     let mut items = Vec::new();
     let mut notices = Vec::new();
-
-    // Populate top notices before laying out rows so notices never overlap buttons.
-    if let Some(del_id) = state.pending_delete_workspace.as_deref()
-        && let Some(ws) = state.workspaces.iter().find(|w| w.id == del_id)
-    {
-        let name = ws
-            .name
-            .as_deref()
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or("(Unnamed)");
-        notices.push(format!("Confirm deleting \"{name}\" and its live tabs?"));
-    }
 
     if let Some(picker_ws_id) = state.icon_picker_workspace.as_deref()
         && let Some(ws) = state.workspaces.iter().find(|w| w.id == picker_ws_id)
@@ -758,9 +845,9 @@ fn build_workspace_popover(
         anchor_y + 28.0 + (notices.len() as f32) * 18.0 + 4.0
     };
 
-    let icon_btn_w = 26.0_f32;
-    let small_w = 24.0_f32;
-    let select_w = (inner_w - icon_btn_w - small_w * 3.0 - gap * 4.0).max(60.0);
+    let icon_btn_w = 24.0_f32;
+    let small_w = 22.0_f32;
+    let select_w = (inner_w - icon_btn_w - small_w * 4.0 - gap * 5.0).max(56.0);
 
     for ws in &state.workspaces {
         let is_active = state.active_workspace_id.as_deref() == Some(ws.id.as_str());
@@ -774,6 +861,7 @@ fn build_workspace_popover(
         let ws_icon_meta = resolve_workspace_icon(&ws.icon);
         let picker_open_for_ws = state.icon_picker_workspace.as_deref() == Some(ws.id.as_str());
 
+        // Workspace preset icon button (Workspace atlas)
         let icon_toggle_target =
             HitTarget::PopoverItem(PopoverAction::ToggleWorkspaceIconPicker(ws.id.clone()));
         items.push(ChromeButton {
@@ -787,6 +875,7 @@ fn build_workspace_popover(
             danger: false,
             color_dot: None,
             icon_index: Some(ws_icon_meta.index),
+            icon_atlas: IconAtlasKind::Workspace,
         });
 
         let select_x = pop_x + pad + icon_btn_w + gap;
@@ -802,12 +891,14 @@ fn build_workspace_popover(
             danger: false,
             color_dot: Some(dot),
             icon_index: None,
+            icon_atlas: IconAtlasKind::Workspace,
         });
 
+        // Modern Macintosh UI SVG action buttons: Rename, Color, IconGrid, Trash
         let rename_target = HitTarget::PopoverItem(PopoverAction::RenameWorkspace(ws.id.clone()));
         items.push(ChromeButton {
             rect: RectF::new(select_x + select_w + gap, y, small_w, row_h),
-            label: "R".to_string(),
+            label: String::new(),
             sublabel: Some("Rename".to_string()),
             target: rename_target.clone(),
             enabled: true,
@@ -815,26 +906,28 @@ fn build_workspace_popover(
             hovered: state.hovered_target.as_ref() == Some(&rename_target),
             danger: false,
             color_dot: None,
-            icon_index: None,
+            icon_index: Some(UiIconId::Rename.index()),
+            icon_atlas: IconAtlasKind::Ui,
         });
 
         let color_target =
             HitTarget::PopoverItem(PopoverAction::CycleWorkspaceColor(ws.id.clone()));
         items.push(ChromeButton {
             rect: RectF::new(select_x + select_w + small_w + gap * 2.0, y, small_w, row_h),
-            label: "\u{25CF}".to_string(),
+            label: String::new(),
             sublabel: Some("Color".to_string()),
             target: color_target.clone(),
             enabled: true,
             active: false,
             hovered: state.hovered_target.as_ref() == Some(&color_target),
             danger: false,
-            color_dot: Some(dot),
-            icon_index: None,
+            color_dot: None,
+            icon_index: Some(UiIconId::Palette.index()),
+            icon_atlas: IconAtlasKind::Ui,
         });
 
-        let delete_target =
-            HitTarget::PopoverItem(PopoverAction::DeleteWorkspaceRequest(ws.id.clone()));
+        let icon_grid_target =
+            HitTarget::PopoverItem(PopoverAction::ToggleWorkspaceIconPicker(ws.id.clone()));
         items.push(ChromeButton {
             rect: RectF::new(
                 select_x + select_w + small_w * 2.0 + gap * 3.0,
@@ -842,7 +935,28 @@ fn build_workspace_popover(
                 small_w,
                 row_h,
             ),
-            label: "\u{00D7}".to_string(),
+            label: String::new(),
+            sublabel: Some("Icon".to_string()),
+            target: icon_grid_target.clone(),
+            enabled: true,
+            active: picker_open_for_ws,
+            hovered: state.hovered_target.as_ref() == Some(&icon_grid_target),
+            danger: false,
+            color_dot: None,
+            icon_index: Some(UiIconId::IconGrid.index()),
+            icon_atlas: IconAtlasKind::Ui,
+        });
+
+        let delete_target =
+            HitTarget::PopoverItem(PopoverAction::DeleteWorkspaceRequest(ws.id.clone()));
+        items.push(ChromeButton {
+            rect: RectF::new(
+                select_x + select_w + small_w * 3.0 + gap * 4.0,
+                y,
+                small_w,
+                row_h,
+            ),
+            label: String::new(),
             sublabel: Some("Delete".to_string()),
             target: delete_target.clone(),
             enabled: true,
@@ -850,7 +964,8 @@ fn build_workspace_popover(
             hovered: state.hovered_target.as_ref() == Some(&delete_target),
             danger: true,
             color_dot: None,
-            icon_index: None,
+            icon_index: Some(UiIconId::Trash.index()),
+            icon_atlas: IconAtlasKind::Ui,
         });
         y += row_h + gap;
 
@@ -881,51 +996,20 @@ fn build_workspace_popover(
                     danger: false,
                     color_dot: None,
                     icon_index: Some(meta.index),
+                    icon_atlas: IconAtlasKind::Workspace,
                 });
             }
             let grid_rows = WORKSPACE_ICONS.len().div_ceil(GRID_COLS) as f32;
             y += grid_rows * tile_sz + (grid_rows - 1.0).max(0.0) * tile_gap + gap;
         }
-
-        if state.pending_delete_workspace.as_deref() == Some(ws.id.as_str()) {
-            let half_w = (inner_w - gap) * 0.5;
-            let confirm_target =
-                HitTarget::PopoverItem(PopoverAction::DeleteWorkspaceConfirm(ws.id.clone()));
-            items.push(ChromeButton {
-                rect: RectF::new(pop_x + pad, y, half_w, row_h),
-                label: "Confirm Delete".to_string(),
-                sublabel: None,
-                target: confirm_target.clone(),
-                enabled: true,
-                active: false,
-                hovered: state.hovered_target.as_ref() == Some(&confirm_target),
-                danger: true,
-                color_dot: None,
-                icon_index: None,
-            });
-            let cancel_target = HitTarget::PopoverItem(PopoverAction::DeleteWorkspaceCancel);
-            items.push(ChromeButton {
-                rect: RectF::new(pop_x + pad + half_w + gap, y, half_w, row_h),
-                label: "Cancel".to_string(),
-                sublabel: None,
-                target: cancel_target.clone(),
-                enabled: true,
-                active: false,
-                hovered: state.hovered_target.as_ref() == Some(&cancel_target),
-                danger: false,
-                color_dot: None,
-                icon_index: None,
-            });
-            y += row_h + gap;
-        }
     }
 
-    // "+ New Workspace" button at bottom
+    // "+ New Workspace" button at bottom (with UI Plus icon)
     y += 4.0;
     let create_target = HitTarget::PopoverItem(PopoverAction::CreateWorkspace);
     items.push(ChromeButton {
         rect: RectF::new(pop_x + pad, y, inner_w, row_h),
-        label: "+ New Workspace".to_string(),
+        label: "New Workspace".to_string(),
         sublabel: None,
         target: create_target.clone(),
         enabled: true,
@@ -933,7 +1017,8 @@ fn build_workspace_popover(
         hovered: state.hovered_target.as_ref() == Some(&create_target),
         danger: false,
         color_dot: None,
-        icon_index: None,
+        icon_index: Some(UiIconId::Plus.index()),
+        icon_atlas: IconAtlasKind::Ui,
     });
     y += row_h + pad;
 
@@ -991,7 +1076,6 @@ fn build_settings_popover(
     let mut y = anchor_y + 28.0 + (notices.len() as f32) * 18.0 + 4.0;
     let mut items = Vec::new();
 
-    // Theme prev / label / next
     let step_w = 32.0_f32;
     let mid_w = (inner_w - step_w * 2.0 - gap * 2.0).max(60.0);
     let is_hovered = |t: &HitTarget| state.hovered_target.as_ref() == Some(t);
@@ -1006,6 +1090,7 @@ fn build_settings_popover(
         danger: false,
         color_dot: None,
         icon_index: None,
+        icon_atlas: IconAtlasKind::Ui,
     });
     items.push(ChromeButton {
         rect: RectF::new(pop_x + pad + step_w + gap, y, mid_w, row_h),
@@ -1018,6 +1103,7 @@ fn build_settings_popover(
         danger: false,
         color_dot: None,
         icon_index: None,
+        icon_atlas: IconAtlasKind::Ui,
     });
     items.push(ChromeButton {
         rect: RectF::new(pop_x + pad + step_w + mid_w + gap * 2.0, y, step_w, row_h),
@@ -1030,10 +1116,10 @@ fn build_settings_popover(
         danger: false,
         color_dot: None,
         icon_index: None,
+        icon_atlas: IconAtlasKind::Ui,
     });
     y += row_h + gap;
 
-    // Font size - / reset / +
     items.push(ChromeButton {
         rect: RectF::new(pop_x + pad, y, step_w, row_h),
         label: "A-".to_string(),
@@ -1045,6 +1131,7 @@ fn build_settings_popover(
         danger: false,
         color_dot: None,
         icon_index: None,
+        icon_atlas: IconAtlasKind::Ui,
     });
     items.push(ChromeButton {
         rect: RectF::new(pop_x + pad + step_w + gap, y, mid_w, row_h),
@@ -1057,6 +1144,7 @@ fn build_settings_popover(
         danger: false,
         color_dot: None,
         icon_index: None,
+        icon_atlas: IconAtlasKind::Ui,
     });
     items.push(ChromeButton {
         rect: RectF::new(pop_x + pad + step_w + mid_w + gap * 2.0, y, step_w, row_h),
@@ -1069,10 +1157,10 @@ fn build_settings_popover(
         danger: false,
         color_dot: None,
         icon_index: None,
+        icon_atlas: IconAtlasKind::Ui,
     });
     y += row_h + gap;
 
-    // Opacity - / display / +
     let opacity_pct = (state.opacity * 100.0).round() as u32;
     items.push(ChromeButton {
         rect: RectF::new(pop_x + pad, y, step_w, row_h),
@@ -1085,6 +1173,7 @@ fn build_settings_popover(
         danger: false,
         color_dot: None,
         icon_index: None,
+        icon_atlas: IconAtlasKind::Ui,
     });
     items.push(ChromeButton {
         rect: RectF::new(pop_x + pad + step_w + gap, y, mid_w, row_h),
@@ -1097,6 +1186,7 @@ fn build_settings_popover(
         danger: false,
         color_dot: None,
         icon_index: None,
+        icon_atlas: IconAtlasKind::Ui,
     });
     items.push(ChromeButton {
         rect: RectF::new(pop_x + pad + step_w + mid_w + gap * 2.0, y, step_w, row_h),
@@ -1109,11 +1199,11 @@ fn build_settings_popover(
         danger: false,
         color_dot: None,
         icon_index: None,
+        icon_atlas: IconAtlasKind::Ui,
     });
     y += row_h + gap;
 
     if state.is_remote {
-        // Remote mode: Fit Remote PTY button, NO Stop Server / Remote Toggle
         items.push(ChromeButton {
             rect: RectF::new(pop_x + pad, y, inner_w, row_h),
             label: "Fit Remote PTY".to_string(),
@@ -1125,10 +1215,10 @@ fn build_settings_popover(
             danger: false,
             color_dot: None,
             icon_index: None,
+            icon_atlas: IconAtlasKind::Ui,
         });
         y += row_h + gap;
     } else {
-        // Local mode: Remote access toggle (disabled with hint if remote.password unset/short)
         let toggle_label = if !state.remote_password_configured {
             "Remote Access: Set password in config.toml".to_string()
         } else if state.remote_enabled {
@@ -1151,11 +1241,11 @@ fn build_settings_popover(
             danger: false,
             color_dot: None,
             icon_index: None,
+            icon_atlas: IconAtlasKind::Ui,
         });
         y += row_h + gap;
     }
 
-    // Open config.toml
     items.push(ChromeButton {
         rect: RectF::new(pop_x + pad, y, inner_w, row_h),
         label: "Open config.toml".to_string(),
@@ -1166,11 +1256,11 @@ fn build_settings_popover(
         hovered: is_hovered(&HitTarget::PopoverItem(PopoverAction::OpenConfigFile)),
         danger: false,
         color_dot: None,
-        icon_index: None,
+        icon_index: Some(UiIconId::ExternalLink.index()),
+        icon_atlas: IconAtlasKind::Ui,
     });
     y += row_h + gap;
 
-    // Local mode ONLY: Stop Background Server & Quit (2-step confirmation)
     if !state.is_remote {
         if state.pending_stop_server_confirm {
             let half_w = (inner_w - gap) * 0.5;
@@ -1185,6 +1275,7 @@ fn build_settings_popover(
                 danger: true,
                 color_dot: None,
                 icon_index: None,
+                icon_atlas: IconAtlasKind::Ui,
             });
             items.push(ChromeButton {
                 rect: RectF::new(pop_x + pad + half_w + gap, y, half_w, row_h),
@@ -1197,6 +1288,7 @@ fn build_settings_popover(
                 danger: false,
                 color_dot: None,
                 icon_index: None,
+                icon_atlas: IconAtlasKind::Ui,
             });
         } else {
             items.push(ChromeButton {
@@ -1210,6 +1302,7 @@ fn build_settings_popover(
                 danger: true,
                 color_dot: None,
                 icon_index: None,
+                icon_atlas: IconAtlasKind::Ui,
             });
         }
         y += row_h + gap;

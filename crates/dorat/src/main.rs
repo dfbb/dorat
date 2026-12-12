@@ -1,14 +1,18 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use dorat_core::config::{default_config_path, load_config_lenient};
+use dorat_core::config::{
+    Config, default_config_path, load_config_lenient, update_config_in_place_batch,
+};
+use dorat_core::ipc_path::history_dir;
 use dorat_core::protocol::{ClientControl, ServerControl};
 use dorat_core::security::{SecurityError, normalize_remote_host};
 use dorat_gui::{GuiEndpoint, GuiLaunchOpts};
 use dorat_server::{
-    ServerOpts, ensure_local_server_running, is_local_server_running, run_server,
+    ServerOpts, ensure_local_server_running_with_history_dir, is_local_server_running, run_server,
     send_server_admin_cmd,
 };
 
@@ -109,6 +113,7 @@ fn print_help() {
          ENVIRONMENT:\n\
            DORAT_CONFIG_DIR      Override config directory\n\
            DORAT_STATE_DIR       Override runtime/state directory\n\
+           DORAT_HISTORY_DIR     Override persistent history/session directory\n\
            DORAT_REMOTE_PASSWORD Password for --remote-host (overrides config.toml)\n\
            DORAT_WEB_DIR         Serve Web terminal assets from disk (dev override)"
     );
@@ -121,6 +126,26 @@ fn init_tracing() {
         .with_env_filter(filter)
         .with_target(false)
         .try_init();
+}
+
+/// Best-effort materialization of a complete default `config.toml` (all keys & tables)
+/// on first launch when no config file exists yet. Non-fatal if the directory is read-only.
+fn ensure_initial_config_materialized(config_path: &Path) {
+    let missing = matches!(
+        std::fs::symlink_metadata(config_path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    );
+    if !missing {
+        return;
+    }
+    let cfg = Config::default();
+    if let Err(e) = update_config_in_place_batch(config_path, &cfg, &[]) {
+        tracing::warn!(
+            path = %config_path.display(),
+            error = %e,
+            "failed to materialize initial config.toml; continuing with in-memory defaults"
+        );
+    }
 }
 
 fn main() -> ExitCode {
@@ -149,6 +174,10 @@ fn main() -> ExitCode {
         }
         CliCommand::ServerRun => {
             init_tracing();
+            let config_path = default_config_path();
+            ensure_initial_config_materialized(&config_path);
+            let state_dir = dorat_core::state_dir();
+            let hist_dir = history_dir(None);
             let rt = match tokio::runtime::Runtime::new() {
                 Ok(rt) => rt,
                 Err(e) => {
@@ -156,7 +185,12 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let opts = ServerOpts::default();
+            let opts = ServerOpts {
+                config_path,
+                state_dir,
+                history_dir: hist_dir,
+                ..ServerOpts::default()
+            };
             match rt.block_on(run_server(opts)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
@@ -236,6 +270,7 @@ fn main() -> ExitCode {
         }
         CliCommand::ServerRestart => {
             let state_dir = dorat_core::state_dir();
+            let hist_dir = history_dir(None);
             let exe = match std::env::current_exe() {
                 Ok(p) => p,
                 Err(e) => {
@@ -257,7 +292,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
-            match ensure_local_server_running(&state_dir, &exe) {
+            match ensure_local_server_running_with_history_dir(&state_dir, &hist_dir, &exe) {
                 Ok(()) => {
                     println!("dorat server: restarted");
                     ExitCode::SUCCESS
@@ -271,7 +306,9 @@ fn main() -> ExitCode {
         CliCommand::LocalGui => {
             init_tracing();
             let state_dir = dorat_core::state_dir();
+            let hist_dir = history_dir(None);
             let config_path = default_config_path();
+            ensure_initial_config_materialized(&config_path);
             let exe = match std::env::current_exe() {
                 Ok(p) => p,
                 Err(e) => {
@@ -290,7 +327,9 @@ fn main() -> ExitCode {
                 {
                     return ExitCode::SUCCESS;
                 }
-            } else if let Err(e) = ensure_local_server_running(&state_dir, &exe) {
+            } else if let Err(e) =
+                ensure_local_server_running_with_history_dir(&state_dir, &hist_dir, &exe)
+            {
                 eprintln!("failed to start local dorat server: {e}");
                 return ExitCode::FAILURE;
             }
@@ -301,6 +340,7 @@ fn main() -> ExitCode {
                 },
                 config_path,
                 state_dir,
+                history_dir: hist_dir,
             };
             match dorat_gui::run_gui(opts) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -339,6 +379,7 @@ fn main() -> ExitCode {
             }
 
             let config_path = default_config_path();
+            ensure_initial_config_materialized(&config_path);
             let (cfg, _warnings) = load_config_lenient(&config_path);
             let password = std::env::var("DORAT_REMOTE_PASSWORD")
                 .ok()
@@ -361,6 +402,7 @@ fn main() -> ExitCode {
                 },
                 config_path,
                 state_dir: dorat_core::state_dir(),
+                history_dir: history_dir(None),
             };
             match dorat_gui::run_gui(opts) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -373,7 +415,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn wait_until_stopped(state_dir: &std::path::Path, timeout: Duration) -> bool {
+fn wait_until_stopped(state_dir: &Path, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if !is_local_server_running(state_dir) {

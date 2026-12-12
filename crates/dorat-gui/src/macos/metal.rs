@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained, DispatchSemaphore, DispatchTime};
-use dorat_client::{GlyphRequest, QuadInstance, SceneFrame};
+use dorat_client::{GlyphRequest, IconAtlasKind, IconInstance, QuadInstance, RectF, SceneFrame};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{Message, msg_send};
@@ -25,14 +25,15 @@ use objc2_metal::{
     MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice,
     MTLDevice, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion,
     MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLResourceOptions, MTLSize, MTLStorageMode, MTLStoreAction,
-    MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
+    MTLRenderPipelineState, MTLResourceOptions, MTLScissorRect, MTLSize, MTLStorageMode,
+    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 use objc2_quartz_core::{CALayer, CATransaction};
 
 use crate::GuiError;
 use crate::icons_atlas::{
-    ICON_ATLAS_DIM, ICON_TILE_PX, workspace_icon_atlas_bgra, workspace_icon_uv_px,
+    ICON_ATLAS_DIM, ICON_TILE_PX, UI_ICON_ATLAS_DIM, UI_ICON_TILE_PX, ui_icon_atlas_bgra,
+    ui_icon_uv_px, workspace_icon_atlas_bgra, workspace_icon_uv_px,
 };
 use crate::macos::font::{AtlasKind, CoreTextFontAtlas, FontMetrics};
 
@@ -107,6 +108,21 @@ type PendingAtlasTexture = (Retained<ProtocolObject<dyn MTLTexture>>, u32, u64);
 struct PendingAtlasCommit {
     new_gray: Option<PendingAtlasTexture>,
     new_color: Option<PendingAtlasTexture>,
+}
+
+struct IconDrawBatch {
+    atlas: IconAtlasKind,
+    start: usize,
+    count: usize,
+}
+
+struct PreparedOverlayLayer {
+    scissor: Option<MTLScissorRect>,
+    quad_start: usize,
+    quad_count: usize,
+    glyph_start: usize,
+    glyph_count: usize,
+    icon_batches: Vec<IconDrawBatch>,
 }
 
 struct SurfaceSlot {
@@ -285,6 +301,7 @@ pub struct MetalRenderer {
     color_texture_size: u32,
     color_texture_gen: u64,
     icon_texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    ui_icon_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     srgb_colorspace: Option<CFRetained<CGColorSpace>>,
     has_unified_memory: bool,
     surface_storage_mode: MTLStorageMode,
@@ -356,7 +373,20 @@ impl MetalRenderer {
 
         let gray_texture = create_atlas_texture(&device, MTLPixelFormat::R8Unorm, gray_size)?;
         let color_texture = create_atlas_texture(&device, MTLPixelFormat::BGRA8Unorm, color_size)?;
-        let icon_texture = create_icon_atlas_texture(&device, surface_storage_mode)?;
+        let icon_texture = create_static_bgra_atlas_texture(
+            &device,
+            surface_storage_mode,
+            ICON_ATLAS_DIM,
+            workspace_icon_atlas_bgra(),
+            "512x512 workspace icon atlas",
+        )?;
+        let ui_icon_texture = create_static_bgra_atlas_texture(
+            &device,
+            surface_storage_mode,
+            UI_ICON_ATLAS_DIM,
+            ui_icon_atlas_bgra(),
+            "256x256 UI icon atlas",
+        )?;
         let srgb_colorspace = unsafe { CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) };
 
         Ok(Self {
@@ -371,6 +401,7 @@ impl MetalRenderer {
             color_texture_size: color_size,
             color_texture_gen: color_gen,
             icon_texture,
+            ui_icon_texture,
             srgb_colorspace,
             has_unified_memory,
             surface_storage_mode,
@@ -515,10 +546,33 @@ impl MetalRenderer {
             }
         };
 
+        // Filter overlay layers up-front: skip empty layers and any layer whose clamped
+        // physical scissor rectangle has zero width or height (never pass zero-area or
+        // out-of-bounds MTLScissorRect to Metal).
+        let mut active_layers: Vec<(usize, Option<MTLScissorRect>)> =
+            Vec::with_capacity(scene.overlay_layers.len());
+        for (idx, layer) in scene.overlay_layers.iter().enumerate() {
+            if layer.is_empty() {
+                continue;
+            }
+            let scissor = match layer.clip_rect {
+                Some(rect) => match compute_scissor_rect(rect, scale, width_px, height_px) {
+                    Some(sr) => Some(sr),
+                    None => continue,
+                },
+                None => None,
+            };
+            active_layers.push((idx, scissor));
+        }
+
         // Build CPU-side quad and glyph instance arrays (populating font atlas on demand).
         let bg_quad_count = scene.bg_quads.len();
         let overlay_quad_count = scene.overlay_quads.len();
-        let total_quads = bg_quad_count + overlay_quad_count;
+        let layer_quads_total: usize = active_layers
+            .iter()
+            .map(|(idx, _)| scene.overlay_layers[*idx].quads.len())
+            .sum();
+        let total_quads = bg_quad_count + overlay_quad_count + layer_quads_total;
 
         let mut quads: Vec<GpuQuadInst> = Vec::with_capacity(total_quads);
         for q in &scene.bg_quads {
@@ -527,14 +581,30 @@ impl MetalRenderer {
         for q in &scene.overlay_quads {
             quads.push(quad_to_gpu(q));
         }
+        let mut layer_quad_ranges: Vec<(usize, usize)> = Vec::with_capacity(active_layers.len());
+        for &(layer_idx, _) in &active_layers {
+            let start = quads.len();
+            for q in &scene.overlay_layers[layer_idx].quads {
+                quads.push(quad_to_gpu(q));
+            }
+            layer_quad_ranges.push((start, quads.len() - start));
+        }
 
         // Allow up to 3 packing rounds so even a dual gray + color 4096x4096 atlas wrap inside a
-        // single frame rebuilds every instance with valid, non-stale UV coordinates.
+        // single frame rebuilds EVERY glyph instance (terminal + chrome + all scissored overlay
+        // layers) with valid, non-stale UV coordinates.
         let mut term_glyphs: Vec<GpuTextInst> = Vec::with_capacity(scene.glyphs.len());
         let mut overlay_glyphs: Vec<GpuTextInst> = Vec::with_capacity(scene.overlay_glyphs.len());
+        let mut layer_glyphs: Vec<Vec<GpuTextInst>> = active_layers
+            .iter()
+            .map(|(idx, _)| Vec::with_capacity(scene.overlay_layers[*idx].glyphs.len()))
+            .collect();
         for _round in 0..3 {
             term_glyphs.clear();
             overlay_glyphs.clear();
+            for lg in &mut layer_glyphs {
+                lg.clear();
+            }
             let gen_before = self.font_atlas.atlas_generation();
             for g in &scene.glyphs {
                 if let Some(inst) = self.build_glyph_instance(g) {
@@ -546,46 +616,60 @@ impl MetalRenderer {
                     overlay_glyphs.push(inst);
                 }
             }
+            for (pos, &(layer_idx, _)) in active_layers.iter().enumerate() {
+                for g in &scene.overlay_layers[layer_idx].glyphs {
+                    if let Some(inst) = self.build_glyph_instance(g) {
+                        layer_glyphs[pos].push(inst);
+                    }
+                }
+            }
             if self.font_atlas.atlas_generation() == gen_before {
                 break;
             }
         }
 
-        let mut overlay_icon_insts: Vec<GpuTextInst> =
-            Vec::with_capacity(scene.overlay_icons.len());
-        for icon in &scene.overlay_icons {
-            let alpha = if icon.alpha.is_finite() {
-                icon.alpha.clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            if !icon.x.is_finite()
-                || !icon.y.is_finite()
-                || !icon.w.is_finite()
-                || !icon.h.is_finite()
-                || icon.w <= 0.0
-                || icon.h <= 0.0
-                || alpha <= 0.0
-            {
-                continue;
-            }
-            let (ux, uy) = workspace_icon_uv_px(icon.icon_index);
-            overlay_icon_insts.push(GpuTextInst {
-                pos_px: [icon.x * scale, icon.y * scale],
-                size_px: [icon.w * scale, icon.h * scale],
-                uv_px: [ux, uy],
-                uv_size_px: [ICON_TILE_PX as f32, ICON_TILE_PX as f32],
-                fg_color: [1.0, 1.0, 1.0, alpha],
-                color_flag: 1.0,
-                linear_flag: 1.0,
-                _pad: [0.0, 0.0],
+        let layer_text_est: usize = layer_glyphs.iter().map(Vec::len).sum::<usize>()
+            + active_layers
+                .iter()
+                .map(|(idx, _)| scene.overlay_layers[*idx].icons.len())
+                .sum::<usize>();
+        let mut text_insts: Vec<GpuTextInst> = Vec::with_capacity(
+            term_glyphs.len() + overlay_glyphs.len() + scene.overlay_icons.len() + layer_text_est,
+        );
+
+        let term_glyph_count = term_glyphs.len();
+        text_insts.extend_from_slice(&term_glyphs);
+
+        let overlay_glyph_start = text_insts.len();
+        let overlay_glyph_count = overlay_glyphs.len();
+        text_insts.extend_from_slice(&overlay_glyphs);
+
+        let base_icon_batches =
+            append_icon_instances(&scene.overlay_icons, scale, &mut text_insts);
+
+        let mut prepared_layers: Vec<PreparedOverlayLayer> =
+            Vec::with_capacity(active_layers.len());
+        for (pos, &(layer_idx, scissor)) in active_layers.iter().enumerate() {
+            let (quad_start, quad_count) = layer_quad_ranges[pos];
+            let glyph_start = text_insts.len();
+            let glyph_count = layer_glyphs[pos].len();
+            text_insts.extend_from_slice(&layer_glyphs[pos]);
+            let icon_batches = append_icon_instances(
+                &scene.overlay_layers[layer_idx].icons,
+                scale,
+                &mut text_insts,
+            );
+            prepared_layers.push(PreparedOverlayLayer {
+                scissor,
+                quad_start,
+                quad_count,
+                glyph_start,
+                glyph_count,
+                icon_batches,
             });
         }
 
-        let term_glyph_count = term_glyphs.len();
-        let overlay_glyph_count = overlay_glyphs.len();
-        let overlay_icon_count = overlay_icon_insts.len();
-        let total_text_insts = term_glyph_count + overlay_glyph_count + overlay_icon_count;
+        let total_text_insts = text_insts.len();
 
         // Upload instance buffers into the chosen slot's dedicated buffers (safe for triple-buffering).
         {
@@ -605,26 +689,10 @@ impl MetalRenderer {
                     ptr::copy_nonoverlapping(quads.as_ptr(), dst, quads.len());
                 }
             }
-            if total_text_insts > 0 {
+            if !text_insts.is_empty() {
                 let dst = slot.text_buffer.contents().as_ptr().cast::<GpuTextInst>();
                 unsafe {
-                    if !term_glyphs.is_empty() {
-                        ptr::copy_nonoverlapping(term_glyphs.as_ptr(), dst, term_glyphs.len());
-                    }
-                    if !overlay_glyphs.is_empty() {
-                        ptr::copy_nonoverlapping(
-                            overlay_glyphs.as_ptr(),
-                            dst.add(term_glyph_count),
-                            overlay_glyphs.len(),
-                        );
-                    }
-                    if !overlay_icon_insts.is_empty() {
-                        ptr::copy_nonoverlapping(
-                            overlay_icon_insts.as_ptr(),
-                            dst.add(term_glyph_count + overlay_glyph_count),
-                            overlay_icon_insts.len(),
-                        );
-                    }
+                    ptr::copy_nonoverlapping(text_insts.as_ptr(), dst, text_insts.len());
                 }
             }
         }
@@ -704,6 +772,12 @@ impl MetalRenderer {
             }
         };
 
+        let full_scissor = MTLScissorRect {
+            x: 0,
+            y: 0,
+            width: width_px as usize,
+            height: height_px as usize,
+        };
         encoder.setViewport(MTLViewport {
             originX: 0.0,
             originY: 0.0,
@@ -712,6 +786,7 @@ impl MetalRenderer {
             znear: 0.0,
             zfar: 1.0,
         });
+        encoder.setScissorRect(full_scissor);
 
         let uniforms_ptr = NonNull::from(&uniforms).cast::<c_void>();
         let uniforms_len = std::mem::size_of::<FrameUniforms>();
@@ -766,7 +841,7 @@ impl MetalRenderer {
 
         // 4) Chrome, IME preedit, banner & popover glyphs
         if overlay_glyph_count > 0 {
-            let offset = term_glyph_count * std::mem::size_of::<GpuTextInst>();
+            let offset = overlay_glyph_start * std::mem::size_of::<GpuTextInst>();
             encoder.setRenderPipelineState(&self.text_pipeline);
             unsafe {
                 encoder.setVertexBuffer_offset_atIndex(Some(&slot.text_buffer), offset, 0);
@@ -782,27 +857,65 @@ impl MetalRenderer {
             }
         }
 
-        // 5) Chrome & popover 64-icon workspace sprite atlas (reuses text_pipeline unmodified)
-        if overlay_icon_count > 0 {
-            let offset =
-                (term_glyph_count + overlay_glyph_count) * std::mem::size_of::<GpuTextInst>();
-            let icon_uniforms = FrameUniforms {
-                color_atlas_size: ICON_ATLAS_DIM as f32,
-                ..uniforms
-            };
-            let icon_uniforms_ptr = NonNull::from(&icon_uniforms).cast::<c_void>();
-            encoder.setRenderPipelineState(&self.text_pipeline);
-            unsafe {
-                encoder.setVertexBuffer_offset_atIndex(Some(&slot.text_buffer), offset, 0);
-                encoder.setVertexBytes_length_atIndex(icon_uniforms_ptr, uniforms_len, 1);
-                encoder.setFragmentTexture_atIndex(Some(active_gray_tex), 0);
-                encoder.setFragmentTexture_atIndex(Some(&self.icon_texture), 1);
-                encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
-                    MTLPrimitiveType::TriangleStrip,
-                    0,
-                    4,
-                    overlay_icon_count,
-                );
+        // 5) Chrome & popover sprite icons (Workspace 512x512 + UI 256x256, reusing text_pipeline)
+        encode_icon_batches(
+            &encoder,
+            &self.text_pipeline,
+            &slot.text_buffer,
+            &uniforms,
+            active_gray_tex,
+            &self.icon_texture,
+            &self.ui_icon_texture,
+            &base_icon_batches,
+        );
+
+        // 6) Hardware-scissored overlay layers (modals, scroll panels, inline rename, context menu)
+        for layer in &prepared_layers {
+            if let Some(sr) = layer.scissor {
+                encoder.setScissorRect(sr);
+            }
+            if layer.quad_count > 0 {
+                let offset = layer.quad_start * std::mem::size_of::<GpuQuadInst>();
+                encoder.setRenderPipelineState(&self.quad_pipeline);
+                unsafe {
+                    encoder.setVertexBuffer_offset_atIndex(Some(&slot.quad_buffer), offset, 0);
+                    encoder.setVertexBytes_length_atIndex(uniforms_ptr, uniforms_len, 1);
+                    encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                        MTLPrimitiveType::TriangleStrip,
+                        0,
+                        4,
+                        layer.quad_count,
+                    );
+                }
+            }
+            if layer.glyph_count > 0 {
+                let offset = layer.glyph_start * std::mem::size_of::<GpuTextInst>();
+                encoder.setRenderPipelineState(&self.text_pipeline);
+                unsafe {
+                    encoder.setVertexBuffer_offset_atIndex(Some(&slot.text_buffer), offset, 0);
+                    encoder.setVertexBytes_length_atIndex(uniforms_ptr, uniforms_len, 1);
+                    encoder.setFragmentTexture_atIndex(Some(active_gray_tex), 0);
+                    encoder.setFragmentTexture_atIndex(Some(active_color_tex), 1);
+                    encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                        MTLPrimitiveType::TriangleStrip,
+                        0,
+                        4,
+                        layer.glyph_count,
+                    );
+                }
+            }
+            encode_icon_batches(
+                &encoder,
+                &self.text_pipeline,
+                &slot.text_buffer,
+                &uniforms,
+                active_gray_tex,
+                &self.icon_texture,
+                &self.ui_icon_texture,
+                &layer.icon_batches,
+            );
+            if layer.scissor.is_some() {
+                encoder.setScissorRect(full_scissor);
             }
         }
 
@@ -1258,6 +1371,153 @@ impl MetalRenderer {
     }
 }
 
+/// Converts a logical-point `clip_rect` into a clamped physical-pixel `MTLScissorRect`
+/// within `[0, surface_w] × [0, surface_h]`.
+///
+/// Returns `None` when the clamped rectangle has zero width or height (or non-finite inputs),
+/// instructing callers to skip drawing the entire layer without calling `setScissorRect`.
+fn compute_scissor_rect(
+    clip_rect: RectF,
+    scale: f32,
+    surface_w: u32,
+    surface_h: u32,
+) -> Option<MTLScissorRect> {
+    if surface_w == 0 || surface_h == 0 {
+        return None;
+    }
+    if !clip_rect.x.is_finite()
+        || !clip_rect.y.is_finite()
+        || !clip_rect.w.is_finite()
+        || !clip_rect.h.is_finite()
+        || clip_rect.w <= 0.0
+        || clip_rect.h <= 0.0
+    {
+        return None;
+    }
+    let s = f64::from(scale);
+    let max_w = f64::from(surface_w);
+    let max_h = f64::from(surface_h);
+    let x0 = (f64::from(clip_rect.x) * s).floor().clamp(0.0, max_w) as usize;
+    let y0 = (f64::from(clip_rect.y) * s).floor().clamp(0.0, max_h) as usize;
+    let x1 = ((f64::from(clip_rect.x) + f64::from(clip_rect.w)) * s)
+        .ceil()
+        .clamp(0.0, max_w) as usize;
+    let y1 = ((f64::from(clip_rect.y) + f64::from(clip_rect.h)) * s)
+        .ceil()
+        .clamp(0.0, max_h) as usize;
+    let width = x1.saturating_sub(x0);
+    let height = y1.saturating_sub(y0);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    debug_assert!(x0 + width <= surface_w as usize);
+    debug_assert!(y0 + height <= surface_h as usize);
+    Some(MTLScissorRect {
+        x: x0,
+        y: y0,
+        width,
+        height,
+    })
+}
+
+fn append_icon_instances(
+    icons: &[IconInstance],
+    scale: f32,
+    out: &mut Vec<GpuTextInst>,
+) -> Vec<IconDrawBatch> {
+    let mut batches: Vec<IconDrawBatch> = Vec::new();
+    for icon in icons {
+        let alpha = if icon.alpha.is_finite() {
+            icon.alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if !icon.x.is_finite()
+            || !icon.y.is_finite()
+            || !icon.w.is_finite()
+            || !icon.h.is_finite()
+            || icon.w <= 0.0
+            || icon.h <= 0.0
+            || alpha <= 0.0
+        {
+            continue;
+        }
+        let ((ux, uy), tile_px) = match icon.atlas {
+            IconAtlasKind::Workspace => (workspace_icon_uv_px(icon.icon_index), ICON_TILE_PX as f32),
+            IconAtlasKind::Ui => (ui_icon_uv_px(icon.icon_index), UI_ICON_TILE_PX as f32),
+        };
+        let idx = out.len();
+        out.push(GpuTextInst {
+            pos_px: [icon.x * scale, icon.y * scale],
+            size_px: [icon.w * scale, icon.h * scale],
+            uv_px: [ux, uy],
+            uv_size_px: [tile_px, tile_px],
+            fg_color: [1.0, 1.0, 1.0, alpha],
+            color_flag: 1.0,
+            linear_flag: 1.0,
+            _pad: [0.0, 0.0],
+        });
+        if let Some(last) = batches.last_mut()
+            && last.atlas == icon.atlas
+            && last.start + last.count == idx
+        {
+            last.count += 1;
+        } else {
+            batches.push(IconDrawBatch {
+                atlas: icon.atlas,
+                start: idx,
+                count: 1,
+            });
+        }
+    }
+    batches
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_icon_batches(
+    encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    text_pipeline: &ProtocolObject<dyn MTLRenderPipelineState>,
+    text_buffer: &ProtocolObject<dyn MTLBuffer>,
+    base_uniforms: &FrameUniforms,
+    gray_tex: &ProtocolObject<dyn MTLTexture>,
+    workspace_icon_tex: &ProtocolObject<dyn MTLTexture>,
+    ui_icon_tex: &ProtocolObject<dyn MTLTexture>,
+    batches: &[IconDrawBatch],
+) {
+    if batches.is_empty() {
+        return;
+    }
+    let uniforms_len = std::mem::size_of::<FrameUniforms>();
+    encoder.setRenderPipelineState(text_pipeline);
+    for batch in batches {
+        if batch.count == 0 {
+            continue;
+        }
+        let (color_atlas_size, tex) = match batch.atlas {
+            IconAtlasKind::Workspace => (ICON_ATLAS_DIM as f32, workspace_icon_tex),
+            IconAtlasKind::Ui => (UI_ICON_ATLAS_DIM as f32, ui_icon_tex),
+        };
+        let icon_uniforms = FrameUniforms {
+            color_atlas_size,
+            ..*base_uniforms
+        };
+        let icon_uniforms_ptr = NonNull::from(&icon_uniforms).cast::<c_void>();
+        let offset = batch.start * std::mem::size_of::<GpuTextInst>();
+        unsafe {
+            encoder.setVertexBuffer_offset_atIndex(Some(text_buffer), offset, 0);
+            encoder.setVertexBytes_length_atIndex(icon_uniforms_ptr, uniforms_len, 1);
+            encoder.setFragmentTexture_atIndex(Some(gray_tex), 0);
+            encoder.setFragmentTexture_atIndex(Some(tex), 1);
+            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                batch.count,
+            );
+        }
+    }
+}
+
 #[inline]
 fn quad_to_gpu(q: &QuadInstance) -> GpuQuadInst {
     GpuQuadInst {
@@ -1322,16 +1582,20 @@ fn create_atlas_texture(
         .ok_or_else(|| GuiError::Platform(format!("failed to create {size}x{size} atlas texture")))
 }
 
-fn create_icon_atlas_texture(
+fn create_static_bgra_atlas_texture(
     device: &ProtocolObject<dyn MTLDevice>,
     storage_mode: MTLStorageMode,
+    dim: u32,
+    bytes: &[u8],
+    label: &str,
 ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, GuiError> {
-    let dim = ICON_ATLAS_DIM as usize;
+    let dim_usize = dim as usize;
+    debug_assert_eq!(bytes.len(), dim_usize * dim_usize * 4);
     let desc = unsafe {
         MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
             MTLPixelFormat::BGRA8Unorm,
-            dim,
-            dim,
+            dim_usize,
+            dim_usize,
             false,
         )
     };
@@ -1339,15 +1603,14 @@ fn create_icon_atlas_texture(
     desc.setStorageMode(storage_mode);
 
     let tex = device.newTextureWithDescriptor(&desc).ok_or_else(|| {
-        GuiError::Platform("failed to create 512x512 workspace icon atlas texture".to_string())
+        GuiError::Platform(format!("failed to create {label} texture"))
     })?;
 
-    let bytes = workspace_icon_atlas_bgra();
     let region = MTLRegion {
         origin: MTLOrigin { x: 0, y: 0, z: 0 },
         size: MTLSize {
-            width: dim,
-            height: dim,
+            width: dim_usize,
+            height: dim_usize,
             depth: 1,
         },
     };
@@ -1356,7 +1619,7 @@ fn create_icon_atlas_texture(
             region,
             0,
             NonNull::new_unchecked(bytes.as_ptr() as *mut c_void),
-            dim * 4,
+            dim_usize * 4,
         );
     }
     Ok(tex)

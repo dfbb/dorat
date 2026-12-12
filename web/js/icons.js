@@ -5,10 +5,12 @@
 
 export const DEFAULT_WORKSPACE_ICON_ID = "terminal";
 export const WORKSPACE_ICON_COUNT = 64;
+export const UI_ICON_COUNT = 16;
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const XLINK_NS = "http://www.w3.org/1999/xlink";
 const SPRITE_CONTAINER_ID = "dorat-icon-sprite-container";
+const UI_SPRITE_CONTAINER_ID = "dorat-ui-icon-sprite-container";
 
 export const WORKSPACE_ICONS = Object.freeze([
     // Row 0 — Coding
@@ -95,6 +97,52 @@ export const WORKSPACE_ICONS = Object.freeze([
 const ICON_BY_ID = new Map(WORKSPACE_ICONS.map((entry) => [entry.id, entry]));
 
 /**
+ * 16 modern Macintosh-style SVG UI control icons.
+ * Exact 1:1 registry matching crates/dorat-core/src/icons.rs (`UI_ICONS`) and web/ui-icons-sprite.svg.
+ */
+export const UI_ICONS = Object.freeze([
+    Object.freeze({ index: 0, id: "settings", label: "Settings" }),
+    Object.freeze({ index: 1, id: "plus", label: "New" }),
+    Object.freeze({ index: 2, id: "close", label: "Close" }),
+    Object.freeze({ index: 3, id: "rename", label: "Rename" }),
+    Object.freeze({ index: 4, id: "palette", label: "Color" }),
+    Object.freeze({ index: 5, id: "icon-grid", label: "Icon" }),
+    Object.freeze({ index: 6, id: "trash", label: "Delete" }),
+    Object.freeze({ index: 7, id: "copy", label: "Copy" }),
+    Object.freeze({ index: 8, id: "search", label: "Search" }),
+    Object.freeze({ index: 9, id: "external-link", label: "External Link" }),
+    Object.freeze({ index: 10, id: "theme", label: "Theme" }),
+    Object.freeze({ index: 11, id: "font", label: "Font" }),
+    Object.freeze({ index: 12, id: "history", label: "History" }),
+    Object.freeze({ index: 13, id: "keyboard", label: "Keybindings" }),
+    Object.freeze({ index: 14, id: "globe", label: "Remote Access" }),
+    Object.freeze({ index: 15, id: "spark", label: "Content" }),
+]);
+
+const UI_ICON_BY_ID = new Map(UI_ICONS.map((entry) => [entry.id, entry]));
+
+/**
+ * Resolve a UI control icon ID to its metadata entry, or `null` if unknown.
+ */
+export function resolveUiIcon(id) {
+    if (typeof id === "string") {
+        const trimmed = id.trim();
+        const found = UI_ICON_BY_ID.get(trimmed);
+        if (found) {
+            return found;
+        }
+    }
+    return null;
+}
+
+/**
+ * Return true iff `id` is one of the 16 registered Macintosh UI icon slugs.
+ */
+export function isValidUiIcon(id) {
+    return typeof id === "string" && UI_ICON_BY_ID.has(id.trim());
+}
+
+/**
  * Resolve a workspace icon ID to its metadata entry, falling back to `"terminal"`.
  */
 export function resolveWorkspaceIcon(id) {
@@ -123,26 +171,25 @@ export function isValidWorkspaceIcon(id) {
 }
 
 let spriteLoadPromise = null;
+let uiSpriteLoadPromise = null;
 
-/**
- * Fetch `./icons-sprite.svg` once and inject it into a zero-sized (NOT `display: none`)
- * hidden DOM container so `<svg class="ws-icon"><use href="#ws-icon-${id}"></use></svg>`
- * resolves all `<linearGradient>` / `<radialGradient>` URLs reliably on iOS Safari,
- * macOS Safari, Chrome, and Firefox.
- */
-export function ensureIconSpriteLoaded({
-    spriteUrl = "./icons-sprite.svg",
-    doc = globalThis.document,
-    fetchImpl = globalThis.fetch,
-} = {}) {
+function loadSvgSpriteIntoDocument({
+    containerId,
+    spriteUrl,
+    doc,
+    fetchImpl,
+    getCachedPromise,
+    setCachedPromise,
+}) {
     if (!doc || !doc.body) {
         return Promise.resolve(false);
     }
-    if (doc.getElementById(SPRITE_CONTAINER_ID)) {
+    if (doc.getElementById(containerId)) {
         return Promise.resolve(true);
     }
-    if (spriteLoadPromise && doc === globalThis.document) {
-        return spriteLoadPromise;
+    const existing = doc === globalThis.document ? getCachedPromise() : null;
+    if (existing) {
+        return existing;
     }
 
     if (typeof fetchImpl !== "function") {
@@ -156,15 +203,15 @@ export function ensureIconSpriteLoaded({
             cache: "force-cache",
         });
         if (!resp.ok) {
-            throw new Error(`Failed to load icon sprite (${resp.status})`);
+            throw new Error(`Failed to load icon sprite ${spriteUrl} (${resp.status})`);
         }
         const svgText = await resp.text();
-        if (doc.getElementById(SPRITE_CONTAINER_ID)) {
+        if (doc.getElementById(containerId)) {
             return true;
         }
 
         const container = doc.createElement("div");
-        container.id = SPRITE_CONTAINER_ID;
+        container.id = containerId;
         container.setAttribute("aria-hidden", "true");
         // Never use `display: none`: Safari/Firefox fail to resolve url(#gradient) inside display:none trees.
         container.style.position = "absolute";
@@ -191,15 +238,60 @@ export function ensureIconSpriteLoaded({
         return true;
     })().catch((err) => {
         if (doc === globalThis.document) {
-            spriteLoadPromise = null;
+            setCachedPromise(null);
         }
         throw err;
     });
 
     if (doc === globalThis.document) {
-        spriteLoadPromise = promise;
+        setCachedPromise(promise);
     }
     return promise;
+}
+
+/**
+ * Fetch `./icons-sprite.svg` once and inject it into a zero-sized (NOT `display: none`)
+ * hidden DOM container so `<svg class="ws-icon"><use href="#ws-icon-${id}"></use></svg>`
+ * resolves all `<linearGradient>` / `<radialGradient>` URLs reliably on iOS Safari,
+ * macOS Safari, Chrome, and Firefox.
+ */
+export function ensureIconSpriteLoaded({
+    spriteUrl = "./icons-sprite.svg",
+    doc = globalThis.document,
+    fetchImpl = globalThis.fetch,
+} = {}) {
+    return loadSvgSpriteIntoDocument({
+        containerId: SPRITE_CONTAINER_ID,
+        spriteUrl,
+        doc,
+        fetchImpl,
+        getCachedPromise: () => spriteLoadPromise,
+        setCachedPromise: (p) => {
+            spriteLoadPromise = p;
+        },
+    });
+}
+
+/**
+ * Fetch `./ui-icons-sprite.svg` once and inject it into a zero-sized (NOT `display: none`)
+ * hidden DOM container so `<svg class="ui-icon"><use href="#ui-icon-${id}"></use></svg>`
+ * resolves all `<linearGradient>` / `<radialGradient>` URLs reliably across browsers.
+ */
+export function ensureUiIconSpriteLoaded({
+    spriteUrl = "./ui-icons-sprite.svg",
+    doc = globalThis.document,
+    fetchImpl = globalThis.fetch,
+} = {}) {
+    return loadSvgSpriteIntoDocument({
+        containerId: UI_SPRITE_CONTAINER_ID,
+        spriteUrl,
+        doc,
+        fetchImpl,
+        getCachedPromise: () => uiSpriteLoadPromise,
+        setCachedPromise: (p) => {
+            uiSpriteLoadPromise = p;
+        },
+    });
 }
 
 /**
@@ -224,6 +316,37 @@ export function createWorkspaceIconSvg(iconId, sizePx = 20, doc = globalThis.doc
 
     const use = doc.createElementNS(SVG_NS, "use");
     const ref = `#ws-icon-${meta.id}`;
+    use.setAttribute("href", ref);
+    if (typeof use.setAttributeNS === "function") {
+        use.setAttributeNS(XLINK_NS, "xlink:href", ref);
+    }
+
+    svg.appendChild(use);
+    return svg;
+}
+
+/**
+ * Create an inline `<svg class="ui-icon"><use href="#ui-icon-${id}"></use></svg>` DOM node
+ * sized to `sizePx × sizePx`.
+ */
+export function createUiIconSvg(iconId, sizePx = 16, doc = globalThis.document) {
+    if (!doc || typeof doc.createElementNS !== "function") {
+        throw new TypeError("createUiIconSvg requires a DOM Document with createElementNS");
+    }
+    const meta = resolveUiIcon(iconId) ?? UI_ICONS[0];
+    const size = Number.isFinite(Number(sizePx)) && Number(sizePx) > 0 ? Math.round(Number(sizePx)) : 16;
+
+    const svg = doc.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", "ui-icon");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("viewBox", "0 0 32 32");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("focusable", "false");
+    svg.setAttribute("data-ui-icon-id", meta.id);
+
+    const use = doc.createElementNS(SVG_NS, "use");
+    const ref = `#ui-icon-${meta.id}`;
     use.setAttribute("href", ref);
     if (typeof use.setAttributeNS === "function") {
         use.setAttributeNS(XLINK_NS, "xlink:href", ref);

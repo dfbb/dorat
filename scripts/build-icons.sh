@@ -6,6 +6,7 @@ export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 APP_DIR="${ROOT_DIR}/assets/icons/app"
 WS_DIR="${ROOT_DIR}/assets/icons/workspaces"
+UI_DIR="${ROOT_DIR}/assets/icons/ui"
 WEB_DIR="${ROOT_DIR}/web"
 DIST_DIR="${ROOT_DIR}/dist"
 
@@ -18,7 +19,7 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 
 mkdir -p "${DIST_DIR}"
 
-echo "[1/5] Validating 65 SVGs and building Web SVG sprite..."
+echo "[1/6] Validating 65 SVGs and building Web SVG sprite..."
 python3 - "${APP_DIR}/dorat.svg" "${WS_DIR}" "${WEB_DIR}/icons-sprite.svg" "${WEB_DIR}/favicon.svg" <<'PY'
 import glob
 import os
@@ -116,7 +117,7 @@ with open(sprite_out, "w", encoding="utf-8") as f:
 print(f"Validated app icon + 64 workspace SVGs ({len(all_ids)} unique defs IDs); wrote {sprite_out} ({len(sprite)} bytes)")
 PY
 
-echo "[2/5] Generating Apple dorat.icns (all 10 standard iconset sizes)..."
+echo "[2/6] Generating Apple dorat.icns (all 10 standard iconset sizes)..."
 ICONSET="${TMP_DIR}/dorat.iconset"
 mkdir -p "${ICONSET}"
 for pair in \
@@ -139,7 +140,7 @@ iconutil -c icns "${ICONSET}" -o "${APP_DIR}/dorat.icns"
 cp "${ICONSET}/icon_128x128.png" "${APP_DIR}/dorat-128.png"
 echo "Built ${APP_DIR}/dorat.icns ($(stat -f%z "${APP_DIR}/dorat.icns") bytes)"
 
-echo "[3/5] Generating standard Windows dorat.ico (16, 24, 32, 48, 64, 128, 256)..."
+echo "[3/6] Generating standard Windows dorat.ico (16, 24, 32, 48, 64, 128, 256)..."
 ICO_DIR="${TMP_DIR}/ico"
 mkdir -p "${ICO_DIR}"
 for sz in 16 24 32 48 64 128 256; do
@@ -216,7 +217,7 @@ with open(ico_out, "wb") as f:
 print(f"Built {ico_out} ({os.path.getsize(ico_out)} bytes, sizes={sizes})")
 PY
 
-echo "[4/5] Rasterizing 64 workspace icons -> 512x512 premultiplied BGRA zlib atlas..."
+echo "[4/6] Rasterizing 64 workspace icons -> 512x512 premultiplied BGRA zlib atlas..."
 WS_PNG_DIR="${TMP_DIR}/ws64"
 mkdir -p "${WS_PNG_DIR}"
 for svg in "${WS_DIR}"/[0-6][0-9]-*.svg; do
@@ -307,4 +308,161 @@ sheet.save(preview_out)
 print(f"Wrote QA contact sheet: {preview_out}")
 PY
 
-echo "[5/5] Done! All icon artifacts generated and verified."
+echo "[5/6] Validating & rasterizing 16 UI icons -> 256x256 premultiplied BGRA zlib atlas + Web sprite..."
+UI_PNG_DIR="${TMP_DIR}/ui64"
+mkdir -p "${UI_PNG_DIR}"
+
+python3 - "${UI_DIR}" "${WEB_DIR}/ui-icons-sprite.svg" <<'PY'
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+ui_dir, sprite_out = sys.argv[1:3]
+EXPECTED_UI_IDS = [
+    "settings", "plus", "close", "rename",
+    "palette", "icon-grid", "trash", "copy",
+    "search", "external-link", "theme", "font",
+    "history", "keyboard", "globe", "spark",
+]
+assert len(EXPECTED_UI_IDS) == 16
+
+def strip_ns(tag):
+    return tag.split("}", 1)[-1] if "}" in tag else tag
+
+ET.register_namespace("", "http://www.w3.org/2000/svg")
+all_ids = set()
+defs_parts = []
+symbol_parts = []
+
+for idx, icon_id in enumerate(EXPECTED_UI_IDS):
+    fname = f"{idx:02d}-{icon_id}.svg"
+    path = os.path.join(ui_dir, fname)
+    assert os.path.isfile(path), f"Missing UI SVG: {path}"
+    with open(path, "r", encoding="utf-8") as f:
+        raw = f.read()
+    root = ET.fromstring(raw)
+    assert strip_ns(root.tag) == "svg", f"{path}: root is not svg"
+    vb = root.attrib.get("viewBox")
+    assert vb == "0 0 32 32", f"{path}: viewBox={vb!r} != '0 0 32 32'"
+    id_prefix = f"u{idx:02d}_"
+    for elem in root.iter():
+        t = strip_ns(elem.tag)
+        assert t not in ("text", "tspan", "filter", "feDropShadow", "image", "script"), (
+            f"{path}: forbidden tag <{t}>"
+        )
+        for k, v in elem.attrib.items():
+            assert "http://" not in v and ("https://" not in v or k.endswith("xmlns")), (
+                f"{path}: external URL in {k}={v!r}"
+            )
+            if k == "id":
+                assert v.startswith(id_prefix), f"{path}: id {v!r} does not start with {id_prefix!r}"
+                assert v not in all_ids, f"Duplicate SVG id {v!r} in {path}"
+                all_ids.add(v)
+    body_elems = []
+    for child in list(root):
+        tag = strip_ns(child.tag)
+        if tag == "defs":
+            for d in list(child):
+                s = ET.tostring(d, encoding="unicode")
+                s = re.sub(r'\s+xmlns="http://www\.w3\.org/2000/svg"', "", s)
+                defs_parts.append(s)
+        else:
+            s = ET.tostring(child, encoding="unicode")
+            s = re.sub(r'\s+xmlns="http://www\.w3\.org/2000/svg"', "", s)
+            body_elems.append(s)
+    symbol_parts.append(
+        f'  <symbol id="ui-icon-{icon_id}" viewBox="0 0 32 32">\n    '
+        + "\n    ".join(body_elems)
+        + "\n  </symbol>"
+    )
+
+sprite = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true">\n'
+    "  <defs>\n    "
+    + "\n    ".join(defs_parts)
+    + "\n  </defs>\n"
+    + "\n".join(symbol_parts)
+    + "\n</svg>\n"
+)
+with open(sprite_out, "w", encoding="utf-8") as f:
+    f.write(sprite)
+print(f"Validated 16 UI SVGs ({len(all_ids)} unique defs IDs); wrote {sprite_out} ({len(sprite)} bytes)")
+PY
+
+for svg in "${UI_DIR}"/[0-1][0-9]-*.svg; do
+  base="$(basename "${svg}" .svg)"
+  rsvg-convert -w 64 -h 64 "${svg}" -o "${UI_PNG_DIR}/${base}.png"
+done
+
+python3 - "${UI_PNG_DIR}" "${UI_DIR}/ui-atlas-256.bgra.zlib" "${DIST_DIR}/ui-icons-preview.png" <<'PY'
+import glob
+import os
+import sys
+import zlib
+from PIL import Image
+
+ui_png_dir, atlas_out, preview_out = sys.argv[1:4]
+pngs = sorted(glob.glob(os.path.join(ui_png_dir, "[0-1][0-9]-*.png")))
+assert len(pngs) == 16, f"Expected 16 rasterized UI icons, found {len(pngs)}"
+
+ATLAS_DIM = 256
+TILE = 64
+GRID = 4
+bgra = bytearray(ATLAS_DIM * ATLAS_DIM * 4)
+
+tiles = []
+for idx, path in enumerate(pngs):
+    im = Image.open(path).convert("RGBA")
+    assert im.size == (TILE, TILE), f"{path}: size {im.size}"
+    tiles.append(im)
+    gx = (idx % GRID) * TILE
+    gy = (idx // GRID) * TILE
+    px = im.load()
+    for y in range(TILE):
+        row_off = ((gy + y) * ATLAS_DIM + gx) * 4
+        for x in range(TILE):
+            r, g, b, a = px[x, y]
+            if a == 0:
+                pr = pg = pb = 0
+            elif a == 255:
+                pr, pg, pb = r, g, b
+            else:
+                pr = (r * a + 127) // 255
+                pg = (g * a + 127) // 255
+                pb = (b * a + 127) // 255
+            o = row_off + x * 4
+            bgra[o] = pb
+            bgra[o + 1] = pg
+            bgra[o + 2] = pr
+            bgra[o + 3] = a
+
+compressed = zlib.compress(bytes(bgra), level=9)
+with open(atlas_out, "wb") as f:
+    f.write(compressed)
+print(f"Built {atlas_out} ({len(compressed)} bytes compressed from {len(bgra)} raw BGRA)")
+
+sheet_w = 880
+sheet_h = 460
+sheet = Image.new("RGBA", (sheet_w, sheet_h), (30, 30, 46, 255))
+light = Image.new("RGBA", (sheet_w // 2, sheet_h), (239, 241, 245, 255))
+sheet.paste(light, (sheet_w // 2, 0))
+
+for panel_x in (20, sheet_w // 2 + 20):
+    for idx, im in enumerate(tiles):
+        col = idx % 4
+        row = idx // 4
+        im64 = im
+        im32 = im.resize((32, 32), Image.Resampling.LANCZOS)
+        im16 = im.resize((16, 16), Image.Resampling.LANCZOS)
+        tx = panel_x + col * 102
+        ty = 20 + row * 108
+        sheet.alpha_composite(im64, (tx, ty))
+        sheet.alpha_composite(im32, (tx + 68, ty + 4))
+        sheet.alpha_composite(im16, (tx + 76, ty + 42))
+
+sheet.save(preview_out)
+print(f"Wrote UI icon QA contact sheet: {preview_out}")
+PY
+
+echo "[6/6] Done! All icon artifacts generated and verified."

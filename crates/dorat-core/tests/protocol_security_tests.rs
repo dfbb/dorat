@@ -911,6 +911,7 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
         ClientControl::QueryServerStatus,
         ClientControl::RequestNewLocalWindow,
         ClientControl::Ping { nonce: 1234 },
+        ClientControl::ClearHistoryCache,
         ClientControl::ShutdownServer,
     ];
     for msg in client_msgs {
@@ -948,6 +949,7 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
             is_local: true,
             conpty_fallback: false,
             client_id: 1,
+            search_url_template: Some("https://www.google.com/search?q={query}".to_string()),
         },
         ServerControl::StateSnapshot {
             workspaces: vec![Workspace {
@@ -966,8 +968,11 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
                 cwd: Some("/Users/dfbb".to_string()),
                 exit_state: TabExitState::Running,
                 attention: false,
+                cols: 120,
+                rows: 36,
             }],
             tab_sizes,
+            active_workspace_id: Some("ws-1".to_string()),
         },
         ServerControl::TabResized {
             tab_id: "tab-1".to_string(),
@@ -1060,6 +1065,43 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
             is_local: true,
             conpty_fallback: false,
             client_id: 7,
+            search_url_template: None,
         }
     );
+
+    // Legacy StateSnapshot JSON omitting active_workspace_id and TabMeta.{cols,rows} deserializes cleanly.
+    let legacy_snapshot_json = r##"{
+        "type": "state_snapshot",
+        "workspaces": [{
+            "id": "ws-1",
+            "name": "Legacy",
+            "color": "#89b4fa",
+            "icon": "terminal",
+            "tab_ids": ["tab-1"],
+            "last_active_tab_id": "tab-1"
+        }],
+        "tabs": [{
+            "id": "tab-1",
+            "workspace_id": "ws-1",
+            "title": "zsh",
+            "custom_title": null,
+            "cwd": null,
+            "exit_state": {"kind": "running"},
+            "attention": false
+        }]
+    }"##;
+    let decoded_legacy_snap: ServerControl = serde_json::from_str(legacy_snapshot_json).unwrap();
+    match decoded_legacy_snap {
+        ServerControl::StateSnapshot {
+            tabs,
+            active_workspace_id,
+            ..
+        } => {
+            assert_eq!(active_workspace_id, None);
+            assert_eq!(tabs.len(), 1);
+            assert_eq!(tabs[0].cols, 80);
+            assert_eq!(tabs[0].rows, 25);
+        }
+        other => panic!("expected StateSnapshot, got {other:?}"),
+    }
 }

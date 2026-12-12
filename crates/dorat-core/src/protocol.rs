@@ -630,6 +630,7 @@ pub enum ClientControl {
         #[serde(default)]
         nonce: u64,
     },
+    ClearHistoryCache,
     ShutdownServer,
 }
 
@@ -650,12 +651,16 @@ pub enum ServerControl {
         #[serde(default)]
         conpty_fallback: bool,
         client_id: u64,
+        #[serde(default)]
+        search_url_template: Option<String>,
     },
     StateSnapshot {
         workspaces: Vec<Workspace>,
         tabs: Vec<TabMeta>,
         #[serde(default)]
         tab_sizes: BTreeMap<TabId, TabGridSize>,
+        #[serde(default)]
+        active_workspace_id: Option<WorkspaceId>,
     },
     TabResized {
         tab_id: TabId,

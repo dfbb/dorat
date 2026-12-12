@@ -6,11 +6,11 @@ use std::time::Duration;
 use bytes::Bytes;
 use dorat_client::{
     ChromeLayout, ChromeViewState, ClientAction, ClientRuntime, ClientViewError,
-    EXIT_BANNER_HEIGHT, Endpoint, HitTarget, IconInstance, MAX_BACKGROUND_LRU_REPLICAS,
-    MAX_LIVE_REPLICAS, PlatformChrome, PopoverAction, PopoverKind, PreparedScene, RenderKey,
-    TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics,
-    WindowSessionView, box_drawing_rects, build_scene, is_box_drawing_or_block, is_powerline,
-    min_desktop_window_size,
+    EXIT_BANNER_HEIGHT, Endpoint, HitTarget, IconAtlasKind, IconInstance,
+    MAX_BACKGROUND_LRU_REPLICAS, MAX_LIVE_REPLICAS, ModalAction, PlatformChrome, PopoverAction,
+    PopoverKind, PreparedScene, RenderKey, SettingsCategory, TERMINAL_BOTTOM_PADDING_PT,
+    TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics, WindowSessionView,
+    box_drawing_rects, build_scene, is_box_drawing_or_block, is_powerline, min_desktop_window_size,
 };
 use dorat_core::Rgb;
 use dorat_core::config::Config;
@@ -36,6 +36,8 @@ fn make_tab(id: &str, ws_id: &str, title: &str) -> TabMeta {
         cwd: None,
         exit_state: TabExitState::Running,
         attention: false,
+        cols: 80,
+        rows: 25,
     }
 }
 
@@ -123,6 +125,7 @@ fn test_remote_snapshot_reapplies_local_theme_preserving_dynamic_osc() {
         is_local: false,
         conpty_fallback: true,
         client_id: 7,
+        search_url_template: None,
     })
     .unwrap();
     view.handle_server_frame(welcome).expect("handle welcome");
@@ -144,6 +147,7 @@ fn test_remote_snapshot_reapplies_local_theme_preserving_dynamic_osc() {
         workspaces: vec![ws],
         tabs,
         tab_sizes: BTreeMap::new(),
+        active_workspace_id: None,
     })
     .unwrap();
     let effects = view
@@ -571,6 +575,7 @@ fn test_box_drawing_graphemes_and_version_skew_fallback() {
         is_local: true,
         conpty_fallback: false,
         client_id: 1,
+        search_url_template: None,
     })
     .unwrap();
     skew_view.handle_server_frame(welcome_skew).unwrap();
@@ -581,6 +586,7 @@ fn test_box_drawing_graphemes_and_version_skew_fallback() {
         workspaces: vec![make_workspace("ws1", None, &["tab1"])],
         tabs: vec![make_tab("tab1", "ws1", "Shell")],
         tab_sizes: BTreeMap::new(),
+        active_workspace_id: None,
     })
     .unwrap();
     let eff = skew_view.handle_server_frame(state).unwrap();
@@ -625,6 +631,7 @@ fn test_box_drawing_graphemes_and_version_skew_fallback() {
         is_local: true,
         conpty_fallback: false,
         client_id: 1,
+        search_url_template: None,
     })
     .unwrap();
     let err = bad_view.handle_server_frame(bad_welcome).unwrap_err();
@@ -652,6 +659,7 @@ fn test_desktop_auto_resize_inverse_mouse_key_paste_and_selection() {
         is_local: true,
         conpty_fallback: false,
         client_id: 2,
+        search_url_template: None,
     })
     .unwrap();
     view.handle_server_frame(welcome).unwrap();
@@ -668,6 +676,7 @@ fn test_desktop_auto_resize_inverse_mouse_key_paste_and_selection() {
                 cell_h_px: 16,
             },
         )]),
+        active_workspace_id: None,
     })
     .unwrap();
     view.handle_server_frame(state).unwrap();
@@ -785,6 +794,7 @@ fn test_desktop_auto_resize_inverse_mouse_key_paste_and_selection() {
                 workspaces: vec![make_workspace("w1", None, &["t1"])],
                 tabs: vec![make_tab("t1", "w1", "Main")],
                 tab_sizes: BTreeMap::new(),
+                active_workspace_id: None,
             })
             .unwrap(),
         )
@@ -918,6 +928,7 @@ fn test_client_runtime_background_uds_roundtrip_and_secret_redaction() {
                 is_local: true,
                 conpty_fallback: false,
                 client_id: 1,
+                search_url_template: None,
             })
             .unwrap();
             write_ipc_frame(&mut stream, &welcome).await.unwrap();
@@ -926,6 +937,7 @@ fn test_client_runtime_background_uds_roundtrip_and_secret_redaction() {
                 workspaces: vec![make_workspace("ws-a", Some("Alpha"), &["tab-a"])],
                 tabs: vec![make_tab("tab-a", "ws-a", "Shell")],
                 tab_sizes: BTreeMap::new(),
+                active_workspace_id: None,
             })
             .unwrap();
             write_ipc_frame(&mut stream, &state).await.unwrap();
@@ -1189,6 +1201,7 @@ fn test_tab_resized_before_attach_does_not_skip_pty_output() {
             is_local: true,
             conpty_fallback: false,
             client_id,
+            search_url_template: None,
         })
         .unwrap()
     };
@@ -1216,6 +1229,7 @@ fn test_tab_resized_before_attach_does_not_skip_pty_output() {
                     cell_h_px: 16,
                 },
             )]),
+            active_workspace_id: None,
         })
         .unwrap()
     };
@@ -1335,21 +1349,26 @@ fn test_client_runtime_hot_reloads_config_and_unlocks_remote_toggle() {
     )
     .expect("spawn ClientRuntime");
 
-    // Open Settings popover and verify Remote Access toggle is initially DISABLED (locked).
+    // Open Settings modal and switch to Remote category; verify Remote Access toggle is initially DISABLED.
     runtime.handle_hit_target(HitTarget::SettingsButton, (1024.0, 684.0), (8.0, 16.0));
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
     let scene_before = runtime
         .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
         .expect("scene before hot reload")
         .scene;
-    let pop_before = scene_before
+    let modal_before = scene_before
         .chrome
-        .popover
+        .modal
         .as_ref()
-        .expect("settings popover open");
-    let toggle_before = pop_before
-        .items
+        .expect("settings modal open");
+    let toggle_before = modal_before
+        .scroll_buttons
         .iter()
-        .find(|i| i.target == HitTarget::PopoverItem(PopoverAction::ToggleRemoteServer))
+        .find(|i| i.target == ModalAction::ToggleRemoteEnabled)
         .expect("remote toggle button present");
     assert!(
         !toggle_before.enabled,
@@ -1396,15 +1415,15 @@ fn test_client_runtime_hot_reloads_config_and_unlocks_remote_toggle() {
         .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
         .expect("scene after hot reload")
         .scene;
-    let pop_after = scene_after
+    let modal_after = scene_after
         .chrome
-        .popover
+        .modal
         .as_ref()
-        .expect("settings popover remains open");
-    let toggle_after = pop_after
-        .items
+        .expect("settings modal remains open");
+    let toggle_after = modal_after
+        .scroll_buttons
         .iter()
-        .find(|i| i.target == HitTarget::PopoverItem(PopoverAction::ToggleRemoteServer))
+        .find(|i| i.target == ModalAction::ToggleRemoteEnabled)
         .expect("remote toggle button present");
     assert!(
         toggle_after.enabled,
@@ -1578,6 +1597,7 @@ fn test_ui_scale_independence_topbar_hierarchy_and_terminal_top_padding() {
             workspaces: vec![make_workspace("w1", Some("Work"), &["t1"])],
             tabs: vec![make_tab("t1", "w1", "Shell")],
             tab_sizes: BTreeMap::new(),
+            active_workspace_id: None,
         })
         .unwrap(),
     )
@@ -1645,6 +1665,7 @@ fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize()
             workspaces: vec![make_workspace("ws1", Some("Work"), &["t1", "t2"])],
             tabs: vec![make_tab("t1", "ws1", "One"), make_tab("t2", "ws1", "Two")],
             tab_sizes: BTreeMap::new(),
+            active_workspace_id: None,
         })
         .unwrap(),
     )
@@ -1709,6 +1730,7 @@ fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize()
                 is_local: true,
                 conpty_fallback: false,
                 client_id: 1,
+                search_url_template: None,
             })
             .unwrap();
             write_ipc_frame(&mut stream, &welcome).await.unwrap();
@@ -1717,6 +1739,7 @@ fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize()
                 workspaces: vec![make_workspace("ws-a", Some("Alpha"), &["tab-a"])],
                 tabs: vec![make_tab("tab-a", "ws-a", "Shell")],
                 tab_sizes: BTreeMap::new(),
+                active_workspace_id: None,
             })
             .unwrap();
             write_ipc_frame(&mut stream, &snap).await.unwrap();
@@ -1880,20 +1903,28 @@ fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize()
         "send_mouse must return true when terminal mouse reporting encodes a frame"
     );
 
-    // Click Workspace popover rename button -> emits PromptRenameWorkspace (NO "*" rename sent).
+    // Click Workspace popover rename button -> opens self-drawn WorkspaceRename modal (zero OS dialog).
     let _ = runtime.poll_actions();
     runtime.handle_hit_target(
         HitTarget::PopoverItem(PopoverAction::RenameWorkspace("ws-a".to_string())),
         (640.0, 400.0),
         (8.0, 16.0),
     );
-    let actions = runtime.poll_actions();
-    assert!(
-        actions.contains(&ClientAction::PromptRenameWorkspace {
-            workspace_id: "ws-a".to_string(),
-            current_name: "Alpha".to_string(),
-        }),
-        "expected PromptRenameWorkspace action, got: {actions:?}"
+    let rename_scene = runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .expect("rename modal scene")
+        .scene;
+    let rename_modal = rename_scene
+        .chrome
+        .modal
+        .as_ref()
+        .expect("WorkspaceRename modal must open");
+    assert_eq!(rename_modal.title, "Rename Workspace");
+    assert_eq!(rename_modal.static_fields[0].field.text, "Alpha");
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::WorkspaceRenameCancel),
+        (640.0, 400.0),
+        (8.0, 16.0),
     );
 
     // Call rename_workspace(&str, ...) and rename_tab(&str, ...).
@@ -1990,6 +2021,7 @@ fn test_prepare_scene_two_phase_monotonic_contract_and_deferred_present() {
                 is_local: false,
                 conpty_fallback: false,
                 client_id: 1,
+                search_url_template: None,
             })
             .unwrap();
             sink.send(Message::Binary(encode_frame(&welcome)))
@@ -2000,6 +2032,7 @@ fn test_prepare_scene_two_phase_monotonic_contract_and_deferred_present() {
                 workspaces: vec![make_workspace("ws1", Some("Dev"), &["t1"])],
                 tabs: vec![make_tab("t1", "ws1", "Shell")],
                 tab_sizes: BTreeMap::new(),
+                active_workspace_id: None,
             })
             .unwrap();
             sink.send(Message::Binary(encode_frame(&snap)))
@@ -2221,6 +2254,7 @@ fn test_send_key_and_send_paste_in_scrollback_bump_dirty_gen_and_scroll_bounds()
             workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
             tabs: vec![make_tab("t1", "ws1", "Shell")],
             tab_sizes: BTreeMap::new(),
+            active_workspace_id: None,
         })
         .unwrap(),
     )
@@ -2297,6 +2331,7 @@ fn test_tab_resized_metadata_only_pty_resize_event_dedup_and_metrics_isolation()
             workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
             tabs: vec![make_tab("t1", "ws1", "Shell")],
             tab_sizes: BTreeMap::new(),
+            active_workspace_id: None,
         })
         .unwrap(),
     )
@@ -2389,6 +2424,7 @@ fn test_server_restart_seq_gap_resync_all_ready_fallback_late_detach_and_sync_ou
             is_local: true,
             conpty_fallback: false,
             client_id,
+            search_url_template: None,
         })
         .unwrap()
     };
@@ -2401,6 +2437,7 @@ fn test_server_restart_seq_gap_resync_all_ready_fallback_late_detach_and_sync_ou
             workspaces: vec![make_workspace("ws1", Some("Work"), &["t1", "t2"])],
             tabs: vec![make_tab("t1", "ws1", "One"), make_tab("t2", "ws1", "Two")],
             tab_sizes: BTreeMap::new(),
+            active_workspace_id: None,
         })
         .unwrap(),
     )
@@ -2645,24 +2682,40 @@ fn test_icon_only_workspace_button_and_64_icon_picker() {
             workspaces: vec![ws1, ws2],
             tabs: vec![make_tab("t1", "ws-1", "Sh1"), make_tab("t2", "ws-2", "Sh2")],
             tab_sizes: BTreeMap::new(),
+            active_workspace_id: None,
         })
         .unwrap(),
     )
     .unwrap();
 
-    // 1. Default workspace button: icon-only, empty label, icon_index == Some(0), one 20x20 overlay_icon.
+    // 1. Default workspace button: icon-only, empty label, icon_index == Some(0), one 20x20 Workspace overlay_icon + UI icons.
     let scene1 = view
         .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
         .unwrap();
     assert!(scene1.chrome.workspace_button.label.is_empty());
     assert_eq!(scene1.chrome.workspace_button.icon_index, Some(0));
     assert!(scene1.chrome.workspace_button.color_dot.is_none());
-    assert_eq!(scene1.overlay_icons.len(), 1);
-    let ws_icon: IconInstance = scene1.overlay_icons[0];
+    let ws_icons1: Vec<IconInstance> = scene1
+        .overlay_icons
+        .iter()
+        .copied()
+        .filter(|i| i.atlas == IconAtlasKind::Workspace)
+        .collect();
+    assert_eq!(ws_icons1.len(), 1);
+    let ws_icon: IconInstance = ws_icons1[0];
     assert_eq!(ws_icon.icon_index, 0);
     assert_eq!(ws_icon.w, 20.0);
     assert_eq!(ws_icon.h, 20.0);
     assert_eq!(ws_icon.alpha, 1.0);
+    // Topbar also emits UI atlas icons (Settings + Tab Close + New Tab)
+    assert!(
+        scene1
+            .overlay_icons
+            .iter()
+            .filter(|i| i.atlas == IconAtlasKind::Ui)
+            .count()
+            >= 3
+    );
 
     // 2. Switching active workspace immediately switches workspace_button.icon_index to ws-2 ("rocket" = 7).
     let _ = view.select_workspace("ws-2".to_string(), (1024.0, 680.0), (8.0, 16.0));
@@ -2671,8 +2724,14 @@ fn test_icon_only_workspace_button_and_64_icon_picker() {
         .unwrap();
     let rocket_idx = workspace_icon_index("rocket");
     assert_eq!(scene2.chrome.workspace_button.icon_index, Some(rocket_idx));
-    assert_eq!(scene2.overlay_icons.len(), 1);
-    assert_eq!(scene2.overlay_icons[0].icon_index, rocket_idx);
+    let ws_icons2: Vec<IconInstance> = scene2
+        .overlay_icons
+        .iter()
+        .copied()
+        .filter(|i| i.atlas == IconAtlasKind::Workspace)
+        .collect();
+    assert_eq!(ws_icons2.len(), 1);
+    assert_eq!(ws_icons2[0].icon_index, rocket_idx);
 
     // 3. Open Workspace popover and toggle inline 64-icon picker for ws-2.
     view.active_popover = PopoverKind::Workspace;
@@ -2713,8 +2772,20 @@ fn test_icon_only_workspace_button_and_64_icon_picker() {
         assert_eq!(tile.icon_index, Some(WORKSPACE_ICONS[i].index));
         assert_eq!(tile.active, WORKSPACE_ICONS[i].id == "rocket");
     }
-    // 1 topbar ws icon + 2 row icon buttons + 64 picker tiles = 67 overlay icons!
-    assert_eq!(scene_picker.overlay_icons.len(), 1 + 2 + WORKSPACE_ICON_COUNT);
+    // 1 topbar ws icon + 2 row icon buttons + 64 picker tiles = 67 Workspace overlay icons!
+    let ws_icons_picker = scene_picker
+        .overlay_icons
+        .iter()
+        .filter(|i| i.atlas == IconAtlasKind::Workspace)
+        .count();
+    assert_eq!(ws_icons_picker, 1 + 2 + WORKSPACE_ICON_COUNT);
+    // Plus UI icons for topbar (Settings, Plus, Close) + popover row actions (Rename, Palette, IconGrid, Trash x 2) + New Workspace Plus
+    let ui_icons_picker = scene_picker
+        .overlay_icons
+        .iter()
+        .filter(|i| i.atlas == IconAtlasKind::Ui)
+        .count();
+    assert!(ui_icons_picker >= 12);
 
     // Hovering an icon tile updates the notice line.
     assert!(view.set_hovered_target(Some(HitTarget::PopoverItem(

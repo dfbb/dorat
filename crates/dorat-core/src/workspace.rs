@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::grid::{MIN_COLS, MIN_ROWS};
+use crate::history_format::{atomic_write_bytes, generate_tab_uuid_v4, is_safe_tab_id};
 use crate::icons::{DEFAULT_WORKSPACE_ICON_ID, normalize_workspace_icon_id};
 
 pub type WorkspaceId = String;
@@ -13,6 +15,15 @@ pub type TabId = String;
 const DEFAULT_WORKSPACE_COLOR: &str = "#89b4fa";
 const DEFAULT_TAB_TITLE: &str = "Terminal";
 const PERSISTENCE_VERSION: u32 = 1;
+const STATE_PERSISTENCE_VERSION: u32 = 2;
+
+const fn default_tab_cols() -> u16 {
+    MIN_COLS
+}
+
+const fn default_tab_rows() -> u16 {
+    MIN_ROWS
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -30,11 +41,22 @@ pub struct TabMeta {
     pub cwd: Option<String>,
     pub exit_state: TabExitState,
     pub attention: bool,
+    #[serde(default = "default_tab_cols")]
+    pub cols: u16,
+    #[serde(default = "default_tab_rows")]
+    pub rows: u16,
 }
 
 impl TabMeta {
     pub fn display_title(&self) -> &str {
         self.custom_title.as_deref().unwrap_or(&self.title)
+    }
+
+    /// Returns normalized `(cols, rows)`, falling back to `80×25` whenever either dimension is `0`.
+    pub const fn effective_size(&self) -> (u16, u16) {
+        let cols = if self.cols == 0 { MIN_COLS } else { self.cols };
+        let rows = if self.rows == 0 { MIN_ROWS } else { self.rows };
+        (cols, rows)
     }
 }
 
@@ -56,16 +78,12 @@ impl Workspace {
     }
 }
 
-/// Outcome of closing a tab (Decision 1A).
+/// Outcome of closing a tab: all workspaces (named or unnamed) stay alive in 0-tab empty state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CloseTabOutcome {
     KeptWorkspace {
         workspace_id: WorkspaceId,
         next_tab_id: Option<TabId>,
-    },
-    DeletedUnnamedWorkspace {
-        deleted_id: WorkspaceId,
-        fallback_workspace_id: Option<WorkspaceId>,
     },
 }
 
@@ -74,6 +92,11 @@ pub enum CloseTabOutcome {
 pub enum StoreError {
     #[error("workspace not found: {0}")]
     WorkspaceNotFound(String),
+    #[error("workspace {workspace_id} still has {active_tabs} active tab(s)")]
+    WorkspaceNotEmpty {
+        workspace_id: WorkspaceId,
+        active_tabs: usize,
+    },
     #[error("tab not found: {0}")]
     TabNotFound(String),
     #[error("invalid tab index")]
@@ -270,34 +293,42 @@ pub struct WorkspaceStore {
     id_seq: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PersistedState {
-    version: u32,
-    workspaces: Vec<PersistedWorkspace>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedState {
+    pub version: u32,
+    #[serde(default)]
+    pub active_workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub workspaces: Vec<PersistedWorkspace>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PersistedWorkspace {
-    id: WorkspaceId,
-    name: String,
-    color: String,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedWorkspace {
+    pub id: WorkspaceId,
     #[serde(default)]
-    icon: String,
+    pub name: Option<String>,
+    pub color: String,
     #[serde(default)]
-    last_active_tab_id: Option<TabId>,
+    pub icon: String,
     #[serde(default)]
-    tabs: Vec<PersistedTab>,
+    pub last_active_tab_id: Option<TabId>,
+    #[serde(default)]
+    pub tabs: Vec<PersistedTab>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PersistedTab {
-    id: TabId,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedTab {
+    pub id: TabId,
     #[serde(default)]
-    title: Option<String>,
+    pub title: Option<String>,
     #[serde(default)]
-    custom_title: Option<String>,
+    pub custom_title: Option<String>,
     #[serde(default)]
-    cwd: Option<String>,
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub cols: u16,
+    #[serde(default)]
+    pub rows: u16,
 }
 
 impl WorkspaceStore {
@@ -377,7 +408,7 @@ impl WorkspaceStore {
         icon: String,
     ) -> (WorkspaceId, TabId) {
         let ws_id = self.next_id("ws");
-        let tab_id = self.next_id("tab");
+        let tab_id = self.next_tab_id();
 
         let tab = TabMeta {
             id: tab_id.clone(),
@@ -387,11 +418,13 @@ impl WorkspaceStore {
             cwd: None,
             exit_state: TabExitState::Running,
             attention: false,
+            cols: MIN_COLS,
+            rows: MIN_ROWS,
         };
         let ws = Workspace {
             id: ws_id.clone(),
             name: normalize_optional_name(name),
-            color,
+            color: normalize_workspace_color(Some(color)),
             icon: normalize_workspace_icon_id(&icon).to_string(),
             tab_ids: vec![tab_id.clone()],
             last_active_tab_id: Some(tab_id.clone()),
@@ -402,6 +435,28 @@ impl WorkspaceStore {
         self.bump_activity(&ws_id);
 
         (ws_id, tab_id)
+    }
+
+    /// Creates a new 0-tab empty workspace (used e.g. after deleting the last empty workspace).
+    pub fn create_empty_workspace(
+        &mut self,
+        name: Option<String>,
+        color: Option<String>,
+        icon: Option<String>,
+    ) -> Workspace {
+        let ws_id = self.next_id("ws");
+        let ws = Workspace {
+            id: ws_id.clone(),
+            name: normalize_optional_name(name),
+            color: normalize_workspace_color(color),
+            icon: normalize_workspace_icon_id(icon.as_deref().unwrap_or(DEFAULT_WORKSPACE_ICON_ID))
+                .to_string(),
+            tab_ids: Vec::new(),
+            last_active_tab_id: None,
+        };
+        self.workspaces.push(ws.clone());
+        self.bump_activity(&ws_id);
+        ws
     }
 
     pub fn update_workspace(
@@ -431,17 +486,23 @@ impl WorkspaceStore {
         Ok(())
     }
 
+    /// Deletes an empty workspace. Rejects any workspace that still has active tabs with
+    /// `StoreError::WorkspaceNotEmpty` without mutating store state.
     pub fn delete_workspace(&mut self, id: &str) -> Result<Vec<TabId>, StoreError> {
         let idx = self
             .workspaces
             .iter()
             .position(|w| w.id == id)
             .ok_or_else(|| StoreError::WorkspaceNotFound(id.to_string()))?;
+        let active_tabs = self.workspaces[idx].tab_ids.len();
+        if active_tabs > 0 {
+            return Err(StoreError::WorkspaceNotEmpty {
+                workspace_id: self.workspaces[idx].id.clone(),
+                active_tabs,
+            });
+        }
         let removed = self.workspaces.remove(idx);
         self.activity_ticks.remove(&removed.id);
-        for tab_id in &removed.tab_ids {
-            self.tabs.remove(tab_id);
-        }
         Ok(removed.tab_ids)
     }
 
@@ -452,7 +513,7 @@ impl WorkspaceStore {
             .position(|w| w.id == ws_id)
             .ok_or_else(|| StoreError::WorkspaceNotFound(ws_id.to_string()))?;
 
-        let tab_id = self.next_id("tab");
+        let tab_id = self.next_tab_id();
         let tab = TabMeta {
             id: tab_id.clone(),
             workspace_id: ws_id.to_string(),
@@ -461,6 +522,8 @@ impl WorkspaceStore {
             cwd,
             exit_state: TabExitState::Running,
             attention: false,
+            cols: MIN_COLS,
+            rows: MIN_ROWS,
         };
 
         let ws = &mut self.workspaces[ws_idx];
@@ -472,9 +535,7 @@ impl WorkspaceStore {
         Ok(tab_id)
     }
 
-    /// Closes a tab and enforces Decision 1A:
-    /// - Unnamed workspace auto-deletes ONLY when its last tab closes, returning the most-recent remaining fallback workspace.
-    /// - Named workspace persists even when `tab_ids` becomes empty (`next_tab_id: None`).
+    /// Closes a tab. NEVER auto-deletes any workspace (named or unnamed keep 0-tab empty state).
     pub fn close_tab(&mut self, tab_id: &str) -> Result<CloseTabOutcome, StoreError> {
         let tab = self
             .tabs
@@ -509,22 +570,10 @@ impl WorkspaceStore {
             });
         }
 
-        if self.workspaces[ws_idx].is_named() {
-            self.workspaces[ws_idx].last_active_tab_id = None;
-            return Ok(CloseTabOutcome::KeptWorkspace {
-                workspace_id,
-                next_tab_id: None,
-            });
-        }
-
-        // Unnamed workspace became empty: auto-delete it and compute most-recent fallback.
-        let removed = self.workspaces.remove(ws_idx);
-        self.activity_ticks.remove(&removed.id);
-        let fallback_workspace_id = self.most_recent_workspace_id();
-
-        Ok(CloseTabOutcome::DeletedUnnamedWorkspace {
-            deleted_id: removed.id,
-            fallback_workspace_id,
+        self.workspaces[ws_idx].last_active_tab_id = None;
+        Ok(CloseTabOutcome::KeptWorkspace {
+            workspace_id,
+            next_tab_id: None,
         })
     }
 
@@ -602,6 +651,16 @@ impl WorkspaceStore {
         Ok(())
     }
 
+    pub fn set_tab_size(&mut self, tab_id: &str, cols: u16, rows: u16) -> Result<(), StoreError> {
+        let tab = self
+            .tabs
+            .get_mut(tab_id)
+            .ok_or_else(|| StoreError::TabNotFound(tab_id.to_string()))?;
+        tab.cols = if cols == 0 { MIN_COLS } else { cols };
+        tab.rows = if rows == 0 { MIN_ROWS } else { rows };
+        Ok(())
+    }
+
     pub fn reorder_tab(
         &mut self,
         ws_id: &str,
@@ -630,10 +689,94 @@ impl WorkspaceStore {
         Ok(())
     }
 
+    /// Atomically persists ALL workspaces (including unnamed and 0-tab empty workspaces),
+    /// active workspace ID, and per-tab metadata (`cols`, `rows`, `cwd`, `title`, `custom_title`)
+    /// to `<history_dir>/state.json`.
+    pub fn save_all_state(&self, path: &Path, active_workspace_id: Option<&str>) -> io::Result<()> {
+        let active_ws = active_workspace_id
+            .filter(|id| self.workspace(id).is_some())
+            .map(str::to_string);
+        let persisted = PersistedState {
+            version: STATE_PERSISTENCE_VERSION,
+            active_workspace_id: active_ws,
+            workspaces: self
+                .workspaces
+                .iter()
+                .map(|ws| {
+                    let tabs = ws
+                        .tab_ids
+                        .iter()
+                        .filter_map(|tid| self.tabs.get(tid))
+                        .map(|t| {
+                            let (cols, rows) = t.effective_size();
+                            PersistedTab {
+                                id: t.id.clone(),
+                                title: Some(t.title.clone()),
+                                custom_title: t.custom_title.clone(),
+                                cwd: t.cwd.clone(),
+                                cols,
+                                rows,
+                            }
+                        })
+                        .collect();
+                    PersistedWorkspace {
+                        id: ws.id.clone(),
+                        name: normalize_optional_name(ws.name.clone()),
+                        color: normalize_workspace_color(Some(ws.color.clone())),
+                        icon: normalize_workspace_icon_id(&ws.icon).to_string(),
+                        last_active_tab_id: ws.last_active_tab_id.clone(),
+                        tabs,
+                    }
+                })
+                .collect(),
+        };
+
+        let bytes = serde_json::to_vec_pretty(&persisted)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        atomic_write_bytes(path, &bytes)
+    }
+
+    /// Loads ALL persisted workspaces (named, unnamed, and 0-tab empty) and the active workspace ID
+    /// from `state.json`. Returns `(WorkspaceStore::new_empty(), None)` if `path` does not exist.
+    ///
+    /// Validates every restored tab ID with `is_safe_tab_id`; any unsafe tab ID is replaced with
+    /// a fresh RFC 4122 UUIDv4 (and `last_active_tab_id` is remapped accordingly).
+    pub fn load_all_state(path: &Path) -> io::Result<(Self, Option<WorkspaceId>)> {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Self::new_empty(), None)),
+            Err(e) => return Err(e),
+        };
+
+        let persisted: PersistedState = serde_json::from_slice(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(Self::from_persisted_state(persisted, false))
+    }
+
+    /// One-time migration from legacy `<state_dir>/workspaces.json` to `<history_dir>/state.json`.
+    ///
+    /// - If `state_path` already exists or `legacy_path` does not exist, returns `Ok(false)`.
+    /// - Otherwise loads legacy named workspaces, validates/sanitizes all tab IDs (preserving safe
+    ///   legacy IDs like `tab-xxxx-yyyy`, replacing unsafe IDs with fresh UUIDv4), writes
+    ///   `state_path` atomically, and returns `Ok(true)`.
+    pub fn migrate_legacy_workspaces_json(
+        legacy_path: &Path,
+        state_path: &Path,
+    ) -> io::Result<bool> {
+        if state_path.exists() || !legacy_path.exists() {
+            return Ok(false);
+        }
+        let store = Self::load_named_workspaces(legacy_path)?;
+        let active_ws = store.workspaces.first().map(|w| w.id.as_str());
+        store.save_all_state(state_path, active_ws)?;
+        Ok(true)
+    }
+
     /// Atomically persists ONLY named workspaces (with their ordered tabs, custom titles, and cwds) to JSON.
     pub fn save_named_workspaces(&self, path: &Path) -> io::Result<()> {
         let persisted = PersistedState {
             version: PERSISTENCE_VERSION,
+            active_workspace_id: None,
             workspaces: self
                 .workspaces
                 .iter()
@@ -647,16 +790,21 @@ impl WorkspaceStore {
                         .tab_ids
                         .iter()
                         .filter_map(|tid| self.tabs.get(tid))
-                        .map(|t| PersistedTab {
-                            id: t.id.clone(),
-                            title: Some(t.title.clone()),
-                            custom_title: t.custom_title.clone(),
-                            cwd: t.cwd.clone(),
+                        .map(|t| {
+                            let (cols, rows) = t.effective_size();
+                            PersistedTab {
+                                id: t.id.clone(),
+                                title: Some(t.title.clone()),
+                                custom_title: t.custom_title.clone(),
+                                cwd: t.cwd.clone(),
+                                cols,
+                                rows,
+                            }
                         })
                         .collect();
                     Some(PersistedWorkspace {
                         id: ws.id.clone(),
-                        name: name.to_string(),
+                        name: Some(name.to_string()),
                         color: ws.color.clone(),
                         icon: normalize_workspace_icon_id(&ws.icon).to_string(),
                         last_active_tab_id: ws.last_active_tab_id.clone(),
@@ -668,47 +816,7 @@ impl WorkspaceStore {
 
         let bytes = serde_json::to_vec_pretty(&persisted)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
-
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("workspaces.json");
-        let mut rnd = [0u8; 6];
-        let _ = getrandom::fill(&mut rnd);
-        let tmp_name = format!(
-            ".{file_name}.tmp.{}.{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            std::process::id(),
-            rnd[0],
-            rnd[1],
-            rnd[2],
-            rnd[3],
-            rnd[4],
-            rnd[5],
-        );
-        let tmp_path = parent.join(tmp_name);
-
-        let write_result = (|| -> io::Result<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&tmp_path, path)?;
-            Ok(())
-        })();
-
-        if write_result.is_err() {
-            let _ = std::fs::remove_file(&tmp_path);
-        }
-        write_result
+        atomic_write_bytes(path, &bytes)
     }
 
     /// Loads persisted named workspaces from JSON. Returns an empty store if `path` does not exist.
@@ -722,23 +830,51 @@ impl WorkspaceStore {
         let persisted: PersistedState = serde_json::from_slice(&bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
+        let (store, _) = Self::from_persisted_state(persisted, true);
+        Ok(store)
+    }
+
+    fn from_persisted_state(
+        persisted: PersistedState,
+        named_only: bool,
+    ) -> (Self, Option<WorkspaceId>) {
         let mut store = Self::new_empty();
         let mut seen_ws_ids = HashSet::new();
         let mut seen_tab_ids = HashSet::new();
 
         for pws in persisted.workspaces {
-            let name = pws.name.trim();
-            if name.is_empty() || !seen_ws_ids.insert(pws.id.clone()) {
+            let normalized_name = normalize_optional_name(pws.name);
+            if named_only && normalized_name.is_none() {
+                continue;
+            }
+            if pws.id.trim().is_empty() || !seen_ws_ids.insert(pws.id.clone()) {
                 continue;
             }
 
             let mut tab_ids = Vec::with_capacity(pws.tabs.len());
+            let mut remapped_last_active = pws.last_active_tab_id.clone();
             for pt in pws.tabs {
-                if !seen_tab_ids.insert(pt.id.clone()) {
-                    continue;
-                }
+                let raw_id = pt.id;
+                let sanitized_id = if is_safe_tab_id(&raw_id) {
+                    if !seen_tab_ids.insert(raw_id.clone()) {
+                        continue;
+                    }
+                    raw_id
+                } else {
+                    let mut fresh = generate_tab_uuid_v4();
+                    while !seen_tab_ids.insert(fresh.clone()) {
+                        fresh = generate_tab_uuid_v4();
+                    }
+                    if remapped_last_active.as_deref() == Some(raw_id.as_str()) {
+                        remapped_last_active = Some(fresh.clone());
+                    }
+                    fresh
+                };
+
+                let cols = if pt.cols == 0 { MIN_COLS } else { pt.cols };
+                let rows = if pt.rows == 0 { MIN_ROWS } else { pt.rows };
                 let tab = TabMeta {
-                    id: pt.id.clone(),
+                    id: sanitized_id.clone(),
                     workspace_id: pws.id.clone(),
                     title: pt
                         .title
@@ -748,21 +884,22 @@ impl WorkspaceStore {
                     cwd: pt.cwd,
                     exit_state: TabExitState::Running,
                     attention: false,
+                    cols,
+                    rows,
                 };
-                tab_ids.push(pt.id.clone());
-                store.tabs.insert(pt.id, tab);
+                tab_ids.push(sanitized_id.clone());
+                store.tabs.insert(sanitized_id, tab);
             }
 
-            let last_active_tab_id = pws
-                .last_active_tab_id
+            let last_active_tab_id = remapped_last_active
                 .filter(|tid| tab_ids.iter().any(|id| id == tid))
                 .or_else(|| tab_ids.last().cloned());
 
             let ws_id = pws.id.clone();
             store.workspaces.push(Workspace {
                 id: pws.id,
-                name: Some(name.to_string()),
-                color: pws.color,
+                name: normalized_name,
+                color: normalize_workspace_color(Some(pws.color)),
                 icon: normalize_workspace_icon_id(&pws.icon).to_string(),
                 tab_ids,
                 last_active_tab_id,
@@ -770,7 +907,10 @@ impl WorkspaceStore {
             store.bump_activity(&ws_id);
         }
 
-        Ok(store)
+        let active_ws = persisted
+            .active_workspace_id
+            .filter(|id| store.workspace(id).is_some());
+        (store, active_ws)
     }
 
     fn bump_activity(&mut self, ws_id: &str) {
@@ -779,15 +919,13 @@ impl WorkspaceStore {
             .insert(ws_id.to_string(), self.tick_counter);
     }
 
-    fn most_recent_workspace_id(&self) -> Option<WorkspaceId> {
-        self.workspaces
-            .iter()
-            .enumerate()
-            .max_by_key(|(idx, ws)| {
-                let tick = self.activity_ticks.get(&ws.id).copied().unwrap_or(0);
-                (tick, *idx)
-            })
-            .map(|(_, ws)| ws.id.clone())
+    fn next_tab_id(&self) -> String {
+        loop {
+            let id = generate_tab_uuid_v4();
+            if !self.tabs.contains_key(&id) && !self.workspaces.iter().any(|w| w.id == id) {
+                return id;
+            }
+        }
     }
 
     fn next_id(&mut self, prefix: &str) -> String {
@@ -810,4 +948,17 @@ impl WorkspaceStore {
             }
         }
     }
+}
+
+fn normalize_workspace_color(color: Option<String>) -> String {
+    color
+        .and_then(|c| {
+            let trimmed = c.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        })
+        .unwrap_or_else(|| DEFAULT_WORKSPACE_COLOR.to_string())
 }

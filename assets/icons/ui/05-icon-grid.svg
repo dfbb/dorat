@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="u05_platinum" x1="10%" y1="5%" x2="90%" y2="95%">
+      <stop offset="0%" stop-color="#FFFDF9"/>
+      <stop offset="54%" stop-color="#F2EEE5"/>
+      <stop offset="100%" stop-color="#CFC8B8"/>
+    </linearGradient>
+    <linearGradient id="u05_aqua" x1="10%" y1="5%" x2="90%" y2="95%">
+      <stop offset="0%" stop-color="#BAE6FD"/>
+      <stop offset="48%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="u05_amber" x1="10%" y1="5%" x2="90%" y2="95%">
+      <stop offset="0%" stop-color="#FEF08A"/>
+      <stop offset="50%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="u05_emerald" x1="10%" y1="5%" x2="90%" y2="95%">
+      <stop offset="0%" stop-color="#86EFAC"/>
+      <stop offset="50%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+  </defs>
+  <!-- Subtle grounding shadows beneath 2x2 Finder tiles -->
+  <g fill="#1E2430" opacity="0.16">
+    <rect x="4.4" y="4.9" width="10.4" height="10.4" rx="2.4"/>
+    <rect x="18.0" y="4.9" width="10.4" height="10.4" rx="2.4"/>
+    <rect x="4.4" y="18.5" width="10.4" height="10.4" rx="2.4"/>
+    <rect x="18.0" y="18.5" width="10.4" height="10.4" rx="2.4"/>
+  </g>
+  <!-- Top-Left: Platinum Finder Tile -->
+  <rect x="4.0" y="4.0" width="10.4" height="10.4" rx="2.4" fill="url(#u05_platinum)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <path d="M 6.0 5.5 H 12.4 M 5.5 6.0 V 12.2" fill="none" stroke="#FFFFFF" stroke-width="1.05" stroke-linecap="round" opacity="0.92"/>
+  <path d="M 5.8 5.7 H 12.6 Q 8.6 6.8 5.8 9.5 Z" fill="#FFFFFF" opacity="0.45"/>
+  <path d="M 6.4 12.8 H 12.0 Q 12.8 12.8 12.8 12.0 V 6.4" fill="none" stroke="#9CA3AF" stroke-width="0.85" stroke-linecap="round" opacity="0.45"/>
+  <!-- Top-Right: Aqua Finder Tile -->
+  <rect x="17.6" y="4.0" width="10.4" height="10.4" rx="2.4" fill="url(#u05_aqua)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <path d="M 19.6 5.5 H 26.0 M 19.1 6.0 V 12.2" fill="none" stroke="#FFFFFF" stroke-width="1.05" stroke-linecap="round" opacity="0.74"/>
+  <path d="M 19.4 5.7 H 26.2 Q 22.2 6.8 19.4 9.5 Z" fill="#FFFFFF" opacity="0.22"/>
+  <!-- Bottom-Left: Amber Finder Tile -->
+  <rect x="4.0" y="17.6" width="10.4" height="10.4" rx="2.4" fill="url(#u05_amber)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <path d="M 6.0 19.1 H 12.4 M 5.5 19.6 V 25.8" fill="none" stroke="#FFFFFF" stroke-width="1.05" stroke-linecap="round" opacity="0.74"/>
+  <path d="M 5.8 19.3 H 12.6 Q 8.6 20.4 5.8 23.1 Z" fill="#FFFFFF" opacity="0.22"/>
+  <!-- Bottom-Right: Emerald Finder Tile -->
+  <rect x="17.6" y="17.6" width="10.4" height="10.4" rx="2.4" fill="url(#u05_emerald)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <path d="M 19.6 19.1 H 26.0 M 19.1 19.6 V 25.8" fill="none" stroke="#FFFFFF" stroke-width="1.05" stroke-linecap="round" opacity="0.74"/>
+  <path d="M 19.4 19.3 H 26.2 Q 22.2 20.4 19.4 23.1 Z" fill="#FFFFFF" opacity="0.22"/>
+</svg>

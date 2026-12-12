@@ -307,10 +307,18 @@ pub const GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ: GhosttyTerminalOption = 39;
 pub const GHOSTTY_TERMINAL_OPT_RESIZE_PULL_SCROLLBACK: GhosttyTerminalOption = 41;
 pub const GHOSTTY_TERMINAL_OPT_RENDER_HOLD: GhosttyTerminalOption = 42;
 
-// ---- Terminal data ----
+// ---- Terminal screen & data ----
+pub type GhosttyTerminalScreen = c_int;
+pub const GHOSTTY_TERMINAL_SCREEN_PRIMARY: GhosttyTerminalScreen = 0;
+pub const GHOSTTY_TERMINAL_SCREEN_ALTERNATE: GhosttyTerminalScreen = 1;
+
 pub type GhosttyTerminalData = c_int;
 pub const GHOSTTY_TERMINAL_DATA_COLS: GhosttyTerminalData = 1;
 pub const GHOSTTY_TERMINAL_DATA_ROWS: GhosttyTerminalData = 2;
+pub const GHOSTTY_TERMINAL_DATA_CURSOR_X: GhosttyTerminalData = 3;
+pub const GHOSTTY_TERMINAL_DATA_CURSOR_Y: GhosttyTerminalData = 4;
+pub const GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN: GhosttyTerminalData = 6;
+pub const GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING: GhosttyTerminalData = 11;
 pub const GHOSTTY_TERMINAL_DATA_TITLE: GhosttyTerminalData = 12;
 pub const GHOSTTY_TERMINAL_DATA_PWD: GhosttyTerminalData = 13;
 pub const GHOSTTY_TERMINAL_DATA_TOTAL_ROWS: GhosttyTerminalData = 14;
@@ -356,7 +364,25 @@ pub const GHOSTTY_CELL_WIDE_SPACER_TAIL: GhosttyCellWide = 2;
 pub const GHOSTTY_CELL_WIDE_SPACER_HEAD: GhosttyCellWide = 3;
 
 pub type GhosttyCellData = c_int;
+pub const GHOSTTY_CELL_DATA_INVALID: GhosttyCellData = 0;
+pub const GHOSTTY_CELL_DATA_CODEPOINT: GhosttyCellData = 1;
+pub const GHOSTTY_CELL_DATA_CONTENT_TAG: GhosttyCellData = 2;
 pub const GHOSTTY_CELL_DATA_WIDE: GhosttyCellData = 3;
+pub const GHOSTTY_CELL_DATA_HAS_TEXT: GhosttyCellData = 4;
+pub const GHOSTTY_CELL_DATA_HAS_STYLING: GhosttyCellData = 5;
+pub const GHOSTTY_CELL_DATA_STYLE_ID: GhosttyCellData = 6;
+pub const GHOSTTY_CELL_DATA_HAS_HYPERLINK: GhosttyCellData = 7;
+
+pub type GhosttyRowData = c_int;
+pub const GHOSTTY_ROW_DATA_INVALID: GhosttyRowData = 0;
+pub const GHOSTTY_ROW_DATA_WRAP: GhosttyRowData = 1;
+pub const GHOSTTY_ROW_DATA_WRAP_CONTINUATION: GhosttyRowData = 2;
+pub const GHOSTTY_ROW_DATA_GRAPHEME: GhosttyRowData = 3;
+pub const GHOSTTY_ROW_DATA_STYLED: GhosttyRowData = 4;
+pub const GHOSTTY_ROW_DATA_HYPERLINK: GhosttyRowData = 5;
+pub const GHOSTTY_ROW_DATA_SEMANTIC_PROMPT: GhosttyRowData = 6;
+pub const GHOSTTY_ROW_DATA_KITTY_VIRTUAL_PLACEHOLDER: GhosttyRowData = 7;
+pub const GHOSTTY_ROW_DATA_DIRTY: GhosttyRowData = 8;
 
 pub const GHOSTTY_STYLE_COLOR_NONE: u8 = 0;
 pub const GHOSTTY_STYLE_COLOR_PALETTE: u8 = 1;
@@ -376,6 +402,17 @@ pub struct GhosttyStyleColor {
     pub value: GhosttyStyleColorValue,
 }
 
+impl Default for GhosttyStyleColor {
+    fn default() -> Self {
+        Self {
+            tag: GHOSTTY_STYLE_COLOR_NONE,
+            value: GhosttyStyleColorValue {
+                rgb: GhosttyColorRgb::default(),
+            },
+        }
+    }
+}
+
 pub const GHOSTTY_STYLE_FLAG_BOLD: u16 = 1 << 0;
 pub const GHOSTTY_STYLE_FLAG_ITALIC: u16 = 1 << 1;
 pub const GHOSTTY_STYLE_FLAG_FAINT: u16 = 1 << 2;
@@ -388,7 +425,7 @@ pub const GHOSTTY_STYLE_UNDERLINE_SHIFT: u16 = 8;
 pub const GHOSTTY_STYLE_UNDERLINE_MASK: u16 = 0x7 << 8;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct GhosttyStyle {
     pub fg_color: GhosttyStyleColor,
     pub bg_color: GhosttyStyleColor,
@@ -595,6 +632,26 @@ unsafe extern "C" {
         out_ref: *mut GhosttyGridRef,
     ) -> GhosttyResult;
 
+    // GridRef
+    pub fn ghostty_grid_ref_cell(
+        ref_: *const GhosttyGridRef,
+        out_cell: *mut GhosttyCell,
+    ) -> GhosttyResult;
+    pub fn ghostty_grid_ref_row(
+        ref_: *const GhosttyGridRef,
+        out_row: *mut GhosttyRow,
+    ) -> GhosttyResult;
+    pub fn ghostty_grid_ref_hyperlink_uri(
+        ref_: *const GhosttyGridRef,
+        buf: *mut u8,
+        buf_len: usize,
+        out_written: *mut usize,
+    ) -> GhosttyResult;
+    pub fn ghostty_grid_ref_style(
+        ref_: *const GhosttyGridRef,
+        out_style: *mut GhosttyStyle,
+    ) -> GhosttyResult;
+
     // Snapshot
     pub fn ghostty_snapshot_encode_alloc(
         terminal: GhosttyTerminal,
@@ -624,6 +681,10 @@ unsafe extern "C" {
         terminal: *mut GhosttyTerminal,
     ) -> GhosttyResult;
     pub fn ghostty_snapshot_decoder_next(decoder: GhosttySnapshotDecoder) -> GhosttyResult;
+    pub fn ghostty_snapshot_decoder_decode(
+        decoder: GhosttySnapshotDecoder,
+        terminal: *mut GhosttyTerminal,
+    ) -> GhosttyResult;
     pub fn ghostty_snapshot_decoder_get(
         decoder: GhosttySnapshotDecoder,
         data: GhosttySnapshotDecoderData,
@@ -698,6 +759,7 @@ unsafe extern "C" {
         out: *mut c_void,
     ) -> GhosttyResult;
     pub fn ghostty_cell_get(cell: GhosttyCell, data: GhosttyCellData, out: *mut c_void) -> GhosttyResult;
+    pub fn ghostty_row_get(row: GhosttyRow, data: GhosttyRowData, out: *mut c_void) -> GhosttyResult;
 
     // Color
     pub fn ghostty_color_palette_default(out: *mut GhosttyColorRgb);

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, c_void};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -637,8 +637,10 @@ impl WindowsPty {
         startup_info.lp_attribute_list = attr_list.as_ptr();
 
         // 5. Build command line, Unicode environment block, and starting directory.
-        let mut cmd_buf = build_command_line(&opts);
-        let env_block = build_windows_env_block(&opts);
+        let (cmd_line, resolved_exe) =
+            crate::shell_hook::build_windows_command_line_with_exe(&opts);
+        let mut cmd_buf = encode_wide_nul(&cmd_line);
+        let env_block = build_windows_env_block(&opts, &resolved_exe);
         let cwd_wide = opts.cwd.as_deref().map(path_to_wide_nul);
         let home_wide = std::env::var_os("USERPROFILE")
             .filter(|v| !v.is_empty())
@@ -920,6 +922,10 @@ impl WindowsPty {
 
     pub(crate) fn child_pid(&self) -> u32 {
         self.child_pid
+    }
+
+    pub(crate) fn foreground_cwd(&self) -> Option<PathBuf> {
+        None
     }
 }
 
@@ -1391,74 +1397,12 @@ fn path_to_wide_nul(path: &Path) -> Vec<WCHAR> {
     os_str_to_wide_nul(path.as_os_str())
 }
 
+#[cfg(test)]
 fn build_command_line(opts: &PtySpawnOpts) -> Vec<WCHAR> {
-    let shell = opts
-        .shell
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| {
-            std::env::var("COMSPEC")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "cmd.exe".to_string())
-        });
-
-    if opts.args.is_empty() {
-        let trimmed = shell.trim();
-        if !trimmed.starts_with('"')
-            && trimmed.bytes().any(|b| matches!(b, b' ' | b'\t'))
-            && Path::new(trimmed).is_file()
-        {
-            return encode_wide_nul(&quote_windows_arg(trimmed));
-        }
-        return encode_wide_nul(&shell);
-    }
-
-    let mut cmd = if shell.starts_with('"') {
-        shell
-    } else {
-        quote_windows_arg(&shell)
-    };
-    for arg in &opts.args {
-        cmd.push(' ');
-        cmd.push_str(&quote_windows_arg(arg));
-    }
-    encode_wide_nul(&cmd)
+    encode_wide_nul(&crate::shell_hook::build_windows_command_line(opts))
 }
 
-fn quote_windows_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"')) {
-        return arg.to_string();
-    }
-    let mut out = String::with_capacity(arg.len() + 2);
-    out.push('"');
-    let mut backslashes = 0usize;
-    for ch in arg.chars() {
-        if ch == '\\' {
-            backslashes += 1;
-        } else if ch == '"' {
-            for _ in 0..(backslashes * 2 + 1) {
-                out.push('\\');
-            }
-            out.push('"');
-            backslashes = 0;
-        } else {
-            for _ in 0..backslashes {
-                out.push('\\');
-            }
-            out.push(ch);
-            backslashes = 0;
-        }
-    }
-    for _ in 0..(backslashes * 2) {
-        out.push('\\');
-    }
-    out.push('"');
-    out
-}
-
-fn build_windows_env_block(opts: &PtySpawnOpts) -> Vec<WCHAR> {
+fn build_windows_env_block(opts: &PtySpawnOpts, resolved_exe: &str) -> Vec<WCHAR> {
     // Keyed by uppercase UTF-16 name to enforce Windows case-insensitive uniqueness and sorting.
     let mut map: BTreeMap<Vec<u16>, (Vec<u16>, Vec<u16>)> = BTreeMap::new();
 
@@ -1479,6 +1423,36 @@ fn build_windows_env_block(opts: &PtySpawnOpts) -> Vec<WCHAR> {
 
     for (k, v) in &opts.env {
         insert_env_utf8(&mut map, k, v);
+    }
+
+    if let Some(tab_id) = opts.tab_id.as_deref().filter(|s| !s.is_empty()) {
+        insert_env_utf8(&mut map, "DORAT_TAB_ID", tab_id);
+    }
+
+    if let Some(history_file) = opts.history_file.as_deref()
+        && opts.history_max_entries > 0
+        && !history_file.as_os_str().is_empty()
+    {
+        let max_str = opts.history_max_entries.to_string();
+        match crate::shell_hook::detect_shell_kind(resolved_exe) {
+            crate::shell_hook::ShellKind::Bash => {
+                insert_env_os(&mut map, "HISTFILE", history_file.as_os_str());
+                insert_env_utf8(&mut map, "HISTSIZE", &max_str);
+                insert_env_utf8(&mut map, "HISTFILESIZE", &max_str);
+                let pc_key = uppercase_wide(&"PROMPT_COMMAND".encode_utf16().collect::<Vec<u16>>());
+                let existing = map
+                    .get(&pc_key)
+                    .map(|(_, v)| String::from_utf16_lossy(v));
+                let merged = crate::shell_hook::merge_bash_prompt_command(existing.as_deref());
+                insert_env_utf8(&mut map, "PROMPT_COMMAND", &merged);
+            }
+            crate::shell_hook::ShellKind::Zsh => {
+                insert_env_os(&mut map, "HISTFILE", history_file.as_os_str());
+                insert_env_utf8(&mut map, "SAVEHIST", &max_str);
+                insert_env_utf8(&mut map, "HISTSIZE", &max_str);
+            }
+            crate::shell_hook::ShellKind::PowerShell | crate::shell_hook::ShellKind::Other => {}
+        }
     }
 
     let mut block = Vec::new();
@@ -1505,6 +1479,13 @@ fn insert_env_utf8(map: &mut BTreeMap<Vec<u16>, (Vec<u16>, Vec<u16>)>, key: &str
     map.insert(sort_key, (k_wide, v_wide));
 }
 
+fn insert_env_os(map: &mut BTreeMap<Vec<u16>, (Vec<u16>, Vec<u16>)>, key: &str, val: &OsStr) {
+    let k_wide: Vec<u16> = key.encode_utf16().collect();
+    let v_wide: Vec<u16> = val.encode_wide().collect();
+    let sort_key = uppercase_wide(&k_wide);
+    map.insert(sort_key, (k_wide, v_wide));
+}
+
 fn uppercase_wide(input: &[u16]) -> Vec<u16> {
     String::from_utf16_lossy(input)
         .to_uppercase()
@@ -1519,6 +1500,25 @@ mod tests {
     fn decode_wide_nul(buf: &[WCHAR]) -> String {
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         String::from_utf16_lossy(&buf[..end])
+    }
+
+    fn decode_env_block(block: &[WCHAR]) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        let mut start = 0usize;
+        while start < block.len() {
+            let Some(rel_end) = block[start..].iter().position(|&c| c == 0) else {
+                break;
+            };
+            if rel_end == 0 {
+                break;
+            }
+            let entry = String::from_utf16_lossy(&block[start..start + rel_end]);
+            if let Some((k, v)) = entry.split_once('=') {
+                out.insert(k.to_ascii_uppercase(), v.to_string());
+            }
+            start += rel_end + 1;
+        }
+        out
     }
 
     #[test]
@@ -1540,7 +1540,7 @@ mod tests {
         let cmd = decode_wide_nul(&build_command_line(&opts));
         assert_eq!(cmd, format!("\"{exe_str}\""));
 
-        // 2. Already quoted path -> preserved as-is.
+        // 2. Already quoted path -> preserved as-is without double quoting.
         let opts_quoted = PtySpawnOpts {
             shell: Some(format!("\"{exe_str}\"")),
             ..PtySpawnOpts::default()
@@ -1550,16 +1550,60 @@ mod tests {
             format!("\"{exe_str}\"")
         );
 
-        // 3. Multi-token command line (not an existing file path) -> preserved verbatim.
-        let opts_cmdline = PtySpawnOpts {
+        // 3. Multi-token PowerShell command line -> splits exe + args before appending hook.
+        let opts_pwsh = PtySpawnOpts {
             shell: Some("pwsh.exe -NoLogo".to_string()),
             ..PtySpawnOpts::default()
         };
+        let cmd_pwsh = decode_wide_nul(&build_command_line(&opts_pwsh));
+        assert!(
+            cmd_pwsh.starts_with("pwsh.exe -NoLogo -NoExit -Command "),
+            "unexpected pwsh command line: {cmd_pwsh}"
+        );
+        assert!(cmd_pwsh.contains("function global:prompt"));
+        assert!(!cmd_pwsh.contains("Set-PSReadLineOption"));
+
+        // 4. PowerShell with history_file + quoted path with spaces.
+        let opts_pwsh_hist = PtySpawnOpts {
+            shell: Some("\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoLogo".to_string()),
+            history_file: Some(PathBuf::from(r"C:\Users\O'Brien\.dorat\history\tab-1\shell_history")),
+            history_max_entries: 2000,
+            ..PtySpawnOpts::default()
+        };
+        let cmd_pwsh_hist = decode_wide_nul(&build_command_line(&opts_pwsh_hist));
+        assert!(
+            cmd_pwsh_hist.starts_with(
+                "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoLogo -NoExit -Command "
+            ),
+            "unexpected quoted pwsh command line: {cmd_pwsh_hist}"
+        );
+        assert!(cmd_pwsh_hist.contains("Set-PSReadLineOption"));
+        assert!(cmd_pwsh_hist.contains("O''Brien"));
+        assert!(cmd_pwsh_hist.contains("-MaximumHistoryCount 2000"));
+
+        // 5. Non-PowerShell multi-token command line (cmd.exe) stays untouched by PS hook.
+        let opts_cmd = PtySpawnOpts {
+            shell: Some("cmd.exe /K echo hi".to_string()),
+            ..PtySpawnOpts::default()
+        };
         assert_eq!(
-            decode_wide_nul(&build_command_line(&opts_cmdline)),
-            "pwsh.exe -NoLogo"
+            decode_wide_nul(&build_command_line(&opts_cmd)),
+            "cmd.exe /K echo hi"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_windows_env_block_exports_dorat_tab_id() {
+        let opts = PtySpawnOpts {
+            tab_id: Some("550e8400-e29b-41d4-a716-446655440000".to_string()),
+            ..PtySpawnOpts::default()
+        };
+        let env = decode_env_block(&build_windows_env_block(&opts, "pwsh.exe"));
+        assert_eq!(
+            env.get("DORAT_TAB_ID").map(String::as_str),
+            Some("550e8400-e29b-41d4-a716-446655440000")
+        );
     }
 }

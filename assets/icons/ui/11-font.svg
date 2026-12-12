@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="u11_card" x1="8%" y1="6%" x2="92%" y2="94%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="48%" stop-color="#F5F2EA"/>
+      <stop offset="82%" stop-color="#E4DFD3"/>
+      <stop offset="100%" stop-color="#CFC8B7"/>
+    </linearGradient>
+    <linearGradient id="u11_ink" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="55%" stop-color="#1E2430"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="u11_cobalt" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="58%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+  </defs>
+  <ellipse cx="16" cy="28.7" rx="10.4" ry="1.15" fill="#1E2430" opacity="0.18"/>
+  <rect x="3.6" y="4.2" width="24.8" height="23.6" rx="3.4" fill="url(#u11_card)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <path d="M 6.4 5.7 H 25.6 M 5.1 7.0 V 25.0" fill="none" stroke="#FFFFFF" stroke-width="1.15" stroke-linecap="round" opacity="0.88"/>
+  <path d="M 6.4 26.3 H 25.6 Q 26.9 26.3 26.9 25.0 V 7.2" fill="none" stroke="#9CA3AF" stroke-width="0.9" opacity="0.52"/>
+  <line x1="5.8" y1="21.9" x2="26.2" y2="21.9" stroke="#60A5FA" stroke-width="0.95" stroke-linecap="round" opacity="0.62"/>
+  <line x1="5.8" y1="9.7" x2="8.2" y2="9.7" stroke="#93C5FD" stroke-width="0.8" stroke-linecap="round" opacity="0.65"/>
+  <line x1="23.8" y1="9.7" x2="26.2" y2="9.7" stroke="#93C5FD" stroke-width="0.8" stroke-linecap="round" opacity="0.65"/>
+  <path fill-rule="evenodd" fill="url(#u11_ink)" d="M 10.2 9.8 H 12.6 L 16.4 21.6 H 14.0 L 13.2 19.0 H 9.6 L 8.8 21.6 H 6.4 Z M 11.4 12.5 L 10.1 17.0 H 12.7 Z"/>
+  <path fill-rule="evenodd" fill="url(#u11_cobalt)" d="M 18.3 15.7 C 18.6 13.8 20.1 13.1 21.9 13.1 C 24.0 13.1 25.2 14.2 25.2 16.2 V 21.6 H 23.1 V 20.6 C 22.5 21.4 21.6 21.8 20.5 21.8 C 18.7 21.8 17.7 20.7 17.7 19.2 C 17.7 17.6 18.8 16.7 20.9 16.5 L 23.0 16.3 V 16.0 C 23.0 15.1 22.5 14.7 21.7 14.7 C 20.9 14.7 20.4 15.1 20.3 15.7 Z M 23.0 18.0 L 20.9 18.1 C 20.0 18.2 19.6 18.6 19.6 19.2 C 19.6 19.9 20.1 20.3 20.9 20.3 C 22.0 20.3 23.0 19.7 23.0 18.7 Z"/>
+</svg>

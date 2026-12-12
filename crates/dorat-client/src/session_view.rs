@@ -11,12 +11,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use dorat_core::config::Config;
+use dorat_core::config::{Config, UrlClickMode, effective_scrollback_max_bytes};
 use dorat_core::grid::{
     MIN_COLS, MIN_ROWS, ViewportTransform, compute_desktop_target_grid, compute_viewport_transform,
     inverse_map_point,
 };
 use dorat_core::icons::normalize_workspace_icon_id;
+use dorat_core::keybindings::KeyMods;
 use dorat_core::protocol::{
     ClientControl, ClientKind, PROTOCOL_VERSION, ProtocolError, ResizeReason, ServerControl,
     SnapshotPhase, TabGridSize, WireFrame,
@@ -33,10 +34,19 @@ use dorat_vt::{
 use thiserror::Error;
 
 use crate::chrome::{
-    ChromeLayout, ChromeViewState, HitTarget, PlatformChrome, PopoverKind, TopBarMetrics,
+    ChromeLayout, ChromeViewState, HitTarget, PlatformChrome, PopoverKind,
+    TERMINAL_TOP_PADDING_PT, TopBarMetrics,
+};
+use crate::content_processor::{
+    ContentAction, ContentMatch, LogicalLineCache, is_safe_external_url, match_at,
+};
+use crate::modals::{
+    ActiveModal, ContextMenuState, InlineTabRename, ModalLayoutInput, SettingsCategory,
+    SettingsFields, ThemeFilter, ThemeTargetMode, build_theme_swatches, compute_modal_layout,
 };
 use crate::render_scene::{SceneFrame, build_scene};
 use crate::runtime::ClientAction;
+use crate::text_field::TextFieldState;
 
 /// Maximum number of background (non-visible) tab VT replicas kept warm in LRU.
 pub const MAX_BACKGROUND_LRU_REPLICAS: usize = 2;
@@ -109,6 +119,7 @@ struct TabReplica {
     selection: Option<((u16, u16), (u16, u16))>,
     selecting_drag: bool,
     viewport_scroll_offset: usize,
+    viewport_gen: u64,
     last_frame: Option<RenderFrame>,
     render_dirty: bool,
 }
@@ -141,6 +152,7 @@ impl TabReplica {
             selection: None,
             selecting_drag: false,
             viewport_scroll_offset: 0,
+            viewport_gen: 1,
             last_frame: None,
             render_dirty: true,
         })
@@ -173,6 +185,7 @@ impl TabReplica {
             selection: None,
             selecting_drag: false,
             viewport_scroll_offset: 0,
+            viewport_gen: 1,
             last_frame: None,
             render_dirty: true,
         })
@@ -235,25 +248,41 @@ pub struct WindowSessionView {
     pub resolved_theme: GhosttyTheme,
     pub chrome_palette: ChromePalette,
     pub available_themes: Vec<String>,
+    pub available_fonts: Vec<String>,
+    pub font_preview: Option<String>,
     pub active_popover: PopoverKind,
+    pub active_modal: ActiveModal,
+    pub inline_tab_rename: Option<InlineTabRename>,
+    pub context_menu: Option<ContextMenuState>,
     pub pending_delete_workspace: Option<WorkspaceId>,
     pub icon_picker_workspace: Option<WorkspaceId>,
     pub pending_stop_server_confirm: bool,
     pub status_message: Option<String>,
+    pub history_dir_display: String,
+    pub is_macos: bool,
     pub metrics: TopBarMetrics,
 
     hovered_target: Option<HitTarget>,
     extra_theme_dirs: Vec<PathBuf>,
     last_view_px: (f32, f32),
     last_cell_px: (f32, f32),
+    last_win_size: (f32, f32),
+    last_terminal_viewport_origin: (f32, f32),
     last_sent_resize: Option<(TabId, u16, u16, u32, u32)>,
     last_server_instance_id: Option<String>,
     last_server_pid: Option<u32>,
-    had_any_workspace: bool,
+    first_snapshot_applied: bool,
     attached_tab_id: Option<TabId>,
     replicas: HashMap<TabId, TabReplica>,
     background_lru: VecDeque<TabId>,
     sync_hold: SyncOutputHold,
+    url_line_cache: LogicalLineCache,
+    hovered_url: Option<ContentMatch>,
+    cursor_hand_active: bool,
+    last_mouse_cell: Option<(u16, u16)>,
+    last_mouse_mods: KeyMods,
+    url_mouse_down: Option<(f32, f32, String)>,
+    suppressed_url_mouse_down: bool,
     dirty_gen: u64,
     config_gen: u64,
 }
@@ -269,6 +298,11 @@ impl WindowSessionView {
         let chrome_palette = derive_chrome_palette(&resolved_theme);
         let available_themes = list_available_themes(&[]);
         let is_remote = !client_kind.is_local();
+        let scrollback_max_bytes = effective_scrollback_max_bytes(&local_config);
+        let available_fonts = default_font_list(&local_config.font_family);
+        let history_dir_display = dorat_core::ipc_path::history_dir(None)
+            .to_string_lossy()
+            .into_owned();
 
         Self {
             viewed_workspace_id: None,
@@ -286,7 +320,7 @@ impl WindowSessionView {
             server_pid: None,
             remote_host_label,
             resize_pull_scrollback: !cfg!(target_os = "windows"),
-            scrollback_max_bytes: local_config.scrollback_max_bytes,
+            scrollback_max_bytes,
             continuation_max_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
             workspaces: Vec::new(),
             tabs: HashMap::new(),
@@ -296,24 +330,43 @@ impl WindowSessionView {
             resolved_theme,
             chrome_palette,
             available_themes,
+            available_fonts,
+            font_preview: None,
             active_popover: PopoverKind::None,
+            active_modal: ActiveModal::None,
+            inline_tab_rename: None,
+            context_menu: None,
             pending_delete_workspace: None,
             icon_picker_workspace: None,
             pending_stop_server_confirm: false,
             status_message: None,
+            history_dir_display,
+            is_macos: cfg!(target_os = "macos"),
             metrics: TopBarMetrics::default(),
             hovered_target: None,
             extra_theme_dirs: Vec::new(),
             last_view_px: (1024.0, 720.0),
             last_cell_px: (8.0, 16.0),
+            last_win_size: (1040.0, 680.0),
+            last_terminal_viewport_origin: (
+                crate::chrome::TERMINAL_SIDE_PADDING_PT,
+                TopBarMetrics::default().height_pt + TERMINAL_TOP_PADDING_PT,
+            ),
             last_sent_resize: None,
             last_server_instance_id: None,
             last_server_pid: None,
-            had_any_workspace: false,
+            first_snapshot_applied: false,
             attached_tab_id: None,
             replicas: HashMap::new(),
             background_lru: VecDeque::new(),
             sync_hold: SyncOutputHold::None,
+            url_line_cache: LogicalLineCache::new(),
+            hovered_url: None,
+            cursor_hand_active: false,
+            last_mouse_cell: None,
+            last_mouse_mods: KeyMods::NONE,
+            url_mouse_down: None,
+            suppressed_url_mouse_down: false,
             dirty_gen: 1,
             config_gen: 1,
         }
@@ -554,6 +607,7 @@ impl WindowSessionView {
             self.attached_tab_id = None;
         }
         if self.viewed_tab_id.as_deref() == Some(tab_id) {
+            self.clear_active_url_hover_on_content_change(&mut effects.actions);
             self.sync_hold = SyncOutputHold::None;
             self.emit_attach_for_tab_with_snapshot(
                 tab_id,
@@ -617,8 +671,10 @@ impl WindowSessionView {
                         }
                     }
                     replica.last_seq = seq;
+                    replica.viewport_gen = replica.viewport_gen.saturating_add(1);
                     replica.render_dirty = true;
                     if self.viewed_tab_id.as_deref() == Some(tab_id.as_str()) {
+                        self.clear_active_url_hover_on_content_change(&mut effects.actions);
                         self.refresh_active_sync_hold(Instant::now());
                         self.mark_dirty();
                         effects.actions.push(ClientAction::Redraw);
@@ -687,8 +743,10 @@ impl WindowSessionView {
                     if seq > replica.last_seq {
                         replica.last_seq = seq;
                     }
+                    replica.viewport_gen = replica.viewport_gen.saturating_add(1);
                     replica.render_dirty = true;
                     if self.viewed_tab_id.as_deref() == Some(tab_id.as_str()) {
+                        self.clear_active_url_hover_on_content_change(&mut effects.actions);
                         self.mark_dirty();
                         effects.actions.push(ClientAction::Redraw);
                     }
@@ -737,6 +795,7 @@ impl WindowSessionView {
                 is_local,
                 conpty_fallback,
                 client_id,
+                search_url_template: _,
             } => {
                 if protocol_version != PROTOCOL_VERSION {
                     return Err(ClientViewError::ProtocolVersionMismatch {
@@ -809,10 +868,8 @@ impl WindowSessionView {
                 workspaces,
                 tabs,
                 tab_sizes,
+                active_workspace_id,
             } => {
-                if !workspaces.is_empty() {
-                    self.had_any_workspace = true;
-                }
                 self.workspaces = workspaces;
                 self.tabs = tabs.into_iter().map(|t| (t.id.clone(), t)).collect();
                 self.tab_sizes = tab_sizes;
@@ -827,10 +884,27 @@ impl WindowSessionView {
                 {
                     self.pending_delete_workspace = None;
                 }
+                if let Some(ref inline) = self.inline_tab_rename
+                    && !self.tabs.contains_key(&inline.tab_id)
+                {
+                    self.inline_tab_rename = None;
+                }
 
                 // Prune dead replicas no longer present on the server.
                 self.replicas.retain(|tid, _| self.tabs.contains_key(tid));
                 self.background_lru.retain(|tid| self.tabs.contains_key(tid));
+
+                // Honor persisted `StateSnapshot.active_workspace_id` ONLY on the very first
+                // snapshot; subsequent snapshots strictly preserve independent per-window focus.
+                let is_first_snapshot = !self.first_snapshot_applied;
+                self.first_snapshot_applied = true;
+                if is_first_snapshot
+                    && self.viewed_workspace_id.is_none()
+                    && let Some(ref persisted_ws) = active_workspace_id
+                    && self.workspaces.iter().any(|w| w.id == *persisted_ws)
+                {
+                    self.viewed_workspace_id = Some(persisted_ws.clone());
+                }
 
                 // Independent per-window view selection (Decision 2A).
                 let ws_still_exists = self
@@ -847,9 +921,7 @@ impl WindowSessionView {
                     self.attached_tab_id = None;
                     self.last_sent_resize = None;
                     self.sync_hold = SyncOutputHold::None;
-                    if !self.is_remote && self.had_any_workspace {
-                        effects.actions.push(ClientAction::CloseWindow);
-                    }
+                    self.clear_url_hover_into(&mut effects.actions);
                     self.mark_dirty();
                     effects.actions.push(ClientAction::Redraw);
                     return Ok(());
@@ -1042,6 +1114,16 @@ impl WindowSessionView {
                 effects.actions.push(ClientAction::Redraw);
             }
             ServerControl::Error { code, message } => {
+                if code == "workspace_not_empty" {
+                    self.active_popover = PopoverKind::None;
+                    self.replace_active_modal(
+                        ActiveModal::Notice {
+                            title: "Cannot Delete Workspace".to_string(),
+                            message: message.clone(),
+                        },
+                        effects,
+                    );
+                }
                 self.status_message = Some(format!("{code}: {message}"));
                 self.mark_dirty();
                 effects.actions.push(ClientAction::Redraw);
@@ -1083,6 +1165,7 @@ impl WindowSessionView {
                         self.replicas.remove(&tab_id);
                         self.remove_from_lru(&tab_id);
                         if self.viewed_tab_id.as_deref() == Some(tab_id.as_str()) {
+                            self.clear_active_url_hover_on_content_change(&mut effects.actions);
                             self.sync_hold = SyncOutputHold::None;
                             self.emit_attach_for_tab_with_snapshot(
                                 &tab_id,
@@ -1143,6 +1226,7 @@ impl WindowSessionView {
                 if self.viewed_tab_id.as_deref() != Some(tab_id.as_str()) {
                     self.push_background_lru(tab_id.clone(), &mut effects.outbound);
                 } else {
+                    self.clear_active_url_hover_on_content_change(&mut effects.actions);
                     self.remove_from_lru(&tab_id);
                     self.enforce_replica_cap(&mut effects.outbound);
                     self.sync_hold = SyncOutputHold::None;
@@ -1174,8 +1258,10 @@ impl WindowSessionView {
                         replica.promote_to_live_if_restoring();
                         replica.active_sync_id = None;
                     }
+                    replica.viewport_gen = replica.viewport_gen.saturating_add(1);
                     replica.render_dirty = true;
                     if self.viewed_tab_id.as_deref() == Some(tab_id.as_str()) {
+                        self.clear_active_url_hover_on_content_change(&mut effects.actions);
                         self.mark_dirty();
                         effects.actions.push(ClientAction::Redraw);
                     }
@@ -1187,8 +1273,10 @@ impl WindowSessionView {
                 {
                     replica.promote_to_live_if_restoring();
                     replica.active_sync_id = None;
+                    replica.viewport_gen = replica.viewport_gen.saturating_add(1);
                     replica.render_dirty = true;
                     if self.viewed_tab_id.as_deref() == Some(tab_id.as_str()) {
+                        self.clear_active_url_hover_on_content_change(&mut effects.actions);
                         self.mark_dirty();
                         effects.actions.push(ClientAction::Redraw);
                     }
@@ -1258,6 +1346,7 @@ impl WindowSessionView {
         if self.viewed_tab_id.as_deref() != Some(tab_id.as_str()) {
             self.push_background_lru(tab_id.clone(), &mut effects.outbound);
         } else {
+            self.clear_active_url_hover_on_content_change(&mut effects.actions);
             self.remove_from_lru(&tab_id);
             self.enforce_replica_cap(&mut effects.outbound);
             self.sync_hold = SyncOutputHold::None;
@@ -1376,9 +1465,11 @@ impl WindowSessionView {
         cell_px: (f32, f32),
     ) -> Vec<WireFrame> {
         self.focused = focused;
-        self.last_view_px = view_px;
-        self.last_cell_px = cell_px;
-        self.last_sent_resize = None;
+        if self.font_preview.is_none() {
+            self.last_view_px = view_px;
+            self.last_cell_px = cell_px;
+            self.last_sent_resize = None;
+        }
         self.mark_dirty();
 
         let mut outbound = Vec::new();
@@ -1391,6 +1482,7 @@ impl WindowSessionView {
 
         if focused
             && self.client_kind.is_desktop()
+            && self.font_preview.is_none()
             && let Some(tab_id) = self.viewed_tab_id.clone()
         {
             let (cols, rows, cell_w_px, cell_h_px) = self.compute_desktop_resize(view_px, cell_px);
@@ -1422,6 +1514,10 @@ impl WindowSessionView {
         self.last_cell_px = cell_px;
         self.last_sent_resize = None;
         self.sync_hold = SyncOutputHold::None;
+        self.hovered_url = None;
+        self.url_mouse_down = None;
+        self.suppressed_url_mouse_down = false;
+        self.context_menu = None;
         self.mark_dirty();
 
         if let Some(meta) = self.tabs.get_mut(&tab_id) {
@@ -1477,6 +1573,10 @@ impl WindowSessionView {
         self.last_view_px = view_px;
         self.last_cell_px = cell_px;
         self.active_popover = PopoverKind::None;
+        self.context_menu = None;
+        self.hovered_url = None;
+        self.url_mouse_down = None;
+        self.suppressed_url_mouse_down = false;
         self.pending_delete_workspace = None;
         self.icon_picker_workspace = None;
         self.last_sent_resize = None;
@@ -1532,6 +1632,10 @@ impl WindowSessionView {
         view_px: (f32, f32),
         cell_px: (f32, f32),
     ) -> Vec<WireFrame> {
+        if self.font_preview.is_some() {
+            self.mark_dirty();
+            return Vec::new();
+        }
         self.last_view_px = view_px;
         self.last_cell_px = cell_px;
         self.mark_dirty();
@@ -1599,6 +1703,7 @@ impl WindowSessionView {
         let _ = replica.vt.terminal_mut().scroll_viewport_bottom();
         replica.viewport_scroll_offset = 0;
         if scrolled_back {
+            replica.viewport_gen = replica.viewport_gen.saturating_add(1);
             replica.render_dirty = true;
             self.mark_dirty();
         }
@@ -1609,20 +1714,57 @@ impl WindowSessionView {
     }
 
     /// Inverse-maps viewport-local mouse coordinates through `ViewportTransform` before
-    /// encoding mouse reporting or updating local drag selection.
+    /// handling right-click selection context menus, on-demand URL hover/clicks,
+    /// terminal mouse reporting, or local drag selection.
     pub fn encode_mouse(
         &mut self,
         input: MouseInput,
         view_px: (f32, f32),
         cell_px: (f32, f32),
     ) -> Option<WireFrame> {
+        self.encode_mouse_with_effects(input, view_px, cell_px)
+            .outbound
+            .into_iter()
+            .next()
+    }
+
+    /// Full mouse state machine returning both outbound PTY frames and UI side effects
+    /// (`SetCursorHand`, `OpenExternalUrl`, `Redraw`, selection context menu).
+    pub fn encode_mouse_with_effects(
+        &mut self,
+        input: MouseInput,
+        view_px: (f32, f32),
+        cell_px: (f32, f32),
+    ) -> ViewEffects {
+        let mut effects = ViewEffects::default();
         self.last_view_px = view_px;
         self.last_cell_px = cell_px;
-        let tab_id = self.viewed_tab_id.clone()?;
-        let is_desktop = self.client_kind.is_desktop();
-        let replica = self.replicas.get_mut(&tab_id)?;
 
-        let (pty_cols, pty_rows) = replica.vt.terminal().size();
+        // While a foreground modal or context menu is open, never forward mouse to terminal.
+        if self.active_modal.is_open() || self.context_menu.is_some() {
+            return effects;
+        }
+
+        let Some(tab_id) = self.viewed_tab_id.clone() else {
+            return effects;
+        };
+        let is_desktop = self.client_kind.is_desktop();
+        let Some((pty_cols, pty_rows, mouse_tracking, viewport_gen, has_selection, selecting_drag)) =
+            self.replicas.get(&tab_id).map(|r| {
+                let (c, rr) = r.vt.terminal().size();
+                (
+                    c,
+                    rr,
+                    r.vt.terminal().is_mouse_tracking_enabled(),
+                    r.viewport_gen,
+                    r.selection.is_some(),
+                    r.selecting_drag,
+                )
+            })
+        else {
+            return effects;
+        };
+
         let tf = if is_desktop {
             ViewportTransform::unscaled(pty_cols.max(1), pty_rows.max(1), cell_px.0, cell_px.1)
         } else {
@@ -1636,15 +1778,112 @@ impl WindowSessionView {
             )
         };
 
-        let (col, row) = inverse_map_point(input.x_px, input.y_px, &tf)?;
+        let key_mods = KeyMods::from_ghostty_bits(input.mods.0);
+        self.last_mouse_mods = key_mods;
 
+        // 1. Always finish paired TUI-URL release suppression EVEN if Cmd/Ctrl was released
+        //    before mouse-up OR the pointer moved outside the grid!
+        if self.suppressed_url_mouse_down {
+            match (input.action, input.button) {
+                (MouseAction::Release, Some(MouseButton::Left)) => {
+                    self.suppressed_url_mouse_down = false;
+                    if let Some((dx, dy, url)) = self.url_mouse_down.take() {
+                        let dist = ((input.x_px - dx).powi(2) + (input.y_px - dy).powi(2)).sqrt();
+                        if dist <= 3.0 && is_safe_external_url(&url) {
+                            effects.actions.push(ClientAction::OpenExternalUrl(url));
+                        }
+                    }
+                    if let Some((col, row)) = inverse_map_point(input.x_px, input.y_px, &tf) {
+                        self.last_mouse_cell = Some((col, row));
+                        self.refresh_url_hover_at(&tab_id, viewport_gen, col, row, &mut effects.actions);
+                    } else {
+                        self.clear_url_hover_into(&mut effects.actions);
+                    }
+                    return effects;
+                }
+                (MouseAction::Motion, _) => {
+                    if let Some((dx, dy, _)) = &self.url_mouse_down {
+                        let dist = ((input.x_px - *dx).powi(2) + (input.y_px - *dy).powi(2)).sqrt();
+                        if dist > 3.0 {
+                            self.url_mouse_down = None;
+                        }
+                    }
+                    return effects;
+                }
+                _ => {}
+            }
+        }
+
+        let Some((col, row)) = inverse_map_point(input.x_px, input.y_px, &tf) else {
+            self.last_mouse_cell = None;
+            self.clear_url_hover_into(&mut effects.actions);
+            return effects;
+        };
+        self.last_mouse_cell = Some((col, row));
+
+        let mod_held = self.is_url_modifier_held(key_mods);
+        let shift_bypass = (input.mods.0 & Mods::SHIFT) != 0;
+
+        // 2. Right-click on active selection opens self-drawn Copy / Search context menu
+        //    when mouse reporting is inactive OR Shift override is held.
+        if input.action == MouseAction::Press
+            && input.button == Some(MouseButton::Right)
+            && has_selection
+            && (!mouse_tracking || shift_bypass)
+            && let Some(selected_text) = self.copy_selection()
+        {
+            self.clear_url_hover_into(&mut effects.actions);
+            let (ox, oy) = self.last_terminal_viewport_origin;
+            self.context_menu = Some(ContextMenuState {
+                x: ox + input.x_px,
+                y: oy + input.y_px,
+                selected_text,
+                hovered_idx: None,
+            });
+            self.mark_dirty();
+            effects.actions.push(ClientAction::Redraw);
+            return effects;
+        }
+
+        // 3. On-demand URL hover & click evaluation.
+        if mouse_tracking {
+            if mod_held {
+                let hit = self.query_url_at(&tab_id, viewport_gen, col, row);
+                if let Some(m) = hit {
+                    self.set_url_hover_state(Some(m.clone()), &mut effects.actions);
+                    if input.action == MouseAction::Press && input.button == Some(MouseButton::Left)
+                    {
+                        self.suppressed_url_mouse_down = true;
+                        let ContentAction::OpenUrl { url, .. } = m.action;
+                        self.url_mouse_down = Some((input.x_px, input.y_px, url));
+                        return effects;
+                    }
+                    if input.action == MouseAction::Motion {
+                        return effects;
+                    }
+                } else {
+                    self.set_url_hover_state(None, &mut effects.actions);
+                }
+            } else {
+                // Under TUI mouse tracking without Cmd/Ctrl, plain hover & click ALWAYS
+                // pass straight through to the TUI!
+                self.set_url_hover_state(None, &mut effects.actions);
+            }
+        } else if input.action == MouseAction::Motion && !selecting_drag {
+            self.refresh_url_hover_at(&tab_id, viewport_gen, col, row, &mut effects.actions);
+        }
+
+        // 4. Terminal mouse reporting protocol (when active and not Shift-bypassed).
         let grid_w = (f32::from(tf.cols) * tf.cell_w).max(1.0);
         let grid_h = (f32::from(tf.rows) * tf.cell_h).max(1.0);
-        let unscaled_x = ((input.x_px - tf.offset_x) / tf.scale).clamp(0.0, (grid_w - 0.01).max(0.0));
-        let unscaled_y = ((input.y_px - tf.offset_y) / tf.scale).clamp(0.0, (grid_h - 0.01).max(0.0));
+        let unscaled_x =
+            ((input.x_px - tf.offset_x) / tf.scale).clamp(0.0, (grid_w - 0.01).max(0.0));
+        let unscaled_y =
+            ((input.y_px - tf.offset_y) / tf.scale).clamp(0.0, (grid_h - 0.01).max(0.0));
 
-        let shift_bypass = (input.mods.0 & Mods::SHIFT) != 0;
-        if !shift_bypass {
+        if !shift_bypass
+            && let Some(replica) = self.replicas.get_mut(&tab_id)
+        {
             replica.mouse_encoder.sync_from_terminal(replica.vt.terminal());
             let mapped = MouseInput {
                 action: input.action,
@@ -1660,58 +1899,228 @@ impl WindowSessionView {
             };
             let bytes = replica.mouse_encoder.encode(&mapped);
             if !bytes.is_empty() {
-                return Some(WireFrame::PtyInput {
+                effects.outbound.push(WireFrame::PtyInput {
                     tab_id,
                     data: Bytes::from(bytes),
                 });
+                return effects;
             }
         }
 
-        // Local viewport selection when terminal mouse reporting is inactive (or Shift bypass).
+        // 5. Local viewport selection + normal-mode URL click handling.
+        if input.action == MouseAction::Press && input.button == Some(MouseButton::Left) {
+            let click_mode = self.local_config.content.url_click_mode;
+            self.url_mouse_down = self
+                .query_url_at(&tab_id, viewport_gen, col, row)
+                .and_then(|m| {
+                    let ContentAction::OpenUrl {
+                        url,
+                        is_explicit_underline,
+                    } = m.action;
+                    if url_click_allowed(click_mode, is_explicit_underline, mod_held) {
+                        Some((input.x_px, input.y_px, url))
+                    } else {
+                        None
+                    }
+                });
+        }
+
         let mut visual_changed = false;
-        match (input.action, input.button) {
-            (MouseAction::Press, Some(MouseButton::Left)) => {
-                replica.selection = Some(((col, row), (col, row)));
-                replica.selecting_drag = true;
-                let _ = replica.vt.terminal_mut().clear_selection();
-                replica.render_dirty = true;
-                visual_changed = true;
-            }
-            (MouseAction::Motion, _) if replica.selecting_drag && input.any_button_pressed => {
-                if let Some((start, _)) = replica.selection {
-                    replica.selection = Some((start, (col, row)));
-                    let _ = replica
-                        .vt
-                        .terminal_mut()
-                        .set_selection_viewport(start, (col, row), false);
+        let mut had_drag_selection = false;
+        if let Some(replica) = self.replicas.get_mut(&tab_id) {
+            match (input.action, input.button) {
+                (MouseAction::Press, Some(MouseButton::Left)) => {
+                    replica.selection = Some(((col, row), (col, row)));
+                    replica.selecting_drag = true;
+                    let _ = replica.vt.terminal_mut().clear_selection();
                     replica.render_dirty = true;
                     visual_changed = true;
                 }
-            }
-            (MouseAction::Release, Some(MouseButton::Left)) => {
-                replica.selecting_drag = false;
-                if let Some((start, end)) = replica.selection {
-                    if start == end {
-                        replica.selection = None;
-                        let _ = replica.vt.terminal_mut().clear_selection();
-                    } else {
+                (MouseAction::Motion, _) if replica.selecting_drag && input.any_button_pressed => {
+                    if let Some((start, _)) = replica.selection {
+                        replica.selection = Some((start, (col, row)));
                         let _ = replica
                             .vt
                             .terminal_mut()
-                            .set_selection_viewport(start, end, false);
+                            .set_selection_viewport(start, (col, row), false);
+                        replica.render_dirty = true;
+                        visual_changed = true;
                     }
-                    replica.render_dirty = true;
-                    visual_changed = true;
+                }
+                (MouseAction::Release, Some(MouseButton::Left)) => {
+                    replica.selecting_drag = false;
+                    if let Some((start, end)) = replica.selection {
+                        if start == end {
+                            replica.selection = None;
+                            let _ = replica.vt.terminal_mut().clear_selection();
+                        } else {
+                            had_drag_selection = true;
+                            let _ = replica
+                                .vt
+                                .terminal_mut()
+                                .set_selection_viewport(start, end, false);
+                        }
+                        replica.render_dirty = true;
+                        visual_changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if input.action == MouseAction::Release && input.button == Some(MouseButton::Left) {
+            if let Some((dx, dy, url)) = self.url_mouse_down.take()
+                && !had_drag_selection
+            {
+                let dist = ((input.x_px - dx).powi(2) + (input.y_px - dy).powi(2)).sqrt();
+                if dist <= 3.0 && is_safe_external_url(&url) {
+                    effects.actions.push(ClientAction::OpenExternalUrl(url));
                 }
             }
-            _ => {}
+            self.refresh_url_hover_at(&tab_id, viewport_gen, col, row, &mut effects.actions);
         }
 
         if visual_changed {
             self.mark_dirty();
+            effects.actions.push(ClientAction::Redraw);
         }
 
-        None
+        effects
+    }
+
+    fn is_url_modifier_held(&self, mods: KeyMods) -> bool {
+        if self.is_macos {
+            mods.super_key
+        } else {
+            mods.ctrl
+        }
+    }
+
+    fn query_url_at(
+        &mut self,
+        tab_id: &str,
+        viewport_gen: u64,
+        col: u16,
+        row: u16,
+    ) -> Option<ContentMatch> {
+        let replica = self.replicas.get(tab_id)?;
+        match_at(
+            replica.vt.terminal(),
+            &mut self.url_line_cache,
+            tab_id,
+            viewport_gen,
+            col,
+            row,
+        )
+    }
+
+    fn refresh_url_hover_at(
+        &mut self,
+        tab_id: &str,
+        viewport_gen: u64,
+        col: u16,
+        row: u16,
+        actions: &mut Vec<ClientAction>,
+    ) {
+        let Some(replica) = self.replicas.get(tab_id) else {
+            self.set_url_hover_state(None, actions);
+            return;
+        };
+        let mouse_tracking = replica.vt.terminal().is_mouse_tracking_enabled();
+        let mod_held = self.is_url_modifier_held(self.last_mouse_mods);
+        if mouse_tracking && !mod_held {
+            self.set_url_hover_state(None, actions);
+            return;
+        }
+        let click_mode = self.local_config.content.url_click_mode;
+        let matched = self
+            .query_url_at(tab_id, viewport_gen, col, row)
+            .filter(|m| {
+                let ContentAction::OpenUrl {
+                    is_explicit_underline,
+                    ..
+                } = m.action;
+                if mouse_tracking {
+                    mod_held
+                } else {
+                    url_click_allowed(click_mode, is_explicit_underline, mod_held)
+                }
+            });
+        self.set_url_hover_state(matched, actions);
+    }
+
+    fn set_url_hover_state(
+        &mut self,
+        next: Option<ContentMatch>,
+        actions: &mut Vec<ClientAction>,
+    ) {
+        let next_hand = next.is_some();
+        let hover_changed = self.hovered_url != next;
+        let hand_changed = self.cursor_hand_active != next_hand;
+        if hover_changed {
+            self.hovered_url = next;
+            self.mark_dirty();
+            actions.push(ClientAction::Redraw);
+        }
+        if hand_changed {
+            self.cursor_hand_active = next_hand;
+            actions.push(ClientAction::SetCursorHand(next_hand));
+        }
+    }
+
+    fn clear_url_hover_into(&mut self, actions: &mut Vec<ClientAction>) {
+        self.last_mouse_cell = None;
+        self.url_mouse_down = None;
+        self.set_url_hover_state(None, actions);
+    }
+
+    /// Clears stale hovered URL underline and hand cursor when the active tab's viewport content
+    /// changes (PTY output, resize, `FormatterSync`, `SnapshotChunk`) without scanning the grid.
+    fn clear_active_url_hover_on_content_change(&mut self, actions: &mut Vec<ClientAction>) {
+        if self.hovered_url.is_some() || self.cursor_hand_active {
+            self.hovered_url = None;
+            self.url_mouse_down = None;
+            if self.cursor_hand_active {
+                self.cursor_hand_active = false;
+                actions.push(ClientAction::SetCursorHand(false));
+            }
+        }
+    }
+
+    /// Resets hovered URL underline and hand cursor (e.g., on `mouseExited:` / `WM_MOUSELEAVE`).
+    pub fn clear_url_hover(&mut self) -> Vec<ClientAction> {
+        let mut actions = Vec::new();
+        self.clear_url_hover_into(&mut actions);
+        actions
+    }
+
+    /// Re-evaluates stationary URL hover highlight & hand cursor when modifier keys change
+    /// (`flagsChanged:` on macOS, modifier `WM_KEYDOWN`/`WM_KEYUP` on Windows).
+    pub fn on_modifiers_changed(&mut self, mods: KeyMods) -> Vec<ClientAction> {
+        let mut actions = Vec::new();
+        self.last_mouse_mods = mods;
+        if self.active_modal.is_open() || self.context_menu.is_some() {
+            return actions;
+        }
+        let Some((col, row)) = self.last_mouse_cell else {
+            return actions;
+        };
+        let Some(tab_id) = self.viewed_tab_id.clone() else {
+            return actions;
+        };
+        let Some(viewport_gen) = self.replicas.get(&tab_id).map(|r| r.viewport_gen) else {
+            return actions;
+        };
+        self.refresh_url_hover_at(&tab_id, viewport_gen, col, row, &mut actions);
+        actions
+    }
+
+    pub fn hovered_url(&self) -> Option<&ContentMatch> {
+        self.hovered_url.as_ref()
+    }
+
+    pub fn cursor_hand_active(&self) -> bool {
+        self.cursor_hand_active
     }
 
     /// Encodes pasted text using `dorat_vt::encode_paste`, automatically checking DEC mode 2004.
@@ -1728,6 +2137,7 @@ impl WindowSessionView {
         let _ = replica.vt.terminal_mut().scroll_viewport_bottom();
         replica.viewport_scroll_offset = 0;
         if scrolled_back {
+            replica.viewport_gen = replica.viewport_gen.saturating_add(1);
             replica.render_dirty = true;
             self.mark_dirty();
         }
@@ -1801,7 +2211,9 @@ impl WindowSessionView {
             return false;
         }
         let _ = replica.vt.terminal_mut().scroll_viewport_delta(delta_lines);
+        replica.viewport_gen = replica.viewport_gen.saturating_add(1);
         replica.render_dirty = true;
+        self.hovered_url = None;
         self.mark_dirty();
         true
     }
@@ -1821,19 +2233,34 @@ impl WindowSessionView {
         outbound
     }
 
-    /// Updates local configuration and re-applies resolved local theme to all live replicas.
+    /// Updates local configuration, synchronizes effective replica scrollback bytes,
+    /// and re-applies resolved local theme to all live replicas.
     pub fn update_local_config(&mut self, config: Config) {
+        let old_eff_sb = effective_scrollback_max_bytes(&self.local_config);
         self.local_config = config;
+        let new_eff_sb = effective_scrollback_max_bytes(&self.local_config);
+        if !self.is_remote || new_eff_sb != old_eff_sb {
+            self.scrollback_max_bytes = new_eff_sb;
+            for replica in self.replicas.values_mut() {
+                let _ = replica
+                    .vt
+                    .terminal_mut()
+                    .set_scrollback_max_bytes(self.scrollback_max_bytes);
+            }
+        }
         self.reapply_local_theme();
     }
 
-    /// Hot-reloads local configuration and external themes, returning `true` iff configuration,
-    /// resolved theme, or available themes actually changed.
+    /// Hot-reloads local configuration and external themes, updating replica
+    /// `scrollback_max_bytes` via `effective_scrollback_max_bytes`, and returning `true`
+    /// iff configuration, resolved theme, or available themes actually changed.
     pub fn reload_local_config(&mut self, config: Config) -> bool {
         let old_cfg = self.local_config.clone();
+        let old_eff_sb = effective_scrollback_max_bytes(&old_cfg);
         let old_theme = self.resolved_theme.clone();
         let old_available = self.available_themes.clone();
         self.local_config = config;
+        let new_eff_sb = effective_scrollback_max_bytes(&self.local_config);
         let new_theme = resolve_theme_spec(
             &self.local_config.theme,
             self.dark_appearance,
@@ -1844,17 +2271,337 @@ impl WindowSessionView {
             || new_theme != old_theme
             || new_available != old_available;
         if changed {
+            if !self.is_remote || new_eff_sb != old_eff_sb {
+                self.scrollback_max_bytes = new_eff_sb;
+            }
             self.resolved_theme = new_theme;
             self.chrome_palette = derive_chrome_palette(&self.resolved_theme);
             self.available_themes = new_available;
             let vt_colors = self.vt_theme_colors();
             for replica in self.replicas.values_mut() {
-                let _ = replica.vt.terminal_mut().apply_default_theme(&vt_colors);
+                let term = replica.vt.terminal_mut();
+                let _ = term.set_scrollback_max_bytes(self.scrollback_max_bytes);
+                let _ = term.apply_default_theme(&vt_colors);
                 replica.render_dirty = true;
+            }
+            if let ActiveModal::Settings { fields, .. } = &mut self.active_modal
+                && fields.focused.is_none()
+            {
+                **fields = SettingsFields::from_config(&self.local_config);
             }
             self.mark_config_dirty();
         }
         changed
+    }
+
+    /// Temporarily previews a theme specification (used by `ThemeBrowser`) without mutating
+    /// `local_config` or writing to disk.
+    pub fn preview_theme_spec(&mut self, spec: &str) {
+        self.resolved_theme =
+            resolve_theme_spec(spec, self.dark_appearance, &self.extra_theme_dirs);
+        self.chrome_palette = derive_chrome_palette(&self.resolved_theme);
+        let vt_colors = self.vt_theme_colors();
+        for replica in self.replicas.values_mut() {
+            let _ = replica.vt.terminal_mut().apply_default_theme(&vt_colors);
+            replica.render_dirty = true;
+        }
+        self.mark_dirty();
+    }
+
+    /// Restores `resolved_theme` & live replicas back to `self.local_config.theme`.
+    pub fn restore_local_theme(&mut self) {
+        self.reapply_local_theme();
+    }
+
+    pub fn is_capturing_text_input(&self) -> bool {
+        self.inline_tab_rename.is_some() || self.active_modal.focused_text_field().is_some()
+    }
+
+    pub fn is_capturing_input_modal(&self) -> bool {
+        self.inline_tab_rename.is_some()
+            || self.active_modal.is_open()
+            || self.context_menu.is_some()
+    }
+
+    pub fn is_recording_shortcut(&self) -> bool {
+        self.active_modal.is_recording_shortcut()
+    }
+
+    /// Unifies modal transitions so overriding or dismissing an open `ThemeBrowser` or
+    /// `FontBrowser` always rolls back live preview state before activating `next`.
+    pub fn replace_active_modal(&mut self, next: ActiveModal, eff: &mut ViewEffects) {
+        let prev = std::mem::replace(&mut self.active_modal, next);
+        match prev {
+            ActiveModal::ThemeBrowser { original_theme, .. } => {
+                if self.local_config.theme == original_theme {
+                    self.restore_local_theme();
+                } else {
+                    self.preview_theme_spec(&original_theme);
+                }
+            }
+            ActiveModal::FontBrowser { .. } => {
+                self.font_preview = None;
+                eff.actions.push(ClientAction::SetFontPreview(None));
+            }
+            _ => {}
+        }
+        self.mark_dirty();
+    }
+
+    pub fn open_settings(&mut self) -> ViewEffects {
+        let mut eff = ViewEffects::default();
+        self.active_popover = PopoverKind::None;
+        self.context_menu = None;
+        self.inline_tab_rename = None;
+        self.pending_delete_workspace = None;
+        self.icon_picker_workspace = None;
+        self.pending_stop_server_confirm = false;
+        self.replace_active_modal(
+            ActiveModal::Settings {
+                category: SettingsCategory::Appearance,
+                scroll_y: 0.0,
+                recording_action: None,
+                pending_conflict: None,
+                fields: Box::new(SettingsFields::from_config(&self.local_config)),
+                confirm_clear_history: false,
+                confirm_stop_server: false,
+                save_feedback: None,
+            },
+            &mut eff,
+        );
+        eff
+    }
+
+    pub fn open_theme_browser(&mut self) -> ViewEffects {
+        let mut eff = ViewEffects::default();
+        self.active_popover = PopoverKind::None;
+        self.context_menu = None;
+        self.inline_tab_rename = None;
+        let swatches = build_theme_swatches(&self.available_themes, &self.extra_theme_dirs);
+        let original = self.local_config.theme.clone();
+        self.replace_active_modal(
+            ActiveModal::ThemeBrowser {
+                search: TextFieldState::new("").with_placeholder("Search themes..."),
+                search_focused: false,
+                filter: ThemeFilter::All,
+                target_mode: ThemeTargetMode::Single,
+                scroll_y: 0.0,
+                original_theme: original.clone(),
+                preview_theme: original,
+                swatches,
+            },
+            &mut eff,
+        );
+        eff
+    }
+
+    pub fn open_font_browser(&mut self) -> ViewEffects {
+        let mut eff = ViewEffects::default();
+        self.active_popover = PopoverKind::None;
+        self.context_menu = None;
+        self.inline_tab_rename = None;
+        if !self
+            .available_fonts
+            .iter()
+            .any(|f| f == &self.local_config.font_family)
+        {
+            self.available_fonts.push(self.local_config.font_family.clone());
+            self.available_fonts.sort();
+            self.available_fonts.dedup();
+        }
+        let original = self.local_config.font_family.clone();
+        self.replace_active_modal(
+            ActiveModal::FontBrowser {
+                search: TextFieldState::new("").with_placeholder("Search monospace fonts..."),
+                search_focused: false,
+                scroll_y: 0.0,
+                available_fonts: self.available_fonts.clone(),
+                original_font: original.clone(),
+                preview_font: original,
+            },
+            &mut eff,
+        );
+        eff
+    }
+
+    pub fn set_available_fonts(&mut self, mut fonts: Vec<String>) {
+        if !fonts
+            .iter()
+            .any(|f| f == &self.local_config.font_family)
+        {
+            fonts.push(self.local_config.font_family.clone());
+        }
+        fonts.retain(|f| !f.trim().is_empty());
+        fonts.sort();
+        fonts.dedup();
+        self.available_fonts = fonts.clone();
+        if let ActiveModal::FontBrowser {
+            available_fonts, ..
+        } = &mut self.active_modal
+        {
+            *available_fonts = fonts;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn open_workspace_rename(&mut self, workspace_id: WorkspaceId) -> ViewEffects {
+        let mut eff = ViewEffects::default();
+        let current_name = self
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .and_then(|w| w.name.as_deref())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let mut field = TextFieldState::new(current_name).with_placeholder("Workspace name");
+        field.select_all();
+        self.active_popover = PopoverKind::None;
+        self.context_menu = None;
+        self.inline_tab_rename = None;
+        self.icon_picker_workspace = None;
+        self.pending_delete_workspace = None;
+        self.replace_active_modal(
+            ActiveModal::WorkspaceRename {
+                workspace_id,
+                field,
+            },
+            &mut eff,
+        );
+        eff
+    }
+
+    /// Checks `ws.tab_ids.is_empty()`: non-empty opens `Notice`; empty opens `ConfirmDeleteWorkspace`.
+    pub fn open_delete_workspace_prompt(&mut self, workspace_id: WorkspaceId) -> ViewEffects {
+        let mut eff = ViewEffects::default();
+        let Some(ws) = self.workspaces.iter().find(|w| w.id == workspace_id).cloned() else {
+            return eff;
+        };
+        let ws_name = ws
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or("(Unnamed)")
+            .to_string();
+        self.active_popover = PopoverKind::None;
+        self.context_menu = None;
+        self.inline_tab_rename = None;
+        self.icon_picker_workspace = None;
+        self.pending_delete_workspace = None;
+
+        let next = if !ws.tab_ids.is_empty() {
+            ActiveModal::Notice {
+                title: "Cannot Delete Workspace".to_string(),
+                message: format!(
+                    "Workspace \"{ws_name}\" still has {} active tab(s). Close all tabs first.",
+                    ws.tab_ids.len()
+                ),
+            }
+        } else {
+            ActiveModal::ConfirmDeleteWorkspace {
+                workspace_id,
+                workspace_name: ws_name,
+            }
+        };
+        self.replace_active_modal(next, &mut eff);
+        eff
+    }
+
+    pub fn open_quit_stop_server_confirm(&mut self) -> ViewEffects {
+        let mut eff = ViewEffects::default();
+        self.active_popover = PopoverKind::None;
+        self.context_menu = None;
+        self.inline_tab_rename = None;
+        self.replace_active_modal(ActiveModal::ConfirmQuitStopServer, &mut eff);
+        eff
+    }
+
+    pub fn begin_inline_tab_rename(&mut self, tab_id: &str) -> bool {
+        let Some(tab) = self.tabs.get(tab_id) else {
+            return false;
+        };
+        let initial = tab
+            .custom_title
+            .as_deref()
+            .unwrap_or(&tab.title)
+            .to_string();
+        let mut field = TextFieldState::new(initial).with_placeholder("Tab title");
+        field.select_all();
+        self.active_popover = PopoverKind::None;
+        self.context_menu = None;
+        self.inline_tab_rename = Some(InlineTabRename {
+            tab_id: tab_id.to_string(),
+            field,
+        });
+        self.mark_dirty();
+        true
+    }
+
+    /// Scrolls the active modal's `ScrollPanel` when a modal is open (`delta_y_pt > 0` scrolls down),
+    /// or dismisses an open context menu before scroll events can reach the background terminal.
+    /// Returns `true` whenever a modal or context menu intercepts the scroll event.
+    pub fn handle_modal_scroll(&mut self, x_pt: f32, y_pt: f32, delta_y_pt: f32) -> bool {
+        if self.context_menu.take().is_some() {
+            self.mark_dirty();
+            return true;
+        }
+        if !self.active_modal.is_open() {
+            return false;
+        }
+        if !delta_y_pt.is_finite() || delta_y_pt == 0.0 {
+            return true;
+        }
+
+        let (win_w, win_h) = self.last_win_size;
+        let layout = {
+            let input = ModalLayoutInput {
+                modal: &self.active_modal,
+                win_w,
+                win_h,
+                is_macos: self.is_macos,
+                is_remote: self.is_remote,
+                remote_host_label: self.remote_host_label.as_deref(),
+                remote_listening: self.remote_listening.as_deref(),
+                connected_clients: self.connected_clients,
+                history_dir_display: &self.history_dir_display,
+                config: &self.local_config,
+                resolved_theme_name: &self.resolved_theme.name,
+                status_message: self.status_message.as_deref(),
+                hovered_target: self.hovered_target.as_ref(),
+            };
+            compute_modal_layout(&input)
+        };
+
+        let Some(layout) = layout else {
+            return true;
+        };
+        let max_scroll = layout.max_scroll();
+        if max_scroll <= 0.0 {
+            return true;
+        }
+        if !layout.modal_rect.contains(x_pt, y_pt) {
+            return true;
+        }
+
+        let changed = match &mut self.active_modal {
+            ActiveModal::Settings { scroll_y, .. }
+            | ActiveModal::ThemeBrowser { scroll_y, .. }
+            | ActiveModal::FontBrowser { scroll_y, .. } => {
+                let next = (*scroll_y + delta_y_pt).clamp(0.0, max_scroll);
+                if (next - *scroll_y).abs() > 0.01 {
+                    *scroll_y = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if changed {
+            self.mark_dirty();
+        }
+        true
     }
 
     fn reapply_local_theme(&mut self) {
@@ -1922,6 +2669,17 @@ impl WindowSessionView {
             tabs: self.viewed_workspace_tabs(),
             active_tab_id: self.viewed_tab_id.clone(),
             popover: self.active_popover,
+            active_modal: self.active_modal.clone(),
+            inline_tab_rename: self.inline_tab_rename.clone(),
+            context_menu: self.context_menu.clone(),
+            hovered_url_spans: self
+                .hovered_url
+                .as_ref()
+                .map(|m| m.segments.clone())
+                .unwrap_or_default(),
+            config: self.local_config.clone(),
+            history_dir_display: self.history_dir_display.clone(),
+            is_macos: self.is_macos,
             is_remote: self.is_remote,
             remote_host_label: self.remote_host_label.clone(),
             remote_listening: self.remote_listening.clone(),
@@ -1956,8 +2714,11 @@ impl WindowSessionView {
         cell_h: f32,
         preedit: Option<&str>,
     ) -> Result<SceneFrame, ClientViewError> {
-        let chrome_state = self.chrome_view_state();
+        self.last_win_size = (win_w, win_h);
+        let mut chrome_state = self.chrome_view_state();
+        chrome_state.is_macos = platform == PlatformChrome::MacOs;
         let chrome = ChromeLayout::compute(platform, win_w, win_h, &chrome_state);
+        self.last_terminal_viewport_origin = (chrome.terminal_viewport.x, chrome.terminal_viewport.y);
 
         let active_frame = if let Some(tid) = self.viewed_tab_id.clone()
             && let Some(replica) = self.replicas.get_mut(&tid)
@@ -1991,4 +2752,26 @@ impl WindowSessionView {
         };
         Ok(Some(replica.render_frame()?.clone()))
     }
+}
+
+fn url_click_allowed(mode: UrlClickMode, is_explicit_underline: bool, mod_held: bool) -> bool {
+    match mode {
+        UrlClickMode::Direct => true,
+        UrlClickMode::Smart => is_explicit_underline || mod_held,
+        UrlClickMode::Modifier => mod_held,
+    }
+}
+
+fn default_font_list(current_font: &str) -> Vec<String> {
+    let mut list = vec![
+        current_font.to_string(),
+        "Cascadia Mono".to_string(),
+        "Consolas".to_string(),
+        "Menlo".to_string(),
+        "SF Mono".to_string(),
+    ];
+    list.retain(|s| !s.trim().is_empty());
+    list.sort();
+    list.dedup();
+    list
 }

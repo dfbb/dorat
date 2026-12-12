@@ -12,10 +12,12 @@ use std::time::Instant;
 
 use dorat_client::{
     ChromeLayout, ChromeViewState, ClientAction, ClientRuntime, EXIT_BANNER_HEIGHT, Endpoint,
-    HitTarget, PlatformChrome, PopoverAction, RenderKey, SceneFrame, TERMINAL_BOTTOM_PADDING_PT,
+    HitTarget, PlatformChrome, RenderKey, SceneFrame, TERMINAL_BOTTOM_PADDING_PT,
     TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics, min_desktop_window_size,
 };
 use dorat_core::config::{Config, load_config_lenient};
+use dorat_core::history_format::{WindowGeometry, load_window_geometry, save_window_geometry};
+use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods};
 use dorat_core::protocol::ClientKind;
 use dorat_core::theme::resolve_theme_spec;
 use dorat_vt::{KeyAction, KeyInput, Mods, MouseAction, MouseButton, MouseInput};
@@ -24,7 +26,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, COLOR_BTNFACE, DEFAULT_GUI_FONT, EndPaint, GetMonitorInfoW, GetStockObject, HBRUSH,
+    BeginPaint, EndPaint, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
 };
 use windows::Win32::System::DataExchange::{
@@ -39,65 +41,58 @@ use windows::Win32::UI::Input::Ime::{
     ImmSetCandidateWindow, ImmSetCompositionWindow,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TME_NONCLIENT,
-    TRACKMOUSEEVENT, TrackMouseEvent, VK_CAPITAL, VK_CONTROL, VK_LWIN, VK_MENU, VK_NUMLOCK,
-    VK_RWIN, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_CAPITAL, VK_CONTROL, VK_LWIN, VK_MENU, VK_NUMLOCK, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateIconFromResourceEx,
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FLASHW_TIMERNOFG,
-    FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GWLP_USERDATA, GetClientRect, GetForegroundWindow,
-    GetMessageW, GetSystemMenu, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, HICON, HMENU, IDC_ARROW, IDCANCEL, IDOK, IMAGE_ICON,
-    IsDialogMessageW, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MB_OK,
-    MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassExW, SC_CLOSE,
-    SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MINIMIZED, SM_CXICON,
+    CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT, CreateIconFromResourceEx, CreateWindowExW,
+    DefWindowProcW, DestroyWindow, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx,
+    GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowRect, HICON, IDC_ARROW, IDC_HAND, IMAGE_ICON, IsZoomed, KillTimer, LR_DEFAULTCOLOR,
+    LoadCursorW, LoadImageW, MB_OK, MINMAXINFO, MONITORINFOF_PRIMARY, NCCALCSIZE_PARAMS,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE,
+    SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SM_CXICON,
     SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXSMICON, SM_CYICON, SM_CYSIZEFRAME, SM_CYSMICON,
     SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
-    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
-    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-    WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_NOREDIRECTIONBITMAP,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY,
+    WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, HRESULT, PCSTR, PCWSTR, s, w};
 
 use crate::icons_atlas::APP_ICON_ICO;
 use crate::win_chrome::{
-    HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, WinRect, classify_nc_hit_test,
-    compute_maximize_client_rect, vk_to_ghostty_key,
+    HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, WinRect, classify_nc_hit_test,
+    compute_maximize_client_rect, vk_to_ghostty_key, win32_vk_to_key_code,
 };
+use crate::window_state::{MonitorWorkArea, clamp_geometry_to_monitors, open_external_url};
 use crate::windows::d3d11::{D3d11Renderer, PresentOutcome};
+use crate::windows::font::enumerate_monospace_fonts;
 use crate::{GuiEndpoint, GuiError, GuiLaunchOpts};
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("DoratMainWindowClass");
-const PROMPT_CLASS_NAME: PCWSTR = w!("DoratPromptDialogClass");
 const WM_WAKE: u32 = WM_APP + 1;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const TIMER_WAKE_RETRY: usize = 1;
 const TIMER_SYNC_HOLD: usize = 2;
 const TIMER_OCCLUSION: usize = 3;
+const TIMER_SAVE_GEOMETRY: usize = 4;
 const WAKE_RETRY_MS: u32 = 16;
 const OCCLUSION_POLL_MS: u32 = 250;
+const SAVE_GEOMETRY_DEBOUNCE_MS: u32 = 500;
 const CF_UNICODETEXT_FMT: u32 = 13;
 const WHEEL_DELTA_I32: i32 = 120;
 const DEFAULT_WIN_W_DIP: f32 = 1040.0;
 const DEFAULT_WIN_H_DIP: f32 = 680.0;
-const BS_DEFPUSHBUTTON_STYLE: u32 = 0x0000_0001;
-const ES_AUTOHSCROLL_STYLE: u32 = 0x0000_0080;
-const EM_SETSEL_MSG: u32 = 0x00B1;
-const PROMPT_EDIT_ID: usize = 101;
 
 thread_local! {
     static CLASS_REGISTERED: RefCell<bool> = const { RefCell::new(false) };
-    static PROMPT_CLASS_REGISTERED: RefCell<bool> = const { RefCell::new(false) };
     static LAUNCH_OPTS: RefCell<Option<GuiLaunchOpts>> = const { RefCell::new(None) };
     static ACTIVE_WINDOWS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
 }
@@ -257,6 +252,19 @@ struct CreateInit {
 pub fn spawn_window(opts: GuiLaunchOpts) -> Result<HWND, GuiError> {
     let hinstance = current_hinstance()?;
     let (config, _warnings) = load_config_lenient(&opts.config_path);
+    let geom_path = opts.history_dir.join("window.json");
+    let saved_geom = match load_window_geometry(&geom_path) {
+        Ok(opt) => opt,
+        Err(err) => {
+            tracing::warn!(
+                path = %geom_path.display(),
+                error = %err,
+                "ignoring corrupt or invalid window.json"
+            );
+            None
+        }
+    };
+    let cascade_index = ACTIVE_WINDOWS.with(|list| list.borrow().len());
 
     // Ownership transfer slot: `WM_NCCREATE` moves `Box<RefCell<WindowState>>` into
     // `GWLP_USERDATA`; if creation fails before `WM_NCCREATE`, `init` drops it cleanly.
@@ -265,7 +273,7 @@ pub fn spawn_window(opts: GuiLaunchOpts) -> Result<HWND, GuiError> {
     };
 
     // Always create with WS_EX_NOREDIRECTIONBITMAP so DirectComposition owns presentation
-    // permanently and dynamic `opacity` changes in the `⚙` popover never recreate HWND.
+    // permanently and dynamic `opacity` changes in Settings never recreate HWND.
     // Keep initially hidden until D3D11 + DirectComposition render the first frame cleanly.
     let hwnd = unsafe {
         CreateWindowExW(
@@ -314,20 +322,60 @@ pub fn spawn_window(opts: GuiLaunchOpts) -> Result<HWND, GuiError> {
 
     ACTIVE_WINDOWS.with(|list| list.borrow_mut().push(hwnd.0 as isize));
 
-    // Ensure initial window meets the desktop 80×25 minimum at current DPI & font size.
-    enforce_min_window_size_if_needed(hwnd);
+    let mut show_cmd = SW_SHOW;
+    if let Some(saved) = saved_geom {
+        let (min_w_px, min_h_px) = unsafe {
+            with_state_ref(hwnd, |state| state.min_track_size_px()).unwrap_or((640, 400))
+        };
+        let monitors = enumerate_monitor_work_areas();
+        let clamped = clamp_geometry_to_monitors(
+            &saved,
+            &monitors,
+            f64::from(min_w_px),
+            f64::from(min_h_px),
+            cascade_index,
+        );
+        unsafe {
+            with_state_mut(hwnd, |state| {
+                state.last_normal_rect =
+                    Some((clamped.x, clamped.y, clamped.width, clamped.height));
+            });
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                clamped.x.round() as i32,
+                clamped.y.round() as i32,
+                clamped.width.round() as i32,
+                clamped.height.round() as i32,
+                SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        enforce_min_window_size_if_needed(hwnd);
+        if clamped.maximized {
+            show_cmd = SW_MAXIMIZE;
+        }
+    } else {
+        // Ensure initial window meets the desktop 80×25 minimum at current DPI & font size.
+        enforce_min_window_size_if_needed(hwnd);
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            );
+        }
+    }
 
     unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
-        );
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = ShowWindow(hwnd, show_cmd);
+        with_state_mut(hwnd, |state| {
+            state.geometry_ready = true;
+            let _ = state.capture_current_geometry();
+        });
     }
 
     Ok(hwnd)
@@ -378,6 +426,56 @@ fn kill_window_timers(hwnd: HWND) {
         let _ = KillTimer(Some(hwnd), TIMER_WAKE_RETRY);
         let _ = KillTimer(Some(hwnd), TIMER_SYNC_HOLD);
         let _ = KillTimer(Some(hwnd), TIMER_OCCLUSION);
+        let _ = KillTimer(Some(hwnd), TIMER_SAVE_GEOMETRY);
+    }
+}
+
+fn enumerate_monitor_work_areas() -> Vec<MonitorWorkArea> {
+    unsafe extern "system" fn enum_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rc: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let list = unsafe { &mut *(lparam.0 as *mut Vec<(bool, MonitorWorkArea)>) };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+            let area = MonitorWorkArea::new(
+                f64::from(mi.rcWork.left),
+                f64::from(mi.rcWork.top),
+                f64::from(mi.rcWork.right - mi.rcWork.left),
+                f64::from(mi.rcWork.bottom - mi.rcWork.top),
+            );
+            if area.is_valid() {
+                let is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+                list.push((is_primary, area));
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut raw: Vec<(bool, MonitorWorkArea)> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_proc),
+            LPARAM(&mut raw as *mut Vec<(bool, MonitorWorkArea)> as isize),
+        );
+    }
+    raw.sort_by_key(|(is_primary, _)| !*is_primary);
+    raw.into_iter().map(|(_, area)| area).collect()
+}
+
+fn apply_client_cursor(hand: bool) {
+    unsafe {
+        let cursor_id = if hand { IDC_HAND } else { IDC_ARROW };
+        if let Ok(cursor) = LoadCursorW(None, cursor_id) {
+            let _ = SetCursor(Some(cursor));
+        }
     }
 }
 
@@ -421,17 +519,19 @@ struct WakeDeferred {
     open_new_window: bool,
     close_self: bool,
     quit_all: bool,
+    minimize_self: bool,
     enforce_min_size: bool,
+    request_font_list: bool,
+    cursor_update: Option<bool>,
     bell: bool,
     flash_if_unfocused: bool,
     clipboard_texts: Vec<String>,
     open_paths: Vec<PathBuf>,
-    rename_workspaces: Vec<(String, String)>,
+    external_urls: Vec<String>,
 }
 
 enum KeyDeferred {
     None,
-    SpawnSiblingWindow,
     CopyClipboard(String),
     PasteClipboard,
 }
@@ -443,14 +543,6 @@ enum MouseDeferred {
     ReleaseCapture,
 }
 
-enum DblClickDeferred {
-    Mouse(MouseDeferred),
-    RenameTab {
-        tab_id: String,
-        current_title: String,
-    },
-}
-
 struct NcUpDeferred {
     handled: bool,
     show_cmd: Option<SHOW_WINDOW_CMD>,
@@ -460,6 +552,9 @@ struct NcUpDeferred {
 struct WindowState {
     opts: GuiLaunchOpts,
     config: Config,
+    font_preview: Option<String>,
+    committed_cell_dip: (f32, f32),
+    preview_resized_dirty: bool,
     hwnd: HWND,
     dpi: u32,
     dpi_scale: f32,
@@ -476,9 +571,14 @@ struct WindowState {
     occlusion_timer_armed: bool,
     sync_hold_timer_armed: bool,
     minimized: bool,
+    hand_cursor_active: bool,
+    geometry_ready: bool,
+    geometry_save_dirty: bool,
+    geometry_flushed_on_close: bool,
+    last_normal_rect: Option<(f64, f64, f64, f64)>,
 
     last_chrome: ChromeLayout,
-    last_cursor_dip: (f32, f32, f32),
+    last_cursor_dip: (f32, f32, f32, f32),
     last_mouse_dip: (f32, f32),
     in_size_move: bool,
     focused: bool,
@@ -508,6 +608,9 @@ impl WindowState {
         Self {
             opts,
             config,
+            font_preview: None,
+            committed_cell_dip: (8.0, 16.0),
+            preview_resized_dirty: false,
             hwnd: HWND::default(),
             dpi: 96,
             dpi_scale: 1.0,
@@ -523,8 +626,13 @@ impl WindowState {
             occlusion_timer_armed: false,
             sync_hold_timer_armed: false,
             minimized: false,
+            hand_cursor_active: false,
+            geometry_ready: false,
+            geometry_save_dirty: false,
+            geometry_flushed_on_close: false,
+            last_normal_rect: None,
             last_chrome: default_chrome,
-            last_cursor_dip: (0.0, 36.0, 16.0),
+            last_cursor_dip: (0.0, 36.0, 8.0, 16.0),
             last_mouse_dip: (0.0, 0.0),
             in_size_move: false,
             focused: true,
@@ -540,6 +648,74 @@ impl WindowState {
             last_keydown_unshifted: 0,
             wheel_accum: 0,
             dragging_tab_id: None,
+        }
+    }
+
+    fn active_font_family(&self) -> &str {
+        self.font_preview
+            .as_deref()
+            .unwrap_or(self.config.font_family.as_str())
+    }
+
+    fn capture_current_geometry(&mut self) -> Option<WindowGeometry> {
+        if !self.geometry_ready {
+            return None;
+        }
+        let is_maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
+        if !is_maximized && !self.minimized {
+            let mut rc = RECT::default();
+            if unsafe { GetWindowRect(self.hwnd, &mut rc) }.is_ok() {
+                let w = f64::from(rc.right - rc.left);
+                let h = f64::from(rc.bottom - rc.top);
+                let x = f64::from(rc.left);
+                let y = f64::from(rc.top);
+                if w > 0.0 && h > 0.0 && x > -30_000.0 && y > -30_000.0 {
+                    self.last_normal_rect = Some((x, y, w, h));
+                }
+            }
+        }
+        let (x, y, width, height) = self.last_normal_rect?;
+        Some(WindowGeometry {
+            x,
+            y,
+            width,
+            height,
+            maximized: is_maximized,
+            screen_hint: None,
+        })
+    }
+
+    fn schedule_geometry_save(&mut self) {
+        if !self.geometry_ready {
+            return;
+        }
+        let _ = self.capture_current_geometry();
+        self.geometry_save_dirty = true;
+        unsafe {
+            let _ = SetTimer(
+                Some(self.hwnd),
+                TIMER_SAVE_GEOMETRY,
+                SAVE_GEOMETRY_DEBOUNCE_MS,
+                None,
+            );
+        }
+    }
+
+    fn flush_geometry_save(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_SAVE_GEOMETRY);
+        }
+        self.geometry_save_dirty = false;
+        let Some(geom) = self.capture_current_geometry() else {
+            return;
+        };
+        let path = self.opts.history_dir.join("window.json");
+        if let Err(err) = save_window_geometry(&path, &geom) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to save window.json"
+            );
         }
     }
 
@@ -559,6 +735,8 @@ impl WindowState {
             &self.config.font_family,
             self.config.font_size,
         )?;
+        let initial_metrics = renderer.font_metrics();
+        self.committed_cell_dip = (initial_metrics.cell_w_dip, initial_metrics.cell_h_dip);
         self.renderer = Some(renderer);
 
         let (endpoint, client_kind) = build_client_endpoint(&self.opts.endpoint);
@@ -632,6 +810,14 @@ impl WindowState {
             .unwrap_or((8.0, 16.0))
     }
 
+    fn committed_cell_size_dip(&self) -> (f32, f32) {
+        if self.font_preview.is_some() {
+            self.committed_cell_dip
+        } else {
+            self.cell_size_dip()
+        }
+    }
+
     fn has_exit_banner(&self) -> bool {
         self.last_chrome.exit_banner.is_some()
     }
@@ -639,7 +825,7 @@ impl WindowState {
     /// Computes the exact minimum physical window track size `(width_px, height_px)` enforcing
     /// `80×25` unscaled desktop terminal cells plus chrome, padding, and optional exit banner.
     fn min_track_size_px(&self) -> (i32, i32) {
-        let (cell_w_pt, cell_h_pt) = self.cell_size_dip();
+        let (cell_w_pt, cell_h_pt) = self.committed_cell_size_dip();
         let (min_w_pt, min_h_pt) = min_desktop_window_size(
             TopBarMetrics::default(),
             cell_w_pt,
@@ -744,20 +930,26 @@ impl WindowState {
         // fail with `DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED`.
         self.renderer = None;
         self.refresh_dpi_and_client_rect();
+        let font_family = self.active_font_family().to_string();
         match D3d11Renderer::new(
             self.hwnd,
             self.phys_w,
             self.phys_h,
             self.dpi_scale,
-            &self.config.font_family,
+            &font_family,
             self.config.font_size,
         ) {
             Ok(renderer) => {
                 self.renderer = Some(renderer);
                 self.needs_surface_repaint = true;
-                let (view_px, cell_px) = self.terminal_metrics_px();
-                if let Some(rt) = &self.runtime {
-                    rt.on_window_resize(view_px, cell_px);
+                if self.font_preview.is_some() {
+                    self.preview_resized_dirty = true;
+                } else {
+                    self.committed_cell_dip = self.cell_size_dip();
+                    let (view_px, cell_px) = self.terminal_metrics_px();
+                    if let Some(rt) = &self.runtime {
+                        rt.on_window_resize(view_px, cell_px);
+                    }
                 }
                 true
             }
@@ -912,22 +1104,80 @@ impl WindowState {
     }
 
     fn update_cursor_anchor_from_scene(&mut self, scene: &SceneFrame) {
-        let vp = scene.chrome.terminal_viewport;
-        let tf = scene.terminal_viewport_transform;
-        let scaled_ch = (tf.cell_h * tf.scale).max(12.0);
-        // Track a reasonable IME anchor inside the terminal viewport (refined when preedit or
-        // cursor overlay quad is emitted).
-        let mut cx = vp.x + tf.offset_x;
-        let mut cy = vp.y + tf.offset_y;
-        if let Some(first_overlay) = scene
-            .overlay_quads
-            .iter()
-            .find(|q| q.y >= vp.y && q.y < vp.bottom() && q.w <= tf.cell_w * tf.scale * 2.5)
-        {
-            cx = first_overlay.x;
-            cy = first_overlay.y;
+        if let Some(rect) = scene.ime_cursor_rect {
+            self.last_cursor_dip = (rect.x, rect.y, rect.w.max(2.0), rect.h.max(12.0));
+        } else {
+            let vp = scene.chrome.terminal_viewport;
+            let tf = scene.terminal_viewport_transform;
+            let scaled_cw = (tf.cell_w * tf.scale).max(2.0);
+            let scaled_ch = (tf.cell_h * tf.scale).max(12.0);
+            self.last_cursor_dip = (vp.x + tf.offset_x, vp.y + tf.offset_y, scaled_cw, scaled_ch);
         }
-        self.last_cursor_dip = (cx, cy, scaled_ch);
+    }
+
+    fn apply_font_preview_local(
+        &mut self,
+        preview_opt: Option<String>,
+        deferred: &mut WakeDeferred,
+    ) {
+        match preview_opt {
+            Some(font_name) => {
+                if self.font_preview.is_none() {
+                    self.committed_cell_dip = self.cell_size_dip();
+                    self.preview_resized_dirty = false;
+                }
+                if self.font_preview.as_deref() == Some(font_name.as_str()) {
+                    return;
+                }
+                self.font_preview = Some(font_name);
+                let target_family = self.active_font_family().to_string();
+                if let Some(renderer) = &mut self.renderer
+                    && let Err(err) = renderer.update_font(
+                        &target_family,
+                        self.config.font_size,
+                        self.dpi_scale,
+                    )
+                {
+                    tracing::warn!(
+                        font_family = %target_family,
+                        error = %err,
+                        "failed to update DirectWrite font for preview"
+                    );
+                }
+                // Preview must NOT resize the window or emit ResizeTab.
+                self.needs_surface_repaint = true;
+            }
+            None => {
+                let was_previewing = self.font_preview.take().is_some();
+                let resized_during_preview = std::mem::take(&mut self.preview_resized_dirty);
+                if !was_previewing {
+                    return;
+                }
+                let target_family = self.active_font_family().to_string();
+                let font_ok = match &mut self.renderer {
+                    Some(renderer) => renderer
+                        .update_font(&target_family, self.config.font_size, self.dpi_scale)
+                        .is_ok(),
+                    None => false,
+                };
+                if !font_ok {
+                    tracing::warn!(
+                        font_family = %target_family,
+                        "failed to restore DirectWrite font after preview; rebuilding renderer"
+                    );
+                    let _ = self.rebuild_renderer();
+                }
+                self.committed_cell_dip = self.cell_size_dip();
+                if resized_during_preview {
+                    let (view_px, cell_px) = self.terminal_metrics_px();
+                    if let Some(rt) = &self.runtime {
+                        rt.on_window_resize(view_px, cell_px);
+                    }
+                    deferred.enforce_min_size = true;
+                }
+                self.needs_surface_repaint = true;
+            }
+        }
     }
 
     fn handle_wake(&mut self) -> WakeDeferred {
@@ -939,6 +1189,8 @@ impl WindowState {
         };
 
         let mut deferred = WakeDeferred::default();
+        let mut font_preview_update: Option<Option<String>> = None;
+        let mut new_config: Option<Config> = None;
 
         for action in actions {
             match action {
@@ -955,6 +1207,22 @@ impl WindowState {
                 ClientAction::OpenConfigFile(path) => {
                     deferred.open_paths.push(path);
                 }
+                ClientAction::OpenExternalUrl(url) => {
+                    deferred.external_urls.push(url);
+                }
+                ClientAction::RequestFontList => {
+                    deferred.request_font_list = true;
+                }
+                ClientAction::SetFontPreview(opt) => {
+                    font_preview_update = Some(opt);
+                }
+                ClientAction::SetCursorHand(hand) => {
+                    self.hand_cursor_active = hand;
+                    deferred.cursor_update = Some(hand);
+                }
+                ClientAction::MinimizeWindow => {
+                    deferred.minimize_self = true;
+                }
                 ClientAction::Bell => {
                     deferred.bell = true;
                 }
@@ -962,48 +1230,8 @@ impl WindowState {
                     tracing::info!(%title, %body, "desktop notification");
                     deferred.flash_if_unfocused = true;
                 }
-                ClientAction::PromptRenameWorkspace {
-                    workspace_id,
-                    current_name,
-                } => {
-                    deferred
-                        .rename_workspaces
-                        .push((workspace_id, current_name));
-                }
-                ClientAction::ConfigChanged(new_cfg) => {
-                    let font_changed = new_cfg.font_family != self.config.font_family
-                        || (new_cfg.font_size - self.config.font_size).abs() > 0.01;
-                    let theme_changed = new_cfg.theme != self.config.theme;
-                    self.config = new_cfg;
-                    if font_changed {
-                        let font_ok = match &mut self.renderer {
-                            Some(renderer) => renderer
-                                .update_font(
-                                    &self.config.font_family,
-                                    self.config.font_size,
-                                    self.dpi_scale,
-                                )
-                                .is_ok(),
-                            None => false,
-                        };
-                        if !font_ok {
-                            tracing::warn!(
-                                "failed to reload DirectWrite font/atlas; rebuilding D3D11 renderer"
-                            );
-                            let _ = self.rebuild_renderer();
-                        }
-                        let (view_px, cell_px) = self.terminal_metrics_px();
-                        if let Some(rt) = &self.runtime {
-                            rt.on_window_resize(view_px, cell_px);
-                        }
-                        deferred.enforce_min_size = true;
-                    }
-                    if theme_changed {
-                        self.apply_dwm_dark_mode();
-                    }
-                    // Opacity / theme / font changes always trigger a repaint through the
-                    // two-phase contract without recreating HWND.
-                    self.needs_surface_repaint = true;
+                ClientAction::ConfigChanged(cfg) => {
+                    new_config = Some(cfg);
                 }
                 ClientAction::CloseWindow => {
                     deferred.close_self = true;
@@ -1012,6 +1240,67 @@ impl WindowState {
                     deferred.quit_all = true;
                 }
             }
+        }
+
+        if let Some(new_cfg) = new_config {
+            let clear_preview = matches!(font_preview_update, Some(None));
+            if clear_preview {
+                font_preview_update = None;
+            }
+            let family_changed = new_cfg.font_family != self.config.font_family;
+            let size_changed = (new_cfg.font_size - self.config.font_size).abs() > 0.01;
+            let clearing_preview = clear_preview || family_changed;
+            let was_previewing = clearing_preview && self.font_preview.is_some();
+            let had_preview_resize =
+                clearing_preview && std::mem::take(&mut self.preview_resized_dirty);
+            if clearing_preview {
+                self.font_preview = None;
+            }
+            let font_changed = was_previewing || family_changed || size_changed;
+            let theme_changed = new_cfg.theme != self.config.theme;
+            self.config = new_cfg;
+            if font_changed {
+                let active_family = self.active_font_family().to_string();
+                let font_ok = match &mut self.renderer {
+                    Some(renderer) => renderer
+                        .update_font(&active_family, self.config.font_size, self.dpi_scale)
+                        .is_ok(),
+                    None => false,
+                };
+                if !font_ok {
+                    tracing::warn!(
+                        "failed to reload DirectWrite font/atlas; rebuilding D3D11 renderer"
+                    );
+                    let _ = self.rebuild_renderer();
+                }
+                if self.font_preview.is_none() {
+                    self.committed_cell_dip = self.cell_size_dip();
+                    let (view_px, cell_px) = self.terminal_metrics_px();
+                    if let Some(rt) = &self.runtime {
+                        rt.on_window_resize(view_px, cell_px);
+                    }
+                    deferred.enforce_min_size = true;
+                } else {
+                    self.preview_resized_dirty = true;
+                }
+            } else if had_preview_resize && self.font_preview.is_none() {
+                self.committed_cell_dip = self.cell_size_dip();
+                let (view_px, cell_px) = self.terminal_metrics_px();
+                if let Some(rt) = &self.runtime {
+                    rt.on_window_resize(view_px, cell_px);
+                }
+                deferred.enforce_min_size = true;
+            }
+            if theme_changed {
+                self.apply_dwm_dark_mode();
+            }
+            // Opacity / theme / font changes always trigger a repaint through the
+            // two-phase contract without recreating HWND.
+            self.needs_surface_repaint = true;
+        }
+
+        if let Some(preview_opt) = font_preview_update {
+            self.apply_font_preview_local(preview_opt, &mut deferred);
         }
 
         if !deferred.quit_all && !deferred.close_self && self.render_if_needed(false) {
@@ -1106,13 +1395,10 @@ impl WindowState {
             self.dpi = new_dpi;
             self.dpi_scale = (new_dpi as f32 / 96.0).max(0.5);
         }
+        let active_family = self.active_font_family().to_string();
         let font_ok = match &mut self.renderer {
             Some(renderer) => renderer
-                .update_font(
-                    &self.config.font_family,
-                    self.config.font_size,
-                    self.dpi_scale,
-                )
+                .update_font(&active_family, self.config.font_size, self.dpi_scale)
                 .is_ok(),
             None => false,
         };
@@ -1132,9 +1418,14 @@ impl WindowState {
         if !resize_ok {
             let _ = self.rebuild_renderer();
         }
-        let (view_px, cell_px) = self.terminal_metrics_px();
-        if let Some(rt) = &self.runtime {
-            rt.on_window_resize(view_px, cell_px);
+        if self.font_preview.is_some() {
+            self.preview_resized_dirty = true;
+        } else {
+            self.committed_cell_dip = self.cell_size_dip();
+            let (view_px, cell_px) = self.terminal_metrics_px();
+            if let Some(rt) = &self.runtime {
+                rt.on_window_resize(view_px, cell_px);
+            }
         }
         self.needs_surface_repaint = true;
         self.render_if_needed(true)
@@ -1165,10 +1456,20 @@ impl WindowState {
             let _ = self.rebuild_renderer();
         }
 
-        // Report consistent padded terminal viewport metrics to ClientRuntime.
-        let (view_px, cell_px) = self.terminal_metrics_px();
-        if let Some(rt) = &self.runtime {
-            rt.on_window_resize(view_px, cell_px);
+        // Report consistent padded terminal viewport metrics to ClientRuntime
+        // (suppressed during active font preview to avoid spurious ResizeTab).
+        if self.font_preview.is_some() {
+            self.preview_resized_dirty = true;
+        } else {
+            let (view_px, cell_px) = self.terminal_metrics_px();
+            if let Some(rt) = &self.runtime {
+                rt.on_window_resize(view_px, cell_px);
+            }
+        }
+        if wparam.0 == SIZE_MAXIMIZED as usize
+            || (wparam.0 == SIZE_RESTORED as usize && !self.in_size_move)
+        {
+            self.schedule_geometry_save();
         }
         self.render_if_needed(true)
     }
@@ -1178,8 +1479,17 @@ impl WindowState {
             return false;
         }
         self.focused = focused;
-        let (view_px, cell_px) = self.terminal_metrics_px();
+        let (view_px, mut cell_px) = self.terminal_metrics_px();
+        if self.font_preview.is_some() {
+            cell_px = (
+                (self.committed_cell_dip.0 * self.dpi_scale).max(1.0),
+                (self.committed_cell_dip.1 * self.dpi_scale).max(1.0),
+            );
+        }
         if let Some(rt) = &self.runtime {
+            if !focused {
+                rt.on_modifiers_changed(KeyMods::NONE);
+            }
             rt.on_focus_change(focused, view_px, cell_px);
         }
         self.render_if_needed(false)
@@ -1207,9 +1517,10 @@ impl WindowState {
             if himc.0.is_null() {
                 return;
             }
-            let (cx_dip, cy_dip, ch_dip) = self.last_cursor_dip;
+            let (cx_dip, cy_dip, cw_dip, ch_dip) = self.last_cursor_dip;
             let x_px = (cx_dip * self.dpi_scale).round() as i32;
             let y_px = (cy_dip * self.dpi_scale).round() as i32;
+            let w_px = (cw_dip * self.dpi_scale).round().max(2.0) as i32;
             let h_px = (ch_dip * self.dpi_scale).round().max(12.0) as i32;
 
             let comp = COMPOSITIONFORM {
@@ -1229,7 +1540,7 @@ impl WindowState {
                 rcArea: RECT {
                     left: x_px,
                     top: y_px,
-                    right: x_px + h_px,
+                    right: x_px + w_px.max(h_px),
                     bottom: y_px + h_px,
                 },
             };
@@ -1247,18 +1558,12 @@ impl WindowState {
                 return false;
             }
 
-            if (flags & GCS_COMPSTR.0) != 0 {
-                let text = read_ime_string(himc, GCS_COMPSTR);
-                self.ime_preedit = if text.is_empty() { None } else { Some(text) };
-                self.update_ime_position();
-                handled = true;
-            }
-
             if (flags & GCS_RESULTSTR.0) != 0 {
                 let committed = read_ime_string(himc, GCS_RESULTSTR);
                 self.ime_preedit = None;
                 if !committed.is_empty()
                     && let Some(rt) = &self.runtime
+                    && !rt.handle_text_commit(&committed)
                 {
                     let unshifted = committed.chars().next().map_or(0, |c| c as u32);
                     rt.send_key(KeyInput {
@@ -1274,12 +1579,30 @@ impl WindowState {
                 handled = true;
             }
 
+            if (flags & GCS_COMPSTR.0) != 0 {
+                let text = read_ime_string(himc, GCS_COMPSTR);
+                let consumed_by_ui = self.runtime.as_ref().is_some_and(|rt| {
+                    if text.is_empty() {
+                        rt.clear_text_preedit()
+                    } else {
+                        rt.handle_text_preedit(&text)
+                    }
+                });
+                if consumed_by_ui {
+                    self.ime_preedit = None;
+                } else {
+                    self.ime_preedit = if text.is_empty() { None } else { Some(text) };
+                }
+                handled = true;
+            }
+
             let _ = ImmReleaseContext(self.hwnd, himc);
         }
 
         if handled {
             self.needs_surface_repaint = true;
             let _ = self.render_if_needed(true);
+            self.update_ime_position();
         }
         handled
     }
@@ -1289,92 +1612,156 @@ impl WindowState {
         let extended = ((lparam.0 >> 24) & 1) != 0;
         let is_repeat = ((lparam.0 >> 30) & 1) != 0;
         let mods = current_mods();
-        let ctrl = (mods.0 & Mods::CTRL) != 0;
-        let shift = (mods.0 & Mods::SHIFT) != 0;
-        let alt = (mods.0 & Mods::ALT) != 0;
+        let key_mods = KeyMods::from_ghostty_bits(mods.0);
+        let ctrl = key_mods.ctrl;
+        let alt = key_mods.alt;
 
-        // Ignore pure modifier-key presses for shortcut dispatch.
-        if is_modifier_vk(vk) {
+        // Let Windows IME consume VK_PROCESSKEY (0xE5) untouched across terminal and UI text fields.
+        if vk == 0xE5 {
+            self.suppress_next_char = false;
             return (false, KeyDeferred::None);
         }
 
-        // Application shortcuts (Windows standard Ctrl+Shift+* and Ctrl+1..9).
-        if ctrl && shift && !alt {
-            match vk {
-                0x4E => {
-                    // Ctrl+Shift+N: open new window (deferred outside RefCell borrow)
-                    self.suppress_next_char = true;
-                    return (true, KeyDeferred::SpawnSiblingWindow);
+        // Pure modifier key press: refresh stationary URL hover highlight/cursor, never dispatch chord.
+        if is_modifier_vk(vk) {
+            if let Some(rt) = &self.runtime {
+                rt.on_modifiers_changed(key_mods);
+            }
+            return (false, KeyDeferred::None);
+        }
+
+        let recording = self
+            .runtime
+            .as_ref()
+            .is_some_and(ClientRuntime::is_recording_shortcut);
+        let capturing_text = self
+            .runtime
+            .as_ref()
+            .is_some_and(ClientRuntime::is_capturing_text_input);
+        let modal_open = self
+            .runtime
+            .as_ref()
+            .is_some_and(ClientRuntime::has_open_modal);
+
+        // Preserve Windows native Alt+F4 single-window close via OS WM_CLOSE (except while recording).
+        if !recording
+            && vk == 0x73
+            && key_mods.alt
+            && !key_mods.ctrl
+            && !key_mods.super_key
+            && !key_mods.shift
+        {
+            self.suppress_next_char = false;
+            return (false, KeyDeferred::None);
+        }
+
+        let key_code = win32_vk_to_key_code(u32::from(vk));
+
+        // 1. Settings shortcut recorder captures every mappable non-modifier keystroke.
+        if recording {
+            if let Some(code) = key_code
+                && let Some(rt) = &self.runtime
+            {
+                let _ = rt.handle_key_event(key_mods, code, false);
+            }
+            self.suppress_next_char = !is_non_char_terminal_vk(vk);
+            return (true, KeyDeferred::None);
+        }
+
+        // 2. Focused UI text field (topbar inline tab rename / modal text input):
+        //    Route clipboard shortcuts & editing/navigation keys cleanly while letting printable
+        //    WM_CHAR events commit through `runtime.handle_text_commit` (zero PTY leakage).
+        if capturing_text {
+            let is_altgr = key_mods.ctrl && key_mods.alt;
+            let is_paste = key_code.is_some_and(|code| {
+                (key_mods.ctrl && !key_mods.alt && !key_mods.super_key && code == KeyCode::Char('v'))
+                    || self
+                        .runtime
+                        .as_ref()
+                        .and_then(|rt| rt.match_keybinding(key_mods, code))
+                        == Some(KeyActionId::Paste)
+            });
+            if is_paste {
+                self.suppress_next_char = !is_non_char_terminal_vk(vk);
+                return (true, KeyDeferred::PasteClipboard);
+            }
+
+            let is_copy = key_code.is_some_and(|code| {
+                (key_mods.ctrl && !key_mods.alt && !key_mods.super_key && code == KeyCode::Char('c'))
+                    || self
+                        .runtime
+                        .as_ref()
+                        .and_then(|rt| rt.match_keybinding(key_mods, code))
+                        == Some(KeyActionId::Copy)
+            });
+            if is_copy {
+                let copied = self
+                    .runtime
+                    .as_ref()
+                    .and_then(ClientRuntime::handle_copy_request);
+                self.suppress_next_char = !is_non_char_terminal_vk(vk);
+                return (
+                    true,
+                    copied.map_or(KeyDeferred::None, KeyDeferred::CopyClipboard),
+                );
+            }
+
+            let is_control_or_nav =
+                (!is_altgr && (key_mods.ctrl || key_mods.alt || key_mods.super_key))
+                    || is_non_char_terminal_vk(vk);
+            if is_control_or_nav {
+                if let Some(code) = key_code
+                    && let Some(rt) = &self.runtime
+                {
+                    let _ = rt.handle_key_event(key_mods, code, false);
                 }
-                0x54 => {
-                    // Ctrl+Shift+T: new tab
-                    if let Some(rt) = &self.runtime {
-                        rt.create_tab();
-                    }
-                    self.suppress_next_char = true;
-                    return (true, KeyDeferred::None);
-                }
-                0x57 => {
-                    // Ctrl+Shift+W: close active tab
-                    if let Some(rt) = &self.runtime {
-                        rt.close_active_tab();
-                    }
-                    self.suppress_next_char = true;
-                    return (true, KeyDeferred::None);
-                }
-                0x43 => {
-                    // Ctrl+Shift+C: copy selection (clipboard write deferred outside borrow)
-                    let copied = self.runtime.as_ref().and_then(|rt| rt.copy_selection());
-                    self.suppress_next_char = true;
-                    return (
-                        true,
-                        copied.map_or(KeyDeferred::None, KeyDeferred::CopyClipboard),
-                    );
-                }
-                0x56 => {
-                    // Ctrl+Shift+V: paste clipboard (clipboard read deferred outside borrow)
-                    self.suppress_next_char = true;
+                self.suppress_next_char = !is_non_char_terminal_vk(vk);
+                return (true, KeyDeferred::None);
+            }
+
+            // Printable key for focused text field: let paired WM_CHAR deliver to handle_text_commit.
+            self.suppress_next_char = false;
+            return (true, KeyDeferred::None);
+        }
+
+        // 3. Any other open modal or selection context menu swallows all keys (zero PTY leakage).
+        if modal_open {
+            if let Some(code) = key_code
+                && let Some(rt) = &self.runtime
+            {
+                let _ = rt.handle_key_event(key_mods, code, false);
+            }
+            self.suppress_next_char = !is_non_char_terminal_vk(vk);
+            return (true, KeyDeferred::None);
+        }
+
+        // 4. Unified configurable keybinding dispatch (24 actions, incl. numpad equivalents).
+        if let Some(code) = key_code
+            && let Some(rt) = &self.runtime
+        {
+            match rt.match_keybinding(key_mods, code) {
+                Some(KeyActionId::Paste) => {
+                    self.suppress_next_char = !is_non_char_terminal_vk(vk);
                     return (true, KeyDeferred::PasteClipboard);
                 }
-                _ => {}
-            }
-        }
-
-        if ctrl && !shift && !alt {
-            // Ctrl+1..9: switch tab by 0-based index
-            if (0x31..=0x39).contains(&vk) {
-                let idx = usize::from(vk - 0x31);
-                if let Some(rt) = &self.runtime {
-                    rt.select_tab_index(idx);
+                Some(KeyActionId::Copy) => {
+                    if let Some(text) = rt.handle_copy_request() {
+                        self.suppress_next_char = !is_non_char_terminal_vk(vk);
+                        return (true, KeyDeferred::CopyClipboard(text));
+                    }
+                    // If Copy is bound to bare Ctrl+C with no selection, let SIGINT reach PTY.
+                    if !(key_mods == KeyMods::CTRL && code == KeyCode::Char('c')) {
+                        self.suppress_next_char = !is_non_char_terminal_vk(vk);
+                        return (true, KeyDeferred::None);
+                    }
                 }
-                self.suppress_next_char = true;
-                return (true, KeyDeferred::None);
-            }
-            // Ctrl+= / Ctrl+- / Ctrl+0: font size adjust
-            let font_action = match vk {
-                0xBB | 0x6B => Some(PopoverAction::FontSizeIncrease),
-                0xBD | 0x6D => Some(PopoverAction::FontSizeDecrease),
-                0x30 | 0x60 => Some(PopoverAction::FontSizeReset),
-                _ => None,
-            };
-            if let Some(act) = font_action {
-                let (view_px, cell_px) = self.terminal_metrics_px();
-                if let Some(rt) = &self.runtime {
-                    rt.handle_hit_target(HitTarget::PopoverItem(act), view_px, cell_px);
+                _ => {
+                    if rt.handle_key_event(key_mods, code, false) {
+                        self.suppress_next_char = !is_non_char_terminal_vk(vk);
+                        return (true, KeyDeferred::None);
+                    }
                 }
-                self.suppress_next_char = true;
-                return (true, KeyDeferred::None);
             }
-        }
-
-        // Shift+PageUp / Shift+PageDown: local scrollback navigation
-        if shift && !ctrl && !alt && (vk == 0x21 || vk == 0x22) {
-            let delta = if vk == 0x21 { -12 } else { 12 };
-            if let Some(rt) = &self.runtime {
-                rt.on_scroll(delta);
-            }
-            self.suppress_next_char = true;
-            return (true, KeyDeferred::None);
         }
 
         let ghostty_key = vk_to_ghostty_key(vk, extended);
@@ -1405,7 +1792,7 @@ impl WindowState {
                     unshifted_codepoint: unshifted,
                 });
             }
-            self.suppress_next_char = true;
+            self.suppress_next_char = !is_non_char_terminal_vk(vk);
             return (true, KeyDeferred::None);
         }
 
@@ -1415,6 +1802,17 @@ impl WindowState {
 
     fn handle_key_up(&mut self, wparam: WPARAM, lparam: LPARAM) {
         let vk = (wparam.0 & 0xFFFF) as u16;
+        let mods = current_mods();
+        if is_modifier_vk(vk)
+            && let Some(rt) = &self.runtime
+        {
+            rt.on_modifiers_changed(KeyMods::from_ghostty_bits(mods.0));
+        }
+        if let Some(rt) = &self.runtime
+            && (rt.is_recording_shortcut() || rt.is_capturing_text_input() || rt.has_open_modal())
+        {
+            return;
+        }
         let extended = ((lparam.0 >> 24) & 1) != 0;
         let ghostty_key = vk_to_ghostty_key(vk, extended);
         if ghostty_key == 0 {
@@ -1424,7 +1822,7 @@ impl WindowState {
             rt.send_key(KeyInput {
                 action: KeyAction::Release,
                 key: ghostty_key,
-                mods: current_mods(),
+                mods,
                 consumed_mods: Mods(0),
                 composing: self.ime_preedit.is_some(),
                 utf8: String::new(),
@@ -1434,14 +1832,14 @@ impl WindowState {
     }
 
     fn handle_char(&mut self, wparam: WPARAM) {
-        if self.suppress_next_char {
+        let code_unit = (wparam.0 & 0xFFFF) as u16;
+        // Ignore control chars already encoded directly in WM_KEYDOWN (Enter/Tab/Backspace/Esc/Ctrl+*).
+        if code_unit < 0x20 || code_unit == 0x7F {
             self.suppress_next_char = false;
             return;
         }
-
-        let code_unit = (wparam.0 & 0xFFFF) as u16;
-        // Ignore control chars already encoded directly in WM_KEYDOWN (Enter/Tab/Backspace/Esc).
-        if code_unit < 0x20 || code_unit == 0x7F {
+        if self.suppress_next_char {
+            self.suppress_next_char = false;
             return;
         }
 
@@ -1464,12 +1862,16 @@ impl WindowState {
             }
         };
 
-        let mods = current_mods();
-        let consumed = Mods(mods.0 & (Mods::SHIFT | Mods::ALT | Mods::CTRL));
         let mut utf8 = String::with_capacity(4);
         utf8.push(ch);
 
         if let Some(rt) = &self.runtime {
+            // Route to active shortcut recorder / inline tab rename / modal text field FIRST.
+            if rt.handle_text_commit(&utf8) {
+                return;
+            }
+            let mods = current_mods();
+            let consumed = Mods(mods.0 & (Mods::SHIFT | Mods::ALT | Mods::CTRL));
             rt.send_key(KeyInput {
                 action: KeyAction::Press,
                 key: self.last_keydown_ghostty,
@@ -1524,8 +1926,10 @@ impl WindowState {
                     }
                     return MouseDeferred::None;
                 }
-                // Dismiss open popover when clicking terminal area.
-                if self.last_chrome.popover.is_some() {
+                // Dismiss open popover or inline tab rename when clicking terminal area.
+                if self.last_chrome.popover.is_some()
+                    || self.last_chrome.inline_tab_rename.is_some()
+                {
                     let (view_px, cell_px) = self.terminal_metrics_px();
                     if let Some(rt) = &self.runtime {
                         rt.handle_hit_target(HitTarget::Terminal, view_px, cell_px);
@@ -1554,11 +1958,38 @@ impl WindowState {
                 if self.mouse_buttons_down == 0 && self.terminal_mouse_captured {
                     self.terminal_mouse_captured = false;
                     deferred = MouseDeferred::ReleaseCapture;
+                } else if !self.terminal_mouse_captured && !matches!(target, HitTarget::Terminal) {
+                    return MouseDeferred::None;
                 }
             }
-        } else if !pressed && self.mouse_buttons_down == 0 && self.terminal_mouse_captured {
+        } else if pressed {
+            if !matches!(target, HitTarget::Terminal) {
+                if matches!(target, HitTarget::ContextMenuBackdrop) {
+                    let (view_px, cell_px) = self.terminal_metrics_px();
+                    if let Some(rt) = &self.runtime {
+                        rt.handle_hit_target(target, view_px, cell_px);
+                    }
+                    if button != MouseButton::Right
+                        || !self.last_chrome.terminal_viewport.contains(lx, ly)
+                    {
+                        return MouseDeferred::None;
+                    }
+                } else {
+                    return MouseDeferred::None;
+                }
+            } else if self.last_chrome.popover.is_some()
+                || self.last_chrome.inline_tab_rename.is_some()
+            {
+                let (view_px, cell_px) = self.terminal_metrics_px();
+                if let Some(rt) = &self.runtime {
+                    rt.handle_hit_target(HitTarget::Terminal, view_px, cell_px);
+                }
+            }
+        } else if self.mouse_buttons_down == 0 && self.terminal_mouse_captured {
             self.terminal_mouse_captured = false;
             deferred = MouseDeferred::ReleaseCapture;
+        } else if !self.terminal_mouse_captured && !matches!(target, HitTarget::Terminal) {
+            return MouseDeferred::None;
         }
 
         self.forward_terminal_mouse(
@@ -1591,6 +2022,10 @@ impl WindowState {
             && (self.terminal_mouse_captured || matches!(hit, HitTarget::Terminal))
         {
             self.forward_terminal_mouse(MouseAction::Motion, None, lx, ly);
+        } else if (self.hand_cursor_active || !self.last_chrome.hovered_url_spans.is_empty())
+            && let Some(rt) = &self.runtime
+        {
+            rt.clear_url_hover();
         }
 
         !self.tracking_client_mouse
@@ -1605,6 +2040,18 @@ impl WindowState {
         let lx = pt.x as f32 / self.dpi_scale;
         let ly = pt.y as f32 / self.dpi_scale;
 
+        let delta = ((wparam.0 >> 16) as i16) as i32;
+
+        // Route wheel events to open scrollable modals BEFORE rejecting non-terminal hits
+        // (positive Win32 delta = wheel up -> negative modal delta_y_pt; negative Win32 delta = down -> positive).
+        let modal_delta_y_pt = -(delta as f32) * (48.0 / WHEEL_DELTA_I32 as f32);
+        if let Some(rt) = &self.runtime
+            && rt.handle_modal_scroll(lx, ly, modal_delta_y_pt)
+        {
+            self.wheel_accum = 0;
+            return;
+        }
+
         // Only scroll the terminal when the pointer is over the terminal viewport (never
         // scroll through open popovers or the fused top bar).
         if !matches!(self.last_chrome.hit_test(lx, ly), HitTarget::Terminal) {
@@ -1612,7 +2059,6 @@ impl WindowState {
             return;
         }
 
-        let delta = ((wparam.0 >> 16) as i16) as i32;
         self.wheel_accum += delta;
         let notches = self.wheel_accum / WHEEL_DELTA_I32;
         if notches == 0 {
@@ -1732,37 +2178,6 @@ impl WindowState {
     }
 }
 
-fn handle_nc_rbutton_up(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> bool {
-    if wparam.0 as isize != HTCAPTION {
-        return false;
-    }
-    let sx = (lparam.0 & 0xFFFF) as i16 as i32;
-    let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-    unsafe {
-        let hmenu = GetSystemMenu(hwnd, false);
-        if !hmenu.is_invalid() {
-            let cmd = TrackPopupMenu(
-                hmenu,
-                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
-                sx,
-                sy,
-                Some(0),
-                hwnd,
-                None,
-            );
-            if cmd.0 != 0 {
-                let _ = PostMessageW(
-                    Some(hwnd),
-                    WM_SYSCOMMAND,
-                    WPARAM(cmd.0 as usize),
-                    LPARAM(0),
-                );
-            }
-        }
-    }
-    true
-}
-
 fn apply_mouse_deferred(hwnd: HWND, deferred: MouseDeferred) {
     match deferred {
         MouseDeferred::None => {}
@@ -1780,11 +2195,29 @@ fn dispatch_wake(hwnd: HWND) {
         return;
     };
 
+    if let Some(hand) = deferred.cursor_update {
+        apply_client_cursor(hand);
+    }
     for text in deferred.clipboard_texts {
         write_clipboard_text(hwnd, &text);
     }
     for path in deferred.open_paths {
         open_path_in_shell(hwnd, &path);
+    }
+    for url in deferred.external_urls {
+        if let Err(err) = open_external_url(&url) {
+            tracing::warn!(url = %url, error = %err, "failed to open external URL");
+        }
+    }
+    if deferred.request_font_list {
+        let fonts = enumerate_monospace_fonts();
+        unsafe {
+            with_state_ref(hwnd, |state| {
+                if let Some(rt) = &state.runtime {
+                    rt.set_available_fonts(fonts);
+                }
+            });
+        }
     }
     if deferred.bell {
         system_bell();
@@ -1794,6 +2227,11 @@ fn dispatch_wake(hwnd: HWND) {
     }
     if deferred.open_new_window {
         spawn_sibling_window();
+    }
+    if deferred.minimize_self {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        }
     }
     if deferred.quit_all {
         close_all_windows();
@@ -1807,22 +2245,6 @@ fn dispatch_wake(hwnd: HWND) {
     }
     if deferred.enforce_min_size {
         enforce_min_window_size_if_needed(hwnd);
-    }
-    for (workspace_id, current_name) in deferred.rename_workspaces {
-        if let Some(new_name) = prompt_text_input(
-            hwnd,
-            "Rename Workspace",
-            "Enter a name for this workspace (leave empty for unnamed):",
-            &current_name,
-        ) {
-            unsafe {
-                with_state_ref(hwnd, |state| {
-                    if let Some(rt) = &state.runtime {
-                        rt.rename_workspace(workspace_id, new_name);
-                    }
-                });
-            }
-        }
     }
 }
 
@@ -1886,6 +2308,11 @@ fn dispatch_timer(hwnd: HWND, timer_id: usize) {
             };
             if banner_appeared {
                 enforce_min_window_size_if_needed(hwnd);
+            }
+        }
+        TIMER_SAVE_GEOMETRY => {
+            unsafe {
+                with_state_mut(hwnd, |state| state.flush_geometry_save());
             }
         }
         _ => {}
@@ -1974,14 +2401,34 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_SETCURSOR => {
+            let hit = (lparam.0 & 0xFFFF) as u16 as isize;
+            if hit == HTCLIENT {
+                let hand = unsafe {
+                    with_state_ref(hwnd, |state| state.hand_cursor_active).unwrap_or(false)
+                };
+                apply_client_cursor(hand);
+                LRESULT(1)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
         WM_MOUSELEAVE_MSG => {
-            unsafe {
+            let reset_cursor = unsafe {
                 with_state_mut(hwnd, |state| {
                     state.tracking_client_mouse = false;
+                    let was_hand = state.hand_cursor_active;
+                    state.hand_cursor_active = false;
                     if let Some(rt) = &state.runtime {
                         rt.set_hovered_target(None);
+                        rt.clear_url_hover();
                     }
-                });
+                    was_hand
+                })
+                .unwrap_or(false)
+            };
+            if reset_cursor {
+                apply_client_cursor(false);
             }
             LRESULT(0)
         }
@@ -2016,13 +2463,6 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             if action.handled {
-                LRESULT(0)
-            } else {
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            }
-        }
-        WM_NCRBUTTONUP => {
-            if handle_nc_rbutton_up(hwnd, wparam, lparam) {
                 LRESULT(0)
             } else {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -2073,6 +2513,7 @@ unsafe extern "system" fn wnd_proc(
             let banner_appeared = unsafe {
                 with_state_mut(hwnd, |state| {
                     state.in_size_move = false;
+                    state.schedule_geometry_save();
                     state.render_if_needed(false)
                 })
                 .unwrap_or(false)
@@ -2173,6 +2614,9 @@ unsafe extern "system" fn wnd_proc(
             unsafe {
                 with_state_mut(hwnd, |state| {
                     state.ime_preedit = None;
+                    if let Some(rt) = &state.runtime {
+                        let _ = rt.clear_text_preedit();
+                    }
                     state.needs_surface_repaint = true;
                     let _ = state.render_if_needed(true);
                 });
@@ -2186,13 +2630,14 @@ unsafe extern "system" fn wnd_proc(
             };
             match deferred {
                 KeyDeferred::None => {}
-                KeyDeferred::SpawnSiblingWindow => spawn_sibling_window(),
                 KeyDeferred::CopyClipboard(text) => write_clipboard_text(hwnd, &text),
                 KeyDeferred::PasteClipboard => {
                     if let Some(text) = read_clipboard_text(hwnd) {
                         unsafe {
                             with_state_ref(hwnd, |state| {
-                                if let Some(rt) = &state.runtime {
+                                if let Some(rt) = &state.runtime
+                                    && !rt.handle_paste_text(&text)
+                                {
                                     rt.send_paste(&text);
                                 }
                             });
@@ -2219,54 +2664,23 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
-            let deferred = unsafe {
+            let def = unsafe {
                 with_state_mut(hwnd, |state| {
                     let (lx, ly) = state.client_pos_dip(lparam);
                     match state.last_chrome.hit_test(lx, ly) {
                         HitTarget::Tab(tab_id) => {
-                            let current_title = state
-                                .last_chrome
-                                .tabs
-                                .iter()
-                                .find(|t| t.tab_id == tab_id)
-                                .map(|t| t.title.clone())
-                                .unwrap_or_default();
-                            DblClickDeferred::RenameTab {
-                                tab_id,
-                                current_title,
+                            state.dragging_tab_id = None;
+                            if let Some(rt) = &state.runtime {
+                                rt.begin_inline_tab_rename(&tab_id);
                             }
+                            MouseDeferred::None
                         }
-                        _ => DblClickDeferred::Mouse(state.handle_mouse_button(
-                            MouseButton::Left,
-                            true,
-                            lparam,
-                        )),
+                        _ => state.handle_mouse_button(MouseButton::Left, true, lparam),
                     }
                 })
+                .unwrap_or(MouseDeferred::None)
             };
-            match deferred {
-                Some(DblClickDeferred::Mouse(mouse_def)) => apply_mouse_deferred(hwnd, mouse_def),
-                Some(DblClickDeferred::RenameTab {
-                    tab_id,
-                    current_title,
-                }) => {
-                    if let Some(new_title) = prompt_text_input(
-                        hwnd,
-                        "Rename Tab",
-                        "Enter a custom title for this tab (leave empty to reset):",
-                        &current_title,
-                    ) {
-                        unsafe {
-                            with_state_ref(hwnd, |state| {
-                                if let Some(rt) = &state.runtime {
-                                    rt.rename_tab(tab_id, new_title);
-                                }
-                            });
-                        }
-                    }
-                }
-                None => {}
-            }
+            apply_mouse_deferred(hwnd, def);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -2367,6 +2781,10 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_CLOSE => {
             unsafe {
+                with_state_mut(hwnd, |state| {
+                    state.flush_geometry_save();
+                    state.geometry_flushed_on_close = true;
+                });
                 let _ = DestroyWindow(hwnd);
             }
             LRESULT(0)
@@ -2379,6 +2797,10 @@ unsafe extern "system" fn wnd_proc(
                 let cell = unsafe { &*state_ptr };
                 match cell.try_borrow_mut() {
                     Ok(mut state) => {
+                        if !state.geometry_flushed_on_close {
+                            state.flush_geometry_save();
+                            state.geometry_flushed_on_close = true;
+                        }
                         state.alive.store(false, Ordering::SeqCst);
                         state.occlusion_timer_armed = false;
                         state.sync_hold_timer_armed = false;
@@ -2692,303 +3114,5 @@ fn flash_window_if_unfocused(hwnd: HWND) {
             dwTimeout: 0,
         };
         let _ = FlashWindowEx(&info);
-    }
-}
-
-struct PromptDialogState {
-    edit_hwnd: HWND,
-    accepted: bool,
-    done: bool,
-    result: String,
-}
-
-fn ensure_prompt_dialog_class(hinstance: HINSTANCE) -> bool {
-    let already = PROMPT_CLASS_REGISTERED.with(|r| *r.borrow());
-    if already {
-        return true;
-    }
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: CS_HREDRAW | CS_VREDRAW,
-        lpfnWndProc: Some(prompt_dialog_wnd_proc),
-        hInstance: hinstance,
-        hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
-        hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut c_void),
-        lpszClassName: PROMPT_CLASS_NAME,
-        ..Default::default()
-    };
-    let atom = unsafe { RegisterClassExW(&wc) };
-    if atom != 0 {
-        PROMPT_CLASS_REGISTERED.with(|r| *r.borrow_mut() = true);
-        true
-    } else {
-        false
-    }
-}
-
-unsafe extern "system" fn prompt_dialog_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PromptDialogState> };
-    if ptr.is_null() {
-        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-    }
-    let handled = match msg {
-        WM_COMMAND => {
-            let ctrl_id = (wparam.0 & 0xFFFF) as i32;
-            if ctrl_id == IDOK.0 {
-                let edit_hwnd = unsafe { (*ptr).try_borrow().ok().map(|s| s.edit_hwnd) };
-                if let Some(edit_hwnd) = edit_hwnd {
-                    let len = unsafe { GetWindowTextLengthW(edit_hwnd) };
-                    let text = if len > 0 {
-                        let mut buf = vec![0u16; (len as usize) + 1];
-                        let copied = unsafe { GetWindowTextW(edit_hwnd, &mut buf) };
-                        if copied > 0 {
-                            String::from_utf16_lossy(&buf[..copied as usize])
-                        } else {
-                            String::new()
-                        }
-                    } else {
-                        String::new()
-                    };
-                    if let Ok(mut state) = unsafe { (*ptr).try_borrow_mut() } {
-                        state.result = text;
-                        state.accepted = true;
-                        state.done = true;
-                    }
-                }
-                true
-            } else if ctrl_id == IDCANCEL.0 {
-                if let Ok(mut state) = unsafe { (*ptr).try_borrow_mut() } {
-                    state.accepted = false;
-                    state.done = true;
-                }
-                true
-            } else {
-                false
-            }
-        }
-        WM_CLOSE => {
-            if let Ok(mut state) = unsafe { (*ptr).try_borrow_mut() } {
-                state.accepted = false;
-                state.done = true;
-            }
-            true
-        }
-        _ => false,
-    };
-
-    if handled {
-        LRESULT(0)
-    } else {
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-    }
-}
-
-/// Shows a lightweight native Win32 modal text-input dialog for renaming Tabs and Workspaces.
-fn prompt_text_input(
-    owner: HWND,
-    title: &str,
-    label: &str,
-    initial: &str,
-) -> Option<Option<String>> {
-    let hinstance = current_hinstance().ok()?;
-    if !ensure_prompt_dialog_class(hinstance) {
-        return None;
-    }
-
-    let dpi = unsafe { GetDpiForWindow(owner) };
-    let scale = if dpi > 0 {
-        (dpi as f32 / 96.0).max(1.0)
-    } else {
-        1.0
-    };
-    let s = |v: i32| ((v as f32) * scale).round() as i32;
-
-    let dlg_w = s(360);
-    let dlg_h = s(148);
-    let mut owner_rc = RECT::default();
-    let (pos_x, pos_y) = if unsafe { GetWindowRect(owner, &mut owner_rc) }.is_ok() {
-        (
-            owner_rc.left + ((owner_rc.right - owner_rc.left - dlg_w) / 2),
-            owner_rc.top + ((owner_rc.bottom - owner_rc.top - dlg_h) / 2),
-        )
-    } else {
-        (CW_USEDEFAULT, CW_USEDEFAULT)
-    };
-
-    let wide_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-    let wide_label: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
-    let wide_initial: Vec<u16> = initial.encode_utf16().chain(std::iter::once(0)).collect();
-
-    let dlg = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            PROMPT_CLASS_NAME,
-            PCWSTR(wide_title.as_ptr()),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU,
-            pos_x,
-            pos_y,
-            dlg_w,
-            dlg_h,
-            Some(owner),
-            None,
-            Some(hinstance),
-            None,
-        )
-    }
-    .ok()?;
-
-    let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
-    let set_font = |ctrl: HWND| unsafe {
-        let _ = SendMessageW(
-            ctrl,
-            WM_SETFONT,
-            Some(WPARAM(font.0 as usize)),
-            Some(LPARAM(1)),
-        );
-    };
-
-    if let Ok(lbl) = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("STATIC"),
-            PCWSTR(wide_label.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            s(14),
-            s(12),
-            s(320),
-            s(20),
-            Some(dlg),
-            None,
-            Some(hinstance),
-            None,
-        )
-    } {
-        set_font(lbl);
-    }
-
-    let Ok(edit_hwnd) = (unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("EDIT"),
-            PCWSTR(wide_initial.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL_STYLE),
-            s(14),
-            s(38),
-            s(320),
-            s(24),
-            Some(dlg),
-            Some(HMENU(PROMPT_EDIT_ID as *mut c_void)),
-            Some(hinstance),
-            None,
-        )
-    }) else {
-        unsafe {
-            let _ = DestroyWindow(dlg);
-        }
-        return None;
-    };
-    set_font(edit_hwnd);
-
-    if let Ok(ok_btn) = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("BUTTON"),
-            w!("OK"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON_STYLE),
-            s(176),
-            s(74),
-            s(74),
-            s(26),
-            Some(dlg),
-            Some(HMENU(IDOK.0 as isize as *mut c_void)),
-            Some(hinstance),
-            None,
-        )
-    } {
-        set_font(ok_btn);
-    }
-
-    if let Ok(cancel_btn) = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("BUTTON"),
-            w!("Cancel"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            s(260),
-            s(74),
-            s(74),
-            s(26),
-            Some(dlg),
-            Some(HMENU(IDCANCEL.0 as isize as *mut c_void)),
-            Some(hinstance),
-            None,
-        )
-    } {
-        set_font(cancel_btn);
-    }
-
-    let state_ptr = Box::into_raw(Box::new(RefCell::new(PromptDialogState {
-        edit_hwnd,
-        accepted: false,
-        done: false,
-        result: String::new(),
-    })));
-    unsafe {
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, state_ptr as isize);
-        let _ = EnableWindow(owner, false);
-        let _ = ShowWindow(dlg, SW_SHOW);
-        let _ = SetFocus(Some(edit_hwnd));
-        let _ = SendMessageW(
-            edit_hwnd,
-            EM_SETSEL_MSG,
-            Some(WPARAM(0)),
-            Some(LPARAM(-1)),
-        );
-    }
-
-    let mut msg = MSG::default();
-    loop {
-        if unsafe { (*state_ptr).borrow().done } {
-            break;
-        }
-        let rc = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-        if rc.0 <= 0 {
-            if msg.message == WM_QUIT {
-                unsafe {
-                    PostQuitMessage(msg.wParam.0 as i32);
-                }
-            }
-            break;
-        }
-        unsafe {
-            if !IsDialogMessageW(dlg, &msg).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-    }
-
-    unsafe {
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
-        let _ = EnableWindow(owner, true);
-        let _ = DestroyWindow(dlg);
-        let _ = SetForegroundWindow(owner);
-    }
-    let prompt_state = unsafe { Box::from_raw(state_ptr) }.into_inner();
-
-    if prompt_state.accepted {
-        let trimmed = prompt_state.result.trim();
-        if trimmed.is_empty() {
-            Some(None)
-        } else {
-            Some(Some(trimmed.to_string()))
-        }
-    } else {
-        None
     }
 }

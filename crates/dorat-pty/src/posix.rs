@@ -79,8 +79,8 @@ impl PosixPty {
         // Blocking read / blocking write on exec-err pipe so parent synchronizes on child execve.
         let (exec_err_rd, exec_err_wr) = open_cloexec_pipe(false)?;
 
-        let (exec_path, argv_cstrings) = prepare_exec_and_argv(&opts)?;
-        let (env_cstrings, home_cstr) = prepare_envp(&opts)?;
+        let (shell_str, exec_path, argv_cstrings) = prepare_exec_and_argv(&opts)?;
+        let (env_cstrings, home_cstr) = prepare_envp(&opts, &shell_str)?;
         let cwd_cstr = match &opts.cwd {
             Some(path) => Some(path_to_cstring(path)?),
             None => None,
@@ -355,6 +355,82 @@ impl PosixPty {
     pub(crate) fn child_pid(&self) -> u32 {
         self.child_pid as u32
     }
+
+    pub(crate) fn foreground_cwd(&self) -> Option<PathBuf> {
+        #[cfg(target_os = "macos")]
+        {
+            if self.child_pid <= 0 || self.shared.child_exited.load(Ordering::Acquire) {
+                return None;
+            }
+            macos_foreground_cwd(self.child_pid)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_foreground_cwd(child_pid: libc::pid_t) -> Option<PathBuf> {
+    let mut bsd_info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let bsd_size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            child_pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut bsd_info).cast(),
+            bsd_size,
+        )
+    };
+    let fg_pid = if rc == bsd_size {
+        let tpgid = bsd_info.e_tpgid as libc::c_int;
+        if tpgid > 0 { tpgid } else { child_pid }
+    } else {
+        child_pid
+    };
+
+    if let Some(path) = macos_pid_cwd(fg_pid) {
+        return Some(path);
+    }
+    if fg_pid != child_pid {
+        return macos_pid_cwd(child_pid);
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pid_cwd(pid: libc::c_int) -> Option<PathBuf> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut vnode_info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let vnode_size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&raw mut vnode_info).cast(),
+            vnode_size,
+        )
+    };
+    if rc != vnode_size {
+        return None;
+    }
+    let max_len = std::mem::size_of_val(&vnode_info.pvi_cdir.vip_path);
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&raw const vnode_info.pvi_cdir.vip_path).cast::<u8>(),
+            max_len,
+        )
+    };
+    let nul_pos = bytes.iter().position(|&b| b == 0).unwrap_or(max_len);
+    if nul_pos == 0 {
+        return None;
+    }
+    Some(PathBuf::from(OsStr::from_bytes(&bytes[..nul_pos])))
 }
 
 impl Drop for PosixPty {
@@ -549,7 +625,7 @@ fn is_executable_file(path: &Path) -> bool {
     unsafe { libc::access(cpath.as_ptr(), libc::X_OK) == 0 }
 }
 
-fn prepare_exec_and_argv(opts: &PtySpawnOpts) -> io::Result<(CString, Vec<CString>)> {
+fn prepare_exec_and_argv(opts: &PtySpawnOpts) -> io::Result<(String, CString, Vec<CString>)> {
     let explicit_shell = opts.shell.as_deref().filter(|s| !s.is_empty());
 
     let (shell_str, argv0) = match explicit_shell {
@@ -590,10 +666,10 @@ fn prepare_exec_and_argv(opts: &PtySpawnOpts) -> io::Result<(CString, Vec<CStrin
         })?);
     }
 
-    Ok((exec_cstr, argv))
+    Ok((shell_str, exec_cstr, argv))
 }
 
-fn prepare_envp(opts: &PtySpawnOpts) -> io::Result<(Vec<CString>, Option<CString>)> {
+fn prepare_envp(opts: &PtySpawnOpts, shell_path: &str) -> io::Result<(Vec<CString>, Option<CString>)> {
     let mut env_map: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
 
     // Required dorat defaults
@@ -601,10 +677,14 @@ fn prepare_envp(opts: &PtySpawnOpts) -> io::Result<(Vec<CString>, Option<CString
     env_map.insert(OsString::from("COLORTERM"), OsString::from("truecolor"));
     env_map.insert(OsString::from("TERM_PROGRAM"), OsString::from("dorat"));
 
-    // Caller overrides take precedence
+    // Caller overrides take precedence over defaults
     for (k, v) in &opts.env {
         env_map.insert(OsString::from(k), OsString::from(v));
     }
+
+    // Apply shell-specific tab ID & history integration (Bash/Zsh) while preserving
+    // any inherited or caller-provided PROMPT_COMMAND.
+    crate::shell_hook::apply_posix_shell_integration(shell_path, opts, &mut env_map);
 
     let home_cstr = env_map
         .get(OsStr::new("HOME"))

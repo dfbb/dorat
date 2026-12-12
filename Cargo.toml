@@ -59,7 +59,7 @@ objc2-foundation = { version = "0.3", features = [
     "NSString", "NSThread", "NSUserDefaults", "NSValue",
 ] }
 objc2-app-kit = { version = "0.3", features = [
-    "NSAlert", "NSApplication", "NSColor", "NSCursor", "NSEvent",
+    "NSApplication", "NSColor", "NSCursor", "NSEvent",
     "NSGraphicsContext", "NSImage", "NSMenu", "NSMenuItem", "NSPasteboard",
     "NSResponder", "NSRunningApplication", "NSScreen", "NSTextInputClient",
     "NSTextInputContext", "NSView", "NSWindow", "NSWindowTabGroup",
@@ -78,7 +78,7 @@ objc2-core-graphics = { version = "0.3", features = [
     "CGBitmapContext", "CGColor", "CGColorSpace", "CGContext", "CGFont", "CGGeometry",
 ] }
 objc2-core-text = { version = "0.3", features = [
-    "CTFont", "CTFontDescriptor", "CTLine", "CTRun", "CTStringAttributes",
+    "CTFont", "CTFontCollection", "CTFontDescriptor", "CTFontTraits", "CTLine", "CTRun", "CTStringAttributes",
 ] }
 block2 = "0.6"
 dispatch2 = "0.3"
@@ -95,6 +95,7 @@ windows = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",

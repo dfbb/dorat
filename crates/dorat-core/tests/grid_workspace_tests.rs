@@ -253,22 +253,24 @@ fn test_workspace_lifecycle_1a_and_named_json_persistence() {
         Err(StoreError::WorkspaceNotFound("missing-ws".into()))
     );
 
-    // Clean exit 0 on the last tab of the unnamed workspace auto-deletes it and falls back to Work (most recently active).
+    // Clean exit 0 on the last tab of the unnamed workspace keeps it alive in 0-tab empty state (v2).
     let unnamed_exit = store.on_tab_process_exit(&tab2, 0, None).unwrap();
     assert_eq!(
         unnamed_exit,
-        Some(CloseTabOutcome::DeletedUnnamedWorkspace {
-            deleted_id: unnamed_ws.clone(),
-            fallback_workspace_id: Some(work_ws.clone()),
+        Some(CloseTabOutcome::KeptWorkspace {
+            workspace_id: unnamed_ws.clone(),
+            next_tab_id: None,
         })
     );
-    assert!(store.workspace(&unnamed_ws).is_none());
+    let unnamed_ref = store.workspace(&unnamed_ws).unwrap();
+    assert!(unnamed_ref.tab_ids.is_empty());
+    assert_eq!(unnamed_ref.last_active_tab_id, None);
     assert!(store.tab(&tab2).is_none());
 
-    // Create another temporary unnamed workspace so we can verify JSON excludes unnamed workspaces.
+    // Create another temporary unnamed workspace so we can verify legacy named-only JSON excludes unnamed workspaces.
     let (temp_unnamed_ws, _temp_tab) =
         store.create_workspace(None, "#6c7086".into(), "terminal".into());
-    assert_eq!(store.workspaces().len(), 3);
+    assert_eq!(store.workspaces().len(), 4);
 
     // Update named workspace metadata.
     store
@@ -328,25 +330,38 @@ fn test_workspace_lifecycle_1a_and_named_json_persistence() {
     assert_eq!(lt1.cwd.as_deref(), Some("/Users/dev/project"));
     assert_eq!(lt1.exit_state, TabExitState::Running);
 
-    // Deleting the last global unnamed workspace returns fallback_workspace_id: None.
+    // Closing the last tab of a solo unnamed workspace keeps it in 0-tab empty state.
     let mut solo = WorkspaceStore::new_empty();
     let (solo_ws, solo_tab) = solo.create_workspace(None, "#89b4fa".into(), "terminal".into());
     let solo_close = solo.close_tab(&solo_tab).unwrap();
     assert_eq!(
         solo_close,
-        CloseTabOutcome::DeletedUnnamedWorkspace {
-            deleted_id: solo_ws,
-            fallback_workspace_id: None,
+        CloseTabOutcome::KeptWorkspace {
+            workspace_id: solo_ws.clone(),
+            next_tab_id: None,
         }
     );
-    assert!(solo.workspaces().is_empty());
+    assert_eq!(solo.workspaces().len(), 1);
+    assert!(solo.workspace(&solo_ws).unwrap().tab_ids.is_empty());
 
-    // delete_workspace returns removed tab IDs.
+    // delete_workspace rejects non-empty workspaces with WorkspaceNotEmpty and preserves tabs.
+    assert_eq!(
+        store.delete_workspace(&work_ws),
+        Err(StoreError::WorkspaceNotEmpty {
+            workspace_id: work_ws.clone(),
+            active_tabs: 2,
+        })
+    );
+    assert!(store.workspace(&work_ws).is_some());
+
+    // Once all tabs are closed, delete_workspace succeeds and returns empty Vec.
+    store.close_tab(&work_tab2).unwrap();
+    store.close_tab(&work_tab1).unwrap();
     let removed_ids = store.delete_workspace(&work_ws).unwrap();
-    assert_eq!(removed_ids, vec![work_tab2, work_tab1]);
+    assert!(removed_ids.is_empty());
     assert!(store.workspace(&work_ws).is_none());
 
-    // Promote an unnamed workspace to named via update_workspace; closing its last tab must keep it.
+    // Promote an unnamed workspace to named via update_workspace; closing its last tab keeps it.
     let (promoted_ws, promoted_tab) = store.create_workspace(None, "#cba6f7".into(), "star".into());
     store
         .update_workspace(&promoted_ws, Some(Some("Promoted".into())), None, None)
@@ -360,20 +375,22 @@ fn test_workspace_lifecycle_1a_and_named_json_persistence() {
     );
     assert!(store.workspace(&promoted_ws).is_some());
 
-    // Demote a named workspace to unnamed via update_workspace(Some(None)); closing its last tab auto-deletes it.
+    // Demote a named workspace to unnamed via update_workspace(Some(None)); closing its last tab also keeps it empty.
     let demoted_tab = store.create_tab(&promoted_ws, None).unwrap();
     store
         .update_workspace(&promoted_ws, Some(None), None, None)
         .unwrap();
-    // Touch empty_named_ws so it becomes the most recently active fallback target.
-    store.touch_workspace(&empty_named_ws);
     assert_eq!(
         store.close_tab(&demoted_tab).unwrap(),
-        CloseTabOutcome::DeletedUnnamedWorkspace {
-            deleted_id: promoted_ws.clone(),
-            fallback_workspace_id: Some(empty_named_ws.clone()),
+        CloseTabOutcome::KeptWorkspace {
+            workspace_id: promoted_ws.clone(),
+            next_tab_id: None,
         }
     );
+    assert!(store.workspace(&promoted_ws).is_some());
+    assert!(store.workspace(&promoted_ws).unwrap().tab_ids.is_empty());
+    // Deleting the now-empty unnamed workspace explicitly succeeds.
+    assert!(store.delete_workspace(&promoted_ws).unwrap().is_empty());
     assert!(store.workspace(&promoted_ws).is_none());
 
     // Overwriting an existing JSON persistence file succeeds atomically with no leftover temp files.

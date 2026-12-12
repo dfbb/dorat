@@ -4,7 +4,7 @@ pub mod render;
 pub mod snapshot;
 pub mod terminal;
 
-pub use formatter::format_vt_replay;
+pub use formatter::{format_primary_screen_replay, format_vt_replay};
 pub use input::{
     KeyAction, KeyEncoder, KeyInput, Mods, MouseAction, MouseButton, MouseEncoder, MouseInput,
     color_contrast, color_luminance, default_palette_256, encode_color_scheme_report, encode_focus,
@@ -15,7 +15,9 @@ pub use render::{
     RenderState, UnderlineStyle,
 };
 pub use snapshot::{FramedSnapshot, SnapshotError, SnapshotRestore};
-pub use terminal::{Terminal, TerminalConfig, TerminalEvent, ThemeColors, VtError};
+pub use terminal::{
+    RowWrapFlags, Terminal, TerminalConfig, TerminalEvent, ThemeColors, ViewportCellInfo, VtError,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Rgb {

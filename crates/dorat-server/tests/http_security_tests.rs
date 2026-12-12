@@ -68,6 +68,7 @@ impl TempDirGuard {
         ServerOpts {
             config_path: self.path.join("config.toml"),
             state_dir: self.path.join("state"),
+            history_dir: self.path.join("history"),
             install_signal_handlers: false,
             watch_config: false,
             enable_remote_http: false,

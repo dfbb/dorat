@@ -1,22 +1,29 @@
 use std::collections::HashSet;
 
 use dorat_client::{
-    ChromeLayout, ChromeViewState, EXIT_BANNER_HEIGHT, HitTarget, PlatformChrome, PopoverAction,
-    PopoverKind, RectF, TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT,
-    TERMINAL_TOP_PADDING_PT, TopBarMetrics, min_desktop_window_size,
+    ActiveModal, ChromeLayout, ChromeViewState, EXIT_BANNER_HEIGHT, HitTarget, PlatformChrome,
+    PopoverAction, PopoverKind, RectF, SettingsCategory, SettingsFields, TERMINAL_BOTTOM_PADDING_PT,
+    TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics, min_desktop_window_size,
 };
+use dorat_core::config::Config;
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
-use dorat_core::icons::WORKSPACE_ICON_COUNT;
+use dorat_core::history_format::WindowGeometry;
+use dorat_core::icons::{UI_ICON_COUNT, WORKSPACE_ICON_COUNT};
+use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods, KeybindingsConfig};
 use dorat_core::workspace::{TabExitState, TabMeta, Workspace};
 use dorat_gui::icons_atlas::{
-    APP_ICON_ICO, ICON_ATLAS_BYTE_LEN, ICON_ATLAS_DIM, ICON_TILE_PX, workspace_icon_atlas_bgra,
-    workspace_icon_uv_px,
+    APP_ICON_ICO, ICON_ATLAS_BYTE_LEN, ICON_ATLAS_DIM, ICON_TILE_PX, UI_ICON_ATLAS_BYTE_LEN,
+    UI_ICON_ATLAS_DIM, UI_ICON_TILE_PX, ui_icon_atlas_bgra, ui_icon_uv_px,
+    workspace_icon_atlas_bgra, workspace_icon_uv_px,
 };
 use dorat_gui::win_chrome::{
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON,
     HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, SHADERS_HLSL, WinRect,
     classify_nc_hit_test, compute_cleartype_gamma_ratios, compute_maximize_client_rect,
-    vk_to_ghostty_key,
+    vk_to_ghostty_key, win32_vk_to_key_code,
+};
+use dorat_gui::window_state::{
+    MonitorWorkArea, WINDOW_CASCADE_STEP, clamp_geometry_to_monitors, validate_external_url,
 };
 
 fn center(r: RectF) -> (f32, f32) {
@@ -39,6 +46,8 @@ fn sample_windows_chrome(win_w: f32, win_h: f32, popover: PopoverKind) -> Chrome
             title: "claude".to_string(),
             custom_title: None,
             cwd: None,
+            cols: 80,
+            rows: 25,
             exit_state: TabExitState::Running,
             attention: false,
         },
@@ -48,6 +57,8 @@ fn sample_windows_chrome(win_w: f32, win_h: f32, popover: PopoverKind) -> Chrome
             title: "server".to_string(),
             custom_title: None,
             cwd: None,
+            cols: 80,
+            rows: 25,
             exit_state: TabExitState::Running,
             attention: false,
         },
@@ -284,6 +295,32 @@ fn test_nc_hit_test_open_popover_and_non_finite_guards() {
         HTCLIENT
     );
 
+    // Open Settings modal & backdrop must classify strictly as HTCLIENT.
+    let modal_state = ChromeViewState {
+        active_modal: ActiveModal::Settings {
+            category: SettingsCategory::Appearance,
+            scroll_y: 0.0,
+            recording_action: None,
+            pending_conflict: None,
+            fields: Box::new(SettingsFields::from_config(&Config::default())),
+            confirm_clear_history: false,
+            confirm_stop_server: false,
+            save_feedback: None,
+        },
+        ..ChromeViewState::default()
+    };
+    let modal_chrome = ChromeLayout::compute(PlatformChrome::Windows, win_w, win_h, &modal_state);
+    let modal_layout = modal_chrome.modal.as_ref().expect("settings modal layout");
+    let (mx, my) = center(modal_layout.modal_rect);
+    assert_eq!(
+        classify_nc_hit_test(mx, my, win_w, win_h, false, 6.0, &modal_chrome),
+        HTCLIENT
+    );
+    assert_eq!(
+        classify_nc_hit_test(20.0, 20.0, win_w, win_h, false, 6.0, &modal_chrome),
+        HTCLIENT
+    );
+
     // Non-finite or empty window sizes fall back safely to HTCLIENT.
     assert_eq!(
         classify_nc_hit_test(f32::NAN, 10.0, win_w, win_h, false, 6.0, &chrome),
@@ -408,6 +445,8 @@ fn test_min_desktop_window_size_80x25_and_dpi_track_scaling() {
             title: "cmd".to_string(),
             custom_title: None,
             cwd: None,
+            cols: 80,
+            rows: 25,
             exit_state: TabExitState::ExitedAbnormal {
                 code: 1,
                 signal: None,
@@ -540,6 +579,8 @@ fn test_windows_chrome_icon_only_workspace_and_64_icon_picker_hit_test() {
             title: "shell".to_string(),
             custom_title: None,
             cwd: None,
+            cols: 80,
+            rows: 25,
             exit_state: TabExitState::Running,
             attention: false,
         }],
@@ -569,4 +610,239 @@ fn test_windows_chrome_icon_only_workspace_and_64_icon_picker_hit_test() {
             "64-icon picker tile must classify as HTCLIENT at ({tx}, {ty})"
         );
     }
+}
+
+#[test]
+fn test_ui_icon_atlas_bgra_and_uv_bounds() {
+    assert_eq!(UI_ICON_ATLAS_DIM, 256);
+    assert_eq!(UI_ICON_TILE_PX, 64);
+    assert_eq!(UI_ICON_ATLAS_BYTE_LEN, 256 * 256 * 4);
+
+    let bgra = ui_icon_atlas_bgra();
+    assert_eq!(bgra.len(), UI_ICON_ATLAS_BYTE_LEN);
+
+    let mut seen_origins = HashSet::new();
+    for idx in 0..UI_ICON_COUNT {
+        let (ux, uy) = ui_icon_uv_px(idx as u8);
+        let ux_u = ux as u32;
+        let uy_u = uy as u32;
+        assert!(
+            ux_u + UI_ICON_TILE_PX <= UI_ICON_ATLAS_DIM,
+            "UI icon {idx} X origin {ux_u} overflows 256px atlas"
+        );
+        assert!(
+            uy_u + UI_ICON_TILE_PX <= UI_ICON_ATLAS_DIM,
+            "UI icon {idx} Y origin {uy_u} overflows 256px atlas"
+        );
+        assert!(
+            seen_origins.insert((ux_u, uy_u)),
+            "duplicate UV origin for UI icon index {idx}"
+        );
+
+        let mut has_visible_alpha = false;
+        for y in uy_u..(uy_u + UI_ICON_TILE_PX) {
+            for x in ux_u..(ux_u + UI_ICON_TILE_PX) {
+                if bgra[((y * UI_ICON_ATLAS_DIM + x) * 4 + 3) as usize] > 0 {
+                    has_visible_alpha = true;
+                    break;
+                }
+            }
+            if has_visible_alpha {
+                break;
+            }
+        }
+        assert!(has_visible_alpha, "UI icon tile {idx} is completely transparent");
+    }
+
+    assert_eq!(ui_icon_uv_px(0), (0.0, 0.0));
+    assert_eq!(ui_icon_uv_px(15), (192.0, 192.0));
+    assert_eq!(ui_icon_uv_px(UI_ICON_COUNT as u8), (0.0, 0.0));
+    assert_eq!(ui_icon_uv_px(255), (0.0, 0.0));
+}
+
+#[test]
+fn test_window_geometry_clamp_offscreen_min_80x25_and_url_allowlist() {
+    let (min_w, min_h) = min_desktop_window_size(TopBarMetrics::default(), 8.5, 17.0, false);
+    let min_w = f64::from(min_w);
+    let min_h = f64::from(min_h);
+
+    let monitors = [MonitorWorkArea::new(0.0, 0.0, 1920.0, 1040.0)];
+
+    // Disconnected secondary display coordinates must clamp cleanly back onto primary monitor.
+    let offscreen = WindowGeometry {
+        x: 3200.0,
+        y: 220.0,
+        width: 1040.0,
+        height: 680.0,
+        maximized: false,
+        screen_hint: None,
+    };
+    let clamped = clamp_geometry_to_monitors(&offscreen, &monitors, min_w, min_h, 0);
+    assert!(clamped.x >= 0.0 && clamped.x + clamped.width <= 1920.0);
+    assert!(clamped.y >= 0.0 && clamped.y + clamped.height <= 1040.0);
+    assert!(clamped.width >= min_w);
+    assert!(clamped.height >= min_h);
+
+    // Undersized saved geometry expands to at least the 80x25 desktop minimum and stays in bounds.
+    let undersized = WindowGeometry {
+        x: 1700.0,
+        y: 900.0,
+        width: 240.0,
+        height: 160.0,
+        maximized: false,
+        screen_hint: None,
+    };
+    let enforced = clamp_geometry_to_monitors(&undersized, &monitors, min_w, min_h, 0);
+    assert!((enforced.width - min_w).abs() < 1e-6);
+    assert!((enforced.height - min_h).abs() < 1e-6);
+    assert!(enforced.x >= 0.0 && enforced.x + enforced.width <= 1920.0);
+    assert!(enforced.y >= 0.0 && enforced.y + enforced.height <= 1040.0);
+
+    // Sibling window cascade offsets by +28pt per window while remaining inside monitor work area.
+    let normal = WindowGeometry {
+        x: 100.0,
+        y: 80.0,
+        width: 1040.0,
+        height: 680.0,
+        maximized: false,
+        screen_hint: None,
+    };
+    let w1 = clamp_geometry_to_monitors(&normal, &monitors, min_w, min_h, 1);
+    assert!((w1.x - (100.0 + WINDOW_CASCADE_STEP)).abs() < 1e-6);
+    assert!((w1.y - (80.0 + WINDOW_CASCADE_STEP)).abs() < 1e-6);
+
+    // External URL allowlist pins safe schemes only.
+    assert!(validate_external_url("https://example.com/docs").is_ok());
+    assert!(validate_external_url("http://localhost:8080/").is_ok());
+    assert!(validate_external_url("mailto:dev@example.com").is_ok());
+    assert!(validate_external_url("file:///C:/Windows/win.ini").is_err());
+    assert!(validate_external_url("javascript:alert(1)").is_err());
+}
+
+#[test]
+fn test_windows_shell_has_zero_native_dialogs_and_wires_v2_hooks() {
+    let window_src = include_str!("../src/windows/window.rs");
+    for forbidden in ["prompt_text_input", "TrackPopupMenu", "PromptRenameWorkspace"] {
+        assert!(
+            !window_src.contains(forbidden),
+            "windows/window.rs must not reference removed native dialog/menu symbol `{forbidden}`"
+        );
+    }
+    for required in [
+        "WM_SETCURSOR",
+        "IDC_HAND",
+        "handle_modal_scroll",
+        "on_modifiers_changed",
+        "clear_url_hover",
+        "SetFontPreview",
+        "RequestFontList",
+        "OpenExternalUrl",
+        "MinimizeWindow",
+        "ime_cursor_rect",
+        "load_window_geometry",
+        "save_window_geometry",
+        "EnumDisplayMonitors",
+        "begin_inline_tab_rename",
+        "handle_paste_text",
+        "handle_copy_request",
+        "handle_text_commit",
+        "handle_text_preedit",
+        "clear_text_preedit",
+        "inline_tab_rename.is_some()",
+        "committed_cell_dip",
+        "preview_resized_dirty",
+    ] {
+        assert!(
+            window_src.contains(required),
+            "windows/window.rs missing required v2 integration `{required}`"
+        );
+    }
+
+    let d3d11_src = include_str!("../src/windows/d3d11.rs");
+    for required in [
+        "ScissorEnable: BOOL(1)",
+        "RSSetScissorRects",
+        "ui_icon_atlas_bgra",
+        "IconAtlasKind::Ui",
+        "overlay_layers",
+    ] {
+        assert!(
+            d3d11_src.contains(required),
+            "windows/d3d11.rs missing required v2 renderer feature `{required}`"
+        );
+    }
+
+    let font_src = include_str!("../src/windows/font.rs");
+    assert!(font_src.contains("pub fn enumerate_monospace_fonts"));
+    assert!(font_src.contains("IsMonospacedFont"));
+}
+
+#[test]
+fn test_win32_vk_to_key_code_mapping_and_numpad_equivalents() {
+    assert_eq!(win32_vk_to_key_code(0x41), Some(KeyCode::Char('a')));
+    assert_eq!(win32_vk_to_key_code(0x5A), Some(KeyCode::Char('z')));
+    assert_eq!(win32_vk_to_key_code(0x30), Some(KeyCode::Char('0')));
+    assert_eq!(win32_vk_to_key_code(0x39), Some(KeyCode::Char('9')));
+    assert_eq!(win32_vk_to_key_code(0xBB), Some(KeyCode::Char('=')));
+    assert_eq!(win32_vk_to_key_code(0xBD), Some(KeyCode::Char('-')));
+    assert_eq!(win32_vk_to_key_code(0xBC), Some(KeyCode::Char(',')));
+    assert_eq!(win32_vk_to_key_code(0x0D), Some(KeyCode::Enter));
+    assert_eq!(win32_vk_to_key_code(0x1B), Some(KeyCode::Escape));
+    assert_eq!(win32_vk_to_key_code(0x21), Some(KeyCode::PageUp));
+    assert_eq!(win32_vk_to_key_code(0x22), Some(KeyCode::PageDown));
+    assert_eq!(win32_vk_to_key_code(0x70), Some(KeyCode::F(1)));
+    assert_eq!(win32_vk_to_key_code(0x7B), Some(KeyCode::F(12)));
+    assert_eq!(win32_vk_to_key_code(0x10), None);
+    assert_eq!(win32_vk_to_key_code(0x11), None);
+    assert_eq!(win32_vk_to_key_code(0x12), None);
+
+    // Numpad equivalents map to dedicated KeyCode variants and match Windows default font bindings.
+    assert_eq!(win32_vk_to_key_code(0x6B), Some(KeyCode::NumpadAdd));
+    assert_eq!(win32_vk_to_key_code(0x6D), Some(KeyCode::NumpadSubtract));
+    assert_eq!(win32_vk_to_key_code(0x60), Some(KeyCode::Numpad0));
+
+    let win_defaults = KeybindingsConfig::platform_defaults(false);
+    assert_eq!(
+        win_defaults.match_binding(KeyMods::CTRL, win32_vk_to_key_code(0xBB).unwrap()),
+        Some(KeyActionId::FontSizeIncrease)
+    );
+    assert_eq!(
+        win_defaults.match_binding(KeyMods::CTRL, win32_vk_to_key_code(0x6B).unwrap()),
+        Some(KeyActionId::FontSizeIncrease)
+    );
+    assert_eq!(
+        win_defaults.match_binding(KeyMods::CTRL, win32_vk_to_key_code(0xBD).unwrap()),
+        Some(KeyActionId::FontSizeDecrease)
+    );
+    assert_eq!(
+        win_defaults.match_binding(KeyMods::CTRL, win32_vk_to_key_code(0x6D).unwrap()),
+        Some(KeyActionId::FontSizeDecrease)
+    );
+    assert_eq!(
+        win_defaults.match_binding(KeyMods::CTRL, win32_vk_to_key_code(0x30).unwrap()),
+        Some(KeyActionId::FontSizeReset)
+    );
+    assert_eq!(
+        win_defaults.match_binding(KeyMods::CTRL, win32_vk_to_key_code(0x60).unwrap()),
+        Some(KeyActionId::FontSizeReset)
+    );
+    assert_eq!(
+        win_defaults.match_binding(KeyMods::CTRL, win32_vk_to_key_code(0xBC).unwrap()),
+        Some(KeyActionId::OpenSettings)
+    );
+    assert_eq!(
+        win_defaults.match_binding(
+            KeyMods::new(true, false, true, false),
+            win32_vk_to_key_code(0x51).unwrap()
+        ),
+        Some(KeyActionId::QuitGui)
+    );
+    assert_eq!(
+        win_defaults.match_binding(
+            KeyMods::new(true, true, true, false),
+            win32_vk_to_key_code(0x51).unwrap()
+        ),
+        Some(KeyActionId::QuitStopServer)
+    );
+    assert_eq!(win_defaults.get(KeyActionId::MinimizeWindow), None);
 }

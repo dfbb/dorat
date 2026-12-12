@@ -119,3 +119,152 @@ pub fn workspace_icon_index(id: &str) -> u8 {
 pub fn is_valid_workspace_icon(id: &str) -> bool {
     WORKSPACE_ICONS.iter().any(|icon| icon.id == id)
 }
+
+/// Total number of built-in modern Macintosh SVG UI control icons.
+pub const UI_ICON_COUNT: usize = 16;
+
+/// Stable index enum for all 16 built-in UI control icons in `assets/icons/ui/`
+/// matching the exact 4x4 atlas order in `scripts/build-icons.sh`.
+#[repr(u8)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiIconId {
+    Settings = 0,
+    Plus = 1,
+    Close = 2,
+    Rename = 3,
+    Palette = 4,
+    IconGrid = 5,
+    Trash = 6,
+    Copy = 7,
+    Search = 8,
+    ExternalLink = 9,
+    Theme = 10,
+    Font = 11,
+    History = 12,
+    Keyboard = 13,
+    Globe = 14,
+    Spark = 15,
+}
+
+impl UiIconId {
+    /// All 16 UI icons in canonical atlas order (`0..16`).
+    pub const ALL: [UiIconId; UI_ICON_COUNT] = [
+        Self::Settings,
+        Self::Plus,
+        Self::Close,
+        Self::Rename,
+        Self::Palette,
+        Self::IconGrid,
+        Self::Trash,
+        Self::Copy,
+        Self::Search,
+        Self::ExternalLink,
+        Self::Theme,
+        Self::Font,
+        Self::History,
+        Self::Keyboard,
+        Self::Globe,
+        Self::Spark,
+    ];
+
+    /// Zero-based atlas index (`0..15`).
+    pub const fn index(self) -> u8 {
+        self as u8
+    }
+
+    /// Exact icon slug matching `assets/icons/ui/NN-id.svg` and `ui-icon-<id>`.
+    pub const fn id(self) -> &'static str {
+        UI_ICONS[self as usize].id
+    }
+
+    /// Static metadata entry for this UI icon.
+    pub const fn meta(self) -> &'static UiIconMeta {
+        &UI_ICONS[self as usize]
+    }
+
+    /// Looks up a `UiIconId` from its `0..15` atlas index.
+    pub const fn from_index(index: u8) -> Option<Self> {
+        match index {
+            0 => Some(Self::Settings),
+            1 => Some(Self::Plus),
+            2 => Some(Self::Close),
+            3 => Some(Self::Rename),
+            4 => Some(Self::Palette),
+            5 => Some(Self::IconGrid),
+            6 => Some(Self::Trash),
+            7 => Some(Self::Copy),
+            8 => Some(Self::Search),
+            9 => Some(Self::ExternalLink),
+            10 => Some(Self::Theme),
+            11 => Some(Self::Font),
+            12 => Some(Self::History),
+            13 => Some(Self::Keyboard),
+            14 => Some(Self::Globe),
+            15 => Some(Self::Spark),
+            _ => None,
+        }
+    }
+
+    /// Looks up a `UiIconId` by exact slug.
+    pub fn from_id(id: &str) -> Option<Self> {
+        let trimmed = id.trim();
+        UI_ICONS
+            .iter()
+            .find(|icon| icon.id == trimmed)
+            .and_then(|icon| Self::from_index(icon.index))
+    }
+}
+
+/// Metadata for a built-in modern Macintosh UI control icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiIconMeta {
+    /// Zero-based index `0..15` matching the 4x4 UI atlas slot and `NN-id.svg` prefix.
+    pub index: u8,
+    /// Exact slug matching `assets/icons/ui/NN-id.svg` and `ui-icon-<id>` sprite symbol.
+    pub id: &'static str,
+    /// Human-readable display label.
+    pub label: &'static str,
+}
+
+/// Canonical ordered registry of all 16 UI control icons (`0..15`), matching `scripts/build-icons.sh`.
+pub const UI_ICONS: [UiIconMeta; UI_ICON_COUNT] = [
+    UiIconMeta { index: 0, id: "settings", label: "Settings" },
+    UiIconMeta { index: 1, id: "plus", label: "New" },
+    UiIconMeta { index: 2, id: "close", label: "Close" },
+    UiIconMeta { index: 3, id: "rename", label: "Rename" },
+    UiIconMeta { index: 4, id: "palette", label: "Color" },
+    UiIconMeta { index: 5, id: "icon-grid", label: "Icon" },
+    UiIconMeta { index: 6, id: "trash", label: "Delete" },
+    UiIconMeta { index: 7, id: "copy", label: "Copy" },
+    UiIconMeta { index: 8, id: "search", label: "Search" },
+    UiIconMeta { index: 9, id: "external-link", label: "External Link" },
+    UiIconMeta { index: 10, id: "theme", label: "Theme" },
+    UiIconMeta { index: 11, id: "font", label: "Font" },
+    UiIconMeta { index: 12, id: "history", label: "History" },
+    UiIconMeta { index: 13, id: "keyboard", label: "Keybindings" },
+    UiIconMeta { index: 14, id: "globe", label: "Remote Access" },
+    UiIconMeta { index: 15, id: "spark", label: "Content" },
+];
+
+/// Resolves a UI icon slug to its `UiIconMeta`.
+pub fn resolve_ui_icon(id: &str) -> Option<&'static UiIconMeta> {
+    let trimmed = id.trim();
+    UI_ICONS.iter().find(|icon| icon.id == trimmed)
+}
+
+/// Returns the `0..15` UI atlas index for `id`, if valid.
+pub fn ui_icon_index(id: &str) -> Option<u8> {
+    resolve_ui_icon(id).map(|meta| meta.index)
+}

@@ -1,12 +1,17 @@
 //! `dorat-client`: Local IPC / native-TLS remote WebSocket transport, background
 //! `ClientRuntime`, visible-tab + LRU `WindowSessionView`, shared UI Chrome layout
-//! & hit-testing, procedural Box Drawing/Block Elements, and GPU scene builder.
+//! & hit-testing, self-drawn modals & text inputs, on-demand cached URL processor,
+//! procedural Box Drawing/Block Elements, and GPU scene builder with hardware-scissored
+//! `OverlayLayer`s.
 
 pub mod box_drawing;
 pub mod chrome;
+pub mod content_processor;
+pub mod modals;
 pub mod render_scene;
 pub mod runtime;
 pub mod session_view;
+pub mod text_field;
 pub mod transport;
 
 pub use box_drawing::{
@@ -19,12 +24,27 @@ pub use chrome::{
     TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TabChromeItem,
     TopBarMetrics, min_desktop_window_size,
 };
-pub use render_scene::{GlyphRequest, IconInstance, QuadInstance, SceneFrame, build_scene};
+pub use content_processor::{
+    CellSpan, ContentAction, ContentMatch, LogicalLineCache, MAX_SEARCH_QUERY_BYTES,
+    MAX_SOFT_WRAP_ROWS, build_search_url, is_safe_external_url, match_at, percent_encode_rfc3986,
+};
+pub use modals::{
+    ActiveModal, ContextMenuAction, ContextMenuItemLayout, ContextMenuLayout, ContextMenuState,
+    InlineTabRename, ModalAction, ModalButtonVisual, ModalFontRowVisual, ModalLabelVisual,
+    ModalLayout, ModalLayoutInput, ModalSectionCard, ModalSwatchCardVisual, ModalTextFieldVisual,
+    SettingsCategory, SettingsFieldId, SettingsFields, ThemeFilter, ThemeSwatchPreview,
+    ThemeTargetMode, build_theme_swatches, clamp_modal_rect, compose_theme_spec,
+    compute_context_menu_layout, compute_modal_layout,
+};
+pub use render_scene::{
+    GlyphRequest, IconAtlasKind, IconInstance, OverlayLayer, QuadInstance, SceneFrame, build_scene,
+};
 pub use runtime::{ClientAction, ClientError, ClientRuntime, PreparedScene, RenderKey};
 pub use session_view::{
     ClientViewError, MAX_BACKGROUND_LRU_REPLICAS, MAX_LIVE_REPLICAS, SYNC_OUTPUT_MAX_HOLD,
     ViewEffects, WindowSessionView,
 };
+pub use text_field::{TextFieldKeyResult, TextFieldState};
 pub use transport::{
     ClientTransport, Endpoint, ReconnectPolicy, TransportError, TransportReceiver, TransportSender,
 };

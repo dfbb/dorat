@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="u12_bezel" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="40%" stop-color="#E4DFD3"/>
+      <stop offset="78%" stop-color="#C6BFB0"/>
+      <stop offset="100%" stop-color="#9CA3AF"/>
+    </linearGradient>
+    <linearGradient id="u12_dial" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#FAF8F3"/>
+      <stop offset="65%" stop-color="#F5F2EA"/>
+      <stop offset="100%" stop-color="#E4DFD3"/>
+    </linearGradient>
+    <linearGradient id="u12_arrow" x1="10%" y1="5%" x2="90%" y2="95%">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="38%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="u12_pin" x1="20%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#FB7185"/>
+      <stop offset="55%" stop-color="#EF4444"/>
+      <stop offset="100%" stop-color="#DC2626"/>
+    </linearGradient>
+  </defs>
+  <ellipse cx="16.5" cy="29.1" rx="8.6" ry="1.05" fill="#1E2430" opacity="0.18"/>
+  <circle cx="16.5" cy="16.4" r="10.6" fill="url(#u12_bezel)" stroke="#1E2430" stroke-width="1.45"/>
+  <circle cx="16.5" cy="16.4" r="8.1" fill="url(#u12_dial)" stroke="#1E2430" stroke-width="1.2"/>
+  <path d="M 9.8 15.0 A 7.0 7.0 0 0 1 19.4 10.2" fill="none" stroke="#C6BFB0" stroke-width="0.95" stroke-linecap="round" opacity="0.65"/>
+  <g stroke="#1E2430" stroke-width="1.35" stroke-linecap="round">
+    <line x1="16.5" y1="9.5" x2="16.5" y2="10.7"/>
+    <line x1="23.4" y1="16.4" x2="22.2" y2="16.4"/>
+    <line x1="16.5" y1="23.3" x2="16.5" y2="22.1"/>
+    <line x1="9.6" y1="16.4" x2="10.8" y2="16.4"/>
+  </g>
+  <line x1="16.5" y1="16.4" x2="16.5" y2="11.8" stroke="#1E2430" stroke-width="1.75" stroke-linecap="round"/>
+  <line x1="16.5" y1="16.4" x2="20.0" y2="18.4" stroke="#1E2430" stroke-width="2.0" stroke-linecap="round"/>
+  <circle cx="16.5" cy="16.4" r="1.45" fill="url(#u12_pin)" stroke="#1E2430" stroke-width="0.95"/>
+  <circle cx="16.0" cy="15.9" r="0.38" fill="#FFFFFF" opacity="0.88"/>
+  <path d="M 6.81 23.98 A 12.3 12.3 0 1 0 8.27 7.26 L 7.07 5.92 L 5.32 11.47 L 11.01 10.31 L 10.28 9.49 A 9.3 9.3 0 1 1 9.17 22.13 Z" fill="url(#u12_arrow)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <path d="M 12.4 6.2 A 11.0 11.0 0 0 1 27.0 13.0" fill="none" stroke="#E0F2FE" stroke-width="1.15" stroke-linecap="round" opacity="0.86"/>
+</svg>

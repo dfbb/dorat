@@ -1,0 +1,1655 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use dorat_client::{
+    ActiveModal, ClientAction, ClientRuntime, ContentAction, ContextMenuAction, ContextMenuState,
+    Endpoint, HitTarget, IconAtlasKind, LogicalLineCache, ModalAction, PlatformChrome,
+    PopoverAction, SettingsCategory, SettingsFieldId, SettingsFields, TextFieldKeyResult,
+    TextFieldState, ThemeTargetMode, WindowSessionView, build_search_url, match_at,
+};
+use dorat_core::config::{Config, ConfigPatch, UrlClickMode, effective_scrollback_max_bytes};
+use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods};
+use dorat_core::protocol::{
+    ClientControl, ClientKind, PROTOCOL_VERSION, ServerControl, WireFrame, decode_frame,
+    encode_frame,
+};
+use dorat_core::security::normalize_remote_host;
+use dorat_core::workspace::{TabExitState, TabMeta, Workspace};
+use dorat_vt::{
+    KeyAction, KeyInput, Mods, MouseAction, MouseButton, MouseInput, Terminal, TerminalConfig,
+    vt_build_id,
+};
+use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::tungstenite::protocol::Message;
+
+fn make_tab(id: &str, ws_id: &str, title: &str) -> TabMeta {
+    TabMeta {
+        id: id.to_string(),
+        workspace_id: ws_id.to_string(),
+        title: title.to_string(),
+        custom_title: None,
+        cwd: None,
+        exit_state: TabExitState::Running,
+        attention: false,
+        cols: 80,
+        rows: 25,
+    }
+}
+
+fn make_workspace(id: &str, name: Option<&str>, tabs: &[&str]) -> Workspace {
+    Workspace {
+        id: id.to_string(),
+        name: name.map(str::to_string),
+        color: "#89b4fa".to_string(),
+        icon: "terminal".to_string(),
+        tab_ids: tabs.iter().map(|s| (*s).to_string()).collect(),
+        last_active_tab_id: tabs.first().map(|s| (*s).to_string()),
+    }
+}
+
+struct MockWsHarness {
+    runtime: ClientRuntime,
+    received_controls: Arc<std::sync::Mutex<Vec<ClientControl>>>,
+    received_pty_inputs: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    wakes: Arc<AtomicUsize>,
+    config_path: std::path::PathBuf,
+    tmp_dir: std::path::PathBuf,
+    server_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockWsHarness {
+    fn spawn(
+        tag: &str,
+        initial_config: Config,
+        workspaces: Vec<Workspace>,
+        tabs: Vec<TabMeta>,
+        initial_screen: &'static [u8],
+    ) -> Self {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "dorat-v2-client-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let config_path = tmp_dir.join("config.toml");
+        std::fs::write(&config_path, "# user header comment\nfont_size = 13\n").unwrap();
+
+        let server_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = server_rt.block_on(async {
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()
+        });
+        let addr = listener.local_addr().unwrap();
+
+        let received_controls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received_pty_inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ctrl_clone = Arc::clone(&received_controls);
+        let pty_clone = Arc::clone(&received_pty_inputs);
+
+        let first_tab_id = tabs.first().map(|t| t.id.clone());
+        let server_instance_id = format!("inst-{tag}");
+        let server_thread = std::thread::spawn(move || {
+            server_rt.block_on(async move {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
+                    return;
+                };
+                let (mut sink, mut stream) = ws.split();
+                let _hello = stream.next().await;
+
+                let welcome = WireFrame::server_control(&ServerControl::Welcome {
+                    protocol_version: PROTOCOL_VERSION,
+                    vt_build_id: vt_build_id().to_string(),
+                    server_version: "0.2.0".to_string(),
+                    server_pid: 4242,
+                    server_instance_id,
+                    resize_pull_scrollback: true,
+                    scrollback_max_bytes: 8 * 1024 * 1024,
+                    continuation_max_bytes: 65536,
+                    is_local: true,
+                    conpty_fallback: false,
+                    client_id: 1,
+                    search_url_template: None,
+                })
+                .unwrap();
+                let _ = sink.send(Message::Binary(encode_frame(&welcome))).await;
+
+                let snap = WireFrame::server_control(&ServerControl::StateSnapshot {
+                    workspaces,
+                    tabs,
+                    tab_sizes: BTreeMap::new(),
+                    active_workspace_id: None,
+                })
+                .unwrap();
+                let _ = sink.send(Message::Binary(encode_frame(&snap))).await;
+
+                if let Some(tid) = first_tab_id {
+                    let sync = WireFrame::FormatterSync {
+                        tab_id: tid,
+                        sync_id: 1,
+                        seq: 1,
+                        cols: 80,
+                        rows: 25,
+                        data: Bytes::from_static(initial_screen),
+                    };
+                    let _ = sink.send(Message::Binary(encode_frame(&sync))).await;
+                }
+
+                while let Some(Ok(msg)) = stream.next().await {
+                    match msg {
+                        Message::Binary(bin) => {
+                            if let Ok(frame) = decode_frame(&bin) {
+                                match frame {
+                                    WireFrame::PtyInput { data, .. } => {
+                                        pty_clone.lock().unwrap().push(data.to_vec());
+                                    }
+                                    WireFrame::ControlJson(_) => {
+                                        if let Ok(Some(ctrl)) = frame.parse_client_control() {
+                                            let stop = matches!(ctrl, ClientControl::ShutdownServer);
+                                            ctrl_clone.lock().unwrap().push(ctrl);
+                                            if stop {
+                                                let _ = sink.send(Message::Close(None)).await;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                }
+            });
+        });
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        let url = normalize_remote_host(&format!("127.0.0.1:{}", addr.port()), false).unwrap();
+        // Use ClientKind::LocalDesktop over WS mock endpoint for deterministic cross-platform testing.
+        let runtime = ClientRuntime::spawn(
+            Endpoint::Remote {
+                url,
+                password: "test-password-1234".to_string(),
+            },
+            ClientKind::LocalDesktop,
+            config_path.clone(),
+            initial_config,
+            Arc::new(move || {
+                wakes_clone.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .expect("spawn runtime");
+
+        // Wait until connected, initial state received, and initial screen (if any) rendered.
+        for _ in 0..100 {
+            if runtime.is_connected() && runtime.active_workspace_id().is_some() {
+                if initial_screen.is_empty() {
+                    break;
+                }
+                if let Some(prep) = runtime.prepare_scene(
+                    PlatformChrome::MacOs,
+                    1024.0,
+                    720.0,
+                    2.0,
+                    8.0,
+                    16.0,
+                    None,
+                    0,
+                    None,
+                    true,
+                ) && !prep.scene.glyphs.is_empty()
+                {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        Self {
+            runtime,
+            received_controls,
+            received_pty_inputs,
+            wakes,
+            config_path,
+            tmp_dir,
+            server_thread: Some(server_thread),
+        }
+    }
+
+    fn wait_for_control(&self, pred: impl Fn(&ClientControl) -> bool) -> bool {
+        for _ in 0..80 {
+            if self.received_controls.lock().unwrap().iter().any(&pred) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        false
+    }
+}
+
+impl Drop for MockWsHarness {
+    fn drop(&mut self) {
+        self.runtime.close();
+        if let Some(h) = self.server_thread.take() {
+            let _ = h.join();
+        }
+        let _ = std::fs::remove_dir_all(&self.tmp_dir);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// (a) TextFieldState UTF-8 / selection / paste / password-mask / IME + ZERO PTY leak
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_text_field_utf8_selection_masking_ime_and_zero_pty_leak() {
+    // 1. Pure TextFieldState UTF-8 boundary, Shift selection, Cmd/Ctrl+A/C/V/X, scroll, mask, IME.
+    let mut tf = TextFieldState::new("你好🦀ab");
+    assert_eq!(tf.char_len(), 5);
+    assert_eq!(tf.cursor, 5);
+
+    tf.move_left(true);
+    tf.move_left(true);
+    assert_eq!(tf.selected_text().as_deref(), Some("ab"));
+    assert_eq!(tf.copy().as_deref(), Some("ab"));
+    assert_eq!(tf.cut().as_deref(), Some("ab"));
+    assert_eq!(tf.text, "你好🦀");
+
+    // Preedit -> cancel MUST leave committed text untouched.
+    tf.set_preedit("ni");
+    assert!(tf.has_preedit());
+    assert_eq!(tf.text, "你好🦀");
+    assert!(tf.clear_preedit());
+    assert!(!tf.has_preedit());
+    assert_eq!(tf.text, "你好🦀");
+
+    // Preedit -> commit replaces preedit and inserts at cursor.
+    tf.set_preedit("shi");
+    tf.commit_text("世界");
+    assert!(!tf.has_preedit());
+    assert_eq!(tf.text, "你好🦀世界");
+
+    // Horizontal scrolling when text exceeds narrow visible width.
+    tf.ensure_cursor_visible(24.0, 7.0);
+    assert!(tf.scroll_x > 0.0, "expected horizontal scroll offset > 0");
+
+    // Password masking + reveal toggle + paste into masked field + copy blocked while masked.
+    let mut pw = TextFieldState::new("secret123456").with_password(true);
+    assert!(pw.is_masked());
+    assert_eq!(pw.display_text(), "\u{2022}".repeat(12));
+    pw.select_all();
+    assert_eq!(pw.copy(), None, "copy must be blocked when password is masked");
+    assert_eq!(pw.cut(), None, "cut must be blocked when password is masked");
+    assert!(pw.paste("new-secret-9999\n"));
+    assert_eq!(pw.text, "new-secret-9999");
+    pw.toggle_reveal();
+    assert!(!pw.is_masked());
+    assert_eq!(pw.display_text(), "new-secret-9999");
+    pw.select_all();
+    assert_eq!(pw.copy().as_deref(), Some("new-secret-9999"));
+
+    // Cmd+A via handle_key on macOS.
+    let res = pw.handle_key(KeyMods::SUPER, KeyCode::Char('a'), true);
+    assert_eq!(res, TextFieldKeyResult::Handled);
+    assert_eq!(pw.selection_range(), Some((0, 15)));
+
+    // 2. Runtime integration: SettingsModal (remote.password) & InlineTabRename NEVER leak to PTY.
+    let h = MockWsHarness::spawn(
+        "tf-no-leak",
+        Config::default(),
+        vec![make_workspace("ws-1", Some("Main"), &["tab-1"])],
+        vec![make_tab("tab-1", "ws-1", "Shell")],
+        b"PROMPT> ",
+    );
+
+    // Focus Settings -> Remote -> RemotePassword (masked password field!) and verify
+    // preedit -> cancel, preedit -> commit, paste, and send_key/send_paste NEVER leak to PTY!
+    h.runtime.open_settings();
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::FocusSettingsField(SettingsFieldId::RemotePassword)),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    assert!(h.runtime.is_capturing_text_input());
+
+    // Preedit -> cancel
+    assert!(h.runtime.handle_text_preedit("mi"));
+    assert!(h.runtime.clear_text_preedit());
+    // Preedit -> commit
+    assert!(h.runtime.handle_text_preedit("ma"));
+    assert!(h.runtime.handle_text_commit("pass-"));
+    // Paste secret into masked remote.password field
+    assert!(h.runtime.handle_paste_text("super-secret-9999"));
+    // Copy while masked MUST return None (never expose secret)
+    assert!(h.runtime.handle_key_event(KeyMods::SUPER, KeyCode::Char('a'), true));
+    assert_eq!(h.runtime.handle_copy_request(), None);
+    // Even accidental send_key / send_paste calls while modal is open MUST NOT leak to PTY!
+    h.runtime.send_key(KeyInput {
+        action: KeyAction::Press,
+        key: 20,
+        mods: Mods::default(),
+        consumed_mods: Mods::default(),
+        composing: false,
+        utf8: "a".to_string(),
+        unshifted_codepoint: 'a' as u32,
+    });
+    h.runtime.send_paste("LEAKED-SECRET");
+
+    // Save Settings -> writes remote.password atomically via update_config_in_place_batch.
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SaveSettings),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let saved_toml = std::fs::read_to_string(&h.config_path).unwrap();
+    assert!(saved_toml.contains("# user header comment"));
+    assert!(saved_toml.contains("pass-super-secret-9999"));
+    assert_eq!(
+        h.runtime.current_config().remote.password,
+        "pass-super-secret-9999"
+    );
+
+    // Close Settings and test InlineTabRename preedit->cancel, preedit->commit, Enter -> RenameTab.
+    assert!(h.runtime.handle_key_event(KeyMods::NONE, KeyCode::Escape, true));
+    assert!(!h.runtime.has_open_modal());
+
+    h.runtime.begin_inline_tab_rename("tab-1");
+    assert!(h.runtime.is_capturing_text_input());
+    // Preedit -> cancel
+    assert!(h.runtime.handle_text_preedit("draft"));
+    assert!(h.runtime.clear_text_preedit());
+    // Preedit -> commit (replaces select-all initial title "Shell")
+    assert!(h.runtime.handle_text_preedit("bu"));
+    assert!(h.runtime.handle_text_commit("Build"));
+    assert!(h.runtime.handle_key_event(KeyMods::NONE, KeyCode::Enter, true));
+
+    assert!(
+        h.wait_for_control(|c| matches!(
+            c,
+            ClientControl::RenameTab {
+                tab_id,
+                custom_title: Some(t),
+            } if tab_id == "tab-1" && t == "Build"
+        )),
+        "InlineTabRename Enter must emit ClientControl::RenameTab"
+    );
+
+    // Sleep briefly to guarantee zero PtyInput leaked across the entire modal & inline rename session.
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        h.received_pty_inputs.lock().unwrap().is_empty(),
+        "modal & inline rename input MUST NEVER leak bytes to PTY, got: {:?}",
+        h.received_pty_inputs.lock().unwrap()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// (b) 6pt 296x221pt modal clamping, sidebar collapse, modal scroll, & InlineTabRename ime_cursor_rect
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_modals_clamp_6pt_window_scroll_routing_and_inline_tab_rename_ime_rect() {
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Dev"), &["t1"])],
+            tabs: vec![make_tab("t1", "ws1", "Shell")],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: None,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. SettingsModal at tiny 6pt minimum window (296 x 221 pt)
+    view.open_settings();
+    if let ActiveModal::Settings { category, .. } = &mut view.active_modal {
+        *category = SettingsCategory::Keybindings; // tall scrollable list of 24 actions
+    }
+    let scene_tiny = view
+        .build_scene(PlatformChrome::MacOs, 296.0, 221.0, 3.6, 7.0, Some("背景不应显示"))
+        .unwrap();
+    let modal_tiny = scene_tiny.chrome.modal.as_ref().expect("settings modal");
+    assert!(modal_tiny.modal_rect.w <= 296.0 - 24.0 + 0.01);
+    assert!(modal_tiny.modal_rect.h <= 221.0 - 24.0 + 0.01);
+    assert!(modal_tiny.modal_rect.x >= 0.0 && modal_tiny.modal_rect.right() <= 296.0);
+    assert!(modal_tiny.modal_rect.y >= 0.0 && modal_tiny.modal_rect.bottom() <= 221.0);
+    assert!(
+        modal_tiny.sidebar_rect.is_none(),
+        "Settings sidebar must collapse to top tabs below 560pt"
+    );
+
+    // ScrollPanel emits an OverlayLayer with explicit clip_rect strictly inside modal_rect.
+    let scroll_layer = scene_tiny
+        .overlay_layers
+        .iter()
+        .find(|l| l.clip_rect.is_some())
+        .expect("scrollable modal must emit scissored OverlayLayer");
+    let clip = scroll_layer.clip_rect.unwrap();
+    assert!(clip.w > 0.0 && clip.h > 0.0);
+    assert!(clip.x >= modal_tiny.modal_rect.x && clip.right() <= modal_tiny.modal_rect.right() + 0.01);
+    assert!(clip.y >= modal_tiny.modal_rect.y && clip.bottom() <= modal_tiny.modal_rect.bottom() + 0.01);
+
+    // Wheel scroll inside Settings modal updates scroll_y cleanly!
+    let cx = modal_tiny.modal_rect.x + modal_tiny.modal_rect.w * 0.5;
+    let cy = modal_tiny.modal_rect.y + modal_tiny.modal_rect.h * 0.5;
+    assert!(view.handle_modal_scroll(cx, cy, 48.0));
+    let scene_scrolled = view
+        .build_scene(PlatformChrome::MacOs, 296.0, 221.0, 3.6, 7.0, None)
+        .unwrap();
+    assert!(
+        scene_scrolled.chrome.modal.as_ref().unwrap().scroll_y > 0.0,
+        "handle_modal_scroll must advance scroll_y"
+    );
+
+    // 2. SettingsModal at wide window (900 x 640 pt) displays sidebar with UI icons
+    let scene_wide = view
+        .build_scene(PlatformChrome::MacOs, 900.0, 640.0, 8.0, 16.0, None)
+        .unwrap();
+    assert!(scene_wide.chrome.modal.as_ref().unwrap().sidebar_rect.is_some());
+    let ui_sidebar_icons = scene_wide
+        .overlay_layers
+        .iter()
+        .flat_map(|l| l.icons.iter())
+        .filter(|i| i.atlas == IconAtlasKind::Ui)
+        .count();
+    assert!(ui_sidebar_icons >= 6, "Settings sidebar must use IconAtlasKind::Ui icons");
+
+    // 3. ThemeBrowserModal strictly clamps inside 296 x 221 pt, scrolls cleanly, AND still
+    //    exposes all 3 target mode buttons (Single / Light / Dark) on a second compact row!
+    view.open_theme_browser();
+    let theme_scene = view
+        .build_scene(PlatformChrome::MacOs, 296.0, 221.0, 3.6, 7.0, None)
+        .unwrap();
+    let theme_modal = theme_scene.chrome.modal.as_ref().expect("theme browser modal");
+    assert!(theme_modal.modal_rect.w <= 296.0 - 24.0 + 0.01);
+    assert!(theme_modal.modal_rect.h <= 221.0 - 24.0 + 0.01);
+    assert!(theme_modal.modal_rect.right() <= 296.0 && theme_modal.modal_rect.bottom() <= 221.0);
+    assert!(theme_scene.overlay_layers.iter().any(|l| l.clip_rect.is_some()));
+    for expected_mode in [
+        ThemeTargetMode::Single,
+        ThemeTargetMode::LightOnly,
+        ThemeTargetMode::DarkOnly,
+    ] {
+        let btn = theme_modal
+            .static_buttons
+            .iter()
+            .find(|b| b.target == ModalAction::ThemeBrowserSetTargetMode(expected_mode))
+            .unwrap_or_else(|| {
+                panic!("compact ThemeBrowser must include target mode button {expected_mode:?}")
+            });
+        assert!(btn.rect.w > 0.0 && btn.rect.h > 0.0);
+        assert!(
+            btn.rect.x >= theme_modal.modal_rect.x
+                && btn.rect.right() <= theme_modal.modal_rect.right() + 0.01
+                && btn.rect.y >= theme_modal.modal_rect.y
+                && btn.rect.bottom() <= theme_modal.modal_rect.bottom() + 0.01,
+            "target mode button {expected_mode:?} must fit inside compact modal_rect"
+        );
+    }
+
+    // 4. Topbar InlineTabRename emits valid ime_cursor_rect inside topbar pill (`y < 36pt`)
+    view.active_modal = ActiveModal::None;
+    assert!(view.begin_inline_tab_rename("t1"));
+    let rename_scene = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, Some("ignored-term-preedit"))
+        .unwrap();
+    let ime_rect = rename_scene
+        .ime_cursor_rect
+        .expect("InlineTabRename must populate SceneFrame.ime_cursor_rect");
+    let tab_rect = rename_scene.chrome.tabs[0].rect;
+    assert!(ime_rect.y < 36.0, "InlineTabRename ime_cursor_rect must be in topbar (< 36pt), got {ime_rect:?}");
+    assert!(ime_rect.x >= tab_rect.x && ime_rect.x <= tab_rect.right());
+    assert!(ime_rect.y >= tab_rect.y && ime_rect.bottom() <= tab_rect.bottom());
+}
+
+// ---------------------------------------------------------------------------
+// (c) FontBrowser click-preview emits SetFontPreview WITHOUT ResizeTab, Cancel restores, Confirm saves
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_font_browser_click_preview_no_resize_cancel_restores_and_confirm_saves() {
+    let initial_cfg = Config {
+        font_family: "Menlo".to_string(),
+        ..Config::default()
+    };
+    let h = MockWsHarness::spawn(
+        "font-browser",
+        initial_cfg,
+        vec![make_workspace("ws1", Some("Work"), &["t1"])],
+        vec![make_tab("t1", "ws1", "Shell")],
+        b"READY",
+    );
+
+    // Clear initial control messages from startup.
+    let _ = h.runtime.poll_actions();
+    h.received_controls.lock().unwrap().clear();
+
+    // Open Settings -> FontBrowser -> emits RequestFontList.
+    h.runtime.open_settings();
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::OpenFontBrowser),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let open_actions = h.runtime.poll_actions();
+    assert!(open_actions.contains(&ClientAction::RequestFontList));
+
+    h.runtime.set_available_fonts(vec![
+        "Menlo".to_string(),
+        "JetBrains Mono".to_string(),
+        "Fira Code".to_string(),
+    ]);
+
+    // Click-only preview: emits SetFontPreview(Some("JetBrains Mono")) with ZERO ResizeTab!
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::FontBrowserSelectPreview("JetBrains Mono".to_string())),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let preview_actions = h.runtime.poll_actions();
+    assert!(preview_actions.contains(&ClientAction::SetFontPreview(Some(
+        "JetBrains Mono".to_string()
+    ))));
+    assert!(
+        !preview_actions
+            .iter()
+            .any(|a| matches!(a, ClientAction::ConfigChanged(_))),
+        "preview must not commit ConfigChanged yet"
+    );
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(
+        !h.received_controls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, ClientControl::ResizeTab { .. })),
+        "FontBrowser click preview MUST NOT send ResizeTab"
+    );
+
+    // Cancel emits SetFontPreview(None) and preserves original font.
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::FontBrowserCancel),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let cancel_actions = h.runtime.poll_actions();
+    assert!(cancel_actions.contains(&ClientAction::SetFontPreview(None)));
+    assert_eq!(h.runtime.current_config().font_family, "Menlo");
+
+    // Re-open, select "Fira Code", Confirm -> writes config.toml & emits ConfigChanged!
+    h.runtime.open_settings();
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::OpenFontBrowser),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let _ = h.runtime.poll_actions();
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::FontBrowserSelectPreview("Fira Code".to_string())),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::FontBrowserConfirm),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let confirm_actions = h.runtime.poll_actions();
+    assert!(confirm_actions.contains(&ClientAction::SetFontPreview(None)));
+    assert!(confirm_actions.iter().any(|a| matches!(
+        a,
+        ClientAction::ConfigChanged(cfg) if cfg.font_family == "Fira Code"
+    )));
+    let disk_toml = std::fs::read_to_string(&h.config_path).unwrap();
+    assert!(disk_toml.contains("Fira Code"));
+
+    // ThemeBrowser live preview + LightOnly target + Cancel restores + Confirm commits.
+    h.runtime.open_settings();
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::OpenThemeBrowser),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::ThemeBrowserSetTargetMode(ThemeTargetMode::DarkOnly)),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::ThemeBrowserSelectPreview("Dracula".to_string())),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::ThemeBrowserConfirm),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    assert!(h.runtime.current_config().theme.contains("dark:Dracula"));
+}
+
+// ---------------------------------------------------------------------------
+// (d) Workspace delete guard: non-empty -> Notice, empty -> ConfirmDeleteWorkspace (Cancel vs Confirm)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_workspace_delete_guard_confirm_modal_and_empty_workspace_behavior() {
+    let h = MockWsHarness::spawn(
+        "ws-delete-guard",
+        Config::default(),
+        vec![
+            make_workspace("ws-busy", Some("Busy"), &["t1"]),
+            make_workspace("ws-empty", Some("Empty"), &[]),
+        ],
+        vec![make_tab("t1", "ws-busy", "Shell")],
+        b"OK",
+    );
+    h.received_controls.lock().unwrap().clear();
+
+    // 1. Delete on non-empty workspace -> opens Notice modal, sends NO DeleteWorkspace!
+    h.runtime.handle_hit_target(
+        HitTarget::PopoverItem(PopoverAction::DeleteWorkspaceRequest("ws-busy".to_string())),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let scene_notice = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap()
+        .scene;
+    let notice = scene_notice.chrome.modal.as_ref().expect("Notice modal");
+    assert_eq!(notice.title, "Cannot Delete Workspace");
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(!h
+        .received_controls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| matches!(c, ClientControl::DeleteWorkspace { .. })));
+
+    // Dismiss notice
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::DismissNotice),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+
+    // 2. Delete on empty workspace -> opens ConfirmDeleteWorkspace modal; Cancel sends NO DeleteWorkspace!
+    h.runtime.handle_hit_target(
+        HitTarget::PopoverItem(PopoverAction::DeleteWorkspaceRequest("ws-empty".to_string())),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let scene_confirm = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap()
+        .scene;
+    let confirm = scene_confirm
+        .chrome
+        .modal
+        .as_ref()
+        .expect("ConfirmDeleteWorkspace modal");
+    assert_eq!(confirm.title, "Delete Workspace");
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::DeleteWorkspaceCancel),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(
+        !h.received_controls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, ClientControl::DeleteWorkspace { .. })),
+        "Cancel must preserve empty workspace"
+    );
+
+    // 3. Confirm sends ClientControl::DeleteWorkspace!
+    h.runtime.handle_hit_target(
+        HitTarget::PopoverItem(PopoverAction::DeleteWorkspaceRequest("ws-empty".to_string())),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::DeleteWorkspaceConfirm("ws-empty".to_string())),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    assert!(
+        h.wait_for_control(|c| matches!(
+            c,
+            ClientControl::DeleteWorkspace { workspace_id } if workspace_id == "ws-empty"
+        )),
+        "Confirm must emit ClientControl::DeleteWorkspace"
+    );
+
+    // 4. Empty workspaces snapshot must NEVER emit ClientAction::CloseWindow, and
+    //    workspace_not_empty server error opens Notice modal.
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    let _ = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws-a", None, &[])],
+                tabs: vec![],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let empty_eff = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![],
+                tabs: vec![],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(
+        !empty_eff.actions.contains(&ClientAction::CloseWindow),
+        "empty workspaces snapshot must never close window"
+    );
+
+    let _ = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::Error {
+                code: "workspace_not_empty".to_string(),
+                message: "Close all tabs first".to_string(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(view.active_modal, ActiveModal::Notice { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// (e) First StateSnapshot honors active_workspace_id without waking wrong tab; later snapshots keep local focus
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_first_state_snapshot_honors_active_workspace_id_and_scrollback_sync() {
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+
+    // First StateSnapshot persists active_workspace_id = "ws2".
+    let first_eff = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![
+                    make_workspace("ws1", Some("First"), &["tab1"]),
+                    make_workspace("ws2", Some("Second"), &["tab2"]),
+                ],
+                tabs: vec![
+                    make_tab("tab1", "ws1", "One"),
+                    make_tab("tab2", "ws2", "Two"),
+                ],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws2".to_string()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+    assert_eq!(view.viewed_workspace_id.as_deref(), Some("ws2"));
+    assert_eq!(view.viewed_tab_id.as_deref(), Some("tab2"));
+    assert!(first_eff.outbound.iter().any(|f| matches!(
+        f.parse_client_control().ok().flatten(),
+        Some(ClientControl::AttachTab { ref tab_id, .. }) if tab_id == "tab2"
+    )));
+    assert!(
+        !first_eff.outbound.iter().any(|f| matches!(
+            f.parse_client_control().ok().flatten(),
+            Some(ClientControl::AttachTab { ref tab_id, .. }) if tab_id == "tab1"
+        )),
+        "first snapshot must NOT wake/attach tab1 from non-active workspace ws1"
+    );
+
+    // Deliver FormatterSync for "tab2" so the attached tab has a live replica (normal steady state).
+    let sync_eff = view
+        .handle_server_frame(WireFrame::FormatterSync {
+            tab_id: "tab2".to_string(),
+            sync_id: 1,
+            seq: 1,
+            cols: 80,
+            rows: 25,
+            data: Bytes::from_static(b"TAB2\r\n"),
+        })
+        .unwrap();
+    assert!(sync_eff.outbound.is_empty());
+
+    // Subsequent snapshot with active_workspace_id = "ws1" MUST preserve local window's focus on "ws2"!
+    let second_eff = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![
+                    make_workspace("ws1", Some("First"), &["tab1"]),
+                    make_workspace("ws2", Some("Second"), &["tab2"]),
+                ],
+                tabs: vec![
+                    make_tab("tab1", "ws1", "One"),
+                    make_tab("tab2", "ws2", "Two"),
+                ],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws1".to_string()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(view.viewed_workspace_id.as_deref(), Some("ws2"));
+    assert_eq!(view.viewed_tab_id.as_deref(), Some("tab2"));
+    assert!(second_eff.outbound.is_empty());
+
+    // reload_local_config synchronizes scrollback_max_bytes via effective_scrollback_max_bytes!
+    let mut big_cfg = Config {
+        scrollback_max_bytes: 2 * 1024 * 1024,
+        ..Config::default()
+    };
+    big_cfg.history.screen_max_lines = 20_000; // 20 MiB > 2 MiB
+    assert!(view.reload_local_config(big_cfg.clone()));
+    assert_eq!(
+        view.scrollback_max_bytes,
+        effective_scrollback_max_bytes(&big_cfg)
+    );
+    assert_eq!(view.scrollback_max_bytes, 20_000 * 1024);
+}
+
+// ---------------------------------------------------------------------------
+// (f) ContextMenu Search RFC 3986 encoding + scheme allowlist + right-click trigger
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_context_menu_search_rfc3986_and_scheme_allowlist() {
+    // 1. RFC 3986 encoding, whitespace/newline collapsing, 2048B truncation, scheme validation.
+    let url = build_search_url(
+        "https://www.google.com/search?q={query}",
+        "  rust\n\tasync & tokio=1  中文  ",
+    )
+    .expect("valid search URL");
+    assert_eq!(
+        url,
+        "https://www.google.com/search?q=rust%20async%20%26%20tokio%3D1%20%E4%B8%AD%E6%96%87"
+    );
+
+    // Rejects non-http(s) templates and malformed templates.
+    assert!(build_search_url("javascript:alert('{query}')", "hello").is_none());
+    assert!(build_search_url("file:///etc/passwd?q={query}", "hello").is_none());
+    assert!(build_search_url("https://example.com/search", "hello").is_none());
+    assert!(build_search_url("https://example.com/search?q={query}", "   \n\t ").is_none());
+
+    // Safe UTF-8 truncation at <= 2048 bytes.
+    let long_cjk = "汉".repeat(1200); // 3600 UTF-8 bytes
+    let long_url = build_search_url("https://example.com/?q={query}", &long_cjk).unwrap();
+    assert!(long_url.starts_with("https://example.com/?q="));
+    assert!(long_url.len() < 2048 * 3 + 64);
+
+    // 2. Right-click on selected text opens context menu -> Search emits OpenExternalUrl.
+    let h = MockWsHarness::spawn(
+        "ctx-menu",
+        Config::default(),
+        vec![make_workspace("ws1", Some("Work"), &["t1"])],
+        vec![make_tab("t1", "ws1", "Shell")],
+        b"dorat v2 search",
+    );
+    // Drag select "dorat v2" (cols 0..7 on row 0) via send_mouse.
+    let press = MouseInput {
+        action: MouseAction::Press,
+        button: Some(MouseButton::Left),
+        mods: Mods::default(),
+        x_px: 2.0,
+        y_px: 4.0,
+        screen_w_px: 640,
+        screen_h_px: 400,
+        cell_w_px: 8,
+        cell_h_px: 16,
+        any_button_pressed: true,
+    };
+    let drag = MouseInput {
+        action: MouseAction::Motion,
+        button: None,
+        x_px: 60.0,
+        ..press
+    };
+    let release = MouseInput {
+        action: MouseAction::Release,
+        button: Some(MouseButton::Left),
+        x_px: 60.0,
+        any_button_pressed: false,
+        ..press
+    };
+    assert!(!h.runtime.send_mouse(press, (640.0, 400.0), (8.0, 16.0)));
+    assert!(!h.runtime.send_mouse(drag, (640.0, 400.0), (8.0, 16.0)));
+    assert!(!h.runtime.send_mouse(release, (640.0, 400.0), (8.0, 16.0)));
+
+    // Right-click opens context menu.
+    let rclick = MouseInput {
+        action: MouseAction::Press,
+        button: Some(MouseButton::Right),
+        x_px: 24.0,
+        y_px: 6.0,
+        any_button_pressed: true,
+        ..press
+    };
+    assert!(!h.runtime.send_mouse(rclick, (640.0, 400.0), (8.0, 16.0)));
+    let scene = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap()
+        .scene;
+    let menu = scene
+        .chrome
+        .context_menu
+        .as_ref()
+        .expect("selection right-click must open ContextMenu");
+    assert_eq!(menu.items.len(), 2);
+
+    // Click Search item -> emits OpenExternalUrl!
+    let _ = h.runtime.poll_actions();
+    h.runtime.handle_hit_target(
+        HitTarget::ContextMenuItem(ContextMenuAction::Search),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    let actions = h.runtime.poll_actions();
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            ClientAction::OpenExternalUrl(u) if u == "https://www.google.com/search?q=dorat%20v2"
+        )),
+        "expected RFC 3986 encoded search URL action, got: {actions:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// (g) content_processor OSC 8, wrapped plain URL, cache, >64-row cap, click modes,
+//     send_mouse action forwarding, & TUI mouse-reporting paired release swallowing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_content_processor_osc8_wrapped_urls_cache_cap_and_tui_paired_release() {
+    // 1. Pure content_processor tests: OSC 8, wrapped plain URL, balanced parens, underline, cache.
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 20,
+            rows: 10,
+            enable_write_pty: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    // Row 0: OSC 8 hyperlink "Docs" + unsafe OSC 8 "Bad"
+    term.vt_write(b"\x1b]8;;https://docs.rs/dorat\x1b\\Docs\x1b]8;;\x1b\\ \x1b]8;;javascript:alert(1)\x1b\\Bad\x1b]8;;\x1b\\\r\n");
+    // Rows 1..=3 (44 chars across 20-col terminal): soft-wrapped plain URL with balanced parens & trailing period!
+    term.vt_write(b"(https://en.wikipedia.org/wiki/Rust_(lang)).\r\n");
+    // Row 4: SGR 4 explicitly underlined URL (15 chars, fits on row 4)
+    term.vt_write(b"\x1b[4mhttps://ex.io/u\x1b[24m");
+
+    let mut cache = LogicalLineCache::new();
+
+    // OSC 8 O(1) resolution
+    let osc8 = match_at(&term, &mut cache, "t1", 1, 1, 0).expect("OSC 8 match");
+    assert_eq!(
+        osc8.action,
+        ContentAction::OpenUrl {
+            url: "https://docs.rs/dorat".to_string(),
+            is_explicit_underline: true,
+        }
+    );
+    let reads_after_osc8 = cache.ffi_reads();
+    // Moving horizontally inside same OSC 8 span performs 0 extra FFI reads!
+    let osc8_2 = match_at(&term, &mut cache, "t1", 1, 3, 0).expect("cached OSC 8 match");
+    assert_eq!(osc8_2, osc8);
+    assert_eq!(cache.ffi_reads(), reads_after_osc8);
+
+    // Unsafe javascript: OSC 8 is strictly rejected.
+    assert!(match_at(&term, &mut cache, "t1", 1, 6, 0).is_none());
+
+    // Multi-row soft-wrapped plain URL: balanced `)` preserved, outer `).` trimmed!
+    let wrapped = match_at(&term, &mut cache, "t1", 1, 4, 1).expect("wrapped plain URL");
+    assert_eq!(
+        wrapped.action,
+        ContentAction::OpenUrl {
+            url: "https://en.wikipedia.org/wiki/Rust_(lang)".to_string(),
+            is_explicit_underline: false,
+        }
+    );
+    assert!(wrapped.segments.len() >= 2, "expected multi-row wrapped segments");
+    let reads_after_wrap = cache.ffi_reads();
+    // Repeated horizontal queries across BOTH rows of the cached logical line perform ZERO FFI reads!
+    assert_eq!(match_at(&term, &mut cache, "t1", 1, 15, 1), Some(wrapped.clone()));
+    assert_eq!(match_at(&term, &mut cache, "t1", 1, 5, 2), Some(wrapped));
+    assert_eq!(
+        cache.ffi_reads(),
+        reads_after_wrap,
+        "LogicalLineCache must avoid FFI on repeated horizontal queries along same logical line"
+    );
+
+    // SGR 4 underlined plain URL on row 4 sets is_explicit_underline == true.
+    let ul = match_at(&term, &mut cache, "t1", 1, 2, 4).expect("underlined URL");
+    assert_eq!(
+        ul.action,
+        ContentAction::OpenUrl {
+            url: "https://ex.io/u".to_string(),
+            is_explicit_underline: true,
+        }
+    );
+
+    // 2. >64-row wrapped logical line MUST be rejected!
+    let mut tall_term = Terminal::new(
+        TerminalConfig {
+            cols: 20,
+            rows: 75,
+            enable_write_pty: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let huge_url = format!("https://example.com/{}", "a".repeat(20 * 66));
+    tall_term.vt_write(huge_url.as_bytes());
+    let mut tall_cache = LogicalLineCache::new();
+    assert!(
+        match_at(&tall_term, &mut tall_cache, "tall", 1, 5, 0).is_none(),
+        "logical line still wrapped past 64-row cap must be rejected"
+    );
+
+    // 3. Click modes (`Smart`, `Direct`, `Modifier`) & stationary modifier refresh on WindowSessionView.
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    view.is_macos = true;
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", None, &["t1"])],
+            tabs: vec![make_tab("t1", "ws1", "Shell")],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: None,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    view.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 1,
+        seq: 1,
+        cols: 80,
+        rows: 25,
+        data: Bytes::from_static(b"https://plain.example.com\r\n\x1b[4mhttps://ul.example.com\x1b[24m"),
+    })
+    .unwrap();
+
+    let mk_mouse = |action, button, mods, x_px, y_px, any_btn| MouseInput {
+        action,
+        button,
+        mods,
+        x_px,
+        y_px,
+        screen_w_px: 640,
+        screen_h_px: 400,
+        cell_w_px: 8,
+        cell_h_px: 16,
+        any_button_pressed: any_btn,
+    };
+
+    // Smart mode: plain URL needs Cmd; underlined URL opens directly.
+    let _ = view.encode_mouse_with_effects(
+        mk_mouse(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 20.0, 4.0, true),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    let rel_plain = view.encode_mouse_with_effects(
+        mk_mouse(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 20.0, 4.0, false),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    assert!(
+        !rel_plain
+            .actions
+            .iter()
+            .any(|a| matches!(a, ClientAction::OpenExternalUrl(_))),
+        "Smart mode must not open plain URL without Cmd/Ctrl"
+    );
+
+    // Pressing Cmd while stationary over plain URL turns on SetCursorHand(true)!
+    let mod_on = view.on_modifiers_changed(KeyMods::SUPER);
+    assert!(mod_on.contains(&ClientAction::SetCursorHand(true)));
+    let mod_off = view.on_modifiers_changed(KeyMods::NONE);
+    assert!(mod_off.contains(&ClientAction::SetCursorHand(false)));
+
+    // Underlined URL on row 1 (y = 20.0) opens directly in Smart mode!
+    let _ = view.encode_mouse_with_effects(
+        mk_mouse(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 20.0, 20.0, true),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    let rel_ul = view.encode_mouse_with_effects(
+        mk_mouse(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 20.0, 20.0, false),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    assert!(rel_ul.actions.contains(&ClientAction::OpenExternalUrl(
+        "https://ul.example.com".to_string()
+    )));
+
+    // Direct mode: plain URL opens directly without modifier.
+    view.local_config.content.url_click_mode = UrlClickMode::Direct;
+    let _ = view.encode_mouse_with_effects(
+        mk_mouse(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 20.0, 4.0, true),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    let rel_direct = view.encode_mouse_with_effects(
+        mk_mouse(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 20.0, 4.0, false),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    assert!(rel_direct.actions.contains(&ClientAction::OpenExternalUrl(
+        "https://plain.example.com".to_string()
+    )));
+
+    // Modifier mode: even underlined URL requires Cmd/Ctrl.
+    view.local_config.content.url_click_mode = UrlClickMode::Modifier;
+    let _ = view.encode_mouse_with_effects(
+        mk_mouse(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 20.0, 20.0, true),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    let rel_mod_no = view.encode_mouse_with_effects(
+        mk_mouse(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 20.0, 20.0, false),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    assert!(!rel_mod_no
+        .actions
+        .iter()
+        .any(|a| matches!(a, ClientAction::OpenExternalUrl(_))));
+
+    // 4. TUI mouse reporting (?1000h + ?1006h) + ClientRuntime::send_mouse action forwarding
+    //    + paired Release suppression EVEN when Cmd/Ctrl is released BEFORE mouse-up!
+    let h = MockWsHarness::spawn(
+        "tui-url-mouse",
+        Config::default(),
+        vec![make_workspace("ws1", Some("TUI"), &["t1"])],
+        vec![make_tab("t1", "ws1", "Claude")],
+        b"\x1b[?1000h\x1b[?1006h\x1b]8;;https://tui.example.com\x1b\\ClickMe\x1b]8;;\x1b\\",
+    );
+    let _ = h.runtime.poll_actions();
+    h.received_pty_inputs.lock().unwrap().clear();
+
+    // Plain click over OSC 8 URL under TUI mouse reporting MUST pass through to TUI!
+    assert!(h.runtime.send_mouse(
+        mk_mouse(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 12.0, 4.0, true),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    ));
+    assert!(h.runtime.send_mouse(
+        mk_mouse(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 12.0, 4.0, false),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    ));
+    let plain_actions = h.runtime.poll_actions();
+    assert!(!plain_actions
+        .iter()
+        .any(|a| matches!(a, ClientAction::OpenExternalUrl(_))));
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(h.received_pty_inputs.lock().unwrap().len(), 2);
+    h.received_pty_inputs.lock().unwrap().clear();
+
+    // Primary modifier (Cmd on macOS, Ctrl on non-macOS) hover + Press -> Release with modifier ALREADY released!
+    let primary_mod = if cfg!(target_os = "macos") {
+        Mods(Mods::SUPER)
+    } else {
+        Mods(Mods::CTRL)
+    };
+    h.wakes.store(0, Ordering::SeqCst);
+    assert!(!h.runtime.send_mouse(
+        mk_mouse(MouseAction::Motion, None, primary_mod, 12.0, 4.0, false),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    ));
+    let hover_actions = h.runtime.poll_actions();
+    assert!(
+        hover_actions.contains(&ClientAction::SetCursorHand(true)),
+        "send_mouse must forward SetCursorHand(true), got: {hover_actions:?}"
+    );
+    assert!(h.wakes.load(Ordering::SeqCst) > 0, "send_mouse must wake GUI");
+
+    // Cmd/Ctrl + Left Press is SWALLOWED (returns false, no PtyInput).
+    assert!(!h.runtime.send_mouse(
+        mk_mouse(MouseAction::Press, Some(MouseButton::Left), primary_mod, 12.0, 4.0, true),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    ));
+    // Now user releases Cmd/Ctrl BEFORE releasing left mouse button (Mods::default())!
+    assert!(!h.runtime.send_mouse(
+        mk_mouse(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 12.0, 4.0, false),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    ));
+    let click_actions = h.runtime.poll_actions();
+    assert!(
+        click_actions.contains(&ClientAction::OpenExternalUrl(
+            "https://tui.example.com".to_string()
+        )),
+        "send_mouse must forward OpenExternalUrl, got: {click_actions:?}"
+    );
+    assert!(
+        click_actions.contains(&ClientAction::SetCursorHand(false)),
+        "releasing Cmd/Ctrl before mouse-up under TUI mouse reporting must reset hand cursor, got: {click_actions:?}"
+    );
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(
+        h.received_pty_inputs.lock().unwrap().is_empty(),
+        "paired Release after releasing Cmd/Ctrl MUST still be swallowed and NEVER leak to TUI!"
+    );
+
+    // Re-hover with primary_mod so cursor hand is active, then verify clear_url_hover() (e.g. mouseExited) resets it.
+    assert!(!h.runtime.send_mouse(
+        mk_mouse(MouseAction::Motion, None, primary_mod, 12.0, 4.0, false),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    ));
+    assert!(h
+        .runtime
+        .poll_actions()
+        .contains(&ClientAction::SetCursorHand(true)));
+
+    h.runtime.clear_url_hover();
+    assert!(h
+        .runtime
+        .poll_actions()
+        .contains(&ClientAction::SetCursorHand(false)));
+    // Second clear_url_hover() is an idempotent no-op.
+    h.runtime.clear_url_hover();
+    assert!(!h
+        .runtime
+        .poll_actions()
+        .contains(&ClientAction::SetCursorHand(false)));
+}
+
+// ---------------------------------------------------------------------------
+// Extra: Keybinding recording, conflict replacement, ClearHistoryCache & 0-tab CloseTab no-op
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_keybindings_recording_conflict_clear_history_and_0tab_noop() {
+    let h = MockWsHarness::spawn(
+        "kb-history",
+        Config::default(),
+        vec![make_workspace("ws-empty", Some("Empty"), &[])],
+        vec![],
+        b"",
+    );
+    let _ = h.runtime.poll_actions();
+    h.received_controls.lock().unwrap().clear();
+
+    // 1. CloseTab on 0-tab workspace is a safe no-op!
+    h.runtime.close_active_tab();
+    assert!(h.runtime.handle_key_event(KeyMods::SUPER, KeyCode::Char('w'), true));
+    let actions = h.runtime.poll_actions();
+    assert!(!actions.contains(&ClientAction::CloseWindow));
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(!h
+        .received_controls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| matches!(c, ClientControl::CloseTab { .. })));
+
+    // 2. MinimizeWindow keybinding emits ClientAction::MinimizeWindow!
+    let mac_cfg = Config {
+        keybindings: dorat_core::keybindings::KeybindingsConfig::platform_defaults(true),
+        ..Config::default()
+    };
+    h.runtime.update_local_config(mac_cfg);
+    let _ = h.runtime.poll_actions();
+    assert!(h.runtime.handle_key_event(KeyMods::SUPER, KeyCode::Char('m'), true));
+    assert!(h
+        .runtime
+        .poll_actions()
+        .contains(&ClientAction::MinimizeWindow));
+
+    // 3. Keybinding recording + conflict detection + Replace!
+    h.runtime.open_settings();
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Keybindings)),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::StartRecordKeybinding(KeyActionId::MinimizeWindow)),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    assert!(h.runtime.is_recording_shortcut());
+    // Press Cmd+T (conflicts with NewTab!)
+    assert!(h.runtime.handle_key_event(KeyMods::SUPER, KeyCode::Char('t'), true));
+    assert!(!h.runtime.is_recording_shortcut());
+    // Confirm replace -> NewTab becomes unbound (None), MinimizeWindow becomes Cmd+T!
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::ConfirmConflictReplace),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let updated = h.runtime.current_config();
+    assert_eq!(updated.keybindings.get(KeyActionId::NewTab), None);
+    assert_eq!(
+        updated.keybindings.get(KeyActionId::MinimizeWindow),
+        Some(dorat_core::keybindings::KeyBinding::new(
+            KeyMods::SUPER,
+            KeyCode::Char('t')
+        ))
+    );
+
+    // 4. Settings -> History -> Clear History Cache inline confirm sends ClientControl::ClearHistoryCache!
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::History)),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::RequestClearHistoryCache),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::ConfirmClearHistoryCache),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    assert!(
+        h.wait_for_control(|c| matches!(c, ClientControl::ClearHistoryCache)),
+        "ConfirmClearHistoryCache must emit ClientControl::ClearHistoryCache"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Review Fix Slice 2 regression tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_settings_preserves_sub_mib_scrollback_when_saving_unrelated_field() {
+    let mut cfg = Config {
+        scrollback_max_bytes: 512_000,
+        ..Config::default()
+    };
+    cfg.remote.port = 31577;
+
+    let mut fields = SettingsFields::from_config(&cfg);
+    assert_eq!(fields.scrollback_mb.text, "0");
+    assert_eq!(fields.scrollback_mb_initial, "0");
+
+    // Edit an unrelated field (`remote_port`) without touching `scrollback_mb`.
+    fields.remote_port.set_text("32000");
+    let patches = fields
+        .validate_and_collect_patches(&cfg, false)
+        .expect("validation should succeed");
+    assert_eq!(patches, vec![ConfigPatch::RemotePort(32000)]);
+    assert!(
+        !patches
+            .iter()
+            .any(|p| matches!(p, ConfigPatch::ScrollbackMaxBytes(_))),
+        "untouched scrollback_mb must NOT overwrite sub-MiB scrollback_max_bytes=512_000"
+    );
+
+    // Explicitly editing `scrollback_mb` DOES emit ConfigPatch::ScrollbackMaxBytes.
+    fields.scrollback_mb.set_text("4");
+    let patches2 = fields
+        .validate_and_collect_patches(&cfg, false)
+        .expect("validation should succeed");
+    assert!(patches2.contains(&ConfigPatch::ScrollbackMaxBytes(4 * 1024 * 1024)));
+}
+
+#[test]
+fn test_password_field_masks_ime_preedit() {
+    let mut field = TextFieldState::new("ab").with_password(true);
+    field.cursor = 1;
+    field.set_preedit("秘密x");
+
+    // Masked password field must render IME preedit characters as '•' too!
+    let (masked_disp, start, end) = field.display_with_preedit();
+    assert_eq!(masked_disp, "•••••");
+    assert_eq!((start, end), (1, 4));
+    assert!(!masked_disp.contains('秘') && !masked_disp.contains('x'));
+
+    // When revealed, both text and preedit display plaintext.
+    field.toggle_reveal();
+    let (revealed_disp, rstart, rend) = field.display_with_preedit();
+    assert_eq!(revealed_disp, "a秘密xb");
+    assert_eq!((rstart, rend), (1, 4));
+}
+
+#[test]
+fn test_modal_override_rolls_back_theme_and_font_previews_and_isolates_resize() {
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    let _ = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws1", Some("Main"), &["t1"])],
+                tabs: vec![make_tab("t1", "ws1", "Shell")],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+    // 1. Overriding ThemeBrowser via open_settings() restores original theme.
+    let orig_theme = view.resolved_theme.name.clone();
+    let _ = view.open_theme_browser();
+    let other_theme = view
+        .available_themes
+        .iter()
+        .find(|t| **t != orig_theme)
+        .cloned()
+        .expect("multiple builtin themes");
+    view.preview_theme_spec(&other_theme);
+    assert_eq!(view.resolved_theme.name, other_theme);
+
+    let _ = view.open_settings();
+    assert!(matches!(view.active_modal, ActiveModal::Settings { .. }));
+    assert_eq!(
+        view.resolved_theme.name, orig_theme,
+        "open_settings must roll back active ThemeBrowser preview"
+    );
+
+    // 2. Overriding FontBrowser via open_quit_stop_server_confirm() emits SetFontPreview(None)
+    //    and clears font_preview; overriding via ServerControl::Error also rolls back!
+    let _ = view.open_font_browser();
+    view.font_preview = Some("Courier New".to_string());
+
+    // During active font preview, on_window_resize emits ZERO frames and on_focus_change emits
+    // ONLY SetFocus (ZERO ResizeTab)!
+    let resize_frames = view.on_window_resize((1200.0, 800.0), (10.0, 20.0));
+    assert!(
+        resize_frames.is_empty(),
+        "on_window_resize must suppress ResizeTab during font preview"
+    );
+    let focus_frames = view.on_focus_change(true, (1200.0, 800.0), (10.0, 20.0));
+    assert!(
+        !focus_frames.iter().any(|f| matches!(
+            f.parse_client_control(),
+            Ok(Some(ClientControl::ResizeTab { .. }))
+        )),
+        "on_focus_change must suppress ResizeTab during font preview"
+    );
+    assert!(
+        focus_frames.iter().any(|f| matches!(
+            f.parse_client_control(),
+            Ok(Some(ClientControl::SetFocus { focused: true, .. }))
+        )),
+        "on_focus_change must still emit SetFocus during font preview"
+    );
+
+    let quit_eff = view.open_quit_stop_server_confirm();
+    assert!(matches!(
+        view.active_modal,
+        ActiveModal::ConfirmQuitStopServer
+    ));
+    assert!(view.font_preview.is_none());
+    assert!(
+        quit_eff
+            .actions
+            .contains(&ClientAction::SetFontPreview(None)),
+        "overriding FontBrowser with ConfirmQuitStopServer must emit SetFontPreview(None)"
+    );
+
+    // Also test ServerControl::Error { code: "workspace_not_empty" } overriding FontBrowser.
+    let _ = view.open_font_browser();
+    view.font_preview = Some("Menlo".to_string());
+    let err_eff = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::Error {
+                code: "workspace_not_empty".to_string(),
+                message: "Workspace still has tabs".to_string(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(view.active_modal, ActiveModal::Notice { .. }));
+    assert!(view.font_preview.is_none());
+    assert!(
+        err_eff
+            .actions
+            .contains(&ClientAction::SetFontPreview(None)),
+        "ServerControl::Error Notice override must roll back active FontBrowser preview"
+    );
+}
+
+#[test]
+fn test_active_tab_content_change_clears_stale_hovered_url_and_context_menu_consumes_scroll() {
+    let mut cfg = Config::default();
+    cfg.content.url_click_mode = UrlClickMode::Direct;
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
+    let _ = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws1", Some("Main"), &["t1"])],
+                tabs: vec![make_tab("t1", "ws1", "Shell")],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let _ = view
+        .handle_server_frame(WireFrame::FormatterSync {
+            tab_id: "t1".to_string(),
+            sync_id: 1,
+            seq: 1,
+            cols: 80,
+            rows: 25,
+            data: Bytes::from_static(b"https://example.com\r\n"),
+        })
+        .unwrap();
+
+    let mk_motion = |x_px, y_px| MouseInput {
+        action: MouseAction::Motion,
+        button: None,
+        mods: Mods::default(),
+        x_px,
+        y_px,
+        screen_w_px: 640,
+        screen_h_px: 400,
+        cell_w_px: 8,
+        cell_h_px: 16,
+        any_button_pressed: false,
+    };
+
+    // Hover the URL on row 0 so hovered_url and cursor_hand_active become active.
+    let hover_eff = view.encode_mouse_with_effects(mk_motion(16.0, 4.0), (640.0, 400.0), (8.0, 16.0));
+    assert!(view.hovered_url().is_some());
+    assert!(view.cursor_hand_active());
+    assert!(hover_eff.actions.contains(&ClientAction::SetCursorHand(true)));
+
+    // Active tab PTY output clears stale hovered_url and emits SetCursorHand(false).
+    let out_eff = view
+        .handle_server_frame(WireFrame::PtyOutput {
+            tab_id: "t1".to_string(),
+            seq: 2,
+            data: Bytes::from_static(b"\x1b[2J\x1b[Hcleared\r\n"),
+        })
+        .unwrap();
+    assert!(view.hovered_url().is_none());
+    assert!(!view.cursor_hand_active());
+    assert!(out_eff.actions.contains(&ClientAction::SetCursorHand(false)));
+
+    // Subsequent PTY output when no hover is active does NOT emit spurious SetCursorHand(false).
+    let out_eff2 = view
+        .handle_server_frame(WireFrame::PtyOutput {
+            tab_id: "t1".to_string(),
+            seq: 3,
+            data: Bytes::from_static(b"https://again.example.com\r\n"),
+        })
+        .unwrap();
+    assert!(!out_eff2.actions.contains(&ClientAction::SetCursorHand(false)));
+
+    // Re-hover on row 1 (`https://again.example.com`), then verify PtyResizeEvent clears hover.
+    let _ = view.encode_mouse_with_effects(mk_motion(16.0, 20.0), (640.0, 400.0), (8.0, 16.0));
+    assert!(view.hovered_url().is_some());
+    let resize_eff = view
+        .handle_server_frame(WireFrame::PtyResizeEvent {
+            tab_id: "t1".to_string(),
+            seq: 4,
+            cols: 90,
+            rows: 30,
+            cell_w_px: 8,
+            cell_h_px: 16,
+        })
+        .unwrap();
+    assert!(view.hovered_url().is_none());
+    assert!(!view.cursor_hand_active());
+    assert!(resize_eff.actions.contains(&ClientAction::SetCursorHand(false)));
+
+    // Re-hover on row 1, then verify FormatterSync clears hover too.
+    let _ = view.encode_mouse_with_effects(mk_motion(16.0, 20.0), (640.0, 400.0), (8.0, 16.0));
+    assert!(view.hovered_url().is_some());
+    let sync_eff = view
+        .handle_server_frame(WireFrame::FormatterSync {
+            tab_id: "t1".to_string(),
+            sync_id: 2,
+            seq: 5,
+            cols: 80,
+            rows: 25,
+            data: Bytes::from_static(b"plain text\r\n"),
+        })
+        .unwrap();
+    assert!(view.hovered_url().is_none());
+    assert!(!view.cursor_hand_active());
+    assert!(sync_eff.actions.contains(&ClientAction::SetCursorHand(false)));
+
+    // Open context menu -> handle_modal_scroll must dismiss it, mark dirty, and return true!
+    view.context_menu = Some(ContextMenuState {
+        x: 100.0,
+        y: 120.0,
+        selected_text: "hello".to_string(),
+        hovered_idx: None,
+    });
+    let before_gen = view.dirty_gen();
+    assert!(
+        view.handle_modal_scroll(100.0, 120.0, 24.0),
+        "handle_modal_scroll must consume wheel events when context_menu is open"
+    );
+    assert!(view.context_menu.is_none());
+    assert_ne!(view.dirty_gen(), before_gen);
+    // Once dismissed (and no modal open), scroll returns false so terminal can scroll normally.
+    assert!(!view.handle_modal_scroll(100.0, 120.0, 24.0));
+}

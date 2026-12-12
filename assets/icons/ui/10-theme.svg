@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="u10_bezel" x1="12%" y1="8%" x2="88%" y2="92%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="36%" stop-color="#E4DFD3"/>
+      <stop offset="76%" stop-color="#C6BFB0"/>
+      <stop offset="100%" stop-color="#9CA3AF"/>
+    </linearGradient>
+    <linearGradient id="u10_day_sky" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFBEB"/>
+      <stop offset="52%" stop-color="#FEF3C7"/>
+      <stop offset="100%" stop-color="#FDE68A"/>
+    </linearGradient>
+    <radialGradient id="u10_sun" cx="65%" cy="38%" r="72%">
+      <stop offset="0%" stop-color="#FEF08A"/>
+      <stop offset="48%" stop-color="#FACC15"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </radialGradient>
+    <linearGradient id="u10_night" x1="15%" y1="5%" x2="85%" y2="95%">
+      <stop offset="0%" stop-color="#4338CA"/>
+      <stop offset="48%" stop-color="#1E1B4B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="u10_moon" x1="10%" y1="10%" x2="90%" y2="90%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="52%" stop-color="#FEF08A"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <clipPath id="u10_clip">
+      <circle cx="16" cy="16" r="9.7"/>
+    </clipPath>
+  </defs>
+  <ellipse cx="16" cy="28.7" rx="8.8" ry="1.1" fill="#1E2430" opacity="0.18"/>
+  <circle cx="16" cy="16" r="12.2" fill="url(#u10_bezel)" stroke="#1E2430" stroke-width="1.5"/>
+  <path d="M 6.4 13.0 A 10.2 10.2 0 0 1 16.0 5.8" fill="none" stroke="#FFFFFF" stroke-width="1.15" stroke-linecap="round" opacity="0.88"/>
+  <g clip-path="url(#u10_clip)">
+    <rect x="6" y="6" width="10" height="20" fill="url(#u10_day_sky)"/>
+    <rect x="16" y="6" width="10" height="20" fill="url(#u10_night)"/>
+    <g stroke="#D97706" stroke-width="1.55" stroke-linecap="round">
+      <line x1="14.2" y1="10.4" x2="13.5" y2="8.4"/>
+      <line x1="11.2" y1="12.5" x2="9.5" y2="11.3"/>
+      <line x1="10.1" y1="16.0" x2="8.0" y2="16.0"/>
+      <line x1="11.2" y1="19.5" x2="9.5" y2="20.7"/>
+      <line x1="14.2" y1="21.6" x2="13.5" y2="23.6"/>
+    </g>
+    <path d="M 16 11.7 A 4.3 4.3 0 0 0 16 20.3 Z" fill="url(#u10_sun)" stroke="#1E2430" stroke-width="1.1" stroke-linejoin="round"/>
+    <path d="M 14.9 13.3 A 2.8 2.8 0 0 0 13.1 15.6" fill="none" stroke="#FFFFFF" stroke-width="1.0" stroke-linecap="round" opacity="0.78"/>
+    <path d="M 19.8 13.7 A 3.7 3.7 0 1 0 24.0 18.2 A 3.1 3.1 0 0 1 19.8 13.7 Z" fill="url(#u10_moon)"/>
+    <path d="M 19.4 8.7 L 19.8 9.8 L 20.9 10.2 L 19.8 10.6 L 19.4 11.7 L 19.0 10.6 L 17.9 10.2 L 19.0 9.8 Z" fill="#FEF08A"/>
+    <circle cx="22.8" cy="12.3" r="0.85" fill="#FFFFFF" opacity="0.95"/>
+    <circle cx="17.8" cy="22.7" r="0.65" fill="#BAE6FD" opacity="0.85"/>
+    <path d="M 8.6 11.6 A 8.4 8.4 0 0 1 22.8 10.4 A 11.2 11.2 0 0 0 8.6 11.6 Z" fill="#FFFFFF" opacity="0.22"/>
+    <line x1="16" y1="6.2" x2="16" y2="25.8" stroke="#1E2430" stroke-width="1.3"/>
+  </g>
+  <circle cx="16" cy="16" r="9.7" fill="none" stroke="#1E2430" stroke-width="1.25"/>
+</svg>

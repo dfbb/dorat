@@ -1,5 +1,5 @@
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -65,18 +65,48 @@ pub fn is_local_server_running(state_dir: &Path) -> bool {
     }
 }
 
-/// Ensures a background `dorat server` is running for `state_dir`.
+/// Resolves the `DORAT_HISTORY_DIR` value to propagate when spawning a detached server for `state_dir`.
+///
+/// When `state_dir` matches the ambient `dorat_core::state_dir()`, delegates to
+/// `dorat_core::ipc_path::history_dir(None)` so default GUI and detached server both share
+/// `~/.dorat/history` (preventing the `~/.dorat/history` vs `~/.local/state/dorat/history` split
+/// caused by setting `DORAT_STATE_DIR` on the child process). When `state_dir` is an explicit
+/// custom override (e.g. an isolated test temp dir), passes `Some(state_dir)` so history stays
+/// isolated inside `<state_dir>/history` unless `DORAT_HISTORY_DIR` is explicitly set.
+pub(crate) fn resolve_detached_history_dir(state_dir: &Path) -> PathBuf {
+    let default_state = dorat_core::state_dir();
+    if state_dir == default_state {
+        dorat_core::ipc_path::history_dir(None)
+    } else {
+        dorat_core::ipc_path::history_dir(Some(state_dir))
+    }
+}
+
+/// Ensures a background `dorat server` is running for `state_dir`, automatically propagating
+/// `DORAT_HISTORY_DIR` alongside `DORAT_STATE_DIR` so GUI and server share the same history root.
+pub fn ensure_local_server_running(state_dir: &Path, exe: &Path) -> Result<(), ServerError> {
+    let history_dir = resolve_detached_history_dir(state_dir);
+    ensure_local_server_running_with_history_dir(state_dir, &history_dir, exe)
+}
+
+/// Ensures a background `dorat server` is running for `(state_dir, history_dir)`.
 ///
 /// If no server is currently reachable, spawns `<exe> server` detached from the
 /// current terminal/session (`setsid` on Unix; `DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB`
-/// on Windows) and polls until the local IPC endpoint accepts connections.
-pub fn ensure_local_server_running(state_dir: &Path, exe: &Path) -> Result<(), ServerError> {
+/// on Windows) with explicit `DORAT_STATE_DIR` and `DORAT_HISTORY_DIR` environment variables,
+/// and polls until the local IPC endpoint accepts connections.
+pub fn ensure_local_server_running_with_history_dir(
+    state_dir: &Path,
+    history_dir: &Path,
+    exe: &Path,
+) -> Result<(), ServerError> {
     if is_local_server_running(state_dir) {
         return Ok(());
     }
 
     std::fs::create_dir_all(state_dir)?;
-    let mut child = spawn_detached_server(state_dir, exe)?;
+    std::fs::create_dir_all(history_dir)?;
+    let mut child = spawn_detached_server(state_dir, history_dir, exe)?;
 
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     while Instant::now() < deadline {
@@ -125,7 +155,11 @@ pub async fn send_server_admin_cmd(
     }
 }
 
-fn spawn_detached_server(state_dir: &Path, exe: &Path) -> Result<std::process::Child, ServerError> {
+fn spawn_detached_server(
+    state_dir: &Path,
+    history_dir: &Path,
+    exe: &Path,
+) -> Result<std::process::Child, ServerError> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -133,6 +167,7 @@ fn spawn_detached_server(state_dir: &Path, exe: &Path) -> Result<std::process::C
         let mut cmd = Command::new(exe);
         cmd.arg("server")
             .env("DORAT_STATE_DIR", state_dir)
+            .env("DORAT_HISTORY_DIR", history_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -159,6 +194,7 @@ fn spawn_detached_server(state_dir: &Path, exe: &Path) -> Result<std::process::C
             let mut cmd = Command::new(exe);
             cmd.arg("server")
                 .env("DORAT_STATE_DIR", state_dir)
+                .env("DORAT_HISTORY_DIR", history_dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -176,7 +212,7 @@ fn spawn_detached_server(state_dir: &Path, exe: &Path) -> Result<std::process::C
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (state_dir, exe);
+        let _ = (state_dir, history_dir, exe);
         Err(ServerError::SpawnFailed(
             "unsupported platform for detached server spawn".to_string(),
         ))
@@ -819,5 +855,27 @@ mod windows_impl {
         reply_frame
             .parse_server_control()?
             .ok_or_else(|| ServerError::UnexpectedResponse("expected ControlJson frame".to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detached_history_dir_matches_default_or_custom_state_dir() {
+        let default_state = dorat_core::state_dir();
+        assert_eq!(
+            resolve_detached_history_dir(&default_state),
+            dorat_core::ipc_path::history_dir(None),
+            "default state_dir must resolve identical history_dir to GUI (preventing ~/.dorat/history split)"
+        );
+
+        let custom_state = PathBuf::from("/tmp/dorat-custom-isolated-state-test");
+        assert_eq!(
+            resolve_detached_history_dir(&custom_state),
+            dorat_core::ipc_path::history_dir(Some(&custom_state)),
+            "non-default custom state_dir must resolve isolated history_dir"
+        );
     }
 }

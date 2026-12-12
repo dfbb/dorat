@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 #[cfg(unix)]
 mod posix;
+pub mod shell_hook;
 #[cfg(windows)]
 mod windows;
 
@@ -31,7 +32,8 @@ impl Default for PtySize {
 pub struct PtySpawnOpts {
     /// Explicit shell/executable path. When `None` (or empty), spawns the
     /// platform default shell (on Unix: login shell from `$SHELL` or `/bin/sh`
-    /// with leading `-` in `argv[0]`; on Windows: `%COMSPEC%` or `cmd.exe`).
+    /// with leading `-` in `argv[0]`; on Windows: `pwsh.exe`, then
+    /// `powershell.exe`, then `%COMSPEC%` / `cmd.exe`).
     pub shell: Option<String>,
     /// Additional arguments passed after `argv[0]`.
     pub args: Vec<String>,
@@ -43,6 +45,13 @@ pub struct PtySpawnOpts {
     pub env: Vec<(String, String)>,
     /// Initial PTY grid dimensions.
     pub size: PtySize,
+    /// Optional stable tab identifier exported to the child shell as `DORAT_TAB_ID`.
+    pub tab_id: Option<String>,
+    /// Optional per-tab isolated shell history file path.
+    pub history_file: Option<PathBuf>,
+    /// Maximum history entries retained in `history_file` (`0` disables shell
+    /// history hook injection).
+    pub history_max_entries: usize,
 }
 
 /// Process termination status delivered after PTY output has been drained.
@@ -121,6 +130,14 @@ impl PtyHandle {
     /// Returns the OS process ID of the spawned child process.
     pub fn child_pid(&self) -> u32 {
         self.inner.child_pid()
+    }
+
+    /// Returns the current working directory of the foreground process attached
+    /// to the PTY on platforms that support OS-level inspection (currently macOS
+    /// via `proc_pidinfo`). Returns `None` on unsupported platforms or once the
+    /// child has exited.
+    pub fn foreground_cwd(&self) -> Option<PathBuf> {
+        self.inner.foreground_cwd()
     }
 }
 

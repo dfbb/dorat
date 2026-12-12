@@ -1077,6 +1077,27 @@ export function createTerminalPane({
         terminal?.focus();
     }
 
+    function hasSelection() {
+        return Boolean(terminal?.hasSelection?.());
+    }
+
+    function getSelectedText() {
+        if (!terminal?.hasSelection?.()) {
+            return "";
+        }
+        const text = terminal.getSelection?.();
+        return typeof text === "string" ? text : "";
+    }
+
+    function clearSelection() {
+        terminal?.clearSelection?.();
+    }
+
+    function isMouseTrackingEnabled() {
+        const mode = terminal?.modes?.mouseTrackingMode;
+        return typeof mode === "string" && mode !== "none";
+    }
+
     function dispose() {
         if (disposed) {
             return;
@@ -1135,6 +1156,10 @@ export function createTerminalPane({
         getPendingWriteBytes: () => pendingWriteBytes,
         getQueueGeneration: () => queueGen,
         getTerminal: () => terminal,
+        hasSelection,
+        getSelectedText,
+        clearSelection,
+        isMouseTrackingEnabled,
         focus,
         dispose,
     };

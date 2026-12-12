@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="u06_can" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#B8B1A3"/>
+      <stop offset="25%" stop-color="#FFFDF9"/>
+      <stop offset="52%" stop-color="#E4DFD3"/>
+      <stop offset="80%" stop-color="#BCB6A8"/>
+      <stop offset="100%" stop-color="#8C94A3"/>
+    </linearGradient>
+    <linearGradient id="u06_lid" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#C2BBB0"/>
+      <stop offset="24%" stop-color="#FFFFFF"/>
+      <stop offset="54%" stop-color="#E6E1D5"/>
+      <stop offset="84%" stop-color="#B9B2A4"/>
+      <stop offset="100%" stop-color="#8E96A4"/>
+    </linearGradient>
+    <linearGradient id="u06_handle" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="45%" stop-color="#F2EEE4"/>
+      <stop offset="100%" stop-color="#B8B2A6"/>
+    </linearGradient>
+  </defs>
+  <!-- Grounding shadow beneath trash can -->
+  <ellipse cx="16" cy="28.5" rx="8.6" ry="1.25" fill="#1E2430" opacity="0.2"/>
+  <!-- Classic Top Arch Handle (hollow metallic loop) -->
+  <path d="M 11.4 7.5 V 5.2 C 11.4 3.9 12.4 3.1 13.7 3.1 H 18.3 C 19.6 3.1 20.6 3.9 20.6 5.2 V 7.5 H 18.1 V 5.7 C 18.1 5.45 17.9 5.3 17.6 5.3 H 14.4 C 14.1 5.3 13.9 5.45 13.9 5.7 V 7.5 Z" fill="url(#u06_handle)" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round"/>
+  <!-- Tapered Cylindrical Metallic Trash Can Body -->
+  <path d="M 7.4 10.4 H 24.6 L 23.4 26.2 C 23.3 27.1 22.6 27.8 21.7 27.8 H 10.3 C 9.4 27.8 8.7 27.1 8.6 26.2 Z" fill="url(#u06_can)"/>
+  <!-- Cast shadow right beneath the overhanging lid -->
+  <path d="M 7.55 10.6 H 24.45 L 24.3 12.5 H 7.7 Z" fill="#1E2430" opacity="0.22"/>
+  <!-- Subtle metallic rim highlight along bottom base -->
+  <path d="M 10.2 26.4 H 21.8" stroke="#FFFFFF" stroke-width="0.9" stroke-linecap="round" opacity="0.55"/>
+  <!-- Three Classic Macintosh Vertical Embossed Ribs (recessed groove + bright highlight) -->
+  <g stroke-linecap="round">
+    <line x1="11.5" y1="13.6" x2="11.9" y2="24.8" stroke="#475569" stroke-width="1.45"/>
+    <line x1="12.55" y1="13.6" x2="12.95" y2="24.8" stroke="#FFFFFF" stroke-width="0.9" opacity="0.86"/>
+    <line x1="16.0" y1="13.6" x2="16.0" y2="24.8" stroke="#475569" stroke-width="1.45"/>
+    <line x1="17.05" y1="13.6" x2="17.05" y2="24.8" stroke="#FFFFFF" stroke-width="0.9" opacity="0.86"/>
+    <line x1="20.5" y1="13.6" x2="20.1" y2="24.8" stroke="#475569" stroke-width="1.45"/>
+    <line x1="21.55" y1="13.6" x2="21.15" y2="24.8" stroke="#FFFFFF" stroke-width="0.85" opacity="0.76"/>
+  </g>
+  <!-- Crisp Outer Contour of Trash Can Body -->
+  <path d="M 7.4 10.4 H 24.6 L 23.4 26.2 C 23.3 27.1 22.6 27.8 21.7 27.8 H 10.3 C 9.4 27.8 8.7 27.1 8.6 26.2 Z" fill="none" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <!-- Fitted Overhanging Macintosh Trash Lid -->
+  <rect x="5.6" y="7.1" width="20.8" height="3.7" rx="1.45" fill="url(#u06_lid)" stroke="#1E2430" stroke-width="1.5" stroke-linejoin="round"/>
+  <!-- Crisp top metallic specular highlight on lid -->
+  <line x1="7.4" y1="8.3" x2="24.4" y2="8.3" stroke="#FFFFFF" stroke-width="0.95" stroke-linecap="round" opacity="0.88"/>
+</svg>

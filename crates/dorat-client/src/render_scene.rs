@@ -1,14 +1,31 @@
 //! Shared GPU scene builder turning `dorat_vt::RenderFrame` + `ChromeLayout` into
-//! platform-independent quad and glyph primitives consumed by macOS Metal and Windows D3D11.
+//! platform-independent quad, glyph, icon, and hardware-scissored `OverlayLayer`
+//! primitives consumed by macOS Metal and Windows D3D11.
 
 use dorat_core::Rgb;
 use dorat_core::grid::{MIN_COLS, MIN_ROWS, ViewportTransform};
+use dorat_core::icons::UiIconId;
 use dorat_core::theme::{ChromePalette, GhosttyTheme, SelectionColor};
 use dorat_vt::{CursorStyle, RenderFrame, UnderlineStyle};
 use smallvec::SmallVec;
 
 use crate::box_drawing::box_drawing_rects;
 use crate::chrome::{ChromeButton, ChromeLayout, RectF};
+use crate::modals::{
+    ContextMenuLayout, ModalButtonVisual, ModalFontRowVisual, ModalLabelVisual, ModalLayout,
+    ModalSectionCard, ModalSwatchCardVisual, ModalTextFieldVisual,
+};
+use crate::text_field::{TextFieldState, is_wide_ui_char, measure_prefix_width};
+
+/// Identifies which GPU icon atlas an [`IconInstance`] samples from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IconAtlasKind {
+    /// 8×8 grid (`512×512`) of 64 workspace preset icons.
+    #[default]
+    Workspace,
+    /// 4×4 grid (`256×256`) of 16 modern Macintosh UI control icons.
+    Ui,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct QuadInstance {
@@ -38,8 +55,27 @@ pub struct IconInstance {
     pub y: f32,
     pub w: f32,
     pub h: f32,
-    pub icon_index: u8, // 0..63 into 8x8 Macintosh icon atlas
+    pub icon_index: u8, // 0..63 for Workspace (8x8), 0..15 for Ui (4x4)
     pub alpha: f32,
+    pub atlas: IconAtlasKind,
+}
+
+/// Hardware-scissored overlay draw layer (modals, scrollable panels, inline editors, menus).
+///
+/// Backends convert `clip_rect` from logical pt to physical pixels, clamp to surface bounds,
+/// and skip the entire layer whenever clamped physical width or height is `0`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct OverlayLayer {
+    pub clip_rect: Option<RectF>,
+    pub quads: Vec<QuadInstance>,
+    pub glyphs: Vec<GlyphRequest>,
+    pub icons: Vec<IconInstance>,
+}
+
+impl OverlayLayer {
+    pub fn is_empty(&self) -> bool {
+        self.quads.is_empty() && self.glyphs.is_empty() && self.icons.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +88,9 @@ pub struct SceneFrame {
     pub overlay_quads: Vec<QuadInstance>,
     pub overlay_glyphs: Vec<GlyphRequest>,
     pub overlay_icons: Vec<IconInstance>,
+    pub overlay_layers: Vec<OverlayLayer>,
+    /// Explicit logical-pt IME candidate anchor (topbar inline rename, modal field, or terminal cursor).
+    pub ime_cursor_rect: Option<RectF>,
     pub terminal_viewport_transform: ViewportTransform,
     pub chrome: ChromeLayout,
 }
@@ -71,7 +110,8 @@ fn blend_50(fg: Rgb, bg: Rgb) -> Rgb {
 }
 
 /// Builds a complete GPU `SceneFrame` for the active terminal grid, cursor, IME preedit,
-/// top bar, exit banner, empty workspace state, and open popovers.
+/// URL hover underlines, top bar, inline tab rename, exit banner, empty workspace state,
+/// popovers, hardware-scissored modals, and selection context menu.
 #[allow(clippy::too_many_arguments)]
 pub fn build_scene(
     render_frame: Option<&RenderFrame>,
@@ -108,23 +148,61 @@ pub fn build_scene(
     let mut glyphs = Vec::with_capacity(512);
     let mut overlay_quads = Vec::with_capacity(64);
     let mut overlay_glyphs = Vec::with_capacity(128);
-    let mut overlay_icons = Vec::with_capacity(8);
+    let mut overlay_icons = Vec::with_capacity(16);
+    let mut overlay_layers: Vec<OverlayLayer> = Vec::new();
+    let mut ime_cursor_rect: Option<RectF> = None;
+
+    let suppress_terminal_preedit = chrome.modal.is_some() || chrome.inline_tab_rename.is_some();
+    let effective_terminal_preedit = if suppress_terminal_preedit {
+        None
+    } else {
+        preedit
+    };
 
     if let Some(frame) = render_frame {
-        emit_terminal_grid(
+        let term_ime = emit_terminal_grid(
             frame,
             vp,
             &tf,
             theme,
             default_fg,
             default_bg,
-            focused,
-            preedit,
+            focused && !suppress_terminal_preedit,
+            effective_terminal_preedit,
             &mut bg_quads,
             &mut glyphs,
             &mut overlay_quads,
             &mut overlay_glyphs,
         );
+        ime_cursor_rect = term_ime;
+    }
+
+    // URL hover 1px accent underline overlays (suppressed while modal is open).
+    if chrome.modal.is_none() && !chrome.hovered_url_spans.is_empty() {
+        let scaled_cw = tf.cell_w * tf.scale;
+        let scaled_ch = tf.cell_h * tf.scale;
+        if scaled_cw > 0.0 && scaled_ch > 0.0 {
+            let origin_x = vp.x + tf.offset_x;
+            let origin_y = vp.y + tf.offset_y;
+            let ul_h = (scaled_ch / 14.0).round().max(1.0);
+            let ul_color = palette.accent.to_f32_rgba(0.95);
+            for span in &chrome.hovered_url_spans {
+                if span.col_end <= span.col_start {
+                    continue;
+                }
+                let x = origin_x + f32::from(span.col_start) * scaled_cw;
+                let y = origin_y + (f32::from(span.row) + 1.0) * scaled_ch - ul_h - 1.0;
+                let w = f32::from(span.col_end - span.col_start) * scaled_cw;
+                overlay_quads.push(QuadInstance {
+                    x,
+                    y: y.max(origin_y),
+                    w,
+                    h: ul_h,
+                    color: ul_color,
+                    radius: 0.0,
+                });
+            }
+        }
     }
 
     let safe_cell_w = if cell_w.is_finite() {
@@ -146,7 +224,25 @@ pub fn build_scene(
         &mut overlay_quads,
         &mut overlay_glyphs,
         &mut overlay_icons,
+        &mut overlay_layers,
+        &mut ime_cursor_rect,
     );
+
+    if let Some(modal) = &chrome.modal {
+        emit_modal(
+            modal,
+            palette,
+            ui_scale,
+            chrome.win_w,
+            chrome.win_h,
+            &mut overlay_layers,
+            &mut ime_cursor_rect,
+        );
+    }
+
+    if let Some(menu) = &chrome.context_menu {
+        emit_context_menu(menu, palette, ui_scale, &mut overlay_layers);
+    }
 
     SceneFrame {
         win_w: chrome.win_w,
@@ -157,6 +253,8 @@ pub fn build_scene(
         overlay_quads,
         overlay_glyphs,
         overlay_icons,
+        overlay_layers,
+        ime_cursor_rect,
         terminal_viewport_transform: tf,
         chrome,
     }
@@ -176,11 +274,11 @@ fn emit_terminal_grid(
     glyphs: &mut Vec<GlyphRequest>,
     overlay_quads: &mut Vec<QuadInstance>,
     overlay_glyphs: &mut Vec<GlyphRequest>,
-) {
+) -> Option<RectF> {
     let scaled_cw = tf.cell_w * tf.scale;
     let scaled_ch = tf.cell_h * tf.scale;
     if scaled_cw <= 0.0 || scaled_ch <= 0.0 {
-        return;
+        return None;
     }
 
     let origin_x = vp.x + tf.offset_x;
@@ -280,7 +378,6 @@ fn emit_terminal_grid(
                 continue;
             }
 
-            // Decorations (drawn underneath glyphs so descenders are not clipped).
             emit_cell_decorations(
                 cell,
                 cx,
@@ -292,7 +389,6 @@ fn emit_terminal_grid(
                 bg_quads,
             );
 
-            // Glyph or procedural Box Drawing / Block Element / Powerline.
             if cell.grapheme.is_empty() {
                 continue;
             }
@@ -329,6 +425,17 @@ fn emit_terminal_grid(
         }
     }
 
+    let mut term_ime_rect = if show_cursor {
+        Some(RectF::new(
+            origin_x + f32::from(cursor.col) * scaled_cw,
+            origin_y + f32::from(cursor.row) * scaled_ch,
+            scaled_cw,
+            scaled_ch,
+        ))
+    } else {
+        Some(RectF::new(origin_x, origin_y, scaled_cw, scaled_ch))
+    };
+
     // Non-block or unfocused cursor overlays (Bar / Underline / Hollow Block).
     if show_cursor && !solid_block_cursor {
         let cx = origin_x + f32::from(cursor.col) * scaled_cw;
@@ -355,7 +462,6 @@ fn emit_terminal_grid(
 
         match effective_style {
             CursorStyle::BlockHollow | CursorStyle::Block => {
-                // Top, bottom, left, right border quads
                 overlay_quads.push(QuadInstance {
                     x: cx,
                     y: cy,
@@ -422,7 +528,7 @@ fn emit_terminal_grid(
         let base_row = if show_cursor { cursor.row } else { 0 };
         let mut total_span = 0usize;
         for ch in text.chars() {
-            total_span += if is_wide_preedit_char(ch) { 2 } else { 1 };
+            total_span += if is_wide_ui_char(ch) { 2 } else { 1 };
         }
         let box_w = (total_span.max(1) as f32) * scaled_cw;
         let max_x = (vp.right() - box_w).max(origin_x);
@@ -449,7 +555,7 @@ fn emit_terminal_grid(
 
         let mut gx = px;
         for ch in text.chars() {
-            let span = if is_wide_preedit_char(ch) { 2u8 } else { 1u8 };
+            let span = if is_wide_ui_char(ch) { 2u8 } else { 1u8 };
             let mut g = SmallVec::new();
             g.push(ch);
             overlay_glyphs.push(GlyphRequest {
@@ -464,22 +570,10 @@ fn emit_terminal_grid(
             });
             gx += f32::from(span) * scaled_cw;
         }
+        term_ime_rect = Some(RectF::new(px, py, box_w, scaled_ch));
     }
-}
 
-fn is_wide_preedit_char(ch: char) -> bool {
-    let cp = ch as u32;
-    matches!(
-        cp,
-        0x1100..=0x115F
-            | 0x2E80..=0xA4CF
-            | 0xAC00..=0xD7A3
-            | 0xF900..=0xFAFF
-            | 0xFE10..=0xFE6F
-            | 0xFF00..=0xFF60
-            | 0x1F300..=0x1FAFF
-            | 0x20000..=0x3FFFD
-    )
+    term_ime_rect
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -610,6 +704,7 @@ fn emit_cell_decorations(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_chrome(
     chrome: &ChromeLayout,
     palette: &ChromePalette,
@@ -617,6 +712,8 @@ fn emit_chrome(
     overlay_quads: &mut Vec<QuadInstance>,
     overlay_glyphs: &mut Vec<GlyphRequest>,
     overlay_icons: &mut Vec<IconInstance>,
+    overlay_layers: &mut Vec<OverlayLayer>,
+    ime_cursor_rect: &mut Option<RectF>,
 ) {
     // Top bar background + bottom 1px divider
     overlay_quads.push(QuadInstance {
@@ -636,25 +733,46 @@ fn emit_chrome(
         radius: 0.0,
     });
 
-    emit_workspace_button(
+    emit_topbar_atlas_button(
         &chrome.workspace_button,
         palette,
         5.0,
+        20.0,
         overlay_quads,
         overlay_icons,
     );
-    emit_topbar_icon_button(
+    emit_topbar_atlas_button(
         &chrome.settings_button,
         palette,
         5.0,
-        ui_scale,
+        18.0,
         overlay_quads,
-        overlay_glyphs,
+        overlay_icons,
     );
 
     for tab in &chrome.tabs {
+        if let Some(inline) = &chrome.inline_tab_rename
+            && inline.tab_id == tab.tab_id
+        {
+            let mut layer = OverlayLayer {
+                clip_rect: Some(tab.rect),
+                ..OverlayLayer::default()
+            };
+            let caret = emit_text_field(
+                tab.rect,
+                &inline.field,
+                true,
+                palette,
+                ui_scale,
+                &mut layer.quads,
+                &mut layer.glyphs,
+            );
+            *ime_cursor_rect = Some(caret);
+            overlay_layers.push(layer);
+            continue;
+        }
+
         if tab.active {
-            // Subtle 1px border halo behind the active tab pill for crisp separation on all themes.
             overlay_quads.push(QuadInstance {
                 x: tab.rect.x - 1.0,
                 y: tab.rect.y - 1.0,
@@ -726,27 +844,28 @@ fn emit_chrome(
             overlay_glyphs,
         );
 
-        // Close button "×"
-        emit_ui_text(
-            "\u{00D7}",
-            tab.close_rect.x + 4.0,
-            tab.close_rect.y + 1.0,
-            tab.close_rect.w,
-            palette.fg_muted.to_f32_rgba(0.9),
-            false,
-            0.9,
-            ui_scale,
-            overlay_glyphs,
-        );
+        // Close button rendered via Macintosh UI SVG atlas (`UiIconId::Close`)
+        let close_sz = 12.0_f32.min(tab.close_rect.w).min(tab.close_rect.h);
+        if close_sz > 0.0 {
+            overlay_icons.push(IconInstance {
+                x: tab.close_rect.x + (tab.close_rect.w - close_sz) * 0.5,
+                y: tab.close_rect.y + (tab.close_rect.h - close_sz) * 0.5,
+                w: close_sz,
+                h: close_sz,
+                icon_index: UiIconId::Close.index(),
+                alpha: if tab.active { 0.95 } else { 0.72 },
+                atlas: IconAtlasKind::Ui,
+            });
+        }
     }
 
-    emit_topbar_icon_button(
+    emit_topbar_atlas_button(
         &chrome.new_tab_button,
         palette,
         5.0,
-        ui_scale,
+        17.0,
         overlay_quads,
-        overlay_glyphs,
+        overlay_icons,
     );
 
     if let Some(btn) = &chrome.caption_min {
@@ -827,9 +946,8 @@ fn emit_chrome(
         );
     }
 
-    // Popover panel
+    // Popover panel (Workspace popover or legacy Settings popover)
     if let Some(pop) = &chrome.popover {
-        // Subtle 1px border behind popover card
         overlay_quads.push(QuadInstance {
             x: pop.rect.x - 1.0,
             y: pop.rect.y - 1.0,
@@ -886,13 +1004,763 @@ fn emit_chrome(
     }
 }
 
-fn emit_workspace_button(
+fn emit_modal(
+    modal: &ModalLayout,
+    palette: &ChromePalette,
+    ui_scale: f32,
+    win_w: f32,
+    win_h: f32,
+    overlay_layers: &mut Vec<OverlayLayer>,
+    ime_cursor_rect: &mut Option<RectF>,
+) {
+    let mut base = OverlayLayer {
+        clip_rect: None,
+        ..OverlayLayer::default()
+    };
+
+    // Dimmed fullscreen backdrop
+    if win_w > 0.0 && win_h > 0.0 {
+        base.quads.push(QuadInstance {
+            x: 0.0,
+            y: 0.0,
+            w: win_w,
+            h: win_h,
+            color: [0.0, 0.0, 0.0, 0.48],
+            radius: 0.0,
+        });
+    }
+
+    let r = modal.modal_rect;
+    if r.w <= 0.0 || r.h <= 0.0 {
+        overlay_layers.push(base);
+        return;
+    }
+
+    // Modal outer border + main surface
+    base.quads.push(QuadInstance {
+        x: r.x - 1.0,
+        y: r.y - 1.0,
+        w: r.w + 2.0,
+        h: r.h + 2.0,
+        color: palette.border.to_f32_rgba(0.9),
+        radius: 11.0,
+    });
+    base.quads.push(QuadInstance {
+        x: r.x,
+        y: r.y,
+        w: r.w,
+        h: r.h,
+        color: palette.popover_bg.to_f32_rgba(0.99),
+        radius: 10.0,
+    });
+
+    // Optional macOS sidebar strip
+    if let Some(sb) = modal.sidebar_rect {
+        base.quads.push(QuadInstance {
+            x: sb.x,
+            y: sb.y,
+            w: sb.w,
+            h: sb.h,
+            color: palette.bar_bg.to_f32_rgba(0.75),
+            radius: 0.0,
+        });
+        base.quads.push(QuadInstance {
+            x: sb.right() - 1.0,
+            y: sb.y,
+            w: 1.0,
+            h: sb.h,
+            color: palette.border.to_f32_rgba(0.55),
+            radius: 0.0,
+        });
+    }
+
+    // Modal header title + divider
+    let header_h = 34.0_f32.min(r.h);
+    emit_ui_text(
+        &modal.title,
+        r.x + 12.0,
+        r.y + ((header_h - 14.0) * 0.5).max(4.0),
+        (r.w - 48.0).max(0.0),
+        palette.fg.to_f32_rgba(1.0),
+        true,
+        0.96,
+        ui_scale,
+        &mut base.glyphs,
+    );
+    base.quads.push(QuadInstance {
+        x: r.x,
+        y: (r.y + header_h - 1.0).max(r.y),
+        w: r.w,
+        h: 1.0,
+        color: palette.border.to_f32_rgba(0.5),
+        radius: 0.0,
+    });
+
+    if let Some(close) = &modal.close_button {
+        emit_modal_button(
+            close,
+            palette,
+            ui_scale,
+            &mut base.quads,
+            &mut base.glyphs,
+            &mut base.icons,
+        );
+    }
+
+    for card in &modal.static_cards {
+        emit_section_card(card, palette, ui_scale, &mut base.quads, &mut base.glyphs);
+    }
+    for lbl in &modal.static_labels {
+        emit_modal_label(lbl, palette, ui_scale, &mut base.glyphs);
+    }
+    for btn in &modal.static_buttons {
+        emit_modal_button(
+            btn,
+            palette,
+            ui_scale,
+            &mut base.quads,
+            &mut base.glyphs,
+            &mut base.icons,
+        );
+    }
+    for tf in &modal.static_fields {
+        let caret = emit_modal_text_field(
+            tf,
+            palette,
+            ui_scale,
+            &mut base.quads,
+            &mut base.glyphs,
+            &mut base.icons,
+        );
+        if tf.focused {
+            *ime_cursor_rect = Some(caret);
+        }
+    }
+
+    overlay_layers.push(base);
+
+    // Hardware-scissored scrollable viewport layer!
+    if let Some(vp) = modal.scroll_viewport
+        && vp.w > 0.0
+        && vp.h > 0.0
+    {
+        let mut scroll_layer = OverlayLayer {
+            clip_rect: Some(vp),
+            ..OverlayLayer::default()
+        };
+
+        for card in &modal.scroll_cards {
+            emit_section_card(
+                card,
+                palette,
+                ui_scale,
+                &mut scroll_layer.quads,
+                &mut scroll_layer.glyphs,
+            );
+        }
+        for lbl in &modal.scroll_labels {
+            emit_modal_label(lbl, palette, ui_scale, &mut scroll_layer.glyphs);
+        }
+        for btn in &modal.scroll_buttons {
+            emit_modal_button(
+                btn,
+                palette,
+                ui_scale,
+                &mut scroll_layer.quads,
+                &mut scroll_layer.glyphs,
+                &mut scroll_layer.icons,
+            );
+        }
+        for tf in &modal.scroll_fields {
+            let caret = emit_modal_text_field(
+                tf,
+                palette,
+                ui_scale,
+                &mut scroll_layer.quads,
+                &mut scroll_layer.glyphs,
+                &mut scroll_layer.icons,
+            );
+            if tf.focused {
+                let clamped_y = caret.y.clamp(vp.y, (vp.bottom() - caret.h).max(vp.y));
+                *ime_cursor_rect = Some(RectF::new(caret.x, clamped_y, caret.w, caret.h));
+            }
+        }
+        for sw in &modal.scroll_swatches {
+            emit_swatch_card(
+                sw,
+                palette,
+                ui_scale,
+                &mut scroll_layer.quads,
+                &mut scroll_layer.glyphs,
+            );
+        }
+        for fr in &modal.scroll_font_rows {
+            emit_font_row(
+                fr,
+                palette,
+                ui_scale,
+                &mut scroll_layer.quads,
+                &mut scroll_layer.glyphs,
+            );
+        }
+
+        // Thin scrollbar track + thumb when content overflows viewport
+        let max_scroll = modal.max_scroll();
+        if max_scroll > 0.5 && vp.w >= 10.0 {
+            let track_w = 5.0_f32;
+            let track_x = vp.right() - track_w - 1.0;
+            scroll_layer.quads.push(QuadInstance {
+                x: track_x,
+                y: vp.y + 2.0,
+                w: track_w,
+                h: (vp.h - 4.0).max(0.0),
+                color: palette.border.to_f32_rgba(0.28),
+                radius: 2.5,
+            });
+            let ratio = (vp.h / modal.scroll_content_h.max(1.0)).clamp(0.12, 1.0);
+            let thumb_h = ((vp.h - 4.0) * ratio).max(16.0).min((vp.h - 4.0).max(0.0));
+            let travel = ((vp.h - 4.0) - thumb_h).max(0.0);
+            let frac = (modal.scroll_y / max_scroll).clamp(0.0, 1.0);
+            scroll_layer.quads.push(QuadInstance {
+                x: track_x,
+                y: vp.y + 2.0 + travel * frac,
+                w: track_w,
+                h: thumb_h,
+                color: palette.fg_muted.to_f32_rgba(0.65),
+                radius: 2.5,
+            });
+        }
+
+        overlay_layers.push(scroll_layer);
+    }
+
+    // Optional right-hand Font Browser live sample panel
+    if let Some(pr) = modal.font_preview_rect
+        && pr.w > 0.0
+        && pr.h > 0.0
+    {
+        let mut preview_layer = OverlayLayer {
+            clip_rect: Some(pr),
+            ..OverlayLayer::default()
+        };
+        preview_layer.quads.push(QuadInstance {
+            x: pr.x,
+            y: pr.y,
+            w: pr.w,
+            h: pr.h,
+            color: palette.bar_bg.to_f32_rgba(0.85),
+            radius: 7.0,
+        });
+        let name = modal.font_preview_name.as_deref().unwrap_or("Monospace");
+        let pad = 10.0_f32;
+        let mw = (pr.w - pad * 2.0).max(0.0);
+        emit_ui_text(
+            &format!("{name} ({:.0}pt)", modal.font_preview_size),
+            pr.x + pad,
+            pr.y + 10.0,
+            mw,
+            palette.accent.to_f32_rgba(1.0),
+            true,
+            0.95,
+            ui_scale,
+            &mut preview_layer.glyphs,
+        );
+        let samples = [
+            "fn dorat(n: usize) -> bool {",
+            "  let ok = n != 0 && 0O1lI == 1;",
+            "  println!(\"[] {} () => >= <=\");",
+            "  // 中文混排终端字体预览 123456",
+            "}",
+        ];
+        let mut sy = pr.y + 36.0;
+        for line in samples {
+            if sy + 16.0 > pr.bottom() {
+                break;
+            }
+            emit_ui_text(
+                line,
+                pr.x + pad,
+                sy,
+                mw,
+                palette.fg.to_f32_rgba(1.0),
+                false,
+                0.92,
+                ui_scale,
+                &mut preview_layer.glyphs,
+            );
+            sy += 20.0;
+        }
+        overlay_layers.push(preview_layer);
+    }
+}
+
+fn emit_context_menu(
+    menu: &ContextMenuLayout,
+    palette: &ChromePalette,
+    ui_scale: f32,
+    overlay_layers: &mut Vec<OverlayLayer>,
+) {
+    if menu.rect.w <= 0.0 || menu.rect.h <= 0.0 {
+        return;
+    }
+    let mut layer = OverlayLayer {
+        clip_rect: Some(menu.rect),
+        ..OverlayLayer::default()
+    };
+    layer.quads.push(QuadInstance {
+        x: menu.rect.x,
+        y: menu.rect.y,
+        w: menu.rect.w,
+        h: menu.rect.h,
+        color: palette.popover_bg.to_f32_rgba(0.99),
+        radius: 8.0,
+    });
+    for item in &menu.items {
+        if item.hovered {
+            layer.quads.push(QuadInstance {
+                x: item.rect.x,
+                y: item.rect.y,
+                w: item.rect.w,
+                h: item.rect.h,
+                color: palette.accent.to_f32_rgba(0.28),
+                radius: 5.0,
+            });
+        }
+        let icon_sz = 16.0_f32.min(item.rect.h);
+        layer.icons.push(IconInstance {
+            x: item.rect.x + 8.0,
+            y: item.rect.y + (item.rect.h - icon_sz) * 0.5,
+            w: icon_sz,
+            h: icon_sz,
+            icon_index: item.ui_icon.index(),
+            alpha: 1.0,
+            atlas: IconAtlasKind::Ui,
+        });
+        emit_ui_text(
+            &item.label,
+            item.rect.x + 30.0,
+            item.rect.y + ((item.rect.h - 14.0) * 0.5).max(2.0),
+            (item.rect.w - 36.0).max(0.0),
+            palette.fg.to_f32_rgba(1.0),
+            item.hovered,
+            0.9,
+            ui_scale,
+            &mut layer.glyphs,
+        );
+    }
+    overlay_layers.push(layer);
+}
+
+fn emit_section_card(
+    card: &ModalSectionCard,
+    palette: &ChromePalette,
+    ui_scale: f32,
+    quads: &mut Vec<QuadInstance>,
+    glyphs: &mut Vec<GlyphRequest>,
+) {
+    quads.push(QuadInstance {
+        x: card.rect.x,
+        y: card.rect.y,
+        w: card.rect.w,
+        h: card.rect.h,
+        color: palette.bar_bg.to_f32_rgba(0.75),
+        radius: 8.0,
+    });
+    if let Some(title) = &card.title {
+        emit_ui_text(
+            title,
+            card.rect.x + 10.0,
+            card.rect.y + 6.0,
+            (card.rect.w - 20.0).max(0.0),
+            palette.fg.to_f32_rgba(1.0),
+            true,
+            0.88,
+            ui_scale,
+            glyphs,
+        );
+    }
+}
+
+fn emit_modal_label(
+    lbl: &ModalLabelVisual,
+    palette: &ChromePalette,
+    ui_scale: f32,
+    glyphs: &mut Vec<GlyphRequest>,
+) {
+    let color = if lbl.danger {
+        palette.danger.to_f32_rgba(1.0)
+    } else if lbl.muted {
+        palette.fg_muted.to_f32_rgba(0.95)
+    } else {
+        palette.fg.to_f32_rgba(1.0)
+    };
+    emit_ui_text(
+        &lbl.text,
+        lbl.x,
+        lbl.y,
+        lbl.max_w,
+        color,
+        lbl.bold,
+        lbl.scale,
+        ui_scale,
+        glyphs,
+    );
+}
+
+fn emit_modal_button(
+    btn: &ModalButtonVisual,
+    palette: &ChromePalette,
+    ui_scale: f32,
+    quads: &mut Vec<QuadInstance>,
+    glyphs: &mut Vec<GlyphRequest>,
+    icons: &mut Vec<IconInstance>,
+) {
+    let bg = if !btn.enabled {
+        palette.tab_hover_bg.to_f32_rgba(0.20)
+    } else if btn.danger {
+        if btn.hovered {
+            palette.danger.to_f32_rgba(0.35)
+        } else {
+            palette.danger.to_f32_rgba(0.22)
+        }
+    } else if btn.active {
+        palette.accent.to_f32_rgba(0.28)
+    } else if btn.hovered {
+        palette.tab_hover_bg.to_f32_rgba(0.65)
+    } else {
+        palette.tab_hover_bg.to_f32_rgba(0.42)
+    };
+
+    quads.push(QuadInstance {
+        x: btn.rect.x,
+        y: btn.rect.y,
+        w: btn.rect.w,
+        h: btn.rect.h,
+        color: bg,
+        radius: 5.0,
+    });
+
+    let mut text_x = btn.rect.x + 8.0;
+    if let Some(ui_icon) = btn.ui_icon {
+        let alpha = if btn.enabled { 1.0 } else { 0.5 };
+        if btn.label.is_empty() {
+            let sz = (btn.rect.w.min(btn.rect.h) - 6.0).clamp(12.0, 18.0);
+            icons.push(IconInstance {
+                x: btn.rect.x + (btn.rect.w - sz) * 0.5,
+                y: btn.rect.y + (btn.rect.h - sz) * 0.5,
+                w: sz,
+                h: sz,
+                icon_index: ui_icon.index(),
+                alpha,
+                atlas: IconAtlasKind::Ui,
+            });
+            return;
+        }
+        let sz = 16.0_f32.min(btn.rect.w).min(btn.rect.h);
+        icons.push(IconInstance {
+            x: text_x,
+            y: btn.rect.y + (btn.rect.h - sz) * 0.5,
+            w: sz,
+            h: sz,
+            icon_index: ui_icon.index(),
+            alpha,
+            atlas: IconAtlasKind::Ui,
+        });
+        text_x += sz + 6.0;
+    }
+
+    let fg = if !btn.enabled {
+        palette.fg_muted.to_f32_rgba(0.65)
+    } else if btn.danger {
+        palette.danger.to_f32_rgba(1.0)
+    } else {
+        palette.fg.to_f32_rgba(1.0)
+    };
+    emit_ui_text(
+        &btn.label,
+        text_x,
+        btn.rect.y + ((btn.rect.h - 14.0) * 0.5).max(2.0),
+        (btn.rect.right() - text_x - 6.0).max(0.0),
+        fg,
+        btn.active,
+        0.86,
+        ui_scale,
+        glyphs,
+    );
+}
+
+fn emit_modal_text_field(
+    tf: &ModalTextFieldVisual,
+    palette: &ChromePalette,
+    ui_scale: f32,
+    quads: &mut Vec<QuadInstance>,
+    glyphs: &mut Vec<GlyphRequest>,
+    icons: &mut Vec<IconInstance>,
+) -> RectF {
+    let caret = emit_text_field(
+        tf.rect,
+        &tf.field,
+        tf.focused,
+        palette,
+        ui_scale,
+        quads,
+        glyphs,
+    );
+    if let Some(rev) = &tf.reveal_button {
+        emit_modal_button(rev, palette, ui_scale, quads, glyphs, icons);
+    }
+    caret
+}
+
+fn emit_text_field(
+    rect: RectF,
+    field: &TextFieldState,
+    focused: bool,
+    palette: &ChromePalette,
+    ui_scale: f32,
+    quads: &mut Vec<QuadInstance>,
+    glyphs: &mut Vec<GlyphRequest>,
+) -> RectF {
+    let border_color = if field.error.is_some() {
+        palette.danger.to_f32_rgba(0.95)
+    } else if focused {
+        palette.accent.to_f32_rgba(0.95)
+    } else {
+        palette.border.to_f32_rgba(0.75)
+    };
+    quads.push(QuadInstance {
+        x: rect.x - 1.0,
+        y: rect.y - 1.0,
+        w: rect.w + 2.0,
+        h: rect.h + 2.0,
+        color: border_color,
+        radius: 5.5,
+    });
+    quads.push(QuadInstance {
+        x: rect.x,
+        y: rect.y,
+        w: rect.w,
+        h: rect.h,
+        color: palette.tab_active_bg.to_f32_rgba(1.0),
+        radius: 4.5,
+    });
+
+    let pad_x = 6.0_f32;
+    let inner_x = rect.x + pad_x;
+    let inner_w = (rect.w - pad_x * 2.0).max(0.0);
+    let logical_scale = 0.88_f32;
+    let char_adv = 7.5 * logical_scale;
+    let text_y = rect.y + ((rect.h - 14.0) * 0.5).max(2.0);
+    let scroll_x = field.effective_scroll_x(inner_w, char_adv);
+
+    let (display, pre_start, pre_end) = field.display_with_preedit();
+
+    // Selection highlight background
+    if focused
+        && !field.has_preedit()
+        && let Some((sel_s, sel_e)) = field.selection_range()
+    {
+        let sx = inner_x + measure_prefix_width(&display, sel_s, char_adv) - scroll_x;
+        let ex = inner_x + measure_prefix_width(&display, sel_e, char_adv) - scroll_x;
+        let left = sx.max(inner_x);
+        let right = ex.min(inner_x + inner_w);
+        if right > left {
+            quads.push(QuadInstance {
+                x: left,
+                y: rect.y + 3.0,
+                w: right - left,
+                h: (rect.h - 6.0).max(0.0),
+                color: palette.accent.to_f32_rgba(0.32),
+                radius: 2.0,
+            });
+        }
+    }
+
+    if display.is_empty() && !field.placeholder.is_empty() {
+        emit_ui_text(
+            &field.placeholder,
+            inner_x,
+            text_y,
+            inner_w,
+            palette.fg_muted.to_f32_rgba(0.65),
+            false,
+            logical_scale,
+            ui_scale,
+            glyphs,
+        );
+    } else if !display.is_empty() {
+        emit_scrolled_ui_text(
+            &display,
+            inner_x,
+            text_y,
+            inner_w,
+            scroll_x,
+            palette.fg.to_f32_rgba(1.0),
+            false,
+            logical_scale,
+            ui_scale,
+            glyphs,
+        );
+    }
+
+    // Active IME preedit underline
+    if pre_end > pre_start {
+        let px0 = (inner_x + measure_prefix_width(&display, pre_start, char_adv) - scroll_x)
+            .max(inner_x);
+        let px1 = (inner_x + measure_prefix_width(&display, pre_end, char_adv) - scroll_x)
+            .min(inner_x + inner_w);
+        if px1 > px0 {
+            quads.push(QuadInstance {
+                x: px0,
+                y: (rect.bottom() - 4.0).max(rect.y),
+                w: px1 - px0,
+                h: 1.5,
+                color: palette.accent.to_f32_rgba(0.95),
+                radius: 0.0,
+            });
+        }
+    }
+
+    let caret_char = if pre_end > pre_start {
+        pre_end
+    } else {
+        field.cursor.min(field.char_len())
+    };
+    let caret_x = (inner_x + measure_prefix_width(&display, caret_char, char_adv) - scroll_x)
+        .clamp(inner_x, (inner_x + inner_w).max(inner_x));
+    let caret_rect = RectF::new(caret_x, rect.y + 3.0, 1.5, (rect.h - 6.0).max(10.0));
+    if focused {
+        quads.push(QuadInstance {
+            x: caret_rect.x,
+            y: caret_rect.y,
+            w: caret_rect.w,
+            h: caret_rect.h,
+            color: palette.accent.to_f32_rgba(1.0),
+            radius: 0.5,
+        });
+    }
+    caret_rect
+}
+
+fn emit_swatch_card(
+    sw: &ModalSwatchCardVisual,
+    palette: &ChromePalette,
+    ui_scale: f32,
+    quads: &mut Vec<QuadInstance>,
+    glyphs: &mut Vec<GlyphRequest>,
+) {
+    let border = if sw.selected {
+        palette.accent.to_f32_rgba(1.0)
+    } else if sw.hovered {
+        palette.border.to_f32_rgba(0.9)
+    } else {
+        palette.border.to_f32_rgba(0.45)
+    };
+    quads.push(QuadInstance {
+        x: sw.rect.x - 1.0,
+        y: sw.rect.y - 1.0,
+        w: sw.rect.w + 2.0,
+        h: sw.rect.h + 2.0,
+        color: border,
+        radius: 7.0,
+    });
+    quads.push(QuadInstance {
+        x: sw.rect.x,
+        y: sw.rect.y,
+        w: sw.rect.w,
+        h: sw.rect.h,
+        color: sw.swatch.bg.to_f32_rgba(1.0),
+        radius: 6.0,
+    });
+
+    let badge = if sw.swatch.is_dark { "Dark" } else { "Light" };
+    emit_ui_text(
+        &sw.swatch.name,
+        sw.rect.x + 8.0,
+        sw.rect.y + 6.0,
+        (sw.rect.w - 52.0).max(0.0),
+        sw.swatch.fg.to_f32_rgba(1.0),
+        sw.selected,
+        0.86,
+        ui_scale,
+        glyphs,
+    );
+    emit_ui_text(
+        badge,
+        (sw.rect.right() - 40.0).max(sw.rect.x + 8.0),
+        sw.rect.y + 6.0,
+        36.0,
+        sw.swatch.cursor.to_f32_rgba(0.9),
+        false,
+        0.78,
+        ui_scale,
+        glyphs,
+    );
+
+    // 8 ANSI swatch color dots
+    let dot_sz = 10.0_f32;
+    let dot_gap = 4.0_f32;
+    let dot_y = sw.rect.bottom() - dot_sz - 8.0;
+    for (i, c) in sw.swatch.ansi_8.iter().enumerate() {
+        let dx = sw.rect.x + 8.0 + (i as f32) * (dot_sz + dot_gap);
+        if dx + dot_sz > sw.rect.right() - 6.0 {
+            break;
+        }
+        quads.push(QuadInstance {
+            x: dx,
+            y: dot_y,
+            w: dot_sz,
+            h: dot_sz,
+            color: c.to_f32_rgba(1.0),
+            radius: 3.0,
+        });
+    }
+}
+
+fn emit_font_row(
+    fr: &ModalFontRowVisual,
+    palette: &ChromePalette,
+    ui_scale: f32,
+    quads: &mut Vec<QuadInstance>,
+    glyphs: &mut Vec<GlyphRequest>,
+) {
+    let bg = if fr.selected {
+        palette.accent.to_f32_rgba(0.28)
+    } else if fr.hovered {
+        palette.tab_hover_bg.to_f32_rgba(0.6)
+    } else {
+        palette.bar_bg.to_f32_rgba(0.55)
+    };
+    quads.push(QuadInstance {
+        x: fr.rect.x,
+        y: fr.rect.y,
+        w: fr.rect.w,
+        h: fr.rect.h,
+        color: bg,
+        radius: 5.0,
+    });
+    emit_ui_text(
+        &fr.font_name,
+        fr.rect.x + 8.0,
+        fr.rect.y + ((fr.rect.h - 14.0) * 0.5).max(2.0),
+        (fr.rect.w - 16.0).max(0.0),
+        palette.fg.to_f32_rgba(1.0),
+        fr.selected,
+        0.88,
+        ui_scale,
+        glyphs,
+    );
+}
+
+fn emit_topbar_atlas_button(
     btn: &ChromeButton,
     palette: &ChromePalette,
     radius: f32,
+    icon_dim: f32,
     overlay_quads: &mut Vec<QuadInstance>,
     overlay_icons: &mut Vec<IconInstance>,
 ) {
+    // Ghost icon button: highlight only when active or hovered.
     let bg = if btn.active {
         Some(palette.accent.to_f32_rgba(0.25))
     } else if btn.hovered {
@@ -912,7 +1780,7 @@ fn emit_workspace_button(
     }
 
     if let Some(idx) = btn.icon_index {
-        let sz = 20.0_f32.min(btn.rect.w).min(btn.rect.h);
+        let sz = icon_dim.min(btn.rect.w).min(btn.rect.h);
         overlay_icons.push(IconInstance {
             x: btn.rect.x + (btn.rect.w - sz) * 0.5,
             y: btn.rect.y + (btn.rect.h - sz) * 0.5,
@@ -920,58 +1788,9 @@ fn emit_workspace_button(
             h: sz,
             icon_index: idx,
             alpha: if btn.enabled { 1.0 } else { 0.5 },
+            atlas: btn.icon_atlas,
         });
     }
-}
-
-fn emit_topbar_icon_button(
-    btn: &ChromeButton,
-    palette: &ChromePalette,
-    radius: f32,
-    ui_scale: f32,
-    overlay_quads: &mut Vec<QuadInstance>,
-    overlay_glyphs: &mut Vec<GlyphRequest>,
-) {
-    // Ghost icon button: no heavy fill when inactive & unhovered; highlight only when active or hovered.
-    if btn.active {
-        overlay_quads.push(QuadInstance {
-            x: btn.rect.x,
-            y: btn.rect.y,
-            w: btn.rect.w,
-            h: btn.rect.h,
-            color: palette.accent.to_f32_rgba(0.25),
-            radius,
-        });
-    } else if btn.hovered {
-        overlay_quads.push(QuadInstance {
-            x: btn.rect.x,
-            y: btn.rect.y,
-            w: btn.rect.w,
-            h: btn.rect.h,
-            color: palette.tab_hover_bg.to_f32_rgba(0.45),
-            radius,
-        });
-    }
-
-    let fg = if btn.active || btn.hovered {
-        palette.fg.to_f32_rgba(1.0)
-    } else {
-        palette.fg_muted.to_f32_rgba(0.95)
-    };
-    let logical_scale = 0.9;
-    let glyph_w = (btn.label.chars().count().max(1) as f32) * 7.5 * logical_scale;
-    let text_x = btn.rect.x + ((btn.rect.w - glyph_w) * 0.5).max(4.0);
-    emit_ui_text(
-        &btn.label,
-        text_x,
-        btn.rect.y + ((btn.rect.h - 14.0) * 0.5).max(2.0),
-        (btn.rect.right() - text_x - 2.0).max(0.0),
-        fg,
-        btn.active,
-        logical_scale,
-        ui_scale,
-        overlay_glyphs,
-    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1008,7 +1827,7 @@ fn emit_button(
     if let Some(idx) = btn.icon_index {
         let alpha = if btn.enabled { 1.0 } else { 0.5 };
         if btn.label.is_empty() {
-            let sz = (btn.rect.w.min(btn.rect.h) - 6.0).clamp(16.0, 22.0);
+            let sz = (btn.rect.w.min(btn.rect.h) - 6.0).clamp(14.0, 22.0);
             overlay_icons.push(IconInstance {
                 x: btn.rect.x + (btn.rect.w - sz) * 0.5,
                 y: btn.rect.y + (btn.rect.h - sz) * 0.5,
@@ -1016,10 +1835,11 @@ fn emit_button(
                 h: sz,
                 icon_index: idx,
                 alpha,
+                atlas: btn.icon_atlas,
             });
             return;
         }
-        let sz = 18.0_f32.min(btn.rect.w).min(btn.rect.h);
+        let sz = 16.0_f32.min(btn.rect.w).min(btn.rect.h);
         overlay_icons.push(IconInstance {
             x: text_x,
             y: btn.rect.y + (btn.rect.h - sz) * 0.5,
@@ -1027,8 +1847,9 @@ fn emit_button(
             h: sz,
             icon_index: idx,
             alpha,
+            atlas: btn.icon_atlas,
         });
-        text_x += 22.0;
+        text_x += sz + 6.0;
     }
 
     if let Some(dot) = btn.color_dot {
@@ -1108,20 +1929,36 @@ fn emit_ui_text(
     ui_scale: f32,
     out: &mut Vec<GlyphRequest>,
 ) {
+    emit_scrolled_ui_text(text, x, y, max_w, 0.0, color, bold, logical_scale, ui_scale, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_scrolled_ui_text(
+    text: &str,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    scroll_x: f32,
+    color: [f32; 4],
+    bold: bool,
+    logical_scale: f32,
+    ui_scale: f32,
+    out: &mut Vec<GlyphRequest>,
+) {
     if max_w <= 2.0 || text.is_empty() {
         return;
     }
     let advance = 7.5 * logical_scale;
     let glyph_scale = logical_scale * ui_scale;
-    let mut cx = x;
+    let mut cx = x - scroll_x;
     let limit = x + max_w;
     for ch in text.chars() {
-        let span = if is_wide_preedit_char(ch) { 2u8 } else { 1u8 };
+        let span = if is_wide_ui_char(ch) { 2u8 } else { 1u8 };
         let w = advance * f32::from(span);
         if cx + w > limit {
             break;
         }
-        if ch != ' ' {
+        if cx >= x - 0.5 && ch != ' ' {
             let mut g = SmallVec::new();
             g.push(ch);
             out.push(GlyphRequest {

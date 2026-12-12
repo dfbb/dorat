@@ -51,12 +51,27 @@ pub struct SeqEventRing {
 
 impl SeqEventRing {
     pub fn new(max_bytes: usize) -> Self {
+        Self::new_with_start_seq(max_bytes, 0)
+    }
+
+    /// Creates a ring buffer whose `current_seq` starts at `start_seq`, so the next
+    /// pushed event receives `start_seq + 1`. Used when restoring persisted tabs so
+    /// new output continues monotonically above `max(ckpt.last_seq, last_valid_wal_seq)`.
+    pub fn new_with_start_seq(capacity_bytes: usize, start_seq: u64) -> Self {
         Self {
-            max_bytes,
+            max_bytes: capacity_bytes,
             used_bytes: 0,
-            current_seq: 0,
+            current_seq: start_seq,
             entries: VecDeque::new(),
         }
+    }
+
+    /// Resets the ring buffer to an empty state starting at `next_seq` (`current_seq = next_seq`),
+    /// ensuring subsequent pushed events continue monotonically at `next_seq + 1`.
+    pub fn reset_next_seq(&mut self, next_seq: u64) {
+        self.entries.clear();
+        self.used_bytes = 0;
+        self.current_seq = next_seq;
     }
 
     pub fn push_output(&mut self, data: Bytes) -> u64 {

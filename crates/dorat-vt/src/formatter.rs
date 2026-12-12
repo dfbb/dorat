@@ -127,6 +127,97 @@ pub fn format_vt_replay(
     Ok(bytes)
 }
 
+/// Formats primary screen + bounded scrollback into VT replay bytes.
+///
+/// - When `!term.is_alt_screen()`, delegates directly to [`format_vt_replay`]
+///   with `include_palette = false`, `append_continuation = false`.
+/// - When `term.is_alt_screen()`, performs a single-pass in-process clone via
+///   `ghostty_snapshot_encode_alloc` -> `ghostty_snapshot_decoder_new_buf` ->
+///   `ghostty_snapshot_decoder_decode` into a silent temporary `Terminal`,
+///   exits the alternate screen (`\x1b[?1049l\x1b[?1047l\x1b[?47l`), and
+///   formats the primary screen without mutating `term`.
+pub fn format_primary_screen_replay(
+    term: &Terminal,
+    max_scrollback_rows: usize,
+) -> Result<Vec<u8>, VtError> {
+    if !term.is_alt_screen() {
+        return format_vt_replay(term, max_scrollback_rows, false, false);
+    }
+
+    let mut out_ptr: *mut u8 = ptr::null_mut();
+    let mut out_len: usize = 0;
+    VtError::check(unsafe {
+        sys::ghostty_snapshot_encode_alloc(term.raw, ptr::null(), &mut out_ptr, &mut out_len)
+    })?;
+
+    struct SnapshotBufGuard {
+        ptr: *mut u8,
+        len: usize,
+    }
+    impl Drop for SnapshotBufGuard {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe {
+                    sys::ghostty_free(ptr::null(), self.ptr, self.len);
+                }
+            }
+        }
+    }
+    let buf_guard = SnapshotBufGuard {
+        ptr: out_ptr,
+        len: out_len,
+    };
+    if buf_guard.ptr.is_null() || buf_guard.len == 0 {
+        return Err(VtError::Code(sys::GHOSTTY_INVALID_VALUE));
+    }
+
+    let mut dec: sys::GhosttySnapshotDecoder = ptr::null_mut();
+    VtError::check(unsafe {
+        sys::ghostty_snapshot_decoder_new_buf(
+            ptr::null(),
+            &mut dec,
+            buf_guard.ptr,
+            buf_guard.len,
+        )
+    })?;
+
+    struct DecoderGuard(sys::GhosttySnapshotDecoder);
+    impl Drop for DecoderGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    sys::ghostty_snapshot_decoder_free(self.0);
+                }
+            }
+        }
+    }
+    let dec_guard = DecoderGuard(dec);
+
+    let mut raw_clone: sys::GhosttyTerminal = ptr::null_mut();
+    VtError::check(unsafe { sys::ghostty_snapshot_decoder_decode(dec_guard.0, &mut raw_clone) })?;
+
+    // Drop decoder before its borrowed snapshot buffer, freeing both before formatting.
+    drop(dec_guard);
+    drop(buf_guard);
+
+    if raw_clone.is_null() {
+        return Err(VtError::Code(sys::GHOSTTY_INVALID_VALUE));
+    }
+
+    let mut tmp = match unsafe { Terminal::from_raw_silent(raw_clone) } {
+        Ok(t) => t,
+        Err(e) => {
+            unsafe {
+                sys::ghostty_terminal_free(raw_clone);
+            }
+            return Err(e);
+        }
+    };
+
+    tmp.vt_write(b"\x1b[?1049l\x1b[?1047l\x1b[?47l");
+    tmp.format_vt_replay(max_scrollback_rows, false, false)
+}
+
 pub(crate) fn format_plain_viewport_selection(
     term: &Terminal,
     start: (u16, u16),

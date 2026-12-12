@@ -1,21 +1,22 @@
 //! CoreText monospace font metrics, grapheme shaping (ASCII, CJK, multi-codepoint ZWJ Emoji),
 //! CGBitmapContext rasterization, and expandable 2D shelf atlas packing (`1024 -> 2048 -> 4096`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 
 use objc2_core_foundation::{
-    CFArray, CFAttributedString, CFDictionary, CFIndex, CFRange, CFRetained, CFString, CFType,
-    CGAffineTransform, CGPoint, CGRect, CGSize,
+    CFArray, CFAttributedString, CFDictionary, CFIndex, CFNumber, CFRange, CFRetained, CFString,
+    CFType, CGAffineTransform, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGGlyph, CGImageAlphaInfo, CGImageByteOrderInfo,
     CGTextDrawingMode,
 };
 use objc2_core_text::{
-    CTFont, CTFontOrientation, CTFontSymbolicTraits, CTLine, CTLineBoundsOptions, CTRun,
-    kCTFontAttributeName,
+    CTFont, CTFontCollection, CTFontDescriptor, CTFontOrientation, CTFontSymbolicTraits, CTLine,
+    CTLineBoundsOptions, CTRun, kCTFontAttributeName, kCTFontFamilyNameAttribute,
+    kCTFontSymbolicTrait, kCTFontTraitsAttribute,
 };
 use smallvec::SmallVec;
 
@@ -440,6 +441,85 @@ impl CoreTextFontAtlas {
             }
         }
     }
+}
+
+/// Enumerates installed monospace font family names on macOS using CoreText
+/// (`CTFontCollectionCreateFromAvailableFonts` + `CTFontDescriptor` + `TraitMonoSpace`),
+/// deduplicated and sorted alphabetically.
+///
+/// Hidden Apple internal font families (prefixed with `.`) are excluded, while standard system
+/// monospace families (`"Menlo"`, `"SF Mono"`, `"Monaco"`, `"Courier New"`) are probed and
+/// included when available (with `"Menlo"` always present as a fallback).
+pub fn enumerate_monospace_fonts() -> Vec<String> {
+    let mut families: BTreeSet<String> = BTreeSet::new();
+
+    let collection = unsafe { CTFontCollection::from_available_fonts(None) };
+    if let Some(descriptors) = unsafe { collection.matching_font_descriptors() } {
+        let traits_key: &CFString = unsafe { kCTFontTraitsAttribute };
+        let family_key: &CFString = unsafe { kCTFontFamilyNameAttribute };
+        let sym_key: &CFString = unsafe { kCTFontSymbolicTrait };
+
+        let count = descriptors.count();
+        for i in 0..count {
+            let raw_ptr = unsafe { descriptors.value_at_index(i) };
+            if raw_ptr.is_null() {
+                continue;
+            }
+            let cf_ty: &CFType = unsafe { &*(raw_ptr.cast::<CFType>()) };
+            let Some(desc) = cf_ty.downcast_ref::<CTFontDescriptor>() else {
+                continue;
+            };
+            let Some(traits_val) = (unsafe { desc.attribute(traits_key) }) else {
+                continue;
+            };
+            let Some(traits_dict) = traits_val.downcast_ref::<CFDictionary>() else {
+                continue;
+            };
+            let raw_sym = unsafe { traits_dict.value(ptr::from_ref(sym_key).cast::<c_void>()) };
+            if raw_sym.is_null() {
+                continue;
+            }
+            let sym_ty: &CFType = unsafe { &*(raw_sym.cast::<CFType>()) };
+            let Some(sym_num) = sym_ty.downcast_ref::<CFNumber>() else {
+                continue;
+            };
+            let Some(bits) = sym_num.as_i64() else {
+                continue;
+            };
+            let sym_traits = CTFontSymbolicTraits(bits as u32);
+            if !sym_traits.contains(CTFontSymbolicTraits::TraitMonoSpace) {
+                continue;
+            }
+            let Some(family_val) = (unsafe { desc.attribute(family_key) }) else {
+                continue;
+            };
+            if let Some(cf_family) = family_val.downcast_ref::<CFString>() {
+                let name = cf_family.to_string();
+                let trimmed = name.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with('.') {
+                    families.insert(trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    // Ensure standard macOS system monospace families are visible when installed.
+    for fb in ["Menlo", "SF Mono", "Monaco", "Courier New"] {
+        let cf_name = CFString::from_str(fb);
+        let font = unsafe { CTFont::with_name(&cf_name, 13.0, ptr::null()) };
+        if font_matches_request(&font, fb) {
+            let actual = unsafe { font.family_name() }.to_string();
+            let trimmed = actual.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('.') {
+                families.insert(trimmed.to_string());
+            }
+        }
+    }
+    if !families.iter().any(|f| f.eq_ignore_ascii_case("Menlo")) {
+        families.insert("Menlo".to_string());
+    }
+
+    families.into_iter().collect()
 }
 
 fn normalize_family_name(name: &str) -> String {

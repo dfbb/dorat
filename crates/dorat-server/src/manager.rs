@@ -3,11 +3,14 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use dorat_core::config::{Config, RemoteConfig, default_config_path, load_config_lenient};
+use dorat_core::config::{
+    Config, RemoteConfig, default_config_path, effective_scrollback_max_bytes, load_config_lenient,
+};
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
+use dorat_core::history_format::{compact_shell_history, is_safe_tab_id};
 use dorat_core::icons::{DEFAULT_WORKSPACE_ICON_ID, normalize_workspace_icon_id};
 use dorat_core::protocol::{
     ClientControl, ClientKind, PROTOCOL_VERSION, ResizeReason, ServerControl, TabGridSize,
@@ -16,7 +19,8 @@ use dorat_core::protocol::{
 use dorat_core::security::{AuthGuard, TrustedProxy, parse_cidrs};
 use dorat_core::theme::{resolve_theme_spec, resolve_theme_watch_targets};
 use dorat_core::workspace::{
-    TabId, TabMeta, Workspace, WorkspaceId, WorkspaceStore, parse_osc7_uri_to_local_path,
+    StoreError, TabId, TabMeta, Workspace, WorkspaceId, WorkspaceStore,
+    parse_osc7_uri_to_local_path,
 };
 use dorat_pty::{PtyHandle, PtyOutputMsg, PtySize, PtySpawnOpts, spawn_pty};
 use dorat_vt::{TerminalEvent, ThemeColors};
@@ -25,6 +29,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex as TokioMutex, Notify, mpsc};
 
 use crate::ServerError;
+use crate::history::{CaptureCallback, CaptureOutcome, HistoryWriter, StateSaveCallback};
 use crate::http::{RemoteHttpHandle, spawn_remote_http};
 use crate::session::{
     CONTINUATION_MAX_BYTES, ClientOutbound, ClientSender, IDLE_COMPRESS_AFTER,
@@ -36,6 +41,7 @@ const DEFAULT_WORKSPACE_COLOR: &str = "#89b4fa";
 const DEFAULT_CELL_W_PX: u32 = 8;
 const DEFAULT_CELL_H_PX: u32 = 16;
 const CONFIG_RELOAD_DEBOUNCE: Duration = Duration::from_millis(200);
+const CWD_SAMPLE_MIN_INTERVAL: Duration = Duration::from_secs(1);
 const PTY_COALESCE_MAX_BYTES: usize = 64 * 1024;
 const RESTART_DIVIDER: &[u8] = b"\r\n--- Process restarted ---\r\n";
 
@@ -44,6 +50,7 @@ const RESTART_DIVIDER: &[u8] = b"\r\n--- Process restarted ---\r\n";
 pub struct ServerOpts {
     pub config_path: PathBuf,
     pub state_dir: PathBuf,
+    pub history_dir: PathBuf,
     /// Install SIGINT/SIGTERM/Ctrl-C handlers in `run_server`. Disable in unit tests.
     pub install_signal_handlers: bool,
     /// Enable `notify` file watching on `config.toml` with 200ms debounce.
@@ -57,6 +64,7 @@ impl Default for ServerOpts {
         Self {
             config_path: default_config_path(),
             state_dir: dorat_core::state_dir(),
+            history_dir: dorat_core::ipc_path::history_dir(None),
             install_signal_handlers: true,
             watch_config: true,
             enable_remote_http: true,
@@ -187,7 +195,12 @@ pub struct ServerManager {
     is_dark: AtomicBool,
     auth_guard: Arc<AuthGuard>,
     snapshot_budget: Arc<SnapshotBudget>,
+    history_writer: HistoryWriter,
     store: Mutex<WorkspaceStore>,
+    active_workspace_id: Mutex<Option<WorkspaceId>>,
+    state_version: AtomicU64,
+    persisted_state_version: AtomicU64,
+    state_save_lock: Mutex<()>,
     tabs: Mutex<HashMap<TabId, Arc<TabSession>>>,
     tab_consumers: Mutex<HashMap<TabId, tokio::task::AbortHandle>>,
     clients: Mutex<HashMap<u64, ClientRecord>>,
@@ -201,10 +214,12 @@ pub struct ServerManager {
 }
 
 impl ServerManager {
-    /// Creates and initializes a `ServerManager`, loading `config.toml` leniently
-    /// and restoring persisted named workspaces from `state_dir/workspaces.json`.
+    /// Creates and initializes a `ServerManager`, loading `config.toml` leniently,
+    /// performing one-time migration from legacy `<state_dir>/workspaces.json` when needed,
+    /// and restoring all persisted workspaces/tabs from `<history_dir>/state.json` as `Dormant`.
     pub fn new(opts: ServerOpts) -> Result<Arc<Self>, ServerError> {
         std::fs::create_dir_all(&opts.state_dir)?;
+        std::fs::create_dir_all(&opts.history_dir)?;
 
         let (cfg, warnings) = load_config_lenient(&opts.config_path);
         for w in &warnings {
@@ -220,60 +235,201 @@ impl ServerManager {
             trusted_cidrs,
         ));
 
-        let workspaces_path = opts.state_dir.join("workspaces.json");
-        let store = match WorkspaceStore::load_named_workspaces(&workspaces_path) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    path = %workspaces_path.display(),
-                    "failed to load workspaces.json; starting with empty workspace store"
-                );
-                WorkspaceStore::new_empty()
-            }
-        };
+        let state_path = opts.history_dir.join("state.json");
+        let legacy_path = opts.state_dir.join("workspaces.json");
 
-        let restored_tabs: Vec<TabMeta> = store.tabs();
-
-        let mgr = Arc::new(Self {
-            opts,
-            server_instance_id: generate_server_instance_id(),
-            started_at: Instant::now(),
-            local_hostname: detect_local_hostname(),
-            config: Mutex::new(cfg),
-            is_dark: AtomicBool::new(true),
-            auth_guard,
-            snapshot_budget: SnapshotBudget::new(MAX_GLOBAL_SNAPSHOT_BYTES),
-            store: Mutex::new(store),
-            tabs: Mutex::new(HashMap::new()),
-            tab_consumers: Mutex::new(HashMap::new()),
-            clients: Mutex::new(HashMap::new()),
-            next_client_id: AtomicU64::new(1),
-            focus_seq: AtomicU64::new(1),
-            remote_http: TokioMutex::new(None),
-            remote_listen_addr: Mutex::new(None),
-            config_watcher: Mutex::new(None),
-            shutdown_flag: AtomicBool::new(false),
-            shutdown_notify: Arc::new(Notify::new()),
-        });
-
-        // Restore saved tabs for persisted named workspaces (empty named workspaces stay at 0 tabs!).
-        let default_size = TabGridSize {
-            cols: MIN_COLS,
-            rows: MIN_ROWS,
-            cell_w_px: DEFAULT_CELL_W_PX,
-            cell_h_px: DEFAULT_CELL_H_PX,
-        };
-        for tab_meta in restored_tabs {
-            let cwd = tab_meta.cwd.as_deref().map(PathBuf::from);
-            if let Err(e) = mgr.create_and_spawn_tab_session(&tab_meta.id, default_size, cwd) {
-                tracing::warn!(
-                    tab_id = %tab_meta.id,
-                    error = %e,
-                    "failed to restore tab PTY on server startup"
-                );
+        if !state_path.exists() && legacy_path.exists() {
+            match WorkspaceStore::migrate_legacy_workspaces_json(&legacy_path, &state_path) {
+                Ok(true) => {
+                    tracing::info!(
+                        from = %legacy_path.display(),
+                        to = %state_path.display(),
+                        "migrated legacy workspaces.json to state.json"
+                    );
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        from = %legacy_path.display(),
+                        "failed to migrate legacy workspaces.json; starting fresh"
+                    );
+                }
             }
         }
+
+        let (store, active_workspace_id, is_fresh_initial, needs_initial_save) =
+            if state_path.exists() {
+                match WorkspaceStore::load_all_state(&state_path) {
+                    Ok((mut loaded_store, loaded_active)) => {
+                        if loaded_store.workspaces().is_empty() {
+                            let ws = loaded_store.create_empty_workspace(
+                                None,
+                                Some(DEFAULT_WORKSPACE_COLOR.to_string()),
+                                Some(DEFAULT_WORKSPACE_ICON_ID.to_string()),
+                            );
+                            (loaded_store, Some(ws.id), false, true)
+                        } else {
+                            let active = loaded_active
+                                .filter(|id| loaded_store.workspace(id).is_some())
+                                .or_else(|| {
+                                    loaded_store.workspaces().first().map(|w| w.id.clone())
+                                });
+                            (loaded_store, active, false, false)
+                        }
+                    }
+                    Err(e) => {
+                        let backup = backup_corrupt_state_file(&state_path);
+                        tracing::warn!(
+                            error = %e,
+                            path = %state_path.display(),
+                            backup = ?backup,
+                            "corrupt state.json backed up; initializing default workspace"
+                        );
+                        let (fresh_store, ws_id, _tab_id) =
+                            WorkspaceStore::new_with_initial_unnamed();
+                        (fresh_store, Some(ws_id), true, true)
+                    }
+                }
+            } else {
+                // First launch with no state.json on disk: create 1 default workspace + 1 tab.
+                let (fresh_store, ws_id, _tab_id) = WorkspaceStore::new_with_initial_unnamed();
+                (fresh_store, Some(ws_id), true, true)
+            };
+
+        let restored_tabs: Vec<TabMeta> = store.tabs();
+        let valid_tab_ids: HashSet<String> = restored_tabs.iter().map(|t| t.id.clone()).collect();
+        let history_enabled = cfg.history.enabled;
+        let screen_max_lines = cfg.history.screen_max_lines;
+        let history_dir = opts.history_dir.clone();
+
+        let mgr = Arc::new_cyclic(|weak: &Weak<ServerManager>| {
+            let weak_capture = Weak::clone(weak);
+            let capture_fn: CaptureCallback = Arc::new(move |tab_id, max_lines, allow_alt| {
+                let Some(mgr) = weak_capture.upgrade() else {
+                    return CaptureOutcome::MissingOrClosed;
+                };
+                let Some(tab) = mgr.tab_session(tab_id) else {
+                    return CaptureOutcome::MissingOrClosed;
+                };
+                let outcome = tab.capture_primary_checkpoint(max_lines, allow_alt);
+                if matches!(outcome, CaptureOutcome::Captured(_)) {
+                    // Sample foreground CWD during compaction (macOS proc_pidinfo; off-lock).
+                    mgr.sample_tab_foreground_cwd(tab_id, false);
+                }
+                outcome
+            });
+
+            let weak_state = Weak::clone(weak);
+            let state_save_fn: StateSaveCallback = Arc::new(move || {
+                if let Some(mgr) = weak_state.upgrade() {
+                    mgr.persist_state_now();
+                }
+            });
+
+            let history_writer = HistoryWriter::spawn(
+                history_dir,
+                history_enabled,
+                screen_max_lines,
+                capture_fn,
+                Some(state_save_fn),
+            );
+
+            Self {
+                opts,
+                server_instance_id: generate_server_instance_id(),
+                started_at: Instant::now(),
+                local_hostname: detect_local_hostname(),
+                config: Mutex::new(cfg),
+                is_dark: AtomicBool::new(true),
+                auth_guard,
+                snapshot_budget: SnapshotBudget::new(MAX_GLOBAL_SNAPSHOT_BYTES),
+                history_writer,
+                store: Mutex::new(store),
+                active_workspace_id: Mutex::new(active_workspace_id),
+                state_version: AtomicU64::new(if needs_initial_save { 1 } else { 0 }),
+                persisted_state_version: AtomicU64::new(0),
+                state_save_lock: Mutex::new(()),
+                tabs: Mutex::new(HashMap::new()),
+                tab_consumers: Mutex::new(HashMap::new()),
+                clients: Mutex::new(HashMap::new()),
+                next_client_id: AtomicU64::new(1),
+                focus_seq: AtomicU64::new(1),
+                remote_http: TokioMutex::new(None),
+                remote_listen_addr: Mutex::new(None),
+                config_watcher: Mutex::new(None),
+                shutdown_flag: AtomicBool::new(false),
+                shutdown_notify: Arc::new(Notify::new()),
+            }
+        });
+
+        if is_fresh_initial {
+            for tab_meta in restored_tabs {
+                let (cols, rows) = tab_meta.effective_size();
+                let size = TabGridSize {
+                    cols,
+                    rows,
+                    cell_w_px: DEFAULT_CELL_W_PX,
+                    cell_h_px: DEFAULT_CELL_H_PX,
+                };
+                let cwd = tab_meta.cwd.as_deref().map(PathBuf::from);
+                if let Err(e) = mgr.create_and_spawn_tab_session(&tab_meta.id, size, cwd) {
+                    tracing::warn!(
+                        tab_id = %tab_meta.id,
+                        error = %e,
+                        "failed to spawn initial default tab PTY on server startup"
+                    );
+                }
+            }
+        } else {
+            // Cold-start recovery: restore all persisted tabs in silent `Dormant` state
+            // (zero OS PTYs spawned until a client sends `AttachTab`).
+            let cfg_snap = mgr.config();
+            let vt_theme = mgr.resolve_vt_theme(&cfg_snap);
+            let effective_sb = effective_scrollback_max_bytes(&cfg_snap);
+            for tab_meta in restored_tabs {
+                let (cols, rows) = tab_meta.effective_size();
+                let size = TabGridSize {
+                    cols,
+                    rows,
+                    cell_w_px: DEFAULT_CELL_W_PX,
+                    cell_h_px: DEFAULT_CELL_H_PX,
+                };
+                let tab_history_dir = if cfg_snap.history.enabled && is_safe_tab_id(&tab_meta.id) {
+                    Some(mgr.opts.history_dir.join(&tab_meta.id))
+                } else {
+                    None
+                };
+                match TabSession::new_dormant(
+                    tab_meta.id.clone(),
+                    size,
+                    effective_sb,
+                    cfg_snap.history.screen_max_lines,
+                    &vt_theme,
+                    tab_history_dir.as_deref(),
+                    Some(mgr.history_writer.clone()),
+                ) {
+                    Ok(tab) => {
+                        mgr.tabs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(tab_meta.id, tab);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            tab_id = %tab_meta.id,
+                            error = %e,
+                            "failed to restore dormant tab VT session on server startup"
+                        );
+                    }
+                }
+            }
+        }
+
+        if needs_initial_save {
+            mgr.persist_state_now();
+        }
+        mgr.history_writer.sweep_orphans_nowait(valid_tab_ids);
 
         Ok(mgr)
     }
@@ -546,8 +702,10 @@ impl ServerManager {
             prev
         };
 
-        // 1. Update theme colors and scrollback limit on all authoritative terminals.
+        // 1. Update theme colors, effective scrollback byte budget, dynamic `screen_max_lines`,
+        //    and `HistoryWriter` settings across all authoritative terminals.
         let vt_theme = self.resolve_vt_theme(&new_cfg);
+        let effective_sb = effective_scrollback_max_bytes(&new_cfg);
         let tabs: Vec<Arc<TabSession>> = self
             .tabs
             .lock()
@@ -555,10 +713,21 @@ impl ServerManager {
             .values()
             .cloned()
             .collect();
+        let live_tab_ids: Vec<TabId> = tabs.iter().map(|t| t.id().to_string()).collect();
         for tab in tabs {
-            if let Err(e) = tab.apply_config_update(&vt_theme, new_cfg.scrollback_max_bytes) {
+            if let Err(e) =
+                tab.apply_config_update(&vt_theme, effective_sb, new_cfg.history.screen_max_lines)
+            {
                 tracing::debug!(tab_id = %tab.id(), error = %e, "failed to apply theme update to tab");
             }
+        }
+        self.history_writer.update_config(
+            new_cfg.history.enabled,
+            new_cfg.history.screen_max_lines,
+            live_tab_ids,
+        );
+        if !old_cfg.history.enabled && new_cfg.history.enabled {
+            self.history_writer.flush().await;
         }
 
         // 2. Update proxy policy on AuthGuard.
@@ -665,8 +834,42 @@ impl ServerManager {
         &self.opts.state_dir
     }
 
+    pub fn history_dir(&self) -> &Path {
+        &self.opts.history_dir
+    }
+
+    pub fn state_path(&self) -> PathBuf {
+        self.opts.history_dir.join("state.json")
+    }
+
     pub fn workspaces_path(&self) -> PathBuf {
         self.opts.state_dir.join("workspaces.json")
+    }
+
+    pub fn active_workspace_id(&self) -> Option<WorkspaceId> {
+        let candidate = self
+            .active_workspace_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        candidate
+            .filter(|id| store.workspace(id).is_some())
+            .or_else(|| store.workspaces().first().map(|w| w.id.clone()))
+    }
+
+    /// Flushes all pending coalesced WAL batches and debounced `state.json` writes to disk
+    /// without running shutdown compaction.
+    pub async fn flush_history(&self) {
+        self.history_writer.flush().await;
+        self.persist_state_now();
+    }
+
+    /// Triggers an explicit compaction pass on a single tab (flushing pending WAL first).
+    pub async fn compact_tab_now(&self, tab_id: &str, allow_alt_screen: bool) -> bool {
+        self.history_writer
+            .compact_tab(tab_id, allow_alt_screen)
+            .await
     }
 
     pub fn tab_session(&self, tab_id: &str) -> Option<Arc<TabSession>> {
@@ -693,19 +896,31 @@ impl ServerManager {
         }
     }
 
-    /// Triggers graceful daemon shutdown: persists named workspaces, signals listeners
-    /// and background loops, stops config watcher, and kills all live PTYs.
+    /// Triggers graceful daemon shutdown: samples live foreground CWDs, stops PTY consumers,
+    /// compacts all primary-screen checkpoints & shell histories, persists `state.json`,
+    /// stops config watcher, and tears down live PTYs.
     pub fn shutdown(&self) {
         if self.shutdown_flag.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.persist_named_workspaces();
         *self
             .config_watcher
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
 
-        // Abort all PTY consumer tasks and tear down live PTYs off-lock.
+        // 1. Sample live foreground CWDs BEFORE aborting/killing child processes.
+        let live_tab_ids: Vec<TabId> = self
+            .tabs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        for tid in &live_tab_ids {
+            self.sample_tab_foreground_cwd(tid, false);
+        }
+
+        // 2. Abort all PTY consumer tasks so terminals are quiescent during shutdown compaction.
         let handles: Vec<tokio::task::AbortHandle> = self
             .tab_consumers
             .lock()
@@ -716,6 +931,52 @@ impl ServerManager {
         for h in handles {
             h.abort();
         }
+
+        // 3. Flush & compact all tabs (including alt-screen primary snapshots) and shell histories.
+        let shell_max_entries = self.config().history.shell_max_entries;
+        self.history_writer
+            .compact_all_on_shutdown_blocking(live_tab_ids, shell_max_entries);
+
+        // 4. Persist final `state.json` atomically.
+        self.persist_state_now();
+
+        // 5. Close tabs and tear down live PTYs off-lock.
+        let ptys: Vec<Arc<PtyHandle>> = {
+            let tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
+            tabs.values()
+                .filter_map(|t| t.close_and_take_pty())
+                .collect()
+        };
+        if !ptys.is_empty() {
+            teardown_ptys_async(ptys);
+        }
+
+        self.shutdown_notify.notify_waiters();
+    }
+
+    /// Immediately terminates background threads and live PTYs WITHOUT running graceful
+    /// shutdown compaction or rewriting `state.json` (used to emulate sudden `SIGKILL` crashes).
+    pub fn terminate_without_compaction(&self) {
+        if self.shutdown_flag.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        *self
+            .config_watcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+
+        let handles: Vec<tokio::task::AbortHandle> = self
+            .tab_consumers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, h)| h)
+            .collect();
+        for h in handles {
+            h.abort();
+        }
+
+        self.history_writer.stop_without_compacting();
 
         let ptys: Vec<Arc<PtyHandle>> = {
             let tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1115,19 +1376,20 @@ impl ServerManager {
                     color
                 };
                 let icon = normalize_workspace_icon_id(&icon).to_string();
-                let (_, tab_id) = {
-                    let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-                    let (ws_id, tab_id) = store.create_workspace(name, color, icon);
-                    if let Some(ref c) = cwd {
-                        let _ = store.set_tab_cwd(&tab_id, Some(c.clone()));
-                    }
-                    (ws_id, tab_id)
-                };
                 let size = TabGridSize {
                     cols: cols.unwrap_or(MIN_COLS).max(MIN_COLS),
                     rows: rows.unwrap_or(MIN_ROWS).max(MIN_ROWS),
                     cell_w_px: cell_w_px.unwrap_or(DEFAULT_CELL_W_PX).max(1),
                     cell_h_px: cell_h_px.unwrap_or(DEFAULT_CELL_H_PX).max(1),
+                };
+                let (ws_id, tab_id) = {
+                    let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                    let (ws_id, tab_id) = store.create_workspace(name, color, icon);
+                    if let Some(ref c) = cwd {
+                        let _ = store.set_tab_cwd(&tab_id, Some(c.clone()));
+                    }
+                    let _ = store.set_tab_size(&tab_id, size.cols, size.rows);
+                    (ws_id, tab_id)
                 };
                 if let Err(e) =
                     self.create_and_spawn_tab_session(&tab_id, size, cwd.map(PathBuf::from))
@@ -1137,7 +1399,9 @@ impl ServerManager {
                     self.send_error_to(client_id, "spawn_failed", e.to_string());
                     return Ok(());
                 }
-                self.persist_named_workspaces();
+                self.set_active_workspace_id(Some(ws_id));
+                self.mark_state_dirty();
+                self.persist_state_now();
                 self.broadcast_state_snapshot();
             }
             ClientControl::UpdateWorkspace {
@@ -1153,25 +1417,64 @@ impl ServerManager {
                 };
                 match res {
                     Ok(()) => {
-                        self.persist_named_workspaces();
+                        self.mark_state_dirty();
+                        self.persist_state_now();
                         self.broadcast_state_snapshot();
                     }
                     Err(e) => self.send_error_to(client_id, "store_error", e.to_string()),
                 }
             }
             ClientControl::DeleteWorkspace { workspace_id } => {
-                let removed_tabs = {
+                let delete_res = {
                     let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-                    store.delete_workspace(&workspace_id)
+                    match store.delete_workspace(&workspace_id) {
+                        Ok(tab_ids) => {
+                            let replacement_ws = if store.workspaces().is_empty() {
+                                let ws = store.create_empty_workspace(
+                                    None,
+                                    Some(DEFAULT_WORKSPACE_COLOR.to_string()),
+                                    Some(DEFAULT_WORKSPACE_ICON_ID.to_string()),
+                                );
+                                Some(ws.id)
+                            } else {
+                                None
+                            };
+                            let fallback_active = replacement_ws
+                                .or_else(|| store.workspaces().first().map(|w| w.id.clone()));
+                            Ok((tab_ids, fallback_active))
+                        }
+                        Err(e) => Err(e),
+                    }
                 };
-                match removed_tabs {
-                    Ok(tab_ids) => {
+                match delete_res {
+                    Ok((tab_ids, fallback_active)) => {
                         for tid in &tab_ids {
                             self.teardown_tab_session(tid);
+                            self.history_writer.remove_tab_dir(tid).await;
                         }
                         self.clear_clients_viewing_workspace(&workspace_id, &tab_ids);
-                        self.persist_named_workspaces();
+                        {
+                            let mut active = self
+                                .active_workspace_id
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if active.as_deref() == Some(workspace_id.as_str()) || active.is_none()
+                            {
+                                *active = fallback_active;
+                            }
+                        }
+                        self.mark_state_dirty();
+                        self.persist_state_now();
                         self.broadcast_state_snapshot();
+                    }
+                    Err(StoreError::WorkspaceNotEmpty { active_tabs, .. }) => {
+                        self.send_error_to(
+                            client_id,
+                            "workspace_not_empty",
+                            format!(
+                                "workspace still has {active_tabs} active tab(s); close all tabs before deleting"
+                            ),
+                        );
                     }
                     Err(e) => self.send_error_to(client_id, "store_error", e.to_string()),
                 }
@@ -1184,18 +1487,24 @@ impl ServerManager {
                 cell_w_px,
                 cell_h_px,
             } => {
+                let size = TabGridSize {
+                    cols: cols.unwrap_or(MIN_COLS).max(MIN_COLS),
+                    rows: rows.unwrap_or(MIN_ROWS).max(MIN_ROWS),
+                    cell_w_px: cell_w_px.unwrap_or(DEFAULT_CELL_W_PX).max(1),
+                    cell_h_px: cell_h_px.unwrap_or(DEFAULT_CELL_H_PX).max(1),
+                };
                 let tab_id = {
                     let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-                    store.create_tab(&workspace_id, cwd.clone())
+                    match store.create_tab(&workspace_id, cwd.clone()) {
+                        Ok(tid) => {
+                            let _ = store.set_tab_size(&tid, size.cols, size.rows);
+                            Ok(tid)
+                        }
+                        Err(e) => Err(e),
+                    }
                 };
                 match tab_id {
                     Ok(tab_id) => {
-                        let size = TabGridSize {
-                            cols: cols.unwrap_or(MIN_COLS).max(MIN_COLS),
-                            rows: rows.unwrap_or(MIN_ROWS).max(MIN_ROWS),
-                            cell_w_px: cell_w_px.unwrap_or(DEFAULT_CELL_W_PX).max(1),
-                            cell_h_px: cell_h_px.unwrap_or(DEFAULT_CELL_H_PX).max(1),
-                        };
                         if let Err(e) = self.create_and_spawn_tab_session(
                             &tab_id,
                             size,
@@ -1206,7 +1515,9 @@ impl ServerManager {
                             self.send_error_to(client_id, "spawn_failed", e.to_string());
                             return Ok(());
                         }
-                        self.persist_named_workspaces();
+                        self.set_active_workspace_id(Some(workspace_id));
+                        self.mark_state_dirty();
+                        self.persist_state_now();
                         self.broadcast_state_snapshot();
                     }
                     Err(e) => self.send_error_to(client_id, "store_error", e.to_string()),
@@ -1220,8 +1531,10 @@ impl ServerManager {
                 match res {
                     Ok(_outcome) => {
                         self.teardown_tab_session(&tab_id);
+                        self.history_writer.remove_tab_dir(&tab_id).await;
                         self.clear_clients_viewing_tab(&tab_id);
-                        self.persist_named_workspaces();
+                        self.mark_state_dirty();
+                        self.persist_state_now();
                         self.broadcast_state_snapshot();
                     }
                     Err(e) => self.send_error_to(client_id, "store_error", e.to_string()),
@@ -1237,7 +1550,8 @@ impl ServerManager {
                 };
                 match res {
                     Ok(()) => {
-                        self.persist_named_workspaces();
+                        self.mark_state_dirty();
+                        self.persist_state_now();
                         self.broadcast_state_snapshot();
                     }
                     Err(e) => self.send_error_to(client_id, "store_error", e.to_string()),
@@ -1254,7 +1568,8 @@ impl ServerManager {
                 };
                 match res {
                     Ok(()) => {
-                        self.persist_named_workspaces();
+                        self.mark_state_dirty();
+                        self.persist_state_now();
                         self.broadcast_state_snapshot();
                     }
                     Err(e) => self.send_error_to(client_id, "store_error", e.to_string()),
@@ -1315,6 +1630,9 @@ impl ServerManager {
             ClientControl::Ping { nonce } => {
                 self.send_control_to(client_id, &ServerControl::Pong { nonce });
             }
+            ClientControl::ClearHistoryCache => {
+                self.handle_clear_history_cache(client_id).await;
+            }
             ClientControl::ShutdownServer => {
                 self.handle_shutdown_server(client_id);
             }
@@ -1345,7 +1663,7 @@ impl ServerManager {
             return;
         }
 
-        let (is_local, effective_kind, sender) = {
+        let (is_local, sender) = {
             let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
             let Some(rec) = clients.get_mut(&client_id) else {
                 return;
@@ -1364,7 +1682,7 @@ impl ServerManager {
             rec.hello_done = true;
             rec.vt_build_id = vt_build_id;
             rec.supports_snapshot = supports_snapshot;
-            (rec.is_local, effective_kind, rec.sender.clone())
+            (rec.is_local, rec.sender.clone())
         };
 
         // Apply host appearance preference only from local desktop clients (4A).
@@ -1372,40 +1690,6 @@ impl ServerManager {
             && let Some(d) = dark
         {
             self.apply_host_appearance(d);
-        }
-
-        // Auto-create 1 unnamed workspace + 1 tab when a local desktop connects and global store is empty.
-        let mut created_initial = false;
-        if is_local && effective_kind == ClientKind::LocalDesktop {
-            let need_initial = self
-                .store
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .workspaces()
-                .is_empty();
-            if need_initial {
-                let (_, tab_id) = {
-                    let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-                    store.create_workspace(
-                        None,
-                        DEFAULT_WORKSPACE_COLOR.to_string(),
-                        DEFAULT_WORKSPACE_ICON_ID.to_string(),
-                    )
-                };
-                let default_size = TabGridSize {
-                    cols: MIN_COLS,
-                    rows: MIN_ROWS,
-                    cell_w_px: DEFAULT_CELL_W_PX,
-                    cell_h_px: DEFAULT_CELL_H_PX,
-                };
-                if let Err(e) = self.create_and_spawn_tab_session(&tab_id, default_size, None) {
-                    tracing::error!(tab_id = %tab_id, error = %e, "failed to spawn initial local tab");
-                    let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = store.close_tab(&tab_id);
-                } else {
-                    created_initial = true;
-                }
-            }
         }
 
         let cfg = self.config();
@@ -1422,19 +1706,15 @@ impl ServerManager {
             server_pid: std::process::id(),
             server_instance_id: self.server_instance_id.clone(),
             resize_pull_scrollback: !cfg!(target_os = "windows"),
-            scrollback_max_bytes: cfg.scrollback_max_bytes,
+            scrollback_max_bytes: effective_scrollback_max_bytes(&cfg),
             continuation_max_bytes: CONTINUATION_MAX_BYTES,
             is_local,
             conpty_fallback,
             client_id,
+            search_url_template: Some(cfg.content.search_url_template.clone()),
         };
         sender.enqueue_control(&welcome);
-
-        if created_initial {
-            self.broadcast_state_snapshot();
-        } else {
-            self.send_state_snapshot_to(client_id);
-        }
+        self.send_state_snapshot_to(client_id);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1463,8 +1743,12 @@ impl ServerManager {
             }
             ws_id
         };
+        if let Some(ref wid) = ws_id {
+            self.set_active_workspace_id(Some(wid.clone()));
+            self.schedule_state_persist();
+        }
 
-        let (sender, client_kind, use_snapshot, old_tab_if_focused, is_focused) = {
+        let (sender, client_kind, use_snapshot, prev_tab, old_tab_if_focused, is_focused) = {
             let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
             let Some(rec) = clients.get_mut(&client_id) else {
                 return;
@@ -1475,7 +1759,7 @@ impl ServerManager {
             let same_build = rec.vt_build_id.as_deref() == Some(dorat_vt::vt_build_id());
             let use_snap = prefer_snapshot && rec.supports_snapshot && same_build;
             let old_focused = if rec.focused && prev_tab.as_deref() != Some(tab_id) {
-                prev_tab
+                prev_tab.clone()
             } else {
                 None
             };
@@ -1483,6 +1767,7 @@ impl ServerManager {
                 rec.sender.clone(),
                 rec.kind,
                 use_snap,
+                prev_tab,
                 old_focused,
                 rec.focused,
             )
@@ -1499,8 +1784,8 @@ impl ServerManager {
             self.clear_tab_attention_if_set(tab_id);
         }
 
-        // Attach and synchronize the client FIRST so catch-up / initial sync frames always
-        // precede any attach-triggered `PtyResizeEvent` and `TabResized`.
+        // Strict Dormant wake step 1: attach & synchronize the client FIRST so restored screen
+        // history / Ready / FormatterSync frames strictly precede any resize or wake output.
         if let Err(e) = tab
             .attach_client(
                 client_id,
@@ -1515,8 +1800,19 @@ impl ServerManager {
             return;
         }
 
-        // Apply optional attach-time resize subject to authorization & Decision 3 arbitration
-        // strictly AFTER attach_client has queued catch-up / Ready / FormatterSync.
+        // Throttled (>= 1s) foreground CWD sampling on tab switches (macOS proc_pidinfo),
+        // strictly AFTER attach_client and without broadcasting unsolicited StateSnapshot frames.
+        if prev_tab.as_deref() != Some(tab_id) {
+            if let Some(ref prev_tid) = prev_tab {
+                self.sample_tab_foreground_cwd(prev_tid, true);
+            }
+            if !tab.is_dormant() {
+                self.sample_tab_foreground_cwd(tab_id, true);
+            }
+        }
+
+        // Strict Dormant wake step 2: apply attach-time resize subject to authorization &
+        // Decision 3 arbitration strictly AFTER attach_client and BEFORE spawning a dormant PTY.
         if let (Some(c), Some(r)) = (cols, rows) {
             let effective_reason = reason.unwrap_or(match client_kind {
                 ClientKind::Web => ResizeReason::WebInitialAttach,
@@ -1533,6 +1829,31 @@ impl ServerManager {
                 cell_h_px.unwrap_or(DEFAULT_CELL_H_PX),
                 effective_reason,
             );
+        }
+
+        // Strict Dormant wake steps 3 & 4: if this tab was `Dormant` and we won the wake race,
+        // emit `\r\n` if primary cursor column > 0, then spawn the shell PTY at the settled size.
+        if tab.clear_dormant() {
+            let (cx, _cy) = tab.cursor_position();
+            if cx > 0 {
+                let events = tab.process_pty_output(b"\r\n".to_vec());
+                self.dispatch_terminal_events(tab_id, events);
+            }
+            let saved_cwd = self
+                .store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tab(tab_id)
+                .and_then(|t| t.cwd.clone())
+                .map(PathBuf::from);
+            let cfg = self.config();
+            let pty_gen = tab.next_pty_gen();
+            if let Err(e) = self.spawn_pty_for_tab(&tab, pty_gen, cfg.shell, Vec::new(), saved_cwd)
+            {
+                tracing::warn!(tab_id = %tab_id, error = %e, "failed to wake dormant tab PTY");
+                tab.set_dormant(true);
+                self.send_error_to(client_id, "spawn_failed", e.to_string());
+            }
         }
     }
 
@@ -1603,6 +1924,11 @@ impl ServerManager {
         // 3. Enforce minimum 80x25 grid and apply resize.
         match tab.resize(cols, rows, cell_w_px, cell_h_px) {
             Ok(Some((new_size, seq))) => {
+                {
+                    let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = store.set_tab_size(tab_id, new_size.cols, new_size.rows);
+                }
+                self.schedule_state_persist();
                 let msg = ServerControl::TabResized {
                     tab_id: tab_id.to_string(),
                     cols: new_size.cols,
@@ -1637,7 +1963,7 @@ impl ServerManager {
             let prev = rec.viewed_tab_id.clone();
             if let Some(tid) = tab_id {
                 rec.viewed_tab_id = Some(tid);
-                rec.viewed_workspace_id = resolved_ws_id;
+                rec.viewed_workspace_id = resolved_ws_id.clone();
             }
             rec.focused = focused;
             if focused {
@@ -1645,6 +1971,13 @@ impl ServerManager {
             }
             (prev, rec.viewed_tab_id.clone())
         };
+
+        if focused
+            && let Some(wid) = resolved_ws_id
+        {
+            self.set_active_workspace_id(Some(wid));
+            self.schedule_state_persist();
+        }
 
         // If client switched tabs, clear its focus on the previous tab first.
         if prev_tab != cur_tab
@@ -1684,6 +2017,7 @@ impl ServerManager {
         }
         let cfg = self.config();
         let vt_theme = self.resolve_vt_theme(&cfg);
+        let effective_sb = effective_scrollback_max_bytes(&cfg);
         let tabs: Vec<Arc<TabSession>> = self
             .tabs
             .lock()
@@ -1692,7 +2026,7 @@ impl ServerManager {
             .cloned()
             .collect();
         for tab in tabs {
-            let _ = tab.apply_config_update(&vt_theme, cfg.scrollback_max_bytes);
+            let _ = tab.apply_config_update(&vt_theme, effective_sb, cfg.history.screen_max_lines);
         }
     }
 
@@ -1740,6 +2074,27 @@ impl ServerManager {
         }
     }
 
+    async fn handle_clear_history_cache(&self, client_id: u64) {
+        if !self.is_client_local(client_id) {
+            self.send_error_to(
+                client_id,
+                "forbidden",
+                "ClearHistoryCache is only permitted from local IPC clients",
+            );
+            return;
+        }
+        let valid_tab_ids: HashSet<String> = {
+            let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.tabs().into_iter().map(|t| t.id).collect()
+        };
+        if let Err(e) = self.history_writer.flush_and_clear_all(valid_tab_ids).await {
+            tracing::warn!(error = %e, "ClearHistoryCache failed");
+            self.send_error_to(client_id, "clear_history_failed", e.to_string());
+            return;
+        }
+        self.persist_state_now();
+    }
+
     fn handle_shutdown_server(&self, client_id: u64) {
         let (is_local, sender) = {
             let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
@@ -1774,7 +2129,8 @@ impl ServerManager {
             .tab(tab_id)
             .and_then(|t| t.cwd.clone());
 
-        // Bump generation and abort any old PTY consumer BEFORE writing divider / spawning new PTY.
+        // Clear dormant flag, bump generation, and abort any old PTY consumer BEFORE writing divider.
+        tab.clear_dormant();
         let new_gen = tab.next_pty_gen();
         if let Some(old_consumer) = self
             .tab_consumers
@@ -1834,6 +2190,7 @@ impl ServerManager {
         let tab = self
             .tab_session(tab_id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "tab not found"))?;
+        tab.clear_dormant();
         let new_gen = tab.next_pty_gen();
         if let Some(old_consumer) = self
             .tab_consumers
@@ -1857,7 +2214,15 @@ impl ServerManager {
     ) -> Result<Arc<TabSession>, ServerError> {
         let cfg = self.config();
         let vt_theme = self.resolve_vt_theme(&cfg);
-        let tab = TabSession::new(tab_id.to_string(), size, cfg.scrollback_max_bytes, &vt_theme)?;
+        let effective_sb = effective_scrollback_max_bytes(&cfg);
+        let tab = TabSession::new(
+            tab_id.to_string(),
+            size,
+            effective_sb,
+            cfg.history.screen_max_lines,
+            &vt_theme,
+            Some(self.history_writer.clone()),
+        )?;
         let pty_gen = tab.next_pty_gen();
         self.tabs
             .lock()
@@ -1883,12 +2248,47 @@ impl ServerManager {
         cwd: Option<PathBuf>,
     ) -> io::Result<()> {
         let size = tab.size();
+        let cfg = self.config();
+        let tab_id_str = tab.id().to_string();
+        let (history_file, history_max_entries) =
+            if cfg.history.enabled && cfg.history.shell_max_entries > 0 && is_safe_tab_id(&tab_id_str)
+            {
+                let tab_dir = self.opts.history_dir.join(&tab_id_str);
+                if let Err(e) = std::fs::create_dir_all(&tab_dir) {
+                    tracing::warn!(
+                        tab_id = %tab_id_str,
+                        dir = %tab_dir.display(),
+                        error = %e,
+                        "failed to create per-tab history directory before PTY spawn"
+                    );
+                    (None, 0)
+                } else {
+                    let hist_path = tab_dir.join("shell_history");
+                    if hist_path.exists()
+                        && let Err(e) =
+                            compact_shell_history(&hist_path, cfg.history.shell_max_entries)
+                    {
+                        tracing::warn!(
+                            tab_id = %tab_id_str,
+                            path = %hist_path.display(),
+                            error = %e,
+                            "failed to compact shell_history before PTY spawn"
+                        );
+                    }
+                    (Some(hist_path), cfg.history.shell_max_entries)
+                }
+            } else {
+                (None, 0)
+            };
+
+        let effective_cwd = cwd.filter(|p| p.is_dir());
+        let baseline_cwd = effective_cwd.clone();
         let (out_tx, mut out_rx) = mpsc::channel::<PtyOutputMsg>(256);
 
         let spawn_opts = PtySpawnOpts {
             shell,
             args,
-            cwd,
+            cwd: effective_cwd,
             env: Vec::new(),
             size: PtySize {
                 cols: size.cols,
@@ -1896,11 +2296,19 @@ impl ServerManager {
                 cell_w_px: size.cell_w_px,
                 cell_h_px: size.cell_h_px,
             },
+            tab_id: Some(tab_id_str),
+            history_file,
+            history_max_entries,
         };
 
         let pty = Arc::new(spawn_pty(spawn_opts, move |msg| {
             let _ = out_tx.blocking_send(msg);
         })?);
+
+        // Seed OS CWD baseline after child execve so subsequent `cd` changes are detected
+        // while an unchanged local shell cwd never clobbers OSC 7 updates.
+        let initial_os_cwd = baseline_cwd.or_else(|| pty.foreground_cwd());
+        tab.reset_os_cwd_baseline(initial_os_cwd);
 
         if let Some(old) = tab.replace_pty(Some(pty)) {
             teardown_ptys_async(vec![old]);
@@ -2007,8 +2415,10 @@ impl ServerManager {
             Ok(Some(_close_outcome)) => {
                 // Clean exit 0 (non-signaled): auto-closed by WorkspaceStore (Decision 1A).
                 self.teardown_tab_session(tab_id);
+                self.history_writer.remove_tab_dir_nowait(tab_id);
                 self.clear_clients_viewing_tab(tab_id);
-                self.persist_named_workspaces();
+                self.mark_state_dirty();
+                self.persist_state_now();
                 self.broadcast_control(&ServerControl::TabExited {
                     tab_id: tab_id.to_string(),
                     code: status.code,
@@ -2052,6 +2462,7 @@ impl ServerManager {
                     let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
                     if store.set_tab_title(tab_id, title).is_ok() {
                         state_dirty = true;
+                        persist_needed = true;
                     }
                 }
                 TerminalEvent::PwdChanged(raw_uri) => {
@@ -2062,13 +2473,7 @@ impl ServerManager {
                         let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
                         if store.set_tab_cwd(tab_id, Some(cwd_str)).is_ok() {
                             state_dirty = true;
-                            if let Some(tab) = store.tab(tab_id)
-                                && store
-                                    .workspace(&tab.workspace_id)
-                                    .is_some_and(Workspace::is_named)
-                            {
-                                persist_needed = true;
-                            }
+                            persist_needed = true;
                         }
                     }
                 }
@@ -2137,7 +2542,7 @@ impl ServerManager {
         }
 
         if persist_needed {
-            self.persist_named_workspaces();
+            self.schedule_state_persist();
         }
         if state_dirty {
             self.broadcast_state_snapshot();
@@ -2233,12 +2638,92 @@ impl ServerManager {
         ghostty_theme_to_vt(&theme)
     }
 
-    fn persist_named_workspaces(&self) {
-        let path = self.workspaces_path();
-        let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = store.save_named_workspaces(&path) {
-            tracing::warn!(error = %e, path = %path.display(), "failed to persist named workspaces");
+    fn set_active_workspace_id(&self, ws_id: Option<WorkspaceId>) {
+        let mut active = self
+            .active_workspace_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *active != ws_id {
+            *active = ws_id;
+            self.mark_state_dirty();
         }
+    }
+
+    fn mark_state_dirty(&self) {
+        self.state_version.fetch_add(1, Ordering::Release);
+    }
+
+    fn schedule_state_persist(&self) {
+        self.mark_state_dirty();
+        self.history_writer.schedule_state_save();
+    }
+
+    fn persist_state_now(&self) {
+        let _save_guard = self
+            .state_save_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let path = self.state_path();
+        let target_ver = self.state_version.load(Ordering::Acquire);
+        if self.persisted_state_version.load(Ordering::Acquire) >= target_ver && path.exists() {
+            return;
+        }
+        let store_snapshot = {
+            self.store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        };
+        let active_ws = {
+            let active = self
+                .active_workspace_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            active
+                .filter(|id| store_snapshot.workspace(id).is_some())
+                .or_else(|| store_snapshot.workspaces().first().map(|w| w.id.clone()))
+        };
+        if let Err(e) = store_snapshot.save_all_state(&path, active_ws.as_deref()) {
+            tracing::warn!(error = %e, path = %path.display(), "failed to persist state.json");
+        } else {
+            self.persisted_state_version
+                .store(target_ver, Ordering::Release);
+        }
+    }
+
+    /// Samples foreground process CWD from a live PTY (macOS `proc_pidinfo`) off-lock and
+    /// updates `WorkspaceStore` ONLY when the OS CWD actually changed since baseline or no
+    /// CWD (e.g. OSC 7) has been recorded yet — preventing unchanged local shell CWD from
+    /// clobbering OSC 7 updates and never emitting unsolicited `StateSnapshot` frames on attach.
+    fn sample_tab_foreground_cwd(&self, tab_id: &str, throttled: bool) -> bool {
+        let Some(tab) = self.tab_session(tab_id) else {
+            return false;
+        };
+        if throttled && !tab.should_sample_cwd(CWD_SAMPLE_MIN_INTERVAL) {
+            return false;
+        }
+        let Some(cwd_path) = tab.foreground_cwd() else {
+            return false;
+        };
+        let os_cwd_changed = tab.record_sampled_os_cwd(cwd_path.clone());
+        let cwd_str = cwd_path.to_string_lossy().into_owned();
+        if cwd_str.is_empty() {
+            return false;
+        }
+        let updated = {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let existing = store.tab(tab_id).and_then(|t| t.cwd.as_deref());
+            if (os_cwd_changed || existing.is_none()) && existing != Some(cwd_str.as_str()) {
+                store.set_tab_cwd(tab_id, Some(cwd_str)).is_ok()
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.schedule_state_persist();
+        }
+        updated
     }
 
     fn client_sender(&self, client_id: u64) -> Option<ClientSender> {
@@ -2267,12 +2752,14 @@ impl ServerManager {
 
     fn send_state_snapshot_to(&self, client_id: u64) {
         let (workspaces, tabs, tab_sizes) = self.workspaces_snapshot();
+        let active_workspace_id = self.active_workspace_id();
         self.send_control_to(
             client_id,
             &ServerControl::StateSnapshot {
                 workspaces,
                 tabs,
                 tab_sizes,
+                active_workspace_id,
             },
         );
     }
@@ -2293,12 +2780,41 @@ impl ServerManager {
 
     fn broadcast_state_snapshot(&self) {
         let (workspaces, tabs, tab_sizes) = self.workspaces_snapshot();
+        let active_workspace_id = self.active_workspace_id();
         self.broadcast_control(&ServerControl::StateSnapshot {
             workspaces,
             tabs,
             tab_sizes,
+            active_workspace_id,
         });
     }
+}
+
+fn backup_corrupt_state_file(state_path: &Path) -> Option<PathBuf> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let parent = state_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    for attempt in 0u32..32 {
+        let name = if attempt == 0 {
+            format!("state.json.corrupt.{ts}")
+        } else {
+            format!("state.json.corrupt.{ts}.{attempt}")
+        };
+        let candidate = parent.join(name);
+        if candidate.exists() {
+            continue;
+        }
+        if std::fs::rename(state_path, &candidate).is_ok() {
+            return Some(candidate);
+        }
+    }
+    let _ = std::fs::remove_file(state_path);
+    None
 }
 
 fn generate_server_instance_id() -> String {

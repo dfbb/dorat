@@ -1,13 +1,15 @@
+pub mod history;
 pub mod http;
 pub mod ipc;
 pub mod manager;
 pub mod session;
 pub mod web_assets;
 
+pub use history::{HistoryThresholds, HistoryWriter};
 pub use http::{HttpError, RemoteHttpHandle, select_server_close_frame, spawn_remote_http};
 pub use ipc::{
-    ensure_local_server_running, is_local_server_running, run_server, run_server_with_manager,
-    send_server_admin_cmd,
+    ensure_local_server_running, ensure_local_server_running_with_history_dir,
+    is_local_server_running, run_server, run_server_with_manager, send_server_admin_cmd,
 };
 pub use manager::{ServerManager, ServerOpts, ServerStatus};
 pub use session::{

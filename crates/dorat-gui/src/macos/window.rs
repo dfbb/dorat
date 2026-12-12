@@ -17,6 +17,8 @@ use dorat_client::{
     TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics, min_desktop_window_size,
 };
 use dorat_core::config::{Config, load_config_lenient};
+use dorat_core::history_format::{WindowGeometry, load_window_geometry, save_window_geometry};
+use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods, KeybindingsConfig};
 use dorat_core::protocol::ClientKind;
 use dorat_core::workspace::{TabId, WorkspaceId};
 use dorat_vt::{KeyAction, KeyInput, Mods, MouseAction, MouseButton, MouseInput};
@@ -24,11 +26,11 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAppearanceCustomization, NSApplication,
-    NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType, NSBeep, NSColor,
-    NSEvent, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSPasteboard,
-    NSPasteboardTypeString, NSRequestUserAttentionType, NSTextField, NSTextInputClient, NSView,
-    NSWindow, NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSAppearanceCustomization, NSApplication, NSApplicationActivationPolicy,
+    NSApplicationDelegate, NSBackingStoreType, NSBeep, NSColor, NSCursor, NSEvent,
+    NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString,
+    NSRequestUserAttentionType, NSScreen, NSTextInputClient, NSTrackingRectTag, NSView, NSWindow,
+    NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSData, NSInteger,
@@ -39,11 +41,25 @@ use objc2_quartz_core::CALayer;
 
 use crate::icons_atlas::APP_ICON_PNG_128;
 use crate::macos::metal::MetalRenderer;
+use crate::window_state::{MonitorWorkArea, clamp_geometry_to_monitors, open_external_url};
 use crate::{GuiEndpoint, GuiError, GuiLaunchOpts};
 
 const DEFAULT_WINDOW_W: f64 = 1040.0;
 const DEFAULT_WINDOW_H: f64 = 680.0;
 const DEFERRED_RETRY_NS: i64 = 8_000_000; // 8ms (~1 frame at 120Hz) one-shot vsync retry when all IOSurfaces are in use
+const GEOMETRY_SAVE_DEBOUNCE_NS: i64 = 300_000_000; // 300ms debounce for window.json persistence
+
+const SELECT_TAB_ACTIONS: [KeyActionId; 9] = [
+    KeyActionId::SelectTab1,
+    KeyActionId::SelectTab2,
+    KeyActionId::SelectTab3,
+    KeyActionId::SelectTab4,
+    KeyActionId::SelectTab5,
+    KeyActionId::SelectTab6,
+    KeyActionId::SelectTab7,
+    KeyActionId::SelectTab8,
+    KeyActionId::SelectTab9,
+];
 
 // ---------------------------------------------------------------------------
 // Global Main-Thread Application & Window State
@@ -66,17 +82,38 @@ struct WindowEntry {
     deferred_retry_scheduled: Arc<AtomicBool>,
     last_has_exit_banner: bool,
     config: Config,
+    preview_font_family: Option<String>,
+    committed_cell_pt: (f32, f32),
+    preview_resized_dirty: bool,
     preedit: String,
     marked_selected: NSRange,
     ime_handled_keydown: bool,
     last_chrome: Option<ChromeLayout>,
-    last_preedit_rect: Option<RectF>,
+    last_ime_cursor_rect: Option<RectF>,
+    hand_cursor_active: bool,
     scroll_accum_px: f64,
     drag_tab: Option<(WorkspaceId, TabId)>,
     last_reorder_target: Option<usize>,
     drag_window: Option<(NSPoint, NSPoint)>,
     mouse_in_terminal: bool,
     any_mouse_button_down: bool,
+}
+
+impl WindowEntry {
+    fn effective_font_family(&self) -> &str {
+        self.preview_font_family
+            .as_deref()
+            .unwrap_or(&self.config.font_family)
+    }
+
+    fn committed_cell_pt_for_min_size(&self) -> (f32, f32) {
+        if self.preview_font_family.is_some() {
+            self.committed_cell_pt
+        } else {
+            let m = self.renderer.font_metrics();
+            (m.cell_w_pt(), m.cell_h_pt())
+        }
+    }
 }
 
 struct AppState {
@@ -87,7 +124,9 @@ struct AppState {
     cascade_point: NSPoint,
     windows: HashMap<u64, WindowEntry>,
     active_window_id: Option<u64>,
-    _menu_handler: Option<Retained<DoratMenuHandler>>,
+    cached_monospace_fonts: Option<Vec<String>>,
+    geometry_save_seq: u64,
+    menu_handler: Option<Retained<DoratMenuHandler>>,
     _app_delegate: Option<Retained<DoratAppDelegate>>,
 }
 
@@ -120,12 +159,19 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
 
     let (endpoint, client_kind) = convert_endpoint(&opts.endpoint);
     let is_remote = client_kind != ClientKind::LocalDesktop;
+    let (initial_config, _) = load_config_lenient(&opts.config_path);
 
     let app_delegate = DoratAppDelegate::new(mtm);
     app.setDelegate(Some(ProtocolObject::from_ref(&*app_delegate)));
 
     let menu_handler = DoratMenuHandler::new(mtm);
-    install_native_menus(&app, &menu_handler, !is_remote, mtm);
+    rebuild_native_menus(
+        &app,
+        &menu_handler,
+        &initial_config.keybindings,
+        !is_remote,
+        mtm,
+    );
 
     APP_STATE.with(|cell| {
         *cell.borrow_mut() = Some(AppState {
@@ -136,7 +182,9 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
             cascade_point: NSPoint::new(0.0, 0.0),
             windows: HashMap::new(),
             active_window_id: None,
-            _menu_handler: Some(menu_handler),
+            cached_monospace_fonts: None,
+            geometry_save_seq: 0,
+            menu_handler: Some(menu_handler),
             _app_delegate: Some(app_delegate),
         });
     });
@@ -198,12 +246,13 @@ fn convert_endpoint(ep: &GuiEndpoint) -> (Endpoint, ClientKind) {
 }
 
 // ---------------------------------------------------------------------------
-// Native Minimal NSMenu Setup
+// Dynamic NSMenu Setup (Driven by All 24 Configurable Keybindings)
 // ---------------------------------------------------------------------------
 
-fn install_native_menus(
+fn rebuild_native_menus(
     app: &NSApplication,
     handler: &DoratMenuHandler,
+    keybindings: &KeybindingsConfig,
     allow_stop_server: bool,
     mtm: MainThreadMarker,
 ) {
@@ -213,24 +262,36 @@ fn install_native_menus(
     // 1. App menu (dorat)
     let app_item = NSMenuItem::new(mtm);
     let app_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("dorat"));
-    add_menu_item(
+    add_bound_menu_item(
         &app_menu,
-        "Quit dorat (Keep Background Sessions)",
-        sel!(quitGuiOnly:),
-        "q",
-        NSEventModifierFlags::Command,
+        "Settings…",
+        sel!(openSettings:),
+        KeyActionId::OpenSettings,
+        keybindings,
         Some(target),
         0,
         true,
         mtm,
     );
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add_menu_item(
+    add_bound_menu_item(
+        &app_menu,
+        "Quit dorat (Keep Background Sessions)",
+        sel!(quitGuiOnly:),
+        KeyActionId::QuitGui,
+        keybindings,
+        Some(target),
+        0,
+        true,
+        mtm,
+    );
+    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_bound_menu_item(
         &app_menu,
         "退出并结束全部后台会话 (Quit & Stop Server)",
         sel!(quitAndStopServer:),
-        "Q",
-        NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+        KeyActionId::QuitStopServer,
+        keybindings,
         Some(target),
         0,
         allow_stop_server,
@@ -242,49 +303,61 @@ fn install_native_menus(
     // 2. Shell / Tab menu
     let shell_item = NSMenuItem::new(mtm);
     let shell_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Shell"));
-    add_menu_item(
+    add_bound_menu_item(
         &shell_menu,
         "New Window",
         sel!(newWindow:),
-        "n",
-        NSEventModifierFlags::Command,
+        KeyActionId::NewWindow,
+        keybindings,
         Some(target),
         0,
         true,
         mtm,
     );
-    add_menu_item(
+    add_bound_menu_item(
         &shell_menu,
         "New Tab",
         sel!(newTab:),
-        "t",
-        NSEventModifierFlags::Command,
+        KeyActionId::NewTab,
+        keybindings,
         Some(target),
         0,
         true,
         mtm,
     );
-    add_menu_item(
+    add_bound_menu_item(
         &shell_menu,
         "Close Tab",
         sel!(closeActiveTab:),
-        "w",
-        NSEventModifierFlags::Command,
+        KeyActionId::CloseTab,
+        keybindings,
         Some(target),
         0,
         true,
         mtm,
     );
     shell_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    for idx in 1..=9usize {
-        add_menu_item(
+    add_bound_menu_item(
+        &shell_menu,
+        "Toggle Workspaces",
+        sel!(toggleWorkspace:),
+        KeyActionId::ToggleWorkspace,
+        keybindings,
+        Some(target),
+        0,
+        true,
+        mtm,
+    );
+    shell_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    for (idx, action_id) in SELECT_TAB_ACTIONS.iter().copied().enumerate() {
+        add_bound_menu_item(
             &shell_menu,
-            &format!("Select Tab {idx}"),
+            &format!("Select Tab {}", idx + 1),
             sel!(selectTabByTag:),
-            &idx.to_string(),
-            NSEventModifierFlags::Command,
+            action_id,
+            keybindings,
             Some(target),
-            (idx - 1) as NSInteger,
+            idx as NSInteger,
             true,
             mtm,
         );
@@ -295,23 +368,23 @@ fn install_native_menus(
     // 3. Edit menu
     let edit_item = NSMenuItem::new(mtm);
     let edit_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Edit"));
-    add_menu_item(
+    add_bound_menu_item(
         &edit_menu,
         "Copy",
         sel!(copySelection:),
-        "c",
-        NSEventModifierFlags::Command,
+        KeyActionId::Copy,
+        keybindings,
         Some(target),
         0,
         true,
         mtm,
     );
-    add_menu_item(
+    add_bound_menu_item(
         &edit_menu,
         "Paste",
         sel!(pasteClipboard:),
-        "v",
-        NSEventModifierFlags::Command,
+        KeyActionId::Paste,
+        keybindings,
         Some(target),
         0,
         true,
@@ -320,48 +393,60 @@ fn install_native_menus(
     edit_item.setSubmenu(Some(&edit_menu));
     main_menu.addItem(&edit_item);
 
-    // 4. View menu (Font Size)
+    // 4. View menu (Font Size & Scrollback)
     let view_item = NSMenuItem::new(mtm);
     let view_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("View"));
-    add_menu_item(
+    add_bound_menu_item(
         &view_menu,
         "Increase Font Size",
         sel!(increaseFontSize:),
-        "+",
-        NSEventModifierFlags::Command,
+        KeyActionId::FontSizeIncrease,
+        keybindings,
         Some(target),
         0,
         true,
         mtm,
     );
-    add_menu_item(
-        &view_menu,
-        "Increase Font Size (=)",
-        sel!(increaseFontSize:),
-        "=",
-        NSEventModifierFlags::Command,
-        Some(target),
-        0,
-        true,
-        mtm,
-    );
-    add_menu_item(
+    add_bound_menu_item(
         &view_menu,
         "Decrease Font Size",
         sel!(decreaseFontSize:),
-        "-",
-        NSEventModifierFlags::Command,
+        KeyActionId::FontSizeDecrease,
+        keybindings,
         Some(target),
         0,
         true,
         mtm,
     );
-    add_menu_item(
+    add_bound_menu_item(
         &view_menu,
         "Reset Font Size",
         sel!(resetFontSize:),
-        "0",
-        NSEventModifierFlags::Command,
+        KeyActionId::FontSizeReset,
+        keybindings,
+        Some(target),
+        0,
+        true,
+        mtm,
+    );
+    view_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_bound_menu_item(
+        &view_menu,
+        "Scroll Page Up",
+        sel!(scrollPageUp:),
+        KeyActionId::ScrollPageUp,
+        keybindings,
+        Some(target),
+        0,
+        true,
+        mtm,
+    );
+    add_bound_menu_item(
+        &view_menu,
+        "Scroll Page Down",
+        sel!(scrollPageDown:),
+        KeyActionId::ScrollPageDown,
+        keybindings,
         Some(target),
         0,
         true,
@@ -373,13 +458,13 @@ fn install_native_menus(
     // 5. Window menu
     let window_item = NSMenuItem::new(mtm);
     let window_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Window"));
-    add_menu_item(
+    add_bound_menu_item(
         &window_menu,
         "Minimize",
-        sel!(performMiniaturize:),
-        "m",
-        NSEventModifierFlags::Command,
-        None,
+        sel!(minimizeWindow:),
+        KeyActionId::MinimizeWindow,
+        keybindings,
+        Some(target),
         0,
         true,
         mtm,
@@ -400,6 +485,38 @@ fn install_native_menus(
 
     app.setMainMenu(Some(&main_menu));
     app.setWindowsMenu(Some(&window_menu));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_bound_menu_item(
+    menu: &NSMenu,
+    title: &str,
+    action: objc2::runtime::Sel,
+    action_id: KeyActionId,
+    keybindings: &KeybindingsConfig,
+    target: Option<&AnyObject>,
+    tag: NSInteger,
+    enabled: bool,
+    mtm: MainThreadMarker,
+) {
+    let (key_equiv, mods) = match keybindings.get(action_id) {
+        Some(binding) => match binding.key.macos_key_equivalent() {
+            Some(eq) => (eq, key_mods_to_nsevent_flags(binding.mods)),
+            None => (String::new(), NSEventModifierFlags::empty()),
+        },
+        None => (String::new(), NSEventModifierFlags::empty()),
+    };
+    add_menu_item(
+        menu,
+        title,
+        action,
+        &key_equiv,
+        mods,
+        target,
+        tag,
+        enabled,
+        mtm,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -434,22 +551,129 @@ fn add_menu_item(
 }
 
 // ---------------------------------------------------------------------------
+// Window Geometry Persistence (`<history_dir>/window.json`)
+// ---------------------------------------------------------------------------
+
+fn collect_macos_monitors(mtm: MainThreadMarker) -> Vec<MonitorWorkArea> {
+    let screens = NSScreen::screens(mtm);
+    let count = screens.count();
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let screen = screens.objectAtIndex(i);
+        let vf = screen.visibleFrame();
+        let area = MonitorWorkArea::new(vf.origin.x, vf.origin.y, vf.size.width, vf.size.height);
+        if area.is_valid() {
+            out.push(area);
+        }
+    }
+    out
+}
+
+fn capture_window_geometry(window: &NSWindow) -> WindowGeometry {
+    let frame = window.frame();
+    let screen_hint = window.screen().map(|s| s.localizedName().to_string());
+    WindowGeometry {
+        x: frame.origin.x,
+        y: frame.origin.y,
+        width: frame.size.width,
+        height: frame.size.height,
+        maximized: window.isZoomed(),
+        screen_hint,
+    }
+}
+
+fn save_window_geometry_now(window_id: u64) {
+    let payload = with_app_state(|state| {
+        let entry = state.windows.get(&window_id)?;
+        if entry.window.isMiniaturized() {
+            return None;
+        }
+        let geom = capture_window_geometry(&entry.window);
+        if !geom.is_valid() {
+            return None;
+        }
+        Some((state.opts.history_dir.join("window.json"), geom))
+    })
+    .flatten();
+
+    if let Some((path, geom)) = payload
+        && let Err(e) = save_window_geometry(&path, &geom)
+    {
+        tracing::warn!(error = %e, path = %path.display(), "failed to save window.json");
+    }
+}
+
+fn save_all_window_geometries() {
+    let payload = with_app_state(|state| {
+        let target_id = state
+            .active_window_id
+            .filter(|id| state.windows.contains_key(id))
+            .or_else(|| state.windows.keys().next().copied())?;
+        let entry = state.windows.get(&target_id)?;
+        if entry.window.isMiniaturized() {
+            return None;
+        }
+        let geom = capture_window_geometry(&entry.window);
+        if !geom.is_valid() {
+            return None;
+        }
+        Some((state.opts.history_dir.join("window.json"), geom))
+    })
+    .flatten();
+
+    if let Some((path, geom)) = payload
+        && let Err(e) = save_window_geometry(&path, &geom)
+    {
+        tracing::warn!(error = %e, path = %path.display(), "failed to save window.json");
+    }
+}
+
+fn schedule_debounced_geometry_save(window_id: u64) {
+    let seq = with_app_state(|state| {
+        state.geometry_save_seq = state.geometry_save_seq.wrapping_add(1);
+        state.geometry_save_seq
+    });
+    let Some(seq) = seq else {
+        return;
+    };
+    let when = DispatchTime::NOW.time(GEOMETRY_SAVE_DEBOUNCE_NS);
+    let _ = DispatchQueue::main().after(when, move || {
+        let should_save =
+            with_app_state(|state| state.geometry_save_seq == seq).unwrap_or(false);
+        if should_save {
+            save_window_geometry_now(window_id);
+        }
+    });
+}
+
+fn apply_window_cursor(hand: bool) {
+    if hand {
+        NSCursor::pointingHandCursor().set();
+    } else {
+        NSCursor::arrowCursor().set();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Window Creation, Wake & Rendering
 // ---------------------------------------------------------------------------
 
 fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
-    let (window_id, endpoint, client_kind, config_path, cascade_pt) = with_app_state(|state| {
-        let id = state.next_window_id;
-        state.next_window_id += 1;
-        (
-            id,
-            state.endpoint.clone(),
-            state.client_kind,
-            state.opts.config_path.clone(),
-            state.cascade_point,
-        )
-    })
-    .ok_or_else(|| GuiError::Platform("AppState not initialized".to_string()))?;
+    let (window_id, endpoint, client_kind, config_path, history_dir, cascade_pt, cascade_index) =
+        with_app_state(|state| {
+            let id = state.next_window_id;
+            state.next_window_id += 1;
+            (
+                id,
+                state.endpoint.clone(),
+                state.client_kind,
+                state.opts.config_path.clone(),
+                state.opts.history_dir.clone(),
+                state.cascade_point,
+                state.windows.len(),
+            )
+        })
+        .ok_or_else(|| GuiError::Platform("AppState not initialized".to_string()))?;
 
     let (local_config, _warnings) = load_config_lenient(&config_path);
 
@@ -482,7 +706,58 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
     }
     apply_window_opacity(&window, local_config.opacity);
 
-    if cascade_pt.x == 0.0 && cascade_pt.y == 0.0 {
+    let mut scale_factor = (window.backingScaleFactor() as f32).max(1.0);
+    let mut renderer = MetalRenderer::new(
+        &local_config.font_family,
+        local_config.font_size,
+        scale_factor,
+    )?;
+    let mut metrics = renderer.font_metrics();
+
+    let (min_w_pt, min_h_pt) = min_desktop_window_size(
+        TopBarMetrics::default(),
+        metrics.cell_w_pt(),
+        metrics.cell_h_pt(),
+        false,
+    );
+    let min_w = f64::from(min_w_pt.ceil());
+    let min_h = f64::from(min_h_pt.ceil());
+
+    let geom_path = history_dir.join("window.json");
+    let saved_geom = match load_window_geometry(&geom_path) {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::warn!(error = %e, path = %geom_path.display(), "ignoring corrupt window.json");
+            None
+        }
+    };
+
+    if let Some(saved) = saved_geom {
+        let monitors = collect_macos_monitors(mtm);
+        let clamped = clamp_geometry_to_monitors(&saved, &monitors, min_w, min_h, cascade_index);
+        let target_frame = NSRect::new(
+            NSPoint::new(clamped.x, clamped.y),
+            NSSize::new(clamped.width, clamped.height),
+        );
+        window.setFrame_display(target_frame, false);
+        if clamped.maximized && cascade_index == 0 && !window.isZoomed() {
+            window.zoom(None);
+        }
+        // Re-sync DPI if the restored monitor has a different backing scale factor.
+        let post_scale = (window.backingScaleFactor() as f32).max(1.0);
+        if (post_scale - scale_factor).abs() > 0.01 {
+            scale_factor = post_scale;
+            if let Err(e) = renderer.rebuild_font(
+                &local_config.font_family,
+                local_config.font_size,
+                scale_factor,
+            ) {
+                tracing::warn!(error = %e, "failed to rebuild font atlas for restored screen DPI");
+            } else {
+                metrics = renderer.font_metrics();
+            }
+        }
+    } else if cascade_pt.x == 0.0 && cascade_pt.y == 0.0 {
         window.center();
         let next_pt = window.cascadeTopLeftFromPoint(NSPoint::new(20.0, 20.0));
         with_app_state(|s| s.cascade_point = next_pt);
@@ -491,21 +766,18 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
         with_app_state(|s| s.cascade_point = next_pt);
     }
 
-    let scale_factor = (window.backingScaleFactor() as f32).max(1.0);
-    let renderer = MetalRenderer::new(
-        &local_config.font_family,
-        local_config.font_size,
-        scale_factor,
-    )?;
-    let metrics = renderer.font_metrics();
-
     // Layer-hosting NSView flush to (0,0) covering full window including transparent titlebar.
     let layer = CALayer::layer();
     layer.setContentsScale(f64::from(scale_factor));
     layer.setOpaque(local_config.opacity >= 1.0);
     layer.setContentsGravity(&NSString::from_str("topLeft"));
 
-    let view = DoratView::new(mtm, window_id, frame);
+    let content_frame = window.contentRectForFrameRect(window.frame());
+    let view = DoratView::new(
+        mtm,
+        window_id,
+        NSRect::new(NSPoint::new(0.0, 0.0), content_frame.size),
+    );
     view.setLayer(Some(&layer));
     view.setWantsLayer(true);
 
@@ -559,11 +831,15 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
         deferred_retry_scheduled: Arc::new(AtomicBool::new(false)),
         last_has_exit_banner: false,
         config: local_config,
+        preview_font_family: None,
+        committed_cell_pt: cell_pt,
+        preview_resized_dirty: false,
         preedit: String::new(),
         marked_selected: NSRange::new(0, 0),
         ime_handled_keydown: false,
         last_chrome: None,
-        last_preedit_rect: None,
+        last_ime_cursor_rect: None,
+        hand_cursor_active: false,
         scroll_accum_px: 0.0,
         drag_tab: None,
         last_reorder_target: None,
@@ -749,34 +1025,44 @@ fn sync_backing_scale_and_min_size(wid: u64) {
         if (new_scale - old_scale).abs() <= 0.01 {
             return None;
         }
-        if let Err(e) = entry.renderer.rebuild_font(
-            &entry.config.font_family,
-            entry.config.font_size,
-            new_scale,
-        ) {
+        let family = entry.effective_font_family().to_string();
+        if let Err(e) = entry
+            .renderer
+            .rebuild_font(&family, entry.config.font_size, new_scale)
+        {
             tracing::warn!(error = %e, "failed to rebuild font atlas on DPI change");
             return None;
         }
         entry.layer.setContentsScale(f64::from(new_scale));
         entry.needs_surface_repaint = true;
-        let metrics = entry.renderer.font_metrics();
+        let is_previewing = entry.preview_font_family.is_some();
+        if is_previewing {
+            entry.preview_resized_dirty = true;
+        } else {
+            let metrics = entry.renderer.font_metrics();
+            entry.committed_cell_pt = (metrics.cell_w_pt(), metrics.cell_h_pt());
+        }
+        let (min_cell_w_pt, min_cell_h_pt) = entry.committed_cell_pt_for_min_size();
         Some((
             entry.window.clone(),
-            metrics.cell_w_pt(),
-            metrics.cell_h_pt(),
+            min_cell_w_pt,
+            min_cell_h_pt,
             entry_has_exit_banner(entry),
+            is_previewing,
         ))
     })
     .flatten();
 
-    if let Some((window, cell_w_pt, cell_h_pt, has_exit_banner)) = resize_info {
+    if let Some((window, cell_w_pt, cell_h_pt, has_exit_banner, is_previewing)) = resize_info {
         apply_min_window_size(&window, cell_w_pt, cell_h_pt, has_exit_banner);
-        with_app_state(|state| {
-            if let Some(entry) = state.windows.get(&wid) {
-                let (vp, cell) = entry_viewport_and_cell(entry);
-                entry.runtime.on_window_resize(vp, cell);
-            }
-        });
+        if !is_previewing {
+            with_app_state(|state| {
+                if let Some(entry) = state.windows.get(&wid) {
+                    let (vp, cell) = entry_viewport_and_cell(entry);
+                    entry.runtime.on_window_resize(vp, cell);
+                }
+            });
+        }
     }
 }
 
@@ -814,11 +1100,15 @@ fn process_window_wake(window_id: u64) {
 
     let mut open_windows = 0usize;
     let mut close_this = false;
+    let mut minimize_this = false;
     let mut terminate_app = false;
     let mut open_config_paths: Vec<PathBuf> = Vec::new();
+    let mut open_external_urls: Vec<String> = Vec::new();
     let mut copy_texts: Vec<String> = Vec::new();
     let mut notifications: Vec<(String, String)> = Vec::new();
-    let mut rename_workspaces: Vec<(String, String)> = Vec::new();
+    let mut request_font_list = false;
+    let mut font_preview_update: Option<Option<String>> = None;
+    let mut cursor_hand_update: Option<bool> = None;
     let mut ring_bell = false;
     let mut new_config: Option<Config> = None;
 
@@ -834,12 +1124,11 @@ fn process_window_wake(window_id: u64) {
             }
             ClientAction::Bell => ring_bell = true,
             ClientAction::OpenConfigFile(path) => open_config_paths.push(path),
-            ClientAction::PromptRenameWorkspace {
-                workspace_id,
-                current_name,
-            } => {
-                rename_workspaces.push((workspace_id, current_name));
-            }
+            ClientAction::OpenExternalUrl(url) => open_external_urls.push(url),
+            ClientAction::RequestFontList => request_font_list = true,
+            ClientAction::SetFontPreview(opt) => font_preview_update = Some(opt),
+            ClientAction::SetCursorHand(hand) => cursor_hand_update = Some(hand),
+            ClientAction::MinimizeWindow => minimize_this = true,
             ClientAction::CloseWindow => close_this = true,
             ClientAction::QuitGuiOnly | ClientAction::QuitAllDone => terminate_app = true,
             ClientAction::ConfigChanged(cfg) => {
@@ -858,10 +1147,55 @@ fn process_window_wake(window_id: u64) {
         NSBeep();
     }
     for path in open_config_paths {
-        let _ = Command::new("open").arg(path).spawn();
+        match Command::new("/usr/bin/open")
+            .arg(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.display(), "failed to open config file");
+            }
+        }
+    }
+    for url in open_external_urls {
+        if let Err(e) = open_external_url(&url) {
+            tracing::warn!(error = %e, url = %url, "failed to open external URL");
+        }
+    }
+    if request_font_list {
+        fulfill_font_list_request(window_id);
+    }
+    if let Some(hand) = cursor_hand_update {
+        let cursor_target = with_app_state(|state| {
+            let entry = state.windows.get_mut(&window_id)?;
+            let changed = entry.hand_cursor_active != hand;
+            entry.hand_cursor_active = hand;
+            Some((entry.window.clone(), entry.view.clone(), changed))
+        })
+        .flatten();
+        if let Some((win, view, changed)) = cursor_target {
+            if changed {
+                win.invalidateCursorRectsForView(&view);
+            }
+            apply_window_cursor(hand);
+        }
     }
     if let Some(cfg) = new_config {
-        apply_config_change(window_id, cfg);
+        let clear_preview = matches!(font_preview_update, Some(None));
+        if clear_preview {
+            font_preview_update = None;
+        }
+        apply_config_change(window_id, cfg, clear_preview, mtm);
+    }
+    if let Some(preview_opt) = font_preview_update {
+        apply_font_preview_local(window_id, preview_opt);
     }
     for _ in 0..open_windows {
         if let Err(e) = open_new_window(mtm) {
@@ -869,62 +1203,223 @@ fn process_window_wake(window_id: u64) {
         }
     }
     if terminate_app {
+        save_all_window_geometries();
         terminate_application(mtm);
         return;
     }
     if close_this {
+        save_window_geometry_now(window_id);
         let win = with_app_state(|s| s.windows.get(&window_id).map(|e| e.window.clone())).flatten();
         if let Some(w) = win {
             w.close();
         }
         return;
     }
-
-    // Always evaluate & render pending state BEFORE invoking modal `NSAlert::runModal()`
-    // so an open Workspace Popover visually closes before the modal dialog appears.
-    render_window(window_id, false);
-
-    for (workspace_id, current_name) in rename_workspaces {
-        if let Some(new_name) = prompt_rename_workspace(mtm, &current_name)
-            && let Some(rt) =
-                with_app_state(|s| s.windows.get(&window_id).map(|e| Arc::clone(&e.runtime)))
-                    .flatten()
-        {
-            rt.rename_workspace(workspace_id, new_name);
+    if minimize_this {
+        let win = with_app_state(|s| s.windows.get(&window_id).map(|e| e.window.clone())).flatten();
+        if let Some(w) = win {
+            w.miniaturize(None);
         }
+        return;
+    }
+
+    render_window(window_id, false);
+}
+
+fn fulfill_font_list_request(window_id: u64) {
+    let info = with_app_state(|state| {
+        let rt = state.windows.get(&window_id).map(|e| Arc::clone(&e.runtime))?;
+        Some((rt, state.cached_monospace_fonts.clone()))
+    })
+    .flatten();
+    let Some((rt, cached)) = info else {
+        return;
+    };
+    if let Some(fonts) = cached {
+        rt.set_available_fonts(fonts);
+        return;
+    }
+    std::thread::spawn(move || {
+        let fonts = crate::macos::font::enumerate_monospace_fonts();
+        rt.set_available_fonts(fonts.clone());
+        DispatchQueue::main().exec_async(move || {
+            with_app_state(|state| {
+                state.cached_monospace_fonts = Some(fonts);
+            });
+        });
+    });
+}
+
+/// Applies live click-preview font changes locally in `MetalRenderer` WITHOUT calling
+/// `apply_min_window_size` or sending `ResizeTab` to the server. When preview ends
+/// (`preview_opt == None` without a coalesced `ConfigChanged`), restores the committed font
+/// metrics and re-syncs `on_window_resize` once if the window was resized while previewing.
+fn apply_font_preview_local(window_id: u64, preview_opt: Option<String>) {
+    let restore_resize_info = with_app_state(|state| {
+        let entry = state.windows.get_mut(&window_id)?;
+        match preview_opt {
+            Some(font_name) => {
+                if entry.preview_font_family.is_none() {
+                    let m = entry.renderer.font_metrics();
+                    entry.committed_cell_pt = (m.cell_w_pt(), m.cell_h_pt());
+                    entry.preview_resized_dirty = false;
+                }
+                if entry.preview_font_family.as_deref() == Some(font_name.as_str()) {
+                    return None;
+                }
+                entry.preview_font_family = Some(font_name);
+                let target_family = entry.effective_font_family().to_string();
+                let scale = (entry.window.backingScaleFactor() as f32).max(1.0);
+                if let Err(e) =
+                    entry
+                        .renderer
+                        .rebuild_font(&target_family, entry.config.font_size, scale)
+                {
+                    tracing::warn!(
+                        error = %e,
+                        font = %target_family,
+                        "failed to rebuild CoreText font atlas for live preview"
+                    );
+                    return None;
+                }
+                entry.needs_surface_repaint = true;
+                None
+            }
+            None => {
+                let was_previewing = entry.preview_font_family.take().is_some();
+                let resized_during_preview = std::mem::take(&mut entry.preview_resized_dirty);
+                if !was_previewing {
+                    return None;
+                }
+                let target_family = entry.effective_font_family().to_string();
+                let scale = (entry.window.backingScaleFactor() as f32).max(1.0);
+                if let Err(e) =
+                    entry
+                        .renderer
+                        .rebuild_font(&target_family, entry.config.font_size, scale)
+                {
+                    tracing::warn!(
+                        error = %e,
+                        font = %target_family,
+                        "failed to restore CoreText font atlas after live preview"
+                    );
+                    return None;
+                }
+                let metrics = entry.renderer.font_metrics();
+                entry.committed_cell_pt = (metrics.cell_w_pt(), metrics.cell_h_pt());
+                entry.needs_surface_repaint = true;
+                if resized_during_preview {
+                    Some((
+                        entry.window.clone(),
+                        metrics.cell_w_pt(),
+                        metrics.cell_h_pt(),
+                        entry_has_exit_banner(entry),
+                    ))
+                } else {
+                    None
+                }
+            }
+        }
+    })
+    .flatten();
+
+    if let Some((window, cell_w_pt, cell_h_pt, has_exit_banner)) = restore_resize_info {
+        apply_min_window_size(&window, cell_w_pt, cell_h_pt, has_exit_banner);
+        with_app_state(|state| {
+            if let Some(entry) = state.windows.get(&window_id) {
+                let (vp, cell) = entry_viewport_and_cell(entry);
+                entry.runtime.on_window_resize(vp, cell);
+            }
+        });
     }
 }
 
-fn apply_config_change(window_id: u64, cfg: Config) {
-    let font_resize_info = with_app_state(|state| {
+fn apply_config_change(
+    window_id: u64,
+    cfg: Config,
+    clear_font_preview: bool,
+    mtm: MainThreadMarker,
+) {
+    let outcome = with_app_state(|state| {
+        let allow_stop_server = state.client_kind == ClientKind::LocalDesktop;
+        let menu_handler = state.menu_handler.clone();
         let entry = state.windows.get_mut(&window_id)?;
-        let font_changed = entry.config.font_family != cfg.font_family
-            || (entry.config.font_size - cfg.font_size).abs() > 0.01;
+
+        let family_changed = entry.config.font_family != cfg.font_family;
+        let size_changed = (entry.config.font_size - cfg.font_size).abs() > 0.01;
+        let clearing_preview = clear_font_preview || family_changed;
+        let was_previewing = clearing_preview && entry.preview_font_family.is_some();
+        let had_preview_resize =
+            clearing_preview && std::mem::take(&mut entry.preview_resized_dirty);
+        if clearing_preview {
+            entry.preview_font_family = None;
+        }
+        let font_changed = was_previewing || family_changed || size_changed;
+        let keybindings_changed = entry.config.keybindings != cfg.keybindings;
+
         apply_window_opacity(&entry.window, cfg.opacity);
         entry.layer.setOpaque(cfg.opacity >= 0.999);
         entry.config = cfg.clone();
         entry.needs_surface_repaint = true;
 
-        if font_changed {
+        let font_resize_info = if font_changed {
             let scale = (entry.window.backingScaleFactor() as f32).max(1.0);
-            if let Err(e) = entry
+            let target_family = entry.effective_font_family().to_string();
+            match entry
                 .renderer
-                .rebuild_font(&cfg.font_family, cfg.font_size, scale)
+                .rebuild_font(&target_family, cfg.font_size, scale)
             {
-                tracing::warn!(error = %e, "failed to rebuild CoreText font atlas");
-                return None;
+                Ok(()) => {
+                    if entry.preview_font_family.is_none() {
+                        let metrics = entry.renderer.font_metrics();
+                        entry.committed_cell_pt = (metrics.cell_w_pt(), metrics.cell_h_pt());
+                        Some((
+                            entry.window.clone(),
+                            metrics.cell_w_pt(),
+                            metrics.cell_h_pt(),
+                            entry_has_exit_banner(entry),
+                        ))
+                    } else {
+                        entry.preview_resized_dirty = true;
+                        None
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to rebuild CoreText font atlas");
+                    None
+                }
             }
+        } else if had_preview_resize && entry.preview_font_family.is_none() {
             let metrics = entry.renderer.font_metrics();
-            return Some((
+            entry.committed_cell_pt = (metrics.cell_w_pt(), metrics.cell_h_pt());
+            Some((
                 entry.window.clone(),
                 metrics.cell_w_pt(),
                 metrics.cell_h_pt(),
                 entry_has_exit_banner(entry),
-            ));
-        }
-        None
+            ))
+        } else {
+            None
+        };
+
+        let menu_rebuild = if keybindings_changed {
+            menu_handler.map(|h| (h, cfg.keybindings.clone(), allow_stop_server))
+        } else {
+            None
+        };
+
+        Some((font_resize_info, menu_rebuild))
     })
     .flatten();
+
+    let Some((font_resize_info, menu_rebuild)) = outcome else {
+        return;
+    };
+
+    if let Some((handler, keybindings, allow_stop_server)) = menu_rebuild {
+        let app = NSApplication::sharedApplication(mtm);
+        rebuild_native_menus(&app, &handler, &keybindings, allow_stop_server, mtm);
+    }
 
     if let Some((window, cell_w_pt, cell_h_pt, has_exit_banner)) = font_resize_info {
         apply_min_window_size(&window, cell_w_pt, cell_h_pt, has_exit_banner);
@@ -1020,21 +1515,15 @@ fn render_window(window_id: u64, force: bool) {
         let has_exit_banner = scene.chrome.exit_banner.is_some();
         let banner_min_update = if has_exit_banner != entry.last_has_exit_banner {
             entry.last_has_exit_banner = has_exit_banner;
-            Some((entry.window.clone(), cell_w_pt, cell_h_pt, has_exit_banner))
+            let (min_cw, min_ch) = entry.committed_cell_pt_for_min_size();
+            Some((entry.window.clone(), min_cw, min_ch, has_exit_banner))
         } else {
             None
         };
 
-        // Track preedit box rect if present for IME candidate popup placement.
-        entry.last_preedit_rect = if preedit.is_some() {
-            scene
-                .overlay_quads
-                .iter()
-                .find(|q| (q.radius - 2.0).abs() < 0.01)
-                .map(|q| RectF::new(q.x, q.y, q.w, q.h))
-        } else {
-            None
-        };
+        // Read explicit logical-pt IME candidate rect directly from SceneFrame
+        // (covers topbar InlineTabRename, modal fields, and terminal cursor).
+        entry.last_ime_cursor_rect = scene.ime_cursor_rect;
         entry.last_chrome = Some(scene.chrome.clone());
 
         let opaque = entry.config.opacity >= 0.999;
@@ -1100,57 +1589,6 @@ fn read_clipboard() -> Option<String> {
     let pb = NSPasteboard::generalPasteboard();
     let ns = unsafe { pb.stringForType(NSPasteboardTypeString) }?;
     Some(ns.to_string())
-}
-
-fn prompt_rename_tab(mtm: MainThreadMarker, current_title: &str) -> Option<Option<String>> {
-    prompt_text_dialog(
-        mtm,
-        "Rename Tab",
-        "Enter a custom title for this tab (leave empty to reset):",
-        current_title,
-    )
-}
-
-fn prompt_rename_workspace(mtm: MainThreadMarker, current_name: &str) -> Option<Option<String>> {
-    prompt_text_dialog(
-        mtm,
-        "Rename Workspace",
-        "Enter a name for this workspace (leave empty for unnamed):",
-        current_name,
-    )
-}
-
-fn prompt_text_dialog(
-    mtm: MainThreadMarker,
-    heading: &str,
-    info: &str,
-    initial: &str,
-) -> Option<Option<String>> {
-    let alert = NSAlert::new(mtm);
-    alert.setMessageText(&NSString::from_str(heading));
-    alert.setInformativeText(&NSString::from_str(info));
-    alert.addButtonWithTitle(&NSString::from_str("OK"));
-    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
-
-    let input = NSTextField::initWithFrame(
-        mtm.alloc(),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(260.0, 24.0)),
-    );
-    input.setStringValue(&NSString::from_str(initial));
-    alert.setAccessoryView(Some(&input));
-
-    let resp = alert.runModal();
-    if resp == NSAlertFirstButtonReturn {
-        let val = input.stringValue().to_string();
-        let trimmed = val.trim();
-        if trimmed.is_empty() {
-            Some(None)
-        } else {
-            Some(Some(trimmed.to_string()))
-        }
-    } else {
-        None
-    }
 }
 
 fn sanitize_notification_text(s: &str, fallback: &str) -> String {
@@ -1230,6 +1668,7 @@ define_class!(
 
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
+            save_all_window_geometries();
             with_app_state(|state| {
                 for (_, entry) in state.windows.drain() {
                     entry.runtime.close();
@@ -1259,48 +1698,52 @@ define_class!(
     unsafe impl NSObjectProtocol for DoratMenuHandler {}
 
     impl DoratMenuHandler {
+        #[unsafe(method(openSettings:))]
+        fn open_settings(&self, _sender: Option<&AnyObject>) {
+            if let Some(rt) = active_runtime()
+                && !rt.is_recording_shortcut()
+                && !rt.is_capturing_text_input()
+            {
+                rt.open_settings();
+            }
+        }
+
         /// Cmd+Q: closes GUI only — background `dorat server` & sessions remain alive!
         #[unsafe(method(quitGuiOnly:))]
         fn quit_gui_only(&self, _sender: Option<&AnyObject>) {
+            if let Some(rt) = active_runtime()
+                && rt.is_recording_shortcut()
+            {
+                return;
+            }
             if let Some(mtm) = MainThreadMarker::new() {
+                save_all_window_geometries();
                 terminate_application(mtm);
             }
         }
 
-        /// Separate destructive menu item: confirms via NSAlert then shuts down local server.
+        /// Separate destructive menu item: opens self-drawn confirmation modal (zero system dialogs).
         #[unsafe(method(quitAndStopServer:))]
         fn quit_and_stop_server(&self, _sender: Option<&AnyObject>) {
-            let Some(mtm) = MainThreadMarker::new() else {
-                return;
-            };
-            let runtime = active_runtime();
-            if runtime.as_ref().is_some_and(|r| r.is_remote()) {
-                return;
-            }
-
-            let alert = NSAlert::new(mtm);
-            alert.setAlertStyle(NSAlertStyle::Critical);
-            alert.setMessageText(&NSString::from_str("退出并结束全部后台会话？"));
-            alert.setInformativeText(&NSString::from_str(
-                "此操作将停止本地 dorat server 并终止全部后台终端进程（含运行中的任务）。如仅需关闭窗口而保持后台运行，请使用 Cmd+Q。",
-            ));
-            alert.addButtonWithTitle(&NSString::from_str("结束全部会话并退出"));
-            alert.addButtonWithTitle(&NSString::from_str("取消"));
-
-            if alert.runModal() == NSAlertFirstButtonReturn {
-                if let Some(rt) = runtime {
-                    rt.request_shutdown_server();
-                    if !rt.is_connected() {
-                        terminate_application(mtm);
-                    }
-                } else {
+            let Some(rt) = active_runtime() else {
+                if let Some(mtm) = MainThreadMarker::new() {
                     terminate_application(mtm);
                 }
+                return;
+            };
+            if rt.is_remote() || rt.is_recording_shortcut() {
+                return;
             }
+            rt.open_quit_stop_server_confirm();
         }
 
         #[unsafe(method(newWindow:))]
         fn new_window(&self, _sender: Option<&AnyObject>) {
+            if let Some(rt) = active_runtime()
+                && (rt.is_recording_shortcut() || rt.has_open_modal())
+            {
+                return;
+            }
             if let Some(mtm) = MainThreadMarker::new()
                 && let Err(e) = open_new_window(mtm)
             {
@@ -1310,32 +1753,41 @@ define_class!(
 
         #[unsafe(method(newTab:))]
         fn new_tab(&self, _sender: Option<&AnyObject>) {
-            if let Some(rt) = active_runtime() {
+            if let Some(rt) = active_runtime()
+                && !rt.is_recording_shortcut()
+                && !rt.has_open_modal()
+            {
                 rt.create_tab();
             }
         }
 
         #[unsafe(method(closeActiveTab:))]
         fn close_active_tab(&self, _sender: Option<&AnyObject>) {
-            let close_window = with_app_state(|state| {
-                let id = state.active_window_id?;
-                let entry = state.windows.get(&id)?;
-                let has_tabs = entry
-                    .last_chrome
-                    .as_ref()
-                    .is_some_and(|c| !c.tabs.is_empty());
-                if has_tabs {
-                    entry.runtime.close_active_tab();
-                    None
-                } else {
-                    Some(entry.window.clone())
-                }
-            })
-            .flatten();
-
-            if let Some(w) = close_window {
-                w.close();
+            if let Some(rt) = active_runtime()
+                && !rt.is_recording_shortcut()
+                && !rt.has_open_modal()
+            {
+                // Safe no-op on 0-tab empty workspace (never closes window).
+                rt.close_active_tab();
             }
+        }
+
+        #[unsafe(method(toggleWorkspace:))]
+        fn toggle_workspace(&self, _sender: Option<&AnyObject>) {
+            with_app_state(|state| {
+                let id = state
+                    .active_window_id
+                    .or_else(|| state.windows.keys().next().copied())?;
+                let entry = state.windows.get(&id)?;
+                if entry.runtime.is_recording_shortcut() || entry.runtime.has_open_modal() {
+                    return Some(());
+                }
+                let (vp, cell) = entry_viewport_and_cell(entry);
+                entry
+                    .runtime
+                    .handle_hit_target(HitTarget::WorkspaceButton, vp, cell);
+                Some(())
+            });
         }
 
         #[unsafe(method(selectTabByTag:))]
@@ -1346,6 +1798,8 @@ define_class!(
             let idx = item.tag();
             if idx >= 0
                 && let Some(rt) = active_runtime()
+                && !rt.is_recording_shortcut()
+                && !rt.has_open_modal()
             {
                 rt.select_tab_index(idx as usize);
             }
@@ -1354,7 +1808,7 @@ define_class!(
         #[unsafe(method(copySelection:))]
         fn copy_selection(&self, _sender: Option<&AnyObject>) {
             if let Some(rt) = active_runtime()
-                && let Some(text) = rt.copy_selection()
+                && let Some(text) = rt.handle_copy_request()
             {
                 write_clipboard(&text);
             }
@@ -1362,10 +1816,16 @@ define_class!(
 
         #[unsafe(method(pasteClipboard:))]
         fn paste_clipboard(&self, _sender: Option<&AnyObject>) {
-            if let Some(rt) = active_runtime()
-                && let Some(text) = read_clipboard()
-            {
-                rt.send_paste(&text);
+            if let Some(rt) = active_runtime() {
+                if rt.is_recording_shortcut() {
+                    return;
+                }
+                if let Some(text) = read_clipboard() {
+                    // Always route to focused text field / open modal first; NEVER leak to PTY!
+                    if !rt.handle_paste_text(&text) {
+                        rt.send_paste(&text);
+                    }
+                }
             }
         }
 
@@ -1382,6 +1842,34 @@ define_class!(
         #[unsafe(method(resetFontSize:))]
         fn reset_font_size(&self, _sender: Option<&AnyObject>) {
             trigger_active_popover_action(PopoverAction::FontSizeReset);
+        }
+
+        #[unsafe(method(scrollPageUp:))]
+        fn scroll_page_up(&self, _sender: Option<&AnyObject>) {
+            scroll_active_terminal_page(-1);
+        }
+
+        #[unsafe(method(scrollPageDown:))]
+        fn scroll_page_down(&self, _sender: Option<&AnyObject>) {
+            scroll_active_terminal_page(1);
+        }
+
+        #[unsafe(method(minimizeWindow:))]
+        fn minimize_window(&self, _sender: Option<&AnyObject>) {
+            let win = with_app_state(|state| {
+                let id = state
+                    .active_window_id
+                    .or_else(|| state.windows.keys().next().copied())?;
+                let entry = state.windows.get(&id)?;
+                if entry.runtime.is_recording_shortcut() || entry.runtime.has_open_modal() {
+                    return None;
+                }
+                Some(entry.window.clone())
+            })
+            .flatten();
+            if let Some(w) = win {
+                w.miniaturize(None);
+            }
         }
     }
 );
@@ -1409,10 +1897,31 @@ fn trigger_active_popover_action(action: PopoverAction) {
             .active_window_id
             .or_else(|| state.windows.keys().next().copied())?;
         let entry = state.windows.get(&id)?;
+        if entry.runtime.is_recording_shortcut() || entry.runtime.is_capturing_text_input() {
+            return Some(());
+        }
         let (vp, cell) = entry_viewport_and_cell(entry);
         entry
             .runtime
             .handle_hit_target(HitTarget::PopoverItem(action), vp, cell);
+        Some(())
+    });
+}
+
+fn scroll_active_terminal_page(direction: isize) {
+    with_app_state(|state| {
+        let id = state
+            .active_window_id
+            .or_else(|| state.windows.keys().next().copied())?;
+        let entry = state.windows.get(&id)?;
+        if entry.runtime.is_recording_shortcut() || entry.runtime.has_open_modal() {
+            return Some(());
+        }
+        let (vp, cell) = entry_viewport_and_cell(entry);
+        let rows = ((vp.1 / cell.1.max(1.0)).floor() as isize)
+            .saturating_sub(1)
+            .max(1);
+        entry.runtime.on_scroll(direction * rows);
         Some(())
     });
 }
@@ -1455,7 +1964,8 @@ define_class!(
                     if compute_window_visible(&entry.window) {
                         entry.is_visible = true;
                     }
-                    let (vp, cell) = entry_viewport_and_cell(entry);
+                    let (vp, _) = entry_viewport_and_cell(entry);
+                    let cell = entry.committed_cell_pt_for_min_size();
                     entry.runtime.on_focus_change(true, vp, cell);
                 }
             });
@@ -1465,25 +1975,45 @@ define_class!(
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
             let wid = self.ivars().window_id.get();
-            with_app_state(|state| {
-                if let Some(entry) = state.windows.get(&wid) {
-                    entry.runtime.set_hovered_target(None);
-                    let (vp, cell) = entry_viewport_and_cell(entry);
-                    entry.runtime.on_focus_change(false, vp, cell);
-                }
-            });
+            let cursor_reset = with_app_state(|state| {
+                let entry = state.windows.get_mut(&wid)?;
+                entry.runtime.set_hovered_target(None);
+                entry.runtime.clear_url_hover();
+                let was_hand = entry.hand_cursor_active;
+                entry.hand_cursor_active = false;
+                let (vp, _) = entry_viewport_and_cell(entry);
+                let cell = entry.committed_cell_pt_for_min_size();
+                entry.runtime.on_focus_change(false, vp, cell);
+                Some((entry.window.clone(), entry.view.clone(), was_hand))
+            })
+            .flatten();
+            if let Some((win, view, true)) = cursor_reset {
+                win.invalidateCursorRectsForView(&view);
+                apply_window_cursor(false);
+            }
             render_window(wid, false);
+        }
+
+        #[unsafe(method(windowDidMove:))]
+        fn window_did_move(&self, _notification: &NSNotification) {
+            let wid = self.ivars().window_id.get();
+            schedule_debounced_geometry_save(wid);
         }
 
         #[unsafe(method(windowDidResize:))]
         fn window_did_resize(&self, _notification: &NSNotification) {
             let wid = self.ivars().window_id.get();
             with_app_state(|state| {
-                if let Some(entry) = state.windows.get(&wid) {
-                    let (vp, cell) = entry_viewport_and_cell(entry);
-                    entry.runtime.on_window_resize(vp, cell);
+                if let Some(entry) = state.windows.get_mut(&wid) {
+                    if entry.preview_font_family.is_some() {
+                        entry.preview_resized_dirty = true;
+                    } else {
+                        let (vp, cell) = entry_viewport_and_cell(entry);
+                        entry.runtime.on_window_resize(vp, cell);
+                    }
                 }
             });
+            schedule_debounced_geometry_save(wid);
             render_window(wid, true);
         }
 
@@ -1532,6 +2062,7 @@ define_class!(
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
             let wid = self.ivars().window_id.get();
+            save_window_geometry_now(wid);
             let removed = with_app_state(|state| {
                 if state.active_window_id == Some(wid) {
                     state.active_window_id = None;
@@ -1563,11 +2094,16 @@ impl DoratWindowDelegate {
 // DoratView (NSView + NSTextInputClient)
 // ---------------------------------------------------------------------------
 
+struct DoratViewIvars {
+    window_id: Cell<u64>,
+    tracking_rect_tag: Cell<NSTrackingRectTag>,
+}
+
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
     #[name = "DoratView"]
-    #[ivars = WindowIdIvar]
+    #[ivars = DoratViewIvars]
     struct DoratView;
 
     unsafe impl NSObjectProtocol for DoratView {}
@@ -1583,6 +2119,44 @@ define_class!(
             false
         }
 
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn view_did_move_to_window(&self) {
+            unsafe {
+                let _: () = msg_send![super(self), viewDidMoveToWindow];
+            }
+            self.refresh_tracking_rect();
+        }
+
+        #[unsafe(method(updateTrackingAreas))]
+        fn update_tracking_areas(&self) {
+            unsafe {
+                let _: () = msg_send![super(self), updateTrackingAreas];
+            }
+            self.refresh_tracking_rect();
+        }
+
+        #[unsafe(method(resetCursorRects))]
+        fn reset_cursor_rects(&self) {
+            self.discardCursorRects();
+            let wid = self.ivars().window_id.get();
+            let hand = with_app_state(|s| s.windows.get(&wid).is_some_and(|e| e.hand_cursor_active))
+                .unwrap_or(false);
+            let cursor = if hand {
+                NSCursor::pointingHandCursor()
+            } else {
+                NSCursor::arrowCursor()
+            };
+            self.addCursorRect_cursor(self.bounds(), &cursor);
+        }
+
+        #[unsafe(method(cursorUpdate:))]
+        fn cursor_update(&self, _event: &NSEvent) {
+            let wid = self.ivars().window_id.get();
+            let hand = with_app_state(|s| s.windows.get(&wid).is_some_and(|e| e.hand_cursor_active))
+                .unwrap_or(false);
+            apply_window_cursor(hand);
+        }
+
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn view_did_change_effective_appearance(&self) {
             let wid = self.ivars().window_id.get();
@@ -1595,35 +2169,215 @@ define_class!(
             render_window(wid, false);
         }
 
+        #[unsafe(method(flagsChanged:))]
+        fn flags_changed(&self, event: &NSEvent) {
+            let wid = self.ivars().window_id.get();
+            let key_mods = nsevent_mods_to_key_mods(event.modifierFlags());
+            with_app_state(|state| {
+                if let Some(entry) = state.windows.get(&wid) {
+                    entry.runtime.on_modifiers_changed(key_mods);
+                }
+            });
+        }
+
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            (|| -> bool {
+            if self.window().is_none_or(|w| !w.isKeyWindow()) {
+                return false;
+            }
+            let wid = self.ivars().window_id.get();
+            let flags = event.modifierFlags();
+            let key_mods = nsevent_mods_to_key_mods(flags);
+            let Some(key_code) = macos_event_to_key_code(event) else {
+                return false;
+            };
+            let rt = with_app_state(|s| s.windows.get(&wid).map(|e| Arc::clone(&e.runtime)))
+                .flatten();
+            let Some(rt) = rt else {
+                return false;
+            };
+
+            // 1. Active shortcut recorder captures ALL chords before NSMenu.
+            if rt.is_recording_shortcut() {
+                return rt.handle_key_event(key_mods, key_code, true);
+            }
+
+            // Let bare / shift-only keys (e.g. Escape/Return during CJK IME composition) flow
+            // through `keyDown:` -> `interpretKeyEvents:` instead of being intercepted early here.
+            if !key_mods.super_key && !key_mods.ctrl && !key_mods.alt {
+                return false;
+            }
+
+            // 2. Focused text field (Settings / masked password / InlineTabRename / Search)
+            //    intercepts Cmd+V/C/X/A/Arrows before NSMenu and prevents PTY/menu leakage.
+            if rt.is_capturing_text_input() {
+                let is_paste = (key_mods == KeyMods::SUPER && key_code == KeyCode::Char('v'))
+                    || rt.match_keybinding(key_mods, key_code) == Some(KeyActionId::Paste);
+                if is_paste {
+                    if let Some(text) = read_clipboard() {
+                        let _ = rt.handle_paste_text(&text);
+                    }
+                    return true;
+                }
+                let is_copy = (key_mods == KeyMods::SUPER && key_code == KeyCode::Char('c'))
+                    || rt.match_keybinding(key_mods, key_code) == Some(KeyActionId::Copy);
+                if is_copy {
+                    if let Some(text) = rt.handle_copy_request() {
+                        write_clipboard(&text);
+                    }
+                    return true;
+                }
+                return rt.handle_key_event(key_mods, key_code, true);
+            }
+
+            // 3. Any open foreground modal or context menu captures chords before NSMenu.
+            if rt.has_open_modal() {
+                return rt.handle_key_event(key_mods, key_code, true);
+            }
+
+            // 4. Normal terminal mode: dispatch configured 24 keybindings uniformly through
+            //    ClientRuntime (handles Cmd++ / Cmd+Shift+= / numpad equivalents too).
+            if let Some(action) = rt.match_keybinding(key_mods, key_code) {
+                if action == KeyActionId::Paste {
+                    if let Some(text) = read_clipboard()
+                        && !rt.handle_paste_text(&text)
+                    {
+                        rt.send_paste(&text);
+                    }
+                    return true;
+                }
+                let handled = rt.handle_key_event(key_mods, key_code, true);
+                if handled {
+                    return true;
+                }
+                // Bare Ctrl+C bound to Copy with no selection must send SIGINT to PTY rather
+                // than falling through to NSMenu::performKeyEquivalent:.
+                if action == KeyActionId::Copy {
+                    let mods = nsevent_mods_to_ghostty(flags);
+                    let ghostty_key = macos_keycode_to_ghostty_key(event.keyCode());
+                    let key_input = build_key_input(event, KeyAction::Press, ghostty_key, mods);
+                    rt.send_key(key_input);
+                    return true;
+                }
+            }
+
+            false
+            })()
+        }
+
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
             let wid = self.ivars().window_id.get();
             let flags = event.modifierFlags();
             let mods = nsevent_mods_to_ghostty(flags);
+            let key_mods = nsevent_mods_to_key_mods(flags);
             let key_code = event.keyCode();
             let ghostty_key = macos_keycode_to_ghostty_key(key_code);
+            let mapped_key = macos_event_to_key_code(event);
             let action = if event.isARepeat() {
                 KeyAction::Repeat
             } else {
                 KeyAction::Press
             };
 
-            let has_marked = with_app_state(|s| {
-                s.windows.get(&wid).is_some_and(|e| !e.preedit.is_empty())
+            let Some((rt, has_marked)) = with_app_state(|s| {
+                let e = s.windows.get(&wid)?;
+                Some((Arc::clone(&e.runtime), !e.preedit.is_empty()))
             })
-            .unwrap_or(false);
+            .flatten() else {
+                return;
+            };
+
+            // 1. Shortcut recorder captures ALL non-modifier keys immediately.
+            if rt.is_recording_shortcut() {
+                if let Some(kc) = mapped_key {
+                    let _ = rt.handle_key_event(key_mods, kc, true);
+                }
+                return;
+            }
 
             let has_ctrl_or_cmd = flags.contains(NSEventModifierFlags::Control)
                 || flags.contains(NSEventModifierFlags::Command);
             let is_functional = is_non_ime_functional_key(ghostty_key);
 
-            if !has_marked && (has_ctrl_or_cmd || is_functional) {
-                let key_input = build_key_input(event, action, ghostty_key, mods);
+            // 2. Focused UI text field (Settings / password / InlineTabRename / WorkspaceRename /
+            //    Search): route typing & IME through interpretKeyEvents:, functional/Cmd chords
+            //    through handle_key_event / clipboard, and NEVER fall through to PTY!
+            if rt.is_capturing_text_input() {
+                if !has_marked && (has_ctrl_or_cmd || is_functional) {
+                    if let Some(kc) = mapped_key {
+                        let is_paste = (key_mods == KeyMods::SUPER && kc == KeyCode::Char('v'))
+                            || rt.match_keybinding(key_mods, kc) == Some(KeyActionId::Paste);
+                        if is_paste {
+                            if let Some(text) = read_clipboard() {
+                                let _ = rt.handle_paste_text(&text);
+                            }
+                            return;
+                        }
+                        let is_copy = (key_mods == KeyMods::SUPER && kc == KeyCode::Char('c'))
+                            || rt.match_keybinding(key_mods, kc) == Some(KeyActionId::Copy);
+                        if is_copy {
+                            if let Some(text) = rt.handle_copy_request() {
+                                write_clipboard(&text);
+                            }
+                            return;
+                        }
+                        let _ = rt.handle_key_event(key_mods, kc, true);
+                    }
+                    return;
+                }
+
                 with_app_state(|s| {
-                    if let Some(entry) = s.windows.get(&wid) {
-                        entry.runtime.send_key(key_input);
+                    if let Some(entry) = s.windows.get_mut(&wid) {
+                        entry.ime_handled_keydown = false;
                     }
                 });
+                let events = NSArray::from_slice(&[event]);
+                self.interpretKeyEvents(&events);
+
+                let handled = with_app_state(|s| {
+                    s.windows.get(&wid).is_some_and(|e| e.ime_handled_keydown)
+                })
+                .unwrap_or(false);
+
+                if !handled && let Some(kc) = mapped_key {
+                    let _ = rt.handle_key_event(key_mods, kc, true);
+                }
+                return;
+            }
+
+            // 3. Open modal or context menu without a focused text field: never leak to PTY.
+            if rt.has_open_modal() {
+                if let Some(kc) = mapped_key {
+                    let _ = rt.handle_key_event(key_mods, kc, true);
+                }
+                return;
+            }
+
+            // 4. Normal terminal mode: check configured keybindings (e.g. Shift+PageUp/Down)
+            //    and Escape popover dismissal when no IME composition is active.
+            if !has_marked && let Some(kc) = mapped_key {
+                if let Some(binding_action) = rt.match_keybinding(key_mods, kc) {
+                    if binding_action == KeyActionId::Paste {
+                        if let Some(text) = read_clipboard()
+                            && !rt.handle_paste_text(&text)
+                        {
+                            rt.send_paste(&text);
+                        }
+                        return;
+                    }
+                    if rt.handle_key_event(key_mods, kc, true) {
+                        return;
+                    }
+                } else if kc == KeyCode::Escape && rt.handle_key_event(key_mods, kc, true) {
+                    return;
+                }
+            }
+
+            if !has_marked && (has_ctrl_or_cmd || is_functional) {
+                let key_input = build_key_input(event, action, ghostty_key, mods);
+                rt.send_key(key_input);
                 return;
             }
 
@@ -1644,32 +2398,31 @@ define_class!(
 
             if !handled {
                 let key_input = build_key_input(event, action, ghostty_key, mods);
-                with_app_state(|s| {
-                    if let Some(entry) = s.windows.get(&wid) {
-                        entry.runtime.send_key(key_input);
-                    }
-                });
+                rt.send_key(key_input);
             }
         }
 
         #[unsafe(method(keyUp:))]
         fn key_up(&self, event: &NSEvent) {
             let wid = self.ivars().window_id.get();
-            let has_marked = with_app_state(|s| {
-                s.windows.get(&wid).is_some_and(|e| !e.preedit.is_empty())
+            let rt = with_app_state(|s| {
+                let e = s.windows.get(&wid)?;
+                if !e.preedit.is_empty()
+                    || e.runtime.is_recording_shortcut()
+                    || e.runtime.has_open_modal()
+                {
+                    return None;
+                }
+                Some(Arc::clone(&e.runtime))
             })
-            .unwrap_or(false);
-            if has_marked {
+            .flatten();
+            let Some(rt) = rt else {
                 return;
-            }
+            };
             let mods = nsevent_mods_to_ghostty(event.modifierFlags());
             let ghostty_key = macos_keycode_to_ghostty_key(event.keyCode());
             let key_input = build_key_input(event, KeyAction::Release, ghostty_key, mods);
-            with_app_state(|s| {
-                if let Some(entry) = s.windows.get(&wid) {
-                    entry.runtime.send_key(key_input);
-                }
-            });
+            rt.send_key(key_input);
         }
 
         #[unsafe(method(mouseDown:))]
@@ -1679,20 +2432,19 @@ define_class!(
             let click_count = event.clickCount();
             let mods = nsevent_mods_to_ghostty(event.modifierFlags());
 
-            enum MouseDownOutcome {
-                None,
-                Zoom(Retained<NSWindow>),
-                RenameTab {
-                    tab_id: TabId,
-                    current_title: String,
-                    runtime: Arc<ClientRuntime>,
-                },
+            struct MouseDownResult {
+                zoom_window: Option<Retained<NSWindow>>,
+                discard_marked_text: bool,
             }
 
-            let outcome = with_app_state(|state| {
+            let res = with_app_state(|state| {
                 let Some(entry) = state.windows.get_mut(&wid) else {
-                    return MouseDownOutcome::None;
+                    return MouseDownResult {
+                        zoom_window: None,
+                        discard_marked_text: false,
+                    };
                 };
+                let had_marked = !entry.preedit.is_empty();
                 entry.any_mouse_button_down = true;
                 entry.drag_tab = None;
                 entry.drag_window = None;
@@ -1700,30 +2452,33 @@ define_class!(
 
                 let (vp_size, cell_pt) = entry_viewport_and_cell(entry);
                 let Some(chrome) = entry.last_chrome.clone() else {
-                    return MouseDownOutcome::None;
+                    return MouseDownResult {
+                        zoom_window: None,
+                        discard_marked_text: false,
+                    };
                 };
                 let hit = chrome.hit_test(x, y);
 
-                match hit {
-                    HitTarget::TrafficLights => MouseDownOutcome::None,
+                let zoom_window = match hit {
+                    HitTarget::TrafficLights => None,
                     HitTarget::WindowDrag => {
                         entry
                             .runtime
                             .handle_hit_target(HitTarget::WindowDrag, vp_size, cell_pt);
                         if click_count == 2 {
-                            MouseDownOutcome::Zoom(entry.window.clone())
+                            Some(entry.window.clone())
                         } else {
                             // Track manual drag origin instead of calling performWindowDragWithEvent:,
                             // which emits `Warning: Window move completed without beginning` on macOS
                             // 15+/26+/27+ with FullSizeContentView custom titlebars.
                             entry.drag_window =
                                 Some((NSEvent::mouseLocation(), entry.window.frame().origin));
-                            MouseDownOutcome::None
+                            None
                         }
                     }
                     HitTarget::Terminal => {
                         entry.mouse_in_terminal = true;
-                        if chrome.popover.is_some() {
+                        if chrome.popover.is_some() || chrome.inline_tab_rename.is_some() {
                             entry
                                 .runtime
                                 .handle_hit_target(HitTarget::Terminal, vp_size, cell_pt);
@@ -1740,54 +2495,53 @@ define_class!(
                             true,
                         );
                         entry.runtime.send_mouse(input, (vp.w, vp.h), cell_pt);
-                        MouseDownOutcome::None
+                        None
                     }
                     HitTarget::Tab(tab_id) => {
                         if click_count == 2 {
-                            let current_title = chrome
-                                .tabs
-                                .iter()
-                                .find(|t| t.tab_id == tab_id)
-                                .map(|t| t.title.clone())
-                                .unwrap_or_default();
-                            return MouseDownOutcome::RenameTab {
-                                tab_id,
-                                current_title,
-                                runtime: Arc::clone(&entry.runtime),
-                            };
+                            entry.runtime.begin_inline_tab_rename(&tab_id);
+                        } else {
+                            // Track tab drag reordering using authoritative runtime workspace id.
+                            entry.last_reorder_target = None;
+                            if let Some(ws_id) = entry.runtime.active_workspace_id() {
+                                entry.drag_tab = Some((ws_id, tab_id.clone()));
+                            }
+                            entry
+                                .runtime
+                                .handle_hit_target(HitTarget::Tab(tab_id), vp_size, cell_pt);
                         }
-                        // Track tab drag reordering using authoritative runtime workspace id.
-                        entry.last_reorder_target = None;
-                        if let Some(ws_id) = entry.runtime.active_workspace_id() {
-                            entry.drag_tab = Some((ws_id, tab_id.clone()));
-                        }
-                        entry
-                            .runtime
-                            .handle_hit_target(HitTarget::Tab(tab_id), vp_size, cell_pt);
-                        MouseDownOutcome::None
+                        None
                     }
                     other => {
                         entry.runtime.handle_hit_target(other, vp_size, cell_pt);
-                        MouseDownOutcome::None
+                        None
                     }
+                };
+
+                let discard_marked_text = had_marked && !entry.runtime.is_capturing_text_input();
+                if discard_marked_text {
+                    entry.preedit.clear();
+                    entry.marked_selected = NSRange::new(0, 0);
+                    let _ = entry.runtime.clear_text_preedit();
+                }
+
+                MouseDownResult {
+                    zoom_window,
+                    discard_marked_text,
                 }
             })
-            .unwrap_or(MouseDownOutcome::None);
+            .unwrap_or(MouseDownResult {
+                zoom_window: None,
+                discard_marked_text: false,
+            });
 
-            match outcome {
-                MouseDownOutcome::None => {}
-                MouseDownOutcome::Zoom(win) => win.zoom(None),
-                MouseDownOutcome::RenameTab {
-                    tab_id,
-                    current_title,
-                    runtime,
-                } => {
-                    if let Some(mtm) = MainThreadMarker::new()
-                        && let Some(new_title) = prompt_rename_tab(mtm, &current_title)
-                    {
-                        runtime.rename_tab(tab_id, new_title);
-                    }
-                }
+            if res.discard_marked_text
+                && let Some(ctx) = self.inputContext()
+            {
+                ctx.discardMarkedText();
+            }
+            if let Some(win) = res.zoom_window {
+                win.zoom(None);
             }
         }
 
@@ -1892,21 +2646,20 @@ define_class!(
             let (x, y) = self.event_point_top_left(event);
             let mods = nsevent_mods_to_ghostty(event.modifierFlags());
 
-            with_app_state(|state| {
-                let Some(entry) = state.windows.get(&wid) else {
-                    return;
-                };
+            let hand_cursor = with_app_state(|state| {
+                let entry = state.windows.get(&wid)?;
                 let (_, cell_pt) = entry_viewport_and_cell(entry);
-                let Some(chrome) = &entry.last_chrome else {
-                    return;
-                };
+                let chrome = entry.last_chrome.as_ref()?;
                 let hit = chrome.hit_test(x, y);
                 let hovered = match &hit {
                     HitTarget::None
                     | HitTarget::Terminal
                     | HitTarget::WindowDrag
                     | HitTarget::TrafficLights
-                    | HitTarget::PopoverBackground => None,
+                    | HitTarget::PopoverBackground
+                    | HitTarget::ModalBackdrop
+                    | HitTarget::ModalSurface
+                    | HitTarget::ContextMenuBackdrop => None,
                     _ => Some(hit.clone()),
                 };
                 entry.runtime.set_hovered_target(hovered);
@@ -1924,18 +2677,34 @@ define_class!(
                         entry.any_mouse_button_down,
                     );
                     entry.runtime.send_mouse(input, (vp.w, vp.h), cell_pt);
+                } else {
+                    entry.runtime.clear_url_hover();
                 }
-            });
+                Some(entry.hand_cursor_active)
+            })
+            .flatten();
+
+            if let Some(hand) = hand_cursor {
+                apply_window_cursor(hand);
+            }
         }
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
             let wid = self.ivars().window_id.get();
-            with_app_state(|state| {
-                if let Some(entry) = state.windows.get(&wid) {
-                    entry.runtime.set_hovered_target(None);
-                }
-            });
+            let cursor_reset = with_app_state(|state| {
+                let entry = state.windows.get_mut(&wid)?;
+                entry.runtime.set_hovered_target(None);
+                entry.runtime.clear_url_hover();
+                let was_hand = entry.hand_cursor_active;
+                entry.hand_cursor_active = false;
+                Some((entry.window.clone(), entry.view.clone(), was_hand))
+            })
+            .flatten();
+            apply_window_cursor(false);
+            if let Some((win, view, true)) = cursor_reset {
+                win.invalidateCursorRectsForView(&view);
+            }
         }
 
         #[unsafe(method(scrollWheel:))]
@@ -1951,6 +2720,18 @@ define_class!(
                     return;
                 };
                 let (_, cell_pt) = entry_viewport_and_cell(entry);
+
+                // Route scroll wheel events to open modals BEFORE checking terminal hit-test
+                // (macOS scrollingDeltaY > 0 scrolls up; handle_modal_scroll expects > 0 down).
+                let modal_delta_y_pt = if precise {
+                    -(dy as f32)
+                } else {
+                    -(dy as f32) * (cell_pt.1 * 2.0).max(24.0)
+                };
+                if entry.runtime.handle_modal_scroll(x, y, modal_delta_y_pt) {
+                    return;
+                }
+
                 let Some(chrome) = &entry.last_chrome else {
                     return;
                 };
@@ -2019,34 +2800,39 @@ define_class!(
             let wid = self.ivars().window_id.get();
             let committed = extract_ime_string(string);
 
-            with_app_state(|state| {
-                let Some(entry) = state.windows.get_mut(&wid) else {
-                    return;
-                };
+            let rt = with_app_state(|state| {
+                let entry = state.windows.get_mut(&wid)?;
                 entry.preedit.clear();
                 entry.marked_selected = NSRange::new(0, 0);
                 entry.ime_handled_keydown = true;
+                Some(Arc::clone(&entry.runtime))
+            })
+            .flatten();
 
+            if let Some(rt) = rt {
                 if !committed.is_empty() {
-                    // Send committed IME / typed UTF-8 directly without terminal-meaningless
-                    // committed-text reconversion.
-                    entry.runtime.send_key(KeyInput {
-                        action: KeyAction::Press,
-                        key: 0, // GHOSTTY_KEY_UNIDENTIFIED -> emits raw UTF-8 cleanly
-                        mods: Mods(0),
-                        consumed_mods: Mods(0),
-                        composing: false,
-                        utf8: committed,
-                        unshifted_codepoint: 0,
-                    });
+                    // Route to focused text field / open modal FIRST; NEVER leak to PTY!
+                    if !rt.handle_text_commit(&committed) {
+                        rt.send_key(KeyInput {
+                            action: KeyAction::Press,
+                            key: 0, // GHOSTTY_KEY_UNIDENTIFIED -> emits raw UTF-8 cleanly
+                            mods: Mods(0),
+                            consumed_mods: Mods(0),
+                            composing: false,
+                            utf8: committed,
+                            unshifted_codepoint: 0,
+                        });
+                    }
+                } else {
+                    let _ = rt.clear_text_preedit();
                 }
-            });
+            }
             render_window(wid, false);
         }
 
         #[unsafe(method(doCommandBySelector:))]
         unsafe fn do_command_by_selector(&self, _selector: objc2::runtime::Sel) {
-            // Leave `ime_handled_keydown` false so `keyDown:` falls back to `KeyEncoder`.
+            // Leave `ime_handled_keydown` false so `keyDown:` falls back to modal or `KeyEncoder`.
         }
 
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
@@ -2058,30 +2844,40 @@ define_class!(
         ) {
             let wid = self.ivars().window_id.get();
             let marked = extract_ime_string(string);
-            with_app_state(|state| {
-                if let Some(entry) = state.windows.get_mut(&wid) {
-                    entry.preedit = marked;
-                    entry.marked_selected = selected_range;
-                    entry.ime_handled_keydown = true;
+            let rt = with_app_state(|state| {
+                let entry = state.windows.get_mut(&wid)?;
+                entry.preedit = marked.clone();
+                entry.marked_selected = selected_range;
+                entry.ime_handled_keydown = true;
+                Some(Arc::clone(&entry.runtime))
+            })
+            .flatten();
+
+            if let Some(rt) = rt {
+                if marked.is_empty() {
+                    let _ = rt.clear_text_preedit();
+                } else {
+                    let _ = rt.handle_text_preedit(&marked);
                 }
-            });
+            }
             render_window(wid, false);
         }
 
         #[unsafe(method(unmarkText))]
         fn unmark_text(&self) {
             let wid = self.ivars().window_id.get();
-            let changed = with_app_state(|state| {
+            let (had_preedit, rt) = with_app_state(|state| {
                 let Some(entry) = state.windows.get_mut(&wid) else {
-                    return false;
+                    return (false, None);
                 };
                 let had = !entry.preedit.is_empty();
                 entry.preedit.clear();
                 entry.marked_selected = NSRange::new(0, 0);
-                had
+                (had, Some(Arc::clone(&entry.runtime)))
             })
-            .unwrap_or(false);
-            if changed {
+            .unwrap_or((false, None));
+            let cleared_modal = rt.is_some_and(|r| r.clear_text_preedit());
+            if had_preedit || cleared_modal {
                 render_window(wid, false);
             }
         }
@@ -2168,7 +2964,7 @@ define_class!(
             let bounds = self.bounds();
             let rect_top_left = with_app_state(|state| {
                 let entry = state.windows.get(&wid)?;
-                if let Some(r) = entry.last_preedit_rect {
+                if let Some(r) = entry.last_ime_cursor_rect {
                     return Some(r);
                 }
                 let vp = entry
@@ -2205,10 +3001,33 @@ define_class!(
 
 impl DoratView {
     fn new(mtm: MainThreadMarker, window_id: u64, frame: NSRect) -> Retained<Self> {
-        let this = mtm.alloc::<Self>().set_ivars(WindowIdIvar {
+        let this = mtm.alloc::<Self>().set_ivars(DoratViewIvars {
             window_id: Cell::new(window_id),
+            tracking_rect_tag: Cell::new(0),
         });
         unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    fn refresh_tracking_rect(&self) {
+        let old_tag = self.ivars().tracking_rect_tag.replace(0);
+        if old_tag != 0 {
+            self.removeTrackingRect(old_tag);
+        }
+        if self.window().is_some() {
+            let bounds = self.bounds();
+            if bounds.size.width > 0.0 && bounds.size.height > 0.0 {
+                let owner: &AnyObject = self;
+                let tag = unsafe {
+                    self.addTrackingRect_owner_userData_assumeInside(
+                        bounds,
+                        owner,
+                        std::ptr::null_mut(),
+                        false,
+                    )
+                };
+                self.ivars().tracking_rect_tag.set(tag);
+            }
+        }
     }
 
     fn event_point_top_left(&self, event: &NSEvent) -> (f32, f32) {
@@ -2232,6 +3051,7 @@ impl DoratView {
             let Some(entry) = state.windows.get_mut(&wid) else {
                 return;
             };
+            let was_in_terminal = entry.mouse_in_terminal;
             if action == MouseAction::Release {
                 entry.drag_tab = None;
                 entry.last_reorder_target = None;
@@ -2242,13 +3062,37 @@ impl DoratView {
                 entry.any_mouse_button_down = button_down_state;
             }
 
-            let (_, cell_pt) = entry_viewport_and_cell(entry);
+            let (vp_size, cell_pt) = entry_viewport_and_cell(entry);
             let Some(chrome) = &entry.last_chrome else {
                 return;
             };
             let vp = chrome.terminal_viewport;
-            if action != MouseAction::Release && chrome.hit_test(x, y) != HitTarget::Terminal {
-                return;
+            match action {
+                MouseAction::Press => {
+                    let hit = chrome.hit_test(x, y);
+                    if hit == HitTarget::ContextMenuBackdrop {
+                        entry.runtime.handle_hit_target(
+                            HitTarget::ContextMenuBackdrop,
+                            vp_size,
+                            cell_pt,
+                        );
+                        if button != Some(MouseButton::Right) || !vp.contains(x, y) {
+                            return;
+                        }
+                    } else if hit != HitTarget::Terminal {
+                        return;
+                    } else if chrome.popover.is_some() || chrome.inline_tab_rename.is_some() {
+                        entry
+                            .runtime
+                            .handle_hit_target(HitTarget::Terminal, vp_size, cell_pt);
+                    }
+                    entry.mouse_in_terminal = true;
+                }
+                MouseAction::Motion | MouseAction::Release => {
+                    if !was_in_terminal {
+                        return;
+                    }
+                }
             }
             let input = make_mouse_input(
                 action,
@@ -2333,6 +3177,53 @@ fn nsevent_mods_to_ghostty(flags: NSEventModifierFlags) -> Mods {
         bits |= Mods::CAPS_LOCK;
     }
     Mods(bits)
+}
+
+fn nsevent_mods_to_key_mods(flags: NSEventModifierFlags) -> KeyMods {
+    KeyMods {
+        ctrl: flags.contains(NSEventModifierFlags::Control),
+        alt: flags.contains(NSEventModifierFlags::Option),
+        shift: flags.contains(NSEventModifierFlags::Shift),
+        super_key: flags.contains(NSEventModifierFlags::Command),
+    }
+}
+
+fn key_mods_to_nsevent_flags(mods: KeyMods) -> NSEventModifierFlags {
+    let mut flags = NSEventModifierFlags::empty();
+    if mods.ctrl {
+        flags |= NSEventModifierFlags::Control;
+    }
+    if mods.alt {
+        flags |= NSEventModifierFlags::Option;
+    }
+    if mods.shift {
+        flags |= NSEventModifierFlags::Shift;
+    }
+    if mods.super_key {
+        flags |= NSEventModifierFlags::Command;
+    }
+    flags
+}
+
+fn macos_event_to_key_code(event: &NSEvent) -> Option<KeyCode> {
+    let ghostty_key = macos_keycode_to_ghostty_key(event.keyCode());
+    if let Some(kc) = KeyCode::from_ghostty_key(ghostty_key) {
+        return Some(kc);
+    }
+    let chars = event.charactersIgnoringModifiers()?.to_string();
+    let ch = chars.chars().next()?;
+    let lower = ch.to_ascii_lowercase();
+    if lower.is_ascii_lowercase()
+        || lower.is_ascii_digit()
+        || matches!(
+            lower,
+            ',' | '.' | '/' | ';' | '\'' | '[' | ']' | '\\' | '-' | '=' | '`' | '+'
+        )
+    {
+        Some(KeyCode::Char(lower))
+    } else {
+        None
+    }
 }
 
 fn build_key_input(event: &NSEvent, action: KeyAction, key: i32, mods: Mods) -> KeyInput {

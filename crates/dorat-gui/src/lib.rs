@@ -3,6 +3,7 @@ use thiserror::Error;
 
 pub mod icons_atlas;
 pub mod win_chrome;
+pub mod window_state;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -26,6 +27,9 @@ pub struct GuiLaunchOpts {
     pub endpoint: GuiEndpoint,
     pub config_path: PathBuf,
     pub state_dir: PathBuf,
+    /// Directory storing `window.json` and per-tab history (`~/.dorat/history/` by default).
+    /// Populated by `crates/dorat/src/main.rs` via `dorat_core::ipc_path::history_dir(None)`.
+    pub history_dir: PathBuf,
 }
 
 #[derive(Debug, Error)]

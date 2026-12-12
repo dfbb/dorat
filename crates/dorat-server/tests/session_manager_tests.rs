@@ -3,6 +3,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use dorat_core::history_format::{
+    encode_pty_output_wal_frame, read_checkpoint_file, read_wal_frames_and_repair,
+};
 use dorat_core::protocol::{
     ClientControl, ClientKind, PROTOCOL_VERSION, ResizeReason, ServerControl, SnapshotPhase,
     WireFrame, read_ipc_frame, write_ipc_frame,
@@ -46,6 +49,7 @@ impl TempDirGuard {
         ServerOpts {
             config_path: self.path.join("config.toml"),
             state_dir: self.path.join("state"),
+            history_dir: self.path.join("history"),
             install_signal_handlers: false,
             watch_config: false,
             enable_remote_http: false,
@@ -1197,13 +1201,13 @@ async fn test_named_workspace_restart_recovery_and_tab_restart_keeps_buffer() {
         mgr1.shutdown();
     }
 
-    // --- Server instance #2: restart recovery from state_dir/workspaces.json ---
+    // --- Server instance #2: restart recovery from history_dir/state.json ---
     let mgr2 = ServerManager::new(opts).expect("start server #2");
     let (wss, tabs, _) = mgr2.workspaces_snapshot();
     assert_eq!(
         wss.len(),
-        2,
-        "only the 2 named workspaces should restore (unnamed workspace excluded)"
+        3,
+        "all 3 workspaces (initial unnamed + Work + EmptyNamed) must restore from state.json"
     );
     let restored_work = wss
         .iter()
@@ -1213,13 +1217,28 @@ async fn test_named_workspace_restart_recovery_and_tab_restart_keeps_buffer() {
         .iter()
         .find(|w| w.name.as_deref() == Some("EmptyNamed"))
         .expect("EmptyNamed workspace restored");
+    let restored_unnamed = wss
+        .iter()
+        .find(|w| w.name.is_none())
+        .expect("initial unnamed workspace restored");
     assert_eq!(restored_work.tab_ids, vec![work_tab_id.clone()]);
     assert!(
         restored_empty.tab_ids.is_empty(),
         "empty named workspace MUST stay at 0 tabs (never spawn zombie shell)"
     );
-    assert_eq!(tabs.len(), 1);
-    assert_eq!(tabs[0].cwd.as_deref(), Some(saved_cwd_str.as_str()));
+    assert_eq!(restored_unnamed.tab_ids.len(), 1);
+    assert_eq!(tabs.len(), 2);
+    let restored_work_meta = tabs
+        .iter()
+        .find(|t| t.id == work_tab_id)
+        .expect("Work tab metadata restored");
+    assert_eq!(restored_work_meta.cwd.as_deref(), Some(saved_cwd_str.as_str()));
+
+    let work_sess = mgr2.tab_session(&work_tab_id).unwrap();
+    assert!(
+        work_sess.is_dormant() && !work_sess.has_live_pty(),
+        "restored tab must remain Dormant with no PTY spawned until AttachTab"
+    );
 
     let (cid2, mut out2) = mgr2.register_client(true, None);
     mgr2.process_client_control(
@@ -1236,6 +1255,28 @@ async fn test_named_workspace_restart_recovery_and_tab_restart_keeps_buffer() {
     .unwrap();
     let _ = drain_available_frames(&mut out2);
 
+    // Attach to wake the Dormant tab PTY at its saved cwd!
+    mgr2.process_client_control(
+        cid2,
+        ClientControl::AttachTab {
+            tab_id: work_tab_id.clone(),
+            last_seq: None,
+            prefer_snapshot: true,
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        !work_sess.is_dormant() && work_sess.has_live_pty(),
+        "AttachTab must wake dormant tab and spawn live PTY"
+    );
+    let _ = drain_available_frames(&mut out2);
+
     // Verify restored PTY started at the saved cwd!
     mgr2.process_client_frame(
         cid2,
@@ -1246,7 +1287,6 @@ async fn test_named_workspace_restart_recovery_and_tab_restart_keeps_buffer() {
     )
     .await
     .unwrap();
-    let work_sess = mgr2.tab_session(&work_tab_id).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut saw_saved_cwd = false;
     while Instant::now() < deadline {
@@ -1297,9 +1337,13 @@ async fn test_named_workspace_restart_recovery_and_tab_restart_keeps_buffer() {
     );
 
     let (_, tabs_after_exit, _) = mgr2.workspaces_snapshot();
-    assert_eq!(tabs_after_exit.len(), 1, "abnormal exit must keep tab");
+    assert_eq!(tabs_after_exit.len(), 2, "abnormal exit must keep tab");
+    let work_after_exit = tabs_after_exit
+        .iter()
+        .find(|t| t.id == work_tab_id)
+        .expect("Work tab still present after abnormal exit");
     assert_eq!(
-        tabs_after_exit[0].exit_state,
+        work_after_exit.exit_state,
         TabExitState::ExitedAbnormal {
             code: 42,
             signal: None
@@ -1322,7 +1366,11 @@ async fn test_named_workspace_restart_recovery_and_tab_restart_keeps_buffer() {
     .unwrap();
 
     let (_, tabs_after_restart, _) = mgr2.workspaces_snapshot();
-    assert_eq!(tabs_after_restart[0].exit_state, TabExitState::Running);
+    let work_after_restart = tabs_after_restart
+        .iter()
+        .find(|t| t.id == work_tab_id)
+        .expect("Work tab present after restart");
+    assert_eq!(work_after_restart.exit_state, TabExitState::Running);
 
     mgr2.process_client_frame(
         cid2,
@@ -1618,7 +1666,7 @@ async fn test_continuation_overflow_retry_write_pty_and_clean_exit_zero() {
     mgr.inject_tab_output(&tab_id, b"m".to_vec());
     tab.set_continuation_max_bytes(CONTINUATION_MAX_BYTES).unwrap();
 
-    // 4. Clean exit 0 in unnamed workspace's last tab auto-closes tab AND deletes unnamed workspace (1A).
+    // 4. Clean exit 0 in unnamed workspace's last tab auto-closes tab AND keeps 0-tab empty workspace (v2).
     mgr.spawn_custom_command_in_tab(
         &tab_id,
         Some("/bin/sh".to_string()),
@@ -1642,10 +1690,13 @@ async fn test_continuation_overflow_retry_write_pty_and_clean_exit_zero() {
         }
     );
     let (wss_after, tabs_after, _) = mgr.workspaces_snapshot();
-    assert!(
-        wss_after.is_empty() && tabs_after.is_empty(),
-        "unnamed workspace must auto-delete when its last tab exits 0"
+    assert_eq!(
+        wss_after.len(),
+        1,
+        "unnamed workspace must be preserved in 0-tab empty state when its last tab exits 0"
     );
+    assert!(wss_after[0].tab_ids.is_empty());
+    assert!(tabs_after.is_empty());
 
     mgr.shutdown();
 }
@@ -2606,4 +2657,1326 @@ async fn test_attach_tab_ordering_and_local_ipc_disconnect_eof() {
         .expect("conn_task join");
 
     mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_cold_start_restart_restores_all_workspaces_screen_history_alt_cursor_and_silent_replay()
+{
+    let tmp = TempDirGuard::new("v2-cold-restart");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+
+    let saved_cwd_raw = tmp.path.join("dev_workspace_dir");
+    std::fs::create_dir_all(&saved_cwd_raw).unwrap();
+    let saved_cwd = std::fs::canonicalize(&saved_cwd_raw).unwrap();
+    let saved_cwd_str = saved_cwd.to_string_lossy().into_owned();
+
+    let dev_ws_id: String;
+    let dev_tab_id: String;
+    let ckpt_seq: u64;
+
+    {
+        let mgr1 = ServerManager::new(opts.clone()).expect("start server #1");
+        let (cid1, mut out1) = mgr1.register_client(true, None);
+        mgr1.process_client_control(
+            cid1,
+            ClientControl::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_kind: ClientKind::LocalDesktop,
+                vt_build_id: Some(vt_build_id().to_string()),
+                supports_snapshot: true,
+                dark: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        let _ = drain_available_frames(&mut out1);
+
+        // Create named workspace "Dev" at 110x34.
+        mgr1.process_client_control(
+            cid1,
+            ClientControl::CreateWorkspace {
+                name: Some("Dev".to_string()),
+                color: "#a6e3a1".to_string(),
+                icon: "code".to_string(),
+                cwd: Some(saved_cwd_str.clone()),
+                cols: Some(110),
+                rows: Some(34),
+                cell_w_px: Some(8),
+                cell_h_px: Some(16),
+            },
+        )
+        .await
+        .unwrap();
+
+        let (wss, _, _) = mgr1.workspaces_snapshot();
+        let dev_ws = wss
+            .iter()
+            .find(|w| w.name.as_deref() == Some("Dev"))
+            .expect("Dev workspace created");
+        dev_ws_id = dev_ws.id.clone();
+        dev_tab_id = dev_ws.tab_ids[0].clone();
+
+        // Create named workspace "EmptyBox" and close its only tab -> 0-tab empty workspace.
+        mgr1.process_client_control(
+            cid1,
+            ClientControl::CreateWorkspace {
+                name: Some("EmptyBox".to_string()),
+                color: "#f9e2af".to_string(),
+                icon: "folder".to_string(),
+                cwd: None,
+                cols: None,
+                rows: None,
+                cell_w_px: None,
+                cell_h_px: None,
+            },
+        )
+        .await
+        .unwrap();
+        let (wss2, _, _) = mgr1.workspaces_snapshot();
+        let empty_tab_id = wss2
+            .iter()
+            .find(|w| w.name.as_deref() == Some("EmptyBox"))
+            .unwrap()
+            .tab_ids[0]
+            .clone();
+        mgr1.process_client_control(
+            cid1,
+            ClientControl::CloseTab {
+                tab_id: empty_tab_id,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Silence Dev tab's shell so deterministic VT output controls exact cursor coordinates.
+        mgr1.spawn_custom_command_in_tab(
+            &dev_tab_id,
+            Some("/bin/sh".to_string()),
+            vec!["-c".to_string(), "stty -echo; sleep 30".to_string()],
+            Some(saved_cwd.clone()),
+        )
+        .expect("spawn silent sleep");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Attach to Dev so `active_workspace_id` becomes `dev_ws_id`.
+        mgr1.process_client_control(
+            cid1,
+            ClientControl::AttachTab {
+                tab_id: dev_tab_id.clone(),
+                last_seq: None,
+                prefer_snapshot: true,
+                cols: Some(110),
+                rows: Some(34),
+                cell_w_px: Some(8),
+                cell_h_px: Some(16),
+                reason: Some(ResizeReason::DesktopTabSwitch),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Clear screen, print 2 lines + partial prompt, then compact into screen.ckpt.zlib.
+        mgr1.inject_tab_output(
+            &dev_tab_id,
+            b"\x1b[2J\x1b[1;1HPRIMARY_ROW_0\r\nPRIMARY_ROW_1\r\nPROMPT_CKPT> ".to_vec(),
+        );
+        assert!(
+            mgr1.compact_tab_now(&dev_tab_id, false).await,
+            "primary-screen checkpoint compaction must succeed"
+        );
+
+        let ckpt_path = opts.history_dir.join(&dev_tab_id).join("screen.ckpt.zlib");
+        let (hdr, _) = read_checkpoint_file(&ckpt_path).expect("read checkpoint");
+        ckpt_seq = hdr.last_seq;
+        assert_eq!((hdr.cols, hdr.rows), (110, 34));
+        assert!(ckpt_seq > 0);
+
+        // Append post-checkpoint primary output leaving primary cursor at (cx = 14, cy = 3),
+        // then enter alt-screen (?1049h) with TUI modes + DECSTBM + ghost Bell / OSC 52 / OSC 9!
+        mgr1.inject_tab_output(
+            &dev_tab_id,
+            b"\r\nAFTER_CKPT_ONCE\r\nPROMPT_AFTER> ".to_vec(),
+        );
+        let dev_sess1 = mgr1.tab_session(&dev_tab_id).unwrap();
+        assert_eq!(
+            dev_sess1.cursor_position(),
+            (14, 4),
+            "primary screen cursor before entering alt-screen"
+        );
+        mgr1.inject_tab_output(
+            &dev_tab_id,
+            b"\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?1004h\x1b[2;10r\x1b[1;1HALT_SCREEN_TUI_NOISE\x07\x1b]52;c;R0hPU1RfQ0xJUA==\x07\x1b]9;GHOST_NOTIF\x07".to_vec(),
+        );
+
+        mgr1.flush_history().await;
+        mgr1.terminate_without_compaction();
+
+        // Prepend a stale duplicate WAL frame with seq <= ckpt_seq to verify dedup on restore.
+        let wal_path = opts.history_dir.join(&dev_tab_id).join("screen.wal");
+        let existing_wal = std::fs::read(&wal_path).expect("read existing screen.wal");
+        let mut combined =
+            encode_pty_output_wal_frame(ckpt_seq, b"DUPLICATE_STALE_WAL_MUST_SKIP\r\n").unwrap();
+        combined.extend_from_slice(&existing_wal);
+        std::fs::write(&wal_path, &combined).unwrap();
+    }
+
+    // --- Server instance #2: cold-start crash recovery ---
+    let mgr2 = ServerManager::new(opts.clone()).expect("start server #2");
+    let (wss, tabs, _) = mgr2.workspaces_snapshot();
+    assert_eq!(
+        wss.len(),
+        3,
+        "all 3 workspaces (unnamed + Dev + EmptyBox) must restore"
+    );
+    assert_eq!(
+        mgr2.active_workspace_id().as_deref(),
+        Some(dev_ws_id.as_str()),
+        "active_workspace_id must persist across restart"
+    );
+    let empty_ws = wss
+        .iter()
+        .find(|w| w.name.as_deref() == Some("EmptyBox"))
+        .expect("EmptyBox restored");
+    assert!(empty_ws.tab_ids.is_empty());
+
+    let dev_meta = tabs
+        .iter()
+        .find(|t| t.id == dev_tab_id)
+        .expect("Dev tab restored");
+    assert_eq!((dev_meta.cols, dev_meta.rows), (110, 34));
+    assert_eq!(dev_meta.cwd.as_deref(), Some(saved_cwd_str.as_str()));
+    assert!(
+        !dev_meta.attention,
+        "silent replay must NOT fire ghost Bell/OSC 9 attention"
+    );
+
+    let dev_sess2 = mgr2.tab_session(&dev_tab_id).unwrap();
+    assert!(dev_sess2.is_dormant() && !dev_sess2.has_live_pty());
+    assert!(
+        !dev_sess2.is_alt_screen(),
+        "restored tab must exit alt-screen back to primary"
+    );
+    assert!(
+        !dev_sess2.is_mouse_tracking_enabled(),
+        "TUI mouse tracking modes must be reset on restore"
+    );
+    assert!(!dev_sess2.is_mode_enabled(1004, false));
+    assert!(!dev_sess2.is_mode_enabled(2004, false));
+    assert_eq!(
+        dev_sess2.cursor_position(),
+        (14, 4),
+        "primary-screen cursor must be preserved across alt-screen exit + DECSTBM reset (not homed to 0,0)"
+    );
+
+    let screen_text = dev_sess2.viewport_plain_text().unwrap();
+    assert!(
+        screen_text.contains("PRIMARY_ROW_0")
+            && screen_text.contains("PRIMARY_ROW_1")
+            && screen_text.contains("PROMPT_CKPT>")
+            && screen_text.contains("AFTER_CKPT_ONCE")
+            && screen_text.contains("PROMPT_AFTER>"),
+        "restored primary screen must preserve checkpoint + post-checkpoint WAL; got:\n{screen_text}"
+    );
+    assert!(
+        !screen_text.contains("ALT_SCREEN_TUI_NOISE"),
+        "alt-screen noise must not overwrite primary screen; got:\n{screen_text}"
+    );
+    assert!(
+        !screen_text.contains("DUPLICATE_STALE_WAL_MUST_SKIP"),
+        "WAL frames with seq <= ckpt.last_seq must be skipped; got:\n{screen_text}"
+    );
+
+    // Connect local client -> verify StateSnapshot.active_workspace_id & zero ghost notifications/clipboard writes.
+    let (cid2, mut out2) = mgr2.register_client(true, None);
+    mgr2.process_client_control(
+        cid2,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    let init_ctrls = extract_controls(&drain_available_frames(&mut out2));
+    assert!(
+        init_ctrls.iter().any(|c| matches!(
+            c,
+            ServerControl::StateSnapshot {
+                active_workspace_id: Some(wid),
+                ..
+            } if wid == &dev_ws_id
+        )),
+        "StateSnapshot must carry persisted active_workspace_id; got {init_ctrls:?}"
+    );
+    assert!(
+        !init_ctrls.iter().any(|c| matches!(
+            c,
+            ServerControl::DesktopNotification { .. }
+                | ServerControl::ClipboardWrite { .. }
+                | ServerControl::TabAttention {
+                    attention: true,
+                    ..
+                }
+        )),
+        "silent replay must NOT emit ghost notifications or clipboard writes; got {init_ctrls:?}"
+    );
+
+    // Attach to wake Dev tab: cursor_x == 14 > 0 injects `\r\n` so row 0 is never overwritten.
+    mgr2.process_client_control(
+        cid2,
+        ClientControl::AttachTab {
+            tab_id: dev_tab_id.clone(),
+            last_seq: None,
+            prefer_snapshot: true,
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!dev_sess2.is_dormant() && dev_sess2.has_live_pty());
+    mgr2.inject_tab_output(&dev_tab_id, b"AFTER_WAKE_ROW\r\n".to_vec());
+    let after_wake_text = dev_sess2.viewport_plain_text().unwrap();
+    assert!(
+        after_wake_text.contains("PRIMARY_ROW_0") && after_wake_text.contains("AFTER_WAKE_ROW"),
+        "waking tab must keep row 0 intact; got:\n{after_wake_text}"
+    );
+
+    // Graceful shutdown while in alt-screen must still snapshot primary screen via format_primary_screen_replay.
+    mgr2.inject_tab_output(
+        &dev_tab_id,
+        b"\x1b[?1049h\x1b[1;1HSHUTDOWN_ALT_SCREEN_CONTENT".to_vec(),
+    );
+    assert!(dev_sess2.is_alt_screen());
+    mgr2.shutdown();
+
+    let mgr3 = ServerManager::new(opts).expect("start server #3");
+    let dev_sess3 = mgr3.tab_session(&dev_tab_id).unwrap();
+    let text3 = dev_sess3.viewport_plain_text().unwrap();
+    assert!(
+        text3.contains("PRIMARY_ROW_0")
+            && text3.contains("AFTER_CKPT_ONCE")
+            && !text3.contains("SHUTDOWN_ALT_SCREEN_CONTENT"),
+        "graceful shutdown during alt-screen must persist primary screen history; got:\n{text3}"
+    );
+    mgr3.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_double_crash_seq_continuity_and_write_pty_responsiveness_after_wake() {
+    let tmp = TempDirGuard::new("v2-double-crash");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+
+    let tab_id: String;
+    let ckpt_seq_1: u64;
+    let seq_after_crash1_wal: u64;
+
+    // --- Run #1: checkpoint + WAL output -> Crash #1 ---
+    {
+        let mgr1 = ServerManager::new(opts.clone()).expect("start server #1");
+        let (_, tabs, _) = mgr1.workspaces_snapshot();
+        tab_id = tabs[0].id.clone();
+        mgr1.spawn_custom_command_in_tab(
+            &tab_id,
+            Some("/bin/sh".to_string()),
+            vec!["-c".to_string(), "stty -echo; sleep 30".to_string()],
+            None,
+        )
+        .expect("spawn silent sleep");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        mgr1.inject_tab_output(&tab_id, b"\x1b[2J\x1b[1;1HCRASH1_CKPT_LINE\r\n".to_vec());
+        assert!(mgr1.compact_tab_now(&tab_id, false).await);
+        let tab1 = mgr1.tab_session(&tab_id).unwrap();
+        ckpt_seq_1 = tab1.current_seq();
+        assert!(ckpt_seq_1 >= 1);
+
+        mgr1.inject_tab_output(&tab_id, b"CRASH1_WAL_LINE\r\n".to_vec());
+        seq_after_crash1_wal = tab1.current_seq();
+        assert!(seq_after_crash1_wal > ckpt_seq_1);
+
+        mgr1.flush_history().await;
+        mgr1.terminate_without_compaction();
+    }
+
+    // --- Run #2: restore -> verify seq resumed -> wake -> verify WritePty -> new output -> Crash #2 ---
+    let seq_after_crash2_wal: u64;
+    {
+        let mgr2 = ServerManager::new(opts.clone()).expect("start server #2");
+        let tab2 = mgr2.tab_session(&tab_id).unwrap();
+        assert!(tab2.is_dormant());
+        assert_eq!(
+            tab2.current_seq(),
+            seq_after_crash1_wal,
+            "restored SeqEventRing must resume from max(ckpt.last_seq, last_valid_wal_seq)"
+        );
+
+        let (cid2, mut out2) = mgr2.register_client(true, None);
+        mgr2.process_client_control(
+            cid2,
+            ClientControl::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_kind: ClientKind::LocalDesktop,
+                vt_build_id: Some(vt_build_id().to_string()),
+                supports_snapshot: true,
+                dark: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        let _ = drain_available_frames(&mut out2);
+
+        mgr2.process_client_control(
+            cid2,
+            ClientControl::AttachTab {
+                tab_id: tab_id.clone(),
+                last_seq: None,
+                prefer_snapshot: true,
+                cols: None,
+                rows: None,
+                cell_w_px: None,
+                cell_h_px: None,
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!tab2.is_dormant() && tab2.has_live_pty());
+
+        // Replace woken shell with no-echo sleep so DA1 reply doesn't echo back into viewport.
+        mgr2.spawn_custom_command_in_tab(
+            &tab_id,
+            Some("/bin/sh".to_string()),
+            vec!["-c".to_string(), "stty -echo; sleep 30".to_string()],
+            None,
+        )
+        .expect("spawn silent sleep #2");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Verify WritePty callback was restored to `true` after silent replay!
+        let mut tap = tab2.install_pty_write_tap();
+        mgr2.inject_tab_output(&tab_id, b"\x1b[c".to_vec());
+        let da1 = tokio::time::timeout(Duration::from_secs(1), tap.recv())
+            .await
+            .expect("DA1 WritePty reply must work after dormant silent replay + wake")
+            .expect("tap open");
+        assert!(
+            da1.starts_with(b"\x1b[?"),
+            "expected DA1 CSI ? response, got {:?}",
+            String::from_utf8_lossy(&da1)
+        );
+
+        // Emit new output after restore -> seq MUST strictly exceed seq_after_crash1_wal & ckpt_seq_1.
+        mgr2.inject_tab_output(&tab_id, b"CRASH2_NEW_OUTPUT_LINE\r\n".to_vec());
+        seq_after_crash2_wal = tab2.current_seq();
+        assert!(
+            seq_after_crash2_wal > seq_after_crash1_wal && seq_after_crash2_wal > ckpt_seq_1,
+            "new output seq ({seq_after_crash2_wal}) must strictly exceed prior seq ({seq_after_crash1_wal}) and ckpt ({ckpt_seq_1})"
+        );
+
+        mgr2.flush_history().await;
+        mgr2.terminate_without_compaction();
+    }
+
+    // --- Run #3: restore after second crash -> ZERO lost output! ---
+    let mgr3 = ServerManager::new(opts).expect("start server #3");
+    let tab3 = mgr3.tab_session(&tab_id).unwrap();
+    assert_eq!(tab3.current_seq(), seq_after_crash2_wal);
+    let text3 = tab3.viewport_plain_text().unwrap();
+    assert!(
+        text3.contains("CRASH1_CKPT_LINE")
+            && text3.contains("CRASH1_WAL_LINE")
+            && text3.contains("CRASH2_NEW_OUTPUT_LINE"),
+        "double-crash recovery must preserve ALL checkpoint + WAL #1 + WAL #2 output; got:\n{text3}"
+    );
+    mgr3.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_dormant_background_tab_stays_unspawned_until_attach_and_resizes_before_spawn() {
+    let tmp = TempDirGuard::new("v2-dormant-wake");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+
+    let tab_fg_id: String;
+    let tab_bg_id: String;
+
+    {
+        let mgr1 = ServerManager::new(opts.clone()).expect("start server #1");
+        let (cid1, mut out1) = mgr1.register_client(true, None);
+        mgr1.process_client_control(
+            cid1,
+            ClientControl::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_kind: ClientKind::LocalDesktop,
+                vt_build_id: Some(vt_build_id().to_string()),
+                supports_snapshot: true,
+                dark: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        let (wss, tabs, _) = mgr1.workspaces_snapshot();
+        let ws_id = wss[0].id.clone();
+        tab_fg_id = tabs[0].id.clone();
+
+        mgr1.process_client_control(
+            cid1,
+            ClientControl::CreateTab {
+                workspace_id: ws_id,
+                cwd: None,
+                cols: Some(80),
+                rows: Some(25),
+                cell_w_px: Some(8),
+                cell_h_px: Some(16),
+            },
+        )
+        .await
+        .unwrap();
+        let (_, tabs2, _) = mgr1.workspaces_snapshot();
+        tab_bg_id = tabs2
+            .iter()
+            .find(|t| t.id != tab_fg_id)
+            .unwrap()
+            .id
+            .clone();
+
+        mgr1.spawn_custom_command_in_tab(
+            &tab_bg_id,
+            Some("/bin/sh".to_string()),
+            vec!["-c".to_string(), "stty -echo; sleep 30".to_string()],
+            None,
+        )
+        .expect("spawn silent sleep");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Leave cursor at column > 0 on background tab.
+        mgr1.inject_tab_output(&tab_bg_id, b"\x1b[2J\x1b[1;1HBG_SAVED_PROMPT> ".to_vec());
+        let _ = drain_available_frames(&mut out1);
+        mgr1.shutdown();
+    }
+
+    // Restart server: BOTH tabs start Dormant with zero spawned PTYs.
+    let mgr2 = ServerManager::new(opts).expect("start server #2");
+    let fg_sess = mgr2.tab_session(&tab_fg_id).unwrap();
+    let bg_sess = mgr2.tab_session(&tab_bg_id).unwrap();
+    assert!(fg_sess.is_dormant() && !fg_sess.has_live_pty());
+    assert!(bg_sess.is_dormant() && !bg_sess.has_live_pty());
+
+    let (cid2, mut out2) = mgr2.register_client(true, None);
+    mgr2.process_client_control(
+        cid2,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut out2);
+
+    // Attach ONLY to tab_fg -> tab_fg wakes, tab_bg MUST stay Dormant & unspawned!
+    mgr2.process_client_control(
+        cid2,
+        ClientControl::AttachTab {
+            tab_id: tab_fg_id.clone(),
+            last_seq: None,
+            prefer_snapshot: true,
+            cols: Some(100),
+            rows: Some(30),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+            reason: Some(ResizeReason::DesktopTabSwitch),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut out2);
+    assert!(!fg_sess.is_dormant() && fg_sess.has_live_pty());
+    assert!(
+        bg_sess.is_dormant() && !bg_sess.has_live_pty(),
+        "background tab MUST remain unspawned until AttachTab"
+    );
+
+    // Now AttachTab to tab_bg with 132x42 -> attach_client -> resize 132x42 -> `\r\n` -> spawn PTY at 132x42!
+    mgr2.process_client_control(
+        cid2,
+        ClientControl::AttachTab {
+            tab_id: tab_bg_id.clone(),
+            last_seq: None,
+            prefer_snapshot: true,
+            cols: Some(132),
+            rows: Some(42),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+            reason: Some(ResizeReason::DesktopTabSwitch),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(!bg_sess.is_dormant() && bg_sess.has_live_pty());
+    assert_eq!((bg_sess.size().cols, bg_sess.size().rows), (132, 42));
+
+    let frames = drain_available_frames(&mut out2);
+    let idx_sync = frames
+        .iter()
+        .position(|f| {
+            matches!(
+                f,
+                WireFrame::SnapshotChunk {
+                    tab_id,
+                    phase: SnapshotPhase::Ready,
+                    ..
+                } | WireFrame::FormatterSync { tab_id, .. }
+                    if tab_id == &tab_bg_id
+            )
+        })
+        .expect("expected initial sync frame for tab_bg");
+    let idx_resize = frames
+        .iter()
+        .position(|f| {
+            matches!(
+                f,
+                WireFrame::PtyResizeEvent {
+                    tab_id,
+                    cols: 132,
+                    rows: 42,
+                    ..
+                } if tab_id == &tab_bg_id
+            )
+        })
+        .expect("expected PtyResizeEvent 132x42");
+    let idx_crlf = frames
+        .iter()
+        .position(|f| {
+            matches!(
+                f,
+                WireFrame::PtyOutput { tab_id, data, .. }
+                    if tab_id == &tab_bg_id && data.as_ref() == b"\r\n"
+            )
+        })
+        .expect("expected wake CRLF PtyOutput when cursor_x > 0");
+    assert!(
+        idx_sync < idx_resize && idx_resize < idx_crlf,
+        "strict wake ordering violated: sync={idx_sync}, resize={idx_resize}, crlf={idx_crlf}"
+    );
+
+    #[cfg(unix)]
+    {
+        mgr2.process_client_frame(
+            cid2,
+            WireFrame::PtyInput {
+                tab_id: tab_bg_id.clone(),
+                data: Bytes::from_static(b"stty size\n"),
+            },
+        )
+        .await
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_size = false;
+        while Instant::now() < deadline {
+            if bg_sess
+                .viewport_plain_text()
+                .unwrap_or_default()
+                .contains("42 132")
+            {
+                saw_size = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            saw_size,
+            "woken PTY must spawn directly at settled 132x42 size; screen was:\n{}",
+            bg_sess.viewport_plain_text().unwrap_or_default()
+        );
+    }
+
+    mgr2.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_history_disabled_preserves_files_corrupt_state_backup_and_wal_ckpt_self_heal() {
+    // 1. history.enabled = false skips screen/shell history while preserving layout & existing disk files.
+    {
+        let tmp = TempDirGuard::new("v2-hist-disabled");
+        let opts = tmp.opts();
+        std::fs::write(
+            &opts.config_path,
+            "shell = \"/bin/sh\"\n[history]\nenabled = true\n",
+        )
+        .unwrap();
+
+        let tab_id: String;
+        let ckpt_bytes_before: Vec<u8>;
+        let shell_hist_path: PathBuf;
+        {
+            let mgr1 = ServerManager::new(opts.clone()).expect("start server #1");
+            let (_, tabs, _) = mgr1.workspaces_snapshot();
+            tab_id = tabs[0].id.clone();
+            mgr1.inject_tab_output(&tab_id, b"\x1b[2J\x1b[1;1HSAVED_BEFORE_DISABLE\r\n".to_vec());
+            let tab_dir = opts.history_dir.join(&tab_id);
+            std::fs::create_dir_all(&tab_dir).unwrap();
+            shell_hist_path = tab_dir.join("shell_history");
+            std::fs::write(&shell_hist_path, b"echo keep-me\n").unwrap();
+            mgr1.shutdown();
+            ckpt_bytes_before =
+                std::fs::read(tab_dir.join("screen.ckpt.zlib")).expect("checkpoint exists");
+        }
+
+        std::fs::write(
+            &opts.config_path,
+            "shell = \"/bin/sh\"\n[history]\nenabled = false\n",
+        )
+        .unwrap();
+        {
+            let mgr2 = ServerManager::new(opts.clone()).expect("start server #2");
+            let (_, tabs, _) = mgr2.workspaces_snapshot();
+            assert_eq!(tabs.len(), 1, "state.json layout must still restore");
+            assert_eq!(tabs[0].id, tab_id);
+            let sess2 = mgr2.tab_session(&tab_id).unwrap();
+            assert!(
+                !sess2
+                    .viewport_plain_text()
+                    .unwrap()
+                    .contains("SAVED_BEFORE_DISABLE"),
+                "history.enabled=false must skip replaying screen history"
+            );
+            assert!(
+                shell_hist_path.exists(),
+                "history.enabled=false must NOT delete existing shell_history"
+            );
+
+            mgr2.inject_tab_output(&tab_id, b"NOT_WRITTEN_WHILE_DISABLED\r\n".to_vec());
+            mgr2.shutdown();
+        }
+
+        let ckpt_bytes_after = std::fs::read(
+            opts.history_dir.join(&tab_id).join("screen.ckpt.zlib"),
+        )
+        .expect("existing checkpoint preserved");
+        assert_eq!(
+            ckpt_bytes_after, ckpt_bytes_before,
+            "history.enabled=false must preserve existing checkpoint untouched"
+        );
+        assert!(shell_hist_path.exists());
+    }
+
+    // 2. Corrupt state.json backs up to `state.json.corrupt.<ts>`, recovers default workspace, and sweeps orphans.
+    {
+        let tmp = TempDirGuard::new("v2-corrupt-state");
+        let opts = tmp.opts();
+        std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+        std::fs::create_dir_all(&opts.history_dir).unwrap();
+        let corrupt_payload = b"{not valid json!!!";
+        std::fs::write(opts.history_dir.join("state.json"), corrupt_payload).unwrap();
+
+        let orphan_dir = opts
+            .history_dir
+            .join("11111111-1111-4111-8111-111111111111");
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        std::fs::write(orphan_dir.join("screen.wal"), b"orphan").unwrap();
+
+        let mgr = ServerManager::new(opts.clone()).expect("recover from corrupt state.json");
+        let (wss, tabs, _) = mgr.workspaces_snapshot();
+        assert_eq!(wss.len(), 1, "must recover 1 fresh default workspace");
+        assert_eq!(tabs.len(), 1, "must recover 1 fresh default tab");
+
+        let corrupt_backups: Vec<PathBuf> = std::fs::read_dir(&opts.history_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("state.json.corrupt."))
+            })
+            .collect();
+        assert_eq!(
+            corrupt_backups.len(),
+            1,
+            "corrupt state.json must be renamed to state.json.corrupt.<unix_ts>"
+        );
+        assert_eq!(std::fs::read(&corrupt_backups[0]).unwrap(), corrupt_payload);
+
+        // Flush ensures background orphan sweep has completed.
+        mgr.flush_history().await;
+        assert!(
+            !orphan_dir.exists(),
+            "orphan tab directory must be swept on startup recovery"
+        );
+        mgr.shutdown();
+    }
+
+    // 3. Corrupt screen.ckpt.zlib + truncated trailing screen.wal self-heal cleanly.
+    {
+        let tmp = TempDirGuard::new("v2-corrupt-wal-ckpt");
+        let opts = tmp.opts();
+        std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+
+        let tab_id: String;
+        {
+            let mgr1 = ServerManager::new(opts.clone()).expect("start server #1");
+            let (_, tabs, _) = mgr1.workspaces_snapshot();
+            tab_id = tabs[0].id.clone();
+            mgr1.inject_tab_output(&tab_id, b"\x1b[2J\x1b[1;1HVALID_WAL_SURVIVOR\r\n".to_vec());
+            mgr1.flush_history().await;
+            mgr1.terminate_without_compaction();
+        }
+
+        let tab_dir = opts.history_dir.join(&tab_id);
+        let ckpt_path = tab_dir.join("screen.ckpt.zlib");
+        let wal_path = tab_dir.join("screen.wal");
+        std::fs::write(&ckpt_path, b"CORRUPT_DCKP_GARBAGE_BYTES").unwrap();
+        let mut wal_bytes = std::fs::read(&wal_path).expect("wal exists");
+        let good_wal_len = wal_bytes.len();
+        wal_bytes.extend_from_slice(b"DWAL\x01\x01\x00\x00truncated_tail");
+        std::fs::write(&wal_path, &wal_bytes).unwrap();
+
+        let mgr2 = ServerManager::new(opts).expect("self-heal corrupt ckpt and trailing wal");
+        assert!(
+            !ckpt_path.exists(),
+            "corrupt screen.ckpt.zlib must be removed cleanly"
+        );
+        let (frames, repaired_again) = read_wal_frames_and_repair(&wal_path).unwrap();
+        assert!(!repaired_again, "trailing garbage must already be repaired");
+        assert!(!frames.is_empty());
+        assert_eq!(
+            std::fs::metadata(&wal_path).unwrap().len() as usize,
+            good_wal_len
+        );
+
+        let text = mgr2
+            .tab_session(&tab_id)
+            .unwrap()
+            .viewport_plain_text()
+            .unwrap();
+        assert!(
+            text.contains("VALID_WAL_SURVIVOR"),
+            "valid WAL prefix must survive trailing corruption; got:\n{text}"
+        );
+        mgr2.shutdown();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_delete_workspace_guard_and_last_empty_workspace_replacement() {
+    let tmp = TempDirGuard::new("v2-delete-ws-guard");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+    let mgr = ServerManager::new(opts).expect("create server manager");
+
+    let (cid, mut out) = mgr.register_client(true, None);
+    mgr.process_client_control(
+        cid,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut out);
+
+    let (wss, tabs, _) = mgr.workspaces_snapshot();
+    assert_eq!(wss.len(), 1);
+    assert_eq!(tabs.len(), 1);
+    let ws1_id = wss[0].id.clone();
+    let tab1_id = tabs[0].id.clone();
+
+    // 1. Deleting a non-empty workspace MUST fail with `workspace_not_empty` without touching its tab.
+    mgr.process_client_control(
+        cid,
+        ClientControl::DeleteWorkspace {
+            workspace_id: ws1_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let ctrls = extract_controls(&drain_available_frames(&mut out));
+    assert!(
+        ctrls
+            .iter()
+            .any(|c| matches!(c, ServerControl::Error { code, .. } if code == "workspace_not_empty")),
+        "expected workspace_not_empty error; got {ctrls:?}"
+    );
+    assert!(
+        mgr.tab_session(&tab1_id).is_some(),
+        "rejected DeleteWorkspace must NOT tear down active tab"
+    );
+
+    // 2. Close the last tab -> workspace remains alive in 0-tab empty state.
+    mgr.process_client_control(cid, ClientControl::CloseTab { tab_id: tab1_id })
+        .await
+        .unwrap();
+    let _ = drain_available_frames(&mut out);
+    let (wss_empty, tabs_empty, _) = mgr.workspaces_snapshot();
+    assert_eq!(wss_empty.len(), 1);
+    assert!(wss_empty[0].tab_ids.is_empty());
+    assert!(tabs_empty.is_empty());
+
+    // 3. Delete the LAST empty workspace -> immediately replaced by 1 fresh 0-tab default workspace!
+    mgr.process_client_control(
+        cid,
+        ClientControl::DeleteWorkspace {
+            workspace_id: ws1_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let del_ctrls = extract_controls(&drain_available_frames(&mut out));
+    assert!(
+        !del_ctrls
+            .iter()
+            .any(|c| matches!(c, ServerControl::Error { .. })),
+        "deleting empty workspace must succeed; got {del_ctrls:?}"
+    );
+    let snap_ws = del_ctrls
+        .iter()
+        .find_map(|c| match c {
+            ServerControl::StateSnapshot {
+                workspaces,
+                active_workspace_id,
+                ..
+            } => Some((workspaces.clone(), active_workspace_id.clone())),
+            _ => None,
+        })
+        .expect("must broadcast StateSnapshot with replacement empty workspace");
+    assert_eq!(snap_ws.0.len(), 1);
+    assert_ne!(snap_ws.0[0].id, ws1_id);
+    assert!(snap_ws.0[0].tab_ids.is_empty());
+    assert_eq!(snap_ws.1.as_deref(), Some(snap_ws.0[0].id.as_str()));
+
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_clear_history_cache_close_tab_dir_cleanup_welcome_fields_and_legacy_migration() {
+    // 1. Welcome.search_url_template + effective_scrollback_max_bytes + CloseTab cleanup + ClearHistoryCache.
+    {
+        let tmp = TempDirGuard::new("v2-clear-welcome");
+        let opts = tmp.opts();
+        std::fs::write(
+            &opts.config_path,
+            "shell = \"/bin/sh\"\nscrollback_max_bytes = 65536\n[history]\nenabled = true\nscreen_max_lines = 5000\n[content]\nsearch_url_template = \"https://duckduckgo.com/?q={query}\"\n",
+        )
+        .unwrap();
+
+        let mgr = ServerManager::new(opts.clone()).expect("create server manager");
+        let (local_id, mut local_out) = mgr.register_client(true, None);
+        mgr.process_client_control(
+            local_id,
+            ClientControl::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_kind: ClientKind::LocalDesktop,
+                vt_build_id: Some(vt_build_id().to_string()),
+                supports_snapshot: true,
+                dark: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        let welcome_ctrls = extract_controls(&drain_available_frames(&mut local_out));
+        let welcome = welcome_ctrls
+            .iter()
+            .find(|c| matches!(c, ServerControl::Welcome { .. }))
+            .expect("Welcome received");
+        match welcome {
+            ServerControl::Welcome {
+                search_url_template,
+                scrollback_max_bytes,
+                ..
+            } => {
+                assert_eq!(
+                    search_url_template.as_deref(),
+                    Some("https://duckduckgo.com/?q={query}")
+                );
+                assert_eq!(
+                    *scrollback_max_bytes,
+                    5000 * 1024,
+                    "Welcome.scrollback_max_bytes must reflect effective_scrollback_max_bytes"
+                );
+            }
+            _ => unreachable!(),
+        }
+
+        let (wss, tabs, _) = mgr.workspaces_snapshot();
+        let ws_id = wss[0].id.clone();
+        let tab1_id = tabs[0].id.clone();
+
+        mgr.process_client_control(
+            local_id,
+            ClientControl::CreateTab {
+                workspace_id: ws_id,
+                cwd: None,
+                cols: None,
+                rows: None,
+                cell_w_px: None,
+                cell_h_px: None,
+            },
+        )
+        .await
+        .unwrap();
+        let (_, tabs2, _) = mgr.workspaces_snapshot();
+        let tab2_id = tabs2
+            .iter()
+            .find(|t| t.id != tab1_id)
+            .unwrap()
+            .id
+            .clone();
+
+        mgr.inject_tab_output(&tab1_id, b"TAB1_HIST\r\n".to_vec());
+        mgr.inject_tab_output(&tab2_id, b"TAB2_HIST\r\n".to_vec());
+        mgr.flush_history().await;
+
+        let tab1_dir = opts.history_dir.join(&tab1_id);
+        let tab2_dir = opts.history_dir.join(&tab2_id);
+        assert!(tab1_dir.join("screen.wal").exists());
+        assert!(tab2_dir.join("screen.wal").exists());
+
+        // CloseTab must remove `<history_dir>/<tab2_id>/` while preserving tab1.
+        mgr.process_client_control(
+            local_id,
+            ClientControl::CloseTab {
+                tab_id: tab2_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !tab2_dir.exists(),
+            "CloseTab must delete <history_dir>/<tab-uuid>/"
+        );
+        assert!(tab1_dir.exists());
+
+        // Write window.json + shell_history so we verify ClearHistoryCache removes tab dirs
+        // while preserving state.json & window.json.
+        let window_json = opts.history_dir.join("window.json");
+        std::fs::write(&window_json, b"{\"x\":10,\"y\":20,\"width\":900,\"height\":600}").unwrap();
+        std::fs::write(tab1_dir.join("shell_history"), b"ls -la\n").unwrap();
+
+        // Remote client MUST be rejected with `forbidden`.
+        let (remote_id, mut remote_out) = mgr.register_client(false, Some("tok-rem".to_string()));
+        mgr.process_client_control(
+            remote_id,
+            ClientControl::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_kind: ClientKind::Web,
+                vt_build_id: Some("web".to_string()),
+                supports_snapshot: false,
+                dark: None,
+            },
+        )
+        .await
+        .unwrap();
+        let _ = drain_available_frames(&mut remote_out);
+        mgr.process_client_control(remote_id, ClientControl::ClearHistoryCache)
+            .await
+            .unwrap();
+        let rem_ctrls = extract_controls(&drain_available_frames(&mut remote_out));
+        assert!(
+            rem_ctrls
+                .iter()
+                .any(|c| matches!(c, ServerControl::Error { code, .. } if code == "forbidden")),
+            "remote ClearHistoryCache must be rejected with forbidden; got {rem_ctrls:?}"
+        );
+        assert!(tab1_dir.exists(), "remote rejection must leave cache intact");
+
+        // Local client ClearHistoryCache drains/closes WAL handles and deletes per-tab dirs.
+        mgr.process_client_control(local_id, ClientControl::ClearHistoryCache)
+            .await
+            .unwrap();
+        assert!(
+            !tab1_dir.exists(),
+            "local ClearHistoryCache must remove tab screen & shell history dir"
+        );
+        assert!(
+            opts.history_dir.join("state.json").exists(),
+            "ClearHistoryCache must preserve state.json"
+        );
+        assert!(
+            window_json.exists(),
+            "ClearHistoryCache must preserve window.json"
+        );
+
+        mgr.shutdown();
+    }
+
+    // 2. One-time legacy migration from `<state_dir>/workspaces.json` -> `<history_dir>/state.json`.
+    {
+        let tmp = TempDirGuard::new("v2-legacy-migrate");
+        let opts = tmp.opts();
+        std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+        std::fs::create_dir_all(&opts.state_dir).unwrap();
+        let legacy_json = serde_json::json!({
+            "version": 1,
+            "workspaces": [
+                {
+                    "id": "ws-0001-legacy",
+                    "name": "LegacyWork",
+                    "color": "#89b4fa",
+                    "icon": "code",
+                    "last_active_tab_id": "tab-0001-aabbccdd",
+                    "tabs": [
+                        {
+                            "id": "tab-0001-aabbccdd",
+                            "title": "zsh",
+                            "custom_title": "Main",
+                            "cwd": null
+                        }
+                    ]
+                }
+            ]
+        });
+        std::fs::write(
+            opts.state_dir.join("workspaces.json"),
+            serde_json::to_vec_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let mgr = ServerManager::new(opts.clone()).expect("migrate legacy workspaces.json");
+        assert!(
+            opts.history_dir.join("state.json").exists(),
+            "migration must create <history_dir>/state.json"
+        );
+        let (wss, tabs, _) = mgr.workspaces_snapshot();
+        assert_eq!(wss.len(), 1);
+        assert_eq!(wss[0].name.as_deref(), Some("LegacyWork"));
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].id, "tab-0001-aabbccdd");
+        assert_eq!(tabs[0].custom_title.as_deref(), Some("Main"));
+        assert!(mgr.tab_session("tab-0001-aabbccdd").unwrap().is_dormant());
+
+        mgr.shutdown();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_checkpoint_rebaseline_after_history_reenable_and_clear_history_cache() {
+    // (a) Start with history.enabled = false while a stale high-seq screen.ckpt.zlib exists on disk
+    //     -> flip history.enabled = true at runtime -> emit new low-seq output -> crash -> restore
+    //     must see the new output (NOT masked by stale high-seq ckpt), and keep shell_history.
+    {
+        let tmp = TempDirGuard::new("v2-reenable-stale");
+        let opts = tmp.opts();
+        std::fs::write(
+            &opts.config_path,
+            "shell = \"/bin/sh\"\n[history]\nenabled = true\n",
+        )
+        .unwrap();
+
+        // Run #1: establish state.json + tab dir + shell_history, then overwrite ckpt with high last_seq=500.
+        let tab_id: String;
+        let tab_dir: PathBuf;
+        {
+            let mgr1 = ServerManager::new(opts.clone()).expect("start server #1");
+            let (_, tabs, _) = mgr1.workspaces_snapshot();
+            tab_id = tabs[0].id.clone();
+            mgr1.inject_tab_output(&tab_id, b"\x1b[2J\x1b[1;1HSTALE_RUN1_ONLY\r\n".to_vec());
+            tab_dir = opts.history_dir.join(&tab_id);
+            std::fs::create_dir_all(&tab_dir).unwrap();
+            std::fs::write(tab_dir.join("shell_history"), b"echo keep-after-reenable\n").unwrap();
+            mgr1.shutdown();
+
+            let stale_hdr = dorat_core::history_format::CheckpointHeader {
+                cols: 80,
+                rows: 25,
+                max_lines: 5000,
+                last_seq: 500,
+            };
+            dorat_core::history_format::write_checkpoint_atomic(
+                &tab_dir.join("screen.ckpt.zlib"),
+                &stale_hdr,
+                b"\x1b[2J\x1b[1;1HSTALE_HIGH_SEQ_500\r\n",
+            )
+            .expect("write stale high-seq checkpoint");
+        }
+
+        // Run #2: start with history.enabled = false (ring starts at seq=0 while disk ckpt has last_seq=500).
+        std::fs::write(
+            &opts.config_path,
+            "shell = \"/bin/sh\"\n[history]\nenabled = false\n",
+        )
+        .unwrap();
+        {
+            let mgr2 = ServerManager::new(opts.clone()).expect("start server #2 disabled");
+            let tab2 = mgr2.tab_session(&tab_id).unwrap();
+            assert_eq!(tab2.current_seq(), 0);
+
+            // Emit output while disabled (seq=1), then flip history.enabled = true at runtime.
+            mgr2.inject_tab_output(&tab_id, b"\x1b[2J\x1b[1;1HLINE_WHILE_DISABLED\r\n".to_vec());
+            assert_eq!(tab2.current_seq(), 1);
+
+            std::fs::write(
+                &opts.config_path,
+                "shell = \"/bin/sh\"\n[history]\nenabled = true\n",
+            )
+            .unwrap();
+            mgr2.reload_config().await;
+
+            // Emit new output at low seq=2 (strictly <= stale 500!), flush, then crash without compaction.
+            mgr2.inject_tab_output(&tab_id, b"FRESH_AFTER_REENABLE\r\n".to_vec());
+            assert!(tab2.current_seq() < 500);
+            mgr2.flush_history().await;
+            mgr2.terminate_without_compaction();
+        }
+
+        // Run #3: restart with history.enabled = true -> must restore fresh screen, NOT stale seq=500 ckpt!
+        {
+            let mgr3 = ServerManager::new(opts.clone()).expect("start server #3 restore");
+            let text3 = mgr3
+                .tab_session(&tab_id)
+                .unwrap()
+                .viewport_plain_text()
+                .unwrap();
+            assert!(
+                text3.contains("LINE_WHILE_DISABLED") && text3.contains("FRESH_AFTER_REENABLE"),
+                "reenabling history must purge stale high-seq ckpt and preserve continuous screen; got:\n{text3}"
+            );
+            assert!(
+                !text3.contains("STALE_HIGH_SEQ_500"),
+                "stale pre-disable checkpoint must not resurrect after re-enable; got:\n{text3}"
+            );
+            assert!(
+                tab_dir.join("shell_history").exists(),
+                "reenabling history must preserve existing shell_history"
+            );
+
+            // Runtime toggle true -> false -> output while disabled -> true -> output -> crash
+            std::fs::write(
+                &opts.config_path,
+                "shell = \"/bin/sh\"\n[history]\nenabled = false\n",
+            )
+            .unwrap();
+            mgr3.reload_config().await;
+            mgr3.inject_tab_output(&tab_id, b"LINE_DURING_RUNTIME_DISABLE\r\n".to_vec());
+
+            std::fs::write(
+                &opts.config_path,
+                "shell = \"/bin/sh\"\n[history]\nenabled = true\n",
+            )
+            .unwrap();
+            mgr3.reload_config().await;
+            mgr3.inject_tab_output(&tab_id, b"LINE_AFTER_RUNTIME_REENABLE\r\n".to_vec());
+            mgr3.flush_history().await;
+            mgr3.terminate_without_compaction();
+        }
+
+        // Run #4: runtime false -> true toggle must also recover continuously after crash.
+        {
+            let mgr4 = ServerManager::new(opts).expect("start server #4 restore");
+            let text4 = mgr4
+                .tab_session(&tab_id)
+                .unwrap()
+                .viewport_plain_text()
+                .unwrap();
+            assert!(
+                text4.contains("LINE_WHILE_DISABLED")
+                    && text4.contains("FRESH_AFTER_REENABLE")
+                    && text4.contains("LINE_DURING_RUNTIME_DISABLE")
+                    && text4.contains("LINE_AFTER_RUNTIME_REENABLE"),
+                "runtime disable->reenable must rebaseline checkpoint continuously; got:\n{text4}"
+            );
+            mgr4.shutdown();
+        }
+    }
+
+    // (b) ClearHistoryCache -> emit new output -> crash -> restore sees continuous screen!
+    {
+        let tmp = TempDirGuard::new("v2-clear-continuity");
+        let opts = tmp.opts();
+        std::fs::write(
+            &opts.config_path,
+            "shell = \"/bin/sh\"\n[history]\nenabled = true\n",
+        )
+        .unwrap();
+
+        let tab_id: String;
+        {
+            let mgr1 = ServerManager::new(opts.clone()).expect("start server #1");
+            let (local_id, mut local_out) = mgr1.register_client(true, None);
+            mgr1.process_client_control(
+                local_id,
+                ClientControl::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    client_kind: ClientKind::LocalDesktop,
+                    vt_build_id: Some(vt_build_id().to_string()),
+                    supports_snapshot: true,
+                    dark: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+            let _ = drain_available_frames(&mut local_out);
+
+            let (_, tabs, _) = mgr1.workspaces_snapshot();
+            tab_id = tabs[0].id.clone();
+
+            // Replace default shell with silent no-echo sleep so prompt output stays deterministic.
+            mgr1.spawn_custom_command_in_tab(
+                &tab_id,
+                Some("/bin/sh".to_string()),
+                vec!["-c".to_string(), "stty -echo; sleep 30".to_string()],
+                None,
+            )
+            .expect("spawn silent sleep");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            // Populate live screen and persist initial WAL/checkpoint.
+            mgr1.inject_tab_output(&tab_id, b"\x1b[2J\x1b[1;1HBEFORE_CLEAR_BASELINE\r\n".to_vec());
+            mgr1.flush_history().await;
+            let tab_dir = opts.history_dir.join(&tab_id);
+            assert!(tab_dir.exists());
+
+            // ClearHistoryCache removes per-tab files immediately while preserving state.json.
+            mgr1.process_client_control(local_id, ClientControl::ClearHistoryCache)
+                .await
+                .unwrap();
+            assert!(!tab_dir.exists(), "ClearHistoryCache must remove tab dir");
+            assert!(opts.history_dir.join("state.json").exists());
+
+            // Emit first post-clear output (re-establishes checkpoint baseline) + second output (WAL tail),
+            // then crash without graceful shutdown compaction.
+            mgr1.inject_tab_output(&tab_id, b"AFTER_CLEAR_FIRST_LINE\r\n".to_vec());
+            mgr1.flush_history().await;
+            assert!(
+                tab_dir.join("screen.ckpt.zlib").exists(),
+                "first new output after ClearHistoryCache must establish a fresh checkpoint baseline"
+            );
+
+            mgr1.inject_tab_output(&tab_id, b"AFTER_CLEAR_WAL_TAIL\r\n".to_vec());
+            mgr1.flush_history().await;
+            mgr1.terminate_without_compaction();
+        }
+
+        // Restart after crash -> restored screen must be continuous (baseline + first + WAL tail)!
+        let mgr2 = ServerManager::new(opts).expect("start server #2 after clear+crash");
+        let text2 = mgr2
+            .tab_session(&tab_id)
+            .unwrap()
+            .viewport_plain_text()
+            .unwrap();
+        assert!(
+            text2.contains("BEFORE_CLEAR_BASELINE")
+                && text2.contains("AFTER_CLEAR_FIRST_LINE")
+                && text2.contains("AFTER_CLEAR_WAL_TAIL"),
+            "crash recovery after ClearHistoryCache must preserve continuous screen; got:\n{text2}"
+        );
+        mgr2.shutdown();
+    }
 }
