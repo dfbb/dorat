@@ -78,7 +78,8 @@ pub enum ClientError {
 }
 
 /// Render parameters key identifying the exact viewport, DPI, cell metrics, IME preedit,
-/// and local configuration generation for two-phase `prepare_scene` deduplication.
+/// local configuration generation, and visible tab status animation frame signature for
+/// two-phase `prepare_scene` deduplication.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RenderKey {
     pub platform: PlatformChrome,
@@ -89,6 +90,7 @@ pub struct RenderKey {
     pub cell_h_bits: u32,
     pub preedit: Option<String>,
     pub config_gen: u64,
+    pub status_anim_sig: u64,
 }
 
 impl RenderKey {
@@ -102,6 +104,7 @@ impl RenderKey {
         cell_h: f32,
         preedit: Option<&str>,
         config_gen: u64,
+        status_anim_sig: u64,
     ) -> Self {
         Self {
             platform,
@@ -112,6 +115,7 @@ impl RenderKey {
             cell_h_bits: cell_h.to_bits(),
             preedit: preedit.filter(|s| !s.is_empty()).map(str::to_string),
             config_gen,
+            status_anim_sig,
         }
     }
 }
@@ -270,7 +274,32 @@ impl ClientRuntime {
         self.shared.dirty_gen.load(Ordering::SeqCst)
     }
 
-    /// Builds a `RenderKey` capturing the current `config_gen` alongside viewport/font/IME inputs.
+    /// Returns the window view's monotonic animation epoch.
+    pub fn anim_epoch(&self) -> Instant {
+        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.anim_epoch()
+    }
+
+    /// Returns the demand-only animation interval (ms) for currently visible tabs in the
+    /// active workspace (`Some(125)`, `Some(250)`, or `None` when no visible tab animates).
+    pub fn active_animation_interval_ms(&self) -> Option<u64> {
+        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.active_animation_interval_ms()
+    }
+
+    /// Returns milliseconds remaining until the next status animation frame boundary at `now`,
+    /// or `None` when no visible tab in the active workspace is animating.
+    pub fn next_animation_delay_ms_at(&self, now: Instant) -> Option<u64> {
+        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.next_animation_delay_ms_at(now)
+    }
+
+    pub fn next_animation_delay_ms(&self) -> Option<u64> {
+        self.next_animation_delay_ms_at(Instant::now())
+    }
+
+    /// Builds a `RenderKey` capturing the current `config_gen` and visible status animation
+    /// signature alongside viewport/font/IME inputs.
     #[allow(clippy::too_many_arguments)]
     pub fn make_render_key(
         &self,
@@ -282,12 +311,46 @@ impl ClientRuntime {
         cell_h: f32,
         preedit: Option<&str>,
     ) -> RenderKey {
-        let config_gen = {
+        self.make_render_key_at(
+            platform,
+            win_w,
+            win_h,
+            dpi_scale,
+            cell_w,
+            cell_h,
+            preedit,
+            Instant::now(),
+        )
+    }
+
+    /// Builds a `RenderKey` at an explicit monotonic timestamp `now` so callers can share a
+    /// single timestamp across `make_render_key_at` and `prepare_scene_at`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn make_render_key_at(
+        &self,
+        platform: PlatformChrome,
+        win_w: f32,
+        win_h: f32,
+        dpi_scale: f32,
+        cell_w: f32,
+        cell_h: f32,
+        preedit: Option<&str>,
+        now: Instant,
+    ) -> RenderKey {
+        let (config_gen, status_anim_sig) = {
             let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-            view.config_gen()
+            (view.config_gen(), view.status_anim_signature_at(now))
         };
         RenderKey::new(
-            platform, win_w, win_h, dpi_scale, cell_w, cell_h, preedit, config_gen,
+            platform,
+            win_w,
+            win_h,
+            dpi_scale,
+            cell_w,
+            cell_h,
+            preedit,
+            config_gen,
+            status_anim_sig,
         )
     }
 
@@ -302,10 +365,16 @@ impl ClientRuntime {
     }
 
     /// Returns the safety deadline if DEC Mode 2026 Synchronized Output is currently holding
+    /// non-forced frames on the active tab at `now`, or `None` when not held.
+    pub fn sync_hold_deadline_at(&self, now: Instant) -> Option<Instant> {
+        let mut view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.sync_hold_deadline_at(now)
+    }
+
+    /// Returns the safety deadline if DEC Mode 2026 Synchronized Output is currently holding
     /// non-forced frames on the active tab, or `None` when not held.
     pub fn sync_hold_deadline(&self) -> Option<Instant> {
-        let mut view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-        view.sync_hold_deadline()
+        self.sync_hold_deadline_at(Instant::now())
     }
 
     /// Non-destructively prepares a `SceneFrame` if state (`dirty_gen`) or `RenderKey` changed
@@ -327,8 +396,40 @@ impl ClientRuntime {
         submitted_key: Option<&RenderKey>,
         force: bool,
     ) -> Option<PreparedScene> {
+        self.prepare_scene_at(
+            platform,
+            win_w,
+            win_h,
+            dpi_scale,
+            cell_w,
+            cell_h,
+            preedit,
+            submitted_gen,
+            submitted_key,
+            force,
+            Instant::now(),
+        )
+    }
+
+    /// Timestamp-pinned variant of [`Self::prepare_scene`] that evaluates sync-hold,
+    /// `RenderKey::status_anim_sig`, and `build_scene_at` against the exact same `now` sample.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_scene_at(
+        &self,
+        platform: PlatformChrome,
+        win_w: f32,
+        win_h: f32,
+        dpi_scale: f32,
+        cell_w: f32,
+        cell_h: f32,
+        preedit: Option<&str>,
+        submitted_gen: u64,
+        submitted_key: Option<&RenderKey>,
+        force: bool,
+        now: Instant,
+    ) -> Option<PreparedScene> {
         let mut view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-        if !force && view.is_sync_output_held(Instant::now()) {
+        if !force && view.is_sync_output_held(now) {
             return None;
         }
         let key = RenderKey::new(
@@ -340,12 +441,13 @@ impl ClientRuntime {
             cell_h,
             preedit,
             view.config_gen(),
+            view.status_anim_signature_at(now),
         );
         let current_dirty_gen = view.dirty_gen();
         if !force && current_dirty_gen == submitted_gen && submitted_key == Some(&key) {
             return None;
         }
-        match view.build_scene(platform, win_w, win_h, cell_w, cell_h, preedit) {
+        match view.build_scene_at(platform, win_w, win_h, cell_w, cell_h, preedit, now) {
             Ok(scene) => Some(PreparedScene {
                 dirty_gen: current_dirty_gen,
                 key,

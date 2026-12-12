@@ -21,16 +21,19 @@ use dorat_core::protocol::{
 use dorat_core::security::{AuthGuard, TrustedProxy, parse_cidrs};
 use dorat_core::theme::{resolve_theme_spec, resolve_theme_watch_targets};
 use dorat_core::workspace::{
-    StoreError, TabId, TabMeta, Workspace, WorkspaceId, WorkspaceStore,
+    StoreError, TabAgentStatus, TabId, TabMeta, Workspace, WorkspaceId, WorkspaceStore,
     parse_osc7_uri_to_local_path,
 };
 use dorat_pty::{PtyHandle, PtyOutputMsg, PtySize, PtySpawnOpts, spawn_pty};
-use dorat_vt::{TerminalEvent, ThemeColors};
+use dorat_vt::{
+    ProgramStatusReport, ProgressReportState, SemanticPromptEvent, TerminalEvent, ThemeColors,
+};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex as TokioMutex, Notify, mpsc};
 
 use crate::ServerError;
+use crate::agent_status::{TrackerTimerHint, is_real_user_pty_input};
 use crate::history::{CaptureCallback, CaptureOutcome, HistoryWriter, StateSaveCallback};
 use crate::http::{RemoteHttpHandle, spawn_remote_http};
 use crate::session::{
@@ -185,10 +188,24 @@ struct ConfigWatcherHandle {
     filter: Arc<Mutex<WatchFilterState>>,
 }
 
+struct StatusWatchdogEntry {
+    generation: u64,
+    deadline: Instant,
+    handle: tokio::task::AbortHandle,
+}
+
+enum StatusInputEvent {
+    TitleChanged(String),
+    ProgramStatus(ProgramStatusReport),
+    SemanticPrompt(SemanticPromptEvent),
+    ProgressReport(ProgressReportState, Option<u8>),
+}
+
 /// Central daemon coordinator managing all `TabSession`s, `WorkspaceStore`,
 /// client connections, resize arbitration, side-effect routing, idle compression,
 /// config hot-reload, and remote HTTP handle.
 pub struct ServerManager {
+    self_weak: Weak<ServerManager>,
     opts: ServerOpts,
     server_instance_id: String,
     started_at: Instant,
@@ -205,6 +222,8 @@ pub struct ServerManager {
     state_save_lock: Mutex<()>,
     tabs: Mutex<HashMap<TabId, Arc<TabSession>>>,
     tab_consumers: Mutex<HashMap<TabId, tokio::task::AbortHandle>>,
+    tab_status_watchdogs: Mutex<HashMap<TabId, StatusWatchdogEntry>>,
+    next_watchdog_gen: AtomicU64,
     clients: Mutex<HashMap<u64, ClientRecord>>,
     next_client_id: AtomicU64,
     focus_seq: AtomicU64,
@@ -338,6 +357,7 @@ impl ServerManager {
             );
 
             Self {
+                self_weak: Weak::clone(weak),
                 opts,
                 server_instance_id: generate_server_instance_id(),
                 started_at: Instant::now(),
@@ -354,6 +374,8 @@ impl ServerManager {
                 state_save_lock: Mutex::new(()),
                 tabs: Mutex::new(HashMap::new()),
                 tab_consumers: Mutex::new(HashMap::new()),
+                tab_status_watchdogs: Mutex::new(HashMap::new()),
+                next_watchdog_gen: AtomicU64::new(0),
                 clients: Mutex::new(HashMap::new()),
                 next_client_id: AtomicU64::new(1),
                 focus_seq: AtomicU64::new(1),
@@ -922,7 +944,8 @@ impl ServerManager {
             self.sample_tab_foreground_cwd(tid, false);
         }
 
-        // 2. Abort all PTY consumer tasks so terminals are quiescent during shutdown compaction.
+        // 2. Abort all PTY consumer and status watchdog tasks so terminals are quiescent during shutdown compaction.
+        self.abort_all_status_watchdogs();
         let handles: Vec<tokio::task::AbortHandle> = self
             .tab_consumers
             .lock()
@@ -967,6 +990,7 @@ impl ServerManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
 
+        self.abort_all_status_watchdogs();
         let handles: Vec<tokio::task::AbortHandle> = self
             .tab_consumers
             .lock()
@@ -1150,6 +1174,7 @@ impl ServerManager {
         for tab in tabs {
             tab.detach_client(client_id);
             tab.set_client_focus(client_id, false);
+            self.notify_tab_focus_changed(tab.id());
         }
     }
 
@@ -1284,6 +1309,7 @@ impl ServerManager {
                 }
                 if let Some(tab) = self.tab_session(&tab_id) {
                     tab.enqueue_pty_write(data.to_vec());
+                    self.notify_tab_pty_input(&tab_id, &data);
                 }
                 Ok(())
             }
@@ -1786,10 +1812,12 @@ impl ServerManager {
             && let Some(old_tab) = self.tab_session(&old_tid)
         {
             old_tab.set_client_focus(client_id, false);
+            self.notify_tab_focus_changed(&old_tid);
         }
         if is_focused {
             tab.set_client_focus(client_id, true);
             self.clear_tab_attention_if_set(tab_id);
+            self.notify_tab_focus_changed(tab_id);
         }
 
         // Strict Dormant wake step 1: attach & synchronize the client FIRST so restored screen
@@ -1869,6 +1897,7 @@ impl ServerManager {
         if let Some(tab) = self.tab_session(tab_id) {
             tab.detach_client(client_id);
             tab.set_client_focus(client_id, false);
+            self.notify_tab_focus_changed(tab_id);
         }
         let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rec) = clients.get_mut(&client_id)
@@ -1993,11 +2022,13 @@ impl ServerManager {
             && let Some(old_tab) = self.tab_session(&old_tid)
         {
             old_tab.set_client_focus(client_id, false);
+            self.notify_tab_focus_changed(&old_tid);
         }
 
         if let Some(tid) = cur_tab {
             if let Some(tab) = self.tab_session(&tid) {
                 tab.set_client_focus(client_id, focused);
+                self.notify_tab_focus_changed(&tid);
             }
             if focused {
                 self.clear_tab_attention_if_set(&tid);
@@ -2137,9 +2168,12 @@ impl ServerManager {
             .tab(tab_id)
             .and_then(|t| t.cwd.clone());
 
-        // Clear dormant flag, bump generation, and abort any old PTY consumer BEFORE writing divider.
+        // Clear dormant flag, bump generation, and abort any old PTY consumer & watchdog BEFORE writing divider.
         tab.clear_dormant();
         let new_gen = tab.next_pty_gen();
+        self.abort_tab_status_watchdog(tab_id);
+        let (reset_status, reset_hint) = tab.reset_agent_status();
+        self.commit_tab_agent_status(tab_id, reset_status, reset_hint);
         if let Some(old_consumer) = self
             .tab_consumers
             .lock()
@@ -2181,8 +2215,9 @@ impl ServerManager {
         let Some(tab) = self.tab_session(tab_id) else {
             return false;
         };
+        let had_bytes = !bytes.is_empty();
         let events = tab.process_pty_output(bytes);
-        self.dispatch_terminal_events(tab_id, events);
+        self.dispatch_terminal_events_with_output(tab_id, events, had_bytes);
         true
     }
 
@@ -2200,6 +2235,7 @@ impl ServerManager {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "tab not found"))?;
         tab.clear_dormant();
         let new_gen = tab.next_pty_gen();
+        self.abort_tab_status_watchdog(tab_id);
         if let Some(old_consumer) = self
             .tab_consumers
             .lock()
@@ -2347,8 +2383,9 @@ impl ServerManager {
                                     Err(_) => break,
                                 }
                             }
+                            let had_bytes = !bytes.is_empty();
                             let events = tab_ref.process_pty_output(bytes);
-                            mgr_ref.dispatch_terminal_events(&tab_id, events);
+                            mgr_ref.dispatch_terminal_events_with_output(&tab_id, events, had_bytes);
                             if let Some(status) = deferred_exit {
                                 if !tab_ref.is_closed() && tab_ref.current_pty_gen() == pty_gen {
                                     mgr_ref.handle_tab_process_exit(&tab_id, status);
@@ -2390,8 +2427,11 @@ impl ServerManager {
                                         Err(_) => break,
                                     }
                                 }
+                                let had_bytes = !bytes.is_empty();
                                 let events = tab_ref.process_pty_output(bytes);
-                                mgr_ref.dispatch_terminal_events(&tab_id, events);
+                                mgr_ref.dispatch_terminal_events_with_output(
+                                    &tab_id, events, had_bytes,
+                                );
                                 if let Some(status) = deferred_exit {
                                     if !tab_ref.is_closed() && tab_ref.current_pty_gen() == pty_gen {
                                         mgr_ref.handle_tab_process_exit(&tab_id, status);
@@ -2436,11 +2476,17 @@ impl ServerManager {
                 self.broadcast_state_snapshot();
             }
             Ok(None) => {
-                // Abnormal exit (non-zero or signaled): keep tab with exit banner + Restart button.
-                if let Some(tab) = self.tab_session(tab_id)
-                    && let Some(old_pty) = tab.replace_pty(None)
-                {
-                    teardown_ptys_async(vec![old_pty]);
+                // Abnormal exit (non-zero or signaled): keep tab with exit banner + Restart button
+                // and mark its agent status as Error until restarted.
+                self.abort_tab_status_watchdog(tab_id);
+                if let Some(tab) = self.tab_session(tab_id) {
+                    if let Some(old_pty) = tab.replace_pty(None) {
+                        teardown_ptys_async(vec![old_pty]);
+                    }
+                    let (agent_status, hint) = tab.update_agent_status(|tracker, ctx| {
+                        tracker.on_root_pty_exit(false, ctx);
+                    });
+                    self.commit_tab_agent_status(tab_id, agent_status, hint);
                 }
                 self.broadcast_control(&ServerControl::TabExited {
                     tab_id: tab_id.to_string(),
@@ -2457,16 +2503,37 @@ impl ServerManager {
     }
 
     fn dispatch_terminal_events(&self, tab_id: &str, events: Vec<TerminalEvent>) {
-        if events.is_empty() {
+        self.dispatch_terminal_events_with_output(tab_id, events, false);
+    }
+
+    fn dispatch_terminal_events_with_output(
+        &self,
+        tab_id: &str,
+        events: Vec<TerminalEvent>,
+        had_pty_output: bool,
+    ) {
+        if events.is_empty() && !had_pty_output {
             return;
         }
         let mut state_dirty = false;
         let mut persist_needed = false;
+        let mut status_events = Vec::new();
 
         for ev in events {
             match ev {
                 TerminalEvent::WritePty(_) | TerminalEvent::RenderHold(_) => {}
+                TerminalEvent::ProgramStatus(report) => {
+                    status_events.push(StatusInputEvent::ProgramStatus(report));
+                }
+                TerminalEvent::SemanticPrompt(sem) => {
+                    status_events.push(StatusInputEvent::SemanticPrompt(sem));
+                }
+                TerminalEvent::ProgressReport { state, progress } => {
+                    status_events.push(StatusInputEvent::ProgressReport(state, progress));
+                }
                 TerminalEvent::TitleChanged(title) => {
+                    // Feed raw OSC title BEFORE `store.set_tab_title` applies CWD fallback.
+                    status_events.push(StatusInputEvent::TitleChanged(title.clone()));
                     let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
                     if store.set_tab_title(tab_id, title).is_ok() {
                         state_dirty = true;
@@ -2549,11 +2616,177 @@ impl ServerManager {
             }
         }
 
+        if (!status_events.is_empty() || had_pty_output)
+            && let Some(tab) = self.tab_session(tab_id)
+        {
+            let (status, hint) = tab.update_agent_status(|tracker, ctx| {
+                for sev in status_events {
+                    match sev {
+                        StatusInputEvent::TitleChanged(raw_title) => {
+                            tracker.on_title_changed(&raw_title, ctx);
+                        }
+                        StatusInputEvent::ProgramStatus(report) => {
+                            tracker.on_program_status(report, ctx);
+                        }
+                        StatusInputEvent::SemanticPrompt(sem) => {
+                            tracker.on_semantic_prompt(sem, ctx);
+                        }
+                        StatusInputEvent::ProgressReport(state, progress) => {
+                            tracker.on_progress_report(state, progress, ctx);
+                        }
+                    }
+                }
+                if had_pty_output {
+                    tracker.note_pty_output(ctx);
+                }
+            });
+            self.commit_tab_agent_status(tab_id, status, hint);
+        }
+
         if persist_needed {
             self.schedule_state_persist();
         }
         if state_dirty {
             self.broadcast_state_snapshot();
+        }
+    }
+
+    fn notify_tab_focus_changed(&self, tab_id: &str) {
+        let Some(tab) = self.tab_session(tab_id) else {
+            return;
+        };
+        let (status, hint) = tab.update_agent_status(|tracker, ctx| {
+            tracker.on_focus_changed(ctx.is_focused, ctx);
+        });
+        self.commit_tab_agent_status(tab_id, status, hint);
+    }
+
+    fn notify_tab_pty_input(&self, tab_id: &str, data: &[u8]) {
+        if !is_real_user_pty_input(data) {
+            return;
+        }
+        let Some(tab) = self.tab_session(tab_id) else {
+            return;
+        };
+        let (status, hint) = tab.update_agent_status(|tracker, ctx| {
+            tracker.on_pty_input(data, ctx);
+        });
+        self.commit_tab_agent_status(tab_id, status, hint);
+    }
+
+    fn run_tab_status_timer_tick(&self, tab_id: &str) {
+        if self.is_shutting_down() {
+            return;
+        }
+        let Some(tab) = self.tab_session(tab_id) else {
+            return;
+        };
+        let (status, hint) = tab.update_agent_status(|tracker, ctx| {
+            tracker.on_timer_tick(ctx);
+        });
+        self.commit_tab_agent_status(tab_id, status, hint);
+    }
+
+    fn commit_tab_agent_status(&self, tab_id: &str, status: TabAgentStatus, hint: TrackerTimerHint) {
+        self.reconcile_status_watchdog(tab_id, hint);
+        let changed = {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.set_tab_agent_status(tab_id, status).unwrap_or(false)
+        };
+        if changed {
+            self.broadcast_control(&ServerControl::TabStatus {
+                tab_id: tab_id.to_string(),
+                status,
+            });
+        }
+    }
+
+    fn reconcile_status_watchdog(&self, tab_id: &str, hint: TrackerTimerHint) {
+        let delay = match hint {
+            TrackerTimerHint::None => {
+                self.abort_tab_status_watchdog(tab_id);
+                return;
+            }
+            TrackerTimerHint::After(d) => d,
+        };
+        if self.is_shutting_down() {
+            self.abort_tab_status_watchdog(tab_id);
+            return;
+        }
+
+        let target_deadline = Instant::now() + delay;
+        let mut map = self
+            .tab_status_watchdogs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(tab_id)
+            && !existing.handle.is_finished()
+            && existing.deadline <= target_deadline + Duration::from_millis(5)
+        {
+            return;
+        }
+        if let Some(old) = map.remove(tab_id) {
+            old.handle.abort();
+        }
+        let (Ok(rt), Some(mgr)) = (tokio::runtime::Handle::try_current(), self.self_weak.upgrade())
+        else {
+            return;
+        };
+
+        let generation = self.next_watchdog_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let tid = tab_id.to_string();
+        let handle = rt.spawn(async move {
+            tokio::select! {
+                _ = mgr.shutdown_notified() => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            {
+                let mut watchdogs = mgr
+                    .tab_status_watchdogs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if watchdogs
+                    .get(&tid)
+                    .is_some_and(|e| e.generation == generation)
+                {
+                    watchdogs.remove(&tid);
+                } else {
+                    return;
+                }
+            }
+            mgr.run_tab_status_timer_tick(&tid);
+        });
+        map.insert(
+            tab_id.to_string(),
+            StatusWatchdogEntry {
+                generation,
+                deadline: target_deadline,
+                handle: handle.abort_handle(),
+            },
+        );
+    }
+
+    fn abort_tab_status_watchdog(&self, tab_id: &str) {
+        if let Some(entry) = self
+            .tab_status_watchdogs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(tab_id)
+        {
+            entry.handle.abort();
+        }
+    }
+
+    fn abort_all_status_watchdogs(&self) {
+        let entries: Vec<StatusWatchdogEntry> = self
+            .tab_status_watchdogs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, entry)| entry)
+            .collect();
+        for entry in entries {
+            entry.handle.abort();
         }
     }
 
@@ -2588,6 +2821,7 @@ impl ServerManager {
     }
 
     fn teardown_tab_session(&self, tab_id: &str) {
+        self.abort_tab_status_watchdog(tab_id);
         if let Some(handle) = self
             .tab_consumers
             .lock()

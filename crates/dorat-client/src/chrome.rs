@@ -8,7 +8,7 @@ use dorat_core::Rgb;
 use dorat_core::config::Config;
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
 use dorat_core::icons::{UiIconId, resolve_workspace_icon, workspace_icon_index};
-use dorat_core::workspace::{TabExitState, TabId, TabMeta, Workspace, WorkspaceId};
+use dorat_core::workspace::{TabAgentStatus, TabExitState, TabId, TabMeta, Workspace, WorkspaceId};
 
 use crate::content_processor::CellSpan;
 use crate::modals::{
@@ -158,6 +158,7 @@ pub struct TabChromeItem {
     pub active: bool,
     pub attention: bool,
     pub exited_abnormal: bool,
+    pub agent_status: TabAgentStatus,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -515,6 +516,7 @@ impl ChromeLayout {
                     active: state.active_tab_id.as_deref() == Some(tab.id.as_str()),
                     attention: tab.attention,
                     exited_abnormal: matches!(tab.exit_state, TabExitState::ExitedAbnormal { .. }),
+                    agent_status: tab.agent_status,
                 });
                 tab_x = rect.right() + CTRL_GAP;
             }

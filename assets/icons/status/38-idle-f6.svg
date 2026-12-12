@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="s38_cloud" x1="12%" y1="6%" x2="88%" y2="94%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="38%" stop-color="#F1F5FF"/>
+      <stop offset="74%" stop-color="#CBD5F5"/>
+      <stop offset="100%" stop-color="#94A3D8"/>
+    </linearGradient>
+  </defs>
+  <g opacity="0.72">
+    <circle cx="5.5" cy="26" r="1.55" fill="url(#s38_cloud)" stroke="#1E2430" stroke-width="1.2"/>
+    <circle cx="5.04" cy="25.54" r="0.55" fill="#FFFFFF" opacity="0.90"/>
+    <circle cx="9.3" cy="22.3" r="2.2" fill="url(#s38_cloud)" stroke="#1E2430" stroke-width="1.25"/>
+    <circle cx="8.64" cy="21.64" r="0.66" fill="#FFFFFF" opacity="0.90"/>
+    <path d="M 13.41 15.61 A 4.07 4.07 0 0 1 11.9 7.97 A 4.23 4.23 0 0 1 18.91 4.8 A 4.4 4.4 0 0 1 26.32 7.64 A 3.98 3.98 0 0 1 25.4 15.36 A 3.73 3.73 0 0 1 19.26 17.23 A 3.65 3.65 0 0 1 13.41 15.61 Z" fill="url(#s38_cloud)" stroke="#1E2430" stroke-width="1.35" stroke-linejoin="round"/>
+    <path d="M 13.43 6.44 A 3.11 3.11 0 0 1 17.29 5.11" fill="none" stroke="#FFFFFF" stroke-width="1.35" stroke-linecap="round" opacity="0.88"/>
+    <path d="M 13.25 11 H 15.35 L 13.25 13.6 H 15.35" fill="none" stroke="#4F46E5" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 17.4 9.3 H 20 L 17.4 12.5 H 20" fill="none" stroke="#3730A3" stroke-width="1.28" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 21.5 8.2 H 24.5 L 21.5 11.8 H 24.5" fill="none" stroke="#1E2430" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

@@ -1,9 +1,10 @@
 use std::sync::{Arc, Mutex};
 
 use dorat_vt::{
-    KeyAction, KeyEncoder, KeyInput, Mods, RenderDirty, RenderState, Rgb, RowWrapFlags,
-    SnapshotError, SnapshotRestore, Terminal, TerminalConfig, TerminalEvent, ThemeColors,
-    default_palette_256, vt_build_id,
+    KeyAction, KeyEncoder, KeyInput, Mods, ProgramStatusKind, ProgramStatusState,
+    ProgressReportState, RenderDirty, RenderState, Rgb, RowWrapFlags, SemanticPromptEvent,
+    SemanticPromptKind, SemanticPromptPromptKind, SnapshotError, SnapshotRestore, Terminal,
+    TerminalConfig, TerminalEvent, ThemeColors, default_palette_256, vt_build_id,
 };
 
 #[test]
@@ -654,5 +655,330 @@ fn test_set_write_pty_enabled_toggle_for_silent_replay() {
     assert!(
         events.lock().unwrap().is_empty(),
         "expected callbacks silenced again after set_write_pty_enabled(false)"
+    );
+}
+
+fn encode_base64_for_test(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[test]
+fn test_program_status_abi_sizes() {
+    assert_eq!(
+        std::mem::size_of::<ghostty_vt_sys::GhosttyTerminalProgressReport>(),
+        8
+    );
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(
+            std::mem::size_of::<ghostty_vt_sys::GhosttyTerminalProgramStatus>(),
+            80
+        );
+        assert_eq!(
+            std::mem::size_of::<ghostty_vt_sys::GhosttyTerminalSemanticPrompt>(),
+            48
+        );
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert_eq!(
+            std::mem::size_of::<ghostty_vt_sys::GhosttyTerminalProgramStatus>(),
+            44
+        );
+        assert_eq!(
+            std::mem::size_of::<ghostty_vt_sys::GhosttyTerminalSemanticPrompt>(),
+            32
+        );
+    }
+    assert_eq!(ghostty_vt_sys::GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT, 31);
+    assert_eq!(ghostty_vt_sys::GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT, 43);
+    assert_eq!(ghostty_vt_sys::GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS, 47);
+}
+
+#[test]
+fn test_osc_7501_callback_query_reply_and_ris_clear() {
+    let events = Arc::new(Mutex::new(Vec::<TerminalEvent>::new()));
+    let ev_clone = Arc::clone(&events);
+
+    let mut term = Terminal::new(
+        TerminalConfig {
+            enable_write_pty: true,
+            ..Default::default()
+        },
+        Some(Box::new(move |ev| {
+            ev_clone.lock().unwrap().push(ev);
+        })),
+    )
+    .expect("create terminal");
+
+    // 1. Support query replies automatically through WritePty.
+    term.vt_write(b"\x1b]7501;?\x07");
+    {
+        let recorded = events.lock().unwrap();
+        let pty_bytes: Vec<u8> = recorded
+            .iter()
+            .filter_map(|e| match e {
+                TerminalEvent::WritePty(b) => Some(b.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let reply = String::from_utf8_lossy(&pty_bytes);
+        assert!(
+            reply.contains("7501;?:states="),
+            "expected OSC 7501 query reply containing 7501;?:states=, got {reply:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .all(|e| !matches!(e, TerminalEvent::ProgramStatus(_))),
+            "support query must not emit a ProgramStatus event"
+        );
+    }
+
+    // 2. Blocked permission report decodes fields cleanly.
+    events.lock().unwrap().clear();
+    term.vt_write(b"\x1b]7501;state=blocked:kind=permission:app=codex:msg=QXBwbHk/\x1b\\");
+    {
+        let recorded = events.lock().unwrap();
+        let reports: Vec<_> = recorded
+            .iter()
+            .filter_map(|e| match e {
+                TerminalEvent::ProgramStatus(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reports.len(), 1);
+        let r = reports[0];
+        assert_eq!(r.state, ProgramStatusState::Blocked);
+        assert_eq!(r.kind, ProgramStatusKind::Permission);
+        assert_eq!(r.progress, None);
+        assert_eq!(r.id, "");
+        assert_eq!(r.app, "codex");
+        assert_eq!(r.title, "");
+        assert_eq!(r.message, "Apply?");
+    }
+
+    // 3. Untrusted BiDi overrides are stripped and decoded text is capped at 512 bytes.
+    events.lock().unwrap().clear();
+    let mut dirty_msg = String::from("\u{202E}safe\u{2066}\u{200F}-");
+    dirty_msg.push_str(&"x".repeat(600));
+    let encoded_msg = encode_base64_for_test(dirty_msg.as_bytes());
+    let seq = format!("\x1b]7501;state=working:progress=42:id=sub/1:app=codex:msg={encoded_msg}\x07");
+    term.vt_write(seq.as_bytes());
+    {
+        let recorded = events.lock().unwrap();
+        let reports: Vec<_> = recorded
+            .iter()
+            .filter_map(|e| match e {
+                TerminalEvent::ProgramStatus(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reports.len(), 1);
+        let r = reports[0];
+        assert_eq!(r.state, ProgramStatusState::Working);
+        assert_eq!(r.progress, Some(42));
+        assert_eq!(r.id, "sub/1");
+        assert!(r.message.starts_with("safe-"));
+        assert_eq!(r.message.len(), 512);
+        assert!(!r.message.contains('\u{202E}'));
+        assert!(!r.message.contains('\u{2066}'));
+        assert!(!r.message.contains('\u{200F}'));
+    }
+
+    // 4. Full reset (RIS, ESC c) emits ProgramStatus Clear with empty id.
+    events.lock().unwrap().clear();
+    term.vt_write(b"\x1bc");
+    {
+        let recorded = events.lock().unwrap();
+        let cleared = recorded.iter().any(|e| {
+            matches!(
+                e,
+                TerminalEvent::ProgramStatus(r)
+                    if r.state == ProgramStatusState::Clear && r.id.is_empty()
+            )
+        });
+        assert!(
+            cleared,
+            "RIS must emit ProgramStatus Clear with empty id, got {recorded:?}"
+        );
+    }
+}
+
+#[test]
+fn test_osc_7501_silent_mode_suppresses_query_and_events() {
+    let events = Arc::new(Mutex::new(Vec::<TerminalEvent>::new()));
+    let ev_clone = Arc::clone(&events);
+
+    let mut term = Terminal::new(
+        TerminalConfig {
+            enable_write_pty: false,
+            ..Default::default()
+        },
+        Some(Box::new(move |ev| {
+            ev_clone.lock().unwrap().push(ev);
+        })),
+    )
+    .expect("create silent terminal");
+
+    // Silent mode (client replica or dormant replay): zero WritePty and zero status/prompt/progress events.
+    term.vt_write(b"\x1b]7501;?\x07\x1b]7501;state=working\x07\x1b]133;A\x07\x1b]9;4;1;50\x07");
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "silent mode must suppress OSC 7501/133/9;4 callbacks and queries"
+    );
+
+    // Enabling write_pty attaches all status callbacks.
+    term.set_write_pty_enabled(true).expect("enable write_pty");
+    term.vt_write(b"\x1b]7501;state=working\x07");
+    {
+        let recorded = events.lock().unwrap();
+        assert!(
+            recorded.iter().any(|e| matches!(
+                e,
+                TerminalEvent::ProgramStatus(r) if r.state == ProgramStatusState::Working
+            )),
+            "expected ProgramStatus Working after set_write_pty_enabled(true), got {recorded:?}"
+        );
+    }
+
+    // Disabling write_pty detaches them cleanly again.
+    events.lock().unwrap().clear();
+    term.set_write_pty_enabled(false)
+        .expect("disable write_pty");
+    term.vt_write(b"\x1b]7501;?\x07\x1b]7501;state=done\x07\x1b]133;A\x07\x1b]9;4;0\x07");
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "re-disabled silent mode must suppress OSC 7501/133/9;4 again"
+    );
+}
+
+#[test]
+fn test_osc_133_and_osc_9_4_callbacks() {
+    let events = Arc::new(Mutex::new(Vec::<TerminalEvent>::new()));
+    let ev_clone = Arc::clone(&events);
+
+    let mut term = Terminal::new(
+        TerminalConfig {
+            enable_write_pty: true,
+            ..Default::default()
+        },
+        Some(Box::new(move |ev| {
+            ev_clone.lock().unwrap().push(ev);
+        })),
+    )
+    .expect("create terminal");
+
+    term.vt_write(b"\x1b]133;A\x07\x1b]133;D;2\x07\x1b]9;4;0\x07\x1b]9;4;1;65\x07");
+
+    let recorded = events.lock().unwrap();
+    assert!(
+        recorded.iter().any(|e| matches!(
+            e,
+            TerminalEvent::SemanticPrompt(SemanticPromptEvent {
+                kind: SemanticPromptKind::PromptStart,
+                prompt_kind: SemanticPromptPromptKind::Primary,
+                exit_code: None,
+            })
+        )),
+        "expected PromptStart, got {recorded:?}"
+    );
+    assert!(
+        recorded.iter().any(|e| matches!(
+            e,
+            TerminalEvent::SemanticPrompt(SemanticPromptEvent {
+                kind: SemanticPromptKind::CommandEnd,
+                exit_code: Some(2),
+                ..
+            })
+        )),
+        "expected CommandEnd with exit_code Some(2), got {recorded:?}"
+    );
+    assert!(
+        recorded.iter().any(|e| matches!(
+            e,
+            TerminalEvent::ProgressReport {
+                state: ProgressReportState::Remove,
+                progress: None,
+            }
+        )),
+        "expected ProgressReport Remove, got {recorded:?}"
+    );
+    assert!(
+        recorded.iter().any(|e| matches!(
+            e,
+            TerminalEvent::ProgressReport {
+                state: ProgressReportState::Set,
+                progress: Some(65),
+            }
+        )),
+        "expected ProgressReport Set(65), got {recorded:?}"
+    );
+}
+
+#[test]
+fn test_viewport_plain_text_reads_active_screen_when_scrolled_up() {
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 80,
+            rows: 10,
+            scrollback_max_bytes: 2 * 1024 * 1024,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("create terminal");
+
+    term.vt_write(b"old_error_line\r\n");
+    for i in 0..38 {
+        term.vt_write(format!("filler-line-{i:02}\r\n").as_bytes());
+    }
+    let long_wrapped = format!("current_prompt_line {}", "w".repeat(75));
+    term.vt_write(long_wrapped.as_bytes());
+
+    assert!(
+        term.scrollback_rows() >= 20,
+        "expected scrollback rows >= 20, got {}",
+        term.scrollback_rows()
+    );
+
+    // Scroll viewport up 20 lines into scrollback history.
+    term.scroll_viewport_delta(-20).expect("scroll viewport up");
+
+    let text = term
+        .viewport_plain_text()
+        .expect("viewport_plain_text on scrolled terminal");
+    assert!(
+        text.contains(&long_wrapped),
+        "expected active unwrapped prompt line, got:\n{text}"
+    );
+    assert!(
+        !text.contains("old_error_line"),
+        "scrolled-up scrollback line must never leak into viewport_plain_text:\n{text}"
+    );
+    assert!(
+        !text.contains("\r\n"),
+        "viewport_plain_text must normalize CRLF to LF"
     );
 }

@@ -17,13 +17,14 @@ use dorat_core::protocol::{
 };
 use dorat_core::ring::{SeqEventRing, SeqPayload};
 use dorat_core::theme::GhosttyTheme;
-use dorat_core::workspace::TabId;
-use dorat_pty::{PtyHandle, PtySize};
+use dorat_core::workspace::{TabAgentStatus, TabId};
+use dorat_pty::{ForegroundProcessInfo, PtyHandle, PtySize};
 use dorat_vt::{
     FramedSnapshot, SnapshotError, Terminal, TerminalConfig, TerminalEvent, ThemeColors, VtError,
 };
 use tokio::sync::{Notify, mpsc};
 
+use crate::agent_status::{EvalContext, TabAgentStatusTracker, TrackerTimerHint};
 use crate::history::{CaptureOutcome, CapturedCheckpoint, HistoryWriter};
 
 /// Maximum queued high-priority live frames per client connection before backpressure shedding/eviction.
@@ -875,6 +876,7 @@ pub struct TabSession {
     last_activity: Mutex<Instant>,
     last_cwd_sample: Mutex<Option<Instant>>,
     last_sampled_os_cwd: Mutex<Option<PathBuf>>,
+    agent_status_tracker: Mutex<TabAgentStatusTracker>,
     dormant: AtomicBool,
     closed: AtomicBool,
 }
@@ -995,6 +997,7 @@ impl TabSession {
             last_activity: Mutex::new(Instant::now()),
             last_cwd_sample: Mutex::new(None),
             last_sampled_os_cwd: Mutex::new(None),
+            agent_status_tracker: Mutex::new(TabAgentStatusTracker::new()),
             dormant: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         }))
@@ -1230,6 +1233,7 @@ impl TabSession {
             last_activity: Mutex::new(Instant::now()),
             last_cwd_sample: Mutex::new(None),
             last_sampled_os_cwd: Mutex::new(None),
+            agent_status_tracker: Mutex::new(TabAgentStatusTracker::new()),
             dormant: AtomicBool::new(true),
             closed: AtomicBool::new(false),
         }))
@@ -1288,6 +1292,56 @@ impl TabSession {
             .unwrap_or_else(|e| e.into_inner())
             .clone()?;
         pty.foreground_cwd()
+    }
+
+    /// Best-effort snapshot of the foreground process attached to the live PTY off-lock.
+    pub fn foreground_process(
+        &self,
+        recognizes: &dyn Fn(&str) -> bool,
+    ) -> Option<ForegroundProcessInfo> {
+        let pty = self
+            .current_pty
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        pty.foreground_process(recognizes)
+    }
+
+    /// Evaluates a mutation on this tab's [`TabAgentStatusTracker`] off `TabInner` lock,
+    /// skipping dormant and closed tabs.
+    pub fn update_agent_status<F>(&self, f: F) -> (TabAgentStatus, TrackerTimerHint)
+    where
+        F: FnOnce(&mut TabAgentStatusTracker, &EvalContext<'_>),
+    {
+        if self.is_closed() || self.is_dormant() {
+            return (TabAgentStatus::None, TrackerTimerHint::None);
+        }
+        let now = Instant::now();
+        let is_focused = self.has_focused_clients();
+        let probe_fg = |recognizes: &dyn Fn(&str) -> bool| self.foreground_process(recognizes);
+        let read_screen = || self.viewport_plain_text().ok();
+        let ctx = EvalContext {
+            now,
+            is_focused,
+            probe_foreground: &probe_fg,
+            read_screen: &read_screen,
+        };
+        let mut tracker = self
+            .agent_status_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        f(&mut tracker, &ctx);
+        (tracker.status(), tracker.timer_hint(now))
+    }
+
+    /// Resets this tab's [`TabAgentStatusTracker`] (used on `RestartTab`).
+    pub fn reset_agent_status(&self) -> (TabAgentStatus, TrackerTimerHint) {
+        let mut tracker = self
+            .agent_status_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let status = tracker.on_restart_tab();
+        (status, TrackerTimerHint::None)
     }
 
     /// Seeds the baseline OS foreground CWD right after PTY spawn so subsequent real `cd` changes
@@ -1504,16 +1558,11 @@ impl TabSession {
             .is_empty()
     }
 
-    /// Extracts plain text across the active viewport (useful for verification and diagnostics).
+    /// Extracts plain text across the live active screen (`GHOSTTY_POINT_TAG_ACTIVE`,
+    /// never scrolled-back viewport history).
     pub fn viewport_plain_text(&self) -> Result<String, VtError> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let (cols, rows) = inner.terminal.size();
-        if cols == 0 || rows == 0 {
-            return Ok(String::new());
-        }
-        inner
-            .terminal
-            .extract_selection_text((0, 0), (cols - 1, rows - 1))
+        inner.terminal.viewport_plain_text()
     }
 
     /// Applies updated host theme colors, scrollback byte limit, and dynamic `screen_max_lines`

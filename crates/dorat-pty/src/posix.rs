@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::{PtyExitStatus, PtyOutputMsg, PtySize, PtySpawnOpts};
+use crate::{ForegroundProcessInfo, PtyExitStatus, PtyOutputMsg, PtySize, PtySpawnOpts};
 
 const READ_BUF_SIZE: usize = 65_536;
 const DRAIN_IDLE_TIMEOUT: Duration = Duration::from_millis(200);
@@ -369,10 +369,52 @@ impl PosixPty {
             None
         }
     }
+
+    pub(crate) fn foreground_process(
+        &self,
+        _recognizes: &dyn Fn(&str) -> bool,
+    ) -> Option<ForegroundProcessInfo> {
+        if self.child_pid <= 0 || self.shared.child_exited.load(Ordering::Acquire) {
+            return None;
+        }
+
+        #[cfg(target_os = "macos")]
+        let pgid = macos_foreground_pgid(self.child_pid)?;
+
+        #[cfg(not(target_os = "macos"))]
+        let pgid = {
+            let pgid = unsafe { libc::tcgetpgrp(self.master_fd) };
+            if pgid <= 0 {
+                return None;
+            }
+            pgid
+        };
+
+        if pgid == self.child_pid {
+            return Some(ForegroundProcessInfo {
+                name: String::new(),
+                script_hint: None,
+                is_shell: true,
+            });
+        }
+
+        let name = posix_process_name(pgid).unwrap_or_default();
+        let script_hint = if crate::is_runtime_wrapper(&name) {
+            posix_runtime_script_hint(pgid)
+        } else {
+            None
+        };
+
+        Some(ForegroundProcessInfo {
+            name,
+            script_hint,
+            is_shell: false,
+        })
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn macos_foreground_cwd(child_pid: libc::pid_t) -> Option<PathBuf> {
+fn macos_foreground_pgid(child_pid: libc::pid_t) -> Option<libc::pid_t> {
     let mut bsd_info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let bsd_size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     let rc = unsafe {
@@ -384,12 +426,16 @@ fn macos_foreground_cwd(child_pid: libc::pid_t) -> Option<PathBuf> {
             bsd_size,
         )
     };
-    let fg_pid = if rc == bsd_size {
-        let tpgid = bsd_info.e_tpgid as libc::c_int;
-        if tpgid > 0 { tpgid } else { child_pid }
-    } else {
-        child_pid
-    };
+    if rc != bsd_size {
+        return None;
+    }
+    let tpgid = bsd_info.e_tpgid as libc::pid_t;
+    if tpgid > 0 { Some(tpgid) } else { None }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_foreground_cwd(child_pid: libc::pid_t) -> Option<PathBuf> {
+    let fg_pid = macos_foreground_pgid(child_pid).unwrap_or(child_pid);
 
     if let Some(path) = macos_pid_cwd(fg_pid) {
         return Some(path);
@@ -398,6 +444,108 @@ fn macos_foreground_cwd(child_pid: libc::pid_t) -> Option<PathBuf> {
         return macos_pid_cwd(child_pid);
     }
     None
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn proc_name(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32) -> libc::c_int;
+}
+
+#[cfg(target_os = "macos")]
+fn posix_process_name(pid: libc::pid_t) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut buf = [0u8; 256];
+    let n = unsafe { proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if n <= 0 {
+        return None;
+    }
+    let raw_len = (n as usize).min(buf.len());
+    let nul_pos = buf[..raw_len]
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(raw_len);
+    let name = String::from_utf8_lossy(&buf[..nul_pos]).trim().to_string();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+#[cfg(target_os = "macos")]
+fn posix_runtime_script_hint(pid: libc::pid_t) -> Option<String> {
+    const MAX_PROCARGS2_BYTES: usize = 256 * 1024;
+    if pid <= 0 {
+        return None;
+    }
+
+    let mut mib: [libc::c_int; 3] = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size: libc::size_t = 0;
+    let probe_rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if probe_rc != 0 || size < 4 {
+        return None;
+    }
+
+    let cap = size.min(MAX_PROCARGS2_BYTES);
+    let mut buf = vec![0u8; cap];
+    let mut len: libc::size_t = cap;
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+
+    let valid_len = if rc == 0
+        || (io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM) && len > 0)
+    {
+        len.min(buf.len())
+    } else {
+        return None;
+    };
+
+    let args = crate::parse_macos_procargs2(&buf[..valid_len])?;
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    crate::extract_runtime_script_hint(&refs)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn posix_process_name(pid: libc::pid_t) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    let name = raw.trim().to_string();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn posix_runtime_script_hint(pid: libc::pid_t) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let trimmed = bytes.strip_suffix(b"\0").unwrap_or(&bytes);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let args: Vec<std::borrow::Cow<'_, str>> = trimmed
+        .split(|&b| b == 0)
+        .map(String::from_utf8_lossy)
+        .collect();
+    let refs: Vec<&str> = args.iter().map(std::borrow::Cow::as_ref).collect();
+    crate::extract_runtime_script_hint(&refs)
 }
 
 #[cfg(target_os = "macos")]

@@ -12,14 +12,14 @@ use dorat_client::{
     match_at,
 };
 use dorat_core::config::{Config, ConfigPatch, UrlClickMode, effective_scrollback_max_bytes};
-use dorat_core::icons::UiIconId;
+use dorat_core::icons::{UiIconId, status_icon_frame_index};
 use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods};
 use dorat_core::protocol::{
     ClientControl, ClientKind, PROTOCOL_VERSION, ServerControl, WireFrame, decode_frame,
     encode_frame,
 };
 use dorat_core::security::normalize_remote_host;
-use dorat_core::workspace::{TabExitState, TabMeta, Workspace};
+use dorat_core::workspace::{TabAgentStatus, TabExitState, TabMeta, Workspace};
 use dorat_vt::{
     KeyAction, KeyInput, Mods, MouseAction, MouseButton, MouseInput, Terminal, TerminalConfig,
     vt_build_id,
@@ -36,6 +36,7 @@ fn make_tab(id: &str, ws_id: &str, title: &str) -> TabMeta {
         cwd: None,
         exit_state: TabExitState::Running,
         attention: false,
+        agent_status: TabAgentStatus::None,
         cols: 80,
         rows: 25,
     }
@@ -1975,4 +1976,531 @@ fn test_workspace_popover_cleanup_keeps_open_on_create_and_assigns_random_icon()
         .unwrap()
         .scene;
     assert!(scene_closed.chrome.modal.is_none());
+}
+
+#[test]
+fn test_tab_status_updates_scene_icon_and_replaces_attention_dot() {
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &["t1", "t2"])],
+            tabs: vec![make_tab("t1", "ws1", "codex"), make_tab("t2", "ws1", "shell")],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. Attention with TabAgentStatus::None renders the legacy 6px dot and no status icon.
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::TabAttention {
+            tab_id: "t1".to_string(),
+            attention: true,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let epoch = view.anim_epoch();
+    let scene_dot = view
+        .build_scene_at(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None, epoch)
+        .unwrap();
+    let t1_rect = scene_dot
+        .chrome
+        .tabs
+        .iter()
+        .find(|t| t.tab_id == "t1")
+        .expect("t1 chrome item")
+        .rect;
+    let has_dot_in = |scene: &dorat_client::SceneFrame, rect: dorat_client::RectF| {
+        scene.overlay_quads.iter().any(|q| {
+            (q.w - 6.0).abs() < 0.01
+                && (q.h - 6.0).abs() < 0.01
+                && (q.radius - 3.0).abs() < 0.01
+                && q.x >= rect.x
+                && q.x + q.w <= rect.right()
+                && q.y >= rect.y
+                && q.y + q.h <= rect.bottom()
+        })
+    };
+    assert!(
+        has_dot_in(&scene_dot, t1_rect),
+        "attention tab with status None must render 6px dot"
+    );
+    assert!(
+        scene_dot
+            .overlay_icons
+            .iter()
+            .all(|i| i.atlas != IconAtlasKind::Status),
+        "status None must not emit IconAtlasKind::Status icons"
+    );
+
+    // 2. ServerControl::TabStatus(Working) bumps dirty_gen, emits Redraw, draws status icon,
+    //    and suppresses the 6px attention dot.
+    let gen_before = view.dirty_gen();
+    let effects = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::TabStatus {
+                tab_id: "t1".to_string(),
+                status: TabAgentStatus::Working,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(view.dirty_gen(), gen_before + 1);
+    assert!(effects.actions.contains(&ClientAction::Redraw));
+
+    // Duplicate TabStatus must be a strict no-op (no dirty_gen bump, no Redraw).
+    let dup_effects = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::TabStatus {
+                tab_id: "t1".to_string(),
+                status: TabAgentStatus::Working,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(view.dirty_gen(), gen_before + 1);
+    assert!(dup_effects.actions.is_empty());
+
+    let scene_working = view
+        .build_scene_at(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None, epoch)
+        .unwrap();
+    let t1_chrome = scene_working
+        .chrome
+        .tabs
+        .iter()
+        .find(|t| t.tab_id == "t1")
+        .unwrap();
+    assert_eq!(t1_chrome.agent_status, TabAgentStatus::Working);
+    let status_icons: Vec<_> = scene_working
+        .overlay_icons
+        .iter()
+        .filter(|i| i.atlas == IconAtlasKind::Status)
+        .collect();
+    assert_eq!(status_icons.len(), 1);
+    assert_eq!(
+        status_icons[0].icon_index,
+        status_icon_frame_index(TabAgentStatus::Working, 0).unwrap()
+    );
+    assert!((status_icons[0].w - 15.0).abs() < 0.01);
+    assert!(
+        !has_dot_in(&scene_working, t1_chrome.rect),
+        "active status icon must replace the 6px attention dot"
+    );
+
+    // 3. Clearing status back to None while attention == true restores the 6px dot.
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::TabStatus {
+            tab_id: "t1".to_string(),
+            status: TabAgentStatus::None,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let scene_cleared = view
+        .build_scene_at(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None, epoch)
+        .unwrap();
+    assert!(
+        scene_cleared
+            .overlay_icons
+            .iter()
+            .all(|i| i.atlas != IconAtlasKind::Status)
+    );
+    assert!(
+        has_dot_in(&scene_cleared, t1_chrome.rect),
+        "6px attention dot must reappear once agent_status returns to None"
+    );
+
+    // 4. Narrow tab (< 44pt) compatibility: status icon shrinks & clamps without overlapping close_rect.
+    let mut narrow_tab_ids = Vec::new();
+    let mut narrow_tabs = Vec::new();
+    for i in 0..16 {
+        let id = format!("nt-{i}");
+        narrow_tab_ids.push(id.clone());
+        let mut tab = make_tab(&id, "ws-narrow", "agent");
+        tab.agent_status = TabAgentStatus::Working;
+        narrow_tabs.push(tab);
+    }
+    let narrow_ws = Workspace {
+        id: "ws-narrow".to_string(),
+        name: Some("Many".to_string()),
+        color: "#89b4fa".to_string(),
+        icon: "terminal".to_string(),
+        tab_ids: narrow_tab_ids,
+        last_active_tab_id: Some("nt-0".to_string()),
+    };
+    let mut narrow_view =
+        WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    narrow_view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![narrow_ws],
+                tabs: narrow_tabs,
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws-narrow".to_string()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let narrow_scene = narrow_view
+        .build_scene_at(
+            PlatformChrome::MacOs,
+            680.0,
+            480.0,
+            8.0,
+            16.0,
+            None,
+            narrow_view.anim_epoch(),
+        )
+        .unwrap();
+    assert!(!narrow_scene.chrome.tabs.is_empty());
+    assert!(
+        narrow_scene.chrome.tabs.iter().all(|t| t.rect.w < 44.0),
+        "expected narrow tabs (< 44pt), got widths {:?}",
+        narrow_scene
+            .chrome
+            .tabs
+            .iter()
+            .map(|t| t.rect.w)
+            .collect::<Vec<_>>()
+    );
+    let narrow_status_icons: Vec<_> = narrow_scene
+        .overlay_icons
+        .iter()
+        .filter(|i| i.atlas == IconAtlasKind::Status)
+        .collect();
+    assert_eq!(narrow_status_icons.len(), narrow_scene.chrome.tabs.len());
+    for (tab, icon) in narrow_scene.chrome.tabs.iter().zip(narrow_status_icons.iter()) {
+        assert!(icon.w > 0.0 && icon.w <= 15.0);
+        assert!(
+            icon.x >= tab.rect.x && icon.x + icon.w <= tab.close_rect.x - 1.0 + 1e-3,
+            "narrow tab status icon ({}..{}) must not overlap close_rect.x ({})",
+            icon.x,
+            icon.x + icon.w,
+            tab.close_rect.x
+        );
+    }
+}
+
+#[test]
+fn test_demand_only_animation_interval_and_render_key_invalidation() {
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![
+                make_workspace("ws1", Some("Active"), &["t1", "t2"]),
+                make_workspace("ws2", Some("Hidden"), &["t3"]),
+            ],
+            tabs: vec![
+                make_tab("t1", "ws1", "one"),
+                make_tab("t2", "ws1", "two"),
+                make_tab("t3", "ws2", "bg"),
+            ],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let epoch = view.anim_epoch();
+
+    // 1. All visible tabs None -> zero timer, zero signature.
+    assert_eq!(view.active_animation_interval_ms(), None);
+    assert_eq!(view.next_animation_delay_ms_at(epoch), None);
+    assert_eq!(view.status_anim_signature_at(epoch), 0);
+
+    // 2. Working tab in an INACTIVE workspace must NOT arm timers or change visible signature.
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::TabStatus {
+            tab_id: "t3".to_string(),
+            status: TabAgentStatus::Working,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(view.active_animation_interval_ms(), None);
+    assert_eq!(view.next_animation_delay_ms_at(epoch), None);
+    assert_eq!(view.status_anim_signature_at(epoch), 0);
+    assert_eq!(
+        view.status_anim_signature_at(epoch + Duration::from_millis(125)),
+        0
+    );
+
+    // 3. Only Idle visible -> 250ms cadence (4 FPS); frame does not advance at +125ms, advances at +250ms.
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::TabStatus {
+            tab_id: "t1".to_string(),
+            status: TabAgentStatus::Idle,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(view.active_animation_interval_ms(), Some(250));
+    assert_eq!(
+        view.next_animation_delay_ms_at(epoch + Duration::from_millis(249)),
+        Some(2)
+    );
+    assert_eq!(
+        view.next_animation_delay_ms_at(epoch + Duration::from_millis(250)),
+        Some(250)
+    );
+    let sig_idle_0 = view.status_anim_signature_at(epoch);
+    assert_ne!(sig_idle_0, 0);
+    assert_eq!(
+        view.status_anim_signature_at(epoch + Duration::from_millis(125)),
+        sig_idle_0,
+        "Idle (4 FPS) must stay on frame 0 at +125ms"
+    );
+    assert_ne!(
+        view.status_anim_signature_at(epoch + Duration::from_millis(250)),
+        sig_idle_0,
+        "Idle (4 FPS) must advance to frame 1 at +250ms"
+    );
+
+    // 4. Adding a fast-tier state (Working) alongside Idle upgrades interval to 125ms while
+    //    keeping Idle on its own 250ms step cadence.
+    for fast_status in [
+        TabAgentStatus::Working,
+        TabAgentStatus::Done,
+        TabAgentStatus::Error,
+        TabAgentStatus::Blocked,
+    ] {
+        view.handle_server_frame(
+            WireFrame::server_control(&ServerControl::TabStatus {
+                tab_id: "t2".to_string(),
+                status: fast_status,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(view.active_animation_interval_ms(), Some(125));
+    }
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::TabStatus {
+            tab_id: "t2".to_string(),
+            status: TabAgentStatus::Working,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        view.next_animation_delay_ms_at(epoch + Duration::from_millis(124)),
+        Some(2)
+    );
+    assert_eq!(
+        view.next_animation_delay_ms_at(epoch + Duration::from_millis(125)),
+        Some(125)
+    );
+
+    let scene_125 = view
+        .build_scene_at(
+            PlatformChrome::MacOs,
+            1024.0,
+            720.0,
+            8.0,
+            16.0,
+            None,
+            epoch + Duration::from_millis(125),
+        )
+        .unwrap();
+    let frame_indices_125: Vec<u8> = scene_125
+        .overlay_icons
+        .iter()
+        .filter(|i| i.atlas == IconAtlasKind::Status)
+        .map(|i| i.icon_index)
+        .collect();
+    assert_eq!(
+        frame_indices_125,
+        vec![
+            status_icon_frame_index(TabAgentStatus::Idle, 0).unwrap(),
+            status_icon_frame_index(TabAgentStatus::Working, 1).unwrap(),
+        ]
+    );
+    let scene_250 = view
+        .build_scene_at(
+            PlatformChrome::MacOs,
+            1024.0,
+            720.0,
+            8.0,
+            16.0,
+            None,
+            epoch + Duration::from_millis(250),
+        )
+        .unwrap();
+    let frame_indices_250: Vec<u8> = scene_250
+        .overlay_icons
+        .iter()
+        .filter(|i| i.atlas == IconAtlasKind::Status)
+        .map(|i| i.icon_index)
+        .collect();
+    assert_eq!(
+        frame_indices_250,
+        vec![
+            status_icon_frame_index(TabAgentStatus::Idle, 1).unwrap(),
+            status_icon_frame_index(TabAgentStatus::Working, 2).unwrap(),
+        ]
+    );
+
+    // 5. ClientRuntime RenderKey invalidation & shared-Instant consistency across 125ms step.
+    let mut tab_working = make_tab("rt-1", "ws-1", "claude");
+    tab_working.agent_status = TabAgentStatus::Working;
+    let h_anim = MockWsHarness::spawn(
+        "status-anim-rk",
+        Config::default(),
+        vec![make_workspace("ws-1", Some("Anim"), &["rt-1"])],
+        vec![tab_working],
+        b"",
+    );
+    assert_eq!(h_anim.runtime.active_animation_interval_ms(), Some(125));
+    let rt_epoch = h_anim.runtime.anim_epoch();
+
+    let prep0 = h_anim
+        .runtime
+        .prepare_scene_at(
+            PlatformChrome::MacOs,
+            1024.0,
+            720.0,
+            2.0,
+            8.0,
+            16.0,
+            None,
+            0,
+            None,
+            false,
+            rt_epoch,
+        )
+        .expect("initial working frame must prepare");
+    let key_same_frame = h_anim.runtime.make_render_key_at(
+        PlatformChrome::MacOs,
+        1024.0,
+        720.0,
+        2.0,
+        8.0,
+        16.0,
+        None,
+        rt_epoch + Duration::from_millis(100),
+    );
+    assert_eq!(key_same_frame, prep0.key);
+    assert!(!h_anim.runtime.has_pending_render(
+        prep0.dirty_gen,
+        Some(&prep0.key),
+        &key_same_frame,
+    ));
+    assert!(
+        h_anim
+            .runtime
+            .prepare_scene_at(
+                PlatformChrome::MacOs,
+                1024.0,
+                720.0,
+                2.0,
+                8.0,
+                16.0,
+                None,
+                prep0.dirty_gen,
+                Some(&prep0.key),
+                false,
+                rt_epoch + Duration::from_millis(100),
+            )
+            .is_none(),
+        "same 125ms frame must deduplicate cleanly"
+    );
+
+    let t_next = rt_epoch + Duration::from_millis(125);
+    let key_next_frame = h_anim.runtime.make_render_key_at(
+        PlatformChrome::MacOs,
+        1024.0,
+        720.0,
+        2.0,
+        8.0,
+        16.0,
+        None,
+        t_next,
+    );
+    assert_ne!(key_next_frame.status_anim_sig, prep0.key.status_anim_sig);
+    assert!(h_anim.runtime.has_pending_render(
+        prep0.dirty_gen,
+        Some(&prep0.key),
+        &key_next_frame,
+    ));
+    let prep1 = h_anim
+        .runtime
+        .prepare_scene_at(
+            PlatformChrome::MacOs,
+            1024.0,
+            720.0,
+            2.0,
+            8.0,
+            16.0,
+            None,
+            prep0.dirty_gen,
+            Some(&prep0.key),
+            false,
+            t_next,
+        )
+        .expect("crossing 125ms boundary must invalidate RenderKey and produce next frame");
+    assert_eq!(prep1.key, key_next_frame);
+    let icon_1 = prep1
+        .scene
+        .overlay_icons
+        .iter()
+        .find(|i| i.atlas == IconAtlasKind::Status)
+        .expect("status icon in frame 1");
+    assert_eq!(
+        icon_1.icon_index,
+        status_icon_frame_index(TabAgentStatus::Working, 1).unwrap()
+    );
+
+    // 6. ClientRuntime with all visible tabs None (even with Working in inactive workspace):
+    //    interval is None and RenderKey remains completely identical across time.
+    let mut tab_hidden_working = make_tab("rt-hidden", "ws-2", "bg-agent");
+    tab_hidden_working.agent_status = TabAgentStatus::Working;
+    let h_static = MockWsHarness::spawn(
+        "status-none-rk",
+        Config::default(),
+        vec![
+            make_workspace("ws-1", Some("Visible"), &["rt-vis"]),
+            make_workspace("ws-2", Some("Hidden"), &["rt-hidden"]),
+        ],
+        vec![make_tab("rt-vis", "ws-1", "zsh"), tab_hidden_working],
+        b"",
+    );
+    assert_eq!(h_static.runtime.active_animation_interval_ms(), None);
+    let s_epoch = h_static.runtime.anim_epoch();
+    let s_prep = h_static
+        .runtime
+        .prepare_scene_at(
+            PlatformChrome::MacOs,
+            1024.0,
+            720.0,
+            2.0,
+            8.0,
+            16.0,
+            None,
+            0,
+            None,
+            false,
+            s_epoch,
+        )
+        .unwrap();
+    assert_eq!(s_prep.key.status_anim_sig, 0);
+    let s_key_later = h_static.runtime.make_render_key_at(
+        PlatformChrome::MacOs,
+        1024.0,
+        720.0,
+        2.0,
+        8.0,
+        16.0,
+        None,
+        s_epoch + Duration::from_millis(500),
+    );
+    assert_eq!(s_key_later, s_prep.key);
+    assert!(!h_static.runtime.has_pending_render(
+        s_prep.dirty_gen,
+        Some(&s_prep.key),
+        &s_key_later,
+    ));
 }

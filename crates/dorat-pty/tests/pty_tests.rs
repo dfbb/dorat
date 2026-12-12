@@ -1,7 +1,10 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use dorat_pty::{PtyExitStatus, PtyHandle, PtyOutputMsg, PtySize, PtySpawnOpts, spawn_pty};
+use dorat_pty::{
+    ForegroundProcessInfo, PtyExitStatus, PtyHandle, PtyOutputMsg, PtySize, PtySpawnOpts,
+    extract_runtime_script_hint, parse_macos_procargs2, select_windows_descendant, spawn_pty,
+};
 
 #[derive(Default)]
 struct CollectorState {
@@ -1221,6 +1224,434 @@ fn test_non_macos_foreground_cwd_returns_none() {
     };
     let pty = spawn_pty(opts, collector.callback()).expect("spawn_pty failed");
     assert_eq!(pty.foreground_cwd(), None);
+    pty.write_all(b"exit 0\n").expect("write exit failed");
+    let status = collector
+        .wait_for_exit(Duration::from_secs(5))
+        .expect("timed out waiting for shell exit");
+    assert!(status.is_clean_zero());
+}
+
+#[test]
+fn test_extract_runtime_script_hint_parses_node_and_python_wrappers() {
+    assert_eq!(
+        extract_runtime_script_hint(&[
+            "node",
+            "--no-warnings",
+            "/opt/homebrew/bin/codex",
+            "--model",
+            "o4",
+        ]),
+        Some("codex".to_string())
+    );
+    assert_eq!(
+        extract_runtime_script_hint(&["/opt/homebrew/bin/node", "/usr/local/bin/claude.mjs"]),
+        Some("claude".to_string())
+    );
+    assert_eq!(
+        extract_runtime_script_hint(&["node", "-r", "dotenv/config", "/opt/homebrew/bin/codex"]),
+        Some("codex".to_string())
+    );
+    assert_eq!(
+        extract_runtime_script_hint(&["node", "--", "/opt/homebrew/bin/codex"]),
+        Some("codex".to_string())
+    );
+    assert_eq!(
+        extract_runtime_script_hint(&["python3", "-m", "agy"]),
+        Some("agy".to_string())
+    );
+    assert_eq!(
+        extract_runtime_script_hint(&["python3", "-u", "-m", "agy.cli", "--verbose"]),
+        Some("agy".to_string())
+    );
+    assert_eq!(
+        extract_runtime_script_hint(&["python3.12", "/usr/local/bin/agy.py"]),
+        Some("agy".to_string())
+    );
+    assert_eq!(
+        extract_runtime_script_hint(&["bun", "run", "/opt/bin/codex.ts"]),
+        Some("codex".to_string())
+    );
+    assert_eq!(
+        extract_runtime_script_hint(&["deno", "run", "--allow-all", "/opt/bin/claude.ts"]),
+        Some("claude".to_string())
+    );
+
+    // Bare REPL, inline scripts, and non-runtime binaries return None.
+    assert_eq!(extract_runtime_script_hint(&[]), None);
+    assert_eq!(extract_runtime_script_hint(&["node"]), None);
+    assert_eq!(
+        extract_runtime_script_hint(&["node", "-e", "console.log(1)"]),
+        None
+    );
+    assert_eq!(
+        extract_runtime_script_hint(&["node", "--no-warnings", "--eval=1+1"]),
+        None
+    );
+    assert_eq!(
+        extract_runtime_script_hint(&["node", "-p", "process.version"]),
+        None
+    );
+    assert_eq!(
+        extract_runtime_script_hint(&["python3", "-c", "print(1)"]),
+        None
+    );
+    assert_eq!(
+        extract_runtime_script_hint(&["python3", "-u", "-c", "print(1)"]),
+        None
+    );
+    assert_eq!(
+        extract_runtime_script_hint(&["deno", "eval", "console.log(1)"]),
+        None
+    );
+    assert_eq!(
+        extract_runtime_script_hint(&["vim", "/opt/homebrew/bin/codex"]),
+        None
+    );
+}
+
+#[test]
+fn test_parse_macos_procargs2_handles_alignment_padding_and_truncation() {
+    fn build_procargs2(argc: i32, exec_path: &str, pad_nuls: usize, tail: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&argc.to_ne_bytes());
+        buf.extend_from_slice(exec_path.as_bytes());
+        buf.push(0);
+        buf.resize(buf.len() + pad_nuls, 0);
+        buf.extend_from_slice(tail);
+        buf
+    }
+
+    // Exercise 0..=8 contiguous alignment NUL bytes after exec_path\0.
+    let argv_and_env =
+        b"node\0--no-warnings\0/opt/homebrew/bin/codex\0--model\0o4\0PATH=/usr/bin\0";
+    for pad in 0..=8 {
+        let buf = build_procargs2(5, "/opt/homebrew/bin/node", pad, argv_and_env);
+        let parsed = parse_macos_procargs2(&buf)
+            .unwrap_or_else(|| panic!("expected Some for pad_nuls={pad}"));
+        assert_eq!(
+            parsed,
+            vec![
+                "node".to_string(),
+                "--no-warnings".to_string(),
+                "/opt/homebrew/bin/codex".to_string(),
+                "--model".to_string(),
+                "o4".to_string(),
+            ],
+            "failed for pad_nuls={pad}"
+        );
+        let refs: Vec<&str> = parsed.iter().map(String::as_str).collect();
+        assert_eq!(
+            extract_runtime_script_hint(&refs),
+            Some("codex".to_string())
+        );
+    }
+
+    // Preserve empty interior argv tokens (single NUL separation once inside argv).
+    let with_empty = build_procargs2(3, "/usr/bin/node", 3, b"node\0\0/opt/bin/codex\0");
+    assert_eq!(
+        parse_macos_procargs2(&with_empty),
+        Some(vec![
+            "node".to_string(),
+            String::new(),
+            "/opt/bin/codex".to_string(),
+        ])
+    );
+
+    // Partial prefix (e.g., ENOMEM truncation after argv[1]) yields complete parsed prefix.
+    let truncated = build_procargs2(
+        4,
+        "/usr/bin/node",
+        4,
+        b"node\0/opt/homebrew/bin/codex\0--truncated",
+    );
+    assert_eq!(
+        parse_macos_procargs2(&truncated),
+        Some(vec![
+            "node".to_string(),
+            "/opt/homebrew/bin/codex".to_string(),
+        ])
+    );
+
+    // Invalid / malformed buffers return None.
+    assert_eq!(parse_macos_procargs2(&[]), None);
+    assert_eq!(parse_macos_procargs2(&[1, 0, 0]), None);
+    assert_eq!(
+        parse_macos_procargs2(&build_procargs2(0, "/usr/bin/node", 2, b"node\0")),
+        None
+    );
+    assert_eq!(
+        parse_macos_procargs2(&build_procargs2(-1, "/usr/bin/node", 2, b"node\0")),
+        None
+    );
+    let mut no_exec_nul = Vec::new();
+    no_exec_nul.extend_from_slice(&1i32.to_ne_bytes());
+    no_exec_nul.extend_from_slice(b"/usr/bin/node");
+    assert_eq!(parse_macos_procargs2(&no_exec_nul), None);
+    assert_eq!(
+        parse_macos_procargs2(&build_procargs2(1, "/usr/bin/node", 4, b"")),
+        None
+    );
+    assert_eq!(
+        parse_macos_procargs2(&build_procargs2(1, "/usr/bin/node", 2, b"unterminated")),
+        None
+    );
+}
+
+#[test]
+fn test_windows_descendant_selector_prefers_recognized_then_deepest() {
+    let recognizes = |name: &str| {
+        name.eq_ignore_ascii_case("codex.exe") || name.eq_ignore_ascii_case("claude.exe")
+    };
+
+    // 1. Recognized descendant wins over wrappers and unrelated processes.
+    let table_recognized = [
+        (0, 0, "[System Process]"),
+        (4, 0, "System"),
+        (100, 4, "pwsh.exe"),
+        (200, 100, "cmd.exe"),
+        (300, 200, "node.exe"),
+        (400, 300, "codex.exe"),
+        (999, 4, "explorer.exe"),
+    ];
+    assert_eq!(
+        select_windows_descendant(100, &table_recognized, &recognizes),
+        ForegroundProcessInfo {
+            name: "codex.exe".to_string(),
+            script_hint: None,
+            is_shell: false,
+        }
+    );
+
+    // 2. Recognized ancestor wins even if it spawned a deeper unrecognized child.
+    let table_recognized_with_child = [
+        (100, 4, "pwsh.exe"),
+        (200, 100, "claude.exe"),
+        (300, 200, "git.exe"),
+    ];
+    assert_eq!(
+        select_windows_descendant(100, &table_recognized_with_child, &recognizes),
+        ForegroundProcessInfo {
+            name: "claude.exe".to_string(),
+            script_hint: None,
+            is_shell: false,
+        }
+    );
+
+    // 3. When no descendant is recognized, deepest descendant wins with is_shell = false.
+    let table_deepest = [
+        (100, 4, "pwsh.exe"),
+        (200, 100, "cmd.exe"),
+        (300, 200, "unknown.exe"),
+        (250, 100, "sibling.exe"),
+    ];
+    assert_eq!(
+        select_windows_descendant(100, &table_deepest, &|_| false),
+        ForegroundProcessInfo {
+            name: "unknown.exe".to_string(),
+            script_hint: None,
+            is_shell: false,
+        }
+    );
+
+    // 4. No descendants -> shell is in the foreground.
+    let table_shell_only = [
+        (4, 0, "System"),
+        (100, 4, "pwsh.exe"),
+        (500, 4, "other.exe"),
+    ];
+    assert_eq!(
+        select_windows_descendant(100, &table_shell_only, &recognizes),
+        ForegroundProcessInfo {
+            name: String::new(),
+            script_hint: None,
+            is_shell: true,
+        }
+    );
+
+    // 5. Cyclic stale parent PIDs terminate without infinite loop.
+    let table_cycle = [
+        (100, 300, "pwsh.exe"),
+        (200, 100, "a.exe"),
+        (300, 200, "b.exe"),
+        (200, 300, "stale_cycle.exe"),
+        (400, 400, "self_loop.exe"),
+    ];
+    let cycle_res = select_windows_descendant(100, &table_cycle, &|_| false);
+    assert!(!cycle_res.is_shell);
+    assert_eq!(cycle_res.name, "b.exe");
+
+    // 6. Depth > 16 terminates cleanly at max_depth = 16.
+    let mut deep_chain: Vec<(u32, u32, &str)> = Vec::new();
+    for step in 1u32..=24 {
+        deep_chain.push((100 + step, 100 + step - 1, "proc.exe"));
+    }
+    let deep_res = select_windows_descendant(100, &deep_chain, &|_| false);
+    assert!(!deep_res.is_shell);
+    assert_eq!(deep_res.name, "proc.exe");
+
+    // 7. Zero shell_pid safely reports is_shell = true.
+    assert_eq!(
+        select_windows_descendant(0, &table_recognized, &recognizes),
+        ForegroundProcessInfo {
+            name: String::new(),
+            script_hint: None,
+            is_shell: true,
+        }
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_posix_foreground_process_reports_shell_and_child() {
+    let collector = Collector::default();
+    let opts = PtySpawnOpts {
+        shell: Some("/bin/sh".to_string()),
+        ..PtySpawnOpts::default()
+    };
+
+    let pty = spawn_pty(opts, collector.callback()).expect("spawn_pty failed");
+    pty.write_all(b"printf 'FG_READY_''1\\n'\n")
+        .expect("write ready marker failed");
+    assert!(
+        collector.wait_for_output("FG_READY_1", Duration::from_secs(5)),
+        "shell did not initialize, got: {:?}",
+        collector.output_text()
+    );
+
+    // 1. At idle shell prompt -> foreground process is the root shell.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut idle_info = None;
+    while Instant::now() < deadline {
+        let info = pty.foreground_process(&|_| false);
+        if info.as_ref().is_some_and(|i| i.is_shell) {
+            idle_info = info;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        idle_info,
+        Some(ForegroundProcessInfo {
+            name: String::new(),
+            script_hint: None,
+            is_shell: true,
+        }),
+        "expected idle shell to report is_shell=true"
+    );
+
+    // 2. Spawn foreground child `sleep 5` -> reports is_shell=false with "sleep".
+    pty.write_all(b"sleep 5\n").expect("write sleep failed");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut child_info = None;
+    while Instant::now() < deadline {
+        let info = pty.foreground_process(&|_| false);
+        if info
+            .as_ref()
+            .is_some_and(|i| !i.is_shell && i.name.contains("sleep"))
+        {
+            child_info = info;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let child_info = child_info.unwrap_or_else(|| {
+        panic!(
+            "expected foreground sleep process, last query: {:?}",
+            pty.foreground_process(&|_| false)
+        )
+    });
+    assert!(!child_info.is_shell);
+    assert!(child_info.name.contains("sleep"));
+    assert_eq!(child_info.script_hint, None);
+
+    // 3. Interrupt `sleep` with Ctrl-C -> returns to root shell.
+    pty.write_all(b"\x03").expect("write Ctrl-C failed");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut back_to_shell = false;
+    while Instant::now() < deadline {
+        if pty
+            .foreground_process(&|_| false)
+            .is_some_and(|i| i.is_shell)
+        {
+            back_to_shell = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        back_to_shell,
+        "expected foreground_process to return to shell after Ctrl-C, last query: {:?}",
+        pty.foreground_process(&|_| false)
+    );
+
+    // 4. After shell exits -> returns None.
+    pty.write_all(b"exit 0\n").expect("write exit failed");
+    let status = collector
+        .wait_for_exit(Duration::from_secs(5))
+        .expect("timed out waiting for shell exit");
+    assert!(status.is_clean_zero());
+    assert_eq!(pty.foreground_process(&|_| false), None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_linux_foreground_process_extracts_runtime_script_hint() {
+    use std::path::{Path, PathBuf};
+
+    if !Path::new("/usr/bin/python3").is_file() {
+        return;
+    }
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("dorat-pty-fg-hint-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir failed");
+    let _guard = TempDirGuard(dir.clone());
+
+    let script_path = dir.join("codex.py");
+    std::fs::write(&script_path, "import time\ntime.sleep(5)\n").expect("write temp script failed");
+
+    let collector = Collector::default();
+    let opts = PtySpawnOpts {
+        shell: Some("/bin/sh".to_string()),
+        ..PtySpawnOpts::default()
+    };
+    let pty = spawn_pty(opts, collector.callback()).expect("spawn_pty failed");
+
+    let cmd = format!("/usr/bin/python3 -u '{}'\n", script_path.display());
+    pty.write_all(cmd.as_bytes())
+        .expect("write python3 cmd failed");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut found = None;
+    while Instant::now() < deadline {
+        let info = pty.foreground_process(&|_| false);
+        if info
+            .as_ref()
+            .is_some_and(|i| !i.is_shell && i.script_hint.as_deref() == Some("codex"))
+        {
+            found = info;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let info = found.unwrap_or_else(|| {
+        panic!(
+            "expected python3 foreground process with script_hint=Some(\"codex\"), last query: {:?}",
+            pty.foreground_process(&|_| false)
+        )
+    });
+    assert!(info.name.to_ascii_lowercase().starts_with("python"));
+    assert_eq!(info.script_hint.as_deref(), Some("codex"));
+    assert!(!info.is_shell);
+
+    pty.write_all(b"\x03").expect("write Ctrl-C failed");
     pty.write_all(b"exit 0\n").expect("write exit failed");
     let status = collector
         .wait_for_exit(Duration::from_secs(5))

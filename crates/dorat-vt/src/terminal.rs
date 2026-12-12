@@ -51,6 +51,69 @@ pub struct ThemeColors {
     pub is_dark: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProgramStatusState {
+    Idle,
+    Working,
+    Done,
+    Blocked,
+    Error,
+    Clear,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ProgramStatusKind {
+    #[default]
+    None,
+    Permission,
+    Question,
+    Auth,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramStatusReport {
+    pub state: ProgramStatusState,
+    pub kind: ProgramStatusKind,
+    pub progress: Option<u8>,
+    pub id: String,
+    pub app: String,
+    pub title: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SemanticPromptKind {
+    PromptStart,
+    InputStart,
+    OutputStart,
+    CommandEnd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SemanticPromptPromptKind {
+    #[default]
+    Primary,
+    Right,
+    Continuation,
+    Secondary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SemanticPromptEvent {
+    pub kind: SemanticPromptKind,
+    pub prompt_kind: SemanticPromptPromptKind,
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProgressReportState {
+    Remove,
+    Set,
+    Error,
+    Indeterminate,
+    Pause,
+}
+
 #[derive(Debug, Clone)]
 pub enum TerminalEvent {
     WritePty(Vec<u8>),
@@ -60,6 +123,12 @@ pub enum TerminalEvent {
     ClipboardWrite(Vec<u8>),
     DesktopNotification { title: String, body: String },
     RenderHold(bool),
+    ProgramStatus(ProgramStatusReport),
+    SemanticPrompt(SemanticPromptEvent),
+    ProgressReport {
+        state: ProgressReportState,
+        progress: Option<u8>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -283,6 +352,21 @@ impl Terminal {
                 ))?;
                 VtError::check(sys::ghostty_terminal_set(
                     self.raw,
+                    sys::GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS,
+                    on_program_status as sys::GhosttyTerminalProgramStatusFn as *const c_void,
+                ))?;
+                VtError::check(sys::ghostty_terminal_set(
+                    self.raw,
+                    sys::GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT,
+                    on_semantic_prompt as sys::GhosttyTerminalSemanticPromptFn as *const c_void,
+                ))?;
+                VtError::check(sys::ghostty_terminal_set(
+                    self.raw,
+                    sys::GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT,
+                    on_progress_report as sys::GhosttyTerminalProgressReportFn as *const c_void,
+                ))?;
+                VtError::check(sys::ghostty_terminal_set(
+                    self.raw,
                     sys::GHOSTTY_TERMINAL_OPT_RENDER_HOLD,
                     on_render_hold as sys::GhosttyTerminalRenderHoldFn as *const c_void,
                 ))?;
@@ -297,6 +381,9 @@ impl Terminal {
                     sys::GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,
                     sys::GHOSTTY_TERMINAL_OPT_BELL,
                     sys::GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION,
+                    sys::GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS,
+                    sys::GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT,
+                    sys::GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT,
                 ] {
                     VtError::check(sys::ghostty_terminal_set(self.raw, opt, ptr::null()))?;
                 }
@@ -312,7 +399,7 @@ impl Terminal {
 
     /// Toggles PTY query response and notification callbacks (`WritePty`, `Size`,
     /// `ColorScheme`, `Bell`, `TitleChanged`, `PwdChanged`, `ClipboardWrite`,
-    /// `DesktopNotification`).
+    /// `DesktopNotification`, `ProgramStatus`, `SemanticPrompt`, `ProgressReport`).
     ///
     /// Pass `false` during silent checkpoint/WAL replay, then `true` before waking a live PTY.
     pub fn set_write_pty_enabled(&mut self, enabled: bool) -> Result<(), VtError> {
@@ -882,6 +969,13 @@ impl Terminal {
     pub fn extract_selection_text(&self, start: (u16, u16), end: (u16, u16)) -> Result<String, VtError> {
         crate::formatter::format_plain_viewport_selection(self, start, end)
     }
+
+    /// Extracts unwrapped, right-trimmed plain text of the live active screen area
+    /// (`GHOSTTY_POINT_TAG_ACTIVE`), normalized to `\n` line endings and unaffected by
+    /// viewport scrollback offset.
+    pub fn viewport_plain_text(&self) -> Result<String, VtError> {
+        crate::formatter::format_plain_active_screen(self)
+    }
 }
 
 unsafe fn read_terminal_string(terminal: sys::GhosttyTerminal, data: sys::GhosttyTerminalData) -> String {
@@ -1056,4 +1150,169 @@ unsafe extern "C" fn on_render_hold(
     }
     let st = unsafe { &mut *userdata.cast::<CallbackState>() };
     st.emit(TerminalEvent::RenderHold(held));
+}
+
+const MAX_STATUS_TEXT_BYTES: usize = 512;
+
+fn is_disallowed_status_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Sanitizes untrusted OSC 7501 text: strips ASCII/C1 control characters and Unicode BiDi
+/// directional override/isolate controls, and caps UTF-8 output length at 512 bytes.
+fn sanitize_untrusted_status_text(raw: &[u8]) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let bounded = &raw[..raw.len().min(MAX_STATUS_TEXT_BYTES * 8)];
+    let decoded = String::from_utf8_lossy(bounded);
+    let mut out = String::with_capacity(decoded.len().min(MAX_STATUS_TEXT_BYTES));
+    for c in decoded.chars() {
+        if is_disallowed_status_char(c) {
+            continue;
+        }
+        if out.len() + c.len_utf8() > MAX_STATUS_TEXT_BYTES {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+unsafe fn copy_ghostty_status_string(gs: sys::GhosttyString) -> String {
+    if gs.ptr.is_null() || gs.len == 0 {
+        return String::new();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(gs.ptr, gs.len) };
+    sanitize_untrusted_status_text(bytes)
+}
+
+unsafe extern "C" fn on_program_status(
+    _terminal: sys::GhosttyTerminal,
+    userdata: *mut c_void,
+    report: *const sys::GhosttyTerminalProgramStatus,
+) {
+    if userdata.is_null() || report.is_null() {
+        return;
+    }
+    let r = unsafe { &*report };
+    let state = match r.state {
+        sys::GHOSTTY_PROGRAM_STATUS_STATE_IDLE => ProgramStatusState::Idle,
+        sys::GHOSTTY_PROGRAM_STATUS_STATE_WORKING => ProgramStatusState::Working,
+        sys::GHOSTTY_PROGRAM_STATUS_STATE_DONE => ProgramStatusState::Done,
+        sys::GHOSTTY_PROGRAM_STATUS_STATE_BLOCKED => ProgramStatusState::Blocked,
+        sys::GHOSTTY_PROGRAM_STATUS_STATE_ERROR => ProgramStatusState::Error,
+        sys::GHOSTTY_PROGRAM_STATUS_STATE_CLEAR => ProgramStatusState::Clear,
+        _ => return,
+    };
+    let kind = match r.kind {
+        sys::GHOSTTY_PROGRAM_STATUS_KIND_PERMISSION => ProgramStatusKind::Permission,
+        sys::GHOSTTY_PROGRAM_STATUS_KIND_QUESTION => ProgramStatusKind::Question,
+        sys::GHOSTTY_PROGRAM_STATUS_KIND_AUTH => ProgramStatusKind::Auth,
+        _ => ProgramStatusKind::None,
+    };
+    let progress = if (0..=100).contains(&r.progress) {
+        Some(r.progress as u8)
+    } else {
+        None
+    };
+    let id = unsafe { copy_ghostty_status_string(r.id) };
+    let app = unsafe { copy_ghostty_status_string(r.app) };
+    let title = unsafe { copy_ghostty_status_string(r.title) };
+    let message = unsafe { copy_ghostty_status_string(r.message) };
+
+    let st = unsafe { &mut *userdata.cast::<CallbackState>() };
+    st.emit(TerminalEvent::ProgramStatus(ProgramStatusReport {
+        state,
+        kind,
+        progress,
+        id,
+        app,
+        title,
+        message,
+    }));
+}
+
+unsafe extern "C" fn on_semantic_prompt(
+    _terminal: sys::GhosttyTerminal,
+    userdata: *mut c_void,
+    event: *const sys::GhosttyTerminalSemanticPrompt,
+) {
+    if userdata.is_null() || event.is_null() {
+        return;
+    }
+    let ev = unsafe { &*event };
+    let kind = match ev.kind {
+        sys::GHOSTTY_SEMANTIC_PROMPT_PROMPT_START => SemanticPromptKind::PromptStart,
+        sys::GHOSTTY_SEMANTIC_PROMPT_INPUT_START => SemanticPromptKind::InputStart,
+        sys::GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START => SemanticPromptKind::OutputStart,
+        sys::GHOSTTY_SEMANTIC_PROMPT_COMMAND_END => SemanticPromptKind::CommandEnd,
+        _ => return,
+    };
+    let prompt_kind = match ev.prompt_kind {
+        sys::GHOSTTY_SEMANTIC_PROMPT_PROMPT_RIGHT => SemanticPromptPromptKind::Right,
+        sys::GHOSTTY_SEMANTIC_PROMPT_PROMPT_CONTINUATION => SemanticPromptPromptKind::Continuation,
+        sys::GHOSTTY_SEMANTIC_PROMPT_PROMPT_SECONDARY => SemanticPromptPromptKind::Secondary,
+        _ => SemanticPromptPromptKind::Primary,
+    };
+    let exit_code = if ev.has_exit_code {
+        Some(ev.exit_code)
+    } else {
+        None
+    };
+
+    let st = unsafe { &mut *userdata.cast::<CallbackState>() };
+    st.emit(TerminalEvent::SemanticPrompt(SemanticPromptEvent {
+        kind,
+        prompt_kind,
+        exit_code,
+    }));
+}
+
+unsafe extern "C" fn on_progress_report(
+    _terminal: sys::GhosttyTerminal,
+    userdata: *mut c_void,
+    report: *const sys::GhosttyTerminalProgressReport,
+) {
+    if userdata.is_null() || report.is_null() {
+        return;
+    }
+    let r = unsafe { &*report };
+    let state = match r.state {
+        sys::GHOSTTY_TERMINAL_PROGRESS_STATE_REMOVE => ProgressReportState::Remove,
+        sys::GHOSTTY_TERMINAL_PROGRESS_STATE_SET => ProgressReportState::Set,
+        sys::GHOSTTY_TERMINAL_PROGRESS_STATE_ERROR => ProgressReportState::Error,
+        sys::GHOSTTY_TERMINAL_PROGRESS_STATE_INDETERMINATE => ProgressReportState::Indeterminate,
+        sys::GHOSTTY_TERMINAL_PROGRESS_STATE_PAUSE => ProgressReportState::Pause,
+        _ => return,
+    };
+    let progress = if (0..=100).contains(&r.progress) {
+        Some(r.progress as u8)
+    } else {
+        None
+    };
+
+    let st = unsafe { &mut *userdata.cast::<CallbackState>() };
+    st.emit(TerminalEvent::ProgressReport { state, progress });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_STATUS_TEXT_BYTES, sanitize_untrusted_status_text};
+
+    #[test]
+    fn sanitize_strips_controls_bidi_and_caps_utf8_bytes() {
+        let raw = "a\x00\x07\x1b\x7fb\u{0085}\u{009B}c\u{200E}\u{200F}\u{202A}\u{202E}\u{2066}\u{2069}d";
+        assert_eq!(sanitize_untrusted_status_text(raw.as_bytes()), "abcd");
+
+        // 3-byte UTF-8 characters must never split mid-codepoint at 512 bytes.
+        let cjk = "中".repeat(200);
+        let capped = sanitize_untrusted_status_text(cjk.as_bytes());
+        assert_eq!(capped.len(), (MAX_STATUS_TEXT_BYTES / 3) * 3);
+        assert!(capped.len() <= MAX_STATUS_TEXT_BYTES);
+    }
 }

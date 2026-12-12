@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::sync::OnceLock;
 
-use dorat_core::icons::{UI_ICON_COUNT, WORKSPACE_ICON_COUNT};
+use dorat_core::icons::{STATUS_ICON_FRAME_COUNT, UI_ICON_COUNT, WORKSPACE_ICON_COUNT};
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::{Compression, Crc};
@@ -36,11 +36,28 @@ pub const UI_ICON_GRID_COLS: u32 = 4;
 pub const UI_ICON_ATLAS_BYTE_LEN: usize =
     (UI_ICON_ATLAS_DIM as usize) * (UI_ICON_ATLAS_DIM as usize) * 4;
 
+/// Square status icon atlas side length in texels (`8 x 8` grid of `64 x 64` tiles = `512 x 512`).
+/// Rows `0..4` store the 40 animation frames (`5 states x 8 frames`); rows `5..7` are transparent.
+pub const STATUS_ICON_ATLAS_DIM: u32 = 512;
+
+/// Single status icon tile width/height in texels inside the status atlas.
+pub const STATUS_ICON_TILE_PX: u32 = 64;
+
+/// Number of status icon columns/rows per side in the `8 x 8` status atlas grid.
+pub const STATUS_ICON_GRID_COLS: u32 = 8;
+
+/// Expected byte length of the decompressed `512 x 512` premultiplied BGRA8 status icon atlas.
+pub const STATUS_ICON_ATLAS_BYTE_LEN: usize =
+    (STATUS_ICON_ATLAS_DIM as usize) * (STATUS_ICON_ATLAS_DIM as usize) * 4;
+
 const WORKSPACE_ICON_ATLAS_ZLIB: &[u8] =
     include_bytes!("../../../assets/icons/workspaces/atlas-512.bgra.zlib");
 
 const UI_ICON_ATLAS_ZLIB: &[u8] =
     include_bytes!("../../../assets/icons/ui/ui-atlas-256.bgra.zlib");
+
+const STATUS_ICON_ATLAS_ZLIB: &[u8] =
+    include_bytes!("../../../assets/icons/status/status-atlas-512.bgra.zlib");
 
 /// Embedded 128x128 PNG of the dorat application icon (used for bare-CLI macOS Dock fallback).
 pub const APP_ICON_PNG_128: &[u8] = include_bytes!("../../../assets/icons/app/dorat-128.png");
@@ -53,6 +70,7 @@ pub const APP_ICON_ICO: &[u8] = include_bytes!("../../../assets/icons/app/dorat.
 
 static DECODED_ATLAS: OnceLock<Vec<u8>> = OnceLock::new();
 static DECODED_UI_ATLAS: OnceLock<Vec<u8>> = OnceLock::new();
+static DECODED_STATUS_ATLAS: OnceLock<Vec<u8>> = OnceLock::new();
 
 /// Returns the lazily zlib-decompressed `512 x 512` premultiplied BGRA8 workspace icon atlas.
 ///
@@ -124,6 +142,45 @@ pub fn ui_icon_uv_px(icon_index: u8) -> (f32, f32) {
     let col = idx % UI_ICON_GRID_COLS;
     let row = idx / UI_ICON_GRID_COLS;
     ((col * UI_ICON_TILE_PX) as f32, (row * UI_ICON_TILE_PX) as f32)
+}
+
+/// Returns the lazily zlib-decompressed `512 x 512` premultiplied BGRA8 status icon atlas.
+///
+/// Both macOS Metal (`MTLPixelFormat::BGRA8Unorm`) and Windows Direct3D 11
+/// (`DXGI_FORMAT_B8G8R8A8_UNORM`) upload these exact bytes directly with zero swizzling.
+pub fn status_icon_atlas_bgra() -> &'static [u8] {
+    DECODED_STATUS_ATLAS
+        .get_or_init(|| {
+            let mut decoder = ZlibDecoder::new(STATUS_ICON_ATLAS_ZLIB);
+            let mut out = Vec::with_capacity(STATUS_ICON_ATLAS_BYTE_LEN);
+            decoder
+                .read_to_end(&mut out)
+                .expect("embedded status icon atlas zlib stream must be valid");
+            assert_eq!(
+                out.len(),
+                STATUS_ICON_ATLAS_BYTE_LEN,
+                "embedded status icon atlas must decode to 512x512 BGRA8 ({STATUS_ICON_ATLAS_BYTE_LEN} bytes)"
+            );
+            out
+        })
+        .as_slice()
+}
+
+/// Computes the texel origin `(uv_x, uv_y)` inside the `512 x 512` status atlas for frame index
+/// `0..39`. Any out-of-range index safely falls back to `0` (`working` frame 0).
+#[inline]
+pub fn status_icon_uv_px(frame_index: u8) -> (f32, f32) {
+    let idx = if (frame_index as usize) < STATUS_ICON_FRAME_COUNT {
+        u32::from(frame_index)
+    } else {
+        0
+    };
+    let col = idx % STATUS_ICON_GRID_COLS;
+    let row = idx / STATUS_ICON_GRID_COLS;
+    (
+        (col * STATUS_ICON_TILE_PX) as f32,
+        (row * STATUS_ICON_TILE_PX) as f32,
+    )
 }
 
 /// Returns PNG bytes for the macOS/runtime application icon representing `icon_index`.
@@ -320,6 +377,63 @@ mod tests {
         assert_eq!(ui_icon_uv_px(15), (192.0, 192.0));
         assert_eq!(ui_icon_uv_px(16), (0.0, 0.0));
         assert_eq!(ui_icon_uv_px(255), (0.0, 0.0));
+    }
+
+    #[test]
+    fn embedded_status_icon_atlas_decompresses_to_exact_512x512_bgra() {
+        let bytes = status_icon_atlas_bgra();
+        assert_eq!(bytes.len(), 512 * 512 * 4);
+        assert_eq!(bytes.len(), STATUS_ICON_ATLAS_BYTE_LEN);
+
+        // Rows 0..4 (40 frames) must each have non-zero alpha pixels and unique in-bounds UVs.
+        for idx in 0..STATUS_ICON_FRAME_COUNT {
+            let (ux, uy) = status_icon_uv_px(idx as u8);
+            let col = (idx as u32) % STATUS_ICON_GRID_COLS;
+            let row = (idx as u32) / STATUS_ICON_GRID_COLS;
+            assert_eq!(
+                (ux, uy),
+                (
+                    (col * STATUS_ICON_TILE_PX) as f32,
+                    (row * STATUS_ICON_TILE_PX) as f32
+                )
+            );
+            let ux = ux as usize;
+            let uy = uy as usize;
+            let mut has_alpha = false;
+            for y in uy..(uy + STATUS_ICON_TILE_PX as usize) {
+                for x in ux..(ux + STATUS_ICON_TILE_PX as usize) {
+                    if bytes[(y * STATUS_ICON_ATLAS_DIM as usize + x) * 4 + 3] > 0 {
+                        has_alpha = true;
+                        break;
+                    }
+                }
+                if has_alpha {
+                    break;
+                }
+            }
+            assert!(has_alpha, "status icon frame {idx} must have opaque pixels");
+        }
+
+        // Rows 5..7 (y = 320..512) must be completely transparent.
+        let pad_start_y = 5 * (STATUS_ICON_TILE_PX as usize);
+        for y in pad_start_y..(STATUS_ICON_ATLAS_DIM as usize) {
+            for x in 0..(STATUS_ICON_ATLAS_DIM as usize) {
+                let off = (y * STATUS_ICON_ATLAS_DIM as usize + x) * 4;
+                assert_eq!(
+                    bytes[off + 3],
+                    0,
+                    "status atlas padding row pixel ({x}, {y}) must be transparent"
+                );
+            }
+        }
+
+        // UV boundary and out-of-range fallback assertions.
+        assert_eq!(status_icon_uv_px(0), (0.0, 0.0));
+        assert_eq!(status_icon_uv_px(7), (448.0, 0.0));
+        assert_eq!(status_icon_uv_px(8), (0.0, 64.0));
+        assert_eq!(status_icon_uv_px(39), (448.0, 256.0));
+        assert_eq!(status_icon_uv_px(STATUS_ICON_FRAME_COUNT as u8), (0.0, 0.0));
+        assert_eq!(status_icon_uv_px(255), (0.0, 0.0));
     }
 
     #[test]

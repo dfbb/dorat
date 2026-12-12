@@ -727,6 +727,10 @@ select {
     background: var(--bg);
 }
 
+.tab-pill.has-status-icon {
+    padding-left: 7px;
+}
+
 .tab-rename-input {
     width: 136px;
     max-width: 168px;
@@ -738,6 +742,15 @@ select {
     color: var(--text);
     font-size: 12.5px;
     outline: none;
+}
+
+.tab-status-icon {
+    width: 15px;
+    height: 15px;
+    flex: 0 0 15px;
+    display: inline-block;
+    vertical-align: middle;
+    pointer-events: none;
 }
 
 .tab-attention-dot {

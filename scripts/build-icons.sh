@@ -7,6 +7,7 @@ export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 APP_DIR="${ROOT_DIR}/assets/icons/app"
 WS_DIR="${ROOT_DIR}/assets/icons/workspaces"
 UI_DIR="${ROOT_DIR}/assets/icons/ui"
+STATUS_DIR="${ROOT_DIR}/assets/icons/status"
 WEB_DIR="${ROOT_DIR}/web"
 DIST_DIR="${ROOT_DIR}/dist"
 
@@ -19,7 +20,7 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 
 mkdir -p "${DIST_DIR}"
 
-echo "[1/6] Validating 65 SVGs and building Web SVG sprite..."
+echo "[1/7] Validating 65 SVGs and building Web SVG sprite..."
 python3 - "${APP_DIR}/dorat.svg" "${WS_DIR}" "${WEB_DIR}/icons-sprite.svg" "${WEB_DIR}/favicon.svg" <<'PY'
 import glob
 import os
@@ -117,7 +118,7 @@ with open(sprite_out, "w", encoding="utf-8") as f:
 print(f"Validated app icon + 64 workspace SVGs ({len(all_ids)} unique defs IDs); wrote {sprite_out} ({len(sprite)} bytes)")
 PY
 
-echo "[2/6] Generating Apple dorat.icns (all 10 standard iconset sizes)..."
+echo "[2/7] Generating Apple dorat.icns (all 10 standard iconset sizes)..."
 ICONSET="${TMP_DIR}/dorat.iconset"
 mkdir -p "${ICONSET}"
 for pair in \
@@ -140,7 +141,7 @@ iconutil -c icns "${ICONSET}" -o "${APP_DIR}/dorat.icns"
 cp "${ICONSET}/icon_128x128.png" "${APP_DIR}/dorat-128.png"
 echo "Built ${APP_DIR}/dorat.icns ($(stat -f%z "${APP_DIR}/dorat.icns") bytes)"
 
-echo "[3/6] Generating standard Windows dorat.ico (16, 24, 32, 48, 64, 128, 256)..."
+echo "[3/7] Generating standard Windows dorat.ico (16, 24, 32, 48, 64, 128, 256)..."
 ICO_DIR="${TMP_DIR}/ico"
 mkdir -p "${ICO_DIR}"
 for sz in 16 24 32 48 64 128 256; do
@@ -217,7 +218,7 @@ with open(ico_out, "wb") as f:
 print(f"Built {ico_out} ({os.path.getsize(ico_out)} bytes, sizes={sizes})")
 PY
 
-echo "[4/6] Rasterizing 64 workspace icons -> 512x512 premultiplied BGRA zlib atlas..."
+echo "[4/7] Rasterizing 64 workspace icons -> 512x512 premultiplied BGRA zlib atlas..."
 WS_PNG_DIR="${TMP_DIR}/ws64"
 mkdir -p "${WS_PNG_DIR}"
 for svg in "${WS_DIR}"/[0-6][0-9]-*.svg; do
@@ -308,7 +309,7 @@ sheet.save(preview_out)
 print(f"Wrote QA contact sheet: {preview_out}")
 PY
 
-echo "[5/6] Validating & rasterizing 16 UI icons -> 256x256 premultiplied BGRA zlib atlas + Web sprite..."
+echo "[5/7] Validating & rasterizing 16 UI icons -> 256x256 premultiplied BGRA zlib atlas + Web sprite..."
 UI_PNG_DIR="${TMP_DIR}/ui64"
 mkdir -p "${UI_PNG_DIR}"
 
@@ -465,4 +466,200 @@ sheet.save(preview_out)
 print(f"Wrote UI icon QA contact sheet: {preview_out}")
 PY
 
-echo "[6/6] Done! All icon artifacts generated and verified."
+echo "[6/7] Validating & rasterizing 40 animated status icons -> 512x512 premultiplied BGRA zlib atlas + Web sprite..."
+STATUS_PNG_DIR="${TMP_DIR}/status64"
+mkdir -p "${STATUS_PNG_DIR}"
+
+python3 - "${STATUS_DIR}" "${WEB_DIR}/status-icons-sprite.svg" <<'PY'
+import glob
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+status_dir, sprite_out = sys.argv[1:3]
+STATUS_STATES = ["working", "done", "error", "blocked", "idle"]
+FRAMES_PER_STATE = 8
+FORBIDDEN = ("text", "tspan", "filter", "feDropShadow", "image", "script")
+
+def strip_ns(tag):
+    return tag.split("}", 1)[-1] if "}" in tag else tag
+
+ET.register_namespace("", "http://www.w3.org/2000/svg")
+
+existing_svgs = sorted(os.path.basename(p) for p in glob.glob(os.path.join(status_dir, "*.svg")))
+expected_svgs = [
+    f"{row * FRAMES_PER_STATE + frame:02d}-{state}-f{frame}.svg"
+    for row, state in enumerate(STATUS_STATES)
+    for frame in range(FRAMES_PER_STATE)
+]
+assert existing_svgs == expected_svgs, (
+    f"Status SVG set mismatch in {status_dir}: "
+    f"missing={sorted(set(expected_svgs) - set(existing_svgs))}, "
+    f"extra={sorted(set(existing_svgs) - set(expected_svgs))}"
+)
+
+all_ids = set()
+defs_parts = []
+symbol_parts = []
+url_ref_re = re.compile(r"url\(#([^)]+)\)")
+
+for row, state in enumerate(STATUS_STATES):
+    for frame in range(FRAMES_PER_STATE):
+        idx = row * FRAMES_PER_STATE + frame
+        fname = f"{idx:02d}-{state}-f{frame}.svg"
+        path = os.path.join(status_dir, fname)
+        assert os.path.isfile(path), f"Missing status SVG: {path}"
+        with open(path, "r", encoding="utf-8") as f:
+            raw = f.read()
+        root = ET.fromstring(raw)
+        assert strip_ns(root.tag) == "svg", f"{path}: root is not svg"
+        vb = root.attrib.get("viewBox")
+        assert vb == "0 0 32 32", f"{path}: viewBox={vb!r} != '0 0 32 32'"
+        id_prefix = f"s{idx:02d}_"
+        file_ids = set()
+        used_refs = set()
+        for elem in root.iter():
+            t = strip_ns(elem.tag)
+            assert t not in FORBIDDEN, f"{path}: forbidden tag <{t}>"
+            for k, v in elem.attrib.items():
+                assert "http://" not in v and ("https://" not in v or k.endswith("xmlns")), (
+                    f"{path}: external URL in {k}={v!r}"
+                )
+                if k == "id":
+                    assert v.startswith(id_prefix), f"{path}: id {v!r} does not start with {id_prefix!r}"
+                    assert v not in all_ids, f"Duplicate SVG id {v!r} in {path}"
+                    all_ids.add(v)
+                    file_ids.add(v)
+                for m in url_ref_re.finditer(v):
+                    used_refs.add(m.group(1))
+        assert used_refs.issubset(file_ids), (
+            f"{path}: unresolved url(#...) refs {sorted(used_refs - file_ids)}"
+        )
+
+        body_elems = []
+        for child in list(root):
+            tag = strip_ns(child.tag)
+            if tag == "defs":
+                for d in list(child):
+                    s = ET.tostring(d, encoding="unicode")
+                    s = re.sub(r'\s+xmlns="http://www\.w3\.org/2000/svg"', "", s)
+                    defs_parts.append(s)
+            else:
+                s = ET.tostring(child, encoding="unicode")
+                s = re.sub(r'\s+xmlns="http://www\.w3\.org/2000/svg"', "", s)
+                body_elems.append(s)
+        symbol_parts.append(
+            f'  <symbol id="status-icon-{state}-{frame}" viewBox="0 0 32 32">\n    '
+            + "\n    ".join(body_elems)
+            + "\n  </symbol>"
+        )
+
+sprite = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true">\n'
+    "  <defs>\n    "
+    + "\n    ".join(defs_parts)
+    + "\n  </defs>\n"
+    + "\n".join(symbol_parts)
+    + "\n</svg>\n"
+)
+with open(sprite_out, "w", encoding="utf-8") as f:
+    f.write(sprite)
+print(f"Validated 40 status SVGs ({len(all_ids)} unique defs IDs); wrote {sprite_out} ({len(sprite)} bytes)")
+PY
+
+for svg in "${STATUS_DIR}"/[0-3][0-9]-*.svg; do
+  base="$(basename "${svg}" .svg)"
+  rsvg-convert -w 64 -h 64 "${svg}" -o "${STATUS_PNG_DIR}/${base}.png"
+done
+
+python3 - "${STATUS_PNG_DIR}" "${STATUS_DIR}/status-atlas-512.bgra.zlib" "${DIST_DIR}/status-icons-preview.png" <<'PY'
+import os
+import sys
+import zlib
+from PIL import Image
+
+status_png_dir, atlas_out, preview_out = sys.argv[1:4]
+STATUS_STATES = ["working", "done", "error", "blocked", "idle"]
+FRAMES_PER_STATE = 8
+
+expected_pngs = [
+    os.path.join(status_png_dir, f"{row * FRAMES_PER_STATE + frame:02d}-{state}-f{frame}.png")
+    for row, state in enumerate(STATUS_STATES)
+    for frame in range(FRAMES_PER_STATE)
+]
+assert len(expected_pngs) == 40
+for p in expected_pngs:
+    assert os.path.isfile(p), f"Missing rasterized status icon: {p}"
+
+ATLAS_DIM = 512
+TILE = 64
+GRID = 8
+bgra = bytearray(ATLAS_DIM * ATLAS_DIM * 4)
+
+tiles = []
+for idx, path in enumerate(expected_pngs):
+    im = Image.open(path).convert("RGBA")
+    assert im.size == (TILE, TILE), f"{path}: size {im.size}"
+    tiles.append(im)
+    gx = (idx % GRID) * TILE
+    gy = (idx // GRID) * TILE
+    px = im.load()
+    for y in range(TILE):
+        row_off = ((gy + y) * ATLAS_DIM + gx) * 4
+        for x in range(TILE):
+            r, g, b, a = px[x, y]
+            if a == 0:
+                pr = pg = pb = 0
+            elif a == 255:
+                pr, pg, pb = r, g, b
+            else:
+                pr = (r * a + 127) // 255
+                pg = (g * a + 127) // 255
+                pb = (b * a + 127) // 255
+            o = row_off + x * 4
+            bgra[o] = pb
+            bgra[o + 1] = pg
+            bgra[o + 2] = pr
+            bgra[o + 3] = a
+
+# Verify rows 5..7 remain strictly zeroed transparent
+assert all(b == 0 for b in bgra[5 * TILE * ATLAS_DIM * 4:]), "Rows 5..7 of status atlas must be zeroed transparent"
+
+compressed = zlib.compress(bytes(bgra), level=9)
+with open(atlas_out, "wb") as f:
+    f.write(compressed)
+print(f"Built {atlas_out} ({len(compressed)} bytes compressed from {len(bgra)} raw BGRA)")
+
+# Build dark (#1e1e2e) & light (#eff1f5) QA contact sheet showing all 5 rows x 8 frames at 32px & 16px
+sheet_w = 1120
+sheet_h = 424
+half_w = sheet_w // 2
+sheet = Image.new("RGBA", (sheet_w, sheet_h), (30, 30, 46, 255))
+light = Image.new("RGBA", (half_w, sheet_h), (239, 241, 245, 255))
+sheet.paste(light, (half_w, 0))
+
+# Subtle horizontal dividers between the 5 state rows for easy visual scanning
+dark_sep = Image.new("RGBA", (half_w - 32, 1), (49, 50, 68, 255))
+light_sep = Image.new("RGBA", (half_w - 32, 1), (204, 208, 218, 255))
+for row in range(1, len(STATUS_STATES)):
+    sep_y = 20 + row * 80 - 14
+    sheet.paste(dark_sep, (16, sep_y))
+    sheet.paste(light_sep, (half_w + 16, sep_y))
+
+for panel_x in (18, half_w + 18):
+    for idx, im in enumerate(tiles):
+        col = idx % FRAMES_PER_STATE
+        row = idx // FRAMES_PER_STATE
+        im32 = im.resize((32, 32), Image.Resampling.LANCZOS)
+        im16 = im.resize((16, 16), Image.Resampling.LANCZOS)
+        tx = panel_x + col * 66
+        ty = 24 + row * 80
+        sheet.alpha_composite(im32, (tx, ty))
+        sheet.alpha_composite(im16, (tx + 36, ty + 8))
+
+sheet.save(preview_out)
+print(f"Wrote status icon QA contact sheet: {preview_out}")
+PY
+
+echo "[7/7] Done! All icon artifacts generated and verified."

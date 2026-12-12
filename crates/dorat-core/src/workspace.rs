@@ -32,6 +32,18 @@ pub enum TabExitState {
     ExitedAbnormal { code: i32, signal: Option<String> },
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabAgentStatus {
+    #[default]
+    None,
+    Idle,
+    Working,
+    Done,
+    Blocked,
+    Error,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabMeta {
     pub id: TabId,
@@ -41,6 +53,8 @@ pub struct TabMeta {
     pub cwd: Option<String>,
     pub exit_state: TabExitState,
     pub attention: bool,
+    #[serde(default)]
+    pub agent_status: TabAgentStatus,
     #[serde(default = "default_tab_cols")]
     pub cols: u16,
     #[serde(default = "default_tab_rows")]
@@ -460,6 +474,7 @@ impl WorkspaceStore {
             cwd: None,
             exit_state: TabExitState::Running,
             attention: false,
+            agent_status: TabAgentStatus::None,
             cols: MIN_COLS,
             rows: MIN_ROWS,
         };
@@ -564,6 +579,7 @@ impl WorkspaceStore {
             cwd,
             exit_state: TabExitState::Running,
             attention: false,
+            agent_status: TabAgentStatus::None,
             cols: MIN_COLS,
             rows: MIN_ROWS,
         };
@@ -650,6 +666,7 @@ impl WorkspaceStore {
             .ok_or_else(|| StoreError::TabNotFound(tab_id.to_string()))?;
         tab.exit_state = TabExitState::Running;
         tab.attention = false;
+        tab.agent_status = TabAgentStatus::None;
         Ok(())
     }
 
@@ -703,6 +720,23 @@ impl WorkspaceStore {
             .ok_or_else(|| StoreError::TabNotFound(tab_id.to_string()))?;
         tab.attention = attention;
         Ok(())
+    }
+
+    /// Updates a tab's transient [`TabAgentStatus`]. Returns `Ok(true)` iff the status changed.
+    pub fn set_tab_agent_status(
+        &mut self,
+        tab_id: &str,
+        status: TabAgentStatus,
+    ) -> Result<bool, StoreError> {
+        let tab = self
+            .tabs
+            .get_mut(tab_id)
+            .ok_or_else(|| StoreError::TabNotFound(tab_id.to_string()))?;
+        if tab.agent_status == status {
+            return Ok(false);
+        }
+        tab.agent_status = status;
+        Ok(true)
     }
 
     pub fn set_tab_size(&mut self, tab_id: &str, cols: u16, rows: u16) -> Result<(), StoreError> {
@@ -938,6 +972,7 @@ impl WorkspaceStore {
                     cwd: pt.cwd,
                     exit_state: TabExitState::Running,
                     attention: false,
+                    agent_status: TabAgentStatus::None,
                     cols,
                     rows,
                 };

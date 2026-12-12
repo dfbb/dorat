@@ -21,7 +21,7 @@ use dorat_core::protocol::{
 };
 use dorat_core::security::normalize_remote_host;
 use dorat_core::theme::{SelectionColor, derive_chrome_palette, resolve_theme_spec};
-use dorat_core::workspace::{TabExitState, TabMeta, Workspace};
+use dorat_core::workspace::{TabAgentStatus, TabExitState, TabMeta, Workspace};
 use dorat_vt::{
     KeyAction, KeyInput, Mods, MouseAction, MouseButton, MouseInput, Terminal, TerminalConfig,
     ThemeColors, default_palette_256, vt_build_id,
@@ -36,6 +36,7 @@ fn make_tab(id: &str, ws_id: &str, title: &str) -> TabMeta {
         cwd: None,
         exit_state: TabExitState::Running,
         attention: false,
+        agent_status: TabAgentStatus::None,
         cols: 80,
         rows: 25,
     }

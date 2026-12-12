@@ -4,7 +4,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::workspace::{TabId, TabMeta, Workspace, WorkspaceId};
+use crate::workspace::{TabAgentStatus, TabId, TabMeta, Workspace, WorkspaceId};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
@@ -681,6 +681,10 @@ pub enum ServerControl {
     TabAttention {
         tab_id: TabId,
         attention: bool,
+    },
+    TabStatus {
+        tab_id: TabId,
+        status: TabAgentStatus,
     },
     DesktopNotification {
         tab_id: TabId,

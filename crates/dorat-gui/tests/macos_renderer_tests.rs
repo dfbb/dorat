@@ -11,9 +11,9 @@ use dorat_client::{
 };
 use dorat_core::Rgb;
 use dorat_core::grid::ViewportTransform;
-use dorat_core::icons::{UiIconId, workspace_icon_index};
+use dorat_core::icons::{UiIconId, status_icon_frame_index, workspace_icon_index};
 use dorat_core::theme::{derive_chrome_palette, resolve_theme_spec};
-use dorat_core::workspace::{TabExitState, TabMeta, Workspace};
+use dorat_core::workspace::{TabAgentStatus, TabExitState, TabMeta, Workspace};
 use dorat_gui::macos::font::{CoreTextFontAtlas, INITIAL_ATLAS_SIZE, enumerate_monospace_fonts};
 use dorat_gui::macos::metal::{MAX_SURFACE_SLOTS, MetalRenderer};
 use dorat_gui::macos::window::{
@@ -151,6 +151,7 @@ fn test_coretext_atlas_and_metal_iosurface_offscreen_render() {
             custom_title: None,
             cwd: None,
             attention: false,
+            agent_status: TabAgentStatus::None,
             exit_state: TabExitState::Running,
             cols: 80,
             rows: 25,
@@ -861,6 +862,132 @@ fn test_metal_renders_ui_icons_from_atlas() {
     assert!(
         diff_pixels > 150,
         "UiIconId::Settings and UiIconId::Trash must produce distinct rendered pixels (diff={diff_pixels})"
+    );
+}
+
+/// Verifies the embedded 512x512 40-frame status icon atlas (`IconAtlasKind::Status`) uploads
+/// cleanly to Metal without shader changes, batches cleanly alongside `IconAtlasKind::Ui`, and
+/// renders distinct non-background pixels for `Working` and `Done` frames.
+#[test]
+fn test_metal_renders_status_icons_from_atlas() {
+    let scale = 2.0_f32;
+    let mut renderer =
+        MetalRenderer::new("Menlo", 14.0, scale).expect("MetalRenderer::new should succeed headless");
+
+    let win_w = 240.0_f32;
+    let win_h = 80.0_f32;
+    let chrome = ChromeLayout::compute(
+        PlatformChrome::MacOs,
+        win_w,
+        win_h,
+        &ChromeViewState::default(),
+    );
+
+    let working_f0 = status_icon_frame_index(TabAgentStatus::Working, 0).unwrap();
+    let done_f3 = status_icon_frame_index(TabAgentStatus::Done, 3).unwrap();
+
+    let scene = SceneFrame {
+        win_w,
+        win_h,
+        clear_color: [0.0, 0.0, 0.0, 1.0],
+        bg_quads: Vec::new(),
+        glyphs: Vec::new(),
+        overlay_quads: Vec::new(),
+        overlay_glyphs: Vec::new(),
+        overlay_icons: vec![
+            IconInstance {
+                x: 20.0,
+                y: 20.0,
+                w: 32.0,
+                h: 32.0,
+                icon_index: working_f0,
+                alpha: 1.0,
+                atlas: IconAtlasKind::Status,
+            },
+            IconInstance {
+                x: 180.0,
+                y: 20.0,
+                w: 32.0,
+                h: 32.0,
+                icon_index: UiIconId::Close.index(),
+                alpha: 1.0,
+                atlas: IconAtlasKind::Ui,
+            },
+        ],
+        overlay_layers: vec![OverlayLayer {
+            clip_rect: None,
+            quads: Vec::new(),
+            glyphs: Vec::new(),
+            icons: vec![IconInstance {
+                x: 100.0,
+                y: 20.0,
+                w: 32.0,
+                h: 32.0,
+                icon_index: done_f3,
+                alpha: 1.0,
+                atlas: IconAtlasKind::Status,
+            }],
+        }],
+        ime_cursor_rect: None,
+        terminal_viewport_transform: ViewportTransform::unscaled(80, 25, 8.0, 16.0),
+        chrome,
+    };
+
+    let frame = renderer
+        .render_offscreen(&scene)
+        .expect("render_offscreen with status icons should succeed")
+        .expect("IOSurface slot should be available");
+    assert!(
+        frame.wait_completed(Duration::from_secs(5)),
+        "GPU completion semaphore must signal for status icon atlas render"
+    );
+    assert!(
+        !renderer.take_gpu_error_repaint(),
+        "Metal command buffer must complete cleanly for status icon atlas render"
+    );
+
+    let (_w_px, _h_px, bpr, pixels) = frame
+        .read_pixels_bgra()
+        .expect("IOSurface readback should succeed");
+
+    let patch_dim = (32.0 * scale) as u32;
+    let working_x0 = (20.0 * scale) as u32;
+    let done_x0 = (100.0 * scale) as u32;
+    let icon_y0 = (20.0 * scale) as u32;
+
+    let mut non_bg_working = 0usize;
+    let mut non_bg_done = 0usize;
+    let mut diff_pixels = 0usize;
+    for dy in 0..patch_dim {
+        for dx in 0..patch_dim {
+            let pw = pixel_bgra(&pixels, bpr, working_x0 + dx, icon_y0 + dy);
+            let pd = pixel_bgra(&pixels, bpr, done_x0 + dx, icon_y0 + dy);
+            if pw[0] > 10 || pw[1] > 10 || pw[2] > 10 {
+                non_bg_working += 1;
+            }
+            if pd[0] > 10 || pd[1] > 10 || pd[2] > 10 {
+                non_bg_done += 1;
+            }
+            if pw[0].abs_diff(pd[0]) > 8
+                || pw[1].abs_diff(pd[1]) > 8
+                || pw[2].abs_diff(pd[2]) > 8
+            {
+                diff_pixels += 1;
+            }
+        }
+    }
+
+    assert!(
+        non_bg_working > 150,
+        "Working status icon should render non-background pixels, found only {non_bg_working}"
+    );
+    assert!(
+        non_bg_done > 150,
+        "Done status icon should render non-background pixels, found only {non_bg_done}"
+    );
+    assert!(
+        diff_pixels > 150,
+        "Working and Done status icons must produce distinct rendered pixels (diff={diff_pixels})"
     );
 }
 

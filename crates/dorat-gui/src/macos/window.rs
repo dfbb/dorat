@@ -80,6 +80,7 @@ struct WindowEntry {
     needs_surface_repaint: bool,
     is_visible: bool,
     sync_hold_timer_scheduled: bool,
+    status_anim_timer_scheduled: bool,
     deferred_retry_scheduled: Arc<AtomicBool>,
     last_has_exit_banner: bool,
     config: Config,
@@ -901,6 +902,7 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
         needs_surface_repaint: true,
         is_visible: true,
         sync_hold_timer_scheduled: false,
+        status_anim_timer_scheduled: false,
         deferred_retry_scheduled: Arc::new(AtomicBool::new(false)),
         last_has_exit_banner: false,
         config: local_config,
@@ -1003,6 +1005,45 @@ fn schedule_sync_hold_wake(entry: &mut WindowEntry, deadline: Instant) {
         .is_err()
     {
         entry.sync_hold_timer_scheduled = false;
+    }
+}
+
+/// Schedules a single coalesced one-shot main-queue wakeup for animated tab status icons.
+/// Zero timers run when the window is hidden/occluded or no visible tab is animating.
+fn schedule_status_anim_wake(entry: &mut WindowEntry, delay_ms: u64) {
+    if entry.status_anim_timer_scheduled || !entry.is_visible {
+        return;
+    }
+    entry.status_anim_timer_scheduled = true;
+    let window_id = entry.id;
+    let wake_pending = Arc::clone(&entry.wake_pending);
+    let clamped_ms = delay_ms.clamp(1, 250) as i64;
+    let when = DispatchTime::NOW.time(clamped_ms * 1_000_000);
+    if DispatchQueue::main()
+        .after(when, move || {
+            let should_wake = with_app_state(|state| {
+                let Some(e) = state.windows.get_mut(&window_id) else {
+                    return false;
+                };
+                e.status_anim_timer_scheduled = false;
+                e.is_visible && e.runtime.active_animation_interval_ms().is_some()
+            })
+            .unwrap_or(false);
+            if should_wake && !wake_pending.swap(true, Ordering::SeqCst) {
+                process_window_wake(window_id);
+            }
+        })
+        .is_err()
+    {
+        entry.status_anim_timer_scheduled = false;
+    }
+}
+
+fn reconcile_status_anim_wake(entry: &mut WindowEntry, now: Instant) {
+    if entry.is_visible
+        && let Some(delay_ms) = entry.runtime.next_animation_delay_ms_at(now)
+    {
+        schedule_status_anim_wake(entry, delay_ms);
     }
 }
 
@@ -1531,7 +1572,8 @@ fn render_window(window_id: u64, force: bool) {
             Some(entry.preedit.as_str())
         };
 
-        let key = entry.runtime.make_render_key(
+        let now = Instant::now();
+        let key = entry.runtime.make_render_key_at(
             PlatformChrome::MacOs,
             win_w,
             win_h,
@@ -1539,6 +1581,7 @@ fn render_window(window_id: u64, force: bool) {
             cell_w_pt,
             cell_h_pt,
             preedit,
+            now,
         );
 
         let pending = entry.needs_surface_repaint
@@ -1548,11 +1591,12 @@ fn render_window(window_id: u64, force: bool) {
                 &key,
             );
         if !pending {
+            reconcile_status_anim_wake(entry, now);
             return None;
         }
 
         let force_prepare = entry.needs_surface_repaint;
-        let prepared = match entry.runtime.prepare_scene(
+        let prepared = match entry.runtime.prepare_scene_at(
             PlatformChrome::MacOs,
             win_w,
             win_h,
@@ -1563,16 +1607,19 @@ fn render_window(window_id: u64, force: bool) {
             entry.submitted_gen,
             entry.submitted_key.as_ref(),
             force_prepare,
+            now,
         ) {
             Some(p) => p,
             None => {
-                if let Some(deadline) = entry.runtime.sync_hold_deadline() {
+                if let Some(deadline) = entry.runtime.sync_hold_deadline_at(now) {
                     schedule_sync_hold_wake(entry, deadline);
+                    reconcile_status_anim_wake(entry, now);
                     return None;
                 }
                 // Handle the microsecond boundary where a DEC 2026 hold expired right between
-                // `prepare_scene` and `sync_hold_deadline`.
-                entry.runtime.prepare_scene(
+                // `prepare_scene_at` and `sync_hold_deadline_at`.
+                let retry_now = Instant::now();
+                match entry.runtime.prepare_scene_at(
                     PlatformChrome::MacOs,
                     win_w,
                     win_h,
@@ -1583,7 +1630,14 @@ fn render_window(window_id: u64, force: bool) {
                     entry.submitted_gen,
                     entry.submitted_key.as_ref(),
                     force_prepare,
-                )?
+                    retry_now,
+                ) {
+                    Some(p) => p,
+                    None => {
+                        reconcile_status_anim_wake(entry, retry_now);
+                        return None;
+                    }
+                }
             }
         };
 
@@ -1638,6 +1692,7 @@ fn render_window(window_id: u64, force: bool) {
                 }
             }
         }
+        reconcile_status_anim_wake(entry, Instant::now());
         banner_min_update
     })
     .flatten();

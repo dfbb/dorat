@@ -38,7 +38,9 @@ pub use modals::{
     compute_context_menu_layout, compute_modal_layout,
 };
 pub use render_scene::{
-    GlyphRequest, IconAtlasKind, IconInstance, OverlayLayer, QuadInstance, SceneFrame, build_scene,
+    GlyphRequest, IconAtlasKind, IconInstance, OverlayLayer, QuadInstance,
+    STATUS_ANIM_FAST_STEP_MS, STATUS_ANIM_IDLE_STEP_MS, SceneFrame, build_scene,
+    build_scene_with_status_anim, status_anim_frame_at_elapsed, status_anim_step_ms,
 };
 pub use runtime::{ClientAction, ClientError, ClientRuntime, PreparedScene, RenderKey};
 pub use session_view::{

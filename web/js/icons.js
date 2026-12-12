@@ -6,11 +6,16 @@
 export const DEFAULT_WORKSPACE_ICON_ID = "terminal";
 export const WORKSPACE_ICON_COUNT = 64;
 export const UI_ICON_COUNT = 16;
+export const STATUS_STATES = Object.freeze(["working", "done", "error", "blocked", "idle"]);
+export const STATUS_FRAMES_PER_STATE = 8;
+export const STATUS_ICON_FRAME_COUNT = STATUS_STATES.length * STATUS_FRAMES_PER_STATE;
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const XLINK_NS = "http://www.w3.org/1999/xlink";
 const SPRITE_CONTAINER_ID = "dorat-icon-sprite-container";
 const UI_SPRITE_CONTAINER_ID = "dorat-ui-icon-sprite-container";
+const STATUS_SPRITE_CONTAINER_ID = "dorat-status-icon-sprite-container";
+const STATUS_STATE_SET = new Set(STATUS_STATES);
 
 export const WORKSPACE_ICONS = Object.freeze([
     // Row 0 — Coding
@@ -204,8 +209,51 @@ export function pickRandomWorkspaceIconId(usedIds = []) {
     return pool[idx].id;
 }
 
+/**
+ * Normalize a raw `TabAgentStatus` wire string to one of the 5 animated states
+ * (`working`, `done`, `error`, `blocked`, `idle`), or `"none"` otherwise.
+ */
+export function normalizeTabAgentStatus(raw) {
+    if (typeof raw === "string") {
+        const normalized = raw.trim().toLowerCase();
+        if (STATUS_STATE_SET.has(normalized)) {
+            return normalized;
+        }
+    }
+    return "none";
+}
+
+/**
+ * Return the SVG `<symbol>` ID (`status-icon-${status}-${frame % 8}`) for an active
+ * tab agent status, or `null` when status is `"none"` or invalid.
+ */
+export function statusSymbolId(status, frame = 0) {
+    const normalized = normalizeTabAgentStatus(status);
+    if (normalized === "none") {
+        return null;
+    }
+    const rawFrame = Number.isFinite(Number(frame)) ? Math.trunc(Number(frame)) : 0;
+    const frameIndex =
+        ((rawFrame % STATUS_FRAMES_PER_STATE) + STATUS_FRAMES_PER_STATE) %
+        STATUS_FRAMES_PER_STATE;
+    return `status-icon-${normalized}-${frameIndex}`;
+}
+
+/**
+ * Return the per-frame animation step in milliseconds (`250` for `"idle"`,
+ * `125` for `"working" | "done" | "error" | "blocked"`, or `null` for `"none"`).
+ */
+export function statusStepMs(status) {
+    const normalized = normalizeTabAgentStatus(status);
+    if (normalized === "none") {
+        return null;
+    }
+    return normalized === "idle" ? 250 : 125;
+}
+
 let spriteLoadPromise = null;
 let uiSpriteLoadPromise = null;
+let statusSpriteLoadPromise = null;
 
 function loadSvgSpriteIntoDocument({
     containerId,
@@ -329,6 +377,38 @@ export function ensureUiIconSpriteLoaded({
 }
 
 /**
+ * Fetch `./status-icons-sprite.svg` once and inject it into a zero-sized (NOT `display: none`)
+ * hidden DOM container (`#dorat-status-icon-sprite-container`) so `<svg class="tab-status-icon">`
+ * resolves all `<linearGradient>` / `<radialGradient>` URLs reliably across browsers.
+ * Accepts either an options object (`{ spriteUrl, doc, fetchImpl }`) or a `Document` directly.
+ */
+export function ensureStatusIconSpriteLoaded(optionsOrDoc = {}) {
+    const isDocArg =
+        Boolean(optionsOrDoc) &&
+        typeof optionsOrDoc === "object" &&
+        ("body" in optionsOrDoc || typeof optionsOrDoc.getElementById === "function") &&
+        !("doc" in optionsOrDoc) &&
+        !("spriteUrl" in optionsOrDoc) &&
+        !("fetchImpl" in optionsOrDoc);
+    const {
+        spriteUrl = "./status-icons-sprite.svg",
+        doc = globalThis.document,
+        fetchImpl = globalThis.fetch,
+    } = isDocArg ? { doc: optionsOrDoc } : (optionsOrDoc ?? {});
+
+    return loadSvgSpriteIntoDocument({
+        containerId: STATUS_SPRITE_CONTAINER_ID,
+        spriteUrl,
+        doc,
+        fetchImpl,
+        getCachedPromise: () => statusSpriteLoadPromise,
+        setCachedPromise: (p) => {
+            statusSpriteLoadPromise = p;
+        },
+    });
+}
+
+/**
  * Create an inline `<svg class="ws-icon"><use href="#ws-icon-${id}"></use></svg>` DOM node
  * sized to `sizePx × sizePx`.
  */
@@ -388,4 +468,85 @@ export function createUiIconSvg(iconId, sizePx = 16, doc = globalThis.document) 
 
     svg.appendChild(use);
     return svg;
+}
+
+/**
+ * Create an inline `<svg class="tab-status-icon" viewBox="0 0 32 32" aria-hidden="true">`
+ * DOM node referencing `#status-icon-${status}-${frame % 8}`, or `null` when status is `"none"`.
+ */
+export function createStatusIconSvg(doc, status, frame = 0) {
+    let resolvedDoc = doc;
+    let resolvedStatus = status;
+    let resolvedFrame = frame;
+    if (typeof doc === "string") {
+        resolvedStatus = doc;
+        resolvedFrame = status ?? 0;
+        resolvedDoc = frame && typeof frame === "object" ? frame : globalThis.document;
+    } else if (resolvedDoc == null) {
+        resolvedDoc = globalThis.document;
+    }
+
+    if (!resolvedDoc || typeof resolvedDoc.createElementNS !== "function") {
+        throw new TypeError("createStatusIconSvg requires a DOM Document with createElementNS");
+    }
+
+    const normalized = normalizeTabAgentStatus(resolvedStatus);
+    const symbolId = statusSymbolId(normalized, resolvedFrame);
+    if (!symbolId) {
+        return null;
+    }
+
+    const svg = resolvedDoc.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", "tab-status-icon");
+    svg.setAttribute("width", "15");
+    svg.setAttribute("height", "15");
+    svg.setAttribute("viewBox", "0 0 32 32");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("focusable", "false");
+    svg.setAttribute("data-status-state", normalized);
+
+    const use = resolvedDoc.createElementNS(SVG_NS, "use");
+    const ref = `#${symbolId}`;
+    use.setAttribute("href", ref);
+    if (typeof use.setAttributeNS === "function") {
+        use.setAttributeNS(XLINK_NS, "xlink:href", ref);
+    }
+
+    svg.appendChild(use);
+    return svg;
+}
+
+/**
+ * Update an existing `.tab-status-icon` `<svg>` node's `<use>` `href` and `xlink:href`
+ * in-place without rebuilding any DOM nodes. Returns `true` iff the attribute changed.
+ */
+export function updateStatusIconSvgFrame(svgEl, status, frame = 0) {
+    if (!svgEl) {
+        return false;
+    }
+    const symbolId = statusSymbolId(status, frame);
+    if (!symbolId) {
+        return false;
+    }
+    const useEl =
+        (typeof svgEl.querySelector === "function" ? svgEl.querySelector("use") : null) ??
+        svgEl.firstElementChild ??
+        svgEl.children?.[0] ??
+        null;
+    if (!useEl) {
+        return false;
+    }
+    const nextRef = `#${symbolId}`;
+    const prevRef =
+        typeof useEl.getAttribute === "function"
+            ? useEl.getAttribute("href")
+            : useEl.attrs?.get?.("href");
+    if (prevRef === nextRef) {
+        return false;
+    }
+    useEl.setAttribute("href", nextRef);
+    if (typeof useEl.setAttributeNS === "function") {
+        useEl.setAttributeNS(XLINK_NS, "xlink:href", nextRef);
+    }
+    return true;
 }

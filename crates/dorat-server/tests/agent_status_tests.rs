@@ -1,0 +1,911 @@
+use std::time::{Duration, Instant};
+
+use dorat_core::workspace::TabAgentStatus;
+use dorat_pty::ForegroundProcessInfo;
+use dorat_server::agent_status::manifest::{
+    ManifestInput, ManifestState, bundled_manifest, detect, region_of,
+};
+use dorat_server::agent_status::osc7501::{MAX_PROGRAM_STATUS_RECORDS, ProgramStatusStore};
+use dorat_server::agent_status::{
+    AgentApp, EvalContext, TabAgentStatusTracker, TrackerTimerHint, is_real_user_pty_input,
+};
+use dorat_vt::{
+    ProgramStatusKind, ProgramStatusReport, ProgramStatusState, ProgressReportState,
+    SemanticPromptEvent, SemanticPromptKind, SemanticPromptPromptKind,
+};
+
+fn fg_proc(name: &str, script_hint: Option<&str>, is_shell: bool) -> ForegroundProcessInfo {
+    ForegroundProcessInfo {
+        name: name.to_string(),
+        script_hint: script_hint.map(str::to_string),
+        is_shell,
+    }
+}
+
+fn osc_report(id: &str, state: ProgramStatusState) -> ProgramStatusReport {
+    ProgramStatusReport {
+        state,
+        kind: ProgramStatusKind::None,
+        progress: None,
+        id: id.to_string(),
+        app: "codex".to_string(),
+        title: String::new(),
+        message: String::new(),
+    }
+}
+
+fn sem_prompt(kind: SemanticPromptKind, exit_code: Option<i32>) -> SemanticPromptEvent {
+    SemanticPromptEvent {
+        kind,
+        prompt_kind: SemanticPromptPromptKind::Primary,
+        exit_code,
+    }
+}
+
+fn with_ctx<R>(
+    now: Instant,
+    is_focused: bool,
+    fg: Option<ForegroundProcessInfo>,
+    screen: &str,
+    f: impl FnOnce(&EvalContext<'_>) -> R,
+) -> R {
+    let probe = |_: &dyn Fn(&str) -> bool| fg.clone();
+    let read = || Some(screen.to_string());
+    let ctx = EvalContext {
+        now,
+        is_focused,
+        probe_foreground: &probe,
+        read_screen: &read,
+    };
+    f(&ctx)
+}
+
+#[test]
+fn test_all_three_bundled_manifests_compile_with_regex_lite() {
+    for app in [AgentApp::Codex, AgentApp::ClaudeCode, AgentApp::Antigravity] {
+        let manifest = bundled_manifest(app)
+            .unwrap_or_else(|e| panic!("bundled manifest for {app:?} failed to compile: {e}"));
+        assert!(
+            !manifest.rules.is_empty(),
+            "manifest for {app:?} must contain rules"
+        );
+    }
+
+    // Verify antigravity.toml's `\u2801-\u28FF` braille spinner regex matches cleanly.
+    let res = detect(
+        AgentApp::Antigravity,
+        ManifestInput {
+            screen: "⠋ Planning edits\n",
+            osc_title: "",
+            osc_progress: "",
+        },
+    )
+    .expect("antigravity detect");
+    assert_eq!(res.state, ManifestState::Working);
+    assert_eq!(res.matched_rule.as_deref(), Some("spinner_working"));
+    assert!(res.visible_working);
+
+    // Spot-check region slicing on prompt boxes and horizontal rules.
+    let sample = "above line\n──────\n❯ hello\n──────\nfooter line\n";
+    let input = ManifestInput {
+        screen: sample,
+        osc_title: "",
+        osc_progress: "",
+    };
+    assert_eq!(
+        region_of(input, "prompt_box_body").as_deref(),
+        Some("❯ hello\n")
+    );
+    assert_eq!(
+        region_of(input, "last_non_empty_above_prompt_box").as_deref(),
+        Some("above line")
+    );
+    assert_eq!(
+        region_of(input, "after_last_horizontal_rule").as_deref(),
+        Some("footer line\n")
+    );
+}
+
+#[test]
+fn test_silence_during_work_never_flips_to_done_even_with_stale_shell_title() {
+    // Review Focus #1: stale non-empty pre-agent shell title "~/repo" must NEVER trigger
+    // codex.toml's `osc_title_idle` (`regex = ['\S']`) when Codex is silent mid-turn.
+    let mut tracker = TabAgentStatusTracker::new();
+    let t0 = Instant::now();
+    let shell_fg = Some(fg_proc("zsh", None, true));
+    let codex_fg = Some(fg_proc("codex", None, false));
+
+    // Pre-agent shell sets title "~/repo".
+    with_ctx(t0, false, shell_fg, "$ ", |ctx| {
+        assert_eq!(
+            tracker.on_title_changed("~/repo", ctx),
+            TabAgentStatus::None
+        );
+    });
+
+    // Codex launches and renders a working status line; pre-agent title is snapshotted.
+    let t1 = t0 + Duration::from_secs(2);
+    let working_screen = "• Working (5s • esc to interrupt)\n";
+    with_ctx(t1, false, codex_fg.clone(), working_screen, |ctx| {
+        assert_eq!(tracker.note_pty_output(ctx), TabAgentStatus::Working);
+    });
+    assert_eq!(tracker.detected_agent(), Some(AgentApp::Codex));
+    assert_eq!(
+        tracker.effective_osc_title(),
+        "",
+        "stale pre-agent shell title must be masked until Codex updates the title itself"
+    );
+
+    // 10 seconds of silence with an unmatched partial screen (no visible_idle) and stale title.
+    let silent_unmatched_screen = "Analyzing repository layout...\n";
+    for secs in [1u64, 3, 5, 10] {
+        let tn = t1 + Duration::from_secs(secs);
+        with_ctx(tn, false, codex_fg.clone(), silent_unmatched_screen, |ctx| {
+            assert_eq!(
+                tracker.on_timer_tick(ctx),
+                TabAgentStatus::Working,
+                "must stay Working after {secs}s of silence without visible_idle"
+            );
+            assert_eq!(
+                tracker.note_pty_output(ctx),
+                TabAgentStatus::Working,
+                "unmatched screen with stale shell title must stay Working at +{secs}s"
+            );
+        });
+    }
+
+    // Once Codex itself updates the title to a new value, ownership is granted.
+    let t_new_title = t1 + Duration::from_secs(12);
+    with_ctx(
+        t_new_title,
+        false,
+        codex_fg,
+        silent_unmatched_screen,
+        |ctx| {
+            tracker.on_title_changed("codex - repo", ctx);
+        },
+    );
+    assert_eq!(tracker.effective_osc_title(), "codex - repo");
+}
+
+#[test]
+fn test_codex_without_osc_title_and_antigravity_converge_to_done_after_debounce() {
+    let t0 = Instant::now();
+
+    // Part A: Codex with empty osc_title converges via dorat_rules `current_codex_prompt_index`.
+    let mut codex = TabAgentStatusTracker::new();
+    let codex_fg = Some(fg_proc("codex", None, false));
+    with_ctx(
+        t0,
+        false,
+        codex_fg.clone(),
+        "• Working (4s • esc to interrupt)\n",
+        |ctx| {
+            assert_eq!(codex.note_pty_output(ctx), TabAgentStatus::Working);
+        },
+    );
+
+    let codex_idle_screen = "• Done implementing changes.\n› \n";
+    let t_idle1 = t0 + Duration::from_millis(200);
+    with_ctx(t_idle1, false, codex_fg.clone(), codex_idle_screen, |ctx| {
+        assert_eq!(
+            codex.note_pty_output(ctx),
+            TabAgentStatus::Working,
+            "first visible_idle starts debounce window, must still be Working"
+        );
+    });
+    assert!(matches!(
+        codex.timer_hint(t_idle1),
+        TrackerTimerHint::After(d) if d <= Duration::from_millis(450)
+    ));
+
+    // +100ms: still within 450ms debounce window -> stays Working.
+    let t_early = t_idle1 + Duration::from_millis(100);
+    with_ctx(t_early, false, codex_fg.clone(), codex_idle_screen, |ctx| {
+        assert_eq!(codex.on_timer_tick(ctx), TabAgentStatus::Working);
+    });
+
+    // +450ms: 2nd confirmation -> flips to Done.
+    let t_confirm = t_idle1 + Duration::from_millis(450);
+    with_ctx(t_confirm, false, codex_fg, codex_idle_screen, |ctx| {
+        assert_eq!(codex.on_timer_tick(ctx), TabAgentStatus::Done);
+    });
+
+    // Part B: Antigravity CLI (via node script_hint) converges via `? for shortcuts`.
+    let mut agy = TabAgentStatusTracker::new();
+    let agy_fg = Some(fg_proc("node", Some("agy"), false));
+    let agy_working = "⠋ Applying edits\n───────────\n─── esc to cancel\n";
+    with_ctx(t0, false, agy_fg.clone(), agy_working, |ctx| {
+        assert_eq!(agy.note_pty_output(ctx), TabAgentStatus::Working);
+    });
+
+    let agy_idle = "All checks passed.\n? for shortcuts\n";
+    let t_agy_idle = t0 + Duration::from_millis(200);
+    with_ctx(t_agy_idle, false, agy_fg.clone(), agy_idle, |ctx| {
+        assert_eq!(agy.note_pty_output(ctx), TabAgentStatus::Working);
+    });
+    with_ctx(
+        t_agy_idle + Duration::from_millis(100),
+        false,
+        agy_fg.clone(),
+        agy_idle,
+        |ctx| {
+            assert_eq!(agy.on_timer_tick(ctx), TabAgentStatus::Working);
+        },
+    );
+    with_ctx(
+        t_agy_idle + Duration::from_millis(450),
+        false,
+        agy_fg,
+        agy_idle,
+        |ctx| {
+            assert_eq!(agy.on_timer_tick(ctx), TabAgentStatus::Done);
+        },
+    );
+
+    // Part C: Claude Code with OSC 9;4 `4;0` idle (`dorat_rules` supplement).
+    let mut claude = TabAgentStatusTracker::new();
+    let claude_fg = Some(fg_proc("claude", None, false));
+    with_ctx(
+        t0,
+        false,
+        claude_fg.clone(),
+        "✻ Thinking… (8s · ↓ 1k tokens)\n",
+        |ctx| {
+            assert_eq!(claude.note_pty_output(ctx), TabAgentStatus::Working);
+        },
+    );
+    let t_prog = t0 + Duration::from_millis(200);
+    with_ctx(t_prog, false, claude_fg.clone(), "Finished.\n", |ctx| {
+        assert_eq!(
+            claude.on_progress_report(ProgressReportState::Remove, None, ctx),
+            TabAgentStatus::Working
+        );
+    });
+    with_ctx(
+        t_prog + Duration::from_millis(450),
+        false,
+        claude_fg,
+        "Finished.\n",
+        |ctx| {
+            assert_eq!(claude.on_timer_tick(ctx), TabAgentStatus::Done);
+        },
+    );
+}
+
+#[test]
+fn test_fresh_idle_agent_never_reports_done() {
+    let t0 = Instant::now();
+    let cases = [
+        (
+            fg_proc("codex", None, false),
+            "OpenAI Codex (v0.135.0)\n› \n",
+            AgentApp::Codex,
+        ),
+        (
+            fg_proc("claude", None, false),
+            "Claude Code\n──────────\n❯ \n──────────\n",
+            AgentApp::ClaudeCode,
+        ),
+        (
+            fg_proc("antigravity", None, false),
+            "Antigravity CLI\n? for shortcuts\n",
+            AgentApp::Antigravity,
+        ),
+    ];
+
+    for (fg, screen, expected_app) in cases {
+        let mut tracker = TabAgentStatusTracker::new();
+        with_ctx(t0, false, Some(fg.clone()), screen, |ctx| {
+            assert_eq!(
+                tracker.note_pty_output(ctx),
+                TabAgentStatus::Idle,
+                "fresh {expected_app:?} must report Idle, never Done"
+            );
+        });
+        assert_eq!(tracker.detected_agent(), Some(expected_app));
+        with_ctx(
+            t0 + Duration::from_secs(1),
+            false,
+            Some(fg),
+            screen,
+            |ctx| {
+                assert_eq!(
+                    tracker.on_timer_tick(ctx),
+                    TabAgentStatus::Idle,
+                    "fresh {expected_app:?} must remain Idle across ticks"
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn test_historical_error_and_working_in_upper_buffer_ignored() {
+    let t0 = Instant::now();
+    let codex_fg = Some(fg_proc("codex", None, false));
+    let upper_noise_screen = "\
+Error: failed
+Fatal error: stale crash
+• Working (12s • esc to interrupt)
+Working (12s - esc to interrupt)
+line 1
+line 2
+line 3
+line 4
+line 5
+line 6
+• Final clean summary
+› 
+";
+
+    // Case 1: Fresh launch (no prior Working) -> Idle, NEVER Error or Working.
+    let mut fresh = TabAgentStatusTracker::new();
+    with_ctx(t0, false, codex_fg.clone(), upper_noise_screen, |ctx| {
+        assert_eq!(fresh.note_pty_output(ctx), TabAgentStatus::Idle);
+    });
+
+    // Case 2: After observing genuine Working -> converges to Done, NEVER Error or Working.
+    let mut worked = TabAgentStatusTracker::new();
+    with_ctx(
+        t0,
+        false,
+        codex_fg.clone(),
+        "• Working (2s • esc to interrupt)\n",
+        |ctx| {
+            assert_eq!(worked.note_pty_output(ctx), TabAgentStatus::Working);
+        },
+    );
+    let t1 = t0 + Duration::from_millis(200);
+    with_ctx(t1, false, codex_fg.clone(), upper_noise_screen, |ctx| {
+        assert_eq!(worked.note_pty_output(ctx), TabAgentStatus::Working);
+    });
+    with_ctx(
+        t1 + Duration::from_millis(450),
+        false,
+        codex_fg,
+        upper_noise_screen,
+        |ctx| {
+            assert_eq!(worked.on_timer_tick(ctx), TabAgentStatus::Done);
+        },
+    );
+}
+
+#[test]
+fn test_transcript_viewer_skip_state_update_preserves_state() {
+    let t0 = Instant::now();
+
+    // Claude Code transcript viewer & model picker preserve Working.
+    let mut claude = TabAgentStatusTracker::new();
+    let claude_fg = Some(fg_proc("claude", None, false));
+    with_ctx(
+        t0,
+        false,
+        claude_fg.clone(),
+        "⏵ Thinking… (esc to interrupt · 5s)\n",
+        |ctx| {
+            assert_eq!(claude.note_pty_output(ctx), TabAgentStatus::Working);
+        },
+    );
+    let claude_transcript = "Detailed output...\nShowing detailed transcript\nctrl+o to toggle\n";
+    with_ctx(
+        t0 + Duration::from_millis(200),
+        false,
+        claude_fg.clone(),
+        claude_transcript,
+        |ctx| {
+            assert_eq!(claude.note_pty_output(ctx), TabAgentStatus::Working);
+        },
+    );
+    let claude_model_picker = "Select model\nEnter to set as default\nEsc to cancel\n";
+    with_ctx(
+        t0 + Duration::from_millis(400),
+        false,
+        claude_fg,
+        claude_model_picker,
+        |ctx| {
+            assert_eq!(claude.note_pty_output(ctx), TabAgentStatus::Working);
+        },
+    );
+
+    // Codex transcript viewer preserves Working.
+    let mut codex = TabAgentStatusTracker::new();
+    let codex_fg = Some(fg_proc("codex", None, false));
+    with_ctx(
+        t0,
+        false,
+        codex_fg.clone(),
+        "• Working (6s • esc to interrupt)\n",
+        |ctx| {
+            assert_eq!(codex.note_pty_output(ctx), TabAgentStatus::Working);
+        },
+    );
+    let codex_transcript =
+        "› prev\n↑/↓ to scroll · pgup/pgdn to page · home/end to jump · q to quit · esc to edit prev\n";
+    with_ctx(
+        t0 + Duration::from_millis(200),
+        false,
+        codex_fg,
+        codex_transcript,
+        |ctx| {
+            assert_eq!(codex.note_pty_output(ctx), TabAgentStatus::Working);
+        },
+    );
+}
+
+#[test]
+fn test_osc7501_precedence_root_only_clear_and_trailing_idle_latch() {
+    // Part A: ProgramStatusStore LRU cap 256 & subtree clear invariants.
+    let mut store = ProgramStatusStore::new();
+    store.apply(osc_report("", ProgramStatusState::Working));
+    for i in 0..300usize {
+        store.apply(osc_report(&format!("task/{i}"), ProgramStatusState::Idle));
+    }
+    assert_eq!(store.len(), MAX_PROGRAM_STATUS_RECORDS);
+    assert_eq!(store.root_state(), Some(ProgramStatusState::Working));
+    assert!(store.get("task/299").is_some());
+
+    // Part B: Root-only precedence, child isolation, subtree clear, and root clear.
+    let t0 = Instant::now();
+    let codex_fg = Some(fg_proc("codex", None, false));
+    let shell_fg = Some(fg_proc("zsh", None, true));
+    let idle_screen = "› \n";
+
+    let mut tracker = TabAgentStatusTracker::new();
+    with_ctx(t0, false, codex_fg.clone(), idle_screen, |ctx| {
+        assert_eq!(tracker.note_pty_output(ctx), TabAgentStatus::Idle);
+        // OSC 7501 Working overrides screen Idle.
+        assert_eq!(
+            tracker.on_program_status(osc_report("", ProgramStatusState::Working), ctx),
+            TabAgentStatus::Working
+        );
+        assert!(tracker.is_osc_active());
+
+        // Child record with Error must NOT replace root Working.
+        assert_eq!(
+            tracker.on_program_status(osc_report("sub/1", ProgramStatusState::Error), ctx),
+            TabAgentStatus::Working
+        );
+        tracker.on_program_status(osc_report("sub/1/deep", ProgramStatusState::Blocked), ctx);
+        tracker.on_program_status(osc_report("sub2", ProgramStatusState::Idle), ctx);
+
+        // Subtree clear on "sub" deletes "sub/1" and "sub/1/deep", leaves "sub2" & root intact.
+        assert_eq!(
+            tracker.on_program_status(osc_report("sub", ProgramStatusState::Clear), ctx),
+            TabAgentStatus::Working
+        );
+        assert!(tracker.osc_store().get("sub/1").is_none());
+        assert!(tracker.osc_store().get("sub/1/deep").is_none());
+        assert!(tracker.osc_store().get("sub2").is_some());
+        assert!(tracker.is_osc_active());
+
+        // Empty-id Clear releases osc_active and clears everything.
+        assert_eq!(
+            tracker.on_program_status(osc_report("", ProgramStatusState::Clear), ctx),
+            TabAgentStatus::None
+        );
+        assert!(!tracker.is_osc_active());
+        assert!(tracker.osc_store().is_empty());
+    });
+
+    // Part C (Review Focus #2): Background `working -> done -> idle` latches Done,
+    // dismisses on focus while `!is_shell` to Idle (keeping osc_active), then drops to
+    // None once `is_shell == true` or `PROMPT_START` arrives.
+    let mut bg = TabAgentStatusTracker::new();
+    with_ctx(t0, false, codex_fg.clone(), idle_screen, |ctx| {
+        assert_eq!(
+            bg.on_program_status(osc_report("", ProgramStatusState::Working), ctx),
+            TabAgentStatus::Working
+        );
+        assert_eq!(
+            bg.on_program_status(osc_report("", ProgramStatusState::Done), ctx),
+            TabAgentStatus::Done
+        );
+        // Trailing state=idle MUST NOT overwrite latched unread Done.
+        assert_eq!(
+            bg.on_program_status(osc_report("", ProgramStatusState::Idle), ctx),
+            TabAgentStatus::Done
+        );
+    });
+
+    // User switches to tab while agent is still running (`!is_shell`):
+    // dismisses Done -> Idle while keeping `osc_active = true`.
+    let t1 = t0 + Duration::from_millis(300);
+    with_ctx(t1, true, codex_fg.clone(), idle_screen, |ctx| {
+        assert_eq!(bg.on_focus_changed(true, ctx), TabAgentStatus::Idle);
+        assert!(bg.is_osc_active());
+    });
+
+    // Later, agent exits back to shell (`is_shell == true`): drops cleanly to None.
+    let t2 = t1 + Duration::from_secs(1);
+    with_ctx(t2, true, shell_fg.clone(), "$ ", |ctx| {
+        assert_eq!(bg.on_timer_tick(ctx), TabAgentStatus::None);
+        assert!(!bg.is_osc_active());
+    });
+
+    // Also verify variant where OSC 7501 sends `working -> done` (NO trailing idle),
+    // focused while running -> Idle (osc_active retained), then OSC 133 PromptStart -> None.
+    let mut bg2 = TabAgentStatusTracker::new();
+    with_ctx(t0, false, codex_fg.clone(), "", |ctx| {
+        bg2.on_program_status(osc_report("", ProgramStatusState::Working), ctx);
+        assert_eq!(
+            bg2.on_program_status(osc_report("", ProgramStatusState::Done), ctx),
+            TabAgentStatus::Done
+        );
+    });
+    with_ctx(t1, true, codex_fg, "", |ctx| {
+        assert_eq!(bg2.on_focus_changed(true, ctx), TabAgentStatus::Idle);
+        assert!(bg2.is_osc_active());
+    });
+    with_ctx(t2, true, shell_fg, "$ ", |ctx| {
+        assert_eq!(
+            bg2.on_semantic_prompt(sem_prompt(SemanticPromptKind::PromptStart, None), ctx),
+            TabAgentStatus::None
+        );
+        assert!(!bg2.is_osc_active());
+    });
+}
+
+#[test]
+fn test_option_a_foreground_done_ignores_focus_escape_and_clears_on_key_input() {
+    // Review Focus #3: active focused tab entering Done stays Done across empty packets
+    // and `?1004` focus sequences (`\x1b[I` / `\x1b[O`), clearing only on real input.
+    assert!(!is_real_user_pty_input(b""));
+    assert!(!is_real_user_pty_input(b"\x1b[I"));
+    assert!(!is_real_user_pty_input(b"\x1b[O"));
+    assert!(!is_real_user_pty_input(b"\x1b[O\x1b[I"));
+    assert!(is_real_user_pty_input(b"ls\r"));
+    assert!(is_real_user_pty_input(b"\x1b[Ia"));
+
+    let t0 = Instant::now();
+    let codex_fg = Some(fg_proc("codex", None, false));
+    let shell_fg = Some(fg_proc("zsh", None, true));
+
+    // Subcase 1: Agent still running -> real PtyInput clears foreground Done -> Idle.
+    let mut tracker = TabAgentStatusTracker::new();
+    with_ctx(t0, true, codex_fg.clone(), "", |ctx| {
+        tracker.on_focus_changed(true, ctx);
+        tracker.on_program_status(osc_report("", ProgramStatusState::Working), ctx);
+        assert_eq!(
+            tracker.on_program_status(osc_report("", ProgramStatusState::Done), ctx),
+            TabAgentStatus::Done
+        );
+        // Non-real inputs must NOT clear foreground Done.
+        assert_eq!(tracker.on_pty_input(b"", ctx), TabAgentStatus::Done);
+        assert_eq!(tracker.on_pty_input(b"\x1b[I", ctx), TabAgentStatus::Done);
+        assert_eq!(tracker.on_pty_input(b"\x1b[O", ctx), TabAgentStatus::Done);
+        assert_eq!(
+            tracker.on_pty_input(b"\x1b[O\x1b[I", ctx),
+            TabAgentStatus::Done
+        );
+        // Redundant focused=true while already focused must NOT clear foreground Done.
+        assert_eq!(tracker.on_focus_changed(true, ctx), TabAgentStatus::Done);
+        // Real user key input clears foreground Done -> Idle (agent still running).
+        assert_eq!(tracker.on_pty_input(b"ls\r", ctx), TabAgentStatus::Idle);
+        assert!(tracker.is_osc_active());
+    });
+
+    // Subcase 2: Program already back at shell -> real PtyInput clears foreground Done -> None.
+    let mut tracker_shell = TabAgentStatusTracker::new();
+    with_ctx(t0, true, codex_fg, "", |ctx| {
+        tracker_shell.on_focus_changed(true, ctx);
+        tracker_shell.on_program_status(osc_report("", ProgramStatusState::Working), ctx);
+        assert_eq!(
+            tracker_shell.on_program_status(osc_report("", ProgramStatusState::Done), ctx),
+            TabAgentStatus::Done
+        );
+    });
+    with_ctx(t0 + Duration::from_millis(200), true, shell_fg, "$ ", |ctx| {
+        assert_eq!(
+            tracker_shell.on_pty_input(b"ls\r", ctx),
+            TabAgentStatus::None
+        );
+        assert!(!tracker_shell.is_osc_active());
+    });
+
+    // Subcase 3: Passive OSC 133 OutputStart clears foreground Done.
+    let mut tracker_out = TabAgentStatusTracker::new();
+    let codex_fg2 = Some(fg_proc("codex", None, false));
+    with_ctx(t0, true, codex_fg2, "", |ctx| {
+        tracker_out.on_focus_changed(true, ctx);
+        tracker_out.on_program_status(osc_report("", ProgramStatusState::Done), ctx);
+        assert_eq!(tracker_out.status(), TabAgentStatus::Done);
+        assert_eq!(
+            tracker_out.on_semantic_prompt(sem_prompt(SemanticPromptKind::OutputStart, None), ctx),
+            TabAgentStatus::Idle
+        );
+    });
+}
+
+#[test]
+fn test_option_a_tab_switch_preserves_working_and_blocked() {
+    let t0 = Instant::now();
+    let codex_fg = Some(fg_proc("codex", None, false));
+
+    // Working preserved across blur/focus.
+    let mut working = TabAgentStatusTracker::new();
+    let working_screen = "• Working (7s • esc to interrupt)\n";
+    with_ctx(t0, true, codex_fg.clone(), working_screen, |ctx| {
+        working.on_focus_changed(true, ctx);
+        assert_eq!(working.note_pty_output(ctx), TabAgentStatus::Working);
+    });
+    with_ctx(
+        t0 + Duration::from_millis(200),
+        false,
+        codex_fg.clone(),
+        working_screen,
+        |ctx| {
+            assert_eq!(working.on_focus_changed(false, ctx), TabAgentStatus::Working);
+        },
+    );
+    with_ctx(
+        t0 + Duration::from_millis(400),
+        true,
+        codex_fg.clone(),
+        working_screen,
+        |ctx| {
+            assert_eq!(working.on_focus_changed(true, ctx), TabAgentStatus::Working);
+        },
+    );
+
+    // Blocked preserved across blur/focus.
+    let mut blocked = TabAgentStatusTracker::new();
+    let blocked_screen = "› run cmd\nAllow command?\nPress enter to confirm or esc to cancel\n";
+    with_ctx(t0, true, codex_fg.clone(), blocked_screen, |ctx| {
+        blocked.on_focus_changed(true, ctx);
+        assert_eq!(blocked.note_pty_output(ctx), TabAgentStatus::Blocked);
+    });
+    with_ctx(
+        t0 + Duration::from_millis(200),
+        false,
+        codex_fg.clone(),
+        blocked_screen,
+        |ctx| {
+            assert_eq!(blocked.on_focus_changed(false, ctx), TabAgentStatus::Blocked);
+        },
+    );
+    with_ctx(
+        t0 + Duration::from_millis(400),
+        true,
+        codex_fg,
+        blocked_screen,
+        |ctx| {
+            assert_eq!(blocked.on_focus_changed(true, ctx), TabAgentStatus::Blocked);
+        },
+    );
+}
+
+#[test]
+fn test_exit_codes_and_passive_osc133() {
+    let t0 = Instant::now();
+    let shell_fg = Some(fg_proc("zsh", None, true));
+    let codex_fg = Some(fg_proc("codex", None, false));
+
+    // 1. Root PTY ExitedAbnormal -> Error even on non-agent tab, stays Error until RestartTab.
+    let mut root_err = TabAgentStatusTracker::new();
+    with_ctx(t0, false, shell_fg.clone(), "", |ctx| {
+        assert_eq!(root_err.on_root_pty_exit(false, ctx), TabAgentStatus::Error);
+        assert_eq!(root_err.timer_hint(t0), TrackerTimerHint::None);
+    });
+    with_ctx(t0 + Duration::from_millis(100), true, None, "", |ctx| {
+        assert_eq!(root_err.on_focus_changed(true, ctx), TabAgentStatus::Error);
+        assert_eq!(root_err.on_pty_input(b"x", ctx), TabAgentStatus::Error);
+    });
+    assert_eq!(root_err.on_restart_tab(), TabAgentStatus::None);
+
+    // 2. Plain shell `false` -> passive OSC 133 CommandEnd(1) must stay None!
+    let mut plain_shell = TabAgentStatusTracker::new();
+    with_ctx(t0, true, shell_fg.clone(), "$ false\n", |ctx| {
+        assert_eq!(plain_shell.note_pty_output(ctx), TabAgentStatus::None);
+        assert_eq!(
+            plain_shell.on_semantic_prompt(
+                sem_prompt(SemanticPromptKind::CommandEnd, Some(1)),
+                ctx
+            ),
+            TabAgentStatus::None
+        );
+    });
+
+    // 3. Active Agent exits with non-zero OSC 133 CommandEnd(1) -> Error (preserved across PromptStart).
+    let mut agent_err = TabAgentStatusTracker::new();
+    with_ctx(t0, false, codex_fg.clone(), "• Working (3s • esc to interrupt)\n", |ctx| {
+        assert_eq!(agent_err.note_pty_output(ctx), TabAgentStatus::Working);
+    });
+    with_ctx(t0 + Duration::from_millis(200), false, shell_fg.clone(), "", |ctx| {
+        assert_eq!(
+            agent_err.on_semantic_prompt(
+                sem_prompt(SemanticPromptKind::CommandEnd, Some(1)),
+                ctx
+            ),
+            TabAgentStatus::Error
+        );
+        // Immediately following PromptStart must preserve unread Error.
+        assert_eq!(
+            agent_err.on_semantic_prompt(sem_prompt(SemanticPromptKind::PromptStart, None), ctx),
+            TabAgentStatus::Error
+        );
+    });
+    // Focusing the tab dismisses the non-root-PTY Error back to None (already at shell).
+    with_ctx(t0 + Duration::from_millis(400), true, shell_fg.clone(), "$ ", |ctx| {
+        assert_eq!(agent_err.on_focus_changed(true, ctx), TabAgentStatus::None);
+    });
+
+    // 4. Passive OSC 133 PromptStart clears stale Working/Blocked/Idle, preserves unread Done.
+    for state in [
+        ProgramStatusState::Working,
+        ProgramStatusState::Blocked,
+        ProgramStatusState::Idle,
+    ] {
+        let mut t = TabAgentStatusTracker::new();
+        with_ctx(t0, false, codex_fg.clone(), "", |ctx| {
+            t.on_program_status(osc_report("", state), ctx);
+            assert_ne!(t.status(), TabAgentStatus::None);
+            assert_eq!(
+                t.on_semantic_prompt(sem_prompt(SemanticPromptKind::PromptStart, None), ctx),
+                TabAgentStatus::None
+            );
+        });
+    }
+    let mut unread_done = TabAgentStatusTracker::new();
+    with_ctx(t0, false, codex_fg, "", |ctx| {
+        unread_done.on_program_status(osc_report("", ProgramStatusState::Done), ctx);
+        assert_eq!(
+            unread_done.on_semantic_prompt(sem_prompt(SemanticPromptKind::PromptStart, None), ctx),
+            TabAgentStatus::Done
+        );
+    });
+    with_ctx(t0 + Duration::from_millis(100), true, shell_fg, "$ ", |ctx| {
+        assert_eq!(
+            unread_done.on_focus_changed(true, ctx),
+            TabAgentStatus::None
+        );
+    });
+}
+
+#[test]
+fn test_dorat_rules_active_bottom_error_end_states() {
+    let t0 = Instant::now();
+    let codex_fg = Some(fg_proc("codex", None, false));
+
+    // Codex Reconnect failed at active bottom -> Error immediately (0ms debounce).
+    let bottom_err = "• Reconnect failed — check the endpoint, then relaunch (12s)\n";
+    let mut t_err = TabAgentStatusTracker::new();
+    with_ctx(t0, false, codex_fg.clone(), bottom_err, |ctx| {
+        assert_eq!(t_err.note_pty_output(ctx), TabAgentStatus::Error);
+    });
+
+    // Dismissing on focus clears Error -> Idle, and static bottom error text does NOT re-latch.
+    with_ctx(
+        t0 + Duration::from_millis(200),
+        true,
+        codex_fg.clone(),
+        bottom_err,
+        |ctx| {
+            assert_eq!(t_err.on_focus_changed(true, ctx), TabAgentStatus::Idle);
+            assert_eq!(t_err.note_pty_output(ctx), TabAgentStatus::Idle);
+        },
+    );
+
+    // Same string 15 lines up above an active idle prompt -> Idle (NEVER Error).
+    let mut upper = String::from("• Reconnect failed — check the endpoint, then relaunch (12s)\n");
+    for i in 1..=15 {
+        upper.push_str(&format!("normal output line {i}\n"));
+    }
+    upper.push_str("› \n");
+    let mut t_old = TabAgentStatusTracker::new();
+    with_ctx(t0, false, codex_fg, &upper, |ctx| {
+        assert_eq!(t_old.note_pty_output(ctx), TabAgentStatus::Idle);
+    });
+
+    // Claude Code API Error at bottom -> Error.
+    let mut t_claude = TabAgentStatusTracker::new();
+    let claude_fg = Some(fg_proc("claude", None, false));
+    with_ctx(
+        t0,
+        false,
+        claude_fg,
+        "API Error: 529 Overloaded\n──────────\n❯ \n──────────\n",
+        |ctx| {
+            assert_eq!(t_claude.note_pty_output(ctx), TabAgentStatus::Error);
+        },
+    );
+
+    // Antigravity CLI Fatal error at bottom -> Error.
+    let mut t_agy = TabAgentStatusTracker::new();
+    let agy_fg = Some(fg_proc("agy", None, false));
+    with_ctx(
+        t0,
+        false,
+        agy_fg,
+        "Fatal error: Authentication required\n? for shortcuts\n",
+        |ctx| {
+            assert_eq!(t_agy.note_pty_output(ctx), TabAgentStatus::Error);
+        },
+    );
+}
+
+#[test]
+fn test_claude_nbsp_prompt_does_not_false_trigger_blocked() {
+    // Carbon Audit #3: Claude Code Ink renders prompt `"❯\u{00a0}"` (U+00A0 NBSP).
+    // Without Unicode horizontal whitespace normalization, `regex-lite`'s ASCII `\s`
+    // fails `not = [{ regex = ['(?m)^\s*❯\s*$'] }]` in claude.toml:226 and falsely
+    // triggers `legacy_no_prompt_blocker` (Blocked)!
+    for hsp in ['\u{00A0}', '\u{2002}', '\u{202F}', '\u{3000}'] {
+        let screen = format!(
+            "Do you want to proceed?\nYes\nFinished previous turn.\n❯{hsp}\n"
+        );
+        let res = detect(
+            AgentApp::ClaudeCode,
+            ManifestInput {
+                screen: &screen,
+                osc_title: "",
+                osc_progress: "",
+            },
+        )
+        .expect("claude detect");
+        assert_eq!(
+            res.state,
+            ManifestState::Idle,
+            "prompt with Unicode horizontal space U+{:04X} must NOT trigger Blocked (matched {:?})",
+            hsp as u32,
+            res.matched_rule
+        );
+
+        let mut tracker = TabAgentStatusTracker::new();
+        let claude_fg = Some(fg_proc("claude", None, false));
+        with_ctx(Instant::now(), false, claude_fg, &screen, |ctx| {
+            assert_eq!(tracker.note_pty_output(ctx), TabAgentStatus::Idle);
+        });
+    }
+}
+
+#[test]
+fn test_local_shell_cd_codex_title_never_triggers_agent_fallback() {
+    // Carbon Audit #4c: when foreground process confirms `is_shell == true`, Priority-2
+    // title fallback MUST stay suppressed so `cd ~/codex` never flashes Idle (`zzz`).
+    let t0 = Instant::now();
+    let shell_fg = Some(fg_proc("zsh", None, true));
+    let mut tracker = TabAgentStatusTracker::new();
+
+    for tricky_title in ["~/codex", "codex", "✳ fake-claude", "antigravity"] {
+        with_ctx(t0, true, shell_fg.clone(), "$ cd ~/codex\n$ ", |ctx| {
+            assert_eq!(
+                tracker.on_title_changed(tricky_title, ctx),
+                TabAgentStatus::None,
+                "local shell title {tricky_title:?} must never trigger agent fallback"
+            );
+            assert_eq!(tracker.note_pty_output(ctx), TabAgentStatus::None);
+        });
+        assert_eq!(tracker.detected_agent(), None);
+        assert_eq!(
+            tracker.timer_hint(t0),
+            TrackerTimerHint::None,
+            "plain idle shell must require zero background watchdog timers"
+        );
+    }
+
+    // Contrast: over SSH (`is_shell == false`), title fallback identifies Claude Code
+    // and releases cleanly after 3 consecutive non-agent identity ticks.
+    let mut ssh_tracker = TabAgentStatusTracker::new();
+    let ssh_fg = Some(fg_proc("ssh", None, false));
+    with_ctx(t0, false, ssh_fg.clone(), "──────────\n❯ \n──────────\n", |ctx| {
+        assert_eq!(
+            ssh_tracker.on_title_changed("✳ remote-repo", ctx),
+            TabAgentStatus::Idle
+        );
+    });
+    assert_eq!(ssh_tracker.detected_agent(), Some(AgentApp::ClaudeCode));
+
+    // Title reverts to plain shell prompt over SSH; stays until 3rd ~1Hz miss tick.
+    with_ctx(t0 + Duration::from_secs(1), false, ssh_fg.clone(), "$ ", |ctx| {
+        ssh_tracker.on_title_changed("user@host: ~", ctx);
+        assert_eq!(ssh_tracker.on_timer_tick(ctx), TabAgentStatus::Idle); // miss 1
+    });
+    with_ctx(t0 + Duration::from_secs(2), false, ssh_fg.clone(), "$ ", |ctx| {
+        assert_eq!(ssh_tracker.on_timer_tick(ctx), TabAgentStatus::Idle); // miss 2
+    });
+    with_ctx(t0 + Duration::from_secs(3), false, ssh_fg, "$ ", |ctx| {
+        assert_eq!(ssh_tracker.on_timer_tick(ctx), TabAgentStatus::None); // miss 3 -> released
+    });
+    assert_eq!(ssh_tracker.detected_agent(), None);
+}

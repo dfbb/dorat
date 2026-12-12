@@ -5,7 +5,7 @@ use dorat_core::grid::{
     compute_viewport_transform, inverse_map_point,
 };
 use dorat_core::workspace::{
-    CloseTabOutcome, StoreError, TabExitState, TabMeta, WorkspaceStore,
+    CloseTabOutcome, StoreError, TabAgentStatus, TabExitState, TabMeta, WorkspaceStore,
     parse_osc7_uri_to_local_path,
 };
 
@@ -724,6 +724,7 @@ fn test_empty_tab_title_after_agent_exit_restores_fallback_title() {
         cwd: Some(r"C:\work\my-agent\".into()),
         exit_state: TabExitState::Running,
         attention: false,
+        agent_status: TabAgentStatus::None,
         cols: 80,
         rows: 25,
     };
@@ -734,4 +735,73 @@ fn test_empty_tab_title_after_agent_exit_restores_fallback_title() {
         ..blank_with_cwd
     };
     assert_eq!(blank_no_cwd.display_title(), "Terminal");
+}
+
+#[test]
+fn test_tab_agent_status_defaults_none_and_not_persisted() {
+    let mut store = WorkspaceStore::new_empty();
+    let (ws_id, tid) = store.create_workspace(
+        Some("Agents".into()),
+        "#89b4fa".into(),
+        "robot".into(),
+    );
+    assert_eq!(store.tab(&tid).unwrap().agent_status, TabAgentStatus::None);
+
+    // Returns Ok(true) only on actual state transitions.
+    assert!(
+        store
+            .set_tab_agent_status(&tid, TabAgentStatus::Working)
+            .unwrap()
+    );
+    assert_eq!(
+        store.tab(&tid).unwrap().agent_status,
+        TabAgentStatus::Working
+    );
+    assert!(
+        !store
+            .set_tab_agent_status(&tid, TabAgentStatus::Working)
+            .unwrap()
+    );
+    assert!(
+        store
+            .set_tab_agent_status(&tid, TabAgentStatus::Blocked)
+            .unwrap()
+    );
+    assert_eq!(
+        store.tab(&tid).unwrap().agent_status,
+        TabAgentStatus::Blocked
+    );
+    assert!(matches!(
+        store.set_tab_agent_status("missing-tab", TabAgentStatus::Idle),
+        Err(StoreError::TabNotFound(_))
+    ));
+
+    // Persisted state.json never stores transient agent_status; loaded tabs default to None.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "dorat-agent-status-persist-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let state_path = tmp_dir.join("state.json");
+
+    store.save_all_state(&state_path, Some(&ws_id)).unwrap();
+    let raw_json = std::fs::read_to_string(&state_path).unwrap();
+    assert!(
+        !raw_json.contains("agent_status"),
+        "transient agent_status must not be persisted in state.json"
+    );
+
+    let (loaded_store, loaded_active) = WorkspaceStore::load_all_state(&state_path).unwrap();
+    assert_eq!(loaded_active.as_deref(), Some(ws_id.as_str()));
+    assert_eq!(
+        loaded_store.tab(&tid).unwrap().agent_status,
+        TabAgentStatus::None
+    );
+
+    // Restarting a tab clears transient agent_status back to None.
+    store.mark_tab_restarted(&tid).unwrap();
+    assert_eq!(store.tab(&tid).unwrap().agent_status, TabAgentStatus::None);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

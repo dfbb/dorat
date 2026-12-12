@@ -4,12 +4,18 @@ import { mountKeypad } from "./keypad.js";
 import {
     DEFAULT_WORKSPACE_ICON_ID,
     WORKSPACE_ICONS,
+    STATUS_FRAMES_PER_STATE,
     resolveWorkspaceIcon,
     pickRandomWorkspaceIconId,
+    normalizeTabAgentStatus,
+    statusStepMs,
     ensureIconSpriteLoaded,
     ensureUiIconSpriteLoaded,
+    ensureStatusIconSpriteLoaded,
     createWorkspaceIconSvg,
     createUiIconSvg,
+    createStatusIconSvg,
+    updateStatusIconSvgFrame,
 } from "./icons.js";
 
 export const DEFAULT_SEARCH_URL_TEMPLATE = "https://www.google.com/search?q={query}";
@@ -250,7 +256,10 @@ export function reconcileStateSnapshot(targetState, msg) {
     targetState.tabsById.clear();
     for (const tab of nextTabs) {
         if (tab?.id) {
-            targetState.tabsById.set(tab.id, tab);
+            targetState.tabsById.set(tab.id, {
+                ...tab,
+                agent_status: normalizeTabAgentStatus(tab.agent_status),
+            });
         }
     }
     targetState.tabSizes.clear();
@@ -413,10 +422,58 @@ export function computeContextMenuPosition(clientX, clientY, menuW, menuH, viewW
 }
 
 /**
+ * Apply an incoming `tab_status` control message to `targetState.tabsById`,
+ * normalizing `status` to one of the 5 active agent states or `"none"`.
+ */
+export function applyTabStatusMessage(targetState, msg) {
+    if (!msg?.tab_id || !targetState?.tabsById) {
+        return { changed: false, tab: null, status: "none" };
+    }
+    const tab = targetState.tabsById.get(msg.tab_id);
+    if (!tab) {
+        return { changed: false, tab: null, status: "none" };
+    }
+    const prevStatus = normalizeTabAgentStatus(tab.agent_status);
+    const nextStatus = normalizeTabAgentStatus(msg.status);
+    tab.agent_status = nextStatus;
+    return {
+        changed: prevStatus !== nextStatus,
+        tab,
+        status: nextStatus,
+    };
+}
+
+/**
+ * Compute the demand-only animation interval (ms) for visible tabs in the currently
+ * viewed workspace: `125` if any visible tab is `working|done|error|blocked`,
+ * `250` if only `idle` is visible, or `null` when no visible tab needs animation.
+ */
+export function computeActiveStatusAnimIntervalMs(targetState) {
+    const ws = targetState?.workspaces?.find((w) => w.id === targetState.viewedWorkspaceId) ?? null;
+    const tabIds = Array.isArray(ws?.tab_ids) ? ws.tab_ids : [];
+    let hasIdle = false;
+    for (const tabId of tabIds) {
+        const tab = targetState.tabsById?.get(tabId);
+        const step = statusStepMs(tab?.agent_status);
+        if (step === 125) {
+            return 125;
+        }
+        if (step === 250) {
+            hasIdle = true;
+        }
+    }
+    return hasIdle ? 250 : null;
+}
+
+/**
  * Create a tab strip renderer and inline-rename controller that preserves active
  * rename state (`state.renamingTabId`, `state.renamingDraftValue`), focus, and
  * selection range across `renderTabStrip()` DOM re-renders triggered by incoming
- * server updates (`state_snapshot`, `tab_title`, `tab_cwd`, `tab_attention`, etc.).
+ * server updates (`state_snapshot`, `tab_title`, `tab_cwd`, `tab_attention`, `tab_status`, etc.).
+ *
+ * Animated tab status icons are driven by a single demand-only `setTimeout` ticker
+ * that updates existing `<svg class="tab-status-icon"><use href=...>` elements in-place
+ * without rebuilding the tab strip DOM or disturbing active inline tab renames.
  */
 export function createTabStripController({
     state,
@@ -429,13 +486,150 @@ export function createTabStripController({
     onCloseTab = null,
     onRenameTab = null,
     doc = globalThis.document,
+    now = () =>
+        typeof globalThis.performance?.now === "function"
+            ? globalThis.performance.now()
+            : Date.now(),
+    setTimeoutImpl = (fn, ms) => globalThis.setTimeout(fn, ms),
+    clearTimeoutImpl = (id) => globalThis.clearTimeout(id),
 }) {
     let isRerenderingTabStrip = false;
     let activeRenameInput = null;
     let activeRenameTabId = null;
+    let animEpochMs = null;
+    let animTimerId = null;
+    let animTimerIntervalMs = null;
+    let disposed = false;
 
     function getViewedWorkspace() {
         return state.workspaces.find((w) => w.id === state.viewedWorkspaceId) ?? null;
+    }
+
+    function currentFrameFor(status, nowMs = now()) {
+        const stepMs = statusStepMs(status);
+        if (!stepMs || animEpochMs === null) {
+            return 0;
+        }
+        const elapsed = Math.max(0, nowMs - animEpochMs);
+        return Math.floor(elapsed / stepMs) % STATUS_FRAMES_PER_STATE;
+    }
+
+    function nextStepDelayMs(intervalMs, nowMs) {
+        if (animEpochMs === null) {
+            return intervalMs;
+        }
+        const elapsed = Math.max(0, nowMs - animEpochMs);
+        const remainder = elapsed % intervalMs;
+        const remaining = intervalMs - remainder;
+        return Math.max(1, Math.ceil(remaining));
+    }
+
+    function collectStatusIconElements(root) {
+        if (!root) {
+            return [];
+        }
+        if (typeof root.querySelectorAll === "function") {
+            return Array.from(root.querySelectorAll(".tab-status-icon"));
+        }
+        const found = [];
+        const walk = (node) => {
+            for (const child of node?.children ?? []) {
+                if (child.classList?.contains?.("tab-status-icon")) {
+                    found.push(child);
+                }
+                walk(child);
+            }
+        };
+        walk(root);
+        return found;
+    }
+
+    function updateStatusIconFramesInPlace(nowMs = now()) {
+        const icons = collectStatusIconElements(tabListEl);
+        let updated = 0;
+        for (const svgEl of icons) {
+            const status =
+                typeof svgEl.getAttribute === "function"
+                    ? svgEl.getAttribute("data-status-state")
+                    : svgEl.attrs?.get?.("data-status-state");
+            if (!status) {
+                continue;
+            }
+            if (updateStatusIconSvgFrame(svgEl, status, currentFrameFor(status, nowMs))) {
+                updated += 1;
+            }
+        }
+        return updated;
+    }
+
+    function disarmStatusAnimTimer() {
+        if (animTimerId !== null) {
+            clearTimeoutImpl(animTimerId);
+            animTimerId = null;
+        }
+        animTimerIntervalMs = null;
+    }
+
+    function onStatusAnimTick() {
+        animTimerId = null;
+        animTimerIntervalMs = null;
+        if (disposed || doc?.hidden) {
+            return;
+        }
+        const nowMs = now();
+        const intervalMs = computeActiveStatusAnimIntervalMs(state);
+        if (intervalMs === null) {
+            animEpochMs = null;
+            return;
+        }
+        updateStatusIconFramesInPlace(nowMs);
+        syncStatusAnimTimer(nowMs);
+    }
+
+    function syncStatusAnimTimer(nowMs = now()) {
+        const intervalMs = computeActiveStatusAnimIntervalMs(state);
+        if (intervalMs === null) {
+            animEpochMs = null;
+            disarmStatusAnimTimer();
+            return null;
+        }
+        if (disposed || doc?.hidden) {
+            disarmStatusAnimTimer();
+            return null;
+        }
+        if (animEpochMs === null) {
+            animEpochMs = nowMs;
+        }
+        if (animTimerId !== null && animTimerIntervalMs === intervalMs) {
+            return intervalMs;
+        }
+        disarmStatusAnimTimer();
+        animTimerIntervalMs = intervalMs;
+        animTimerId = setTimeoutImpl(onStatusAnimTick, nextStepDelayMs(intervalMs, nowMs));
+        return intervalMs;
+    }
+
+    function onVisibilityChange() {
+        if (disposed) {
+            return;
+        }
+        if (doc?.hidden) {
+            disarmStatusAnimTimer();
+            return;
+        }
+        const nowMs = now();
+        const intervalMs = computeActiveStatusAnimIntervalMs(state);
+        if (intervalMs !== null) {
+            if (animEpochMs === null) {
+                animEpochMs = nowMs;
+            }
+            updateStatusIconFramesInPlace(nowMs);
+        }
+        syncStatusAnimTimer(nowMs);
+    }
+
+    if (typeof doc?.addEventListener === "function") {
+        doc.addEventListener("visibilitychange", onVisibilityChange);
     }
 
     function getInitialRenameValue(tab) {
@@ -480,6 +674,13 @@ export function createTabStripController({
         const tabIds = Array.isArray(ws?.tab_ids) ? ws.tab_ids : [];
         const nodes = [];
         let renameInputToFocus = null;
+        const nowMs = now();
+        const activeIntervalMs = computeActiveStatusAnimIntervalMs(state);
+        if (activeIntervalMs === null) {
+            animEpochMs = null;
+        } else if (animEpochMs === null) {
+            animEpochMs = nowMs;
+        }
 
         const prevInput =
             typeof tabListEl.querySelector === "function"
@@ -513,6 +714,7 @@ export function createTabStripController({
         for (let i = 0; i < tabIds.length; i++) {
             const tabId = tabIds[i];
             const tab = state.tabsById.get(tabId);
+            const status = normalizeTabAgentStatus(tab?.agent_status);
             const isActive = state.viewedTabId === tabId;
             const isExited = tab?.exit_state?.kind === "exited_abnormal";
             const hasAttention = Boolean(tab?.attention) && !isActive;
@@ -523,10 +725,17 @@ export function createTabStripController({
             pill.classList.toggle("is-active", isActive);
             pill.classList.toggle("is-exited", isExited);
             pill.classList.toggle("is-renaming", isRenaming);
+            pill.classList.toggle("has-status-icon", status !== "none");
             pill.setAttribute("role", "tab");
             pill.setAttribute("aria-selected", isActive ? "true" : "false");
 
             if (isRenaming) {
+                if (status !== "none") {
+                    const statusSvg = createStatusIconSvg(doc, status, currentFrameFor(status, nowMs));
+                    if (statusSvg) {
+                        pill.appendChild(statusSvg);
+                    }
+                }
                 const draftValue =
                     typeof state.renamingDraftValue === "string"
                         ? state.renamingDraftValue
@@ -574,7 +783,12 @@ export function createTabStripController({
                 pill.appendChild(input);
                 renameInputToFocus = input;
             } else {
-                if (hasAttention) {
+                if (status !== "none") {
+                    const statusSvg = createStatusIconSvg(doc, status, currentFrameFor(status, nowMs));
+                    if (statusSvg) {
+                        pill.appendChild(statusSvg);
+                    }
+                } else if (hasAttention) {
                     const dot = doc.createElement("span");
                     dot.className = "tab-attention-dot";
                     dot.setAttribute("aria-label", "Attention");
@@ -657,6 +871,33 @@ export function createTabStripController({
                 renameInputToFocus.select?.();
             }
         }
+
+        syncStatusAnimTimer(nowMs);
+    }
+
+    function applyTabStatus(msg) {
+        const res = applyTabStatusMessage(state, msg);
+        if (!res.changed) {
+            return res;
+        }
+        const ws = getViewedWorkspace();
+        const isVisible = Boolean(
+            ws && Array.isArray(ws.tab_ids) && ws.tab_ids.includes(msg.tab_id),
+        );
+        if (isVisible) {
+            renderTabStrip();
+        } else {
+            syncStatusAnimTimer();
+        }
+        return res;
+    }
+
+    function dispose() {
+        disposed = true;
+        disarmStatusAnimTimer();
+        if (typeof doc?.removeEventListener === "function") {
+            doc.removeEventListener("visibilitychange", onVisibilityChange);
+        }
     }
 
     return {
@@ -664,6 +905,12 @@ export function createTabStripController({
         commitInlineTabRename,
         cancelInlineTabRename,
         renderTabStrip,
+        applyTabStatus,
+        syncStatusAnimTimer,
+        updateStatusIconFramesInPlace,
+        getActiveStatusAnimIntervalMs: () => computeActiveStatusAnimIntervalMs(state),
+        isStatusAnimTimerArmed: () => animTimerId !== null,
+        dispose,
     };
 }
 
@@ -1431,7 +1678,7 @@ function initApp() {
         }
     }
 
-    const { renderTabStrip } = createTabStripController({
+    const { renderTabStrip, applyTabStatus, updateStatusIconFramesInPlace } = createTabStripController({
         state,
         tabListEl: dom.tabList,
         newTabBtnEl: dom.newTabBtn,
@@ -1589,6 +1836,13 @@ function initApp() {
 
         reconcileStateSnapshot(state, msg);
 
+        for (const tab of state.tabsById.values()) {
+            if (normalizeTabAgentStatus(tab.agent_status) !== "none") {
+                ensureStatusIconSpriteLoaded().catch(() => {});
+                break;
+            }
+        }
+
         if (prevRenameWsId && !state.renameModalWsId) {
             closeWorkspaceRenameModal();
         }
@@ -1660,6 +1914,13 @@ function initApp() {
                 if (tab) {
                     tab.attention = Boolean(msg.attention);
                     renderTabStrip();
+                }
+                break;
+            }
+            case "tab_status": {
+                const res = applyTabStatus(msg);
+                if (res.changed && res.status !== "none") {
+                    ensureStatusIconSpriteLoaded().catch(() => {});
                 }
                 break;
             }
@@ -2300,6 +2561,16 @@ function initApp() {
             .then(() => {
                 renderStaticUiIcons();
                 renderAllChrome();
+            })
+            .catch(() => {});
+
+        ensureStatusIconSpriteLoaded()
+            .then(() => {
+                if (!state.renamingTabId) {
+                    renderTabStrip();
+                } else {
+                    updateStatusIconFramesInPlace();
+                }
             })
             .catch(() => {});
 

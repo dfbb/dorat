@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <radialGradient id="s21_glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#818CF8" stop-opacity="0.22"/>
+      <stop offset="58%" stop-color="#818CF8" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="s21_collar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ECE7DC"/>
+      <stop offset="50%" stop-color="#D4CEC0"/>
+      <stop offset="100%" stop-color="#A6A096"/>
+    </linearGradient>
+    <linearGradient id="s21_base" x1="8%" y1="0%" x2="92%" y2="100%">
+      <stop offset="0%" stop-color="#FFFDF9"/>
+      <stop offset="48%" stop-color="#E4DFD3"/>
+      <stop offset="100%" stop-color="#9E988E"/>
+    </linearGradient>
+    <clipPath id="s21_dome_clip">
+      <path d="M 8.8 22.6 L 8.8 15.8 A 7.2 7.2 0 0 1 23.2 15.8 L 23.2 22.6 Z"/>
+    </clipPath>
+    <linearGradient id="s21_dome" x1="0%" y1="15%" x2="100%" y2="85%">
+      <stop offset="0%" stop-color="#FCA5A5"/>
+      <stop offset="34%" stop-color="#B91C1C"/>
+      <stop offset="70%" stop-color="#4338CA"/>
+      <stop offset="100%" stop-color="#1E3A8A"/>
+    </linearGradient>
+  </defs>
+  <circle cx="16" cy="15.0" r="11.0" fill="url(#s21_glow)"/>
+  <g opacity="0.62">
+    <path d="M 10.36 7.63 L 9.42 6.34" fill="none" stroke="#1E2430" stroke-width="2.2" stroke-linecap="round" opacity="0.86"/>
+    <path d="M 10.36 7.63 L 9.42 6.34" fill="none" stroke="#EF4444" stroke-width="1.3" stroke-linecap="round"/>
+    <path d="M 10.36 7.63 L 9.42 6.34" fill="none" stroke="#FCA5A5" stroke-width="0.65" stroke-linecap="round"/>
+    <path d="M 16 5.8 L 16 4.2" fill="none" stroke="#1E2430" stroke-width="2.2" stroke-linecap="round" opacity="0.86"/>
+    <path d="M 16 5.8 L 16 4.2" fill="none" stroke="#FDE047" stroke-width="1.3" stroke-linecap="round"/>
+    <path d="M 16 5.8 L 16 4.2" fill="none" stroke="#FEF9C3" stroke-width="0.65" stroke-linecap="round"/>
+    <path d="M 21.64 7.63 L 22.58 6.34" fill="none" stroke="#1E2430" stroke-width="2.2" stroke-linecap="round" opacity="0.86"/>
+    <path d="M 21.64 7.63 L 22.58 6.34" fill="none" stroke="#3B82F6" stroke-width="1.3" stroke-linecap="round"/>
+    <path d="M 21.64 7.63 L 22.58 6.34" fill="none" stroke="#93C5FD" stroke-width="0.65" stroke-linecap="round"/>
+  </g>
+  <ellipse cx="16" cy="29.3" rx="10.2" ry="1.15" fill="#1E2430" opacity="0.18"/>
+  <g clip-path="url(#s21_dome_clip)">
+    <path d="M 8.8 22.6 L 8.8 15.8 A 7.2 7.2 0 0 1 23.2 15.8 L 23.2 22.6 Z" fill="url(#s21_dome)"/>
+    <ellipse cx="16" cy="16.8" rx="2.9" ry="4.1" fill="#E0E7FF" opacity="0.45"/>
+    <path d="M 11.1 19.6 C 11.1 14.5 12.4 11.7 14.7 10.9" fill="none" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round" opacity="0.82"/>
+    <path d="M 10.2 21.6 H 21.8" fill="none" stroke="#FFFFFF" stroke-width="0.9" stroke-linecap="round" opacity="0.45"/>
+  </g>
+  <path d="M 8.8 22.6 L 8.8 15.8 A 7.2 7.2 0 0 1 23.2 15.8 L 23.2 22.6 Z" fill="none" stroke="#1E2430" stroke-width="1.45" stroke-linejoin="round"/>
+  <rect x="7.4" y="22.1" width="17.2" height="2.7" rx="1.1" fill="url(#s21_collar)" stroke="#1E2430" stroke-width="1.35"/>
+  <rect x="5.2" y="24.4" width="21.6" height="3.8" rx="1.5" fill="url(#s21_base)" stroke="#1E2430" stroke-width="1.45"/>
+  <path d="M 7.0 25.5 H 25.0" fill="none" stroke="#FFFFFF" stroke-width="0.9" stroke-linecap="round" opacity="0.78"/>
+  <circle cx="8.0" cy="26.3" r="0.75" fill="#475569"/>
+  <circle cx="24.0" cy="26.3" r="0.75" fill="#475569"/>
+</svg>

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="s32_cloud" x1="12%" y1="6%" x2="88%" y2="94%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="38%" stop-color="#F1F5FF"/>
+      <stop offset="74%" stop-color="#CBD5F5"/>
+      <stop offset="100%" stop-color="#94A3D8"/>
+    </linearGradient>
+  </defs>
+  <ellipse cx="7.4" cy="29.0" rx="3.4" ry="0.75" fill="#1E2430" opacity="0.16"/>
+  <circle cx="7.2" cy="25.2" r="3" fill="url(#s32_cloud)" stroke="#1E2430" stroke-width="1.35"/>
+  <circle cx="6.3" cy="24.3" r="0.9" fill="#FFFFFF" opacity="0.90"/>
+  <g opacity="0.38">
+    <circle cx="11.8" cy="21.4" r="1.45" fill="url(#s32_cloud)" stroke="#1E2430" stroke-width="1.1"/>
+    <circle cx="11.37" cy="20.96" r="0.55" fill="#FFFFFF" opacity="0.90"/>
+  </g>
+</svg>

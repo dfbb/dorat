@@ -83,6 +83,7 @@ const TIMER_WAKE_RETRY: usize = 1;
 const TIMER_SYNC_HOLD: usize = 2;
 const TIMER_OCCLUSION: usize = 3;
 const TIMER_SAVE_GEOMETRY: usize = 4;
+const TIMER_STATUS_ANIM: usize = 5;
 const WAKE_RETRY_MS: u32 = 16;
 const OCCLUSION_POLL_MS: u32 = 250;
 const SAVE_GEOMETRY_DEBOUNCE_MS: u32 = 500;
@@ -427,6 +428,7 @@ fn kill_window_timers(hwnd: HWND) {
         let _ = KillTimer(Some(hwnd), TIMER_SYNC_HOLD);
         let _ = KillTimer(Some(hwnd), TIMER_OCCLUSION);
         let _ = KillTimer(Some(hwnd), TIMER_SAVE_GEOMETRY);
+        let _ = KillTimer(Some(hwnd), TIMER_STATUS_ANIM);
     }
 }
 
@@ -570,6 +572,7 @@ struct WindowState {
     needs_surface_repaint: bool,
     occlusion_timer_armed: bool,
     sync_hold_timer_armed: bool,
+    status_anim_timer_ms: Option<u32>,
     minimized: bool,
     hand_cursor_active: bool,
     geometry_ready: bool,
@@ -625,6 +628,7 @@ impl WindowState {
             needs_surface_repaint: true,
             occlusion_timer_armed: false,
             sync_hold_timer_armed: false,
+            status_anim_timer_ms: None,
             minimized: false,
             hand_cursor_active: false,
             geometry_ready: false,
@@ -925,6 +929,41 @@ impl WindowState {
         }
     }
 
+    fn arm_status_anim_timer(&mut self, interval_ms: u32) {
+        let clamped = interval_ms.clamp(1, 250);
+        if self.status_anim_timer_ms == Some(clamped) {
+            return;
+        }
+        let id = unsafe { SetTimer(Some(self.hwnd), TIMER_STATUS_ANIM, clamped, None) };
+        if id != 0 {
+            self.status_anim_timer_ms = Some(clamped);
+        }
+    }
+
+    fn disarm_status_anim_timer(&mut self) {
+        if self.status_anim_timer_ms.take().is_some() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_STATUS_ANIM);
+            }
+        }
+    }
+
+    fn sync_status_anim_timer(&mut self) {
+        if self.minimized || self.occlusion_timer_armed {
+            self.disarm_status_anim_timer();
+            return;
+        }
+        let desired_ms = self
+            .runtime
+            .as_ref()
+            .and_then(|rt| rt.active_animation_interval_ms())
+            .map(|ms| ms.clamp(1, 250) as u32);
+        match desired_ms {
+            Some(ms) => self.arm_status_anim_timer(ms),
+            None => self.disarm_status_anim_timer(),
+        }
+    }
+
     fn rebuild_renderer(&mut self) -> bool {
         // Release the existing DirectComposition target FIRST so `CreateTargetForHwnd` does not
         // fail with `DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED`.
@@ -971,6 +1010,7 @@ impl WindowState {
             if force {
                 self.needs_surface_repaint = true;
             }
+            self.disarm_status_anim_timer();
             return false;
         }
 
@@ -978,13 +1018,15 @@ impl WindowState {
         let (win_w_dip, win_h_dip) = self.win_size_dip();
         let (cell_w_dip, cell_h_dip) = self.cell_size_dip();
         let preedit = self.ime_preedit.as_deref();
+        let now = Instant::now();
 
-        let (prepared, sync_deadline) = {
+        let (prepared, sync_deadline, skipped_clean) = {
             let Some(rt) = &self.runtime else {
+                self.disarm_status_anim_timer();
                 return false;
             };
             if !force_render {
-                let key = rt.make_render_key(
+                let key = rt.make_render_key_at(
                     PlatformChrome::Windows,
                     win_w_dip,
                     win_h_dip,
@@ -992,30 +1034,58 @@ impl WindowState {
                     cell_w_dip,
                     cell_h_dip,
                     preedit,
+                    now,
                 );
                 if !rt.has_pending_render(self.submitted_gen, self.submitted_key.as_ref(), &key) {
-                    return false;
+                    (None, None, true)
+                } else {
+                    let prepared = rt.prepare_scene_at(
+                        PlatformChrome::Windows,
+                        win_w_dip,
+                        win_h_dip,
+                        self.dpi_scale,
+                        cell_w_dip,
+                        cell_h_dip,
+                        preedit,
+                        self.submitted_gen,
+                        self.submitted_key.as_ref(),
+                        false,
+                        now,
+                    );
+                    let deadline = if prepared.is_none() {
+                        rt.sync_hold_deadline_at(now)
+                    } else {
+                        None
+                    };
+                    (prepared, deadline, false)
                 }
-            }
-            let prepared = rt.prepare_scene(
-                PlatformChrome::Windows,
-                win_w_dip,
-                win_h_dip,
-                self.dpi_scale,
-                cell_w_dip,
-                cell_h_dip,
-                preedit,
-                self.submitted_gen,
-                self.submitted_key.as_ref(),
-                force_render,
-            );
-            let deadline = if prepared.is_none() {
-                rt.sync_hold_deadline()
             } else {
-                None
-            };
-            (prepared, deadline)
+                let prepared = rt.prepare_scene_at(
+                    PlatformChrome::Windows,
+                    win_w_dip,
+                    win_h_dip,
+                    self.dpi_scale,
+                    cell_w_dip,
+                    cell_h_dip,
+                    preedit,
+                    self.submitted_gen,
+                    self.submitted_key.as_ref(),
+                    true,
+                    now,
+                );
+                let deadline = if prepared.is_none() {
+                    rt.sync_hold_deadline_at(now)
+                } else {
+                    None
+                };
+                (prepared, deadline, false)
+            }
         };
+
+        if skipped_clean {
+            self.sync_status_anim_timer();
+            return false;
+        }
 
         let Some(prepared) = prepared else {
             if let Some(deadline) = sync_deadline {
@@ -1025,6 +1095,7 @@ impl WindowState {
                     .clamp(1, 1000) as u32;
                 self.arm_sync_hold_timer(ms);
             }
+            self.sync_status_anim_timer();
             return false;
         };
 
@@ -1038,6 +1109,7 @@ impl WindowState {
         if self.renderer.is_none() && !self.rebuild_renderer() {
             self.needs_surface_repaint = true;
             self.arm_occlusion_timer();
+            self.disarm_status_anim_timer();
             return banner_appeared;
         }
 
@@ -1053,10 +1125,12 @@ impl WindowState {
                 self.submitted_key = Some(prepared.key);
                 self.needs_surface_repaint = false;
                 self.disarm_occlusion_timer();
+                self.sync_status_anim_timer();
             }
             Ok(PresentOutcome::Occluded) => {
                 self.needs_surface_repaint = true;
                 self.arm_occlusion_timer();
+                self.disarm_status_anim_timer();
             }
             Ok(PresentOutcome::DeviceLost) | Err(_) => {
                 if let Err(err) = outcome {
@@ -1078,10 +1152,12 @@ impl WindowState {
                             self.submitted_key = Some(prepared.key);
                             self.needs_surface_repaint = false;
                             self.disarm_occlusion_timer();
+                            self.sync_status_anim_timer();
                         }
                         Ok(PresentOutcome::Occluded) => {
                             self.needs_surface_repaint = true;
                             self.arm_occlusion_timer();
+                            self.disarm_status_anim_timer();
                         }
                         Ok(PresentOutcome::DeviceLost) | Err(_) => {
                             if let Err(err) = retry {
@@ -1092,10 +1168,12 @@ impl WindowState {
                             }
                             self.needs_surface_repaint = true;
                             self.arm_occlusion_timer();
+                            self.disarm_status_anim_timer();
                         }
                     }
                 } else {
                     self.arm_occlusion_timer();
+                    self.disarm_status_anim_timer();
                 }
             }
         }
@@ -1435,6 +1513,7 @@ impl WindowState {
         if wparam.0 == SIZE_MINIMIZED as usize {
             self.minimized = true;
             self.needs_surface_repaint = true;
+            self.disarm_status_anim_timer();
             return false;
         }
         let new_w = (lparam.0 & 0xFFFF) as u32;
@@ -2315,6 +2394,21 @@ fn dispatch_timer(hwnd: HWND, timer_id: usize) {
                 with_state_mut(hwnd, |state| state.flush_geometry_save());
             }
         }
+        TIMER_STATUS_ANIM => {
+            let banner_appeared = unsafe {
+                with_state_mut(hwnd, |state| {
+                    if state.minimized || state.occlusion_timer_armed {
+                        state.disarm_status_anim_timer();
+                        return false;
+                    }
+                    state.render_if_needed(false)
+                })
+                .unwrap_or(false)
+            };
+            if banner_appeared {
+                enforce_min_window_size_if_needed(hwnd);
+            }
+        }
         _ => {}
     }
 }
@@ -2804,6 +2898,7 @@ unsafe extern "system" fn wnd_proc(
                         state.alive.store(false, Ordering::SeqCst);
                         state.occlusion_timer_armed = false;
                         state.sync_hold_timer_armed = false;
+                        state.status_anim_timer_ms = None;
                         runtime_to_close = state.runtime.take();
                         true
                     }

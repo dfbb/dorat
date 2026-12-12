@@ -1,10 +1,12 @@
 use std::collections::HashSet;
 
 use dorat_core::icons::{
-    DEFAULT_WORKSPACE_ICON_ID, WORKSPACE_ICON_COUNT, WORKSPACE_ICONS, is_valid_workspace_icon,
+    DEFAULT_WORKSPACE_ICON_ID, STATUS_FRAMES_PER_STATE, STATUS_ICON_FRAME_COUNT,
+    STATUS_STATE_COUNT, WORKSPACE_ICON_COUNT, WORKSPACE_ICONS, is_valid_workspace_icon,
     normalize_workspace_icon_id, pick_random_workspace_icon_id, random_workspace_icon_id,
-    resolve_workspace_icon, workspace_icon_index,
+    resolve_workspace_icon, status_icon_frame_index, workspace_icon_index,
 };
+use dorat_core::workspace::TabAgentStatus;
 
 #[test]
 fn test_workspace_icons_registry_integrity_and_fallbacks() {
@@ -93,4 +95,35 @@ fn test_random_workspace_icon_selection_avoids_excluded_and_handles_full_set() {
     // Excluding all 64 icons gracefully falls back to a valid preset icon.
     let all_64: Vec<&str> = WORKSPACE_ICONS.iter().map(|m| m.id).collect();
     assert!(is_valid_workspace_icon(pick_random_workspace_icon_id(&all_64)));
+}
+
+#[test]
+fn test_status_icon_frame_index_mapping() {
+    assert_eq!(STATUS_STATE_COUNT, 5);
+    assert_eq!(STATUS_FRAMES_PER_STATE, 8);
+    assert_eq!(STATUS_ICON_FRAME_COUNT, 40);
+
+    for frame in 0..16u8 {
+        assert_eq!(status_icon_frame_index(TabAgentStatus::None, frame), None);
+    }
+
+    let rows = [
+        (TabAgentStatus::Working, 0u8),
+        (TabAgentStatus::Done, 1u8),
+        (TabAgentStatus::Error, 2u8),
+        (TabAgentStatus::Blocked, 3u8),
+        (TabAgentStatus::Idle, 4u8),
+    ];
+    for (status, row) in rows {
+        for frame in 0..8u8 {
+            assert_eq!(
+                status_icon_frame_index(status, frame),
+                Some(row * 8 + frame),
+                "unexpected frame index for {status:?} frame {frame}"
+            );
+        }
+        // Modulo 8 wrap check including u8::MAX.
+        assert_eq!(status_icon_frame_index(status, 11), Some(row * 8 + 3));
+        assert_eq!(status_icon_frame_index(status, u8::MAX), Some(row * 8 + 7));
+    }
 }

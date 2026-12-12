@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
 
@@ -82,6 +83,18 @@ pub enum PtyOutputMsg {
     Exited(PtyExitStatus),
 }
 
+/// Snapshot of the foreground process currently attached to a PTY.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForegroundProcessInfo {
+    /// Short process name (basename or executable name), empty when unreadable.
+    pub name: String,
+    /// Optional script or module hint extracted from `argv` when the foreground
+    /// process is a runtime wrapper (`node`, `bun`, `deno`, `python`, `python3`).
+    pub script_hint: Option<String>,
+    /// `true` when the tab's root shell itself is in the foreground (no active child).
+    pub is_shell: bool,
+}
+
 /// Thread-safe handle owning a spawned native PTY session.
 pub struct PtyHandle {
     #[cfg(unix)]
@@ -138,6 +151,348 @@ impl PtyHandle {
     /// child has exited.
     pub fn foreground_cwd(&self) -> Option<PathBuf> {
         self.inner.foreground_cwd()
+    }
+
+    /// Best-effort snapshot of the foreground process attached to the PTY.
+    ///
+    /// Returns `None` once the child process has exited or when the platform
+    /// query fails. On Windows, `recognizes` is consulted while walking the
+    /// shell's descendant process tree so known agent executables take priority
+    /// over generic wrappers or grandchildren.
+    pub fn foreground_process(
+        &self,
+        recognizes: &dyn Fn(&str) -> bool,
+    ) -> Option<ForegroundProcessInfo> {
+        self.inner.foreground_process(recognizes)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeKind {
+    Node,
+    Bun,
+    Deno,
+    Python,
+}
+
+fn path_basename(raw: &str) -> &str {
+    raw.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+}
+
+fn runtime_kind(executable: &str) -> Option<RuntimeKind> {
+    let base = path_basename(executable).trim();
+    if base.is_empty() {
+        return None;
+    }
+    let lower = base.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .or_else(|| lower.strip_suffix(".bat"))
+        .unwrap_or(&lower);
+    match stem {
+        "node" => Some(RuntimeKind::Node),
+        "bun" => Some(RuntimeKind::Bun),
+        "deno" => Some(RuntimeKind::Deno),
+        "python" | "python3" => Some(RuntimeKind::Python),
+        other
+            if other.strip_prefix("python3.").is_some_and(|rest| {
+                !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+            }) =>
+        {
+            Some(RuntimeKind::Python)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn is_runtime_wrapper(name: &str) -> bool {
+    runtime_kind(name).is_some()
+}
+
+fn runtime_flag_takes_value(runtime: RuntimeKind, arg: &str) -> bool {
+    if arg.contains('=') {
+        return false;
+    }
+    match runtime {
+        RuntimeKind::Node => matches!(
+            arg,
+            "-r" | "--require"
+                | "--import"
+                | "--loader"
+                | "--experimental-loader"
+                | "-C"
+                | "--conditions"
+                | "--env-file"
+                | "--env-file-if-exists"
+                | "--max-old-space-size"
+                | "--title"
+                | "--redirect-warnings"
+                | "--diagnostic-dir"
+                | "--input-type"
+                | "--icu-data-dir"
+                | "--openssl-config"
+                | "--dns-result-order"
+        ),
+        RuntimeKind::Bun => matches!(
+            arg,
+            "-r" | "--preload"
+                | "--cwd"
+                | "--env-file"
+                | "--config"
+                | "--conditions"
+                | "--define"
+                | "--tsconfig-override"
+        ),
+        RuntimeKind::Deno => matches!(
+            arg,
+            "--config"
+                | "--import-map"
+                | "--lock"
+                | "--cert"
+                | "--ext"
+                | "--location"
+                | "--seed"
+                | "--v8-flags"
+        ),
+        RuntimeKind::Python => matches!(arg, "-W" | "-X" | "--check-hash-based-pycs"),
+    }
+}
+
+fn normalize_script_token(token: &str) -> Option<String> {
+    let base = path_basename(token).trim();
+    if base.is_empty() {
+        return None;
+    }
+    let lower = base.to_ascii_lowercase();
+    let stripped = [".mjs", ".cjs", ".mts", ".cts", ".js", ".ts", ".pyw", ".py"]
+        .iter()
+        .find_map(|ext| {
+            if lower.ends_with(ext) && base.len() > ext.len() {
+                Some(&base[..base.len() - ext.len()])
+            } else {
+                None
+            }
+        })
+        .unwrap_or(base);
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+fn normalize_python_module(module: &str) -> Option<String> {
+    let trimmed = module.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    let root = trimmed.split('.').next().unwrap_or("").trim();
+    if root.is_empty() {
+        None
+    } else {
+        Some(root.to_string())
+    }
+}
+
+/// Extracts a normalized script or module name when `argv` invokes a supported
+/// runtime wrapper (`node`, `bun`, `deno`, `python`, `python3`).
+///
+/// Returns `None` for non-runtime executables, bare REPL invocations, inline
+/// script flags (`-e`/`--eval`/`-p`/`--print`/`-c`/`deno eval`), or malformed
+/// argument lists.
+pub fn extract_runtime_script_hint(argv: &[&str]) -> Option<String> {
+    let first = *argv.first()?;
+    let runtime = runtime_kind(first)?;
+
+    let mut i = 1usize;
+    let mut allow_subcommand = matches!(runtime, RuntimeKind::Bun | RuntimeKind::Deno);
+
+    while i < argv.len() {
+        let arg = argv[i];
+        if arg.is_empty() || arg == "-" {
+            return None;
+        }
+
+        if arg == "--" {
+            return argv.get(i + 1).and_then(|s| normalize_script_token(s));
+        }
+
+        if matches!(arg, "-e" | "--eval" | "-p" | "--print" | "-c")
+            || arg.starts_with("--eval=")
+            || arg.starts_with("--print=")
+            || arg.starts_with("-e=")
+            || arg.starts_with("-c=")
+        {
+            return None;
+        }
+
+        if runtime == RuntimeKind::Python {
+            if arg == "-m" {
+                let module = argv.get(i + 1).copied()?;
+                return normalize_python_module(module);
+            }
+            if let Some(rest) = arg.strip_prefix("-m")
+                && !rest.is_empty()
+            {
+                return normalize_python_module(rest);
+            }
+            if arg.starts_with("-c") && !arg.starts_with("--") {
+                return None;
+            }
+        }
+
+        if arg.starts_with('-') {
+            if runtime_flag_takes_value(runtime, arg) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        if allow_subcommand {
+            allow_subcommand = false;
+            if arg == "run" {
+                i += 1;
+                continue;
+            }
+            if runtime == RuntimeKind::Deno && arg == "eval" {
+                return None;
+            }
+        }
+
+        return normalize_script_token(arg);
+    }
+
+    None
+}
+
+/// Parses macOS `sysctl([CTL_KERN, KERN_PROCARGS2, pid])` output into `argv[0..argc]`.
+///
+/// Expected layout: native-endian `i32` `argc`, followed by `exec_path\0`,
+/// followed by zero or more contiguous `\0` alignment padding bytes, followed
+/// by `argc` NUL-terminated `argv` strings (and trailing `envp` entries, which
+/// are ignored). Safely handles truncated buffers (e.g. `ENOMEM` prefixes) by
+/// returning any complete NUL-terminated `argv` entries parsed before truncation.
+pub fn parse_macos_procargs2(buf: &[u8]) -> Option<Vec<String>> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if argc <= 0 {
+        return None;
+    }
+    let argc = argc as usize;
+
+    let exec_nul = buf[4..].iter().position(|&b| b == 0)?;
+    let mut pos = 4 + exec_nul + 1;
+
+    while pos < buf.len() && buf[pos] == 0 {
+        pos += 1;
+    }
+    if pos >= buf.len() {
+        return None;
+    }
+
+    let mut args = Vec::with_capacity(argc.min(64));
+    while args.len() < argc && pos < buf.len() {
+        let Some(rel_nul) = buf[pos..].iter().position(|&b| b == 0) else {
+            break;
+        };
+        let end = pos + rel_nul;
+        args.push(String::from_utf8_lossy(&buf[pos..end]).into_owned());
+        pos = end + 1;
+    }
+
+    if args.is_empty() { None } else { Some(args) }
+}
+
+/// Breadth-first descendant selector for Windows Toolhelp32 process snapshots.
+///
+/// Walks descendants of `shell_pid` up to `max_depth = 16` while guarding
+/// against cycles caused by PID reuse. Prefers the first descendant (in BFS
+/// order) matching `recognizes`; otherwise returns the deepest descendant with
+/// `is_shell = false`, or `is_shell = true` when the shell has no descendants.
+pub fn select_windows_descendant(
+    shell_pid: u32,
+    entries: &[(u32, u32, &str)],
+    recognizes: &dyn Fn(&str) -> bool,
+) -> ForegroundProcessInfo {
+    const MAX_DEPTH: u8 = 16;
+
+    if shell_pid == 0 || entries.is_empty() {
+        return ForegroundProcessInfo {
+            name: String::new(),
+            script_hint: None,
+            is_shell: true,
+        };
+    }
+
+    let mut depths = vec![0u8; entries.len()];
+    let mut visited_pids = HashSet::new();
+    visited_pids.insert(shell_pid);
+
+    let mut frontier = HashSet::new();
+    frontier.insert(shell_pid);
+
+    for depth in 1..=MAX_DEPTH {
+        let mut next_frontier = HashSet::new();
+        for (i, &(pid, parent_pid, _)) in entries.iter().enumerate() {
+            if depths[i] != 0 || pid == 0 {
+                continue;
+            }
+            if frontier.contains(&parent_pid) && visited_pids.insert(pid) {
+                depths[i] = depth;
+                next_frontier.insert(pid);
+            }
+        }
+        if next_frontier.is_empty() {
+            break;
+        }
+        frontier = next_frontier;
+    }
+
+    let mut deepest: Option<(u8, &str)> = None;
+    for depth in 1..=MAX_DEPTH {
+        let mut found_at_depth = false;
+        for (i, &(_, _, exe)) in entries.iter().enumerate() {
+            if depths[i] != depth {
+                continue;
+            }
+            found_at_depth = true;
+            if recognizes(exe) {
+                return ForegroundProcessInfo {
+                    name: exe.to_string(),
+                    script_hint: None,
+                    is_shell: false,
+                };
+            }
+            if deepest.is_none_or(|(best_depth, _)| depth > best_depth) {
+                deepest = Some((depth, exe));
+            }
+        }
+        if !found_at_depth {
+            break;
+        }
+    }
+
+    if let Some((_, exe)) = deepest {
+        ForegroundProcessInfo {
+            name: exe.to_string(),
+            script_hint: None,
+            is_shell: false,
+        }
+    } else {
+        ForegroundProcessInfo {
+            name: String::new(),
+            script_hint: None,
+            is_shell: true,
+        }
     }
 }
 

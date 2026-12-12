@@ -14,7 +14,7 @@ use dorat_core::security::{
     SESSION_TTL, SecurityError, TrustedProxy, extract_session_cookie, format_clear_session_cookie,
     format_session_cookie, is_loopback_host, normalize_remote_host, validate_remote_bind_addr,
 };
-use dorat_core::workspace::{TabExitState, TabMeta, Workspace};
+use dorat_core::workspace::{TabAgentStatus, TabExitState, TabMeta, Workspace};
 use ipnet::IpNet;
 use tokio::io::AsyncWriteExt;
 
@@ -968,6 +968,7 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
                 cwd: Some("/Users/dfbb".to_string()),
                 exit_state: TabExitState::Running,
                 attention: false,
+                agent_status: TabAgentStatus::None,
                 cols: 120,
                 rows: 36,
             }],
@@ -1101,7 +1102,69 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
             assert_eq!(tabs.len(), 1);
             assert_eq!(tabs[0].cols, 80);
             assert_eq!(tabs[0].rows, 25);
+            assert_eq!(tabs[0].agent_status, TabAgentStatus::None);
         }
         other => panic!("expected StateSnapshot, got {other:?}"),
     }
+}
+
+#[test]
+fn test_tab_status_control_frame_and_backward_compat_tab_meta() {
+    let cases = [
+        (TabAgentStatus::None, "none"),
+        (TabAgentStatus::Idle, "idle"),
+        (TabAgentStatus::Working, "working"),
+        (TabAgentStatus::Done, "done"),
+        (TabAgentStatus::Blocked, "blocked"),
+        (TabAgentStatus::Error, "error"),
+    ];
+    for (status, wire_str) in cases {
+        let msg = ServerControl::TabStatus {
+            tab_id: "tab-1".to_string(),
+            status,
+        };
+        let frame = WireFrame::server_control(&msg).unwrap();
+        let encoded = encode_frame(&frame);
+        let decoded = decode_frame(&encoded).unwrap();
+        let WireFrame::ControlJson(json) = decoded else {
+            panic!("expected ControlJson");
+        };
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["type"], "tab_status");
+        assert_eq!(v["tab_id"], "tab-1");
+        assert_eq!(v["status"], wire_str);
+
+        let back: ServerControl = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, msg);
+    }
+
+    // Legacy TabMeta JSON omitting agent_status defaults to TabAgentStatus::None.
+    let legacy_tab_json = r#"{
+        "id": "tab-legacy",
+        "workspace_id": "ws-1",
+        "title": "zsh",
+        "custom_title": null,
+        "cwd": null,
+        "exit_state": {"kind": "running"},
+        "attention": false
+    }"#;
+    let legacy_tab: TabMeta = serde_json::from_str(legacy_tab_json).unwrap();
+    assert_eq!(legacy_tab.agent_status, TabAgentStatus::None);
+    assert_eq!(TabAgentStatus::default(), TabAgentStatus::None);
+
+    // TabMeta with explicit agent_status round-trips through JSON.
+    let active_tab_json = r#"{
+        "id": "tab-active",
+        "workspace_id": "ws-1",
+        "title": "codex",
+        "custom_title": null,
+        "cwd": null,
+        "exit_state": {"kind": "running"},
+        "attention": false,
+        "agent_status": "blocked",
+        "cols": 100,
+        "rows": 30
+    }"#;
+    let active_tab: TabMeta = serde_json::from_str(active_tab_json).unwrap();
+    assert_eq!(active_tab.agent_status, TabAgentStatus::Blocked);
 }

@@ -4,8 +4,9 @@
 
 use dorat_core::Rgb;
 use dorat_core::grid::{MIN_COLS, MIN_ROWS, ViewportTransform};
-use dorat_core::icons::UiIconId;
+use dorat_core::icons::{STATUS_FRAMES_PER_STATE, UiIconId, status_icon_frame_index};
 use dorat_core::theme::{ChromePalette, GhosttyTheme, SelectionColor};
+use dorat_core::workspace::TabAgentStatus;
 use dorat_vt::{CursorStyle, RenderFrame, UnderlineStyle};
 use smallvec::SmallVec;
 
@@ -17,6 +18,35 @@ use crate::modals::{
 };
 use crate::text_field::{TextFieldState, is_wide_ui_char, measure_prefix_width};
 
+/// Animation frame step (ms) for fast status states (`Working | Done | Error | Blocked`, 8 FPS).
+pub const STATUS_ANIM_FAST_STEP_MS: u64 = 125;
+
+/// Animation frame step (ms) for `Idle` status state (`zzz` thought bubble, 4 FPS).
+pub const STATUS_ANIM_IDLE_STEP_MS: u64 = 250;
+
+/// Returns the per-frame step duration (ms) for a [`TabAgentStatus`], or `None` when static/hidden.
+#[inline]
+pub const fn status_anim_step_ms(status: TabAgentStatus) -> Option<u64> {
+    match status {
+        TabAgentStatus::None => None,
+        TabAgentStatus::Idle => Some(STATUS_ANIM_IDLE_STEP_MS),
+        TabAgentStatus::Working
+        | TabAgentStatus::Done
+        | TabAgentStatus::Error
+        | TabAgentStatus::Blocked => Some(STATUS_ANIM_FAST_STEP_MS),
+    }
+}
+
+/// Computes the `0..40` status atlas frame index for `status` at `elapsed_ms` since animation epoch.
+#[inline]
+pub const fn status_anim_frame_at_elapsed(status: TabAgentStatus, elapsed_ms: u64) -> Option<u8> {
+    let Some(step_ms) = status_anim_step_ms(status) else {
+        return None;
+    };
+    let frame = ((elapsed_ms / step_ms) % (STATUS_FRAMES_PER_STATE as u64)) as u8;
+    status_icon_frame_index(status, frame)
+}
+
 /// Identifies which GPU icon atlas an [`IconInstance`] samples from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IconAtlasKind {
@@ -25,6 +55,8 @@ pub enum IconAtlasKind {
     Workspace,
     /// 4×4 grid (`256×256`) of 16 modern Macintosh UI control icons.
     Ui,
+    /// 8×8 grid (`512×512`) of 40 animated agent status icon frames (rows `0..4`, 8 frames each).
+    Status,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -55,7 +87,7 @@ pub struct IconInstance {
     pub y: f32,
     pub w: f32,
     pub h: f32,
-    pub icon_index: u8, // 0..63 for Workspace (8x8), 0..15 for Ui (4x4)
+    pub icon_index: u8, // 0..63 for Workspace (8x8), 0..15 for Ui (4x4), 0..39 for Status (8x8)
     pub alpha: f32,
     pub atlas: IconAtlasKind,
 }
@@ -123,6 +155,35 @@ pub fn build_scene(
     opacity: f32,
     focused: bool,
     preedit: Option<&str>,
+) -> SceneFrame {
+    build_scene_with_status_anim(
+        render_frame,
+        chrome,
+        theme,
+        palette,
+        cell_w,
+        cell_h,
+        opacity,
+        focused,
+        preedit,
+        0,
+    )
+}
+
+/// Builds a complete GPU `SceneFrame` with tab agent status icon frames sampled at
+/// `status_anim_elapsed_ms` relative to the window's monotonic animation epoch.
+#[allow(clippy::too_many_arguments)]
+pub fn build_scene_with_status_anim(
+    render_frame: Option<&RenderFrame>,
+    chrome: ChromeLayout,
+    theme: &GhosttyTheme,
+    palette: &ChromePalette,
+    cell_w: f32,
+    cell_h: f32,
+    opacity: f32,
+    focused: bool,
+    preedit: Option<&str>,
+    status_anim_elapsed_ms: u64,
 ) -> SceneFrame {
     let opacity = if opacity.is_finite() {
         opacity.clamp(0.1, 1.0)
@@ -221,6 +282,7 @@ pub fn build_scene(
         &chrome,
         palette,
         ui_scale,
+        status_anim_elapsed_ms,
         &mut overlay_quads,
         &mut overlay_glyphs,
         &mut overlay_icons,
@@ -709,6 +771,7 @@ fn emit_chrome(
     chrome: &ChromeLayout,
     palette: &ChromePalette,
     ui_scale: f32,
+    status_anim_elapsed_ms: u64,
     overlay_quads: &mut Vec<QuadInstance>,
     overlay_glyphs: &mut Vec<GlyphRequest>,
     overlay_icons: &mut Vec<IconInstance>,
@@ -809,7 +872,32 @@ fn emit_chrome(
         }
 
         let mut text_x = tab.rect.x + 8.0;
-        if tab.exited_abnormal || tab.attention {
+        if let Some(frame_idx) =
+            status_anim_frame_at_elapsed(tab.agent_status, status_anim_elapsed_ms)
+        {
+            let max_icon_sz = 15.0_f32.min((tab.rect.h - 4.0).max(0.0));
+            let (icon_x, icon_sz) = if tab.rect.w < 44.0 {
+                let ix = tab.rect.x + 3.0;
+                let sz = (tab.close_rect.x - ix - 1.0).clamp(0.0, max_icon_sz);
+                (ix, sz)
+            } else {
+                let ix = tab.rect.x + 6.0;
+                let sz = max_icon_sz.min((tab.close_rect.x - ix - 1.0).max(0.0));
+                (ix, sz)
+            };
+            if icon_sz > 0.0 {
+                overlay_icons.push(IconInstance {
+                    x: icon_x,
+                    y: tab.rect.y + (tab.rect.h - icon_sz) * 0.5,
+                    w: icon_sz,
+                    h: icon_sz,
+                    icon_index: frame_idx,
+                    alpha: 1.0,
+                    atlas: IconAtlasKind::Status,
+                });
+            }
+            text_x = icon_x + icon_sz + 4.0;
+        } else if tab.exited_abnormal || tab.attention {
             let dot_color = if tab.exited_abnormal {
                 palette.danger
             } else {

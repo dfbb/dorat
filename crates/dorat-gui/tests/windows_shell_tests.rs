@@ -1,20 +1,24 @@
 use std::collections::HashSet;
 
 use dorat_client::{
-    ActiveModal, ChromeLayout, ChromeViewState, EXIT_BANNER_HEIGHT, HitTarget, ModalAction,
-    PlatformChrome, PopoverKind, RectF, SettingsCategory, SettingsFields,
+    ActiveModal, ChromeLayout, ChromeViewState, EXIT_BANNER_HEIGHT, HitTarget, IconAtlasKind,
+    ModalAction, PlatformChrome, PopoverKind, RectF, SettingsCategory, SettingsFields,
     TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics,
-    min_desktop_window_size,
+    build_scene_with_status_anim, min_desktop_window_size,
 };
 use dorat_core::config::Config;
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
 use dorat_core::history_format::WindowGeometry;
-use dorat_core::icons::{UI_ICON_COUNT, WORKSPACE_ICON_COUNT};
+use dorat_core::icons::{
+    STATUS_ICON_FRAME_COUNT, UI_ICON_COUNT, WORKSPACE_ICON_COUNT, status_icon_frame_index,
+};
 use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods, KeybindingsConfig};
-use dorat_core::workspace::{TabExitState, TabMeta, Workspace};
+use dorat_core::theme::{derive_chrome_palette, resolve_theme_spec};
+use dorat_core::workspace::{TabAgentStatus, TabExitState, TabMeta, Workspace};
 use dorat_gui::icons_atlas::{
-    APP_ICON_ICO, ICON_ATLAS_BYTE_LEN, ICON_ATLAS_DIM, ICON_TILE_PX, UI_ICON_ATLAS_BYTE_LEN,
-    UI_ICON_ATLAS_DIM, UI_ICON_TILE_PX, ui_icon_atlas_bgra, ui_icon_uv_px,
+    APP_ICON_ICO, ICON_ATLAS_BYTE_LEN, ICON_ATLAS_DIM, ICON_TILE_PX, STATUS_ICON_ATLAS_BYTE_LEN,
+    STATUS_ICON_ATLAS_DIM, STATUS_ICON_TILE_PX, UI_ICON_ATLAS_BYTE_LEN, UI_ICON_ATLAS_DIM,
+    UI_ICON_TILE_PX, status_icon_atlas_bgra, status_icon_uv_px, ui_icon_atlas_bgra, ui_icon_uv_px,
     workspace_icon_atlas_bgra, workspace_icon_uv_px,
 };
 use dorat_gui::win_chrome::{
@@ -51,6 +55,7 @@ fn sample_windows_chrome(win_w: f32, win_h: f32, popover: PopoverKind) -> Chrome
             rows: 25,
             exit_state: TabExitState::Running,
             attention: false,
+            agent_status: TabAgentStatus::None,
         },
         TabMeta {
             id: "tab-2".to_string(),
@@ -62,6 +67,7 @@ fn sample_windows_chrome(win_w: f32, win_h: f32, popover: PopoverKind) -> Chrome
             rows: 25,
             exit_state: TabExitState::Running,
             attention: false,
+            agent_status: TabAgentStatus::None,
         },
     ];
     let state = ChromeViewState {
@@ -453,6 +459,7 @@ fn test_min_desktop_window_size_80x25_and_dpi_track_scaling() {
                 signal: None,
             },
             attention: false,
+            agent_status: TabAgentStatus::None,
         }],
         active_tab_id: Some("tab-1".to_string()),
         ..ChromeViewState::default()
@@ -584,6 +591,7 @@ fn test_windows_chrome_icon_only_workspace_and_64_icon_picker_hit_test() {
             rows: 25,
             exit_state: TabExitState::Running,
             attention: false,
+            agent_status: TabAgentStatus::None,
         }],
         active_tab_id: Some("tab-1".to_string()),
         active_modal: ActiveModal::WorkspaceIconPicker {
@@ -662,6 +670,146 @@ fn test_ui_icon_atlas_bgra_and_uv_bounds() {
     assert_eq!(ui_icon_uv_px(15), (192.0, 192.0));
     assert_eq!(ui_icon_uv_px(UI_ICON_COUNT as u8), (0.0, 0.0));
     assert_eq!(ui_icon_uv_px(255), (0.0, 0.0));
+}
+
+#[test]
+fn test_status_icon_atlas_bgra_uv_bounds_and_scene_batching() {
+    assert_eq!(STATUS_ICON_ATLAS_DIM, 512);
+    assert_eq!(STATUS_ICON_TILE_PX, 64);
+    assert_eq!(STATUS_ICON_ATLAS_BYTE_LEN, 512 * 512 * 4);
+
+    let bgra = status_icon_atlas_bgra();
+    assert_eq!(bgra.len(), STATUS_ICON_ATLAS_BYTE_LEN);
+
+    let mut seen_origins = HashSet::new();
+    for idx in 0..STATUS_ICON_FRAME_COUNT {
+        let (ux, uy) = status_icon_uv_px(idx as u8);
+        let ux_u = ux as u32;
+        let uy_u = uy as u32;
+        assert!(
+            ux_u + STATUS_ICON_TILE_PX <= STATUS_ICON_ATLAS_DIM,
+            "status frame {idx} X origin {ux_u} overflows 512px atlas"
+        );
+        assert!(
+            uy_u + STATUS_ICON_TILE_PX <= STATUS_ICON_ATLAS_DIM,
+            "status frame {idx} Y origin {uy_u} overflows 512px atlas"
+        );
+        assert!(
+            seen_origins.insert((ux_u, uy_u)),
+            "duplicate UV origin for status frame index {idx}"
+        );
+
+        let mut has_visible_alpha = false;
+        for y in uy_u..(uy_u + STATUS_ICON_TILE_PX) {
+            for x in ux_u..(ux_u + STATUS_ICON_TILE_PX) {
+                if bgra[((y * STATUS_ICON_ATLAS_DIM + x) * 4 + 3) as usize] > 0 {
+                    has_visible_alpha = true;
+                    break;
+                }
+            }
+            if has_visible_alpha {
+                break;
+            }
+        }
+        assert!(has_visible_alpha, "status frame {idx} is completely transparent");
+    }
+
+    // Rows 5..7 (y = 320..512) must remain completely transparent.
+    for y in (5 * STATUS_ICON_TILE_PX)..STATUS_ICON_ATLAS_DIM {
+        for x in 0..STATUS_ICON_ATLAS_DIM {
+            assert_eq!(
+                bgra[((y * STATUS_ICON_ATLAS_DIM + x) * 4 + 3) as usize],
+                0,
+                "padding row pixel ({x}, {y}) must be transparent"
+            );
+        }
+    }
+
+    assert_eq!(status_icon_uv_px(0), (0.0, 0.0));
+    assert_eq!(status_icon_uv_px(7), (448.0, 0.0));
+    assert_eq!(status_icon_uv_px(8), (0.0, 64.0));
+    assert_eq!(status_icon_uv_px(39), (448.0, 256.0));
+    assert_eq!(status_icon_uv_px(STATUS_ICON_FRAME_COUNT as u8), (0.0, 0.0));
+    assert_eq!(status_icon_uv_px(255), (0.0, 0.0));
+
+    // Verify Windows scene emits IconAtlasKind::Status alongside Workspace & Ui icons
+    // with valid status atlas UVs (no shader changes needed).
+    let ws = Workspace {
+        id: "ws-1".to_string(),
+        name: Some("Work".to_string()),
+        color: "#89b4fa".to_string(),
+        icon: "terminal".to_string(),
+        tab_ids: vec!["tab-1".to_string(), "tab-2".to_string()],
+        last_active_tab_id: Some("tab-1".to_string()),
+    };
+    let tabs = vec![
+        TabMeta {
+            id: "tab-1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            title: "codex".to_string(),
+            custom_title: None,
+            cwd: None,
+            cols: 80,
+            rows: 25,
+            exit_state: TabExitState::Running,
+            attention: false,
+            agent_status: TabAgentStatus::Working,
+        },
+        TabMeta {
+            id: "tab-2".to_string(),
+            workspace_id: "ws-1".to_string(),
+            title: "idle".to_string(),
+            custom_title: None,
+            cwd: None,
+            cols: 80,
+            rows: 25,
+            exit_state: TabExitState::Running,
+            attention: false,
+            agent_status: TabAgentStatus::Idle,
+        },
+    ];
+    let chrome = ChromeLayout::compute(
+        PlatformChrome::Windows,
+        1040.0,
+        680.0,
+        &ChromeViewState {
+            workspaces: vec![ws],
+            active_workspace_id: Some("ws-1".to_string()),
+            tabs,
+            active_tab_id: Some("tab-1".to_string()),
+            ..ChromeViewState::default()
+        },
+    );
+    let theme = resolve_theme_spec("Catppuccin Mocha", true, &[]);
+    let palette = derive_chrome_palette(&theme);
+    let scene = build_scene_with_status_anim(
+        None,
+        chrome,
+        &theme,
+        &palette,
+        8.0,
+        16.0,
+        1.0,
+        true,
+        None,
+        250,
+    );
+    let status_icons: Vec<_> = scene
+        .overlay_icons
+        .iter()
+        .filter(|i| i.atlas == IconAtlasKind::Status)
+        .collect();
+    assert_eq!(status_icons.len(), 2);
+    assert_eq!(
+        status_icons[0].icon_index,
+        status_icon_frame_index(TabAgentStatus::Working, 2).unwrap()
+    );
+    assert_eq!(
+        status_icons[1].icon_index,
+        status_icon_frame_index(TabAgentStatus::Idle, 1).unwrap()
+    );
+    assert_eq!(status_icon_uv_px(status_icons[0].icon_index), (128.0, 0.0));
+    assert_eq!(status_icon_uv_px(status_icons[1].icon_index), (64.0, 256.0));
 }
 
 #[test]
@@ -755,6 +903,11 @@ fn test_windows_shell_has_zero_native_dialogs_and_wires_v2_hooks() {
         "inline_tab_rename.is_some()",
         "committed_cell_dip",
         "preview_resized_dirty",
+        "TIMER_STATUS_ANIM",
+        "arm_status_anim_timer",
+        "disarm_status_anim_timer",
+        "make_render_key_at",
+        "prepare_scene_at",
     ] {
         assert!(
             window_src.contains(required),
@@ -768,6 +921,10 @@ fn test_windows_shell_has_zero_native_dialogs_and_wires_v2_hooks() {
         "RSSetScissorRects",
         "ui_icon_atlas_bgra",
         "IconAtlasKind::Ui",
+        "status_icon_atlas_bgra",
+        "status_icon_srv",
+        "status_icon_uv_px",
+        "IconAtlasKind::Status",
         "overlay_layers",
     ] {
         assert!(

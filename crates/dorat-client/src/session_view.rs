@@ -44,7 +44,10 @@ use crate::modals::{
     ActiveModal, ContextMenuState, InlineTabRename, ModalLayoutInput, SettingsCategory,
     SettingsFields, ThemeFilter, ThemeTargetMode, build_theme_swatches, compute_modal_layout,
 };
-use crate::render_scene::{SceneFrame, build_scene};
+use crate::render_scene::{
+    STATUS_ANIM_FAST_STEP_MS, SceneFrame, build_scene_with_status_anim,
+    status_anim_frame_at_elapsed, status_anim_step_ms,
+};
 use crate::runtime::ClientAction;
 use crate::text_field::TextFieldState;
 
@@ -283,6 +286,7 @@ pub struct WindowSessionView {
     last_mouse_mods: KeyMods,
     url_mouse_down: Option<(f32, f32, String)>,
     suppressed_url_mouse_down: bool,
+    anim_epoch: Instant,
     dirty_gen: u64,
     config_gen: u64,
 }
@@ -367,6 +371,7 @@ impl WindowSessionView {
             last_mouse_mods: KeyMods::NONE,
             url_mouse_down: None,
             suppressed_url_mouse_down: false,
+            anim_epoch: Instant::now(),
             dirty_gen: 1,
             config_gen: 1,
         }
@@ -413,6 +418,93 @@ impl WindowSessionView {
 
     pub fn config_gen(&self) -> u64 {
         self.config_gen
+    }
+
+    /// Monotonic base instant used to compute tab agent status icon animation frames.
+    pub fn anim_epoch(&self) -> Instant {
+        self.anim_epoch
+    }
+
+    fn viewed_workspace_tab_metas(&self) -> impl Iterator<Item = &TabMeta> {
+        let ws = self
+            .viewed_workspace_id
+            .as_deref()
+            .and_then(|ws_id| self.workspaces.iter().find(|w| w.id == ws_id));
+        ws.into_iter()
+            .flat_map(|ws| ws.tab_ids.iter())
+            .filter_map(|tid| self.tabs.get(tid))
+    }
+
+    #[inline]
+    fn status_anim_elapsed_ms_at(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.anim_epoch)
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64
+    }
+
+    /// Returns the demand-only animation interval (ms) for tabs visible in the currently
+    /// viewed workspace:
+    /// - `Some(125)` (8 FPS) if any visible tab is `Working | Done | Error | Blocked`;
+    /// - `Some(250)` (4 FPS) if any visible tab is `Idle` (and none are fast-tier);
+    /// - `None` if all visible tabs are `None` or the workspace is empty (zero timers).
+    pub fn active_animation_interval_ms(&self) -> Option<u64> {
+        let mut min_step: Option<u64> = None;
+        for tab in self.viewed_workspace_tab_metas() {
+            if let Some(step) = status_anim_step_ms(tab.agent_status) {
+                min_step = Some(match min_step {
+                    Some(cur) => cur.min(step),
+                    None => step,
+                });
+                if min_step == Some(STATUS_ANIM_FAST_STEP_MS) {
+                    break;
+                }
+            }
+        }
+        min_step
+    }
+
+    /// Returns milliseconds remaining until the next animation frame boundary (+1ms guard
+    /// clamped to `1..=step_ms` so sub-millisecond early timer wakeups never miss a frame),
+    /// or `None` when no visible tab in the active workspace is animating.
+    pub fn next_animation_delay_ms_at(&self, now: Instant) -> Option<u64> {
+        let step_ms = self.active_animation_interval_ms()?;
+        let elapsed_ms = self.status_anim_elapsed_ms_at(now);
+        let remaining = step_ms - (elapsed_ms % step_ms);
+        Some(remaining.saturating_add(1).clamp(1, step_ms))
+    }
+
+    pub fn next_animation_delay_ms(&self) -> Option<u64> {
+        self.next_animation_delay_ms_at(Instant::now())
+    }
+
+    /// Computes a deterministic signature of currently visible tabs' `(status, frame_index)`
+    /// at `now`. Always returns `0` when no visible tab in the active workspace is animating.
+    pub fn status_anim_signature_at(&self, now: Instant) -> u64 {
+        let elapsed_ms = self.status_anim_elapsed_ms_at(now);
+        let mut has_any = false;
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for (idx, tab) in self.viewed_workspace_tab_metas().enumerate() {
+            if let Some(frame_idx) = status_anim_frame_at_elapsed(tab.agent_status, elapsed_ms) {
+                has_any = true;
+                for b in (idx as u32).to_le_bytes() {
+                    hash ^= u64::from(b);
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                hash ^= u64::from(frame_idx);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        if !has_any {
+            0
+        } else if hash == 0 {
+            1
+        } else {
+            hash
+        }
+    }
+
+    pub fn status_anim_signature(&self) -> u64 {
+        self.status_anim_signature_at(Instant::now())
     }
 
     pub fn mark_dirty(&mut self) {
@@ -1110,6 +1202,15 @@ impl WindowSessionView {
                 }
                 self.mark_dirty();
                 effects.actions.push(ClientAction::Redraw);
+            }
+            ServerControl::TabStatus { tab_id, status } => {
+                if let Some(tab) = self.tabs.get_mut(&tab_id)
+                    && tab.agent_status != status
+                {
+                    tab.agent_status = status;
+                    self.mark_dirty();
+                    effects.actions.push(ClientAction::Redraw);
+                }
             }
             ServerControl::DesktopNotification {
                 tab_id: _,
@@ -2766,6 +2867,22 @@ impl WindowSessionView {
         cell_h: f32,
         preedit: Option<&str>,
     ) -> Result<SceneFrame, ClientViewError> {
+        self.build_scene_at(platform, win_w, win_h, cell_w, cell_h, preedit, Instant::now())
+    }
+
+    /// Deterministic-clock variant of [`Self::build_scene`] sampling tab agent status animation
+    /// frames at `now`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_scene_at(
+        &mut self,
+        platform: PlatformChrome,
+        win_w: f32,
+        win_h: f32,
+        cell_w: f32,
+        cell_h: f32,
+        preedit: Option<&str>,
+        now: Instant,
+    ) -> Result<SceneFrame, ClientViewError> {
         self.last_win_size = (win_w, win_h);
         let mut chrome_state = self.chrome_view_state();
         chrome_state.is_macos = platform == PlatformChrome::MacOs;
@@ -2780,7 +2897,8 @@ impl WindowSessionView {
             None
         };
 
-        let scene = build_scene(
+        let elapsed_ms = self.status_anim_elapsed_ms_at(now);
+        let scene = build_scene_with_status_anim(
             active_frame.as_ref(),
             chrome,
             &self.resolved_theme,
@@ -2790,6 +2908,7 @@ impl WindowSessionView {
             self.local_config.opacity,
             self.focused,
             preedit,
+            elapsed_ms,
         );
         Ok(scene)
     }

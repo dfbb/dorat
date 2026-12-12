@@ -10,7 +10,7 @@ use dorat_core::protocol::{
     ClientControl, ClientKind, PROTOCOL_VERSION, ResizeReason, ServerControl, SnapshotPhase,
     WireFrame, read_ipc_frame, write_ipc_frame,
 };
-use dorat_core::workspace::TabExitState;
+use dorat_core::workspace::{TabAgentStatus, TabExitState};
 #[cfg(unix)]
 use dorat_server::ServerError;
 use dorat_server::{
@@ -4113,6 +4113,210 @@ async fn test_osc_empty_title_after_coding_agent_exit_never_leaves_blank_tab_tit
     let (_, tabs_ws, _) = mgr.workspaces_snapshot();
     let t2_ws = tabs_ws.iter().find(|t| t.id == tab2_id).unwrap();
     assert_eq!(t2_ws.title, "Terminal");
+
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_osc7501_live_tab_emits_tab_status_and_state_snapshot() {
+    let tmp = TempDirGuard::new("osc7501-tab-status");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+    let mgr = ServerManager::new(opts).expect("create server manager");
+
+    let (cid, mut out) = mgr.register_client(true, None);
+    mgr.process_client_control(
+        cid,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut out);
+
+    let (_, tabs, _) = mgr.workspaces_snapshot();
+    let tab_id = tabs[0].id.clone();
+    assert_eq!(tabs[0].agent_status, TabAgentStatus::None);
+
+    // 1. OSC 7501 working -> emits incremental ServerControl::TabStatus and updates StateSnapshot.
+    assert!(mgr.inject_tab_output(&tab_id, b"\x1b]7501;state=working:app=codex\x07".to_vec()));
+    let working_ctrl = recv_control_until(&mut out, Duration::from_secs(2), |c| {
+        matches!(
+            c,
+            ServerControl::TabStatus {
+                tab_id: tid,
+                status: TabAgentStatus::Working
+            } if tid == &tab_id
+        )
+    })
+    .await;
+    assert!(
+        working_ctrl.is_some(),
+        "expected ServerControl::TabStatus(Working) after OSC 7501 working"
+    );
+
+    // Verify ListState StateSnapshot carries up-to-date TabMeta.agent_status.
+    mgr.process_client_control(cid, ClientControl::ListState)
+        .await
+        .unwrap();
+    let snap = recv_control_until(&mut out, Duration::from_secs(2), |c| {
+        matches!(c, ServerControl::StateSnapshot { .. })
+    })
+    .await
+    .expect("expected StateSnapshot");
+    if let ServerControl::StateSnapshot { tabs, .. } = snap {
+        let meta = tabs.iter().find(|t| t.id == tab_id).expect("tab in snapshot");
+        assert_eq!(meta.agent_status, TabAgentStatus::Working);
+    }
+
+    // 2. Background tab `done` followed by trailing `idle` keeps unread Done latched (Review Focus #2).
+    assert!(mgr.inject_tab_output(&tab_id, b"\x1b]7501;state=done\x07".to_vec()));
+    let done_ctrl = recv_control_until(&mut out, Duration::from_secs(2), |c| {
+        matches!(
+            c,
+            ServerControl::TabStatus {
+                tab_id: tid,
+                status: TabAgentStatus::Done
+            } if tid == &tab_id
+        )
+    })
+    .await;
+    assert!(done_ctrl.is_some(), "expected TabStatus(Done)");
+
+    assert!(mgr.inject_tab_output(&tab_id, b"\x1b]7501;state=idle\x07".to_vec()));
+    let (_, tabs_after_idle, _) = mgr.workspaces_snapshot();
+    assert_eq!(
+        tabs_after_idle
+            .iter()
+            .find(|t| t.id == tab_id)
+            .unwrap()
+            .agent_status,
+        TabAgentStatus::Done,
+        "trailing OSC 7501 idle must not erase latched background Done"
+    );
+
+    // 3. OSC 7501 clear releases osc_active and returns tab status to None.
+    assert!(mgr.inject_tab_output(&tab_id, b"\x1b]7501;state=clear\x07".to_vec()));
+    let clear_ctrl = recv_control_until(&mut out, Duration::from_secs(2), |c| {
+        matches!(
+            c,
+            ServerControl::TabStatus {
+                tab_id: tid,
+                status: TabAgentStatus::None
+            } if tid == &tab_id
+        )
+    })
+    .await;
+    assert!(clear_ctrl.is_some(), "expected TabStatus(None) after clear");
+
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_abnormal_tab_exit_sets_error_status_and_restart_clears_it() {
+    let tmp = TempDirGuard::new("abnormal-exit-agent-status");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+    let mgr = ServerManager::new(opts).expect("create server manager");
+
+    let (cid, mut out) = mgr.register_client(true, None);
+    mgr.process_client_control(
+        cid,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut out);
+
+    let (_, tabs, _) = mgr.workspaces_snapshot();
+    let tab_id = tabs[0].id.clone();
+
+    mgr.spawn_custom_command_in_tab(
+        &tab_id,
+        Some("/bin/sh".to_string()),
+        vec!["-c".to_string(), "exit 42".to_string()],
+        None,
+    )
+    .expect("spawn failing command");
+
+    let err_ctrl = recv_control_until(&mut out, Duration::from_secs(5), |c| {
+        matches!(
+            c,
+            ServerControl::TabStatus {
+                tab_id: tid,
+                status: TabAgentStatus::Error
+            } if tid == &tab_id
+        )
+    })
+    .await;
+    assert!(
+        err_ctrl.is_some(),
+        "abnormal root PTY exit must emit ServerControl::TabStatus(Error)"
+    );
+
+    // Focus and PtyInput must NOT clear root-PTY ExitedAbnormal Error.
+    mgr.process_client_control(
+        cid,
+        ClientControl::SetFocus {
+            tab_id: Some(tab_id.clone()),
+            focused: true,
+        },
+    )
+    .await
+    .unwrap();
+    mgr.process_client_frame(
+        cid,
+        WireFrame::PtyInput {
+            tab_id: tab_id.clone(),
+            data: Bytes::from_static(b"ls\r"),
+        },
+    )
+    .await
+    .unwrap();
+    let (_, tabs_still_err, _) = mgr.workspaces_snapshot();
+    assert_eq!(
+        tabs_still_err
+            .iter()
+            .find(|t| t.id == tab_id)
+            .unwrap()
+            .agent_status,
+        TabAgentStatus::Error
+    );
+
+    // RestartTab clears Error back to None.
+    mgr.process_client_control(
+        cid,
+        ClientControl::RestartTab {
+            tab_id: tab_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let cleared = recv_control_until(&mut out, Duration::from_secs(5), |c| {
+        matches!(
+            c,
+            ServerControl::TabStatus {
+                tab_id: tid,
+                status: TabAgentStatus::None
+            } if tid == &tab_id
+        )
+    })
+    .await;
+    assert!(
+        cleared.is_some(),
+        "RestartTab must clear TabAgentStatus::Error back to None"
+    );
 
     mgr.shutdown();
 }

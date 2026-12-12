@@ -1,0 +1,789 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+    STATUS_STATES,
+    STATUS_FRAMES_PER_STATE,
+    normalizeTabAgentStatus,
+    statusSymbolId,
+    statusStepMs,
+    ensureStatusIconSpriteLoaded,
+    createStatusIconSvg,
+} from "../js/icons.js";
+import {
+    createInitialViewState,
+    reconcileStateSnapshot,
+    applyTabStatusMessage,
+    computeActiveStatusAnimIntervalMs,
+    createTabStripController,
+} from "../js/app.js";
+
+function createFakeTimerHarness(startMs = 1000) {
+    let nowMs = startMs;
+    let nextId = 1;
+    const activeTimers = new Map();
+    const history = [];
+
+    const setTimeoutImpl = (fn, delayMs) => {
+        const id = nextId++;
+        const delay = Number(delayMs) || 0;
+        const entry = {
+            id,
+            fn,
+            delay,
+            fireAt: nowMs + delay,
+            cleared: false,
+        };
+        activeTimers.set(id, entry);
+        history.push({ op: "set", id, delay, at: nowMs });
+        return id;
+    };
+
+    const clearTimeoutImpl = (id) => {
+        const entry = activeTimers.get(id);
+        if (entry) {
+            entry.cleared = true;
+            activeTimers.delete(id);
+            history.push({ op: "clear", id, at: nowMs });
+        }
+    };
+
+    const advanceBy = (deltaMs) => {
+        const targetMs = nowMs + deltaMs;
+        let fired = 0;
+        while (true) {
+            let earliest = null;
+            for (const entry of activeTimers.values()) {
+                if (entry.fireAt <= targetMs) {
+                    if (!earliest || entry.fireAt < earliest.fireAt || (entry.fireAt === earliest.fireAt && entry.id < earliest.id)) {
+                        earliest = entry;
+                    }
+                }
+            }
+            if (!earliest) {
+                break;
+            }
+            activeTimers.delete(earliest.id);
+            nowMs = earliest.fireAt;
+            fired += 1;
+            earliest.fn();
+        }
+        nowMs = targetMs;
+        return fired;
+    };
+
+    const listActive = () => Array.from(activeTimers.values());
+
+    return {
+        now: () => nowMs,
+        setTimeoutImpl,
+        clearTimeoutImpl,
+        advanceBy,
+        listActive,
+        get activeCount() {
+            return activeTimers.size;
+        },
+        history,
+    };
+}
+
+function createMockTabStripDom() {
+    let detachBlurCount = 0;
+    let replaceChildrenCount = 0;
+    const docListeners = new Map();
+
+    const containsNode = (root, target) => {
+        if (!root || !target) return false;
+        if (root === target) return true;
+        for (const child of root.children) {
+            if (containsNode(child, target)) return true;
+        }
+        return false;
+    };
+
+    const matchesSelector = (el, selector) => {
+        if (selector.startsWith(".")) {
+            return el.classList.contains(selector.slice(1));
+        }
+        return el.tag === selector;
+    };
+
+    const queryInSubtree = (root, selector) => {
+        for (const child of root.children) {
+            if (matchesSelector(child, selector)) return child;
+            const nested = queryInSubtree(child, selector);
+            if (nested) return nested;
+        }
+        return null;
+    };
+
+    const queryAllInSubtree = (root, selector, out = []) => {
+        for (const child of root.children) {
+            if (matchesSelector(child, selector)) out.push(child);
+            queryAllInSubtree(child, selector, out);
+        }
+        return out;
+    };
+
+    const makeEl = (tag, ns = null) => {
+        const listeners = new Map();
+        const classes = new Set();
+        const el = {
+            tag,
+            ns,
+            type: "",
+            attrs: new Map(),
+            children: [],
+            style: {},
+            textContent: "",
+            title: "",
+            disabled: false,
+            value: "",
+            placeholder: "",
+            maxLength: 0,
+            selectionStart: 0,
+            selectionEnd: 0,
+            selectionDirection: "none",
+            focusCount: 0,
+            selectCount: 0,
+            get firstElementChild() {
+                return this.children[0] ?? null;
+            },
+            get className() {
+                return Array.from(classes).join(" ");
+            },
+            set className(val) {
+                classes.clear();
+                for (const part of String(val || "").split(/\s+/)) {
+                    if (part) classes.add(part);
+                }
+            },
+            classList: {
+                add(name) {
+                    classes.add(name);
+                },
+                remove(name) {
+                    classes.delete(name);
+                },
+                contains(name) {
+                    return classes.has(name);
+                },
+                toggle(name, force) {
+                    const shouldAdd = force === undefined ? !classes.has(name) : Boolean(force);
+                    if (shouldAdd) classes.add(name);
+                    else classes.delete(name);
+                    return shouldAdd;
+                },
+            },
+            setAttribute(k, v) {
+                this.attrs.set(k, String(v));
+                if (k === "class") this.className = v;
+            },
+            getAttribute(k) {
+                return this.attrs.has(k) ? this.attrs.get(k) : null;
+            },
+            setAttributeNS(_ns, k, v) {
+                this.attrs.set(k, String(v));
+            },
+            appendChild(child) {
+                this.children.push(child);
+                return child;
+            },
+            append(...nodes) {
+                for (const n of nodes) this.children.push(n);
+            },
+            querySelector(selector) {
+                return queryInSubtree(this, selector);
+            },
+            querySelectorAll(selector) {
+                return queryAllInSubtree(this, selector, []);
+            },
+            addEventListener(type, fn) {
+                if (!listeners.has(type)) listeners.set(type, []);
+                listeners.get(type).push(fn);
+            },
+            dispatchEvent(ev) {
+                const event = {
+                    defaultPrevented: false,
+                    propagationStopped: false,
+                    preventDefault() {
+                        this.defaultPrevented = true;
+                    },
+                    stopPropagation() {
+                        this.propagationStopped = true;
+                    },
+                    ...ev,
+                };
+                for (const fn of listeners.get(event.type) ?? []) {
+                    fn(event);
+                }
+                return event;
+            },
+            focus() {
+                const prev = doc.activeElement;
+                if (prev && prev !== this) {
+                    doc.activeElement = this;
+                    prev.dispatchEvent({ type: "blur" });
+                } else {
+                    doc.activeElement = this;
+                }
+                this.focusCount += 1;
+            },
+            blur() {
+                if (doc.activeElement === this) {
+                    doc.activeElement = null;
+                    this.dispatchEvent({ type: "blur" });
+                }
+            },
+            select() {
+                this.selectionStart = 0;
+                this.selectionEnd = this.value.length;
+                this.selectCount += 1;
+            },
+            setSelectionRange(start, end, direction = "none") {
+                this.selectionStart = start;
+                this.selectionEnd = end;
+                this.selectionDirection = direction;
+            },
+            replaceChildren(...nextNodes) {
+                replaceChildrenCount += 1;
+                const focusedBeforeDetach = doc.activeElement;
+                const detachingFocused = Boolean(
+                    focusedBeforeDetach && containsNode(this, focusedBeforeDetach),
+                );
+                this.children = [];
+                if (detachingFocused) {
+                    doc.activeElement = null;
+                    detachBlurCount += 1;
+                    focusedBeforeDetach.dispatchEvent({ type: "blur" });
+                }
+                this.children = [...nextNodes];
+            },
+        };
+        return el;
+    };
+
+    const doc = {
+        activeElement: null,
+        hidden: false,
+        createElement(tag) {
+            return makeEl(tag, null);
+        },
+        createElementNS(ns, tag) {
+            return makeEl(tag, ns);
+        },
+        addEventListener(type, fn) {
+            if (!docListeners.has(type)) docListeners.set(type, new Set());
+            docListeners.get(type).add(fn);
+        },
+        removeEventListener(type, fn) {
+            docListeners.get(type)?.delete(fn);
+        },
+        dispatchEvent(ev) {
+            for (const fn of Array.from(docListeners.get(ev.type) ?? [])) {
+                fn(ev);
+            }
+        },
+        listenerCount(type) {
+            return docListeners.get(type)?.size ?? 0;
+        },
+    };
+
+    return {
+        doc,
+        tabListEl: makeEl("div"),
+        newTabBtnEl: makeEl("button"),
+        fitBtnEl: makeEl("button"),
+        getDetachBlurCount: () => detachBlurCount,
+        getReplaceChildrenCount: () => replaceChildrenCount,
+    };
+}
+
+test("status icon helpers, sprite loader, and all 40 symbols in web/status-icons-sprite.svg match", async () => {
+    assert.deepEqual(STATUS_STATES, ["working", "done", "error", "blocked", "idle"]);
+    assert.equal(STATUS_FRAMES_PER_STATE, 8);
+
+    assert.equal(normalizeTabAgentStatus("working"), "working");
+    assert.equal(normalizeTabAgentStatus(" DONE "), "done");
+    assert.equal(normalizeTabAgentStatus("error"), "error");
+    assert.equal(normalizeTabAgentStatus("blocked"), "blocked");
+    assert.equal(normalizeTabAgentStatus("idle"), "idle");
+    assert.equal(normalizeTabAgentStatus("none"), "none");
+    assert.equal(normalizeTabAgentStatus("unknown"), "none");
+    assert.equal(normalizeTabAgentStatus(null), "none");
+    assert.equal(normalizeTabAgentStatus(undefined), "none");
+
+    assert.equal(statusStepMs("working"), 125);
+    assert.equal(statusStepMs("done"), 125);
+    assert.equal(statusStepMs("error"), 125);
+    assert.equal(statusStepMs("blocked"), 125);
+    assert.equal(statusStepMs("idle"), 250);
+    assert.equal(statusStepMs("none"), null);
+    assert.equal(statusStepMs("invalid"), null);
+
+    assert.equal(statusSymbolId("working", 0), "status-icon-working-0");
+    assert.equal(statusSymbolId("working", 11), "status-icon-working-3");
+    assert.equal(statusSymbolId("idle", 7), "status-icon-idle-7");
+    assert.equal(statusSymbolId("idle", 8), "status-icon-idle-0");
+    assert.equal(statusSymbolId("none", 0), null);
+
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const spriteSrc = fs.readFileSync(path.join(dir, "..", "status-icons-sprite.svg"), "utf8");
+    const symbolMatches = Array.from(
+        spriteSrc.matchAll(/<symbol\s+id="([^"]+)"\s+viewBox="0 0 32 32">/g),
+        (m) => m[1],
+    );
+    assert.equal(symbolMatches.length, 40, "web/status-icons-sprite.svg must contain all 40 status symbols");
+    const symbolSet = new Set(symbolMatches);
+    assert.equal(symbolSet.size, 40);
+    for (const st of STATUS_STATES) {
+        for (let frame = 0; frame < STATUS_FRAMES_PER_STATE; frame++) {
+            const expectedId = statusSymbolId(st, frame);
+            assert.ok(symbolSet.has(expectedId), `missing symbol ${expectedId} in web/status-icons-sprite.svg`);
+        }
+    }
+
+    // Sprite loader injects #dorat-status-icon-sprite-container (not display:none) and fetches once.
+    const nodesById = new Map();
+    const bodyChildren = [];
+    const makeNode = (tag, ns = null) => ({
+        tag,
+        ns,
+        id: "",
+        attrs: new Map(),
+        style: {},
+        children: [],
+        innerHTML: "",
+        setAttribute(k, v) {
+            this.attrs.set(k, String(v));
+            if (k === "id") this.id = String(v);
+        },
+        setAttributeNS(_ns, k, v) {
+            this.attrs.set(k, String(v));
+        },
+        appendChild(child) {
+            this.children.push(child);
+            return child;
+        },
+    });
+    const mockDoc = {
+        body: {
+            firstChild: null,
+            insertBefore(node) {
+                bodyChildren.unshift(node);
+                if (node.id) nodesById.set(node.id, node);
+            },
+        },
+        getElementById(id) {
+            return nodesById.get(id) ?? null;
+        },
+        createElement(tag) {
+            return makeNode(tag);
+        },
+        createElementNS(ns, tag) {
+            return makeNode(tag, ns);
+        },
+    };
+
+    let fetchCount = 0;
+    let requestedUrl = null;
+    const mockFetch = async (url) => {
+        fetchCount += 1;
+        requestedUrl = url;
+        return {
+            ok: true,
+            status: 200,
+            text: async () => '<svg xmlns="http://www.w3.org/2000/svg"><symbol id="status-icon-working-0"></symbol></svg>',
+        };
+    };
+
+    assert.equal(await ensureStatusIconSpriteLoaded({ doc: mockDoc, fetchImpl: mockFetch }), true);
+    assert.equal(await ensureStatusIconSpriteLoaded(mockDoc), true);
+    assert.equal(fetchCount, 1);
+    assert.equal(requestedUrl, "./status-icons-sprite.svg");
+    assert.equal(bodyChildren.length, 1);
+    assert.equal(bodyChildren[0].id, "dorat-status-icon-sprite-container");
+    assert.notEqual(bodyChildren[0].style.display, "none");
+
+    const svg = createStatusIconSvg(mockDoc, "working", 3);
+    assert.ok(svg);
+    assert.equal(svg.attrs.get("class"), "tab-status-icon");
+    assert.equal(svg.attrs.get("viewBox"), "0 0 32 32");
+    assert.equal(svg.attrs.get("aria-hidden"), "true");
+    assert.equal(svg.attrs.get("data-status-state"), "working");
+    assert.equal(svg.children.length, 1);
+    assert.equal(svg.children[0].attrs.get("href"), "#status-icon-working-3");
+    assert.equal(svg.children[0].attrs.get("xlink:href"), "#status-icon-working-3");
+    assert.equal(createStatusIconSvg(mockDoc, "none", 0), null);
+});
+
+test("renders animated status icon from state_snapshot and tab_status updates and suppresses attention dot while status active", () => {
+    const timers = createFakeTimerHarness(5000);
+    const { doc, tabListEl, newTabBtnEl, fitBtnEl } = createMockTabStripDom();
+    const state = createInitialViewState();
+
+    reconcileStateSnapshot(state, {
+        workspaces: [
+            { id: "ws-1", name: "Main", tab_ids: ["tab-1", "tab-2", "tab-3"], last_active_tab_id: "tab-1" },
+        ],
+        tabs: [
+            { id: "tab-1", workspace_id: "ws-1", title: "codex", agent_status: "working", attention: true },
+            { id: "tab-2", workspace_id: "ws-1", title: "zsh", attention: true },
+            { id: "tab-3", workspace_id: "ws-1", title: "claude", agent_status: "blocked", attention: true },
+        ],
+        tab_sizes: {},
+        active_workspace_id: "ws-1",
+    });
+
+    assert.equal(state.tabsById.get("tab-1").agent_status, "working");
+    assert.equal(state.tabsById.get("tab-2").agent_status, "none");
+    assert.equal(state.tabsById.get("tab-3").agent_status, "blocked");
+
+    const controller = createTabStripController({
+        state,
+        tabListEl,
+        newTabBtnEl,
+        fitBtnEl,
+        doc,
+        now: timers.now,
+        setTimeoutImpl: timers.setTimeoutImpl,
+        clearTimeoutImpl: timers.clearTimeoutImpl,
+    });
+    controller.renderTabStrip();
+
+    const pills = tabListEl.children;
+    assert.equal(pills.length, 3);
+
+    // Tab 1: active + working -> renders status icon, no attention dot
+    const icon1 = pills[0].querySelector(".tab-status-icon");
+    assert.ok(icon1);
+    assert.equal(icon1.getAttribute("data-status-state"), "working");
+    assert.equal(icon1.querySelector("use")?.getAttribute("href"), "#status-icon-working-0");
+    assert.equal(icon1.querySelector("use")?.getAttribute("xlink:href"), "#status-icon-working-0");
+    assert.equal(pills[0].querySelector(".tab-attention-dot"), null);
+
+    // Tab 2: inactive + status none + attention true -> renders attention dot, no status icon
+    assert.equal(pills[1].querySelector(".tab-status-icon"), null);
+    assert.ok(pills[1].querySelector(".tab-attention-dot"));
+
+    // Tab 3: inactive + blocked + attention true -> renders status icon and suppresses attention dot
+    const icon3 = pills[2].querySelector(".tab-status-icon");
+    assert.ok(icon3);
+    assert.equal(icon3.getAttribute("data-status-state"), "blocked");
+    assert.equal(icon3.querySelector("use")?.getAttribute("href"), "#status-icon-blocked-0");
+    assert.equal(pills[2].querySelector(".tab-attention-dot"), null);
+
+    // Incoming tab_status sets tab-2 to "done" -> replaces attention dot with status icon
+    const res1 = controller.applyTabStatus({ type: "tab_status", tab_id: "tab-2", status: "done" });
+    assert.equal(res1.changed, true);
+    assert.equal(state.tabsById.get("tab-2").agent_status, "done");
+    const icon2 = tabListEl.children[1].querySelector(".tab-status-icon");
+    assert.ok(icon2);
+    assert.equal(icon2.getAttribute("data-status-state"), "done");
+    assert.equal(tabListEl.children[1].querySelector(".tab-attention-dot"), null);
+
+    // Incoming tab_status clears tab-3 back to "none" -> restores attention dot since attention=true
+    const res2 = controller.applyTabStatus({ type: "tab_status", tab_id: "tab-3", status: "none" });
+    assert.equal(res2.changed, true);
+    assert.equal(tabListEl.children[2].querySelector(".tab-status-icon"), null);
+    assert.ok(tabListEl.children[2].querySelector(".tab-attention-dot"));
+
+    // Unknown status normalizes safely to "none"
+    const res3 = applyTabStatusMessage(state, { type: "tab_status", tab_id: "tab-1", status: "bogus" });
+    assert.equal(res3.changed, true);
+    assert.equal(res3.status, "none");
+    assert.equal(state.tabsById.get("tab-1").agent_status, "none");
+
+    controller.dispose();
+});
+
+test("advances SVG <use href> frame in-place on timer tick without rebuilding tab DOM or disturbing active inline tab rename", () => {
+    const timers = createFakeTimerHarness(10000);
+    const {
+        doc,
+        tabListEl,
+        newTabBtnEl,
+        fitBtnEl,
+        getDetachBlurCount,
+        getReplaceChildrenCount,
+    } = createMockTabStripDom();
+    const state = createInitialViewState();
+
+    reconcileStateSnapshot(state, {
+        workspaces: [
+            { id: "ws-1", name: "Main", tab_ids: ["tab-1", "tab-2"], last_active_tab_id: "tab-1" },
+        ],
+        tabs: [
+            { id: "tab-1", workspace_id: "ws-1", title: "codex", agent_status: "working" },
+            { id: "tab-2", workspace_id: "ws-1", title: "claude", agent_status: "idle" },
+        ],
+        tab_sizes: {},
+        active_workspace_id: "ws-1",
+    });
+
+    const controller = createTabStripController({
+        state,
+        tabListEl,
+        newTabBtnEl,
+        fitBtnEl,
+        doc,
+        now: timers.now,
+        setTimeoutImpl: timers.setTimeoutImpl,
+        clearTimeoutImpl: timers.clearTimeoutImpl,
+    });
+    controller.renderTabStrip();
+
+    // Begin inline rename on Tab 2 while Tab 1 (working) and Tab 2 (idle) animate.
+    controller.beginInlineTabRename("tab-2");
+    const renameInput = tabListEl.querySelector(".tab-rename-input");
+    assert.ok(renameInput);
+    renameInput.value = "Agent Review";
+    renameInput.dispatchEvent({ type: "input" });
+    renameInput.setSelectionRange(2, 8, "forward");
+    assert.equal(doc.activeElement, renameInput);
+
+    const replaceCountBefore = getReplaceChildrenCount();
+    const blurCountBefore = getDetachBlurCount();
+    const pill0Before = tabListEl.children[0];
+    const pill1Before = tabListEl.children[1];
+    const workingIcon = pill0Before.querySelector(".tab-status-icon");
+    const workingUse = workingIcon?.querySelector("use");
+    const idleIcon = pill1Before.querySelector(".tab-status-icon");
+    const idleUse = idleIcon?.querySelector("use");
+    assert.ok(workingUse);
+    assert.ok(idleUse);
+    assert.equal(workingUse.getAttribute("href"), "#status-icon-working-0");
+    assert.equal(idleUse.getAttribute("href"), "#status-icon-idle-0");
+
+    // Advance across 9 steps of 125ms (full 8-frame wraparound for working + 4 frames for idle).
+    const expectedWorkingFrames = [1, 2, 3, 4, 5, 6, 7, 0, 1];
+    const expectedIdleFrames = [0, 1, 1, 2, 2, 3, 3, 4, 4];
+
+    for (let step = 0; step < expectedWorkingFrames.length; step++) {
+        const fired = timers.advanceBy(125);
+        assert.equal(fired, 1, `step ${step + 1} must fire exactly 1 timer tick`);
+
+        // DOM was NEVER rebuilt and rename input was NEVER detached or disturbed!
+        assert.equal(getReplaceChildrenCount(), replaceCountBefore, "timer tick must NEVER call renderTabStrip()");
+        assert.equal(getDetachBlurCount(), blurCountBefore, "timer tick must NEVER blur rename input");
+        assert.equal(tabListEl.children[0], pill0Before);
+        assert.equal(tabListEl.children[1], pill1Before);
+        assert.equal(tabListEl.querySelector(".tab-rename-input"), renameInput);
+        assert.equal(doc.activeElement, renameInput);
+        assert.equal(renameInput.value, "Agent Review");
+        assert.equal(renameInput.selectionStart, 2);
+        assert.equal(renameInput.selectionEnd, 8);
+        assert.equal(renameInput.selectionDirection, "forward");
+        assert.equal(state.renamingTabId, "tab-2");
+        assert.equal(state.renamingDraftValue, "Agent Review");
+
+        // Same <svg> and <use> DOM nodes updated in-place!
+        assert.equal(pill0Before.querySelector(".tab-status-icon"), workingIcon);
+        assert.equal(workingIcon.querySelector("use"), workingUse);
+        assert.equal(
+            workingUse.getAttribute("href"),
+            `#status-icon-working-${expectedWorkingFrames[step]}`,
+        );
+        assert.equal(
+            workingUse.getAttribute("xlink:href"),
+            `#status-icon-working-${expectedWorkingFrames[step]}`,
+        );
+        assert.equal(
+            idleUse.getAttribute("href"),
+            `#status-icon-idle-${expectedIdleFrames[step]}`,
+        );
+        assert.equal(
+            idleUse.getAttribute("xlink:href"),
+            `#status-icon-idle-${expectedIdleFrames[step]}`,
+        );
+    }
+
+    controller.dispose();
+});
+
+test("disarms animation timer when all visible tabs have status none or document.hidden is true", () => {
+    const timers = createFakeTimerHarness(2000);
+    const {
+        doc,
+        tabListEl,
+        newTabBtnEl,
+        fitBtnEl,
+        getReplaceChildrenCount,
+    } = createMockTabStripDom();
+    const state = createInitialViewState();
+
+    // Active ws-1 has only status "none"; inactive ws-2 has "working".
+    reconcileStateSnapshot(state, {
+        workspaces: [
+            { id: "ws-1", name: "Idle WS", tab_ids: ["tab-1"], last_active_tab_id: "tab-1" },
+            { id: "ws-2", name: "Bg WS", tab_ids: ["tab-2"], last_active_tab_id: "tab-2" },
+        ],
+        tabs: [
+            { id: "tab-1", workspace_id: "ws-1", title: "zsh", agent_status: "none" },
+            { id: "tab-2", workspace_id: "ws-2", title: "codex", agent_status: "working" },
+        ],
+        tab_sizes: {},
+        active_workspace_id: "ws-1",
+    });
+
+    assert.equal(computeActiveStatusAnimIntervalMs(state), null);
+
+    const controller = createTabStripController({
+        state,
+        tabListEl,
+        newTabBtnEl,
+        fitBtnEl,
+        doc,
+        now: timers.now,
+        setTimeoutImpl: timers.setTimeoutImpl,
+        clearTimeoutImpl: timers.clearTimeoutImpl,
+    });
+    assert.equal(doc.listenerCount("visibilitychange"), 1);
+
+    controller.renderTabStrip();
+    assert.equal(controller.isStatusAnimTimerArmed(), false);
+    assert.equal(timers.activeCount, 0, "inactive workspace working tab must NOT arm timer");
+
+    // Updating inactive workspace tab must NOT rebuild active tab strip or arm timer.
+    const replaceBeforeBgUpdate = getReplaceChildrenCount();
+    controller.applyTabStatus({ type: "tab_status", tab_id: "tab-2", status: "error" });
+    assert.equal(state.tabsById.get("tab-2").agent_status, "error");
+    assert.equal(getReplaceChildrenCount(), replaceBeforeBgUpdate);
+    assert.equal(timers.activeCount, 0);
+
+    // Arm visible tab in ws-1 -> 125ms timer starts.
+    controller.applyTabStatus({ type: "tab_status", tab_id: "tab-1", status: "working" });
+    assert.equal(controller.isStatusAnimTimerArmed(), true);
+    assert.equal(timers.activeCount, 1);
+    assert.equal(timers.listActive()[0].delay, 125);
+
+    // Hiding document immediately disarms timer (zero idle ticks while hidden).
+    doc.hidden = true;
+    doc.dispatchEvent({ type: "visibilitychange" });
+    assert.equal(controller.isStatusAnimTimerArmed(), false);
+    assert.equal(timers.activeCount, 0);
+    assert.equal(timers.advanceBy(500), 0, "no ticks may fire while document.hidden is true");
+
+    // Becoming visible immediately syncs current frame in-place without rebuilding DOM and re-arms timer.
+    const replaceBeforeResume = getReplaceChildrenCount();
+    const useEl = tabListEl.querySelector(".tab-status-icon")?.querySelector("use");
+    assert.ok(useEl);
+    doc.hidden = false;
+    doc.dispatchEvent({ type: "visibilitychange" });
+    assert.equal(getReplaceChildrenCount(), replaceBeforeResume, "visibility resume must update in-place");
+    assert.equal(useEl.getAttribute("href"), "#status-icon-working-4");
+    assert.equal(controller.isStatusAnimTimerArmed(), true);
+    assert.equal(timers.activeCount, 1);
+
+    // Clearing visible tab back to "none" disarms timer completely.
+    controller.applyTabStatus({ type: "tab_status", tab_id: "tab-1", status: "none" });
+    assert.equal(controller.isStatusAnimTimerArmed(), false);
+    assert.equal(timers.activeCount, 0);
+
+    // Switching from a workspace with active status to a workspace with all-"none" disarms timer.
+    state.viewedWorkspaceId = "ws-2";
+    state.viewedTabId = "tab-2";
+    controller.renderTabStrip();
+    assert.equal(controller.isStatusAnimTimerArmed(), true);
+    assert.equal(timers.activeCount, 1);
+
+    state.viewedWorkspaceId = "ws-1";
+    state.viewedTabId = "tab-1";
+    controller.renderTabStrip();
+    assert.equal(controller.isStatusAnimTimerArmed(), false);
+    assert.equal(timers.activeCount, 0);
+
+    controller.dispose();
+    assert.equal(doc.listenerCount("visibilitychange"), 0);
+});
+
+test("uses 250ms cadence for idle-only tabs and 125ms cadence when working/done/error/blocked is visible", () => {
+    const timers = createFakeTimerHarness(0);
+    const { doc, tabListEl, newTabBtnEl, fitBtnEl } = createMockTabStripDom();
+    const state = createInitialViewState();
+
+    reconcileStateSnapshot(state, {
+        workspaces: [
+            { id: "ws-1", name: "Main", tab_ids: ["tab-1", "tab-2"], last_active_tab_id: "tab-1" },
+        ],
+        tabs: [
+            { id: "tab-1", workspace_id: "ws-1", title: "claude", agent_status: "idle" },
+            { id: "tab-2", workspace_id: "ws-1", title: "shell", agent_status: "none" },
+        ],
+        tab_sizes: {},
+        active_workspace_id: "ws-1",
+    });
+
+    const controller = createTabStripController({
+        state,
+        tabListEl,
+        newTabBtnEl,
+        fitBtnEl,
+        doc,
+        now: timers.now,
+        setTimeoutImpl: timers.setTimeoutImpl,
+        clearTimeoutImpl: timers.clearTimeoutImpl,
+    });
+    controller.renderTabStrip();
+
+    // Idle-only -> 250ms cadence, single timer.
+    assert.equal(controller.getActiveStatusAnimIntervalMs(), 250);
+    assert.equal(timers.activeCount, 1);
+    assert.equal(timers.listActive()[0].delay, 250);
+
+    // Advancing 125ms does not fire idle timer yet.
+    assert.equal(timers.advanceBy(125), 0);
+    // Advancing another 125ms (total 250ms) fires 1 tick and schedules next at 250ms.
+    assert.equal(timers.advanceBy(125), 1);
+    assert.equal(tabListEl.children[0].querySelector("use")?.getAttribute("href"), "#status-icon-idle-1");
+    assert.equal(timers.activeCount, 1);
+    assert.equal(timers.listActive()[0].delay, 250);
+
+    // Each fast status escalates cadence to 125ms, and returning to none drops back to 250ms.
+    for (const fastStatus of ["working", "done", "error", "blocked"]) {
+        controller.applyTabStatus({ type: "tab_status", tab_id: "tab-2", status: fastStatus });
+        assert.equal(controller.getActiveStatusAnimIntervalMs(), 125);
+        assert.equal(timers.activeCount, 1, `must keep exactly 1 timer for ${fastStatus}`);
+        assert.equal(timers.listActive()[0].delay, 125, `${fastStatus} must schedule 125ms cadence`);
+
+        const useFast = tabListEl.children[1].querySelector("use");
+        const hrefBefore = useFast?.getAttribute("href");
+        assert.equal(timers.advanceBy(125), 1);
+        assert.notEqual(useFast?.getAttribute("href"), hrefBefore, `${fastStatus} must advance after 125ms`);
+        assert.equal(timers.activeCount, 1);
+        assert.equal(timers.listActive()[0].delay, 125);
+
+        // Advance another 125ms so clock stays aligned on a 250ms boundary before dropping back to idle-only.
+        assert.equal(timers.advanceBy(125), 1);
+
+        controller.applyTabStatus({ type: "tab_status", tab_id: "tab-2", status: "none" });
+        assert.equal(controller.getActiveStatusAnimIntervalMs(), 250);
+        assert.equal(timers.activeCount, 1);
+        assert.equal(timers.listActive()[0].delay, 250);
+    }
+
+    // Re-rendering mid-interval (e.g. from tab_title update) must NOT reset/starve the active timer.
+    const timerBeforeRerender = timers.listActive()[0];
+    assert.equal(timers.advanceBy(100), 0);
+    controller.renderTabStrip();
+    assert.equal(timers.activeCount, 1);
+    assert.equal(timers.listActive()[0].id, timerBeforeRerender.id, "mid-interval renderTabStrip must keep active timer");
+    assert.equal(timers.advanceBy(150), 1, "original timer must still fire at the 250ms boundary");
+
+    controller.dispose();
+});
+
+test("web/js/app.js and web/style.css wire tab_status, sprite preload, and .tab-status-icon styles", () => {
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const appSrc = fs.readFileSync(path.join(dir, "..", "js", "app.js"), "utf8");
+    const cssSrc = fs.readFileSync(path.join(dir, "..", "style.css"), "utf8");
+
+    assert.match(appSrc, /ensureStatusIconSpriteLoaded/);
+    assert.match(appSrc, /case\s+"tab_status"\s*:/);
+    assert.match(appSrc, /visibilitychange/);
+    assert.match(cssSrc, /\.tab-status-icon\s*\{/);
+    assert.match(cssSrc, /pointer-events:\s*none/);
+});

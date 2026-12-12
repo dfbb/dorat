@@ -32,8 +32,9 @@ use objc2_quartz_core::{CALayer, CATransaction};
 
 use crate::GuiError;
 use crate::icons_atlas::{
-    ICON_ATLAS_DIM, ICON_TILE_PX, UI_ICON_ATLAS_DIM, UI_ICON_TILE_PX, ui_icon_atlas_bgra,
-    ui_icon_uv_px, workspace_icon_atlas_bgra, workspace_icon_uv_px,
+    ICON_ATLAS_DIM, ICON_TILE_PX, STATUS_ICON_ATLAS_DIM, STATUS_ICON_TILE_PX, UI_ICON_ATLAS_DIM,
+    UI_ICON_TILE_PX, status_icon_atlas_bgra, status_icon_uv_px, ui_icon_atlas_bgra, ui_icon_uv_px,
+    workspace_icon_atlas_bgra, workspace_icon_uv_px,
 };
 use crate::macos::font::{AtlasKind, CoreTextFontAtlas, FontMetrics};
 
@@ -302,6 +303,7 @@ pub struct MetalRenderer {
     color_texture_gen: u64,
     icon_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     ui_icon_texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    status_icon_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     srgb_colorspace: Option<CFRetained<CGColorSpace>>,
     has_unified_memory: bool,
     surface_storage_mode: MTLStorageMode,
@@ -387,6 +389,13 @@ impl MetalRenderer {
             ui_icon_atlas_bgra(),
             "256x256 UI icon atlas",
         )?;
+        let status_icon_texture = create_static_bgra_atlas_texture(
+            &device,
+            surface_storage_mode,
+            STATUS_ICON_ATLAS_DIM,
+            status_icon_atlas_bgra(),
+            "512x512 status icon atlas",
+        )?;
         let srgb_colorspace = unsafe { CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) };
 
         Ok(Self {
@@ -402,6 +411,7 @@ impl MetalRenderer {
             color_texture_gen: color_gen,
             icon_texture,
             ui_icon_texture,
+            status_icon_texture,
             srgb_colorspace,
             has_unified_memory,
             surface_storage_mode,
@@ -857,7 +867,7 @@ impl MetalRenderer {
             }
         }
 
-        // 5) Chrome & popover sprite icons (Workspace 512x512 + UI 256x256, reusing text_pipeline)
+        // 5) Chrome & popover sprite icons (Workspace 512x512 + UI 256x256 + Status 512x512)
         encode_icon_batches(
             &encoder,
             &self.text_pipeline,
@@ -866,6 +876,7 @@ impl MetalRenderer {
             active_gray_tex,
             &self.icon_texture,
             &self.ui_icon_texture,
+            &self.status_icon_texture,
             &base_icon_batches,
         );
 
@@ -912,6 +923,7 @@ impl MetalRenderer {
                 active_gray_tex,
                 &self.icon_texture,
                 &self.ui_icon_texture,
+                &self.status_icon_texture,
                 &layer.icon_batches,
             );
             if layer.scissor.is_some() {
@@ -1445,6 +1457,10 @@ fn append_icon_instances(
         let ((ux, uy), tile_px) = match icon.atlas {
             IconAtlasKind::Workspace => (workspace_icon_uv_px(icon.icon_index), ICON_TILE_PX as f32),
             IconAtlasKind::Ui => (ui_icon_uv_px(icon.icon_index), UI_ICON_TILE_PX as f32),
+            IconAtlasKind::Status => (
+                status_icon_uv_px(icon.icon_index),
+                STATUS_ICON_TILE_PX as f32,
+            ),
         };
         let idx = out.len();
         out.push(GpuTextInst {
@@ -1482,6 +1498,7 @@ fn encode_icon_batches(
     gray_tex: &ProtocolObject<dyn MTLTexture>,
     workspace_icon_tex: &ProtocolObject<dyn MTLTexture>,
     ui_icon_tex: &ProtocolObject<dyn MTLTexture>,
+    status_icon_tex: &ProtocolObject<dyn MTLTexture>,
     batches: &[IconDrawBatch],
 ) {
     if batches.is_empty() {
@@ -1496,6 +1513,7 @@ fn encode_icon_batches(
         let (color_atlas_size, tex) = match batch.atlas {
             IconAtlasKind::Workspace => (ICON_ATLAS_DIM as f32, workspace_icon_tex),
             IconAtlasKind::Ui => (UI_ICON_ATLAS_DIM as f32, ui_icon_tex),
+            IconAtlasKind::Status => (STATUS_ICON_ATLAS_DIM as f32, status_icon_tex),
         };
         let icon_uniforms = FrameUniforms {
             color_atlas_size,

@@ -1,3 +1,4 @@
+pub mod agent_status;
 pub mod history;
 pub mod http;
 pub mod ipc;

@@ -298,6 +298,161 @@ pub(crate) fn format_plain_viewport_selection(
     }
 }
 
+fn try_active_grid_ref(
+    raw: sys::GhosttyTerminal,
+    x: u16,
+    y: u32,
+) -> Result<Option<sys::GhosttyGridRef>, VtError> {
+    let point = sys::GhosttyPoint {
+        tag: sys::GHOSTTY_POINT_TAG_ACTIVE,
+        value: sys::GhosttyPointValue {
+            coordinate: sys::GhosttyPointCoordinate { x, y },
+        },
+    };
+    let mut grid_ref = sys::GhosttyGridRef::default();
+    let rc = unsafe { sys::ghostty_terminal_grid_ref(raw, point, &mut grid_ref) };
+    if rc == sys::GHOSTTY_SUCCESS {
+        Ok(Some(grid_ref))
+    } else if rc == sys::GHOSTTY_INVALID_VALUE {
+        Ok(None)
+    } else {
+        Err(VtError::Code(rc))
+    }
+}
+
+/// Formats the live active screen area (`GHOSTTY_POINT_TAG_ACTIVE`, strictly excluding
+/// scrollback regardless of viewport scroll position) as unwrapped, trailing-whitespace-trimmed
+/// plain text with `\n` line endings.
+pub fn format_plain_active_screen(term: &Terminal) -> Result<String, VtError> {
+    let (cols, rows) = term.size();
+    if cols == 0 || rows == 0 {
+        return Ok(String::new());
+    }
+
+    let Some(start_ref) = try_active_grid_ref(term.raw, 0, 0)? else {
+        return Ok(String::new());
+    };
+
+    let max_col = cols - 1;
+    let max_row = (rows - 1) as u32;
+    let end_ref = if let Some(r) = try_active_grid_ref(term.raw, max_col, max_row)? {
+        r
+    } else {
+        // Fallback when `(cols - 1, rows - 1)` is temporarily out of bounds (e.g. un-reflowed
+        // resize): locate the largest valid active row and binary-search its largest valid column.
+        let (valid_y, mut best_ref) = if let Some(r) = try_active_grid_ref(term.raw, 0, max_row)? {
+            (max_row, r)
+        } else {
+            let mut lo = 0u32;
+            let mut hi = max_row;
+            let mut row_ref = start_ref;
+            while lo + 1 < hi {
+                let mid = lo + (hi - lo) / 2;
+                if let Some(r) = try_active_grid_ref(term.raw, 0, mid)? {
+                    lo = mid;
+                    row_ref = r;
+                } else {
+                    hi = mid;
+                }
+            }
+            (lo, row_ref)
+        };
+
+        if valid_y < max_row
+            && let Some(r) = try_active_grid_ref(term.raw, max_col, valid_y)?
+        {
+            best_ref = r;
+        } else {
+            let mut lo_x = 0u16;
+            let mut hi_x = max_col;
+            while lo_x + 1 < hi_x {
+                let mid = lo_x + (hi_x - lo_x) / 2;
+                if let Some(r) = try_active_grid_ref(term.raw, mid, valid_y)? {
+                    lo_x = mid;
+                    best_ref = r;
+                } else {
+                    hi_x = mid;
+                }
+            }
+        }
+        best_ref
+    };
+
+    let mut fmt: sys::GhosttyFormatter = ptr::null_mut();
+    VtError::check(unsafe {
+        sys::ghostty_formatter_terminal_new(ptr::null(), &mut fmt, term.raw)
+    })?;
+    struct Guard(sys::GhosttyFormatter);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    sys::ghostty_formatter_free(self.0);
+                }
+            }
+        }
+    }
+    let _guard = Guard(fmt);
+
+    let sel = sys::GhosttySelection {
+        start: start_ref,
+        end: end_ref,
+        rectangle: false,
+    };
+    let emit = sys::GHOSTTY_FORMATTER_FORMAT_PLAIN;
+    let unwrap = true;
+    let trim = true;
+
+    unsafe {
+        VtError::check(sys::ghostty_formatter_set(
+            fmt,
+            sys::GHOSTTY_FORMATTER_OPT_EMIT,
+            (&emit as *const sys::GhosttyFormatterFormat).cast(),
+        ))?;
+        VtError::check(sys::ghostty_formatter_set(
+            fmt,
+            sys::GHOSTTY_FORMATTER_OPT_UNWRAP,
+            (&unwrap as *const bool).cast(),
+        ))?;
+        VtError::check(sys::ghostty_formatter_set(
+            fmt,
+            sys::GHOSTTY_FORMATTER_OPT_TRIM,
+            (&trim as *const bool).cast(),
+        ))?;
+        VtError::check(sys::ghostty_formatter_set(
+            fmt,
+            sys::GHOSTTY_FORMATTER_OPT_SELECTION,
+            (&sel as *const sys::GhosttySelection).cast(),
+        ))?;
+    }
+
+    let mut out_ptr: *mut u8 = ptr::null_mut();
+    let mut out_len: usize = 0;
+    VtError::check(unsafe {
+        sys::ghostty_formatter_format_alloc(fmt, ptr::null(), &mut out_ptr, &mut out_len)
+    })?;
+
+    if !out_ptr.is_null() && out_len > 0 {
+        let s = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(out_ptr, out_len) })
+            .into_owned();
+        unsafe {
+            sys::ghostty_free(ptr::null(), out_ptr, out_len);
+        }
+        if s.contains("\r\n") {
+            Ok(s.replace("\r\n", "\n"))
+        } else {
+            Ok(s)
+        }
+    } else {
+        if !out_ptr.is_null() {
+            unsafe {
+                sys::ghostty_free(ptr::null(), out_ptr, out_len);
+            }
+        }
+        Ok(String::new())
+    }
+}
+
 /// Removes `?1004h`, `?2048h`, and `?9001h` emitted by `ghostty_formatter` (which emits one sequence per mode).
 fn strip_disallowed_private_modes(bytes: &mut Vec<u8>) {
     const PATTERNS: &[&[u8]] = &[b"\x1b[?1004h", b"\x1b[?2048h", b"\x1b[?9001h"];

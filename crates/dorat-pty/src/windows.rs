@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::{PtyExitStatus, PtyOutputMsg, PtySize, PtySpawnOpts};
+use crate::{ForegroundProcessInfo, PtyExitStatus, PtyOutputMsg, PtySize, PtySpawnOpts};
 
 #[allow(clippy::upper_case_acronyms)]
 type HANDLE = *mut c_void;
@@ -30,6 +30,9 @@ type WCHAR = u16;
 const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 const INVALID_FILE_ATTRIBUTES: DWORD = 0xFFFF_FFFF;
 const FILE_ATTRIBUTE_DIRECTORY: DWORD = 0x0000_0010;
+const TH32CS_SNAPPROCESS: DWORD = 0x0000_0002;
+const MAX_PATH: usize = 260;
+const MAX_SNAPSHOT_PROCESSES: usize = 4096;
 
 const EXTENDED_STARTUPINFO_PRESENT: DWORD = 0x0008_0000;
 const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x0000_0400;
@@ -119,6 +122,20 @@ struct Overlapped {
     offset: DWORD,
     offset_high: DWORD,
     h_event: HANDLE,
+}
+
+#[repr(C)]
+struct ProcessEntry32W {
+    dw_size: DWORD,
+    cnt_usage: DWORD,
+    th32_process_id: DWORD,
+    th32_default_heap_id: usize,
+    th32_module_id: DWORD,
+    cnt_threads: DWORD,
+    th32_parent_process_id: DWORD,
+    pc_pri_class_base: i32,
+    dw_flags: DWORD,
+    sz_exe_file: [WCHAR; MAX_PATH],
 }
 
 type ConptyCreateFn =
@@ -245,6 +262,9 @@ unsafe extern "system" {
     fn CloseHandle(hObject: HANDLE) -> BOOL;
     fn GetCurrentProcessId() -> DWORD;
     fn GetLastError() -> DWORD;
+    fn CreateToolhelp32Snapshot(dwFlags: DWORD, th32ProcessID: DWORD) -> HANDLE;
+    fn Process32FirstW(hSnapshot: HANDLE, lppe: *mut ProcessEntry32W) -> BOOL;
+    fn Process32NextW(hSnapshot: HANDLE, lppe: *mut ProcessEntry32W) -> BOOL;
 }
 
 #[link(name = "bcrypt")]
@@ -926,6 +946,54 @@ impl WindowsPty {
 
     pub(crate) fn foreground_cwd(&self) -> Option<PathBuf> {
         None
+    }
+
+    pub(crate) fn foreground_process(
+        &self,
+        recognizes: &dyn Fn(&str) -> bool,
+    ) -> Option<ForegroundProcessInfo> {
+        if self.child_pid == 0 || self.shared.child_exited.load(Ordering::Acquire) {
+            return None;
+        }
+
+        let snapshot_raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot_raw.is_null() || snapshot_raw == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let snapshot = OwnedHandle(snapshot_raw);
+
+        let mut pe: ProcessEntry32W = unsafe { std::mem::zeroed() };
+        pe.dw_size = std::mem::size_of::<ProcessEntry32W>() as DWORD;
+        if unsafe { Process32FirstW(snapshot.raw(), &mut pe) } == 0 {
+            return None;
+        }
+
+        let mut owned_entries: Vec<(u32, u32, String)> = Vec::new();
+        loop {
+            let nul_pos = pe
+                .sz_exe_file
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(pe.sz_exe_file.len());
+            let exe_name = String::from_utf16_lossy(&pe.sz_exe_file[..nul_pos]);
+            owned_entries.push((pe.th32_process_id, pe.th32_parent_process_id, exe_name));
+            if owned_entries.len() >= MAX_SNAPSHOT_PROCESSES {
+                break;
+            }
+            if unsafe { Process32NextW(snapshot.raw(), &mut pe) } == 0 {
+                break;
+            }
+        }
+
+        let borrowed: Vec<(u32, u32, &str)> = owned_entries
+            .iter()
+            .map(|(pid, ppid, name)| (*pid, *ppid, name.as_str()))
+            .collect();
+        Some(crate::select_windows_descendant(
+            self.child_pid,
+            &borrowed,
+            recognizes,
+        ))
     }
 }
 

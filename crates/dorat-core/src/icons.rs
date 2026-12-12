@@ -1,3 +1,5 @@
+use crate::workspace::TabAgentStatus;
+
 /// Total number of built-in Macintosh-inspired workspace preset icons.
 pub const WORKSPACE_ICON_COUNT: usize = 64;
 
@@ -324,4 +326,28 @@ pub fn resolve_ui_icon(id: &str) -> Option<&'static UiIconMeta> {
 /// Returns the `0..15` UI atlas index for `id`, if valid.
 pub fn ui_icon_index(id: &str) -> Option<u8> {
     resolve_ui_icon(id).map(|meta| meta.index)
+}
+
+/// Number of animated agent status states stored in the status icon atlas (excluding `None`).
+pub const STATUS_STATE_COUNT: usize = 5;
+
+/// Number of animation frames per status state.
+pub const STATUS_FRAMES_PER_STATE: usize = 8;
+
+/// Total number of status icon animation frames (`5 * 8 = 40`).
+pub const STATUS_ICON_FRAME_COUNT: usize = STATUS_STATE_COUNT * STATUS_FRAMES_PER_STATE;
+
+/// Maps a [`TabAgentStatus`] and frame counter to its zero-based index (`0..40`) in the
+/// `8×8` status icon atlas (Row 0 = `Working`, Row 1 = `Done`, Row 2 = `Error`,
+/// Row 3 = `Blocked`, Row 4 = `Idle`). Returns `None` for [`TabAgentStatus::None`].
+pub const fn status_icon_frame_index(status: TabAgentStatus, frame: u8) -> Option<u8> {
+    let row: u8 = match status {
+        TabAgentStatus::None => return None,
+        TabAgentStatus::Working => 0,
+        TabAgentStatus::Done => 1,
+        TabAgentStatus::Error => 2,
+        TabAgentStatus::Blocked => 3,
+        TabAgentStatus::Idle => 4,
+    };
+    Some(row * (STATUS_FRAMES_PER_STATE as u8) + (frame % (STATUS_FRAMES_PER_STATE as u8)))
 }

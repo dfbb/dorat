@@ -45,8 +45,9 @@ use windows::core::{BOOL, Interface, PCSTR, s};
 
 use crate::GuiError;
 use crate::icons_atlas::{
-    ICON_ATLAS_DIM, ICON_TILE_PX, UI_ICON_ATLAS_DIM, UI_ICON_TILE_PX, ui_icon_atlas_bgra,
-    ui_icon_uv_px, workspace_icon_atlas_bgra, workspace_icon_uv_px,
+    ICON_ATLAS_DIM, ICON_TILE_PX, STATUS_ICON_ATLAS_DIM, STATUS_ICON_TILE_PX, UI_ICON_ATLAS_DIM,
+    UI_ICON_TILE_PX, status_icon_atlas_bgra, status_icon_uv_px, ui_icon_atlas_bgra, ui_icon_uv_px,
+    workspace_icon_atlas_bgra, workspace_icon_uv_px,
 };
 use crate::win_chrome::SHADERS_HLSL;
 use crate::windows::font::{DWriteFontContext, FontMetrics, GlyphAtlas};
@@ -107,6 +108,9 @@ pub struct D3d11Renderer {
     #[allow(dead_code)]
     ui_icon_texture: ID3D11Texture2D,
     ui_icon_srv: ID3D11ShaderResourceView,
+    #[allow(dead_code)]
+    status_icon_texture: ID3D11Texture2D,
+    status_icon_srv: ID3D11ShaderResourceView,
 
     vs_quad: ID3D11VertexShader,
     ps_quad: ID3D11PixelShader,
@@ -221,6 +225,12 @@ impl D3d11Renderer {
             create_icon_atlas(&device, ICON_ATLAS_DIM, workspace_icon_atlas_bgra(), "workspace")?;
         let (ui_icon_texture, ui_icon_srv) =
             create_icon_atlas(&device, UI_ICON_ATLAS_DIM, ui_icon_atlas_bgra(), "ui")?;
+        let (status_icon_texture, status_icon_srv) = create_icon_atlas(
+            &device,
+            STATUS_ICON_ATLAS_DIM,
+            status_icon_atlas_bgra(),
+            "status",
+        )?;
 
         // Compile HLSL entrypoints.
         let vs_quad_blob = compile_shader(SHADERS_HLSL, s!("vs_quad"), s!("vs_4_0"))?;
@@ -390,6 +400,8 @@ impl D3d11Renderer {
             icon_srv,
             ui_icon_texture,
             ui_icon_srv,
+            status_icon_texture,
+            status_icon_srv,
             vs_quad,
             ps_quad,
             quad_layout,
@@ -927,6 +939,7 @@ impl D3d11Renderer {
         let (atlas_dim, tile_px) = match kind {
             IconAtlasKind::Workspace => (ICON_ATLAS_DIM as f32, ICON_TILE_PX as f32),
             IconAtlasKind::Ui => (UI_ICON_ATLAS_DIM as f32, UI_ICON_TILE_PX as f32),
+            IconAtlasKind::Status => (STATUS_ICON_ATLAS_DIM as f32, STATUS_ICON_TILE_PX as f32),
         };
 
         self.color_glyph_scratch.clear();
@@ -939,6 +952,7 @@ impl D3d11Renderer {
             let (ux, uy) = match kind {
                 IconAtlasKind::Workspace => workspace_icon_uv_px(icon.icon_index),
                 IconAtlasKind::Ui => ui_icon_uv_px(icon.icon_index),
+                IconAtlasKind::Status => status_icon_uv_px(icon.icon_index),
             };
             self.color_glyph_scratch.push(GlyphGpuInstance {
                 pos: [icon.x * dpi, icon.y * dpi],
@@ -960,6 +974,7 @@ impl D3d11Renderer {
         let srv = match kind {
             IconAtlasKind::Workspace => self.icon_srv.clone(),
             IconAtlasKind::Ui => self.ui_icon_srv.clone(),
+            IconAtlasKind::Status => self.status_icon_srv.clone(),
         };
         let srvs = [Some(srv)];
         let samplers = [Some(self.linear_sampler.clone())];
