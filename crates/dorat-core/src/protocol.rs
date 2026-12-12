@@ -9,6 +9,7 @@ use crate::workspace::{TabAgentStatus, TabId, TabMeta, Workspace, WorkspaceId};
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 pub const DEFAULT_REMOTE_PORT: u16 = 31577;
+pub const MAX_TUNNEL_LOG_ENTRIES: usize = 40;
 
 pub const TAG_CONTROL_JSON: u8 = 0x01;
 pub const TAG_PTY_INPUT: u8 = 0x02;
@@ -112,6 +113,63 @@ pub struct TabGridSize {
     pub rows: u16,
     pub cell_w_px: u32,
     pub cell_h_px: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelStage {
+    Provisioning,
+    DiscoveringEdge,
+    ConnectingQuic,
+    Registering,
+    Backoff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelLogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelLogEntry {
+    pub timestamp_secs: u64,
+    pub level: TunnelLogLevel,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RemoteTunnelState {
+    #[default]
+    Disabled,
+    Connecting {
+        stage: TunnelStage,
+        progress_pct: u8,
+        detail: String,
+    },
+    Connected {
+        public_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edge_colo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rtt_ms: Option<u32>,
+    },
+    Reconnecting {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        public_url: Option<String>,
+        stage: TunnelStage,
+        progress_pct: u8,
+        attempt: u32,
+        last_error: String,
+    },
+    Error {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_in_secs: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -625,6 +683,7 @@ pub enum ClientControl {
         dark: bool,
     },
     QueryServerStatus,
+    RetryRemoteTunnel,
     RequestNewLocalWindow,
     Ping {
         #[serde(default)]
@@ -717,6 +776,15 @@ pub enum ServerControl {
         conpty_fallback: bool,
         #[serde(default)]
         uptime_secs: u64,
+        #[serde(default)]
+        remote_tunnel: RemoteTunnelState,
+        #[serde(default)]
+        remote_tunnel_logs: Vec<TunnelLogEntry>,
+    },
+    RemoteTunnelStatus {
+        state: RemoteTunnelState,
+        #[serde(default)]
+        logs: Vec<TunnelLogEntry>,
     },
     Error {
         code: String,

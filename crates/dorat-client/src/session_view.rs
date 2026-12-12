@@ -1277,6 +1277,7 @@ impl WindowSessionView {
                 self.mark_dirty();
                 effects.actions.push(ClientAction::Redraw);
             }
+            ServerControl::RemoteTunnelStatus { .. } => {}
             ServerControl::Error { code, message } => {
                 if code == "workspace_not_empty" {
                     self.active_popover = PopoverKind::None;

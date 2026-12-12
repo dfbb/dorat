@@ -14,6 +14,7 @@ use subtle::ConstantTimeEq;
 use crate::protocol::DEFAULT_REMOTE_PORT;
 
 pub const MIN_REMOTE_PASSWORD_LEN: usize = 12;
+pub const REMOTE_PASSWORD_GENERATED_LEN: usize = 32;
 pub const SESSION_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 pub const MAX_SESSIONS: usize = 64;
 
@@ -182,6 +183,15 @@ pub fn validate_password_strength(password: &str) -> Result<(), SecurityError> {
         return Err(SecurityError::PasswordTooShort);
     }
     Ok(())
+}
+
+/// Generates a 32-character URL-safe base64 remote password (192-bit CSPRNG entropy).
+pub fn generate_remote_password() -> Result<String, SecurityError> {
+    let mut raw = [0u8; 24];
+    getrandom::fill(&mut raw).map_err(|e| SecurityError::RandomFailure(e.to_string()))?;
+    let password = URL_SAFE_NO_PAD.encode(raw);
+    debug_assert_eq!(password.len(), REMOTE_PASSWORD_GENERATED_LEN);
+    Ok(password)
 }
 
 pub fn parse_cidrs(cidrs: &[String]) -> Result<Vec<IpNet>, SecurityError> {
@@ -770,6 +780,171 @@ pub struct NormalizedRemoteUrl {
     pub is_tls: bool,
 }
 
+/// Returns everything before the first `#` so error and debug messages never leak `#token=...`.
+pub fn strip_url_fragment(raw: &str) -> &str {
+    match raw.split_once('#') {
+        Some((before, _)) => before,
+        None => raw,
+    }
+}
+
+fn is_rfc3986_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+fn percent_encode_rfc3986(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if is_rfc3986_unreserved(b) {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_once_strict(encoded: &str) -> Result<String, &'static str> {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("malformed percent-encoding in token fragment");
+            }
+            let hi = decode_hex_nibble(bytes[i + 1])
+                .ok_or("malformed percent-encoding in token fragment")?;
+            let lo = decode_hex_nibble(bytes[i + 2])
+                .ok_or("malformed percent-encoding in token fragment")?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).map_err(|_| "token fragment is not valid UTF-8")?;
+    if decoded.is_empty() {
+        return Err("empty token in URL fragment");
+    }
+    if decoded.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("token fragment must not contain whitespace or control characters");
+    }
+    Ok(decoded)
+}
+
+/// Formats `{base}/#token={encoded}` with trailing `/` stripped on `base_url` and every byte
+/// outside RFC 3986 unreserved (`[A-Za-z0-9._~-]`) UTF-8 percent-encoded as uppercase `%XX`.
+pub fn format_remote_url_with_token(base_url: &str, token: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let encoded = percent_encode_rfc3986(token);
+    format!("{base}/#token={encoded}")
+}
+
+/// Parses a `--remote-host` URL that may optionally carry a `#token=<secret>` fragment.
+///
+/// Never embeds the raw `#...` fragment in returned `SecurityError` values.
+pub fn parse_remote_host_with_token(
+    raw: &str,
+    allow_insecure_http: bool,
+) -> Result<(NormalizedRemoteUrl, Option<String>), SecurityError> {
+    let trimmed = raw.trim();
+    let safe_base = strip_url_fragment(trimmed);
+
+    if trimmed.is_empty() {
+        return Err(SecurityError::InvalidRemoteUrl(
+            String::new(),
+            "empty host".to_string(),
+        ));
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(SecurityError::InvalidRemoteUrl(
+            safe_base.to_string(),
+            "contains whitespace or control characters".to_string(),
+        ));
+    }
+
+    let (base, fragment) = match trimmed.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (trimmed, None),
+    };
+
+    if base.contains('?') {
+        return Err(SecurityError::InvalidRemoteUrl(
+            base.to_string(),
+            "query string is not supported".to_string(),
+        ));
+    }
+
+    let token = if let Some(frag) = fragment {
+        if frag.contains('#') {
+            return Err(SecurityError::InvalidRemoteUrl(
+                base.to_string(),
+                "multiple URL fragments are not supported".to_string(),
+            ));
+        }
+        if frag.contains('&') {
+            return Err(SecurityError::InvalidRemoteUrl(
+                base.to_string(),
+                "extra fragment parameters are not supported".to_string(),
+            ));
+        }
+        let Some(encoded_val) = frag.strip_prefix("token=") else {
+            return Err(SecurityError::InvalidRemoteUrl(
+                base.to_string(),
+                "unsupported URL fragment; expected '#token=<secret>'".to_string(),
+            ));
+        };
+        if encoded_val.is_empty() {
+            return Err(SecurityError::InvalidRemoteUrl(
+                base.to_string(),
+                "empty token in URL fragment".to_string(),
+            ));
+        }
+        if encoded_val
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(SecurityError::InvalidRemoteUrl(
+                base.to_string(),
+                "token fragment must not contain whitespace or control characters".to_string(),
+            ));
+        }
+        let decoded = percent_decode_once_strict(encoded_val)
+            .map_err(|msg| SecurityError::InvalidRemoteUrl(base.to_string(), msg.to_string()))?;
+        Some(decoded)
+    } else {
+        None
+    };
+
+    let url = normalize_remote_host(base, allow_insecure_http)?;
+
+    if token.is_some() && !url.is_tls && !url.is_loopback {
+        return Err(SecurityError::InvalidRemoteUrl(
+            base.to_string(),
+            "URL '#token=' fragment is not allowed over non-loopback plaintext HTTP".to_string(),
+        ));
+    }
+
+    Ok((url, token))
+}
+
 /// Normalizes a `--remote-host` value and enforces plaintext HTTP protection:
 /// - Explicit `https://term.example.com` preserves port 443 (does NOT append `:31577`).
 /// - Bare non-loopback `term.example.com` defaults to `https://term.example.com:31577`.
@@ -779,10 +954,11 @@ pub fn normalize_remote_host(
     raw: &str,
     allow_insecure_http: bool,
 ) -> Result<NormalizedRemoteUrl, SecurityError> {
+    let safe_raw = strip_url_fragment(raw);
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(SecurityError::InvalidRemoteUrl(
-            raw.to_string(),
+            safe_raw.to_string(),
             "empty host".to_string(),
         ));
     }
@@ -791,13 +967,13 @@ pub fn normalize_remote_host(
         .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
     {
         return Err(SecurityError::InvalidRemoteUrl(
-            raw.to_string(),
+            safe_raw.to_string(),
             "contains whitespace or control characters".to_string(),
         ));
     }
     if trimmed.contains('?') || trimmed.contains('#') {
         return Err(SecurityError::InvalidRemoteUrl(
-            raw.to_string(),
+            safe_raw.to_string(),
             "query string and fragment are not supported".to_string(),
         ));
     }
@@ -809,7 +985,7 @@ pub fn normalize_remote_host(
             (Some(false), after)
         } else {
             return Err(SecurityError::InvalidRemoteUrl(
-                raw.to_string(),
+                safe_raw.to_string(),
                 format!("unsupported scheme '{scheme}'"),
             ));
         }
@@ -824,12 +1000,12 @@ pub fn normalize_remote_host(
 
     if authority.is_empty() || authority.contains('@') {
         return Err(SecurityError::InvalidRemoteUrl(
-            raw.to_string(),
+            safe_raw.to_string(),
             "invalid authority".to_string(),
         ));
     }
 
-    let (host_formatted, host_plain, explicit_port) = parse_remote_authority(authority, raw)?;
+    let (host_formatted, host_plain, explicit_port) = parse_remote_authority(authority, safe_raw)?;
     let is_loopback = is_loopback_host(&host_plain);
 
     let is_tls = match explicit_tls {

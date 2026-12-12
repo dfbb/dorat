@@ -914,7 +914,98 @@ export function createTabStripController({
     };
 }
 
+/**
+ * Extract `#token=<secret>` from `locationLike.hash` and immediately scrub the fragment
+ * from browser address bar and history via `historyLike.replaceState`.
+ *
+ * Security invariant (Spec §2.3): if `historyLike.replaceState` is unavailable or throws,
+ * defensively invoke `locationLike.replace(cleanUrl)` to drop the fragment and return `null`
+ * so auto-login aborts rather than keeping `#token=` in browser history.
+ */
+export function extractHashToken(locationLike, historyLike) {
+    const hash = locationLike?.hash;
+    if (typeof hash !== "string" || !hash.startsWith("#")) {
+        return null;
+    }
+    const params = new URLSearchParams(hash.slice(1));
+    const token = params.get("token");
+    if (!token) {
+        return null;
+    }
+    const cleanUrl = `${locationLike.pathname || "/"}${locationLike.search || ""}`;
+    if (typeof historyLike?.replaceState !== "function") {
+        try {
+            locationLike?.replace?.(cleanUrl);
+        } catch {
+            // Ignore navigation fallback errors; abort auto-login.
+        }
+        return null;
+    }
+    try {
+        historyLike.replaceState(null, "", cleanUrl);
+    } catch {
+        try {
+            locationLike?.replace?.(cleanUrl);
+        } catch {
+            // Ignore navigation fallback errors; abort auto-login.
+        }
+        return null;
+    }
+    return token;
+}
+
+/**
+ * Bootstrap remote web authentication:
+ * 1. Probe existing session via `fetchStatus()`. If already authenticated, skip `login`.
+ * 2. Otherwise, if `hashToken` is present, silently exchange it via `login(hashToken)`.
+ * 3. Never throw on login rejection and never echo or log `hashToken` in error messages.
+ */
+export async function bootstrapRemoteAuth({ hashToken, fetchStatus, login } = {}) {
+    const status = await fetchStatus();
+    if (status?.authenticated) {
+        return { authenticated: true, status, errorMessage: null };
+    }
+    if (typeof hashToken === "string" && hashToken.length > 0) {
+        try {
+            await login(hashToken);
+            return { authenticated: true, status, errorMessage: null };
+        } catch (err) {
+            let errorMessage =
+                typeof err?.message === "string" && err.message.trim().length > 0
+                    ? err.message.trim()
+                    : "Authentication failed";
+            if (
+                err?.status === 429 &&
+                typeof err.retryAfter === "number" &&
+                err.retryAfter > 0 &&
+                !errorMessage.includes(String(err.retryAfter))
+            ) {
+                errorMessage = `${errorMessage.replace(/\.$/, "")}. Try again in ${err.retryAfter}s.`;
+            }
+            let encodedToken = "";
+            try {
+                encodedToken = encodeURIComponent(hashToken);
+            } catch {
+                encodedToken = "";
+            }
+            if (
+                !"Authentication failed".includes(hashToken) &&
+                (errorMessage.includes(hashToken) ||
+                    (encodedToken.length > 0 && errorMessage.includes(encodedToken)))
+            ) {
+                errorMessage = "Authentication failed";
+            }
+            return { authenticated: false, status, errorMessage };
+        }
+    }
+    return { authenticated: false, status, errorMessage: null };
+}
+
 function initApp() {
+    const hashToken =
+        typeof window !== "undefined"
+            ? extractHashToken(window.location, window.history)
+            : null;
     const dom = {
         themeColorMeta: document.getElementById("theme-color-meta"),
         loginView: document.getElementById("login-view"),
@@ -2575,11 +2666,15 @@ function initApp() {
             .catch(() => {});
 
         try {
-            const res = await fetchRemoteStatus();
-            if (res.authenticated) {
+            const auth = await bootstrapRemoteAuth({
+                hashToken,
+                fetchStatus: fetchRemoteStatus,
+                login: postLogin,
+            });
+            if (auth.authenticated) {
                 startSession();
             } else {
-                showLoginView("");
+                showLoginView(auth.errorMessage || "");
             }
         } catch (err) {
             showLoginView(err?.message || "Unable to reach host server.");

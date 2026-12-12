@@ -15,8 +15,8 @@ use dorat_core::icons::{
     DEFAULT_WORKSPACE_ICON_ID, normalize_workspace_icon_id, pick_random_workspace_icon_id,
 };
 use dorat_core::protocol::{
-    ClientControl, ClientKind, PROTOCOL_VERSION, ResizeReason, ServerControl, TabGridSize,
-    WireFrame, read_ipc_frame, write_ipc_frame,
+    ClientControl, ClientKind, PROTOCOL_VERSION, RemoteTunnelState, ResizeReason, ServerControl,
+    TabGridSize, WireFrame, read_ipc_frame, write_ipc_frame,
 };
 use dorat_core::security::{AuthGuard, TrustedProxy, parse_cidrs};
 use dorat_core::theme::{resolve_theme_spec, resolve_theme_watch_targets};
@@ -107,6 +107,8 @@ impl ServerStatus {
             remote_listen_addr: self.remote_listen_addr,
             conpty_fallback: self.conpty_fallback,
             uptime_secs: self.uptime_secs,
+            remote_tunnel: RemoteTunnelState::Disabled,
+            remote_tunnel_logs: Vec::new(),
         }
     }
 }
@@ -1658,6 +1660,7 @@ impl ServerManager {
                 let report = self.status_snapshot().into_control_report();
                 self.send_control_to(client_id, &report);
             }
+            ClientControl::RetryRemoteTunnel => {}
             ClientControl::RequestNewLocalWindow => {
                 self.handle_request_new_local_window(client_id);
             }

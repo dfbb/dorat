@@ -1,18 +1,28 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use dorat_core::config::{
+    Config, ConfigPatch, ConfigWriteError, ensure_remote_password_populated, load_config_lenient,
+};
 use dorat_core::protocol::{
-    ClientControl, ClientKind, DEFAULT_REMOTE_PORT, MAX_FRAME_LEN, PROTOCOL_VERSION,
-    ProtocolError, ResizeReason, ServerControl, SnapshotPhase, TabGridSize, WireFrame,
+    ClientControl, ClientKind, DEFAULT_REMOTE_PORT, MAX_FRAME_LEN, MAX_TUNNEL_LOG_ENTRIES,
+    PROTOCOL_VERSION, ProtocolError, RemoteTunnelState, ResizeReason, ServerControl,
+    SnapshotPhase, TabGridSize, TunnelLogEntry, TunnelLogLevel, TunnelStage, WireFrame,
     decode_frame, encode_frame, read_ipc_frame, write_ipc_frame,
 };
 use dorat_core::ring::{RingOverflow, SeqEventRing, SeqPayload};
 use dorat_core::security::{
-    AuthGuard, AuthResult, MAX_SESSIONS, MIN_REMOTE_PASSWORD_LEN, SESSION_COOKIE_NAME,
-    SESSION_TTL, SecurityError, TrustedProxy, extract_session_cookie, format_clear_session_cookie,
-    format_session_cookie, is_loopback_host, normalize_remote_host, validate_remote_bind_addr,
+    AuthGuard, AuthResult, MAX_SESSIONS, MIN_REMOTE_PASSWORD_LEN, REMOTE_PASSWORD_GENERATED_LEN,
+    SESSION_COOKIE_NAME, SESSION_TTL, SecurityError, TrustedProxy, extract_session_cookie,
+    format_clear_session_cookie, format_remote_url_with_token, format_session_cookie,
+    generate_remote_password, is_loopback_host, normalize_remote_host,
+    parse_remote_host_with_token, strip_url_fragment, validate_password_strength,
+    validate_remote_bind_addr,
 };
 use dorat_core::workspace::{TabAgentStatus, TabExitState, TabMeta, Workspace};
 use ipnet::IpNet;
@@ -909,6 +919,7 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
         },
         ClientControl::SetAppearance { dark: false },
         ClientControl::QueryServerStatus,
+        ClientControl::RetryRemoteTunnel,
         ClientControl::RequestNewLocalWindow,
         ClientControl::Ping { nonce: 1234 },
         ClientControl::ClearHistoryCache,
@@ -1020,6 +1031,20 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
             remote_listen_addr: Some("127.0.0.1:31577".to_string()),
             conpty_fallback: false,
             uptime_secs: 99,
+            remote_tunnel: RemoteTunnelState::Disabled,
+            remote_tunnel_logs: Vec::new(),
+        },
+        ServerControl::RemoteTunnelStatus {
+            state: RemoteTunnelState::Connected {
+                public_url: "https://demo.trycloudflare.com".to_string(),
+                edge_colo: Some("SJC".to_string()),
+                rtt_ms: Some(38),
+            },
+            logs: vec![TunnelLogEntry {
+                timestamp_secs: 1_733_980_000,
+                level: TunnelLogLevel::Info,
+                message: "Registered at edge colo SJC".to_string(),
+            }],
         },
         ServerControl::Error {
             code: "forbidden".to_string(),
@@ -1167,4 +1192,491 @@ fn test_tab_status_control_frame_and_backward_compat_tab_meta() {
     }"#;
     let active_tab: TabMeta = serde_json::from_str(active_tab_json).unwrap();
     assert_eq!(active_tab.agent_status, TabAgentStatus::Blocked);
+}
+
+#[test]
+fn test_generate_remote_password_entropy_and_strength() {
+    assert_eq!(REMOTE_PASSWORD_GENERATED_LEN, 32);
+
+    let mut seen = HashSet::new();
+    for _ in 0..16 {
+        let pw = generate_remote_password().expect("CSPRNG password generation must succeed");
+        assert_eq!(pw.len(), REMOTE_PASSWORD_GENERATED_LEN);
+        assert!(
+            pw.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "generated password must be URL-safe base64 ASCII: {pw:?}"
+        );
+        assert!(
+            validate_password_strength(&pw).is_ok(),
+            "generated password must satisfy validate_password_strength"
+        );
+        assert!(seen.insert(pw), "generated passwords must be unique");
+    }
+}
+
+#[test]
+fn test_parse_remote_host_with_token_and_fragment_hygiene() {
+    // strip_url_fragment removes '#' and everything after it
+    assert_eq!(
+        strip_url_fragment("https://abc.trycloudflare.com/#token=secret-123"),
+        "https://abc.trycloudflare.com/"
+    );
+    assert_eq!(
+        strip_url_fragment("https://abc.trycloudflare.com"),
+        "https://abc.trycloudflare.com"
+    );
+    assert_eq!(
+        strip_url_fragment("https://abc.trycloudflare.com/#first#second"),
+        "https://abc.trycloudflare.com/"
+    );
+    assert_eq!(strip_url_fragment("#token=secret"), "");
+
+    // Generated URL-safe token stays verbatim in format_remote_url_with_token
+    let generated = generate_remote_password().unwrap();
+    let formatted_gen =
+        format_remote_url_with_token("https://abc.trycloudflare.com///", &generated);
+    assert_eq!(
+        formatted_gen,
+        format!("https://abc.trycloudflare.com/#token={generated}")
+    );
+    assert!(!formatted_gen.contains('%'));
+    let (u_gen, t_gen) = parse_remote_host_with_token(&formatted_gen, false).unwrap();
+    assert_eq!(u_gen.http_base, "https://abc.trycloudflare.com");
+    assert_eq!(u_gen.ws_url, "wss://abc.trycloudflare.com/ws");
+    assert!(u_gen.is_tls);
+    assert!(!u_gen.is_loopback);
+    assert_eq!(t_gen.as_deref(), Some(generated.as_str()));
+
+    // Custom password with +, &, %, #, =, @, ~._- and UTF-8 percent-encodes uppercase and roundtrips
+    let custom_pw = "Ab0._~-+&%#=@密码";
+    let formatted_custom =
+        format_remote_url_with_token("https://abc.trycloudflare.com/", custom_pw);
+    assert_eq!(
+        formatted_custom,
+        "https://abc.trycloudflare.com/#token=Ab0._~-%2B%26%25%23%3D%40%E5%AF%86%E7%A0%81"
+    );
+    let (u_custom, t_custom) = parse_remote_host_with_token(&formatted_custom, false).unwrap();
+    assert_eq!(u_custom.http_base, "https://abc.trycloudflare.com");
+    assert_eq!(t_custom.as_deref(), Some(custom_pw));
+
+    // Standard HTTPS with #token=
+    let (u_https, t_https) =
+        parse_remote_host_with_token("https://abc.trycloudflare.com/#token=my-secret-token-1234", false)
+            .unwrap();
+    assert_eq!(u_https.http_base, "https://abc.trycloudflare.com");
+    assert_eq!(u_https.ws_url, "wss://abc.trycloudflare.com/ws");
+    assert!(u_https.is_tls);
+    assert!(!u_https.is_loopback);
+    assert_eq!(t_https.as_deref(), Some("my-secret-token-1234"));
+
+    // Loopback plaintext HTTP with #token= is allowed
+    let (u_loop, t_loop) =
+        parse_remote_host_with_token("http://127.0.0.1:7681/#token=local-secret-1234", false)
+            .unwrap();
+    assert_eq!(u_loop.http_base, "http://127.0.0.1:7681");
+    assert_eq!(u_loop.ws_url, "ws://127.0.0.1:7681/ws");
+    assert!(u_loop.is_loopback);
+    assert!(!u_loop.is_tls);
+    assert_eq!(t_loop.as_deref(), Some("local-secret-1234"));
+
+    // Plain HTTPS without fragment -> None
+    let (u_plain, t_plain) =
+        parse_remote_host_with_token("https://abc.trycloudflare.com", false).unwrap();
+    assert_eq!(u_plain.ws_url, "wss://abc.trycloudflare.com/ws");
+    assert_eq!(t_plain, None);
+
+    // Strictly percent-decodes ONCE (no double decoding) and accepts lowercase hex
+    let (_, t_once) =
+        parse_remote_host_with_token("https://abc.trycloudflare.com/#token=abc%252B%2bdef", false)
+            .unwrap();
+    assert_eq!(t_once.as_deref(), Some("abc%2B+def"));
+
+    // Non-loopback plaintext HTTP with #token= MUST be rejected even when allow_insecure_http = true
+    let err_insecure_allow =
+        parse_remote_host_with_token("http://example.com:7681/#token=LEAK_CHECK_INSECURE", true)
+            .unwrap_err();
+    assert!(matches!(err_insecure_allow, SecurityError::InvalidRemoteUrl(..)));
+    assert!(!err_insecure_allow.to_string().contains("LEAK_CHECK_INSECURE"));
+    assert!(!format!("{err_insecure_allow:?}").contains("LEAK_CHECK_INSECURE"));
+
+    let err_insecure_deny =
+        parse_remote_host_with_token("http://example.com:7681/#token=LEAK_CHECK_PLAIN", false)
+            .unwrap_err();
+    assert!(matches!(
+        err_insecure_deny,
+        SecurityError::InsecureNonLoopbackHttp { .. }
+    ));
+    assert!(!err_insecure_deny.to_string().contains("LEAK_CHECK_PLAIN"));
+    assert!(!format!("{err_insecure_deny:?}").contains("LEAK_CHECK_PLAIN"));
+
+    // Invalid fragments / queries / malformed escapes / whitespace / control chars MUST fail AND never leak fragment
+    let invalid_cases = [
+        ("https://abc.trycloudflare.com/#other=LEAK_SECRET_01", "LEAK_SECRET_01"),
+        ("https://abc.trycloudflare.com/?token=x#token=LEAK_SECRET_02", "LEAK_SECRET_02"),
+        ("https://abc.trycloudflare.com/#token=LEAK_SECRET_03#extra", "LEAK_SECRET_03"),
+        ("https://abc.trycloudflare.com/#token=LEAK_SECRET_04&extra=1", "LEAK_SECRET_04"),
+        ("https://abc.trycloudflare.com/#extra=1&token=LEAK_SECRET_05", "LEAK_SECRET_05"),
+        ("https://abc.trycloudflare.com/#token=LEAK_SECRET_06%2", "LEAK_SECRET_06"),
+        ("https://abc.trycloudflare.com/#token=LEAK_SECRET_07%ZZ", "LEAK_SECRET_07"),
+        ("https://abc.trycloudflare.com/#token=LEAK_SECRET_08%FF", "LEAK_SECRET_08"),
+        ("https://abc.trycloudflare.com/#token=LEAK_SECRET_09%20space", "LEAK_SECRET_09"),
+        ("https://abc.trycloudflare.com/#token=LEAK_SECRET_10%0Anewline", "LEAK_SECRET_10"),
+        ("https://abc.trycloudflare.com/#token=LEAK_SECRET_11%00nul", "LEAK_SECRET_11"),
+        ("https://abc.trycloudflare.com/#token=LEAK_SECRET_12 rawspace", "LEAK_SECRET_12"),
+        ("ftp://abc.trycloudflare.com/#token=LEAK_SECRET_13", "LEAK_SECRET_13"),
+    ];
+    for (input, secret) in invalid_cases {
+        let err = parse_remote_host_with_token(input, false)
+            .expect_err(&format!("expected error for input {input}"));
+        assert!(
+            matches!(err, SecurityError::InvalidRemoteUrl(..)),
+            "expected InvalidRemoteUrl for {input}, got {err:?}"
+        );
+        let disp = err.to_string();
+        let dbg = format!("{err:?}");
+        assert!(
+            !disp.contains(secret) && !dbg.contains(secret),
+            "SecurityError leaked fragment secret {secret}: display={disp}, debug={dbg}"
+        );
+    }
+
+    // Empty query / empty fragment / empty token value rejected
+    assert!(matches!(
+        parse_remote_host_with_token("https://abc.trycloudflare.com/?token=x", false),
+        Err(SecurityError::InvalidRemoteUrl(..))
+    ));
+    assert!(matches!(
+        parse_remote_host_with_token("https://abc.trycloudflare.com/#", false),
+        Err(SecurityError::InvalidRemoteUrl(..))
+    ));
+    assert!(matches!(
+        parse_remote_host_with_token("https://abc.trycloudflare.com/#token=", false),
+        Err(SecurityError::InvalidRemoteUrl(..))
+    ));
+
+    // Direct normalize_remote_host also strips fragment from SecurityError::InvalidRemoteUrl
+    let direct_err =
+        normalize_remote_host("https://abc.trycloudflare.com/#token=LEAK_DIRECT_99", false)
+            .unwrap_err();
+    assert!(!direct_err.to_string().contains("LEAK_DIRECT_99"));
+    assert!(!format!("{direct_err:?}").contains("LEAK_DIRECT_99"));
+}
+
+#[test]
+fn test_config_patch_debug_redacts_remote_password() {
+    let secret = "super-secret-remote-password-9999";
+    let patch = ConfigPatch::RemotePassword(secret.to_string());
+    let dbg = format!("{patch:?}");
+    let pretty = format!("{patch:#?}");
+    assert_eq!(dbg, "RemotePassword(\"[REDACTED]\")");
+    assert!(!dbg.contains(secret));
+    assert!(!pretty.contains(secret));
+
+    assert_eq!(
+        format!("{:?}", ConfigPatch::RemoteEnabled(true)),
+        "RemoteEnabled(true)"
+    );
+    assert_eq!(
+        format!("{:?}", ConfigPatch::ResetAllKeybindings),
+        "ResetAllKeybindings"
+    );
+}
+
+fn make_temp_test_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "dorat-core-test-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+#[test]
+fn test_ensure_remote_password_populated() {
+    let dir = make_temp_test_dir("ensure-pw");
+
+    // 1. Empty password on writable (new) path -> generates 32-char password, writes file (0o600 on Unix)
+    let cfg_path = dir.join("config.toml");
+    let mut cfg = Config::default();
+    assert!(cfg.remote.password.is_empty());
+    let populated = ensure_remote_password_populated(&cfg_path, &mut cfg)
+        .expect("writable config should populate remote password");
+    assert!(populated);
+    assert_eq!(cfg.remote.password.len(), REMOTE_PASSWORD_GENERATED_LEN);
+    assert!(validate_password_strength(&cfg.remote.password).is_ok());
+
+    let (reloaded, warnings) = load_config_lenient(&cfg_path);
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+    assert_eq!(reloaded.remote.password, cfg.remote.password);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "config with remote password must be 0o600");
+    }
+
+    // 2. Non-empty password -> returns Ok(false) and does NOT touch disk
+    let untouched_path = dir.join("never-created.toml");
+    let existing_pw = cfg.remote.password.clone();
+    let populated_again = ensure_remote_password_populated(&untouched_path, &mut cfg)
+        .expect("already populated password must return Ok(false)");
+    assert!(!populated_again);
+    assert_eq!(cfg.remote.password, existing_pw);
+    assert!(
+        !untouched_path.exists(),
+        "non-empty password must not touch disk"
+    );
+
+    // 3. Read-only config.toml (0o444 on Unix / readonly) -> fail-closed PermissionDenied, password stays empty
+    let ro_path = dir.join("readonly.toml");
+    let ro_content = "[remote]\nenabled = true\npassword = \"\"\n";
+    fs::write(&ro_path, ro_content).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ro_path, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = fs::metadata(&ro_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_path, perms).unwrap();
+    }
+
+    let mut ro_cfg = Config::default();
+    ro_cfg.remote.enabled = true;
+    let ro_err = ensure_remote_password_populated(&ro_path, &mut ro_cfg)
+        .expect_err("read-only config.toml MUST fail closed");
+    match ro_err {
+        ConfigWriteError::Io(e) => {
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        }
+        other => panic!("expected PermissionDenied Io error, got {other:?}"),
+    }
+    assert!(
+        ro_cfg.remote.password.is_empty(),
+        "failed population must leave cfg.remote.password empty"
+    );
+    assert_eq!(
+        fs::read_to_string(&ro_path).unwrap(),
+        ro_content,
+        "read-only config.toml must remain untouched"
+    );
+
+    // Restore permissions so cleanup succeeds on all platforms
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&ro_path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)]
+    {
+        let mut perms = fs::metadata(&ro_path).unwrap().permissions();
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(&ro_path, perms);
+    }
+
+    // 4. Existing writable config.toml (0o644) with empty password & comments -> preserves comments and tightens to 0o600
+    let existing_path = dir.join("existing.toml");
+    let existing_content = "# keep my comment\n[remote]\nenabled = true\npassword = \"\"\n";
+    fs::write(&existing_path, existing_content).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&existing_path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let mut existing_cfg = Config::default();
+    existing_cfg.remote.enabled = true;
+    assert!(
+        ensure_remote_password_populated(&existing_path, &mut existing_cfg)
+            .expect("existing writable config should populate password")
+    );
+    assert_eq!(existing_cfg.remote.password.len(), REMOTE_PASSWORD_GENERATED_LEN);
+    let updated_text = fs::read_to_string(&existing_path).unwrap();
+    assert!(updated_text.contains("# keep my comment"));
+    assert!(updated_text.contains(&existing_cfg.remote.password));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&existing_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "existing 0o644 config must be tightened to 0o600");
+    }
+
+    // 5. Invalid TOML syntax -> fail-closed SyntaxError, password stays empty, file untouched
+    let bad_path = dir.join("broken.toml");
+    let bad_content = "[remote\nenabled = true\n";
+    fs::write(&bad_path, bad_content).unwrap();
+    let mut bad_cfg = Config::default();
+    let bad_err = ensure_remote_password_populated(&bad_path, &mut bad_cfg)
+        .expect_err("syntax-error config.toml MUST fail closed");
+    assert!(matches!(bad_err, ConfigWriteError::SyntaxError(_)));
+    assert!(bad_cfg.remote.password.is_empty());
+    assert_eq!(fs::read_to_string(&bad_path).unwrap(), bad_content);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_remote_tunnel_protocol_roundtrip_and_backcompat() {
+    assert_eq!(MAX_TUNNEL_LOG_ENTRIES, 40);
+    assert_eq!(RemoteTunnelState::default(), RemoteTunnelState::Disabled);
+
+    // ClientControl::RetryRemoteTunnel roundtrip & wire tag
+    let retry_frame = WireFrame::client_control(&ClientControl::RetryRemoteTunnel).unwrap();
+    let retry_decoded = decode_frame(&encode_frame(&retry_frame)).unwrap();
+    let WireFrame::ControlJson(retry_json) = retry_decoded else {
+        panic!("expected ControlJson");
+    };
+    let retry_val: serde_json::Value = serde_json::from_str(&retry_json).unwrap();
+    assert_eq!(retry_val["type"], "retry_remote_tunnel");
+    assert_eq!(
+        serde_json::from_str::<ClientControl>(&retry_json).unwrap(),
+        ClientControl::RetryRemoteTunnel
+    );
+
+    // All 5 TunnelStage snake_case values
+    let stage_cases = [
+        (TunnelStage::Provisioning, "provisioning"),
+        (TunnelStage::DiscoveringEdge, "discovering_edge"),
+        (TunnelStage::ConnectingQuic, "connecting_quic"),
+        (TunnelStage::Registering, "registering"),
+        (TunnelStage::Backoff, "backoff"),
+    ];
+    for (stage, expected_wire) in stage_cases {
+        let s = serde_json::to_value(stage).unwrap();
+        assert_eq!(s, expected_wire);
+        assert_eq!(serde_json::from_value::<TunnelStage>(s).unwrap(), stage);
+    }
+
+    // All 5 RemoteTunnelState variants + optional fields omitted when None
+    let state_cases = vec![
+        RemoteTunnelState::Disabled,
+        RemoteTunnelState::Connecting {
+            stage: TunnelStage::ConnectingQuic,
+            progress_pct: 65,
+            detail: "Connecting QUIC...".to_string(),
+        },
+        RemoteTunnelState::Connected {
+            public_url: "https://bright-otter.trycloudflare.com".to_string(),
+            edge_colo: Some("SJC".to_string()),
+            rtt_ms: Some(38),
+        },
+        RemoteTunnelState::Connected {
+            public_url: "https://bright-otter.trycloudflare.com".to_string(),
+            edge_colo: None,
+            rtt_ms: None,
+        },
+        RemoteTunnelState::Reconnecting {
+            public_url: Some("https://bright-otter.trycloudflare.com".to_string()),
+            stage: TunnelStage::Backoff,
+            progress_pct: 40,
+            attempt: 2,
+            last_error: "QUIC handshake timed out".to_string(),
+        },
+        RemoteTunnelState::Reconnecting {
+            public_url: None,
+            stage: TunnelStage::Provisioning,
+            progress_pct: 15,
+            attempt: 1,
+            last_error: "HTTP 429".to_string(),
+        },
+        RemoteTunnelState::Error {
+            message: "Unable to reach Cloudflare: timed out".to_string(),
+            retry_in_secs: Some(60),
+        },
+        RemoteTunnelState::Error {
+            message: "config.toml is read-only".to_string(),
+            retry_in_secs: None,
+        },
+    ];
+
+    let sample_logs = vec![
+        TunnelLogEntry {
+            timestamp_secs: 1_733_980_001,
+            level: TunnelLogLevel::Info,
+            message: "Requesting tunnel from api.trycloudflare.com...".to_string(),
+        },
+        TunnelLogEntry {
+            timestamp_secs: 1_733_980_002,
+            level: TunnelLogLevel::Warn,
+            message: "EDUPCONN received, rotating edge IP".to_string(),
+        },
+        TunnelLogEntry {
+            timestamp_secs: 1_733_980_003,
+            level: TunnelLogLevel::Error,
+            message: "QUIC handshake failed".to_string(),
+        },
+    ];
+
+    for state in state_cases {
+        let msg = ServerControl::RemoteTunnelStatus {
+            state: state.clone(),
+            logs: sample_logs.clone(),
+        };
+        let frame = WireFrame::server_control(&msg).unwrap();
+        let decoded = decode_frame(&encode_frame(&frame)).unwrap();
+        let WireFrame::ControlJson(json) = decoded else {
+            panic!("expected ControlJson");
+        };
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["type"], "remote_tunnel_status");
+        assert_eq!(v["logs"][0]["level"], "info");
+        assert_eq!(v["logs"][1]["level"], "warn");
+        assert_eq!(v["logs"][2]["level"], "error");
+        let back: ServerControl = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, msg);
+    }
+
+    // Verify optional fields are omitted when None
+    let connected_min = serde_json::to_value(RemoteTunnelState::Connected {
+        public_url: "https://x.trycloudflare.com".to_string(),
+        edge_colo: None,
+        rtt_ms: None,
+    })
+    .unwrap();
+    assert_eq!(connected_min["status"], "connected");
+    assert!(connected_min.get("edge_colo").is_none());
+    assert!(connected_min.get("rtt_ms").is_none());
+
+    // Legacy ServerStatusReport JSON omitting remote_tunnel and remote_tunnel_logs
+    let legacy_status_json = r#"{
+        "type": "server_status_report",
+        "pid": 1234,
+        "version": "0.1.0",
+        "vt_build_id": "vt-1.1.0-test",
+        "workspace_count": 1,
+        "tab_count": 3,
+        "local_clients": 1,
+        "remote_clients": 0,
+        "remote_enabled": false,
+        "remote_listen_addr": null,
+        "conpty_fallback": false,
+        "uptime_secs": 42
+    }"#;
+    let decoded_legacy: ServerControl = serde_json::from_str(legacy_status_json).unwrap();
+    assert_eq!(
+        decoded_legacy,
+        ServerControl::ServerStatusReport {
+            pid: 1234,
+            version: "0.1.0".to_string(),
+            vt_build_id: "vt-1.1.0-test".to_string(),
+            workspace_count: 1,
+            tab_count: 3,
+            local_clients: 1,
+            remote_clients: 0,
+            remote_enabled: false,
+            remote_listen_addr: None,
+            conpty_fallback: false,
+            uptime_secs: 42,
+            remote_tunnel: RemoteTunnelState::Disabled,
+            remote_tunnel_logs: Vec::new(),
+        }
+    );
 }

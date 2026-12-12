@@ -212,7 +212,7 @@ impl fmt::Display for ConfigWarning {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum ConfigPatch {
     Theme(String),
     FontFamily(String),
@@ -234,6 +234,46 @@ pub enum ConfigPatch {
     RemoteAllowInsecureHttp(bool),
     Keybinding(KeyActionId, Option<KeyBinding>),
     ResetAllKeybindings,
+}
+
+impl fmt::Debug for ConfigPatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Theme(v) => f.debug_tuple("Theme").field(v).finish(),
+            Self::FontFamily(v) => f.debug_tuple("FontFamily").field(v).finish(),
+            Self::FontSize(v) => f.debug_tuple("FontSize").field(v).finish(),
+            Self::Opacity(v) => f.debug_tuple("Opacity").field(v).finish(),
+            Self::ScrollbackMaxBytes(v) => f.debug_tuple("ScrollbackMaxBytes").field(v).finish(),
+            Self::Shell(v) => f.debug_tuple("Shell").field(v).finish(),
+            Self::HistoryEnabled(v) => f.debug_tuple("HistoryEnabled").field(v).finish(),
+            Self::HistoryScreenMaxLines(v) => {
+                f.debug_tuple("HistoryScreenMaxLines").field(v).finish()
+            }
+            Self::HistoryShellMaxEntries(v) => {
+                f.debug_tuple("HistoryShellMaxEntries").field(v).finish()
+            }
+            Self::SearchUrlTemplate(v) => f.debug_tuple("SearchUrlTemplate").field(v).finish(),
+            Self::UrlClickMode(v) => f.debug_tuple("UrlClickMode").field(v).finish(),
+            Self::RemoteEnabled(v) => f.debug_tuple("RemoteEnabled").field(v).finish(),
+            Self::RemotePassword(_) => f
+                .debug_tuple("RemotePassword")
+                .field(&"[REDACTED]")
+                .finish(),
+            Self::RemoteBindAddr(v) => f.debug_tuple("RemoteBindAddr").field(v).finish(),
+            Self::RemotePort(v) => f.debug_tuple("RemotePort").field(v).finish(),
+            Self::RemoteTrustedProxy(v) => f.debug_tuple("RemoteTrustedProxy").field(v).finish(),
+            Self::RemoteTrustedProxyCidrs(v) => {
+                f.debug_tuple("RemoteTrustedProxyCidrs").field(v).finish()
+            }
+            Self::RemoteAllowInsecureHttp(v) => {
+                f.debug_tuple("RemoteAllowInsecureHttp").field(v).finish()
+            }
+            Self::Keybinding(action, binding) => {
+                f.debug_tuple("Keybinding").field(action).field(binding).finish()
+            }
+            Self::ResetAllKeybindings => f.write_str("ResetAllKeybindings"),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -724,6 +764,52 @@ pub fn update_config_in_place_batch(
     }
 
     Ok(())
+}
+
+/// Ensures `cfg.remote.password` is populated with a high-strength 32-character password and
+/// persisted to `path`.
+///
+/// - If `cfg.remote.password` is already non-empty, returns `Ok(false)` without touching disk.
+/// - Fails closed when `path` already exists and is read-only or not writable by the current
+///   process (leaving `cfg.remote.password` empty), because Unix atomic `rename` can otherwise
+///   replace a `0o444` file inside a writable directory.
+/// - Otherwise generates a new 32-char URL-safe password, atomically persists it (`0o600` on
+///   Unix), updates `cfg.remote.password`, and returns `Ok(true)`.
+pub fn ensure_remote_password_populated(
+    path: &Path,
+    cfg: &mut Config,
+) -> Result<bool, ConfigWriteError> {
+    if !cfg.remote.password.is_empty() {
+        return Ok(false);
+    }
+
+    match fs::metadata(path) {
+        Ok(meta) => {
+            if meta.permissions().readonly() {
+                return Err(ConfigWriteError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "config.toml is read-only",
+                )));
+            }
+            if let Err(err) = OpenOptions::new().write(true).open(path) {
+                return Err(ConfigWriteError::Io(
+                    if err.kind() == io::ErrorKind::PermissionDenied {
+                        io::Error::new(io::ErrorKind::PermissionDenied, "config.toml is read-only")
+                    } else {
+                        err
+                    },
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(ConfigWriteError::Io(e)),
+    }
+
+    let pw = crate::security::generate_remote_password()
+        .map_err(|e| ConfigWriteError::Io(io::Error::other(e.to_string())))?;
+    update_config_in_place_batch(path, cfg, &[ConfigPatch::RemotePassword(pw.clone())])?;
+    cfg.remote.password = pw;
+    Ok(true)
 }
 
 fn new_default_document() -> DocumentMut {
