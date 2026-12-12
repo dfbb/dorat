@@ -1,13 +1,18 @@
 //! Single-port HTTP/1.1 + WebSocket remote entry for `dorat server`.
 //!
-//! The server never terminates TLS directly (`is_direct_tls` is always `false`);
-//! external HTTPS/WSS is provided via loopback reverse proxies (Cloudflare Tunnel,
-//! Nginx, Caddy) configured through `remote.trusted_proxy` and
-//! `remote.trusted_proxy_cidrs`.
+//! Supports two explicit request transports:
+//! - [`RequestTransport::LocalTcp`]: loopback/local TCP listener (`is_direct_tls` is always `false`;
+//!   external HTTPS/WSS is provided via reverse proxies configured through `remote.trusted_proxy`
+//!   and `remote.trusted_proxy_cidrs`).
+//! - [`RequestTransport::CloudflareTunnel`]: in-process Cloudflare Quick Tunnel QUIC `DataStream`
+//!   bridge (`ServerTunnelOrigin`), which always treats traffic as HTTPS terminated at Cloudflare
+//!   Edge and strictly enforces `Origin == https://<public_hostname>` independent of
+//!   `remote.trusted_proxy`.
 
 use std::convert::Infallible;
-use std::net::{IpAddr, SocketAddr};
-use std::pin::pin;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -18,9 +23,13 @@ use dorat_core::protocol::{
     ClientControl, ClientKind, MAX_FRAME_LEN, WireFrame, decode_frame, try_encode_frame,
 };
 use dorat_core::security::{
-    AuthResult, REMOTE_PASSWORD_HEADER, SecurityError, TrustedProxy, extract_session_cookie,
-    format_clear_session_cookie, format_session_cookie, is_loopback_ip, parse_cidrs,
-    validate_password_strength, validate_remote_bind_addr,
+    AuthResult, REMOTE_PASSWORD_HEADER, SecurityError, TrustedProxy, canonical_ip,
+    extract_session_cookie, format_clear_session_cookie, format_session_cookie, is_loopback_ip,
+    parse_cidrs, validate_password_strength, validate_remote_bind_addr,
+};
+use dorat_tunnel::{
+    QuicBidiStream, TunnelHttpRequest, TunnelHttpResponse, TunnelOrigin, TunnelWsDecision,
+    TunnelWsRequest, TunnelWsUpgradeFn,
 };
 use futures_util::{SinkExt, StreamExt};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
@@ -30,6 +39,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -45,8 +55,19 @@ use crate::web_assets::serve_web_asset;
 const MAX_LOGIN_BODY_BYTES: usize = 4096;
 const WS_CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 const WS_WRITER_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
+const WS_SERVER_PING_INTERVAL: Duration = Duration::from_secs(30);
+const WS_SERVER_LIVENESS_TIMEOUT: Duration = Duration::from_secs(90);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const IS_DIRECT_TLS: bool = false;
+
+/// Explicit transport provenance for HTTP and WebSocket security policy evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestTransport<'a> {
+    /// Local TCP HTTP/1.1 listener (preserves `remote.trusted_proxy` / CIDR policy).
+    LocalTcp { peer_ip: IpAddr },
+    /// In-process Cloudflare Quick Tunnel QUIC `DataStream` (`https://<public_hostname>`).
+    CloudflareTunnel { public_hostname: &'a str },
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum HttpError {
@@ -154,6 +175,66 @@ struct RequestSecurityContext {
     origin_valid: bool,
     is_https: bool,
     session_cookie: Option<String>,
+    /// True for `RequestTransport::CloudflareTunnel`, enforcing strict `Origin`
+    /// validation BEFORE either Cookie or `X-Remote-Password` authentication.
+    require_origin_for_password_ws: bool,
+}
+
+/// In-process [`TunnelOrigin`] implementation bridging Cloudflare Quick Tunnel QUIC
+/// `DataStream`s directly into `dorat-server`'s transport-neutral HTTP/WS handlers.
+pub struct ServerTunnelOrigin {
+    manager: Arc<ServerManager>,
+    shutdown_rx: watch::Receiver<bool>,
+    tunnel_shutting_down: Arc<AtomicBool>,
+}
+
+impl ServerTunnelOrigin {
+    pub fn new(
+        manager: Arc<ServerManager>,
+        shutdown_rx: watch::Receiver<bool>,
+        tunnel_shutting_down: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            manager,
+            shutdown_rx,
+            tunnel_shutting_down,
+        }
+    }
+}
+
+impl TunnelOrigin for ServerTunnelOrigin {
+    fn handle_http(
+        &self,
+        req: TunnelHttpRequest,
+    ) -> Pin<Box<dyn Future<Output = TunnelHttpResponse> + Send>> {
+        let manager = Arc::clone(&self.manager);
+        Box::pin(async move { handle_tunnel_http_request(req, &manager) })
+    }
+
+    fn handle_websocket(
+        &self,
+        req: TunnelWsRequest,
+    ) -> Pin<Box<dyn Future<Output = TunnelWsDecision> + Send>> {
+        let manager = Arc::clone(&self.manager);
+        let shutdown_rx = self.shutdown_rx.clone();
+        let tunnel_shutting_down = Arc::clone(&self.tunnel_shutting_down);
+        Box::pin(async move {
+            handle_tunnel_websocket_request(req, manager, shutdown_rx, tunnel_shutting_down)
+        })
+    }
+}
+
+/// Ensures a registered remote client is cleaned up if a WebSocket upgrade future is
+/// dropped before running (e.g. QUIC `101` preamble write failure or task cancellation).
+struct RegisteredClientGuard {
+    manager: Arc<ServerManager>,
+    client_id: u64,
+}
+
+impl Drop for RegisteredClientGuard {
+    fn drop(&mut self) {
+        self.manager.disconnect_client(self.client_id);
+    }
 }
 
 /// Validates `RemoteConfig` against all security policies and starts the single-port
@@ -332,67 +413,338 @@ async fn handle_http_request(
 ) -> Response<Full<Bytes>> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
-    let sec = extract_security_context(req.headers(), peer_ip, &manager);
+    let sec = extract_security_context(req.headers(), RequestTransport::LocalTcp { peer_ip }, &manager);
 
-    match path.as_str() {
+    let resp = match path.as_str() {
         "/_remote/status" => handle_remote_status(&method, &sec, &manager),
-        "/_remote/login" => handle_remote_login(req, &method, &sec, &manager).await,
+        "/_remote/login" => handle_tcp_remote_login(req, &method, &sec, &manager).await,
         "/_remote/logout" => handle_remote_logout(&method, &sec, &manager),
-        "/ws" => handle_ws_upgrade(req, &method, &sec, manager, shutdown_rx, http_shutting_down),
+        "/ws" => {
+            return into_hyper_response(handle_ws_upgrade(
+                req,
+                &method,
+                &sec,
+                manager,
+                shutdown_rx,
+                http_shutting_down,
+            ));
+        }
         p if p.starts_with("/_remote/") => {
             json_error_response(StatusCode::NOT_FOUND, "unknown remote endpoint")
         }
         _ => handle_static_asset(&method, &path, req.headers()),
+    };
+    into_hyper_response(resp)
+}
+
+fn handle_tunnel_http_request(
+    req: TunnelHttpRequest,
+    manager: &ServerManager,
+) -> TunnelHttpResponse {
+    let path = req.uri.path().to_string();
+    let sec = extract_security_context(
+        &req.headers,
+        RequestTransport::CloudflareTunnel {
+            public_hostname: &req.public_hostname,
+        },
+        manager,
+    );
+
+    match path.as_str() {
+        "/_remote/status" => handle_remote_status(&req.method, &sec, manager),
+        "/_remote/login" => handle_tunnel_remote_login(&req.method, req.body, &sec, manager),
+        "/_remote/logout" => handle_remote_logout(&req.method, &sec, manager),
+        "/ws" => {
+            if req.method != Method::GET {
+                return method_not_allowed("GET");
+            }
+            if let Err(resp) = authenticate_ws_request(&req.headers, &sec, manager) {
+                return resp;
+            }
+            json_error_response(StatusCode::BAD_REQUEST, "invalid websocket upgrade request")
+        }
+        p if p.starts_with("/_remote/") => {
+            json_error_response(StatusCode::NOT_FOUND, "unknown remote endpoint")
+        }
+        _ => handle_static_asset(&req.method, &path, &req.headers),
+    }
+}
+
+fn handle_tunnel_websocket_request(
+    req: TunnelWsRequest,
+    manager: Arc<ServerManager>,
+    shutdown_rx: watch::Receiver<bool>,
+    tunnel_shutting_down: Arc<AtomicBool>,
+) -> TunnelWsDecision {
+    if req.uri.path() != "/ws" {
+        return TunnelWsDecision::Reject(json_error_response(
+            StatusCode::NOT_FOUND,
+            "unknown websocket endpoint",
+        ));
+    }
+    if req.method != Method::GET {
+        return TunnelWsDecision::Reject(method_not_allowed("GET"));
+    }
+
+    let sec = extract_security_context(
+        &req.headers,
+        RequestTransport::CloudflareTunnel {
+            public_hostname: &req.public_hostname,
+        },
+        &manager,
+    );
+
+    let ws_auth = match authenticate_ws_request(&req.headers, &sec, &manager) {
+        Ok(auth) => auth,
+        Err(resp) => return TunnelWsDecision::Reject(resp),
+    };
+
+    // Cloudflare Edge strips hop-by-hop `Connection` and `Upgrade` headers on
+    // `ConnectionType::Websocket` streams, while preserving `Sec-WebSocket-Version` & `Key`.
+    let ws_key = match validate_ws_upgrade_headers(&req.headers, false) {
+        Some(key) => key.to_string(),
+        None => {
+            return TunnelWsDecision::Reject(json_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid websocket upgrade request",
+            ));
+        }
+    };
+    let accept_key = derive_accept_key(ws_key.as_bytes());
+
+    // Register remote client BEFORE returning 101 so concurrent logout/password rotation
+    // cannot miss this connection between handshake and stream handoff.
+    let session_token = ws_auth.session_token();
+    let (client_id, outbound) = manager.register_client(false, session_token.clone());
+
+    if let Some(ref tok) = session_token
+        && !manager.auth_guard().validate_session(tok)
+    {
+        manager.disconnect_client(client_id);
+        return TunnelWsDecision::Reject(json_error_response(
+            StatusCode::UNAUTHORIZED,
+            "session revoked",
+        ));
+    }
+
+    let response = build_ws_switching_protocols_response(&accept_key);
+    let guard = RegisteredClientGuard {
+        manager: Arc::clone(&manager),
+        client_id,
+    };
+    let upgrade_mgr = Arc::clone(&manager);
+    let on_upgraded: TunnelWsUpgradeFn = Box::new(move |stream: QuicBidiStream| {
+        Box::pin(async move {
+            let _guard = guard;
+            let mut ws_cfg = WebSocketConfig::default();
+            ws_cfg.max_message_size = Some(MAX_FRAME_LEN);
+            ws_cfg.max_frame_size = Some(MAX_FRAME_LEN);
+
+            let ws_stream =
+                WebSocketStream::from_raw_socket(stream, Role::Server, Some(ws_cfg)).await;
+            drive_websocket_session(
+                ws_stream,
+                client_id,
+                outbound,
+                ws_auth,
+                upgrade_mgr,
+                shutdown_rx,
+                tunnel_shutting_down,
+            )
+            .await;
+        })
+    });
+
+    TunnelWsDecision::Accept {
+        response,
+        on_upgraded,
     }
 }
 
 fn extract_security_context(
     headers: &HeaderMap,
-    peer_ip: IpAddr,
+    transport: RequestTransport<'_>,
     manager: &ServerManager,
 ) -> RequestSecurityContext {
-    let auth = manager.auth_guard();
-
-    let cf_connecting_ip = single_header_str_by_name(headers, "cf-connecting-ip").ok().flatten();
-    let x_forwarded_for = joined_header(headers, "x-forwarded-for");
-    let x_forwarded_host = joined_header(headers, "x-forwarded-host");
-    let x_forwarded_proto = joined_header(headers, "x-forwarded-proto");
-
-    let client_ip =
-        auth.extract_client_ip(peer_ip, cf_connecting_ip, x_forwarded_for.as_deref());
-    let is_https = auth.is_https_request(IS_DIRECT_TLS, peer_ip, x_forwarded_proto.as_deref());
-
-    let origin_valid = match (
-        single_header_str(headers, &header::ORIGIN),
-        single_header_str(headers, &header::HOST),
-    ) {
-        (Ok(origin), Ok(host)) => auth.validate_origin(
-            origin,
-            host,
-            x_forwarded_host.as_deref(),
-            x_forwarded_proto.as_deref(),
-            IS_DIRECT_TLS,
-            peer_ip,
-        ),
-        _ => false,
-    };
-
     let session_cookie = joined_cookie_header(headers).and_then(|c| extract_session_cookie(&c));
 
-    RequestSecurityContext {
-        peer_ip,
-        client_ip,
-        origin_valid,
-        is_https,
-        session_cookie,
+    match transport {
+        RequestTransport::LocalTcp { peer_ip } => {
+            let auth = manager.auth_guard();
+
+            let cf_connecting_ip = single_header_str_by_name(headers, "cf-connecting-ip")
+                .ok()
+                .flatten();
+            let x_forwarded_for = joined_header(headers, "x-forwarded-for");
+            let x_forwarded_host = joined_header(headers, "x-forwarded-host");
+            let x_forwarded_proto = joined_header(headers, "x-forwarded-proto");
+
+            let client_ip =
+                auth.extract_client_ip(peer_ip, cf_connecting_ip, x_forwarded_for.as_deref());
+            let is_https =
+                auth.is_https_request(IS_DIRECT_TLS, peer_ip, x_forwarded_proto.as_deref());
+
+            let origin_valid = match (
+                single_header_str(headers, &header::ORIGIN),
+                single_header_str(headers, &header::HOST),
+            ) {
+                (Ok(origin), Ok(host)) => auth.validate_origin(
+                    origin,
+                    host,
+                    x_forwarded_host.as_deref(),
+                    x_forwarded_proto.as_deref(),
+                    IS_DIRECT_TLS,
+                    peer_ip,
+                ),
+                _ => false,
+            };
+
+            RequestSecurityContext {
+                peer_ip,
+                client_ip,
+                origin_valid,
+                is_https,
+                session_cookie,
+                require_origin_for_password_ws: false,
+            }
+        }
+        RequestTransport::CloudflareTunnel { public_hostname } => {
+            let sentinel_ip = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+            let client_ip = single_header_str_by_name(headers, "cf-connecting-ip")
+                .ok()
+                .flatten()
+                .and_then(parse_cf_connecting_ip)
+                .unwrap_or(sentinel_ip);
+
+            let origin_valid = match single_header_str(headers, &header::ORIGIN) {
+                Ok(origin) => validate_tunnel_origin(origin, public_hostname),
+                Err(()) => false,
+            };
+
+            RequestSecurityContext {
+                peer_ip: sentinel_ip,
+                client_ip,
+                origin_valid,
+                is_https: true,
+                session_cookie,
+                require_origin_for_password_ws: true,
+            }
+        }
     }
+}
+
+fn parse_cf_connecting_ip(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return Some(canonical_ip(ip));
+    }
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return Some(canonical_ip(sock.ip()));
+    }
+    None
+}
+
+fn validate_tunnel_origin(origin: Option<&str>, public_hostname: &str) -> bool {
+    let expected_host = public_hostname.trim();
+    if expected_host.is_empty()
+        || expected_host.contains('/')
+        || expected_host.contains('@')
+        || expected_host.contains('?')
+        || expected_host.contains('#')
+        || expected_host.contains(':')
+        || expected_host
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return false;
+    }
+
+    let Some(origin_raw) = origin else {
+        return false;
+    };
+    let trimmed = origin_raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Some((scheme_raw, authority)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !scheme_raw.eq_ignore_ascii_case("https") {
+        return false;
+    }
+
+    let s = authority.trim();
+    if s.is_empty()
+        || s.contains('@')
+        || s.contains('/')
+        || s.contains('?')
+        || s.contains('#')
+        || s.bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return false;
+    }
+
+    let (origin_host, origin_port) = if let Some(rest) = s.strip_prefix('[') {
+        let Some(close) = rest.find(']') else {
+            return false;
+        };
+        let ipv6_str = &rest[..close];
+        let Ok(ipv6) = ipv6_str.parse::<Ipv6Addr>() else {
+            return false;
+        };
+        let after = &rest[close + 1..];
+        let port = if after.is_empty() {
+            443u16
+        } else {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return false;
+            };
+            let Ok(p) = port_str.parse::<u16>() else {
+                return false;
+            };
+            if p == 0 {
+                return false;
+            }
+            p
+        };
+        (format!("[{ipv6}]"), port)
+    } else {
+        if s.bytes().filter(|&b| b == b':').count() > 1 {
+            return false;
+        }
+        let (host, port) = if let Some((h, p_str)) = s.split_once(':') {
+            let Ok(p) = p_str.parse::<u16>() else {
+                return false;
+            };
+            if p == 0 {
+                return false;
+            }
+            (h, p)
+        } else {
+            (s, 443u16)
+        };
+        if host.is_empty() {
+            return false;
+        }
+        (host.to_string(), port)
+    };
+
+    origin_port == 443 && origin_host.eq_ignore_ascii_case(expected_host)
 }
 
 fn handle_remote_status(
     method: &Method,
     sec: &RequestSecurityContext,
     manager: &ServerManager,
-) -> Response<Full<Bytes>> {
+) -> TunnelHttpResponse {
     if method != Method::GET {
         return method_not_allowed("GET");
     }
@@ -404,12 +756,12 @@ fn handle_remote_status(
     json_response(StatusCode::OK, body)
 }
 
-async fn handle_remote_login(
+async fn handle_tcp_remote_login(
     req: Request<Incoming>,
     method: &Method,
     sec: &RequestSecurityContext,
     manager: &ServerManager,
-) -> Response<Full<Bytes>> {
+) -> TunnelHttpResponse {
     if method != Method::POST {
         return method_not_allowed("POST");
     }
@@ -431,7 +783,38 @@ async fn handle_remote_login(
         }
     };
 
-    let payload: LoginRequest = match serde_json::from_slice(&collected) {
+    finish_remote_login(&collected, sec, manager)
+}
+
+fn handle_tunnel_remote_login(
+    method: &Method,
+    body: Bytes,
+    sec: &RequestSecurityContext,
+    manager: &ServerManager,
+) -> TunnelHttpResponse {
+    if method != Method::POST {
+        return method_not_allowed("POST");
+    }
+    if !sec.origin_valid {
+        tracing::debug!(client_ip = %sec.client_ip, "rejected tunnel /_remote/login due to invalid or missing Origin");
+        return json_error_response(StatusCode::FORBIDDEN, "forbidden origin");
+    }
+    if body.len() > MAX_LOGIN_BODY_BYTES {
+        return json_error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "login request body too large",
+        );
+    }
+
+    finish_remote_login(&body, sec, manager)
+}
+
+fn finish_remote_login(
+    body: &[u8],
+    sec: &RequestSecurityContext,
+    manager: &ServerManager,
+) -> TunnelHttpResponse {
+    let payload: LoginRequest = match serde_json::from_slice(body) {
         Ok(p) => p,
         Err(_) => {
             return json_error_response(StatusCode::BAD_REQUEST, "invalid login JSON payload");
@@ -454,7 +837,7 @@ async fn handle_remote_login(
             let cookie = format_session_cookie(&token, sec.is_https);
             let mut resp = json_response(StatusCode::OK, r#"{"ok":true}"#.to_string());
             if let Ok(val) = HeaderValue::from_str(&cookie) {
-                resp.headers_mut().insert(header::SET_COOKIE, val);
+                resp.headers.insert(header::SET_COOKIE, val);
             }
             resp
         }
@@ -477,7 +860,7 @@ fn handle_remote_logout(
     method: &Method,
     sec: &RequestSecurityContext,
     manager: &ServerManager,
-) -> Response<Full<Bytes>> {
+) -> TunnelHttpResponse {
     if method != Method::POST {
         return method_not_allowed("POST");
     }
@@ -495,9 +878,77 @@ fn handle_remote_logout(
     let clear_cookie = format_clear_session_cookie(sec.is_https);
     let mut resp = json_response(StatusCode::OK, r#"{"ok":true}"#.to_string());
     if let Ok(val) = HeaderValue::from_str(&clear_cookie) {
-        resp.headers_mut().insert(header::SET_COOKIE, val);
+        resp.headers.insert(header::SET_COOKIE, val);
     }
     resp
+}
+
+fn authenticate_ws_request(
+    headers: &HeaderMap,
+    sec: &RequestSecurityContext,
+    manager: &ServerManager,
+) -> Result<WsAuth, TunnelHttpResponse> {
+    // Over CloudflareTunnel, strict Origin validation runs UNIFORMLY before checking
+    // either Cookie or X-Remote-Password (even when X-Remote-Password is provided).
+    if sec.require_origin_for_password_ws && !sec.origin_valid {
+        tracing::debug!(
+            client_ip = %sec.client_ip,
+            "rejected tunnel /ws due to invalid or missing Origin"
+        );
+        return Err(json_error_response(StatusCode::FORBIDDEN, "forbidden origin"));
+    }
+
+    // Dual-path authentication:
+    // 1. If X-Remote-Password header is present -> verify with rate limiting and NEVER fall back to Cookie!
+    // 2. Otherwise -> require strict Origin + valid session Cookie.
+    if headers.contains_key(REMOTE_PASSWORD_HEADER) {
+        let candidate = match single_header_str_by_name(headers, REMOTE_PASSWORD_HEADER) {
+            Ok(Some(pw)) => pw,
+            // Duplicate or non-UTF-8 password headers must still fail auth + count against rate limits.
+            _ => "",
+        };
+        match manager.auth_guard().verify_password(sec.client_ip, candidate) {
+            AuthResult::Allowed => Ok(WsAuth::RemoteDesktop),
+            AuthResult::InvalidPassword => {
+                tracing::debug!(
+                    client_ip = %sec.client_ip,
+                    "rejected /ws X-Remote-Password: invalid password"
+                );
+                Err(json_error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid password",
+                ))
+            }
+            AuthResult::RateLimited { retry_after_secs } => {
+                tracing::warn!(
+                    client_ip = %sec.client_ip,
+                    retry_after_secs,
+                    "rate-limited /ws X-Remote-Password attempt"
+                );
+                Err(rate_limited_response(retry_after_secs))
+            }
+        }
+    } else {
+        if !sec.origin_valid {
+            tracing::debug!(peer_ip = %sec.peer_ip, "rejected cookie /ws due to invalid or missing Origin");
+            return Err(json_error_response(StatusCode::FORBIDDEN, "forbidden origin"));
+        }
+        let Some(token) = sec.session_cookie.as_ref() else {
+            return Err(json_error_response(
+                StatusCode::UNAUTHORIZED,
+                "missing session cookie",
+            ));
+        };
+        if !manager.auth_guard().validate_session(token) {
+            return Err(json_error_response(
+                StatusCode::UNAUTHORIZED,
+                "invalid or expired session",
+            ));
+        }
+        Ok(WsAuth::Web {
+            session_token: token.clone(),
+        })
+    }
 }
 
 fn handle_ws_upgrade(
@@ -507,56 +958,18 @@ fn handle_ws_upgrade(
     manager: Arc<ServerManager>,
     shutdown_rx: watch::Receiver<bool>,
     http_shutting_down: Arc<AtomicBool>,
-) -> Response<Full<Bytes>> {
+) -> TunnelHttpResponse {
     if method != Method::GET {
         return method_not_allowed("GET");
     }
 
-    // Dual-path authentication:
-    // 1. If X-Remote-Password header is present -> verify with rate limiting and NEVER fall back to Cookie!
-    // 2. Otherwise -> require strict Origin + valid session Cookie.
-    let ws_auth = if req.headers().contains_key(REMOTE_PASSWORD_HEADER) {
-        let candidate = match single_header_str_by_name(req.headers(), REMOTE_PASSWORD_HEADER) {
-            Ok(Some(pw)) => pw,
-            // Duplicate or non-UTF-8 password headers must still fail auth + count against rate limits.
-            _ => "",
-        };
-        match manager.auth_guard().verify_password(sec.client_ip, candidate) {
-            AuthResult::Allowed => WsAuth::RemoteDesktop,
-            AuthResult::InvalidPassword => {
-                tracing::debug!(
-                    client_ip = %sec.client_ip,
-                    "rejected /ws X-Remote-Password: invalid password"
-                );
-                return json_error_response(StatusCode::UNAUTHORIZED, "invalid password");
-            }
-            AuthResult::RateLimited { retry_after_secs } => {
-                tracing::warn!(
-                    client_ip = %sec.client_ip,
-                    retry_after_secs,
-                    "rate-limited /ws X-Remote-Password attempt"
-                );
-                return rate_limited_response(retry_after_secs);
-            }
-        }
-    } else {
-        if !sec.origin_valid {
-            tracing::debug!(peer_ip = %sec.peer_ip, "rejected cookie /ws due to invalid or missing Origin");
-            return json_error_response(StatusCode::FORBIDDEN, "forbidden origin");
-        }
-        let Some(token) = sec.session_cookie.as_ref() else {
-            return json_error_response(StatusCode::UNAUTHORIZED, "missing session cookie");
-        };
-        if !manager.auth_guard().validate_session(token) {
-            return json_error_response(StatusCode::UNAUTHORIZED, "invalid or expired session");
-        }
-        WsAuth::Web {
-            session_token: token.clone(),
-        }
+    let ws_auth = match authenticate_ws_request(req.headers(), sec, &manager) {
+        Ok(auth) => auth,
+        Err(resp) => return resp,
     };
 
-    // Validate RFC 6455 upgrade headers.
-    let ws_key = match validate_ws_upgrade_headers(req.headers()) {
+    // Validate RFC 6455 upgrade headers (requiring hop-by-hop Connection/Upgrade on LocalTcp).
+    let ws_key = match validate_ws_upgrade_headers(req.headers(), true) {
         Some(key) => key.to_string(),
         None => {
             return json_error_response(StatusCode::BAD_REQUEST, "invalid websocket upgrade request");
@@ -578,15 +991,22 @@ fn handle_ws_upgrade(
 
     let upgrade_mgr = Arc::clone(&manager);
     tokio::spawn(async move {
+        let _guard = RegisteredClientGuard {
+            manager: Arc::clone(&upgrade_mgr),
+            client_id,
+        };
         match hyper::upgrade::on(req).await {
             Ok(upgraded) => {
                 let mut ws_cfg = WebSocketConfig::default();
                 ws_cfg.max_message_size = Some(MAX_FRAME_LEN);
                 ws_cfg.max_frame_size = Some(MAX_FRAME_LEN);
 
-                let ws_stream =
-                    WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(ws_cfg))
-                        .await;
+                let ws_stream = WebSocketStream::from_raw_socket(
+                    TokioIo::new(upgraded),
+                    Role::Server,
+                    Some(ws_cfg),
+                )
+                .await;
                 drive_websocket_session(
                     ws_stream,
                     client_id,
@@ -600,58 +1020,100 @@ fn handle_ws_upgrade(
             }
             Err(e) => {
                 tracing::debug!(client_id, error = %e, "HTTP upgrade to WebSocket failed");
-                upgrade_mgr.disconnect_client(client_id);
             }
         }
     });
 
-    let mut builder = Response::builder()
-        .status(StatusCode::SWITCHING_PROTOCOLS)
-        .header(header::UPGRADE, "websocket")
-        .header(header::CONNECTION, "Upgrade")
-        .header(header::SEC_WEBSOCKET_ACCEPT, accept_key);
-    if let Some(headers) = builder.headers_mut() {
-        headers.insert(
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        );
-    }
-    builder
-        .body(Full::new(Bytes::new()))
-        .expect("valid 101 Switching Protocols response")
+    build_ws_switching_protocols_response(&accept_key)
 }
 
-async fn drive_websocket_session(
-    ws_stream: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
+fn build_ws_switching_protocols_response(accept_key: &str) -> TunnelHttpResponse {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    if let Ok(val) = HeaderValue::from_str(accept_key) {
+        headers.insert(header::SEC_WEBSOCKET_ACCEPT, val);
+    }
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    TunnelHttpResponse::new(StatusCode::SWITCHING_PROTOCOLS, headers, Bytes::new())
+}
+
+enum WsCtrlMsg {
+    Ping,
+    Pong(Bytes),
+}
+
+async fn drive_websocket_session<S>(
+    ws_stream: WebSocketStream<S>,
+    client_id: u64,
+    outbound: ClientOutbound,
+    ws_auth: WsAuth,
+    manager: Arc<ServerManager>,
+    shutdown_rx: watch::Receiver<bool>,
+    http_shutting_down: Arc<AtomicBool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    drive_websocket_session_with_timeouts(
+        ws_stream,
+        client_id,
+        outbound,
+        ws_auth,
+        manager,
+        shutdown_rx,
+        http_shutting_down,
+        WS_SERVER_PING_INTERVAL,
+        WS_SERVER_LIVENESS_TIMEOUT,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_websocket_session_with_timeouts<S>(
+    ws_stream: WebSocketStream<S>,
     client_id: u64,
     mut outbound: ClientOutbound,
     ws_auth: WsAuth,
     manager: Arc<ServerManager>,
     mut shutdown_rx: watch::Receiver<bool>,
     http_shutting_down: Arc<AtomicBool>,
-) {
+    ping_interval: Duration,
+    liveness_timeout: Duration,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
-    let (pong_tx, mut pong_rx) = mpsc::channel::<Bytes>(8);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<WsCtrlMsg>(8);
+    let idle_timed_out = Arc::new(AtomicBool::new(false));
 
     let auth_kind = ws_auth.client_kind();
     let session_token = ws_auth.session_token();
     let writer_mgr = Arc::clone(&manager);
     let writer_http_shutting_down = Arc::clone(&http_shutting_down);
+    let writer_idle_timed_out = Arc::clone(&idle_timed_out);
 
     let mut writer_task = tokio::spawn(async move {
-        let mut pong_closed = false;
+        let mut ctrl_closed = false;
         loop {
             tokio::select! {
                 biased;
-                maybe_pong = pong_rx.recv(), if !pong_closed => {
-                    match maybe_pong {
-                        Some(payload) => {
+                maybe_ctrl = ctrl_rx.recv(), if !ctrl_closed => {
+                    match maybe_ctrl {
+                        Some(WsCtrlMsg::Ping) => {
+                            if ws_tx.send(Message::Ping(Bytes::new())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(WsCtrlMsg::Pong(payload)) => {
                             if ws_tx.send(Message::Pong(payload)).await.is_err() {
                                 break;
                             }
                         }
                         None => {
-                            pong_closed = true;
+                            ctrl_closed = true;
                         }
                     }
                 }
@@ -675,12 +1137,23 @@ async fn drive_websocket_session(
                             }
                         }
                         None => {
-                            let close_frame = select_server_close_frame(
-                                &outbound,
-                                &writer_mgr,
-                                session_token.as_deref(),
-                                writer_http_shutting_down.load(Ordering::Acquire),
-                            );
+                            let close_frame = if writer_idle_timed_out.load(Ordering::Acquire)
+                                && !session_token
+                                    .as_deref()
+                                    .is_some_and(|tok| !writer_mgr.auth_guard().validate_session(tok))
+                            {
+                                CloseFrame {
+                                    code: CloseCode::Away,
+                                    reason: "inbound liveness timeout".into(),
+                                }
+                            } else {
+                                select_server_close_frame(
+                                    &outbound,
+                                    &writer_mgr,
+                                    session_token.as_deref(),
+                                    writer_http_shutting_down.load(Ordering::Acquire),
+                                )
+                            };
                             let _ = tokio::time::timeout(
                                 WS_CLOSE_FLUSH_TIMEOUT,
                                 ws_tx.send(Message::Close(Some(close_frame))),
@@ -695,6 +1168,13 @@ async fn drive_websocket_session(
         }
     });
 
+    let now = tokio::time::Instant::now();
+    let mut ping_ticker = tokio::time::interval_at(now + ping_interval, ping_interval);
+    ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_rx = now;
+    let liveness_sleep = tokio::time::sleep_until(last_rx + liveness_timeout);
+    tokio::pin!(liveness_sleep);
+
     let mut writer_finished = false;
     loop {
         tokio::select! {
@@ -707,9 +1187,23 @@ async fn drive_websocket_session(
                 manager.disconnect_client(client_id);
                 break;
             }
+            _ = ping_ticker.tick() => {
+                let _ = ctrl_tx.try_send(WsCtrlMsg::Ping);
+            }
+            _ = &mut liveness_sleep => {
+                tracing::debug!(
+                    client_id,
+                    idle_ms = last_rx.elapsed().as_millis(),
+                    "WS peer exceeded inbound liveness timeout; closing session"
+                );
+                idle_timed_out.store(true, Ordering::Release);
+                break;
+            }
             maybe_msg = ws_rx.next() => {
                 match maybe_msg {
                     Some(Ok(Message::Binary(data))) => {
+                        last_rx = tokio::time::Instant::now();
+                        liveness_sleep.as_mut().reset(last_rx + liveness_timeout);
                         match decode_frame(&data) {
                             Ok(frame) => {
                                 let frame = enforce_ws_client_kind(frame, auth_kind);
@@ -724,9 +1218,14 @@ async fn drive_websocket_session(
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        let _ = pong_tx.try_send(payload);
+                        last_rx = tokio::time::Instant::now();
+                        liveness_sleep.as_mut().reset(last_rx + liveness_timeout);
+                        let _ = ctrl_tx.try_send(WsCtrlMsg::Pong(payload));
                     }
-                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Pong(_))) => {
+                        last_rx = tokio::time::Instant::now();
+                        liveness_sleep.as_mut().reset(last_rx + liveness_timeout);
+                    }
                     Some(Ok(Message::Close(_))) | None => {
                         break;
                     }
@@ -745,7 +1244,7 @@ async fn drive_websocket_session(
     }
 
     manager.disconnect_client(client_id);
-    drop(pong_tx);
+    drop(ctrl_tx);
     if !writer_finished
         && tokio::time::timeout(WS_WRITER_JOIN_TIMEOUT, &mut writer_task)
             .await
@@ -832,7 +1331,7 @@ fn handle_static_asset(
     method: &Method,
     path: &str,
     headers: &HeaderMap,
-) -> Response<Full<Bytes>> {
+) -> TunnelHttpResponse {
     if method != Method::GET && method != Method::HEAD {
         return method_not_allowed("GET, HEAD");
     }
@@ -844,13 +1343,17 @@ fn handle_static_asset(
         } else {
             Bytes::from_static(b"not found")
         };
-        return Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-            .header(header::CACHE_CONTROL, "no-store")
-            .body(Full::new(body))
-            .expect("valid 404 response");
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        resp_headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return TunnelHttpResponse::new(StatusCode::NOT_FOUND, resp_headers, body);
     };
 
     let content_len = asset.body.len();
@@ -860,35 +1363,44 @@ fn handle_static_asset(
         Bytes::from(asset.body)
     };
 
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, asset.content_type)
-        .header(header::CONTENT_LENGTH, content_len.to_string())
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(header::VARY, "Accept-Encoding");
-
+    let mut resp_headers = HeaderMap::new();
+    if let Ok(val) = HeaderValue::from_str(asset.content_type) {
+        resp_headers.insert(header::CONTENT_TYPE, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&content_len.to_string()) {
+        resp_headers.insert(header::CONTENT_LENGTH, val);
+    }
+    resp_headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp_headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     if asset.is_gzip {
-        builder = builder.header(header::CONTENT_ENCODING, "gzip");
+        resp_headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     }
 
-    builder
-        .body(Full::new(body))
-        .expect("valid static asset response")
+    TunnelHttpResponse::new(StatusCode::OK, resp_headers, body)
 }
 
-fn validate_ws_upgrade_headers(headers: &HeaderMap) -> Option<&str> {
-    if !has_header_token(headers, &header::CONNECTION, "upgrade") {
-        return None;
-    }
-    if !has_header_token(headers, &header::UPGRADE, "websocket") {
-        return None;
+fn validate_ws_upgrade_headers(headers: &HeaderMap, require_hop_by_hop: bool) -> Option<&str> {
+    if require_hop_by_hop {
+        if !has_header_token(headers, &header::CONNECTION, "upgrade") {
+            return None;
+        }
+        if !has_header_token(headers, &header::UPGRADE, "websocket") {
+            return None;
+        }
     }
     let version = single_header_str(headers, &header::SEC_WEBSOCKET_VERSION).ok()??;
     if version.trim() != "13" {
         return None;
     }
     let key = single_header_str(headers, &header::SEC_WEBSOCKET_KEY).ok()??.trim();
-    if key.is_empty() {
+    if key.is_empty()
+        || key
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
         return None;
     }
     Some(key)
@@ -1004,22 +1516,33 @@ fn joined_cookie_header(headers: &HeaderMap) -> Option<String> {
     if out.is_empty() { None } else { Some(out) }
 }
 
-fn json_response(status: StatusCode, body: String) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(Full::new(Bytes::from(body)))
-        .expect("valid JSON HTTP response")
+fn into_hyper_response(resp: TunnelHttpResponse) -> Response<Full<Bytes>> {
+    let mut out = Response::new(Full::new(resp.body));
+    *out.status_mut() = resp.status;
+    *out.headers_mut() = resp.headers;
+    out
 }
 
-fn json_error_response(status: StatusCode, message: &str) -> Response<Full<Bytes>> {
+fn json_response(status: StatusCode, body: String) -> TunnelHttpResponse {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    TunnelHttpResponse::new(status, headers, Bytes::from(body))
+}
+
+fn json_error_response(status: StatusCode, message: &str) -> TunnelHttpResponse {
     let body = serde_json::json!({ "error": message }).to_string();
     json_response(status, body)
 }
 
-fn rate_limited_response(retry_after_secs: u64) -> Response<Full<Bytes>> {
+fn rate_limited_response(retry_after_secs: u64) -> TunnelHttpResponse {
     let body = serde_json::json!({
         "error": "too many attempts",
         "retry_after_secs": retry_after_secs,
@@ -1027,14 +1550,14 @@ fn rate_limited_response(retry_after_secs: u64) -> Response<Full<Bytes>> {
     .to_string();
     let mut resp = json_response(StatusCode::TOO_MANY_REQUESTS, body);
     if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
-        resp.headers_mut().insert(header::RETRY_AFTER, val);
+        resp.headers.insert(header::RETRY_AFTER, val);
     }
     resp
 }
 
-fn method_not_allowed(allow: &'static str) -> Response<Full<Bytes>> {
+fn method_not_allowed(allow: &'static str) -> TunnelHttpResponse {
     let mut resp = json_error_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
-    resp.headers_mut()
+    resp.headers
         .insert(header::ALLOW, HeaderValue::from_static(allow));
     resp
 }
@@ -1047,5 +1570,164 @@ async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
         if *rx.borrow() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::manager::ServerOpts;
+
+    struct TestDir {
+        path: PathBuf,
+    }
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let mut rnd = [0u8; 4];
+            let _ = getrandom::fill(&mut rnd);
+            let path = std::env::temp_dir().join(format!(
+                "dorat-http-unit-{label}-{}-{:02x}{:02x}{:02x}{:02x}",
+                std::process::id(),
+                rnd[0],
+                rnd[1],
+                rnd[2],
+                rnd[3]
+            ));
+            std::fs::create_dir_all(&path).expect("create unit test temp dir");
+            Self { path }
+        }
+
+        fn opts(&self) -> ServerOpts {
+            ServerOpts {
+                config_path: self.path.join("config.toml"),
+                state_dir: self.path.join("state"),
+                history_dir: self.path.join("history"),
+                install_signal_handlers: false,
+                watch_config: false,
+                enable_remote_http: false,
+                enable_cloudflare_tunnel: false,
+            }
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// `AsyncRead + AsyncWrite` wrapper that reads live server frames while silently
+    /// discarding all client-to-server writes so a test client can observe server `Ping`
+    /// and `Close` frames without auto-replying with `Pong` or hitting `BrokenPipe`.
+    struct PassiveReadOnlyIo<S> {
+        inner: S,
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for PassiveReadOnlyIo<S> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: Unpin> AsyncWrite for PassiveReadOnlyIo<S> {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ws_server_keepalive_ping_and_idle_disconnect() {
+        let dir = TestDir::new("ws-heartbeat");
+        let mgr = ServerManager::new(dir.opts()).expect("ServerManager::new");
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let mut client_ws = WebSocketStream::from_raw_socket(
+            PassiveReadOnlyIo { inner: client_io },
+            Role::Client,
+            None,
+        )
+        .await;
+
+        let (client_id, outbound) = mgr.register_client(false, None);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let http_shutting_down = Arc::new(AtomicBool::new(false));
+
+        let server_mgr = Arc::clone(&mgr);
+        let server_task = tokio::spawn(async move {
+            drive_websocket_session_with_timeouts(
+                server_ws,
+                client_id,
+                outbound,
+                WsAuth::RemoteDesktop,
+                server_mgr,
+                shutdown_rx,
+                http_shutting_down,
+                Duration::from_millis(40),
+                Duration::from_millis(140),
+            )
+            .await;
+        });
+
+        // Client reads passively without replying Pong: must observe >=1 server RFC 6455 Ping
+        // keepalive followed by CloseCode::Away (1001) once inbound liveness expires.
+        let mut ping_count = 0usize;
+        let mut close_code = None;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), client_ws.next()).await {
+                Ok(Some(Ok(Message::Ping(_)))) => {
+                    ping_count += 1;
+                }
+                Ok(Some(Ok(Message::Close(Some(cf))))) => {
+                    close_code = Some(cf.code);
+                    break;
+                }
+                Ok(Some(Ok(Message::Close(None)))) | Ok(None) => break,
+                Ok(Some(Err(e))) => panic!("unexpected WS read error while observing server: {e}"),
+                Ok(Some(Ok(other))) => panic!("unexpected server WS frame: {other:?}"),
+                Err(_) => panic!("timed out waiting for server keepalive Ping / liveness Close"),
+            }
+        }
+        assert!(
+            ping_count >= 1,
+            "expected server to emit at least one RFC 6455 Ping keepalive on idle connection"
+        );
+        assert_eq!(
+            close_code,
+            Some(CloseCode::Away),
+            "expected server to flush CloseCode::Away (1001) on inbound liveness timeout"
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("server WS session must terminate after inbound liveness timeout")
+            .expect("server WS task join");
+
+        mgr.shutdown();
     }
 }

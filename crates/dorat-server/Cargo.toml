@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 dorat-core.workspace = true
+dorat-tunnel.workspace = true
 dorat-vt.workspace = true
 dorat-pty.workspace = true
 serde.workspace = true

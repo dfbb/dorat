@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dorat_core::config::{
-    Config, RemoteConfig, default_config_path, effective_scrollback_max_bytes, load_config_lenient,
+    Config, ConfigWriteError, RemoteConfig, default_config_path, effective_scrollback_max_bytes,
+    ensure_remote_password_populated, load_config_lenient,
 };
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
 use dorat_core::history_format::{compact_shell_history, is_safe_tab_id};
@@ -15,27 +16,31 @@ use dorat_core::icons::{
     DEFAULT_WORKSPACE_ICON_ID, normalize_workspace_icon_id, pick_random_workspace_icon_id,
 };
 use dorat_core::protocol::{
-    ClientControl, ClientKind, PROTOCOL_VERSION, RemoteTunnelState, ResizeReason, ServerControl,
-    TabGridSize, WireFrame, read_ipc_frame, write_ipc_frame,
+    ClientControl, ClientKind, MAX_TUNNEL_LOG_ENTRIES, PROTOCOL_VERSION, RemoteTunnelState,
+    ResizeReason, ServerControl, TabGridSize, TunnelLogEntry, TunnelLogLevel, WireFrame,
+    read_ipc_frame, write_ipc_frame,
 };
-use dorat_core::security::{AuthGuard, TrustedProxy, parse_cidrs};
+use dorat_core::security::{
+    AuthGuard, TrustedProxy, parse_cidrs, validate_password_strength,
+};
 use dorat_core::theme::{resolve_theme_spec, resolve_theme_watch_targets};
 use dorat_core::workspace::{
     StoreError, TabAgentStatus, TabId, TabMeta, Workspace, WorkspaceId, WorkspaceStore,
     parse_osc7_uri_to_local_path,
 };
 use dorat_pty::{PtyHandle, PtyOutputMsg, PtySize, PtySpawnOpts, spawn_pty};
+use dorat_tunnel::{QuickTunnelHandle, TunnelEvent, TunnelOrigin, spawn_quick_tunnel};
 use dorat_vt::{
     ProgramStatusReport, ProgressReportState, SemanticPromptEvent, TerminalEvent, ThemeColors,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Mutex as TokioMutex, Notify, mpsc};
+use tokio::sync::{Mutex as TokioMutex, Notify, mpsc, watch};
 
 use crate::ServerError;
 use crate::agent_status::{TrackerTimerHint, is_real_user_pty_input};
 use crate::history::{CaptureCallback, CaptureOutcome, HistoryWriter, StateSaveCallback};
-use crate::http::{RemoteHttpHandle, spawn_remote_http};
+use crate::http::{RemoteHttpHandle, ServerTunnelOrigin, spawn_remote_http};
 use crate::session::{
     CONTINUATION_MAX_BYTES, ClientOutbound, ClientSender, IDLE_COMPRESS_AFTER,
     MAX_GLOBAL_SNAPSHOT_BYTES, SnapshotBudget, TabSession, create_client_outbound,
@@ -48,7 +53,23 @@ const DEFAULT_CELL_H_PX: u32 = 16;
 const CONFIG_RELOAD_DEBOUNCE: Duration = Duration::from_millis(200);
 const CWD_SAMPLE_MIN_INTERVAL: Duration = Duration::from_secs(1);
 const PTY_COALESCE_MAX_BYTES: usize = 64 * 1024;
+const MAX_TUNNEL_LOG_MESSAGE_CHARS: usize = 200;
 const RESTART_DIVIDER: &[u8] = b"\r\n--- Process restarted ---\r\n";
+
+/// Injectable factory spawning a persistent Cloudflare Quick Tunnel supervisor.
+///
+/// Production code defaults to [`dorat_tunnel::spawn_quick_tunnel`]; integration tests can
+/// override it via [`ServerManager::new_with_tunnel_spawner`] or
+/// [`ServerManager::set_tunnel_spawner`] to run 100% offline.
+pub type TunnelSpawner = Arc<
+    dyn Fn(Arc<dyn TunnelOrigin>, Arc<dyn Fn(TunnelEvent) + Send + Sync>) -> QuickTunnelHandle
+        + Send
+        + Sync,
+>;
+
+fn default_tunnel_spawner() -> TunnelSpawner {
+    Arc::new(spawn_quick_tunnel)
+}
 
 /// Configuration options for starting `dorat server`.
 #[derive(Debug, Clone)]
@@ -62,6 +83,8 @@ pub struct ServerOpts {
     pub watch_config: bool,
     /// Bind remote HTTP/WS listener when `remote.enabled == true`.
     pub enable_remote_http: bool,
+    /// Spawn a persistent Cloudflare Quick Tunnel when `remote.enabled == true`.
+    pub enable_cloudflare_tunnel: bool,
 }
 
 impl Default for ServerOpts {
@@ -73,6 +96,7 @@ impl Default for ServerOpts {
             install_signal_handlers: true,
             watch_config: true,
             enable_remote_http: true,
+            enable_cloudflare_tunnel: false,
         }
     }
 }
@@ -203,9 +227,15 @@ enum StatusInputEvent {
     ProgressReport(ProgressReportState, Option<u8>),
 }
 
+struct RunningTunnel {
+    handle: QuickTunnelHandle,
+    shutdown_tx: watch::Sender<bool>,
+    shutting_down: Arc<AtomicBool>,
+}
+
 /// Central daemon coordinator managing all `TabSession`s, `WorkspaceStore`,
 /// client connections, resize arbitration, side-effect routing, idle compression,
-/// config hot-reload, and remote HTTP handle.
+/// config hot-reload, remote HTTP handle, and persistent Cloudflare Quick Tunnel.
 pub struct ServerManager {
     self_weak: Weak<ServerManager>,
     opts: ServerOpts,
@@ -231,6 +261,11 @@ pub struct ServerManager {
     focus_seq: AtomicU64,
     remote_http: TokioMutex<Option<RemoteHttpHandle>>,
     remote_listen_addr: Mutex<Option<String>>,
+    remote_tunnel: TokioMutex<Option<RunningTunnel>>,
+    remote_tunnel_gen: AtomicU64,
+    remote_tunnel_state: Mutex<RemoteTunnelState>,
+    remote_tunnel_logs: Mutex<VecDeque<TunnelLogEntry>>,
+    tunnel_spawner: Mutex<TunnelSpawner>,
     config_watcher: Mutex<Option<ConfigWatcherHandle>>,
     shutdown_flag: AtomicBool,
     shutdown_notify: Arc<Notify>,
@@ -241,12 +276,24 @@ impl ServerManager {
     /// performing one-time migration from legacy `<state_dir>/workspaces.json` when needed,
     /// and restoring all persisted workspaces/tabs from `<history_dir>/state.json` as `Dormant`.
     pub fn new(opts: ServerOpts) -> Result<Arc<Self>, ServerError> {
+        Self::new_with_tunnel_spawner(opts, default_tunnel_spawner())
+    }
+
+    /// Creates a `ServerManager` with a custom [`TunnelSpawner`] (for offline integration tests).
+    pub fn new_with_tunnel_spawner(
+        opts: ServerOpts,
+        tunnel_spawner: TunnelSpawner,
+    ) -> Result<Arc<Self>, ServerError> {
         std::fs::create_dir_all(&opts.state_dir)?;
         std::fs::create_dir_all(&opts.history_dir)?;
 
         let (cfg, warnings) = load_config_lenient(&opts.config_path);
         for w in &warnings {
-            tracing::warn!(key = %w.key, message = %w.message, "config warning");
+            if w.key == "<syntax>" {
+                tracing::warn!(key = %w.key, "config warning: TOML syntax error in config.toml");
+            } else {
+                tracing::warn!(key = %w.key, message = %w.message, "config warning");
+            }
         }
 
         let trusted_proxy =
@@ -383,6 +430,11 @@ impl ServerManager {
                 focus_seq: AtomicU64::new(1),
                 remote_http: TokioMutex::new(None),
                 remote_listen_addr: Mutex::new(None),
+                remote_tunnel: TokioMutex::new(None),
+                remote_tunnel_gen: AtomicU64::new(0),
+                remote_tunnel_state: Mutex::new(RemoteTunnelState::Disabled),
+                remote_tunnel_logs: Mutex::new(VecDeque::with_capacity(MAX_TUNNEL_LOG_ENTRIES)),
+                tunnel_spawner: Mutex::new(tunnel_spawner),
                 config_watcher: Mutex::new(None),
                 shutdown_flag: AtomicBool::new(false),
                 shutdown_notify: Arc::new(Notify::new()),
@@ -485,11 +537,56 @@ impl ServerManager {
             tracing::warn!(error = %e, "failed to start config.toml hot-reload watcher");
         }
 
-        // 3. Remote HTTP/WS server binding (if enabled in config).
-        if self.opts.enable_remote_http {
-            let remote_cfg = self.config().remote;
-            if remote_cfg.enabled {
-                self.rebind_remote_http(&remote_cfg).await;
+        // 3. Remote HTTP/WS server binding and/or persistent Cloudflare Quick Tunnel.
+        self.start_remote_services().await;
+    }
+
+    /// Replaces the tunnel spawner callback (used by offline integration tests).
+    pub fn set_tunnel_spawner(&self, spawner: TunnelSpawner) {
+        *self
+            .tunnel_spawner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = spawner;
+    }
+
+    /// Starts configured remote services (local HTTP/WS listener and/or persistent
+    /// Cloudflare Quick Tunnel) with fail-closed password initialization.
+    pub async fn start_remote_services(self: &Arc<Self>) {
+        if self.is_shutting_down() {
+            return;
+        }
+        let mut cfg = self.config();
+        if !cfg.remote.enabled {
+            return;
+        }
+
+        match ensure_and_validate_remote_password(&self.opts.config_path, &mut cfg) {
+            Ok(populated) => {
+                if populated {
+                    let mut guard = self.config.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.remote.password = cfg.remote.password.clone();
+                }
+                let trusted_proxy = TrustedProxy::parse(&cfg.remote.trusted_proxy)
+                    .unwrap_or(TrustedProxy::None);
+                let trusted_cidrs =
+                    parse_cidrs(&cfg.remote.trusted_proxy_cidrs).unwrap_or_default();
+                self.auth_guard
+                    .update_proxy_policy(trusted_proxy, trusted_cidrs);
+                if populated || !self.auth_guard.has_valid_password() {
+                    self.auth_guard.update_password(&cfg.remote.password);
+                }
+
+                if self.opts.enable_remote_http && self.remote_http.lock().await.is_none() {
+                    self.rebind_remote_http(&cfg.remote).await;
+                }
+                if self.opts.enable_cloudflare_tunnel {
+                    self.ensure_remote_tunnel_running().await;
+                } else {
+                    self.set_remote_tunnel_state(RemoteTunnelState::Disabled, true);
+                }
+            }
+            Err(err_msg) => {
+                self.fail_closed_remote_services(err_msg).await;
             }
         }
     }
@@ -707,18 +804,46 @@ impl ServerManager {
 
     /// Hot-reloads `config.toml`, updating all terminal themes, password/auth guard
     /// (kicking existing remote WS connections on password rotation or remote disable),
-    /// and rebinding `RemoteHttpHandle` when listener settings change.
+    /// rebinding `RemoteHttpHandle` when listener settings change, and managing the
+    /// persistent Cloudflare Quick Tunnel with fail-closed password initialization.
     pub async fn reload_config(self: &Arc<Self>) {
-        let (new_cfg, warnings) = load_config_lenient(&self.opts.config_path);
+        if self.is_shutting_down() {
+            return;
+        }
+        let (mut new_cfg, warnings) = load_config_lenient(&self.opts.config_path);
         let has_fatal_parse_error = warnings
             .iter()
             .any(|w| w.key == "<syntax>" || w.key == "<file>");
         for w in &warnings {
-            tracing::warn!(key = %w.key, message = %w.message, "config reload warning");
+            if w.key == "<syntax>" {
+                tracing::warn!(
+                    key = %w.key,
+                    "config reload warning: TOML syntax error in config.toml"
+                );
+            } else {
+                tracing::warn!(key = %w.key, message = %w.message, "config reload warning");
+            }
         }
         if has_fatal_parse_error {
             tracing::warn!("skipping hot-reload while config.toml has syntax/read errors");
             return;
+        }
+
+        // CRITICAL FAIL-CLOSED ORDERING: BEFORE updating shared `self.config` or
+        // `self.auth_guard`, if `new_cfg.remote.enabled == true`, ensure password is
+        // populated on disk and passes strength validation. On ANY error, tear down
+        // local HTTP & tunnel, clear AuthGuard, kick remote clients, and surface Error.
+        let mut password_auto_populated = false;
+        if new_cfg.remote.enabled {
+            match ensure_and_validate_remote_password(&self.opts.config_path, &mut new_cfg) {
+                Ok(populated) => {
+                    password_auto_populated = populated;
+                }
+                Err(err_msg) => {
+                    self.fail_closed_remote_services(err_msg).await;
+                    return;
+                }
+            }
         }
 
         let old_cfg = {
@@ -763,31 +888,271 @@ impl ServerManager {
         self.auth_guard
             .update_proxy_policy(trusted_proxy, trusted_cidrs);
 
-        // 3. Rotate password / revoke sessions & kick active remote clients if password changed or remote disabled.
+        // 3. Synchronize AuthGuard, local HTTP/WS listener, and persistent Cloudflare Quick Tunnel.
         let password_changed = new_cfg.remote.password != old_cfg.remote.password;
-        let remote_disabled = old_cfg.remote.enabled && !new_cfg.remote.enabled;
-        if password_changed || remote_disabled {
-            self.auth_guard.update_password(&new_cfg.remote.password);
-            let kicked = self.kick_remote_clients(None);
-            tracing::info!(
-                kicked,
-                password_changed,
-                remote_disabled,
-                "updated remote auth policy and disconnected remote clients"
-            );
+        if !new_cfg.remote.enabled {
+            let remote_disabled = old_cfg.remote.enabled && !new_cfg.remote.enabled;
+            if remote_disabled {
+                self.auth_guard.update_password("");
+                let kicked = self.kick_remote_clients(None);
+                tracing::info!(
+                    kicked,
+                    "remote access disabled; cleared auth and disconnected remote clients"
+                );
+            } else if password_changed {
+                self.auth_guard.update_password(&new_cfg.remote.password);
+                let kicked = self.kick_remote_clients(None);
+                tracing::info!(
+                    kicked,
+                    "updated remote auth password and disconnected remote clients"
+                );
+            }
+            if self.opts.enable_remote_http || remote_disabled {
+                self.stop_remote_http().await;
+            }
+            self.stop_remote_tunnel().await;
+            self.set_remote_tunnel_state(RemoteTunnelState::Disabled, true);
+        } else {
+            if password_changed
+                || password_auto_populated
+                || !self.auth_guard.has_valid_password()
+            {
+                self.auth_guard.update_password(&new_cfg.remote.password);
+                if password_changed || password_auto_populated {
+                    let kicked = self.kick_remote_clients(None);
+                    tracing::info!(
+                        kicked,
+                        password_changed,
+                        password_auto_populated,
+                        "updated remote auth policy and disconnected remote clients"
+                    );
+                }
+            }
+
+            let listener_changed = new_cfg.remote.enabled != old_cfg.remote.enabled
+                || new_cfg.remote.bind_addr != old_cfg.remote.bind_addr
+                || new_cfg.remote.port != old_cfg.remote.port
+                || new_cfg.remote.allow_insecure_http != old_cfg.remote.allow_insecure_http;
+            if self.opts.enable_remote_http {
+                let need_rebind = listener_changed || self.remote_http.lock().await.is_none();
+                if need_rebind {
+                    self.rebind_remote_http(&new_cfg.remote).await;
+                }
+            }
+
+            // NEVER restart an already-running tunnel when only password, bind_addr, port,
+            // or allow_insecure_http change.
+            if self.opts.enable_cloudflare_tunnel {
+                self.ensure_remote_tunnel_running().await;
+            } else {
+                self.set_remote_tunnel_state(RemoteTunnelState::Disabled, true);
+            }
         }
 
-        // 4. Rebind remote HTTP/WS listener when bind address, port, enabled flag, or TLS policy changes.
-        let listener_changed = new_cfg.remote.enabled != old_cfg.remote.enabled
-            || new_cfg.remote.bind_addr != old_cfg.remote.bind_addr
-            || new_cfg.remote.port != old_cfg.remote.port
-            || new_cfg.remote.allow_insecure_http != old_cfg.remote.allow_insecure_http;
-        if self.opts.enable_remote_http && listener_changed {
-            self.rebind_remote_http(&new_cfg.remote).await;
-        }
-
-        // 5. Keep external theme directory/file watches synchronized with the latest config.
+        // 4. Keep external theme directory/file watches synchronized with the latest config.
         self.sync_config_watches(&new_cfg, false);
+    }
+
+    async fn stop_remote_http(&self) {
+        let mut guard = self.remote_http.lock().await;
+        if let Some(old) = guard.take() {
+            old.mark_shutting_down();
+            old.shutdown();
+        }
+        *self
+            .remote_listen_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    async fn stop_remote_tunnel(&self) {
+        self.remote_tunnel_gen.fetch_add(1, Ordering::AcqRel);
+        let mut guard = self.remote_tunnel.lock().await;
+        if let Some(running) = guard.take() {
+            running.shutting_down.store(true, Ordering::Release);
+            let _ = running.shutdown_tx.send(true);
+            running.handle.shutdown().await;
+        }
+    }
+
+    async fn ensure_remote_tunnel_running(self: &Arc<Self>) {
+        if !self.opts.enable_cloudflare_tunnel || self.is_shutting_down() {
+            return;
+        }
+        let mut guard = self.remote_tunnel.lock().await;
+        if self.is_shutting_down() || guard.is_some() {
+            return;
+        }
+
+        let tunnel_gen = self.remote_tunnel_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let origin: Arc<dyn TunnelOrigin> = Arc::new(ServerTunnelOrigin::new(
+            Arc::clone(self),
+            shutdown_rx,
+            Arc::clone(&shutting_down),
+        ));
+
+        let weak_mgr = Weak::clone(&self.self_weak);
+        let on_event: Arc<dyn Fn(TunnelEvent) + Send + Sync> = Arc::new(move |event| {
+            if let Some(mgr) = weak_mgr.upgrade()
+                && mgr.remote_tunnel_gen.load(Ordering::Acquire) == tunnel_gen
+            {
+                mgr.apply_tunnel_event(event);
+            }
+        });
+
+        let spawner = self
+            .tunnel_spawner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let handle = spawner(origin, on_event);
+        *guard = Some(RunningTunnel {
+            handle,
+            shutdown_tx,
+            shutting_down,
+        });
+    }
+
+    async fn fail_closed_remote_services(&self, err_msg: String) {
+        let clean_msg = sanitize_tunnel_log_message(&err_msg);
+        self.auth_guard.update_password("");
+        let kicked = self.kick_remote_clients(None);
+        self.stop_remote_http().await;
+        self.stop_remote_tunnel().await;
+
+        let new_state = RemoteTunnelState::Error {
+            message: clean_msg.clone(),
+            retry_in_secs: None,
+        };
+        {
+            let mut state_guard = self
+                .remote_tunnel_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *state_guard = new_state.clone();
+        }
+        let logs = {
+            let mut logs_guard = self
+                .remote_tunnel_logs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            push_tunnel_log_entry(
+                &mut logs_guard,
+                TunnelLogEntry {
+                    timestamp_secs: unix_now_secs(),
+                    level: TunnelLogLevel::Error,
+                    message: clean_msg.clone(),
+                },
+            );
+            logs_guard.iter().cloned().collect::<Vec<_>>()
+        };
+
+        tracing::warn!(
+            kicked,
+            error = %clean_msg,
+            "remote services failed closed due to invalid or unpersisted password"
+        );
+        self.broadcast_remote_tunnel_status(&new_state, &logs);
+    }
+
+    fn set_remote_tunnel_state(&self, new_state: RemoteTunnelState, broadcast: bool) {
+        let changed = {
+            let mut guard = self
+                .remote_tunnel_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard != new_state {
+                *guard = new_state.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if changed && broadcast {
+            let logs: Vec<TunnelLogEntry> = self
+                .remote_tunnel_logs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned()
+                .collect();
+            self.broadcast_remote_tunnel_status(&new_state, &logs);
+        }
+    }
+
+    fn current_tunnel_rtt_ms(&self) -> Option<u32> {
+        self.remote_tunnel
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|r| r.handle.current_rtt_ms()))
+    }
+
+    /// Returns a snapshot of the current `RemoteTunnelState` (injecting live QUIC RTT when
+    /// connected) and the sanitized tunnel log ring (capped at `MAX_TUNNEL_LOG_ENTRIES`).
+    pub fn remote_tunnel_snapshot(&self) -> (RemoteTunnelState, Vec<TunnelLogEntry>) {
+        let mut state = self
+            .remote_tunnel_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let RemoteTunnelState::Connected { rtt_ms, .. } = &mut state
+            && let Some(live) = self.current_tunnel_rtt_ms()
+        {
+            *rtt_ms = Some(live);
+        }
+        let logs: Vec<TunnelLogEntry> = self
+            .remote_tunnel_logs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        (state, logs)
+    }
+
+    /// Applies a discrete [`TunnelEvent`] from the Cloudflare Quick Tunnel supervisor,
+    /// updating state / the 40-entry sanitized log ring and broadcasting
+    /// `ServerControl::RemoteTunnelStatus` strictly to local clients (`is_local == true`).
+    pub fn apply_tunnel_event(&self, event: TunnelEvent) {
+        match event {
+            TunnelEvent::StateChanged(new_state) => {
+                self.set_remote_tunnel_state(new_state, true);
+            }
+            TunnelEvent::Log(entry) => {
+                let logs = {
+                    let mut logs_guard = self
+                        .remote_tunnel_logs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    push_tunnel_log_entry(&mut logs_guard, entry);
+                    logs_guard.iter().cloned().collect::<Vec<_>>()
+                };
+                let (state, _) = self.remote_tunnel_snapshot();
+                self.broadcast_remote_tunnel_status(&state, &logs);
+            }
+        }
+    }
+
+    /// Triggers an immediate retry on the active Cloudflare Quick Tunnel supervisor, or
+    /// attempts fresh remote startup/reload if the server previously failed closed.
+    pub async fn trigger_remote_tunnel_retry(self: &Arc<Self>) {
+        if self.is_shutting_down() {
+            return;
+        }
+        {
+            let guard = self.remote_tunnel.lock().await;
+            if let Some(ref running) = *guard {
+                running.handle.trigger_retry();
+                return;
+            }
+        }
+        if self.opts.config_path.exists() {
+            self.reload_config().await;
+        } else {
+            self.start_remote_services().await;
+        }
     }
 
     /// Rebinds (or shuts down) the remote HTTP/WS listener according to `cfg`.
@@ -1019,18 +1384,55 @@ impl ServerManager {
         self.shutdown_notify.notify_waiters();
     }
 
-    /// Graceful async shutdown that also drops any bound `RemoteHttpHandle`.
+    /// Graceful async shutdown that drops any bound `RemoteHttpHandle` and awaits
+    /// bounded graceful teardown (`unregisterConnection`) on any active Cloudflare Quick Tunnel.
     pub async fn shutdown_async(&self) {
         self.shutdown();
-        let mut guard = self.remote_http.lock().await;
-        if let Some(handle) = guard.take() {
-            handle.mark_shutting_down();
-            handle.shutdown();
+        self.stop_remote_http().await;
+        self.stop_remote_tunnel().await;
+        self.set_remote_tunnel_state(RemoteTunnelState::Disabled, false);
+    }
+
+    /// Builds a `ServerControl::ServerStatusReport` tailored to `is_local`:
+    /// - Local clients receive `remote_listen_addr`, live-RTT `remote_tunnel`, and `remote_tunnel_logs`.
+    /// - Remote clients (`!is_local`) receive scrubbed zero-leak fields (`remote_listen_addr: None`,
+    ///   `remote_tunnel: RemoteTunnelState::Disabled`, `remote_tunnel_logs: []`).
+    pub fn status_report_for_client(&self, is_local: bool) -> ServerControl {
+        let status = self.status_snapshot();
+        if is_local {
+            let (remote_tunnel, remote_tunnel_logs) = self.remote_tunnel_snapshot();
+            ServerControl::ServerStatusReport {
+                pid: status.pid,
+                version: status.version,
+                vt_build_id: status.vt_build_id,
+                workspace_count: status.workspace_count,
+                tab_count: status.tab_count,
+                local_clients: status.local_clients,
+                remote_clients: status.remote_clients,
+                remote_enabled: status.remote_enabled,
+                remote_listen_addr: status.remote_listen_addr,
+                conpty_fallback: status.conpty_fallback,
+                uptime_secs: status.uptime_secs,
+                remote_tunnel,
+                remote_tunnel_logs,
+            }
+        } else {
+            ServerControl::ServerStatusReport {
+                pid: status.pid,
+                version: status.version,
+                vt_build_id: status.vt_build_id,
+                workspace_count: status.workspace_count,
+                tab_count: status.tab_count,
+                local_clients: status.local_clients,
+                remote_clients: status.remote_clients,
+                remote_enabled: status.remote_enabled,
+                remote_listen_addr: None,
+                conpty_fallback: status.conpty_fallback,
+                uptime_secs: status.uptime_secs,
+                remote_tunnel: RemoteTunnelState::Disabled,
+                remote_tunnel_logs: Vec::new(),
+            }
         }
-        *self
-            .remote_listen_addr
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Returns a point-in-time `ServerStatus` snapshot (used by `QueryServerStatus` and HTTP status).
@@ -1357,6 +1759,7 @@ impl ServerManager {
         let allowed_before_hello = match &ctrl {
             ClientControl::Hello { .. } | ClientControl::Ping { .. } => true,
             ClientControl::QueryServerStatus
+            | ClientControl::RetryRemoteTunnel
             | ClientControl::RequestNewLocalWindow
             | ClientControl::ShutdownServer => self.is_client_local(client_id),
             _ => false,
@@ -1657,10 +2060,21 @@ impl ServerManager {
                 self.handle_set_appearance(client_id, dark);
             }
             ClientControl::QueryServerStatus => {
-                let report = self.status_snapshot().into_control_report();
+                let is_local = self.is_client_local(client_id);
+                let report = self.status_report_for_client(is_local);
                 self.send_control_to(client_id, &report);
             }
-            ClientControl::RetryRemoteTunnel => {}
+            ClientControl::RetryRemoteTunnel => {
+                if !self.is_client_local(client_id) {
+                    self.send_error_to(
+                        client_id,
+                        "forbidden",
+                        "RetryRemoteTunnel is only permitted from local IPC clients",
+                    );
+                } else {
+                    self.trigger_remote_tunnel_retry().await;
+                }
+            }
             ClientControl::RequestNewLocalWindow => {
                 self.handle_request_new_local_window(client_id);
             }
@@ -3023,6 +3437,24 @@ impl ServerManager {
         }
     }
 
+    fn broadcast_remote_tunnel_status(&self, state: &RemoteTunnelState, logs: &[TunnelLogEntry]) {
+        let msg = ServerControl::RemoteTunnelStatus {
+            state: state.clone(),
+            logs: logs.to_vec(),
+        };
+        let senders: Vec<ClientSender> = self
+            .clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|c| c.hello_done && c.is_local)
+            .map(|c| c.sender.clone())
+            .collect();
+        for sender in senders {
+            sender.enqueue_control(&msg);
+        }
+    }
+
     fn broadcast_state_snapshot(&self) {
         let (workspaces, tabs, tab_sizes) = self.workspaces_snapshot();
         let active_workspace_id = self.active_workspace_id();
@@ -3033,6 +3465,81 @@ impl ServerManager {
             active_workspace_id,
         });
     }
+}
+
+fn ensure_and_validate_remote_password(
+    config_path: &Path,
+    cfg: &mut Config,
+) -> Result<bool, String> {
+    let mut populated = false;
+    if cfg.remote.password.is_empty() {
+        match ensure_remote_password_populated(config_path, cfg) {
+            Ok(changed) => populated = changed,
+            Err(ConfigWriteError::SyntaxError(_)) => {
+                return Err(
+                    "config.toml has a TOML syntax error; fix config.toml and set remote.password manually"
+                        .to_string(),
+                );
+            }
+            Err(ConfigWriteError::Io(err)) => {
+                let msg = if err.kind() == io::ErrorKind::PermissionDenied {
+                    "config.toml is read-only or not writable; set remote.password manually"
+                } else {
+                    "config.toml is not writable; set remote.password manually"
+                };
+                return Err(msg.to_string());
+            }
+        }
+    }
+    if let Err(err) = validate_password_strength(&cfg.remote.password) {
+        return Err(err.to_string());
+    }
+    Ok(populated)
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn sanitize_tunnel_log_message(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_TUNNEL_LOG_MESSAGE_CHARS));
+    let mut char_count = 0usize;
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        let mapped = if ch == '\r' || ch == '\n' || ch == '\t' || ch.is_control() {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if cleaned.is_empty() || prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if char_count >= MAX_TUNNEL_LOG_MESSAGE_CHARS {
+            break;
+        }
+        cleaned.push(mapped);
+        char_count += 1;
+    }
+    while cleaned.ends_with(' ') {
+        cleaned.pop();
+    }
+    cleaned
+}
+
+fn push_tunnel_log_entry(logs: &mut VecDeque<TunnelLogEntry>, mut entry: TunnelLogEntry) {
+    entry.message = sanitize_tunnel_log_message(&entry.message);
+    while logs.len() >= MAX_TUNNEL_LOG_ENTRIES {
+        logs.pop_front();
+    }
+    logs.push_back(entry);
 }
 
 fn backup_corrupt_state_file(state_path: &Path) -> Option<PathBuf> {

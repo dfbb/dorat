@@ -7,12 +7,15 @@ pub mod session;
 pub mod web_assets;
 
 pub use history::{HistoryThresholds, HistoryWriter};
-pub use http::{HttpError, RemoteHttpHandle, select_server_close_frame, spawn_remote_http};
+pub use http::{
+    HttpError, RemoteHttpHandle, RequestTransport, ServerTunnelOrigin, select_server_close_frame,
+    spawn_remote_http,
+};
 pub use ipc::{
     ensure_local_server_running, ensure_local_server_running_with_history_dir,
     is_local_server_running, run_server, run_server_with_manager, send_server_admin_cmd,
 };
-pub use manager::{ServerManager, ServerOpts, ServerStatus};
+pub use manager::{ServerManager, ServerOpts, ServerStatus, TunnelSpawner};
 pub use session::{
     CONTINUATION_GROUND_WAIT, CONTINUATION_MAX_BYTES, ClientOutbound, ClientSender,
     DEFAULT_EVENT_RING_BYTES, FORMATTER_MAX_SCROLLBACK_ROWS, HISTORY_INTERLEAVE_INTERVAL,

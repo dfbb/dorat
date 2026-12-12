@@ -295,6 +295,7 @@ dependencies = [
  "bytes",
  "dorat-core",
  "dorat-pty",
+ "dorat-tunnel",
  "dorat-vt",
  "flate2",
  "futures-util",

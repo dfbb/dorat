@@ -53,6 +53,7 @@ impl TempDirGuard {
             install_signal_handlers: false,
             watch_config: false,
             enable_remote_http: false,
+            enable_cloudflare_tunnel: false,
         }
     }
 }
