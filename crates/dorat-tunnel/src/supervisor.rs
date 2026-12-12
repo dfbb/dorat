@@ -1,0 +1,1060 @@
+//! Persistent Cloudflare Quick Tunnel supervisor state machine.
+//!
+//! Implements the exact 3-phase lifecycle from Spec §6.2.7:
+//! - Progress stages: `Provisioning (15%) -> DiscoveringEdge (40%) -> ConnectingQuic (65%) -> Registering (85%) -> Connected (100%)`.
+//! - `EDUPCONN`: rotates to next edge IP immediately without re-provisioning.
+//! - Transient drop: preserves `public_url` (`Reconnecting { public_url: Some(..), attempt: 1..=3 }`)
+//!   and retries with the same credentials up to 3 attempts (`1s -> 2s -> 4s`); re-provisions
+//!   only after confirmed channel failure (3 failed attempts or `shouldRetry = false`).
+//! - Fatal provision/setup error (HTTP 400/401/403, invalid TLS config, UDP bind failure):
+//!   parks in `Error { message, retry_in_secs: None }` until `trigger_retry()`.
+//! - Sustained outage (3 consecutive provision failures or 3 failed channel cycles without
+//!   reaching `Connected`): enters `Error { message, retry_in_secs: Some(60) }` with a low-power
+//!   60s probe woken immediately by `trigger_retry()`.
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use dorat_core::protocol::{RemoteTunnelState, TunnelLogEntry, TunnelLogLevel, TunnelStage};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::api::{QuickTunnelCredentials, provision_quick_tunnel};
+use crate::capnp_wire::TunnelAuth;
+use crate::discovery::discover_edge_addrs;
+use crate::error::TunnelError;
+use crate::quic::{DEFAULT_HANDSHAKE_TIMEOUT, QuicConnection};
+use crate::rpc::{DEFAULT_RPC_TIMEOUT, TunnelRpcClient, default_connection_options};
+use crate::stream::{TunnelOrigin, serve_data_streams};
+
+const MAX_LOG_MESSAGE_CHARS: usize = 200;
+
+/// Discrete events emitted by the Quick Tunnel supervisor to its host (`ServerManager`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunnelEvent {
+    StateChanged(RemoteTunnelState),
+    Log(TunnelLogEntry),
+}
+
+/// Configurable supervisor timings (production defaults match Spec §6.2.7 verbatim;
+/// hermetic tests can override sleep durations for fast deterministic execution).
+#[derive(Debug, Clone)]
+pub struct SupervisorTimings {
+    pub provision_backoff_base: Duration,
+    pub provision_429_min_backoff: Duration,
+    pub outage_probe_interval: Duration,
+    pub outage_retry_in_secs: u32,
+    pub reconnect_backoff_base: Duration,
+    pub reconnect_max_backoff: Duration,
+    pub reprovision_cooldown: Duration,
+    pub graceful_unregister_timeout: Duration,
+    pub quic_handshake_timeout: Duration,
+    pub rpc_timeout: Duration,
+    pub max_reconnect_attempts: u32,
+    pub max_provision_failures_before_error: u32,
+}
+
+impl Default for SupervisorTimings {
+    fn default() -> Self {
+        Self {
+            provision_backoff_base: Duration::from_secs(2),
+            provision_429_min_backoff: Duration::from_secs(15),
+            outage_probe_interval: Duration::from_secs(60),
+            outage_retry_in_secs: 60,
+            reconnect_backoff_base: Duration::from_secs(1),
+            reconnect_max_backoff: Duration::from_secs(60),
+            reprovision_cooldown: Duration::from_secs(5),
+            graceful_unregister_timeout: Duration::from_secs(2),
+            quic_handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            rpc_timeout: DEFAULT_RPC_TIMEOUT,
+            max_reconnect_attempts: 3,
+            max_provision_failures_before_error: 3,
+        }
+    }
+}
+
+/// Injectable backend seam for provisioning, edge discovery, extra root CA certificates
+/// (e.g. local self-signed mock edge cert), and test timings.
+pub trait TunnelBackend: Send + Sync + 'static {
+    fn provision(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<QuickTunnelCredentials, TunnelError>> + Send>>;
+
+    fn discover_edge_addrs(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, TunnelError>> + Send>>;
+
+    /// Optional extra PEM-encoded root CA certificate(s) appended to `RootCertStore`
+    /// for verifying test QUIC edge servers without bypassing TLS validation.
+    fn extra_root_certs_pem(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Supervisor retry/timeout configuration.
+    fn timings(&self) -> SupervisorTimings {
+        SupervisorTimings::default()
+    }
+}
+
+/// Production `TunnelBackend` targeting live `api.trycloudflare.com` and Cloudflare Edge.
+#[derive(Debug, Default)]
+pub struct DefaultTunnelBackend;
+
+impl TunnelBackend for DefaultTunnelBackend {
+    fn provision(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<QuickTunnelCredentials, TunnelError>> + Send>> {
+        Box::pin(provision_quick_tunnel())
+    }
+
+    fn discover_edge_addrs(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, TunnelError>> + Send>> {
+        Box::pin(discover_edge_addrs())
+    }
+}
+
+/// Handle controlling a running persistent Quick Tunnel supervisor task.
+pub struct QuickTunnelHandle {
+    state: Arc<RwLock<RemoteTunnelState>>,
+    active_conn: Arc<RwLock<Option<quinn::Connection>>>,
+    shutdown_tx: watch::Sender<bool>,
+    retry_tx: watch::Sender<u64>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl QuickTunnelHandle {
+    /// Immediately wakes any backoff sleep, 60s outage probe, or parked fatal `Error` state.
+    pub fn trigger_retry(&self) {
+        self.retry_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+    }
+
+    /// Reads the live QUIC RTT in milliseconds directly from the active `quinn::Connection`
+    /// with zero extra network traffic. Returns `None` when not connected.
+    pub fn current_rtt_ms(&self) -> Option<u32> {
+        let guard = self.active_conn.read().ok()?;
+        let conn = guard.as_ref()?;
+        Some(u32::try_from(conn.rtt().as_millis()).unwrap_or(u32::MAX))
+    }
+
+    /// Returns a snapshot of the current `RemoteTunnelState` (with live RTT injected when connected).
+    pub fn state(&self) -> RemoteTunnelState {
+        let mut st = self
+            .state
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or(RemoteTunnelState::Disabled);
+        if let RemoteTunnelState::Connected { rtt_ms, .. } = &mut st
+            && let Some(live) = self.current_rtt_ms()
+        {
+            *rtt_ms = Some(live);
+        }
+        st
+    }
+
+    /// Gracefully shuts down the Quick Tunnel supervisor (performing a bounded 2s
+    /// `unregisterConnection` RPC + `connection.close(0u32.into(), b"")` and aborting
+    /// active data streams).
+    pub async fn shutdown(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for QuickTunnelHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+/// Spawns the persistent Cloudflare Quick Tunnel supervisor against live Cloudflare infrastructure.
+pub fn spawn_quick_tunnel(
+    origin: Arc<dyn TunnelOrigin>,
+    on_event: Arc<dyn Fn(TunnelEvent) + Send + Sync>,
+) -> QuickTunnelHandle {
+    spawn_quick_tunnel_with_backend(origin, Arc::new(DefaultTunnelBackend), on_event)
+}
+
+/// Spawns the persistent Cloudflare Quick Tunnel supervisor with an injectable `TunnelBackend`
+/// (usable by hermetic mock-edge tests and `dorat-server` manager tests).
+pub fn spawn_quick_tunnel_with_backend(
+    origin: Arc<dyn TunnelOrigin>,
+    backend: Arc<dyn TunnelBackend>,
+    on_event: Arc<dyn Fn(TunnelEvent) + Send + Sync>,
+) -> QuickTunnelHandle {
+    let state = Arc::new(RwLock::new(RemoteTunnelState::Disabled));
+    let active_conn = Arc::new(RwLock::new(None));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (retry_tx, retry_rx) = watch::channel(0u64);
+
+    let ctx = SupervisorContext {
+        origin,
+        backend,
+        on_event,
+        state: Arc::clone(&state),
+        active_conn: Arc::clone(&active_conn),
+        shutdown_rx,
+        retry_rx,
+    };
+
+    let task = tokio::spawn(run_supervisor(ctx));
+
+    QuickTunnelHandle {
+        state,
+        active_conn,
+        shutdown_tx,
+        retry_tx,
+        task: Some(task),
+    }
+}
+
+struct SupervisorContext {
+    origin: Arc<dyn TunnelOrigin>,
+    backend: Arc<dyn TunnelBackend>,
+    on_event: Arc<dyn Fn(TunnelEvent) + Send + Sync>,
+    state: Arc<RwLock<RemoteTunnelState>>,
+    active_conn: Arc<RwLock<Option<quinn::Connection>>>,
+    shutdown_rx: watch::Receiver<bool>,
+    retry_rx: watch::Receiver<u64>,
+}
+
+impl SupervisorContext {
+    fn set_state(&self, new_state: RemoteTunnelState) {
+        let changed = match self.state.write() {
+            Ok(mut guard) => {
+                if *guard != new_state {
+                    *guard = new_state.clone();
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        if changed {
+            (self.on_event)(TunnelEvent::StateChanged(new_state));
+        }
+    }
+
+    fn log(&self, level: TunnelLogLevel, message: impl AsRef<str>) {
+        let entry = TunnelLogEntry {
+            timestamp_secs: unix_now_secs(),
+            level,
+            message: sanitize_log_message(message.as_ref()),
+        };
+        (self.on_event)(TunnelEvent::Log(entry));
+    }
+
+    fn set_active_conn(&self, conn: Option<quinn::Connection>) {
+        if let Ok(mut guard) = self.active_conn.write() {
+            *guard = conn;
+        }
+    }
+
+    fn is_shutdown(&self) -> bool {
+        *self.shutdown_rx.borrow()
+    }
+
+    /// Marks the current retry generation as observed BEFORE entering an error/backoff state
+    /// so any subsequent `trigger_retry()` call is guaranteed not to be missed.
+    fn sync_retry_marker(&mut self) {
+        let _ = self.retry_rx.borrow_and_update();
+    }
+
+    /// Parks permanently until either shutdown or `trigger_retry()`.
+    async fn wait_for_retry_or_shutdown(&mut self) -> WaitOutcome {
+        loop {
+            if self.is_shutdown() {
+                return WaitOutcome::Shutdown;
+            }
+            tokio::select! {
+                changed = self.shutdown_rx.changed() => {
+                    if changed.is_err() || self.is_shutdown() {
+                        return WaitOutcome::Shutdown;
+                    }
+                }
+                changed = self.retry_rx.changed() => {
+                    if changed.is_ok() {
+                        return WaitOutcome::ManualRetry;
+                    }
+                    // Sender dropped — treat as shutdown.
+                    return WaitOutcome::Shutdown;
+                }
+            }
+        }
+    }
+
+    /// Sleeps for `delay`, waking early on shutdown or `trigger_retry()`.
+    async fn sleep_interruptible(&mut self, delay: Duration) -> WaitOutcome {
+        if self.is_shutdown() {
+            return WaitOutcome::Shutdown;
+        }
+        if delay.is_zero() {
+            return WaitOutcome::Elapsed;
+        }
+        let timer = tokio::time::sleep(delay);
+        tokio::pin!(timer);
+        loop {
+            tokio::select! {
+                _ = &mut timer => return WaitOutcome::Elapsed,
+                changed = self.shutdown_rx.changed() => {
+                    if changed.is_err() || self.is_shutdown() {
+                        return WaitOutcome::Shutdown;
+                    }
+                }
+                changed = self.retry_rx.changed() => {
+                    if changed.is_ok() {
+                        return WaitOutcome::ManualRetry;
+                    }
+                    return WaitOutcome::Shutdown;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitOutcome {
+    Elapsed,
+    ManualRetry,
+    Shutdown,
+}
+
+async fn run_supervisor(mut ctx: SupervisorContext) {
+    let timings = ctx.backend.timings();
+
+    let mut current_creds: Option<QuickTunnelCredentials> = None;
+    let mut edge_addrs: Vec<SocketAddr> = Vec::new();
+    let mut next_edge_idx: usize = 0;
+
+    let mut consecutive_provision_failures: u32 = 0;
+    let mut consecutive_failed_cycles: u32 = 0;
+    let mut reconnect_attempts_with_creds: u32 = 0;
+    let mut edupconn_rotations: u32 = 0;
+    let mut last_error_msg = String::new();
+
+    'supervisor: loop {
+        if ctx.is_shutdown() {
+            break 'supervisor;
+        }
+
+        // ====================================================================
+        // Phase 1: Provision Quick Tunnel credentials (only when we have none)
+        // ====================================================================
+        if current_creds.is_none() {
+            if consecutive_provision_failures == 0 {
+                ctx.set_state(RemoteTunnelState::Connecting {
+                    stage: TunnelStage::Provisioning,
+                    progress_pct: 15,
+                    detail: "Requesting tunnel from Cloudflare...".to_string(),
+                });
+            } else {
+                ctx.set_state(RemoteTunnelState::Reconnecting {
+                    public_url: None,
+                    stage: TunnelStage::Provisioning,
+                    progress_pct: 15,
+                    attempt: consecutive_provision_failures,
+                    last_error: last_error_msg.clone(),
+                });
+            }
+            ctx.log(
+                TunnelLogLevel::Info,
+                "Requesting tunnel from api.trycloudflare.com...",
+            );
+
+            let provision_fut = ctx.backend.provision();
+            let provision_res = tokio::select! {
+                res = provision_fut => res,
+                _ = wait_shutdown(&mut ctx.shutdown_rx) => break 'supervisor,
+            };
+
+            match provision_res {
+                Ok(creds) => {
+                    consecutive_provision_failures = 0;
+                    reconnect_attempts_with_creds = 0;
+                    edupconn_rotations = 0;
+                    ctx.log(
+                        TunnelLogLevel::Info,
+                        format!("Assigned {}", creds.public_url()),
+                    );
+                    current_creds = Some(creds);
+                }
+                Err(err) if err.is_fatal() => {
+                    let msg = sanitize_log_message(&err.to_string());
+                    ctx.log(TunnelLogLevel::Error, format!("Fatal tunnel error: {msg}"));
+                    ctx.sync_retry_marker();
+                    ctx.set_state(RemoteTunnelState::Error {
+                        message: msg,
+                        retry_in_secs: None,
+                    });
+                    match ctx.wait_for_retry_or_shutdown().await {
+                        WaitOutcome::Shutdown => break 'supervisor,
+                        WaitOutcome::ManualRetry | WaitOutcome::Elapsed => {
+                            ctx.log(TunnelLogLevel::Info, "Manual retry requested");
+                            consecutive_provision_failures = 0;
+                            consecutive_failed_cycles = 0;
+                            reconnect_attempts_with_creds = 0;
+                            edge_addrs.clear();
+                            next_edge_idx = 0;
+                            continue 'supervisor;
+                        }
+                    }
+                }
+                Err(err) => {
+                    consecutive_provision_failures =
+                        consecutive_provision_failures.saturating_add(1);
+                    last_error_msg = sanitize_log_message(&err.to_string());
+
+                    if consecutive_provision_failures >= timings.max_provision_failures_before_error
+                    {
+                        let error_msg = sanitize_log_message(&format!(
+                            "Unable to reach Cloudflare: {last_error_msg}"
+                        ));
+                        ctx.log(TunnelLogLevel::Error, &error_msg);
+                        ctx.sync_retry_marker();
+                        ctx.set_state(RemoteTunnelState::Error {
+                            message: error_msg,
+                            retry_in_secs: Some(timings.outage_retry_in_secs),
+                        });
+                        let delay = err
+                            .retry_after()
+                            .map(|d| d.max(timings.outage_probe_interval))
+                            .unwrap_or(timings.outage_probe_interval);
+                        match ctx.sleep_interruptible(delay).await {
+                            WaitOutcome::Shutdown => break 'supervisor,
+                            WaitOutcome::ManualRetry => {
+                                ctx.log(TunnelLogLevel::Info, "Manual retry requested");
+                                consecutive_provision_failures = 0;
+                                consecutive_failed_cycles = 0;
+                            }
+                            WaitOutcome::Elapsed => {}
+                        }
+                    } else {
+                        ctx.log(
+                            TunnelLogLevel::Warn,
+                            format!(
+                                "Provisioning failed (attempt {}): {last_error_msg}",
+                                consecutive_provision_failures
+                            ),
+                        );
+                        let exp_shift = consecutive_provision_failures.saturating_sub(1).min(4);
+                        let exp_delay = timings
+                            .provision_backoff_base
+                            .saturating_mul(1u32 << exp_shift);
+                        let delay = err.retry_after().map(|d| d.max(exp_delay)).unwrap_or(exp_delay);
+
+                        ctx.sync_retry_marker();
+                        ctx.set_state(RemoteTunnelState::Reconnecting {
+                            public_url: None,
+                            stage: TunnelStage::Backoff,
+                            progress_pct: 15,
+                            attempt: consecutive_provision_failures,
+                            last_error: last_error_msg.clone(),
+                        });
+                        match ctx.sleep_interruptible(delay).await {
+                            WaitOutcome::Shutdown => break 'supervisor,
+                            WaitOutcome::ManualRetry => {
+                                ctx.log(TunnelLogLevel::Info, "Manual retry requested");
+                                consecutive_provision_failures = 0;
+                            }
+                            WaitOutcome::Elapsed => {}
+                        }
+                    }
+                    continue 'supervisor;
+                }
+            }
+        }
+
+        // ====================================================================
+        // Phase 2: Discover edge -> QUIC handshake -> Cap'n Proto Register -> Serve
+        // ====================================================================
+        let creds = current_creds.as_ref().expect("creds populated in Phase 1");
+        let public_url = creds.public_url();
+
+        // Step 2a: Edge discovery (if cache empty or exhausted)
+        if edge_addrs.is_empty() || next_edge_idx >= edge_addrs.len() {
+            emit_phase2_state(
+                &ctx,
+                reconnect_attempts_with_creds,
+                &public_url,
+                TunnelStage::DiscoveringEdge,
+                40,
+                "Discovering Cloudflare edge nodes...",
+                &last_error_msg,
+            );
+
+            let discover_fut = ctx.backend.discover_edge_addrs();
+            let discover_res = tokio::select! {
+                res = discover_fut => res,
+                _ = wait_shutdown(&mut ctx.shutdown_rx) => break 'supervisor,
+            };
+
+            match discover_res {
+                Ok(addrs) if !addrs.is_empty() => {
+                    ctx.log(
+                        TunnelLogLevel::Info,
+                        format!("Discovered {} edge address(es)", addrs.len()),
+                    );
+                    edge_addrs = addrs;
+                    next_edge_idx = 0;
+                }
+                Ok(_) => {
+                    let err = TunnelError::Discovery("edge discovery returned zero addresses".into());
+                    match handle_phase2_failure(
+                        &mut ctx,
+                        &timings,
+                        err,
+                        &mut current_creds,
+                        &mut edge_addrs,
+                        &mut next_edge_idx,
+                        &mut reconnect_attempts_with_creds,
+                        &mut consecutive_failed_cycles,
+                        &mut last_error_msg,
+                    )
+                    .await
+                    {
+                        Phase2Action::Continue => continue 'supervisor,
+                        Phase2Action::Shutdown => break 'supervisor,
+                    }
+                }
+                Err(err) => {
+                    match handle_phase2_failure(
+                        &mut ctx,
+                        &timings,
+                        err,
+                        &mut current_creds,
+                        &mut edge_addrs,
+                        &mut next_edge_idx,
+                        &mut reconnect_attempts_with_creds,
+                        &mut consecutive_failed_cycles,
+                        &mut last_error_msg,
+                    )
+                    .await
+                    {
+                        Phase2Action::Continue => continue 'supervisor,
+                        Phase2Action::Shutdown => break 'supervisor,
+                    }
+                }
+            }
+        }
+
+        let edge_addr = edge_addrs[next_edge_idx];
+        next_edge_idx += 1;
+
+        // Step 2b: QUIC + TLS 1.3 handshake
+        emit_phase2_state(
+            &ctx,
+            reconnect_attempts_with_creds,
+            &public_url,
+            TunnelStage::ConnectingQuic,
+            65,
+            &format!("Connecting QUIC to {edge_addr}..."),
+            &last_error_msg,
+        );
+
+        let extra_ca = ctx.backend.extra_root_certs_pem();
+        let connect_fut = QuicConnection::connect(
+            edge_addr,
+            extra_ca.as_deref(),
+            timings.quic_handshake_timeout,
+        );
+        let quic_conn = match tokio::select! {
+            res = connect_fut => res,
+            _ = wait_shutdown(&mut ctx.shutdown_rx) => break 'supervisor,
+        } {
+            Ok(conn) => conn,
+            Err(err) if err.is_fatal() => {
+                let msg = sanitize_log_message(&err.to_string());
+                ctx.log(TunnelLogLevel::Error, format!("Fatal QUIC setup error: {msg}"));
+                ctx.sync_retry_marker();
+                ctx.set_state(RemoteTunnelState::Error {
+                    message: msg,
+                    retry_in_secs: None,
+                });
+                match ctx.wait_for_retry_or_shutdown().await {
+                    WaitOutcome::Shutdown => break 'supervisor,
+                    WaitOutcome::ManualRetry | WaitOutcome::Elapsed => {
+                        ctx.log(TunnelLogLevel::Info, "Manual retry requested");
+                        consecutive_provision_failures = 0;
+                        consecutive_failed_cycles = 0;
+                        reconnect_attempts_with_creds = 0;
+                        continue 'supervisor;
+                    }
+                }
+            }
+            Err(err) => {
+                match handle_phase2_failure(
+                    &mut ctx,
+                    &timings,
+                    err,
+                    &mut current_creds,
+                    &mut edge_addrs,
+                    &mut next_edge_idx,
+                    &mut reconnect_attempts_with_creds,
+                    &mut consecutive_failed_cycles,
+                    &mut last_error_msg,
+                )
+                .await
+                {
+                    Phase2Action::Continue => continue 'supervisor,
+                    Phase2Action::Shutdown => break 'supervisor,
+                }
+            }
+        };
+
+        // Step 2c: Open control stream (Stream 0) and run Bootstrap + RegisterConnection
+        emit_phase2_state(
+            &ctx,
+            reconnect_attempts_with_creds,
+            &public_url,
+            TunnelStage::Registering,
+            85,
+            &format!("Registering tunnel with {edge_addr}..."),
+            &last_error_msg,
+        );
+
+        let auth = TunnelAuth {
+            account_tag: creds.account_tag.clone(),
+            tunnel_secret: creds.tunnel_secret.clone(),
+        };
+        let tunnel_id = creds.tunnel_id;
+        let opts = default_connection_options(
+            quic_conn.local_ip_bytes(),
+            u8::try_from(reconnect_attempts_with_creds).unwrap_or(u8::MAX),
+        );
+
+        let reg_fut = async {
+            let control_stream = quic_conn.open_control_stream().await?;
+            let mut rpc = TunnelRpcClient::new_with_timeout(control_stream, timings.rpc_timeout);
+            if let Err(err) = rpc.bootstrap().await {
+                let mut stream = rpc.into_inner();
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    stream.finish_and_wait_acked(),
+                )
+                .await;
+                return Err(err);
+            }
+            match rpc.register_connection(&auth, &tunnel_id, 0, &opts).await {
+                Ok(details) => Ok((details, rpc)),
+                Err(err) => {
+                    let mut stream = rpc.into_inner();
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(200),
+                        stream.finish_and_wait_acked(),
+                    )
+                    .await;
+                    Err(err)
+                }
+            }
+        };
+
+        let (details, mut rpc) = match tokio::select! {
+            res = reg_fut => res,
+            _ = wait_shutdown(&mut ctx.shutdown_rx) => {
+                quic_conn.close();
+                break 'supervisor;
+            }
+        } {
+            Ok(pair) => pair,
+            Err(err) if err.is_duplicate_connection() => {
+                quic_conn.close();
+                edupconn_rotations = edupconn_rotations.saturating_add(1);
+                ctx.log(
+                    TunnelLogLevel::Warn,
+                    format!("Edge {edge_addr} returned EDUPCONN; rotating edge address"),
+                );
+                let max_immediate_rotations = (edge_addrs.len().max(2) as u32).saturating_mul(2);
+                if edupconn_rotations <= max_immediate_rotations {
+                    // Rotate immediately without backoff and WITHOUT re-provisioning.
+                    continue 'supervisor;
+                }
+                edupconn_rotations = 0;
+                match handle_phase2_failure(
+                    &mut ctx,
+                    &timings,
+                    err,
+                    &mut current_creds,
+                    &mut edge_addrs,
+                    &mut next_edge_idx,
+                    &mut reconnect_attempts_with_creds,
+                    &mut consecutive_failed_cycles,
+                    &mut last_error_msg,
+                )
+                .await
+                {
+                    Phase2Action::Continue => continue 'supervisor,
+                    Phase2Action::Shutdown => break 'supervisor,
+                }
+            }
+            Err(err) if err.is_permanent_registration_error() => {
+                quic_conn.close();
+                last_error_msg = sanitize_log_message(&err.to_string());
+                ctx.log(
+                    TunnelLogLevel::Error,
+                    format!("Registration rejected permanently ({last_error_msg}); re-provisioning"),
+                );
+                current_creds = None;
+                edge_addrs.clear();
+                next_edge_idx = 0;
+                reconnect_attempts_with_creds = 0;
+                edupconn_rotations = 0;
+                consecutive_failed_cycles = consecutive_failed_cycles.saturating_add(1);
+
+                if consecutive_failed_cycles >= timings.max_provision_failures_before_error {
+                    let error_msg = sanitize_log_message(&format!(
+                        "Unable to establish Cloudflare tunnel: {last_error_msg}"
+                    ));
+                    ctx.log(TunnelLogLevel::Error, &error_msg);
+                    ctx.sync_retry_marker();
+                    ctx.set_state(RemoteTunnelState::Error {
+                        message: error_msg,
+                        retry_in_secs: Some(timings.outage_retry_in_secs),
+                    });
+                    match ctx.sleep_interruptible(timings.outage_probe_interval).await {
+                        WaitOutcome::Shutdown => break 'supervisor,
+                        WaitOutcome::ManualRetry => {
+                            ctx.log(TunnelLogLevel::Info, "Manual retry requested");
+                            consecutive_failed_cycles = 0;
+                        }
+                        WaitOutcome::Elapsed => {}
+                    }
+                } else {
+                    ctx.sync_retry_marker();
+                    ctx.set_state(RemoteTunnelState::Reconnecting {
+                        public_url: None,
+                        stage: TunnelStage::Backoff,
+                        progress_pct: 15,
+                        attempt: 1,
+                        last_error: last_error_msg.clone(),
+                    });
+                    match ctx.sleep_interruptible(timings.reprovision_cooldown).await {
+                        WaitOutcome::Shutdown => break 'supervisor,
+                        WaitOutcome::ManualRetry => {
+                            ctx.log(TunnelLogLevel::Info, "Manual retry requested");
+                        }
+                        WaitOutcome::Elapsed => {}
+                    }
+                }
+                continue 'supervisor;
+            }
+            Err(err) => {
+                quic_conn.close();
+                match handle_phase2_failure(
+                    &mut ctx,
+                    &timings,
+                    err,
+                    &mut current_creds,
+                    &mut edge_addrs,
+                    &mut next_edge_idx,
+                    &mut reconnect_attempts_with_creds,
+                    &mut consecutive_failed_cycles,
+                    &mut last_error_msg,
+                )
+                .await
+                {
+                    Phase2Action::Continue => continue 'supervisor,
+                    Phase2Action::Shutdown => break 'supervisor,
+                }
+            }
+        };
+
+        // ====================================================================
+        // Connected! Serve incoming QUIC DataStreams
+        // ====================================================================
+        reconnect_attempts_with_creds = 0;
+        consecutive_provision_failures = 0;
+        consecutive_failed_cycles = 0;
+        edupconn_rotations = 0;
+        last_error_msg.clear();
+
+        let edge_colo = if details.location_name.trim().is_empty() {
+            None
+        } else {
+            Some(details.location_name.trim().to_string())
+        };
+        let initial_rtt_ms = quic_conn.rtt_ms();
+
+        ctx.set_active_conn(Some(quic_conn.inner_connection()));
+        ctx.log(
+            TunnelLogLevel::Info,
+            format!(
+                "Connected via {edge_addr} (colo {}, RTT {initial_rtt_ms} ms)",
+                edge_colo.as_deref().unwrap_or("unknown"),
+            ),
+        );
+        ctx.set_state(RemoteTunnelState::Connected {
+            public_url: public_url.clone(),
+            edge_colo,
+            rtt_ms: Some(initial_rtt_ms),
+        });
+
+        let serve_res = serve_data_streams(
+            &quic_conn,
+            creds.hostname.clone(),
+            Arc::clone(&ctx.origin),
+            ctx.shutdown_rx.clone(),
+        )
+        .await;
+
+        ctx.set_active_conn(None);
+
+        if ctx.is_shutdown() {
+            // Bounded 2s graceful unregisterConnection + Release + Stream 0 ACK + QUIC close(0)
+            let _ = tokio::time::timeout(timings.graceful_unregister_timeout, async {
+                if let Err(err) = rpc.unregister_connection().await {
+                    tracing::debug!(error = %err, "unregisterConnection failed during shutdown");
+                }
+                match rpc.close_into_inner().await {
+                    Ok(mut ctrl_stream) => {
+                        ctrl_stream.finish_and_wait_acked().await;
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "RPC close failed during shutdown");
+                    }
+                }
+            })
+            .await;
+            quic_conn.close();
+            break 'supervisor;
+        }
+
+        quic_conn.close();
+        drop(rpc);
+
+        let drop_err = match serve_res {
+            Ok(()) => TunnelError::QuicConnection("QUIC data loop exited unexpectedly".into()),
+            Err(err) => err,
+        };
+
+        match handle_phase2_failure(
+            &mut ctx,
+            &timings,
+            drop_err,
+            &mut current_creds,
+            &mut edge_addrs,
+            &mut next_edge_idx,
+            &mut reconnect_attempts_with_creds,
+            &mut consecutive_failed_cycles,
+            &mut last_error_msg,
+        )
+        .await
+        {
+            Phase2Action::Continue => continue 'supervisor,
+            Phase2Action::Shutdown => break 'supervisor,
+        }
+    }
+
+    ctx.set_active_conn(None);
+    ctx.log(TunnelLogLevel::Info, "Cloudflare Quick Tunnel stopped");
+    ctx.set_state(RemoteTunnelState::Disabled);
+}
+
+enum Phase2Action {
+    Continue,
+    Shutdown,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_phase2_failure(
+    ctx: &mut SupervisorContext,
+    timings: &SupervisorTimings,
+    err: TunnelError,
+    current_creds: &mut Option<QuickTunnelCredentials>,
+    edge_addrs: &mut Vec<SocketAddr>,
+    next_edge_idx: &mut usize,
+    reconnect_attempts_with_creds: &mut u32,
+    consecutive_failed_cycles: &mut u32,
+    last_error_msg: &mut String,
+) -> Phase2Action {
+    *last_error_msg = sanitize_log_message(&err.to_string());
+    *reconnect_attempts_with_creds = reconnect_attempts_with_creds.saturating_add(1);
+
+    let prev_url = current_creds.as_ref().map(QuickTunnelCredentials::public_url);
+
+    if *reconnect_attempts_with_creds <= timings.max_reconnect_attempts {
+        ctx.log(
+            TunnelLogLevel::Warn,
+            format!(
+                "Tunnel channel interrupted (retry {}/{}): {}",
+                *reconnect_attempts_with_creds, timings.max_reconnect_attempts, *last_error_msg
+            ),
+        );
+
+        let exp_shift = reconnect_attempts_with_creds.saturating_sub(1).min(4);
+        let mut delay = timings
+            .reconnect_backoff_base
+            .saturating_mul(1u32 << exp_shift)
+            .min(timings.reconnect_max_backoff);
+        if let Some(advised) = err.retry_after() {
+            let clamped = advised
+                .max(timings.reconnect_backoff_base)
+                .min(timings.reconnect_max_backoff);
+            delay = delay.max(clamped);
+        }
+
+        ctx.sync_retry_marker();
+        ctx.set_state(RemoteTunnelState::Reconnecting {
+            public_url: prev_url,
+            stage: TunnelStage::Backoff,
+            progress_pct: 40,
+            attempt: *reconnect_attempts_with_creds,
+            last_error: last_error_msg.clone(),
+        });
+
+        match ctx.sleep_interruptible(delay).await {
+            WaitOutcome::Shutdown => return Phase2Action::Shutdown,
+            WaitOutcome::ManualRetry => {
+                ctx.log(TunnelLogLevel::Info, "Manual retry requested");
+            }
+            WaitOutcome::Elapsed => {}
+        }
+        return Phase2Action::Continue;
+    }
+
+    // Confirmed channel failure after exhausting same-credential retries: discard creds & re-provision.
+    ctx.log(
+        TunnelLogLevel::Error,
+        format!(
+            "Tunnel channel failed after {} retries ({}); re-provisioning",
+            timings.max_reconnect_attempts, *last_error_msg
+        ),
+    );
+    *current_creds = None;
+    edge_addrs.clear();
+    *next_edge_idx = 0;
+    *reconnect_attempts_with_creds = 0;
+    *consecutive_failed_cycles = consecutive_failed_cycles.saturating_add(1);
+
+    if *consecutive_failed_cycles >= timings.max_provision_failures_before_error {
+        let error_msg = sanitize_log_message(&format!(
+            "Unable to establish Cloudflare tunnel: {}",
+            *last_error_msg
+        ));
+        ctx.log(TunnelLogLevel::Error, &error_msg);
+        ctx.sync_retry_marker();
+        ctx.set_state(RemoteTunnelState::Error {
+            message: error_msg,
+            retry_in_secs: Some(timings.outage_retry_in_secs),
+        });
+        match ctx.sleep_interruptible(timings.outage_probe_interval).await {
+            WaitOutcome::Shutdown => return Phase2Action::Shutdown,
+            WaitOutcome::ManualRetry => {
+                ctx.log(TunnelLogLevel::Info, "Manual retry requested");
+                *consecutive_failed_cycles = 0;
+            }
+            WaitOutcome::Elapsed => {}
+        }
+    } else {
+        ctx.sync_retry_marker();
+        ctx.set_state(RemoteTunnelState::Reconnecting {
+            public_url: None,
+            stage: TunnelStage::Backoff,
+            progress_pct: 15,
+            attempt: 1,
+            last_error: last_error_msg.clone(),
+        });
+        match ctx.sleep_interruptible(timings.reprovision_cooldown).await {
+            WaitOutcome::Shutdown => return Phase2Action::Shutdown,
+            WaitOutcome::ManualRetry => {
+                ctx.log(TunnelLogLevel::Info, "Manual retry requested");
+            }
+            WaitOutcome::Elapsed => {}
+        }
+    }
+
+    Phase2Action::Continue
+}
+
+fn emit_phase2_state(
+    ctx: &SupervisorContext,
+    reconnect_attempt: u32,
+    public_url: &str,
+    stage: TunnelStage,
+    progress_pct: u8,
+    detail: &str,
+    last_error: &str,
+) {
+    if reconnect_attempt == 0 {
+        ctx.set_state(RemoteTunnelState::Connecting {
+            stage,
+            progress_pct,
+            detail: detail.to_string(),
+        });
+    } else {
+        ctx.set_state(RemoteTunnelState::Reconnecting {
+            public_url: Some(public_url.to_string()),
+            stage,
+            progress_pct,
+            attempt: reconnect_attempt,
+            last_error: last_error.to_string(),
+        });
+    }
+}
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Strips newlines/control characters and caps tunnel log messages to `<= 200` chars.
+pub(crate) fn sanitize_log_message(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_LOG_MESSAGE_CHARS));
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        let mapped = if ch == '\r' || ch == '\n' || ch == '\t' || ch.is_control() {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if cleaned.is_empty() || prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if cleaned.chars().count() >= MAX_LOG_MESSAGE_CHARS {
+            break;
+        }
+        cleaned.push(mapped);
+    }
+    while cleaned.ends_with(' ') {
+        cleaned.pop();
+    }
+    cleaned
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sanitize_log_message_strips_newlines_and_caps_length() {
+        let noisy = format!("line1\r\nline2\t{}", "a".repeat(250));
+        let clean = sanitize_log_message(&noisy);
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\r'));
+        assert!(clean.chars().count() <= MAX_LOG_MESSAGE_CHARS);
+        assert!(clean.starts_with("line1 line2 "));
+    }
+}

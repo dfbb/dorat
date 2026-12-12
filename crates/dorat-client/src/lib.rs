@@ -31,11 +31,10 @@ pub use content_processor::{
 pub use modals::{
     ActiveModal, ContextMenuAction, ContextMenuItemLayout, ContextMenuLayout, ContextMenuState,
     InlineTabRename, ModalAction, ModalButtonVisual, ModalFontRowVisual, ModalIconTileVisual,
-    ModalLabelVisual, ModalLayout, ModalLayoutInput, ModalSectionCard, ModalSwatchCardVisual,
-    ModalTextFieldVisual,
-    SettingsCategory, SettingsFieldId, SettingsFields, ThemeFilter, ThemeSwatchPreview,
-    ThemeTargetMode, build_theme_swatches, clamp_modal_rect, compose_theme_spec,
-    compute_context_menu_layout, compute_modal_layout,
+    ModalLabelVisual, ModalLayout, ModalLayoutInput, ModalProgressBarVisual, ModalSectionCard,
+    ModalSwatchCardVisual, ModalTextFieldVisual, SettingsCategory, SettingsFieldId, SettingsFields,
+    ThemeFilter, ThemeSwatchPreview, ThemeTargetMode, build_theme_swatches, clamp_modal_rect,
+    compose_theme_spec, compute_context_menu_layout, compute_modal_layout,
 };
 pub use render_scene::{
     GlyphRequest, IconAtlasKind, IconInstance, OverlayLayer, QuadInstance,

@@ -2,6 +2,7 @@
 //! processing with thread-safe, non-blocking GUI main-thread access.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,30 +18,40 @@ use dorat_core::config::{
 use dorat_core::grid::compute_desktop_target_grid;
 use dorat_core::icons::pick_random_workspace_icon_id;
 use dorat_core::keybindings::{KeyActionId, KeyBinding, KeyCode, KeyMods, KeybindingsConfig};
-use dorat_core::protocol::{ClientControl, ClientKind, ProtocolError, WireFrame};
-use dorat_core::security::MIN_REMOTE_PASSWORD_LEN;
+use dorat_core::protocol::{
+    ClientControl, ClientKind, ProtocolError, RemoteTunnelState, WireFrame,
+};
+use dorat_core::security::{
+    MIN_REMOTE_PASSWORD_LEN, format_remote_url_with_token, generate_remote_password,
+};
 use dorat_core::workspace::{TabId, WorkspaceId};
 use dorat_vt::{KeyInput, MouseInput, VtError};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use thiserror::Error;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::chrome::{HitTarget, PlatformChrome, PopoverAction, PopoverKind};
 use crate::content_processor::build_search_url;
-use crate::modals::{ActiveModal, ContextMenuAction, ModalAction, compose_theme_spec};
+use crate::modals::{
+    ActiveModal, ContextMenuAction, ModalAction, SettingsCategory, compose_theme_spec,
+    format_tunnel_log_entry,
+};
 use crate::render_scene::SceneFrame;
 use crate::session_view::{ClientViewError, ViewEffects, WindowSessionView};
 use crate::text_field::TextFieldKeyResult;
-use crate::transport::{ClientTransport, Endpoint, ReconnectPolicy, TransportError};
+use crate::transport::{
+    ClientTransport, Endpoint, ReconnectPolicy, TransportError, TransportReceiver,
+};
 
 const WORKSPACE_COLOR_CYCLE: &[&str] = &[
     "#89b4fa", "#a6e3a1", "#f9e2af", "#f38ba8", "#cba6f7", "#94e2d5", "#fab387",
 ];
 const CONFIG_RELOAD_DEBOUNCE: Duration = Duration::from_millis(200);
 const MAX_DIRECT_THEME_FILE_WATCHES: usize = 64;
+const REMOTE_RTT_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum ClientAction {
     Redraw,
     OpenNewWindow,
@@ -57,6 +68,37 @@ pub enum ClientAction {
     SetFontPreview(Option<String>),
     SetCursorHand(bool),
     MinimizeWindow,
+}
+
+/// Custom `Debug` redacts `CopyClipboard` payloads so copied remote tokens or
+/// `#token=` URLs never leak into logs or panic traces.
+impl fmt::Debug for ClientAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Redraw => f.write_str("Redraw"),
+            Self::OpenNewWindow => f.write_str("OpenNewWindow"),
+            Self::CopyClipboard(_) => f
+                .debug_tuple("CopyClipboard")
+                .field(&"[REDACTED]")
+                .finish(),
+            Self::Notify { title, body } => f
+                .debug_struct("Notify")
+                .field("title", title)
+                .field("body", body)
+                .finish(),
+            Self::Bell => f.write_str("Bell"),
+            Self::OpenConfigFile(path) => f.debug_tuple("OpenConfigFile").field(path).finish(),
+            Self::CloseWindow => f.write_str("CloseWindow"),
+            Self::QuitGuiOnly => f.write_str("QuitGuiOnly"),
+            Self::QuitAllDone => f.write_str("QuitAllDone"),
+            Self::ConfigChanged(cfg) => f.debug_tuple("ConfigChanged").field(cfg).finish(),
+            Self::OpenExternalUrl(url) => f.debug_tuple("OpenExternalUrl").field(url).finish(),
+            Self::RequestFontList => f.write_str("RequestFontList"),
+            Self::SetFontPreview(opt) => f.debug_tuple("SetFontPreview").field(opt).finish(),
+            Self::SetCursorHand(hand) => f.debug_tuple("SetCursorHand").field(hand).finish(),
+            Self::MinimizeWindow => f.write_str("MinimizeWindow"),
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -136,14 +178,19 @@ struct RuntimeShared {
     dirty_gen: AtomicU64,
     actions: Mutex<Vec<ClientAction>>,
     shutting_down_server: AtomicBool,
+    rtt_poll_notify: Notify,
     waker: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl RuntimeShared {
     fn with_view_mut<R>(&self, f: impl FnOnce(&mut WindowSessionView) -> R) -> R {
         let mut view = self.view.lock().unwrap_or_else(|e| e.into_inner());
+        let poll_before = view.needs_remote_rtt_poll();
         let res = f(&mut view);
         self.dirty_gen.store(view.dirty_gen(), Ordering::SeqCst);
+        if view.needs_remote_rtt_poll() != poll_before {
+            self.rtt_poll_notify.notify_one();
+        }
         res
     }
 
@@ -208,6 +255,7 @@ impl ClientRuntime {
             dirty_gen: AtomicU64::new(initial_dirty_gen),
             actions: Mutex::new(Vec::new()),
             shutting_down_server: AtomicBool::new(false),
+            rtt_poll_notify: Notify::new(),
             waker,
         });
 
@@ -696,6 +744,7 @@ impl ClientRuntime {
                 self.dismiss_modal_if_allowed(view, true, actions);
             }
             ModalAction::SelectSettingsCategory(cat) => {
+                let mut switched_to_remote = false;
                 if let ActiveModal::Settings {
                     category,
                     scroll_y,
@@ -714,7 +763,14 @@ impl ClientRuntime {
                     fields.focused = None;
                     *confirm_clear_history = false;
                     *confirm_stop_server = false;
+                    switched_to_remote = cat == SettingsCategory::Remote;
                     view.mark_dirty();
+                }
+                if switched_to_remote
+                    && !view.is_remote
+                    && let Ok(f) = WireFrame::client_control(&ClientControl::QueryServerStatus)
+                {
+                    outbound.push(f);
                 }
             }
             ModalAction::OpenThemeBrowser => {
@@ -888,20 +944,186 @@ impl ClientRuntime {
             }
             ModalAction::ToggleRemoteEnabled => {
                 if !view.is_remote {
-                    let pending_pw = if let ActiveModal::Settings { fields, .. } = &view.active_modal
-                    {
-                        fields.remote_password.text.clone()
+                    if view.local_config.remote.enabled {
+                        self.persist_and_apply_config_patch(
+                            view,
+                            ConfigPatch::RemoteEnabled(false),
+                            actions,
+                        );
                     } else {
-                        view.local_config.remote.password.clone()
-                    };
-                    if pending_pw.chars().count() >= MIN_REMOTE_PASSWORD_LEN {
-                        let next = !view.local_config.remote.enabled;
-                        let mut patches = Vec::new();
-                        if pending_pw != view.local_config.remote.password {
-                            patches.push(ConfigPatch::RemotePassword(pending_pw));
+                        let pending_pw =
+                            if let ActiveModal::Settings { fields, .. } = &view.active_modal {
+                                fields.remote_password.text.clone()
+                            } else {
+                                view.local_config.remote.password.clone()
+                            };
+                        if pending_pw.is_empty() {
+                            match generate_remote_password() {
+                                Ok(new_pw) => {
+                                    let patches = [
+                                        ConfigPatch::RemotePassword(new_pw.clone()),
+                                        ConfigPatch::RemoteEnabled(true),
+                                    ];
+                                    if self.persist_and_apply_config_patches(
+                                        view, &patches, actions,
+                                    ) {
+                                        if let ActiveModal::Settings { fields, .. } =
+                                            &mut view.active_modal
+                                        {
+                                            fields.remote_password.set_text(&new_pw);
+                                        }
+                                        set_settings_notice(
+                                            view,
+                                            "Remote Access enabled (generated 32-char password)",
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    set_settings_notice(
+                                        view,
+                                        format!("Error: failed to generate remote password: {e}"),
+                                    );
+                                }
+                            }
+                        } else if pending_pw.chars().count() < MIN_REMOTE_PASSWORD_LEN {
+                            if let ActiveModal::Settings { fields, .. } = &mut view.active_modal {
+                                fields.remote_password.set_error(Some(format!(
+                                    "Password must be >= {MIN_REMOTE_PASSWORD_LEN} chars"
+                                )));
+                            }
+                            set_settings_notice(
+                                view,
+                                format!(
+                                    "Error: remote password must be at least {MIN_REMOTE_PASSWORD_LEN} characters"
+                                ),
+                            );
+                        } else {
+                            let mut patches = Vec::new();
+                            if pending_pw != view.local_config.remote.password {
+                                patches.push(ConfigPatch::RemotePassword(pending_pw));
+                            }
+                            patches.push(ConfigPatch::RemoteEnabled(true));
+                            self.persist_and_apply_config_patches(view, &patches, actions);
                         }
-                        patches.push(ConfigPatch::RemoteEnabled(next));
-                        self.persist_and_apply_config_patches(view, &patches, actions);
+                    }
+                }
+            }
+            ModalAction::CopyPublicUrl => {
+                if !view.is_remote {
+                    let public_url = match &view.remote_tunnel {
+                        RemoteTunnelState::Connected { public_url, .. }
+                            if !public_url.is_empty() =>
+                        {
+                            Some(public_url.clone())
+                        }
+                        RemoteTunnelState::Reconnecting {
+                            public_url: Some(url),
+                            ..
+                        } if !url.is_empty() => Some(url.clone()),
+                        _ => None,
+                    };
+                    let Some(public_url) = public_url else {
+                        set_settings_notice(view, "Public tunnel URL is not ready yet");
+                        return;
+                    };
+                    let active_pw = view.local_config.remote.password.clone();
+                    if active_pw.is_empty() {
+                        set_settings_notice(
+                            view,
+                            "Error: remote password is empty; save or regenerate first",
+                        );
+                        return;
+                    }
+                    let has_unsaved_draft = matches!(
+                        &view.active_modal,
+                        ActiveModal::Settings { fields, .. }
+                            if fields.remote_password.text != active_pw
+                    );
+                    let formatted = format_remote_url_with_token(&public_url, &active_pw);
+                    actions.push(ClientAction::CopyClipboard(formatted));
+                    if has_unsaved_draft {
+                        set_settings_notice(
+                            view,
+                            "Copied public URL with active saved password (unsaved password edits not applied — click Apply / Save first)",
+                        );
+                    } else {
+                        set_settings_notice(view, "Copied public URL (with token)");
+                    }
+                }
+            }
+            ModalAction::CopyRemoteToken => {
+                if !view.is_remote {
+                    let active_pw = view.local_config.remote.password.clone();
+                    if active_pw.is_empty() {
+                        set_settings_notice(
+                            view,
+                            "Error: remote password is empty; save or regenerate first",
+                        );
+                        return;
+                    }
+                    let has_unsaved_draft = matches!(
+                        &view.active_modal,
+                        ActiveModal::Settings { fields, .. }
+                            if fields.remote_password.text != active_pw
+                    );
+                    actions.push(ClientAction::CopyClipboard(active_pw));
+                    if has_unsaved_draft {
+                        set_settings_notice(
+                            view,
+                            "Copied active saved password (unsaved password edits not applied — click Apply / Save first)",
+                        );
+                    } else {
+                        set_settings_notice(view, "Copied remote token");
+                    }
+                }
+            }
+            ModalAction::RegenerateRemotePassword => {
+                if !view.is_remote {
+                    match generate_remote_password() {
+                        Ok(new_pw) => {
+                            let patches = [ConfigPatch::RemotePassword(new_pw.clone())];
+                            if self.persist_and_apply_config_patches(view, &patches, actions) {
+                                if let ActiveModal::Settings { fields, .. } = &mut view.active_modal
+                                {
+                                    fields.remote_password.set_text(&new_pw);
+                                }
+                                set_settings_notice(
+                                    view,
+                                    "Regenerated remote password (existing remote sessions revoked)",
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            set_settings_notice(
+                                view,
+                                format!("Error: failed to generate remote password: {e}"),
+                            );
+                        }
+                    }
+                }
+            }
+            ModalAction::RetryRemoteTunnel => {
+                if !view.is_remote {
+                    if let Ok(f) = WireFrame::client_control(&ClientControl::RetryRemoteTunnel) {
+                        outbound.push(f);
+                    }
+                    set_settings_notice(view, "Retrying Cloudflare tunnel...");
+                }
+            }
+            ModalAction::CopyTunnelLog => {
+                if !view.is_remote {
+                    if view.remote_tunnel_logs.is_empty() {
+                        set_settings_notice(view, "No tunnel logs to copy");
+                    } else {
+                        let formatted = view
+                            .remote_tunnel_logs
+                            .iter()
+                            .map(format_tunnel_log_entry)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let count = view.remote_tunnel_logs.len();
+                        actions.push(ClientAction::CopyClipboard(formatted));
+                        set_settings_notice(view, format!("Copied {count} tunnel log line(s)"));
                     }
                 }
             }
@@ -1330,15 +1552,58 @@ impl ClientRuntime {
                 self.persist_and_apply_config_patch(view, ConfigPatch::Opacity(next), actions);
             }
             PopoverAction::ToggleRemoteServer => {
-                if !view.is_remote
-                    && view.local_config.remote.password.chars().count() >= MIN_REMOTE_PASSWORD_LEN
-                {
-                    let next = !view.local_config.remote.enabled;
-                    self.persist_and_apply_config_patch(
-                        view,
-                        ConfigPatch::RemoteEnabled(next),
-                        actions,
-                    );
+                if !view.is_remote {
+                    if view.local_config.remote.enabled {
+                        self.persist_and_apply_config_patch(
+                            view,
+                            ConfigPatch::RemoteEnabled(false),
+                            actions,
+                        );
+                    } else {
+                        let current_pw = view.local_config.remote.password.clone();
+                        if current_pw.is_empty() {
+                            match generate_remote_password() {
+                                Ok(new_pw) => {
+                                    let patches = [
+                                        ConfigPatch::RemotePassword(new_pw.clone()),
+                                        ConfigPatch::RemoteEnabled(true),
+                                    ];
+                                    if self.persist_and_apply_config_patches(
+                                        view, &patches, actions,
+                                    ) {
+                                        if let ActiveModal::Settings { fields, .. } =
+                                            &mut view.active_modal
+                                        {
+                                            fields.remote_password.set_text(&new_pw);
+                                        }
+                                        set_settings_notice(
+                                            view,
+                                            "Remote Access enabled (generated 32-char password)",
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    set_settings_notice(
+                                        view,
+                                        format!("Error: failed to generate remote password: {e}"),
+                                    );
+                                }
+                            }
+                        } else if current_pw.chars().count() < MIN_REMOTE_PASSWORD_LEN {
+                            set_settings_notice(
+                                view,
+                                format!(
+                                    "Error: remote password must be at least {MIN_REMOTE_PASSWORD_LEN} characters"
+                                ),
+                            );
+                        } else {
+                            self.persist_and_apply_config_patch(
+                                view,
+                                ConfigPatch::RemoteEnabled(true),
+                                actions,
+                            );
+                        }
+                    }
                 }
             }
             PopoverAction::OpenConfigFile => {
@@ -1376,8 +1641,8 @@ impl ClientRuntime {
         view: &mut WindowSessionView,
         patch: ConfigPatch,
         actions: &mut Vec<ClientAction>,
-    ) {
-        self.persist_and_apply_config_patches(view, &[patch], actions);
+    ) -> bool {
+        self.persist_and_apply_config_patches(view, &[patch], actions)
     }
 
     fn persist_and_apply_config_patches(
@@ -1385,7 +1650,7 @@ impl ClientRuntime {
         view: &mut WindowSessionView,
         patches: &[ConfigPatch],
         actions: &mut Vec<ClientAction>,
-    ) {
+    ) -> bool {
         if let Err(e) = update_config_in_place_batch(&self.config_path, &view.local_config, patches)
         {
             view.status_message = Some(format!("Config save failed: {e}"));
@@ -1393,7 +1658,7 @@ impl ClientRuntime {
                 *save_feedback = Some(format!("Config save failed: {e}"));
             }
             view.mark_dirty();
-            return;
+            return false;
         }
         view.status_message = None;
         let mut cfg = view.local_config.clone();
@@ -1409,6 +1674,7 @@ impl ClientRuntime {
             fields.scrollback_mb_initial = fields.scrollback_mb.text.clone();
         }
         actions.push(ClientAction::ConfigChanged(cfg));
+        true
     }
 
     /// Returns `true` when an active modal text field or topbar inline tab rename
@@ -2516,6 +2782,22 @@ fn enqueue_create_tab(
     }
 }
 
+fn set_settings_notice(view: &mut WindowSessionView, msg: impl Into<String>) {
+    let text = msg.into();
+    view.status_message = Some(text.clone());
+    if let ActiveModal::Settings { save_feedback, .. } = &mut view.active_modal {
+        *save_feedback = Some(text);
+    }
+    view.mark_dirty();
+}
+
+async fn recv_next_frame(
+    mut rx: TransportReceiver,
+) -> (TransportReceiver, Result<Option<WireFrame>, TransportError>) {
+    let res = rx.recv().await;
+    (rx, res)
+}
+
 async fn run_transport_loop(
     endpoint: Endpoint,
     shared: Arc<RuntimeShared>,
@@ -2565,7 +2847,7 @@ async fn run_transport_loop(
             }
         };
 
-        let (mut tx, mut rx) = transport.split();
+        let (mut tx, rx) = transport.split();
 
         // Drain any stale queued outbound frames from the previous dead connection before Hello.
         while outbound_rx.try_recv().is_ok() {}
@@ -2594,19 +2876,61 @@ async fn run_transport_loop(
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let _ = heartbeat.tick().await; // consume immediate first tick
 
+        // Pin a single `recv_next_frame` future across `tokio::select!` iterations because
+        // `TransportReceiver::recv()` calls `read_ipc_frame` (`read_exact`), which is NOT
+        // cancel-safe: other arms waking must never drop an in-progress frame read.
+        let mut recv_fut = Box::pin(recv_next_frame(rx));
+        let mut rtt_poll_deadline: Option<tokio::time::Instant> = None;
         let mut fatal_protocol_mismatch = false;
 
         loop {
-            let sync_deadline = {
+            let (sync_deadline, needs_rtt_poll) = {
                 let mut view = shared.view.lock().unwrap_or_else(|e| e.into_inner());
-                view.sync_hold_deadline_at(Instant::now())
+                (
+                    view.sync_hold_deadline_at(Instant::now()),
+                    view.needs_remote_rtt_poll(),
+                )
             };
+            if needs_rtt_poll {
+                if rtt_poll_deadline.is_none() {
+                    rtt_poll_deadline =
+                        Some(tokio::time::Instant::now() + REMOTE_RTT_POLL_INTERVAL);
+                }
+            } else {
+                rtt_poll_deadline = None;
+            }
 
             tokio::select! {
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
                         let _ = tx.close().await;
                         return;
+                    }
+                }
+                _ = shared.rtt_poll_notify.notified() => {
+                    // Re-evaluate `needs_remote_rtt_poll()` at the top of the next iteration
+                    // to immediately arm or disarm `rtt_poll_deadline` without dropping `recv_fut`.
+                }
+                _ = async {
+                    match rtt_poll_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let still_needed = {
+                        let view = shared.view.lock().unwrap_or_else(|e| e.into_inner());
+                        view.needs_remote_rtt_poll()
+                    };
+                    if still_needed {
+                        rtt_poll_deadline =
+                            Some(tokio::time::Instant::now() + REMOTE_RTT_POLL_INTERVAL);
+                        if let Ok(q) = WireFrame::client_control(&ClientControl::QueryServerStatus)
+                            && tx.send(&q).await.is_err()
+                        {
+                            break;
+                        }
+                    } else {
+                        rtt_poll_deadline = None;
                     }
                 }
                 _ = async {
@@ -2625,9 +2949,10 @@ async fn run_transport_loop(
                         shared.wake();
                     }
                 }
-                inbound = rx.recv() => {
+                (rx, inbound) = &mut recv_fut => {
                     match inbound {
                         Ok(Some(frame)) => {
+                            recv_fut = Box::pin(recv_next_frame(rx));
                             attempt = 0;
                             let (res, dirtied) = shared.with_view_mut(|view| {
                                 let before = view.dirty_gen();

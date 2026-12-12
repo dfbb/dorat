@@ -17,7 +17,7 @@ use futures_util::{SinkExt, StreamExt};
 use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
+use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue, ORIGIN};
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config};
 
@@ -306,10 +306,28 @@ impl TransportReceiver {
     }
 }
 
-async fn connect_remote(
+/// Computes the HTTP `Origin` header for remote WebSocket upgrades.
+///
+/// Attached strictly for TLS (`https://` / `wss://`) endpoints so native
+/// `dorat --remote-host` connections satisfy strict Cloudflare Tunnel `Origin`
+/// validation (`https://<hostname>`), while leaving non-TLS local TCP behavior unchanged.
+pub fn remote_ws_origin_header(url: &NormalizedRemoteUrl) -> Option<String> {
+    if !url.is_tls {
+        return None;
+    }
+    let trimmed = url.http_base.trim().trim_end_matches('/');
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{authority}"))
+}
+
+fn build_remote_ws_request(
     url: &NormalizedRemoteUrl,
     password: &str,
-) -> Result<ClientTransport, TransportError> {
+) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, TransportError> {
     let mut req = url
         .ws_url
         .as_str()
@@ -321,6 +339,21 @@ async fn connect_remote(
     let header_value = HeaderValue::from_str(password)
         .map_err(|e| TransportError::InvalidRequest(e.to_string()))?;
     req.headers_mut().insert(header_name, header_value);
+
+    if let Some(origin) = remote_ws_origin_header(url) {
+        let origin_value = HeaderValue::from_str(&origin)
+            .map_err(|e| TransportError::InvalidRequest(e.to_string()))?;
+        req.headers_mut().insert(ORIGIN, origin_value);
+    }
+
+    Ok(req)
+}
+
+async fn connect_remote(
+    url: &NormalizedRemoteUrl,
+    password: &str,
+) -> Result<ClientTransport, TransportError> {
+    let req = build_remote_ws_request(url, password)?;
 
     let connector = if url.is_tls {
         let tls =
@@ -472,4 +505,43 @@ fn verify_named_pipe_server_same_user(raw_pipe_handle: *mut std::ffi::c_void) ->
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dorat_core::security::normalize_remote_host;
+
+    #[test]
+    fn test_build_remote_ws_request_attaches_origin_only_for_tls() {
+        let tls_url = normalize_remote_host("https://demo-tunnel.trycloudflare.com/", false)
+            .expect("valid https url");
+        let req = build_remote_ws_request(&tls_url, "super-secret-password").expect("ws req");
+        assert_eq!(
+            req.headers().get(ORIGIN).and_then(|v| v.to_str().ok()),
+            Some("https://demo-tunnel.trycloudflare.com")
+        );
+        assert_eq!(
+            req.headers()
+                .get(REMOTE_PASSWORD_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("super-secret-password")
+        );
+
+        let tls_subpath =
+            normalize_remote_host("https://example.com:8443/dorat/ws", false).expect("subpath");
+        let req_sub = build_remote_ws_request(&tls_subpath, "super-secret-password").unwrap();
+        assert_eq!(
+            req_sub.headers().get(ORIGIN).and_then(|v| v.to_str().ok()),
+            Some("https://example.com:8443")
+        );
+
+        let local_plain =
+            normalize_remote_host("http://127.0.0.1:7681", false).expect("valid local http");
+        let req_plain = build_remote_ws_request(&local_plain, "super-secret-password").unwrap();
+        assert!(
+            req_plain.headers().get(ORIGIN).is_none(),
+            "non-TLS local connections must not attach an Origin header"
+        );
+    }
 }

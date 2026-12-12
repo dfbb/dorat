@@ -2,6 +2,8 @@
 //! Shift selection, `Cmd/Ctrl+A/C/V/X`, horizontal scrolling, IME preedit
 //! composition, password masking + reveal toggle, and validation errors.
 
+use std::fmt;
+
 use dorat_core::keybindings::{KeyCode, KeyMods};
 
 /// Result returned by [`TextFieldState::handle_key`].
@@ -22,7 +24,7 @@ pub enum TextFieldKeyResult {
 }
 
 /// Complete state of an editable self-drawn single-line text field.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct TextFieldState {
     pub text: String,
     /// Cursor position measured in Unicode scalar values (`0..=text.chars().count()`).
@@ -41,6 +43,36 @@ pub struct TextFieldState {
     pub placeholder: String,
     /// Optional inline validation error displayed beneath or alongside the field.
     pub error: Option<String>,
+}
+
+/// Custom `Debug` redacts secret/password field contents so passwords never leak into
+/// logs, panic traces, or diagnostic dumps even when revealed in the UI.
+impl fmt::Debug for TextFieldState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut ds = f.debug_struct("TextFieldState");
+        if self.password {
+            ds.field("text", &"[REDACTED]");
+            ds.field(
+                "preedit",
+                &if self.preedit.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            );
+        } else {
+            ds.field("text", &self.text);
+            ds.field("preedit", &self.preedit);
+        }
+        ds.field("cursor", &self.cursor)
+            .field("selection_anchor", &self.selection_anchor)
+            .field("scroll_x", &self.scroll_x)
+            .field("password", &self.password)
+            .field("reveal_password", &self.reveal_password)
+            .field("placeholder", &self.placeholder)
+            .field("error", &self.error)
+            .finish()
+    }
 }
 
 impl Default for TextFieldState {

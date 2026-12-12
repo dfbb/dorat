@@ -14,7 +14,8 @@ use crate::box_drawing::box_drawing_rects;
 use crate::chrome::{ChromeButton, ChromeLayout, RectF};
 use crate::modals::{
     ContextMenuLayout, ModalButtonVisual, ModalFontRowVisual, ModalIconTileVisual,
-    ModalLabelVisual, ModalLayout, ModalSectionCard, ModalSwatchCardVisual, ModalTextFieldVisual,
+    ModalLabelVisual, ModalLayout, ModalProgressBarVisual, ModalSectionCard, ModalSwatchCardVisual,
+    ModalTextFieldVisual,
 };
 use crate::text_field::{TextFieldState, is_wide_ui_char, measure_prefix_width};
 
@@ -1246,6 +1247,9 @@ fn emit_modal(
                 &mut scroll_layer.glyphs,
             );
         }
+        for bar in &modal.scroll_progress_bars {
+            emit_modal_progress_bar(bar, palette, &mut scroll_layer.quads);
+        }
         for lbl in &modal.scroll_labels {
             emit_modal_label(lbl, palette, ui_scale, &mut scroll_layer.glyphs);
         }
@@ -1445,6 +1449,48 @@ fn emit_context_menu(
         );
     }
     overlay_layers.push(layer);
+}
+
+fn emit_modal_progress_bar(
+    bar: &ModalProgressBarVisual,
+    palette: &ChromePalette,
+    quads: &mut Vec<QuadInstance>,
+) {
+    if bar.rect.w <= 0.0 || bar.rect.h <= 0.0 {
+        return;
+    }
+    let radius = (bar.rect.h * 0.5).min(4.0);
+    quads.push(QuadInstance {
+        x: bar.rect.x,
+        y: bar.rect.y,
+        w: bar.rect.w,
+        h: bar.rect.h,
+        color: palette.border.to_f32_rgba(0.38),
+        radius,
+    });
+    let clamped = if bar.progress.is_finite() {
+        bar.progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let fill_w = bar.rect.w * clamped;
+    if fill_w > 0.5 {
+        let fill_color = if bar.danger {
+            palette.danger.to_f32_rgba(0.95)
+        } else if bar.active {
+            palette.accent.to_f32_rgba(0.95)
+        } else {
+            palette.fg_muted.to_f32_rgba(0.75)
+        };
+        quads.push(QuadInstance {
+            x: bar.rect.x,
+            y: bar.rect.y,
+            w: fill_w,
+            h: bar.rect.h,
+            color: fill_color,
+            radius,
+        });
+    }
 }
 
 fn emit_section_card(

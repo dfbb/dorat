@@ -8,12 +8,14 @@ use dorat_core::Rgb;
 use dorat_core::config::Config;
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
 use dorat_core::icons::{UiIconId, resolve_workspace_icon, workspace_icon_index};
+use dorat_core::protocol::{RemoteTunnelState, TunnelLogEntry};
 use dorat_core::workspace::{TabAgentStatus, TabExitState, TabId, TabMeta, Workspace, WorkspaceId};
 
 use crate::content_processor::CellSpan;
 use crate::modals::{
     ActiveModal, ContextMenuAction, ContextMenuLayout, ContextMenuState, InlineTabRename,
     ModalAction, ModalLayout, ModalLayoutInput, compute_context_menu_layout, compute_modal_layout,
+    tunnel_stage_label,
 };
 use crate::render_scene::IconAtlasKind;
 
@@ -202,6 +204,8 @@ pub struct ChromeViewState {
     pub is_remote: bool,
     pub remote_host_label: Option<String>,
     pub remote_listening: Option<String>,
+    pub remote_tunnel: RemoteTunnelState,
+    pub remote_tunnel_logs: Vec<TunnelLogEntry>,
     pub remote_enabled: bool,
     pub remote_password_configured: bool,
     pub connected_clients: usize,
@@ -238,6 +242,8 @@ impl Default for ChromeViewState {
             is_remote: false,
             remote_host_label: None,
             remote_listening: None,
+            remote_tunnel: RemoteTunnelState::Disabled,
+            remote_tunnel_logs: Vec::new(),
             remote_enabled: false,
             remote_password_configured: false,
             connected_clients: 0,
@@ -649,6 +655,8 @@ impl ChromeLayout {
             is_remote: state.is_remote,
             remote_host_label: state.remote_host_label.as_deref(),
             remote_listening: state.remote_listening.as_deref(),
+            remote_tunnel: &state.remote_tunnel,
+            remote_tunnel_logs: &state.remote_tunnel_logs,
             connected_clients: state.connected_clients,
             history_dir_display: &state.history_dir_display,
             config: &state.config,
@@ -956,6 +964,36 @@ fn build_settings_popover(
     } else {
         notices.push(format!("Local server ({} client(s))", state.connected_clients));
     }
+    if !state.is_remote && (state.remote_enabled || !matches!(state.remote_tunnel, RemoteTunnelState::Disabled)) {
+        let tunnel_line = match &state.remote_tunnel {
+            RemoteTunnelState::Disabled => None,
+            RemoteTunnelState::Connecting {
+                stage,
+                progress_pct,
+                ..
+            } => Some(format!(
+                "Tunnel: {} ({progress_pct}%)",
+                tunnel_stage_label(*stage)
+            )),
+            RemoteTunnelState::Connected {
+                public_url,
+                rtt_ms,
+                ..
+            } => match rtt_ms {
+                Some(ms) => Some(format!("Public: {public_url} ({ms} ms)")),
+                None => Some(format!("Public: {public_url}")),
+            },
+            RemoteTunnelState::Reconnecting { attempt, .. } => {
+                Some(format!("Tunnel: Reconnecting (#{attempt})"))
+            }
+            RemoteTunnelState::Error { .. } => {
+                Some("Tunnel: Error (see Settings -> Remote)".to_string())
+            }
+        };
+        if let Some(line) = tunnel_line {
+            notices.push(line);
+        }
+    }
     if state.conpty_fallback {
         notices.push("Using system kernel32 ConPTY fallback".to_string());
     }
@@ -1112,9 +1150,7 @@ fn build_settings_popover(
         });
         y += row_h + gap;
     } else {
-        let toggle_label = if !state.remote_password_configured {
-            "Remote Access: Set password in config.toml".to_string()
-        } else if state.remote_enabled {
+        let toggle_label = if state.remote_enabled {
             "Remote Access: On (Click to disable)".to_string()
         } else {
             "Remote Access: Off (Click to enable)".to_string()
@@ -1122,14 +1158,14 @@ fn build_settings_popover(
         items.push(ChromeButton {
             rect: RectF::new(pop_x + pad, y, inner_w, row_h),
             label: toggle_label,
-            sublabel: if !state.remote_password_configured {
-                Some("Requires remote.password >= 12 chars".to_string())
+            sublabel: if !state.remote_enabled && !state.remote_password_configured {
+                Some("Auto-generates 32-char password on enable".to_string())
             } else {
                 None
             },
             target: HitTarget::PopoverItem(PopoverAction::ToggleRemoteServer),
-            enabled: state.remote_password_configured,
-            active: state.remote_enabled && state.remote_password_configured,
+            enabled: true,
+            active: state.remote_enabled,
             hovered: is_hovered(&HitTarget::PopoverItem(PopoverAction::ToggleRemoteServer)),
             danger: false,
             color_dot: None,

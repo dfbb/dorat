@@ -19,6 +19,7 @@ use dorat_core::icons::{
     DEFAULT_WORKSPACE_ICON_ID, UiIconId, WORKSPACE_ICONS, resolve_workspace_icon,
 };
 use dorat_core::keybindings::{KeyActionId, KeyBinding};
+use dorat_core::protocol::{RemoteTunnelState, TunnelLogEntry, TunnelLogLevel, TunnelStage};
 use dorat_core::security::MIN_REMOTE_PASSWORD_LEN;
 use dorat_core::theme::resolve_theme_spec;
 use dorat_core::workspace::{TabId, WorkspaceId};
@@ -667,6 +668,11 @@ pub enum ModalAction {
     ToggleRemoteEnabled,
     ToggleRemoteAllowInsecureHttp,
     SetRemoteTrustedProxyPreset(String),
+    CopyPublicUrl,
+    CopyRemoteToken,
+    RetryRemoteTunnel,
+    RegenerateRemotePassword,
+    CopyTunnelLog,
     FitRemotePty,
     OpenConfigFile,
     RequestStopServer,
@@ -770,6 +776,14 @@ pub struct ModalIconTileVisual {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ModalProgressBarVisual {
+    pub rect: RectF,
+    pub progress: f32,
+    pub danger: bool,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModalLayout {
     pub backdrop_dismissible: bool,
     pub modal_rect: RectF,
@@ -787,6 +801,7 @@ pub struct ModalLayout {
     pub scroll_labels: Vec<ModalLabelVisual>,
     pub scroll_buttons: Vec<ModalButtonVisual>,
     pub scroll_fields: Vec<ModalTextFieldVisual>,
+    pub scroll_progress_bars: Vec<ModalProgressBarVisual>,
     pub scroll_swatches: Vec<ModalSwatchCardVisual>,
     pub scroll_font_rows: Vec<ModalFontRowVisual>,
     pub scroll_icon_tiles: Vec<ModalIconTileVisual>,
@@ -930,12 +945,39 @@ pub struct ModalLayoutInput<'a> {
     pub is_remote: bool,
     pub remote_host_label: Option<&'a str>,
     pub remote_listening: Option<&'a str>,
+    pub remote_tunnel: &'a RemoteTunnelState,
+    pub remote_tunnel_logs: &'a [TunnelLogEntry],
     pub connected_clients: usize,
     pub history_dir_display: &'a str,
     pub config: &'a Config,
     pub resolved_theme_name: &'a str,
     pub status_message: Option<&'a str>,
     pub hovered_target: Option<&'a HitTarget>,
+}
+
+const MAX_VISIBLE_TUNNEL_LOG_LINES: usize = 12;
+
+pub(crate) fn tunnel_stage_label(stage: TunnelStage) -> &'static str {
+    match stage {
+        TunnelStage::Provisioning => "Provisioning",
+        TunnelStage::DiscoveringEdge => "Discovering Edge",
+        TunnelStage::ConnectingQuic => "Connecting QUIC",
+        TunnelStage::Registering => "Registering",
+        TunnelStage::Backoff => "Retrying",
+    }
+}
+
+pub(crate) fn format_tunnel_log_entry(entry: &TunnelLogEntry) -> String {
+    let day_secs = entry.timestamp_secs % 86_400;
+    let hours = day_secs / 3_600;
+    let minutes = (day_secs % 3_600) / 60;
+    let seconds = day_secs % 60;
+    let level = match entry.level {
+        TunnelLogLevel::Info => "INFO",
+        TunnelLogLevel::Warn => "WARN",
+        TunnelLogLevel::Error => "ERR",
+    };
+    format!("{hours:02}:{minutes:02}:{seconds:02} [{level}] {}", entry.message)
 }
 
 pub fn compute_modal_layout(input: &ModalLayoutInput<'_>) -> Option<ModalLayout> {
@@ -1181,6 +1223,7 @@ fn build_settings_modal(
     let mut scroll_labels = Vec::new();
     let mut scroll_buttons = Vec::new();
     let mut scroll_fields = Vec::new();
+    let mut scroll_progress_bars = Vec::new();
 
     let mut cy = 0.0_f32;
     let pad = 10.0_f32;
@@ -1598,9 +1641,9 @@ fn build_settings_modal(
             });
         }
         SettingsCategory::Remote => {
-            let card_y = cy;
-            cy += 24.0;
             if input.is_remote {
+                let card_y = cy;
+                cy += 24.0;
                 let host = input.remote_host_label.unwrap_or("remote server");
                 scroll_labels.push(ModalLabelVisual {
                     x: pad,
@@ -1624,59 +1667,395 @@ fn build_settings_modal(
                     ui_icon: Some(UiIconId::Globe),
                 });
                 cy += row_h + pad;
+                scroll_cards.push(ModalSectionCard {
+                    rect: RectF::new(0.0, card_y, content_w, cy - card_y),
+                    title: Some("Remote Server".to_string()),
+                });
             } else {
-                let status_str = if let Some(addr) = input.remote_listening {
-                    format!("Listening: {addr} ({} client(s))", input.connected_clients)
+                // Card 1: Cloudflare & Local Remote status, progress, latency, error, actions
+                let card_y = cy;
+                cy += 24.0;
+
+                let local_str = if let Some(addr) = input.remote_listening {
+                    format!("Local: {addr} ({} client(s))", input.connected_clients)
+                } else if input.config.remote.enabled {
+                    format!("Local: Not listening ({} client(s))", input.connected_clients)
                 } else {
-                    format!("Local server ({} client(s))", input.connected_clients)
+                    format!("Local: Off ({} client(s))", input.connected_clients)
                 };
                 scroll_labels.push(ModalLabelVisual {
                     x: pad,
                     y: cy,
                     max_w: inner_w,
-                    text: status_str,
+                    text: local_str,
                     bold: false,
-                    muted: true,
+                    muted: input.remote_listening.is_none(),
                     danger: false,
                     scale: 0.84,
                 });
-                cy += 20.0;
+                cy += 18.0;
 
-                let pw_ready = input.config.remote.password.chars().count()
-                    >= MIN_REMOTE_PASSWORD_LEN
-                    || fields.remote_password.text.chars().count() >= MIN_REMOTE_PASSWORD_LEN;
+                let (status_text, status_bold, status_muted, status_danger) =
+                    match input.remote_tunnel {
+                        RemoteTunnelState::Disabled => {
+                            ("Status: Disabled".to_string(), false, true, false)
+                        }
+                        RemoteTunnelState::Connecting {
+                            stage,
+                            progress_pct,
+                            ..
+                        } => (
+                            format!(
+                                "Status: {} ({progress_pct}%)",
+                                tunnel_stage_label(*stage)
+                            ),
+                            true,
+                            false,
+                            false,
+                        ),
+                        RemoteTunnelState::Connected {
+                            edge_colo, rtt_ms, ..
+                        } => {
+                            let mut s = match edge_colo.as_deref().filter(|c| !c.is_empty()) {
+                                Some(colo) => format!("Status: Connected ({colo})"),
+                                None => "Status: Connected".to_string(),
+                            };
+                            if let Some(rtt) = rtt_ms {
+                                s.push_str(&format!(" \u{00B7} {rtt} ms"));
+                            }
+                            (s, true, false, false)
+                        }
+                        RemoteTunnelState::Reconnecting {
+                            stage,
+                            progress_pct,
+                            attempt,
+                            ..
+                        } => (
+                            format!(
+                                "Status: Reconnecting (#{attempt}) \u{00B7} {} ({progress_pct}%)",
+                                tunnel_stage_label(*stage)
+                            ),
+                            true,
+                            false,
+                            false,
+                        ),
+                        RemoteTunnelState::Error { .. } => {
+                            ("Status: Error".to_string(), true, false, true)
+                        }
+                    };
+                scroll_labels.push(ModalLabelVisual {
+                    x: pad,
+                    y: cy,
+                    max_w: inner_w,
+                    text: status_text,
+                    bold: status_bold,
+                    muted: status_muted,
+                    danger: status_danger,
+                    scale: 0.84,
+                });
+                cy += 18.0;
+
+                let (public_text, public_muted) = match input.remote_tunnel {
+                    RemoteTunnelState::Connected { public_url, .. } => {
+                        (format!("Public: {public_url}"), false)
+                    }
+                    RemoteTunnelState::Reconnecting {
+                        public_url: Some(url),
+                        ..
+                    } => (format!("Public: {url}"), true),
+                    RemoteTunnelState::Connecting { detail, .. } if !detail.trim().is_empty() => {
+                        (format!("Public: {detail}"), true)
+                    }
+                    RemoteTunnelState::Connecting { .. } => {
+                        ("Public: Connecting...".to_string(), true)
+                    }
+                    RemoteTunnelState::Disabled
+                    | RemoteTunnelState::Reconnecting {
+                        public_url: None, ..
+                    }
+                    | RemoteTunnelState::Error { .. } => {
+                        ("Public: \u{2014}".to_string(), true)
+                    }
+                };
+                scroll_labels.push(ModalLabelVisual {
+                    x: pad,
+                    y: cy,
+                    max_w: inner_w,
+                    text: public_text,
+                    bold: false,
+                    muted: public_muted,
+                    danger: false,
+                    scale: 0.84,
+                });
+                cy += 18.0;
+
+                match input.remote_tunnel {
+                    RemoteTunnelState::Disabled => {}
+                    RemoteTunnelState::Connecting { progress_pct, .. } => {
+                        scroll_progress_bars.push(ModalProgressBarVisual {
+                            rect: RectF::new(pad, cy, inner_w, 8.0),
+                            progress: (*progress_pct as f32 / 100.0).clamp(0.0, 1.0),
+                            danger: false,
+                            active: true,
+                        });
+                        cy += 8.0 + gap;
+                    }
+                    RemoteTunnelState::Connected { .. } => {
+                        scroll_progress_bars.push(ModalProgressBarVisual {
+                            rect: RectF::new(pad, cy, inner_w, 8.0),
+                            progress: 1.0,
+                            danger: false,
+                            active: true,
+                        });
+                        cy += 8.0 + gap;
+                    }
+                    RemoteTunnelState::Reconnecting { progress_pct, .. } => {
+                        scroll_progress_bars.push(ModalProgressBarVisual {
+                            rect: RectF::new(pad, cy, inner_w, 8.0),
+                            progress: (*progress_pct as f32 / 100.0).clamp(0.0, 1.0),
+                            danger: false,
+                            active: true,
+                        });
+                        cy += 8.0 + gap;
+                    }
+                    RemoteTunnelState::Error { .. } => {
+                        scroll_progress_bars.push(ModalProgressBarVisual {
+                            rect: RectF::new(pad, cy, inner_w, 8.0),
+                            progress: 1.0,
+                            danger: true,
+                            active: false,
+                        });
+                        cy += 8.0 + gap;
+                    }
+                }
+
+                match input.remote_tunnel {
+                    RemoteTunnelState::Reconnecting { last_error, .. } => {
+                        scroll_labels.push(ModalLabelVisual {
+                            x: pad,
+                            y: cy,
+                            max_w: inner_w,
+                            text: format!("Error: {last_error}"),
+                            bold: false,
+                            muted: false,
+                            danger: true,
+                            scale: 0.82,
+                        });
+                        cy += 18.0;
+                    }
+                    RemoteTunnelState::Error {
+                        message,
+                        retry_in_secs,
+                    } => {
+                        scroll_labels.push(ModalLabelVisual {
+                            x: pad,
+                            y: cy,
+                            max_w: inner_w,
+                            text: format!("Error: {message}"),
+                            bold: false,
+                            muted: false,
+                            danger: true,
+                            scale: 0.82,
+                        });
+                        cy += 18.0;
+                        if let Some(secs) = retry_in_secs {
+                            scroll_labels.push(ModalLabelVisual {
+                                x: pad,
+                                y: cy,
+                                max_w: inner_w,
+                                text: format!("Next auto-retry in {secs}s"),
+                                bold: false,
+                                muted: false,
+                                danger: true,
+                                scale: 0.80,
+                            });
+                            cy += 17.0;
+                        }
+                    }
+                    _ => {}
+                }
+
+                let has_public_url = match input.remote_tunnel {
+                    RemoteTunnelState::Connected { public_url, .. } => !public_url.is_empty(),
+                    RemoteTunnelState::Reconnecting {
+                        public_url: Some(url),
+                        ..
+                    } => !url.is_empty(),
+                    _ => false,
+                };
+                let has_active_password = !input.config.remote.password.is_empty();
+                let show_retry = matches!(
+                    input.remote_tunnel,
+                    RemoteTunnelState::Reconnecting { .. } | RemoteTunnelState::Error { .. }
+                );
+                if show_retry {
+                    let btn_w = ((inner_w - gap * 2.0) / 3.0).max(0.0);
+                    scroll_buttons.push(ModalButtonVisual {
+                        rect: RectF::new(pad, cy, btn_w, row_h),
+                        label: "Copy URL".to_string(),
+                        target: ModalAction::CopyPublicUrl,
+                        enabled: has_public_url,
+                        active: false,
+                        hovered: is_modal_hovered(
+                            input.hovered_target,
+                            &ModalAction::CopyPublicUrl,
+                        ),
+                        danger: false,
+                        ui_icon: Some(UiIconId::Copy),
+                    });
+                    scroll_buttons.push(ModalButtonVisual {
+                        rect: RectF::new(pad + btn_w + gap, cy, btn_w, row_h),
+                        label: "Copy Token".to_string(),
+                        target: ModalAction::CopyRemoteToken,
+                        enabled: has_active_password,
+                        active: false,
+                        hovered: is_modal_hovered(
+                            input.hovered_target,
+                            &ModalAction::CopyRemoteToken,
+                        ),
+                        danger: false,
+                        ui_icon: Some(UiIconId::Copy),
+                    });
+                    scroll_buttons.push(ModalButtonVisual {
+                        rect: RectF::new(pad + (btn_w + gap) * 2.0, cy, btn_w, row_h),
+                        label: "Retry".to_string(),
+                        target: ModalAction::RetryRemoteTunnel,
+                        enabled: true,
+                        active: true,
+                        hovered: is_modal_hovered(
+                            input.hovered_target,
+                            &ModalAction::RetryRemoteTunnel,
+                        ),
+                        danger: matches!(input.remote_tunnel, RemoteTunnelState::Error { .. }),
+                        ui_icon: None,
+                    });
+                } else {
+                    let btn_w = ((inner_w - gap) * 0.5).max(0.0);
+                    scroll_buttons.push(ModalButtonVisual {
+                        rect: RectF::new(pad, cy, btn_w, row_h),
+                        label: "Copy URL".to_string(),
+                        target: ModalAction::CopyPublicUrl,
+                        enabled: has_public_url,
+                        active: false,
+                        hovered: is_modal_hovered(
+                            input.hovered_target,
+                            &ModalAction::CopyPublicUrl,
+                        ),
+                        danger: false,
+                        ui_icon: Some(UiIconId::Copy),
+                    });
+                    scroll_buttons.push(ModalButtonVisual {
+                        rect: RectF::new(pad + btn_w + gap, cy, btn_w, row_h),
+                        label: "Copy Token".to_string(),
+                        target: ModalAction::CopyRemoteToken,
+                        enabled: has_active_password,
+                        active: false,
+                        hovered: is_modal_hovered(
+                            input.hovered_target,
+                            &ModalAction::CopyRemoteToken,
+                        ),
+                        danger: false,
+                        ui_icon: Some(UiIconId::Copy),
+                    });
+                }
+                cy += row_h + gap;
+
                 let toggle = ModalAction::ToggleRemoteEnabled;
                 scroll_buttons.push(ModalButtonVisual {
                     rect: RectF::new(pad, cy, inner_w, row_h),
-                    label: if !pw_ready {
-                        "Remote Access: Set password >= 12 chars".to_string()
-                    } else if input.config.remote.enabled {
+                    label: if input.config.remote.enabled {
                         "Remote Access: On".to_string()
                     } else {
                         "Remote Access: Off".to_string()
                     },
                     target: toggle.clone(),
-                    enabled: pw_ready,
-                    active: input.config.remote.enabled && pw_ready,
+                    enabled: true,
+                    active: input.config.remote.enabled,
                     hovered: is_modal_hovered(input.hovered_target, &toggle),
                     danger: false,
                     ui_icon: Some(UiIconId::Globe),
                 });
-                cy += row_h + gap;
+                cy += row_h + pad;
 
-                cy = push_labeled_field(
-                    &mut scroll_labels,
-                    &mut scroll_fields,
-                    pad,
-                    cy,
-                    inner_w,
-                    "Remote Password (min 12 chars)",
-                    SettingsFieldId::RemotePassword,
-                    fields,
-                    input.hovered_target,
-                    true,
-                );
+                scroll_cards.push(ModalSectionCard {
+                    rect: RectF::new(0.0, card_y, content_w, cy - card_y),
+                    title: Some("Cloudflare & Local Remote".to_string()),
+                });
+                cy += 10.0;
+
+                // Card 2: Remote Settings (password + Regenerate, bind, port, proxy, controls)
+                let settings_card_y = cy;
+                cy += 24.0;
+
+                scroll_labels.push(ModalLabelVisual {
+                    x: pad,
+                    y: cy,
+                    max_w: inner_w,
+                    text: "Remote Password (min 12 chars)".to_string(),
+                    bold: false,
+                    muted: false,
+                    danger: false,
+                    scale: 0.84,
+                });
+                cy += 17.0;
+
+                let pw_field_state = fields.remote_password.clone();
+                let regen_w = 88.0_f32.min(inner_w * 0.28);
+                let rev_w = 50.0_f32.min(inner_w * 0.18);
+                let pw_field_w = (inner_w - rev_w - regen_w - 12.0).max(0.0);
+                let field_h = 26.0_f32;
+                let rev_act = ModalAction::TogglePasswordReveal;
+                let reveal_button = Some(ModalButtonVisual {
+                    rect: RectF::new(pad + pw_field_w + 6.0, cy, rev_w, field_h),
+                    label: if pw_field_state.reveal_password {
+                        "Hide".to_string()
+                    } else {
+                        "Show".to_string()
+                    },
+                    target: rev_act.clone(),
+                    enabled: true,
+                    active: pw_field_state.reveal_password,
+                    hovered: is_modal_hovered(input.hovered_target, &rev_act),
+                    danger: false,
+                    ui_icon: None,
+                });
+                let pw_err_opt = pw_field_state.error.clone();
+                scroll_fields.push(ModalTextFieldVisual {
+                    rect: RectF::new(pad, cy, pw_field_w, field_h),
+                    field: pw_field_state,
+                    focused: fields.focused == Some(SettingsFieldId::RemotePassword),
+                    target: ModalAction::FocusSettingsField(SettingsFieldId::RemotePassword),
+                    reveal_button,
+                });
+                scroll_buttons.push(ModalButtonVisual {
+                    rect: RectF::new(pad + pw_field_w + 6.0 + rev_w + 6.0, cy, regen_w, field_h),
+                    label: "Regenerate".to_string(),
+                    target: ModalAction::RegenerateRemotePassword,
+                    enabled: true,
+                    active: false,
+                    hovered: is_modal_hovered(
+                        input.hovered_target,
+                        &ModalAction::RegenerateRemotePassword,
+                    ),
+                    danger: false,
+                    ui_icon: None,
+                });
+                cy += field_h + 4.0;
+                if let Some(err) = pw_err_opt {
+                    scroll_labels.push(ModalLabelVisual {
+                        x: pad,
+                        y: cy,
+                        max_w: inner_w,
+                        text: err,
+                        bold: false,
+                        muted: false,
+                        danger: true,
+                        scale: 0.8,
+                    });
+                    cy += 16.0;
+                }
                 cy += 4.0;
+
                 cy = push_labeled_field(
                     &mut scroll_labels,
                     &mut scroll_fields,
@@ -1818,11 +2197,76 @@ fn build_settings_modal(
                     });
                 }
                 cy += row_h + pad;
+
+                scroll_cards.push(ModalSectionCard {
+                    rect: RectF::new(0.0, settings_card_y, content_w, cy - settings_card_y),
+                    title: Some("Remote Settings".to_string()),
+                });
+                cy += 10.0;
+
+                // Card 3: Tunnel Log (header + Copy Log + latest 12 entries)
+                let log_card_y = cy;
+                let copy_log_w = 82.0_f32.min(inner_w * 0.4).max(0.0);
+                scroll_buttons.push(ModalButtonVisual {
+                    rect: RectF::new(
+                        pad + (inner_w - copy_log_w).max(0.0),
+                        log_card_y + 4.0,
+                        copy_log_w,
+                        20.0,
+                    ),
+                    label: "Copy Log".to_string(),
+                    target: ModalAction::CopyTunnelLog,
+                    enabled: !input.remote_tunnel_logs.is_empty(),
+                    active: false,
+                    hovered: is_modal_hovered(input.hovered_target, &ModalAction::CopyTunnelLog),
+                    danger: false,
+                    ui_icon: Some(UiIconId::Copy),
+                });
+                cy += 28.0;
+
+                if input.remote_tunnel_logs.is_empty() {
+                    scroll_labels.push(ModalLabelVisual {
+                        x: pad,
+                        y: cy,
+                        max_w: inner_w,
+                        text: "No tunnel events yet.".to_string(),
+                        bold: false,
+                        muted: true,
+                        danger: false,
+                        scale: 0.80,
+                    });
+                    cy += 18.0;
+                } else {
+                    let start = input
+                        .remote_tunnel_logs
+                        .len()
+                        .saturating_sub(MAX_VISIBLE_TUNNEL_LOG_LINES);
+                    for entry in &input.remote_tunnel_logs[start..] {
+                        let (bold, muted, danger) = match entry.level {
+                            TunnelLogLevel::Info => (false, true, false),
+                            TunnelLogLevel::Warn => (true, false, false),
+                            TunnelLogLevel::Error => (false, false, true),
+                        };
+                        scroll_labels.push(ModalLabelVisual {
+                            x: pad,
+                            y: cy,
+                            max_w: inner_w,
+                            text: format_tunnel_log_entry(entry),
+                            bold,
+                            muted,
+                            danger,
+                            scale: 0.78,
+                        });
+                        cy += 16.0;
+                    }
+                }
+                cy += pad - 2.0;
+
+                scroll_cards.push(ModalSectionCard {
+                    rect: RectF::new(0.0, log_card_y, content_w, cy - log_card_y),
+                    title: Some("Tunnel Log".to_string()),
+                });
             }
-            scroll_cards.push(ModalSectionCard {
-                rect: RectF::new(0.0, card_y, content_w, cy - card_y),
-                title: Some("Remote Server".to_string()),
-            });
         }
         SettingsCategory::Content => {
             let card_y = cy;
@@ -1917,6 +2361,7 @@ fn build_settings_modal(
         &mut scroll_labels,
         &mut scroll_buttons,
         &mut scroll_fields,
+        &mut scroll_progress_bars,
     );
 
     // Footer bar: feedback notice + Save/Apply & Close buttons
@@ -1986,6 +2431,7 @@ fn build_settings_modal(
         scroll_labels,
         scroll_buttons,
         scroll_fields,
+        scroll_progress_bars,
         scroll_swatches: Vec::new(),
         scroll_font_rows: Vec::new(),
         scroll_icon_tiles: Vec::new(),
@@ -2077,6 +2523,7 @@ fn offset_scroll_elements(
     labels: &mut [ModalLabelVisual],
     buttons: &mut [ModalButtonVisual],
     fields: &mut [ModalTextFieldVisual],
+    progress_bars: &mut [ModalProgressBarVisual],
 ) {
     for c in cards {
         c.rect.x += ox;
@@ -2097,6 +2544,10 @@ fn offset_scroll_elements(
             rev.rect.x += ox;
             rev.rect.y += oy;
         }
+    }
+    for p in progress_bars {
+        p.rect.x += ox;
+        p.rect.y += oy;
     }
 }
 
@@ -2329,6 +2780,7 @@ fn build_theme_browser_modal(
         scroll_labels: Vec::new(),
         scroll_buttons: Vec::new(),
         scroll_fields: Vec::new(),
+        scroll_progress_bars: Vec::new(),
         scroll_swatches,
         scroll_font_rows: Vec::new(),
         scroll_icon_tiles: Vec::new(),
@@ -2479,6 +2931,7 @@ fn build_font_browser_modal(
         scroll_labels: Vec::new(),
         scroll_buttons: Vec::new(),
         scroll_fields: Vec::new(),
+        scroll_progress_bars: Vec::new(),
         scroll_swatches: Vec::new(),
         scroll_font_rows,
         scroll_icon_tiles: Vec::new(),
@@ -2557,6 +3010,7 @@ fn build_workspace_rename_modal(
         scroll_labels: Vec::new(),
         scroll_buttons: Vec::new(),
         scroll_fields: Vec::new(),
+        scroll_progress_bars: Vec::new(),
         scroll_swatches: Vec::new(),
         scroll_font_rows: Vec::new(),
         scroll_icon_tiles: Vec::new(),
@@ -2712,6 +3166,7 @@ fn build_workspace_icon_picker_modal(
         scroll_labels: Vec::new(),
         scroll_buttons: Vec::new(),
         scroll_fields: Vec::new(),
+        scroll_progress_bars: Vec::new(),
         scroll_swatches: Vec::new(),
         scroll_font_rows: Vec::new(),
         scroll_icon_tiles,
@@ -2909,6 +3364,7 @@ fn build_confirm_delete_workspace_modal(
         scroll_labels: Vec::new(),
         scroll_buttons: Vec::new(),
         scroll_fields: Vec::new(),
+        scroll_progress_bars: Vec::new(),
         scroll_swatches: Vec::new(),
         scroll_font_rows: Vec::new(),
         scroll_icon_tiles: Vec::new(),
@@ -3025,6 +3481,7 @@ fn build_confirm_quit_stop_server_modal(input: &ModalLayoutInput<'_>) -> ModalLa
         scroll_labels: Vec::new(),
         scroll_buttons: Vec::new(),
         scroll_fields: Vec::new(),
+        scroll_progress_bars: Vec::new(),
         scroll_swatches: Vec::new(),
         scroll_font_rows: Vec::new(),
         scroll_icon_tiles: Vec::new(),
@@ -3097,6 +3554,7 @@ fn build_notice_modal(input: &ModalLayoutInput<'_>, title: &str, message: &str) 
         scroll_labels: Vec::new(),
         scroll_buttons: Vec::new(),
         scroll_fields: Vec::new(),
+        scroll_progress_bars: Vec::new(),
         scroll_swatches: Vec::new(),
         scroll_font_rows: Vec::new(),
         scroll_icon_tiles: Vec::new(),

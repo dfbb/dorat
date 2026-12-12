@@ -5,21 +5,24 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use dorat_client::{
-    ChromeLayout, ChromeViewState, ClientAction, ClientRuntime, ClientViewError,
+    ActiveModal, ChromeLayout, ChromeViewState, ClientAction, ClientRuntime, ClientViewError,
     EXIT_BANNER_HEIGHT, Endpoint, HitTarget, IconAtlasKind, IconInstance,
     MAX_BACKGROUND_LRU_REPLICAS, MAX_LIVE_REPLICAS, ModalAction, PlatformChrome, PopoverAction,
-    PopoverKind, PreparedScene, RenderKey, SettingsCategory, TERMINAL_BOTTOM_PADDING_PT,
-    TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics, WindowSessionView,
-    box_drawing_rects, build_scene, is_box_drawing_or_block, is_powerline, min_desktop_window_size,
+    PopoverKind, PreparedScene, RenderKey, SettingsCategory, SettingsFieldId,
+    TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TextFieldState,
+    TopBarMetrics, WindowSessionView, box_drawing_rects, build_scene, is_box_drawing_or_block,
+    is_powerline, min_desktop_window_size,
 };
 use dorat_core::Rgb;
 use dorat_core::config::Config;
 use dorat_core::icons::{WORKSPACE_ICON_COUNT, WORKSPACE_ICONS, workspace_icon_index};
 use dorat_core::protocol::{
-    ClientControl, ClientKind, PROTOCOL_VERSION, ResizeReason, ServerControl, SnapshotPhase,
-    TabGridSize, WireFrame,
+    ClientControl, ClientKind, PROTOCOL_VERSION, RemoteTunnelState, ResizeReason, ServerControl,
+    SnapshotPhase, TabGridSize, TunnelLogEntry, TunnelLogLevel, TunnelStage, WireFrame,
 };
-use dorat_core::security::normalize_remote_host;
+use dorat_core::security::{
+    REMOTE_PASSWORD_GENERATED_LEN, normalize_remote_host, validate_password_strength,
+};
 use dorat_core::theme::{SelectionColor, derive_chrome_palette, resolve_theme_spec};
 use dorat_core::workspace::{TabAgentStatus, TabExitState, TabMeta, Workspace};
 use dorat_vt::{
@@ -368,7 +371,7 @@ fn test_topbar_exact_control_order_and_hit_testing() {
     let (x, y) = center(c_close.rect);
     assert_eq!(win.hit_test(x, y), HitTarget::CaptionClose);
 
-    // ── Local Settings popover: disabled remote toggle without password, has StopServer, no Fit ──
+    // ── Local Settings popover: enabled remote toggle even without password (auto-generates), has StopServer, no Fit ──
     state.popover = PopoverKind::Settings;
     let local_pop = ChromeLayout::compute(PlatformChrome::MacOs, 1200.0, 800.0, &state);
     let pop = local_pop.popover.as_ref().expect("settings popover");
@@ -377,15 +380,38 @@ fn test_topbar_exact_control_order_and_hit_testing() {
         .iter()
         .find(|i| i.target == HitTarget::PopoverItem(PopoverAction::ToggleRemoteServer))
         .expect("local settings has remote toggle");
-    assert!(!toggle_btn.enabled, "remote toggle must be disabled when password empty");
+    assert!(
+        toggle_btn.enabled,
+        "remote toggle must stay enabled when password empty so clicking auto-generates one"
+    );
     let (x, y) = center(toggle_btn.rect);
     assert_eq!(
         local_pop.hit_test(x, y),
-        HitTarget::PopoverBackground,
-        "clicking disabled remote toggle must not fire ToggleRemoteServer"
+        HitTarget::PopoverItem(PopoverAction::ToggleRemoteServer),
+        "clicking remote toggle with empty password must fire ToggleRemoteServer"
     );
     assert!(pop.items.iter().any(|i| i.target == HitTarget::PopoverItem(PopoverAction::StopServerRequest)));
     assert!(!pop.items.iter().any(|i| i.target == HitTarget::PopoverItem(PopoverAction::FitRemotePty)));
+
+    // Popover shows concise Public URL notice when remote tunnel is connected:
+    state.remote_enabled = true;
+    state.remote_tunnel = RemoteTunnelState::Connected {
+        public_url: "https://pop-test.trycloudflare.com".to_string(),
+        edge_colo: Some("SJC".to_string()),
+        rtt_ms: Some(34),
+    };
+    let pop_connected = ChromeLayout::compute(PlatformChrome::MacOs, 1200.0, 800.0, &state);
+    let pconn = pop_connected.popover.as_ref().unwrap();
+    assert!(
+        pconn
+            .notices
+            .iter()
+            .any(|n| n.contains("Public: https://pop-test.trycloudflare.com") && n.contains("34 ms")),
+        "expected Public URL notice in settings popover, got: {:?}",
+        pconn.notices
+    );
+    state.remote_enabled = false;
+    state.remote_tunnel = RemoteTunnelState::Disabled;
 
     // With password configured + 2-step stop confirm active:
     state.remote_password_configured = true;
@@ -1350,7 +1376,7 @@ fn test_client_runtime_hot_reloads_config_and_unlocks_remote_toggle() {
     )
     .expect("spawn ClientRuntime");
 
-    // Open Settings modal and switch to Remote category; verify Remote Access toggle is initially DISABLED.
+    // Open Settings modal and switch to Remote category; verify Remote Access toggle is ENABLED even when empty.
     runtime.handle_hit_target(HitTarget::SettingsButton, (1024.0, 684.0), (8.0, 16.0));
     runtime.handle_hit_target(
         HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)),
@@ -1372,8 +1398,8 @@ fn test_client_runtime_hot_reloads_config_and_unlocks_remote_toggle() {
         .find(|i| i.target == ModalAction::ToggleRemoteEnabled)
         .expect("remote toggle button present");
     assert!(
-        !toggle_before.enabled,
-        "remote toggle must be locked when remote.password is empty"
+        toggle_before.enabled,
+        "remote toggle must remain enabled even when remote.password is empty"
     );
 
     // Drain initial actions and reset wake counter before external config save.
@@ -2837,4 +2863,861 @@ fn test_icon_only_workspace_button_and_64_icon_picker() {
         scene_updated.chrome.workspace_button.icon_index,
         Some(workspace_icon_index("brain"))
     );
+}
+
+#[test]
+fn test_remote_tunnel_status_update_does_not_redraw_when_settings_closed() {
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    assert_eq!(view.active_modal, ActiveModal::None);
+    assert_eq!(view.active_popover, PopoverKind::None);
+    assert!(!view.needs_remote_rtt_poll());
+
+    let before_gen = view.dirty_gen();
+    let connected_state = RemoteTunnelState::Connected {
+        public_url: "https://silent-bg.trycloudflare.com".to_string(),
+        edge_colo: Some("SJC".to_string()),
+        rtt_ms: Some(38),
+    };
+    let logs = vec![TunnelLogEntry {
+        timestamp_secs: 45_001,
+        level: TunnelLogLevel::Info,
+        message: "Registered at edge colo SJC".to_string(),
+    }];
+    let frame = WireFrame::server_control(&ServerControl::RemoteTunnelStatus {
+        state: connected_state.clone(),
+        logs: logs.clone(),
+    })
+    .unwrap();
+    let effects = view.handle_server_frame(frame).unwrap();
+
+    assert_eq!(view.remote_tunnel, connected_state);
+    assert_eq!(view.remote_tunnel_logs, logs);
+    assert_eq!(
+        view.dirty_gen(),
+        before_gen,
+        "background RemoteTunnelStatus must NOT increment dirty_gen while Settings is closed"
+    );
+    assert!(
+        !effects.actions.contains(&ClientAction::Redraw),
+        "background RemoteTunnelStatus must NOT emit ClientAction::Redraw while Settings is closed"
+    );
+    assert!(
+        !view.needs_remote_rtt_poll(),
+        "needs_remote_rtt_poll must remain false while Settings -> Remote is closed"
+    );
+
+    // ServerStatusReport while Settings is closed also updates silently with zero redraws.
+    let status_frame = WireFrame::server_control(&ServerControl::ServerStatusReport {
+        pid: 42,
+        version: "0.1.0".to_string(),
+        vt_build_id: vt_build_id().to_string(),
+        workspace_count: 1,
+        tab_count: 1,
+        local_clients: 1,
+        remote_clients: 2,
+        remote_enabled: true,
+        remote_listen_addr: Some("127.0.0.1:7681".to_string()),
+        conpty_fallback: false,
+        uptime_secs: 100,
+        remote_tunnel: connected_state.clone(),
+        remote_tunnel_logs: logs.clone(),
+    })
+    .unwrap();
+    let status_eff = view.handle_server_frame(status_frame).unwrap();
+    assert_eq!(view.connected_clients, 3);
+    assert_eq!(view.remote_listening.as_deref(), Some("127.0.0.1:7681"));
+    assert_eq!(view.dirty_gen(), before_gen);
+    assert!(!status_eff.actions.contains(&ClientAction::Redraw));
+
+    // Even when Settings is open on a DIFFERENT category (Appearance), tunnel updates must not redraw.
+    let _ = view.open_settings();
+    let appearance_gen = view.dirty_gen();
+    let connecting_frame = WireFrame::server_control(&ServerControl::RemoteTunnelStatus {
+        state: RemoteTunnelState::Connecting {
+            stage: TunnelStage::ConnectingQuic,
+            progress_pct: 65,
+            detail: "Dialing edge".to_string(),
+        },
+        logs,
+    })
+    .unwrap();
+    let appearance_eff = view.handle_server_frame(connecting_frame).unwrap();
+    assert_eq!(view.dirty_gen(), appearance_gen);
+    assert!(!appearance_eff.actions.contains(&ClientAction::Redraw));
+    assert!(!view.needs_remote_rtt_poll());
+}
+
+#[test]
+fn test_remote_tunnel_status_redraws_and_enables_rtt_poll_when_settings_remote_open() {
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    let _ = view.open_settings();
+    if let ActiveModal::Settings { category, .. } = &mut view.active_modal {
+        *category = SettingsCategory::Remote;
+    }
+    assert!(
+        !view.needs_remote_rtt_poll(),
+        "RTT poll must remain false until tunnel reaches Connected"
+    );
+
+    let before_gen = view.dirty_gen();
+    let connected = RemoteTunnelState::Connected {
+        public_url: "https://live-ui.trycloudflare.com".to_string(),
+        edge_colo: Some("SJC".to_string()),
+        rtt_ms: Some(38),
+    };
+    let logs = vec![TunnelLogEntry {
+        timestamp_secs: 45_123,
+        level: TunnelLogLevel::Info,
+        message: "Connected".to_string(),
+    }];
+    let frame = WireFrame::server_control(&ServerControl::RemoteTunnelStatus {
+        state: connected.clone(),
+        logs: logs.clone(),
+    })
+    .unwrap();
+    let effects = view.handle_server_frame(frame).unwrap();
+    assert!(view.dirty_gen() > before_gen);
+    assert!(effects.actions.contains(&ClientAction::Redraw));
+    assert!(view.needs_remote_rtt_poll());
+
+    // First ServerStatusReport with identical fields (apart from client count / listen addr) updates once.
+    let report = ServerControl::ServerStatusReport {
+        pid: 10,
+        version: "0.1.0".to_string(),
+        vt_build_id: vt_build_id().to_string(),
+        workspace_count: 1,
+        tab_count: 1,
+        local_clients: 1,
+        remote_clients: 0,
+        remote_enabled: true,
+        remote_listen_addr: Some("127.0.0.1:7681".to_string()),
+        conpty_fallback: false,
+        uptime_secs: 10,
+        remote_tunnel: connected.clone(),
+        remote_tunnel_logs: logs.clone(),
+    };
+    let _ = view
+        .handle_server_frame(WireFrame::server_control(&report).unwrap())
+        .unwrap();
+    let stable_gen = view.dirty_gen();
+
+    // Identical ServerStatusReport (same RTT & fields) must NOT trigger a redundant redraw!
+    let dup_eff = view
+        .handle_server_frame(WireFrame::server_control(&report).unwrap())
+        .unwrap();
+    assert_eq!(view.dirty_gen(), stable_gen);
+    assert!(!dup_eff.actions.contains(&ClientAction::Redraw));
+
+    // Updated RTT MUST redraw!
+    let updated_report = ServerControl::ServerStatusReport {
+        pid: 10,
+        version: "0.1.0".to_string(),
+        vt_build_id: vt_build_id().to_string(),
+        workspace_count: 1,
+        tab_count: 1,
+        local_clients: 1,
+        remote_clients: 0,
+        remote_enabled: true,
+        remote_listen_addr: Some("127.0.0.1:7681".to_string()),
+        conpty_fallback: false,
+        uptime_secs: 13,
+        remote_tunnel: RemoteTunnelState::Connected {
+            public_url: "https://live-ui.trycloudflare.com".to_string(),
+            edge_colo: Some("SJC".to_string()),
+            rtt_ms: Some(42),
+        },
+        remote_tunnel_logs: logs.clone(),
+    };
+    let rtt_eff = view
+        .handle_server_frame(WireFrame::server_control(&updated_report).unwrap())
+        .unwrap();
+    assert!(view.dirty_gen() > stable_gen);
+    assert!(rtt_eff.actions.contains(&ClientAction::Redraw));
+
+    // Switching category away from Remote disables RTT polling immediately.
+    if let ActiveModal::Settings { category, .. } = &mut view.active_modal {
+        *category = SettingsCategory::Appearance;
+    }
+    assert!(!view.needs_remote_rtt_poll());
+
+    // Closing modal and opening Settings Popover still redraws on tunnel updates, without RTT poll.
+    view.active_modal = ActiveModal::None;
+    view.active_popover = PopoverKind::Settings;
+    let pop_gen = view.dirty_gen();
+    let pop_frame = WireFrame::server_control(&ServerControl::RemoteTunnelStatus {
+        state: RemoteTunnelState::Reconnecting {
+            public_url: Some("https://live-ui.trycloudflare.com".to_string()),
+            stage: TunnelStage::ConnectingQuic,
+            progress_pct: 65,
+            attempt: 1,
+            last_error: "edge reset".to_string(),
+        },
+        logs,
+    })
+    .unwrap();
+    let pop_eff = view.handle_server_frame(pop_frame).unwrap();
+    assert!(view.dirty_gen() > pop_gen);
+    assert!(pop_eff.actions.contains(&ClientAction::Redraw));
+    assert!(!view.needs_remote_rtt_poll());
+
+    // Remote desktop client must never poll local RTT even if Settings -> Remote is open.
+    let mut remote_view = WindowSessionView::new(
+        ClientKind::RemoteDesktop,
+        Config::default(),
+        true,
+        Some("https://host.trycloudflare.com".to_string()),
+    );
+    let _ = remote_view.open_settings();
+    if let ActiveModal::Settings { category, .. } = &mut remote_view.active_modal {
+        *category = SettingsCategory::Remote;
+    }
+    remote_view.remote_tunnel = connected;
+    assert!(!remote_view.needs_remote_rtt_poll());
+}
+
+#[test]
+fn test_settings_remote_modal_renders_progress_status_latency_error_and_logs() {
+    let mut cfg = Config::default();
+    cfg.remote.password.clear();
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
+    let _ = view.open_settings();
+    if let ActiveModal::Settings { category, .. } = &mut view.active_modal {
+        *category = SettingsCategory::Remote;
+    }
+
+    // 1. Disabled + empty password: no progress bar, 3 cards present, Remote Access toggle ENABLED.
+    let scene_disabled = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .unwrap();
+    let modal_disabled = scene_disabled.chrome.modal.as_ref().unwrap();
+    assert!(modal_disabled.scroll_progress_bars.is_empty());
+    assert!(
+        modal_disabled
+            .scroll_cards
+            .iter()
+            .any(|c| c.title.as_deref() == Some("Cloudflare & Local Remote"))
+    );
+    assert!(
+        modal_disabled
+            .scroll_cards
+            .iter()
+            .any(|c| c.title.as_deref() == Some("Remote Settings"))
+    );
+    assert!(
+        modal_disabled
+            .scroll_cards
+            .iter()
+            .any(|c| c.title.as_deref() == Some("Tunnel Log"))
+    );
+    let toggle = modal_disabled
+        .scroll_buttons
+        .iter()
+        .find(|b| b.target == ModalAction::ToggleRemoteEnabled)
+        .expect("Remote Access toggle button");
+    assert!(toggle.enabled, "Remote Access toggle must be unlocked when password empty");
+    assert!(
+        modal_disabled
+            .scroll_buttons
+            .iter()
+            .any(|b| b.target == ModalAction::RegenerateRemotePassword && b.enabled)
+    );
+
+    // 2. Connecting (ConnectingQuic, 65%): progress == 0.65, danger == false, emits track+fill quads.
+    view.local_config.remote.enabled = true;
+    view.local_config.remote.password = "valid-remote-password-123".to_string();
+    view.remote_listening = Some("127.0.0.1:7681".to_string());
+    view.remote_tunnel = RemoteTunnelState::Connecting {
+        stage: TunnelStage::ConnectingQuic,
+        progress_pct: 65,
+        detail: "Dialing Cloudflare edge...".to_string(),
+    };
+    let scene_conn = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .unwrap();
+    let modal_conn = scene_conn.chrome.modal.as_ref().unwrap();
+    assert_eq!(modal_conn.scroll_progress_bars.len(), 1);
+    let bar = &modal_conn.scroll_progress_bars[0];
+    assert!((bar.progress - 0.65).abs() < 0.001);
+    assert!(!bar.danger);
+    assert!(bar.active);
+    assert!(
+        modal_conn
+            .scroll_labels
+            .iter()
+            .any(|l| l.text.contains("Connecting QUIC") && l.text.contains("65%"))
+    );
+    // Scissored scroll layer must emit both track and fill quads for the progress bar.
+    let scroll_layer = scene_conn
+        .overlay_layers
+        .iter()
+        .find(|l| l.clip_rect == modal_conn.scroll_viewport)
+        .expect("scissored scroll overlay layer");
+    let matching_bar_quads = scroll_layer
+        .quads
+        .iter()
+        .filter(|q| (q.y - bar.rect.y).abs() < 0.01 && (q.h - bar.rect.h).abs() < 0.01)
+        .count();
+    assert_eq!(matching_bar_quads, 2, "expected track + fill quad for progress bar");
+
+    // 3. Connected (SJC, 38 ms): progress == 1.0, status has Connected (SJC) + 38 ms, Copy URL/Token enabled.
+    view.remote_tunnel = RemoteTunnelState::Connected {
+        public_url: "https://bright-otter.trycloudflare.com".to_string(),
+        edge_colo: Some("SJC".to_string()),
+        rtt_ms: Some(38),
+    };
+    let scene_ready = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .unwrap();
+    let modal_ready = scene_ready.chrome.modal.as_ref().unwrap();
+    assert_eq!(modal_ready.scroll_progress_bars.len(), 1);
+    assert!((modal_ready.scroll_progress_bars[0].progress - 1.0).abs() < 0.001);
+    assert!(!modal_ready.scroll_progress_bars[0].danger);
+    assert!(
+        modal_ready
+            .scroll_labels
+            .iter()
+            .any(|l| l.text.contains("Connected (SJC)") && l.text.contains("38 ms"))
+    );
+    assert!(
+        modal_ready
+            .scroll_labels
+            .iter()
+            .any(|l| l.text.contains("https://bright-otter.trycloudflare.com"))
+    );
+    assert!(
+        modal_ready
+            .scroll_buttons
+            .iter()
+            .any(|b| b.target == ModalAction::CopyPublicUrl && b.enabled)
+    );
+    assert!(
+        modal_ready
+            .scroll_buttons
+            .iter()
+            .any(|b| b.target == ModalAction::CopyRemoteToken && b.enabled)
+    );
+    assert!(
+        !modal_ready
+            .scroll_buttons
+            .iter()
+            .any(|b| b.target == ModalAction::RetryRemoteTunnel)
+    );
+
+    // 4. Reconnecting: danger label contains last_error, Retry button present.
+    view.remote_tunnel = RemoteTunnelState::Reconnecting {
+        public_url: Some("https://bright-otter.trycloudflare.com".to_string()),
+        stage: TunnelStage::Backoff,
+        progress_pct: 40,
+        attempt: 2,
+        last_error: "QUIC handshake timed out".to_string(),
+    };
+    let scene_reconn = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .unwrap();
+    let modal_reconn = scene_reconn.chrome.modal.as_ref().unwrap();
+    assert!(
+        modal_reconn
+            .scroll_labels
+            .iter()
+            .any(|l| l.danger && l.text.contains("QUIC handshake timed out"))
+    );
+    assert!(
+        modal_reconn
+            .scroll_buttons
+            .iter()
+            .any(|b| b.target == ModalAction::RetryRemoteTunnel && b.enabled)
+    );
+
+    // 5. Error with retry_in_secs + populated 15 tunnel log entries (shows latest 12 + Copy Log).
+    view.remote_tunnel = RemoteTunnelState::Error {
+        message: "Unable to reach Cloudflare (UDP 7844 blocked)".to_string(),
+        retry_in_secs: Some(60),
+    };
+    view.remote_tunnel_logs = (0..15)
+        .map(|i| TunnelLogEntry {
+            timestamp_secs: 36_600 + i,
+            level: match i % 3 {
+                0 => TunnelLogLevel::Info,
+                1 => TunnelLogLevel::Warn,
+                _ => TunnelLogLevel::Error,
+            },
+            message: format!("tunnel event #{i}"),
+        })
+        .collect();
+    let scene_err = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .unwrap();
+    let modal_err = scene_err.chrome.modal.as_ref().unwrap();
+    assert_eq!(modal_err.scroll_progress_bars.len(), 1);
+    assert!(modal_err.scroll_progress_bars[0].danger);
+    assert!(
+        modal_err
+            .scroll_labels
+            .iter()
+            .any(|l| l.danger && l.text.contains("UDP 7844 blocked"))
+    );
+    assert!(
+        modal_err
+            .scroll_labels
+            .iter()
+            .any(|l| l.danger && l.text.contains("Next auto-retry in 60s"))
+    );
+    assert!(
+        modal_err
+            .scroll_buttons
+            .iter()
+            .any(|b| b.target == ModalAction::RetryRemoteTunnel && b.enabled)
+    );
+    assert!(
+        modal_err
+            .scroll_buttons
+            .iter()
+            .any(|b| b.target == ModalAction::CopyTunnelLog && b.enabled)
+    );
+    // Latest 12 of 15 entries rendered (events #3..=#14, NOT #0..=#2)
+    assert!(
+        modal_err
+            .scroll_labels
+            .iter()
+            .any(|l| l.text.contains("10:10:14 [ERR] tunnel event #14"))
+    );
+    assert!(
+        modal_err
+            .scroll_labels
+            .iter()
+            .any(|l| l.text.contains("10:10:03 [INFO] tunnel event #3"))
+    );
+    assert!(
+        !modal_err
+            .scroll_labels
+            .iter()
+            .any(|l| l.text.contains("tunnel event #0"))
+    );
+    assert!(modal_err.modal_rect.right() <= 1024.0 && modal_err.modal_rect.bottom() <= 720.0);
+    assert!(modal_err.max_scroll() > 0.0);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_modal_actions_copy_url_copy_token_regenerate_retry_copy_log() {
+    use dorat_core::local_ipc_endpoint;
+    use dorat_core::protocol::{read_ipc_frame, write_ipc_frame};
+    use dorat_core::security::format_remote_url_with_token;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "dorat-cf-modal-actions-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let config_path = tmp_dir.join("config.toml");
+    let custom_pw = "my+pass&100%#ok";
+    std::fs::write(
+        &config_path,
+        format!("[remote]\nenabled = true\npassword = \"{custom_pw}\"\n"),
+    )
+    .unwrap();
+
+    let sock_path = local_ipc_endpoint(&tmp_dir);
+    std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
+    let saw_retry = Arc::new(AtomicUsize::new(0));
+    let saw_retry_srv = Arc::clone(&saw_retry);
+
+    let srv_logs = vec![
+        TunnelLogEntry {
+            timestamp_secs: 3_661,
+            level: TunnelLogLevel::Info,
+            message: "Assigned https://demo.trycloudflare.com".to_string(),
+        },
+        TunnelLogEntry {
+            timestamp_secs: 3_662,
+            level: TunnelLogLevel::Warn,
+            message: "Retrying alternate edge".to_string(),
+        },
+        TunnelLogEntry {
+            timestamp_secs: 3_663,
+            level: TunnelLogLevel::Error,
+            message: "Transient timeout".to_string(),
+        },
+    ];
+
+    let server_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = server_rt
+        .block_on(async { tokio::net::UnixListener::bind(&sock_path).expect("bind uds") });
+
+    let server = std::thread::spawn(move || {
+        server_rt.block_on(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            // Read Hello
+            let _ = read_ipc_frame(&mut stream).await;
+            let welcome = WireFrame::server_control(&ServerControl::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                vt_build_id: vt_build_id().to_string(),
+                server_version: "0.1.0".to_string(),
+                server_pid: 99,
+                server_instance_id: "srv-cf-test".to_string(),
+                resize_pull_scrollback: true,
+                scrollback_max_bytes: 1024 * 1024,
+                continuation_max_bytes: 65536,
+                is_local: true,
+                conpty_fallback: false,
+                client_id: 1,
+                search_url_template: None,
+            })
+            .unwrap();
+            write_ipc_frame(&mut stream, &welcome).await.unwrap();
+
+            let tunnel_status = WireFrame::server_control(&ServerControl::RemoteTunnelStatus {
+                state: RemoteTunnelState::Connected {
+                    public_url: "https://demo.trycloudflare.com".to_string(),
+                    edge_colo: Some("SJC".to_string()),
+                    rtt_ms: Some(38),
+                },
+                logs: srv_logs,
+            })
+            .unwrap();
+            write_ipc_frame(&mut stream, &tunnel_status).await.unwrap();
+
+            while let Ok(Some(frame)) = read_ipc_frame(&mut stream).await {
+                if let Ok(Some(ClientControl::RetryRemoteTunnel)) = frame.parse_client_control() {
+                    saw_retry_srv.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
+            }
+        });
+    });
+
+    let mut initial_cfg = Config::default();
+    initial_cfg.remote.enabled = true;
+    initial_cfg.remote.password = custom_pw.to_string();
+
+    let runtime = ClientRuntime::spawn(
+        Endpoint::Local {
+            state_dir: tmp_dir.clone(),
+        },
+        ClientKind::LocalDesktop,
+        config_path.clone(),
+        initial_cfg,
+        Arc::new(|| {}),
+    )
+    .expect("spawn runtime");
+
+    // Open Settings -> Remote and wait until RemoteTunnelStatus arrives from mock server.
+    runtime.handle_hit_target(HitTarget::SettingsButton, (1024.0, 684.0), (8.0, 16.0));
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let mut connected_in_ui = false;
+    for _ in 0..100 {
+        let scene = runtime
+            .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+            .expect("scene")
+            .scene;
+        if let Some(m) = scene.chrome.modal.as_ref()
+            && m.scroll_labels
+                .iter()
+                .any(|l| l.text.contains("https://demo.trycloudflare.com"))
+        {
+            connected_in_ui = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(connected_in_ui, "RemoteTunnelStatus did not propagate to UI");
+    let _ = runtime.poll_actions();
+
+    // 1. CopyPublicUrl: percent-encodes custom password with + & % #
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::CopyPublicUrl),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let expected_url = format_remote_url_with_token("https://demo.trycloudflare.com", custom_pw);
+    let actions = runtime.poll_actions();
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, ClientAction::CopyClipboard(s) if s == &expected_url)),
+        "expected CopyPublicUrl to copy percent-encoded URL {expected_url}, got {actions:?}"
+    );
+
+    // 2. Unsaved password draft: CopyPublicUrl still copies active saved password and warns!
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::FocusSettingsField(SettingsFieldId::RemotePassword)),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    assert!(runtime.handle_text_commit("-unsaved"));
+    let _ = runtime.poll_actions();
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::CopyPublicUrl),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let actions_draft = runtime.poll_actions();
+    assert!(
+        actions_draft
+            .iter()
+            .any(|a| matches!(a, ClientAction::CopyClipboard(s) if s == &expected_url)),
+        "CopyPublicUrl must copy active saved password even when unsaved draft exists"
+    );
+    let scene_warn = runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap()
+        .scene;
+    let warn_modal = scene_warn.chrome.modal.as_ref().unwrap();
+    assert!(
+        warn_modal
+            .static_labels
+            .iter()
+            .any(|l| l.text.contains("unsaved") && l.text.contains("active saved")),
+        "expected unsaved-draft warning in settings footer, got {:?}",
+        warn_modal.static_labels
+    );
+
+    // 3. CopyRemoteToken: copies active saved password
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::CopyRemoteToken),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let actions_tok = runtime.poll_actions();
+    assert!(
+        actions_tok
+            .iter()
+            .any(|a| matches!(a, ClientAction::CopyClipboard(s) if s == custom_pw))
+    );
+
+    // 4. CopyTunnelLog: formats all stored tunnel logs
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::CopyTunnelLog),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let actions_log = runtime.poll_actions();
+    let copied_log = actions_log
+        .iter()
+        .find_map(|a| match a {
+            ClientAction::CopyClipboard(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("CopyTunnelLog must emit CopyClipboard");
+    assert!(copied_log.contains("01:01:01 [INFO] Assigned https://demo.trycloudflare.com"));
+    assert!(copied_log.contains("01:01:02 [WARN] Retrying alternate edge"));
+    assert!(copied_log.contains("01:01:03 [ERR] Transient timeout"));
+
+    // 5. RegenerateRemotePassword: writes 32-char password to config.toml and updates fields.remote_password
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::RegenerateRemotePassword),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let regen_actions = runtime.poll_actions();
+    let regen_pw = runtime.current_config().remote.password;
+    assert_eq!(regen_pw.len(), REMOTE_PASSWORD_GENERATED_LEN);
+    assert_ne!(regen_pw, custom_pw);
+    assert!(validate_password_strength(&regen_pw).is_ok());
+    assert!(regen_actions.iter().any(|a| matches!(
+        a,
+        ClientAction::ConfigChanged(c) if c.remote.password == regen_pw
+    )));
+    let disk_toml = std::fs::read_to_string(&config_path).unwrap();
+    assert!(disk_toml.contains(&regen_pw));
+    let scene_regen = runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap()
+        .scene;
+    let pw_field = scene_regen
+        .chrome
+        .modal
+        .as_ref()
+        .unwrap()
+        .scroll_fields
+        .iter()
+        .find(|f| f.target == ModalAction::FocusSettingsField(SettingsFieldId::RemotePassword))
+        .expect("RemotePassword field");
+    assert_eq!(pw_field.field.text, regen_pw);
+
+    // 6. RetryRemoteTunnel: emits ClientControl::RetryRemoteTunnel over IPC
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::RetryRemoteTunnel),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    for _ in 0..100 {
+        if saw_retry.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        saw_retry.load(Ordering::SeqCst),
+        1,
+        "RetryRemoteTunnel must send ClientControl::RetryRemoteTunnel"
+    );
+
+    runtime.close();
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_toggle_remote_enabled_auto_generates_password_and_rejects_short_draft() {
+    let base_id = format!(
+        "dorat-cf-toggle-autogen-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let tmp_dir = std::env::temp_dir().join(format!("{base_id}-modal"));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let config_path = tmp_dir.join("config.toml");
+    std::fs::write(&config_path, "[remote]\nenabled = false\npassword = \"\"\n").unwrap();
+
+    let runtime = ClientRuntime::spawn(
+        Endpoint::Local {
+            state_dir: tmp_dir.clone(),
+        },
+        ClientKind::LocalDesktop,
+        config_path.clone(),
+        Config::default(),
+        Arc::new(|| {}),
+    )
+    .expect("spawn runtime");
+
+    // 1. Open Settings -> Remote with empty password; type short non-empty draft -> MUST reject!
+    runtime.handle_hit_target(HitTarget::SettingsButton, (1024.0, 684.0), (8.0, 16.0));
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::FocusSettingsField(SettingsFieldId::RemotePassword)),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    assert!(runtime.handle_text_commit("too-short"));
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::ToggleRemoteEnabled),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    assert!(
+        !runtime.current_config().remote.enabled,
+        "explicit non-empty <12-char password draft must be rejected"
+    );
+
+    // 2. Reopen Settings -> Remote (empty password) and click ToggleRemoteEnabled -> auto-generates 32-char password!
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::Close),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    runtime.handle_hit_target(HitTarget::SettingsButton, (1024.0, 684.0), (8.0, 16.0));
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::ToggleRemoteEnabled),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let cfg_modal = runtime.current_config();
+    assert!(cfg_modal.remote.enabled);
+    assert_eq!(cfg_modal.remote.password.len(), REMOTE_PASSWORD_GENERATED_LEN);
+    assert!(validate_password_strength(&cfg_modal.remote.password).is_ok());
+    let disk_toml = std::fs::read_to_string(&config_path).unwrap();
+    assert!(disk_toml.contains(&cfg_modal.remote.password));
+    assert!(disk_toml.contains("enabled = true"));
+
+    // Turning Remote Access back Off succeeds immediately.
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::ToggleRemoteEnabled),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    assert!(!runtime.current_config().remote.enabled);
+    runtime.close();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 3. PopoverAction::ToggleRemoteServer with empty password also auto-generates 32-char password + enables!
+    let tmp_dir_pop = std::env::temp_dir().join(format!("{base_id}-popover"));
+    std::fs::create_dir_all(&tmp_dir_pop).unwrap();
+    let config_path_pop = tmp_dir_pop.join("config.toml");
+    std::fs::write(&config_path_pop, "[remote]\nenabled = false\npassword = \"\"\n").unwrap();
+    let runtime_pop = ClientRuntime::spawn(
+        Endpoint::Local {
+            state_dir: tmp_dir_pop.clone(),
+        },
+        ClientKind::LocalDesktop,
+        config_path_pop.clone(),
+        Config::default(),
+        Arc::new(|| {}),
+    )
+    .expect("spawn popover runtime");
+    runtime_pop.handle_hit_target(
+        HitTarget::PopoverItem(PopoverAction::ToggleRemoteServer),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let cfg_pop = runtime_pop.current_config();
+    assert!(cfg_pop.remote.enabled);
+    assert_eq!(cfg_pop.remote.password.len(), REMOTE_PASSWORD_GENERATED_LEN);
+    assert!(validate_password_strength(&cfg_pop.remote.password).is_ok());
+    let disk_pop = std::fs::read_to_string(&config_path_pop).unwrap();
+    assert!(disk_pop.contains(&cfg_pop.remote.password));
+    assert!(disk_pop.contains("enabled = true"));
+    runtime_pop.close();
+    let _ = std::fs::remove_dir_all(&tmp_dir_pop);
+}
+
+#[test]
+fn test_redacted_debug_and_remote_origin_header() {
+    let secret = "super-secret-token-value-1234";
+    let mut pw_field = TextFieldState::new(secret).with_password(true);
+    pw_field.set_preedit("ime-secret-pw");
+    let dbg_masked = format!("{pw_field:?}");
+    assert!(dbg_masked.contains("[REDACTED]"));
+    assert!(!dbg_masked.contains(secret));
+    assert!(!dbg_masked.contains("ime-secret-pw"));
+
+    // Even when revealed in UI, Debug must still redact password fields.
+    pw_field.toggle_reveal();
+    let dbg_revealed = format!("{pw_field:?}");
+    assert!(dbg_revealed.contains("[REDACTED]"));
+    assert!(!dbg_revealed.contains(secret));
+
+    // Plain (non-password) fields remain inspectable in Debug.
+    let plain_field = TextFieldState::new("127.0.0.1");
+    assert!(format!("{plain_field:?}").contains("127.0.0.1"));
+
+    // ClientAction::CopyClipboard must redact payload in Debug.
+    let copy_act = ClientAction::CopyClipboard(format!(
+        "https://demo.trycloudflare.com/#token={secret}"
+    ));
+    let copy_dbg = format!("{copy_act:?}");
+    assert_eq!(copy_dbg, "CopyClipboard(\"[REDACTED]\")");
+    assert!(!copy_dbg.contains(secret));
+
+    // remote_ws_origin_header attaches Origin for TLS URLs only.
+    let tls_url = normalize_remote_host("https://foo.trycloudflare.com/", false).unwrap();
+    assert_eq!(
+        dorat_client::transport::remote_ws_origin_header(&tls_url).as_deref(),
+        Some("https://foo.trycloudflare.com")
+    );
+    let plain_url = normalize_remote_host("http://127.0.0.1:7681", false).unwrap();
+    assert_eq!(dorat_client::transport::remote_ws_origin_header(&plain_url), None);
 }

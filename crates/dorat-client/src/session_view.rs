@@ -19,8 +19,8 @@ use dorat_core::grid::{
 use dorat_core::icons::{normalize_workspace_icon_id, workspace_icon_index};
 use dorat_core::keybindings::KeyMods;
 use dorat_core::protocol::{
-    ClientControl, ClientKind, PROTOCOL_VERSION, ProtocolError, ResizeReason, ServerControl,
-    SnapshotPhase, TabGridSize, WireFrame,
+    ClientControl, ClientKind, PROTOCOL_VERSION, ProtocolError, RemoteTunnelState, ResizeReason,
+    ServerControl, SnapshotPhase, TabGridSize, TunnelLogEntry, WireFrame,
 };
 use dorat_core::security::MIN_REMOTE_PASSWORD_LEN;
 use dorat_core::theme::{
@@ -229,6 +229,8 @@ pub struct WindowSessionView {
     pub version_skew_notice: bool,
     pub conpty_fallback: bool,
     pub remote_listening: Option<String>,
+    pub remote_tunnel: RemoteTunnelState,
+    pub remote_tunnel_logs: Vec<TunnelLogEntry>,
     pub connected_clients: usize,
 
     pub client_kind: ClientKind,
@@ -316,6 +318,8 @@ impl WindowSessionView {
             version_skew_notice: false,
             conpty_fallback: false,
             remote_listening: None,
+            remote_tunnel: RemoteTunnelState::Disabled,
+            remote_tunnel_logs: Vec::new(),
             connected_clients: 0,
             client_kind,
             connected: false,
@@ -1265,19 +1269,44 @@ impl WindowSessionView {
                 remote_enabled,
                 remote_listen_addr,
                 conpty_fallback,
+                remote_tunnel,
+                remote_tunnel_logs,
                 ..
             } => {
-                self.connected_clients = local_clients + remote_clients;
-                self.remote_listening = if remote_enabled {
+                let new_connected_clients = local_clients + remote_clients;
+                let new_remote_listening = if remote_enabled {
                     remote_listen_addr
                 } else {
                     None
                 };
-                self.conpty_fallback = conpty_fallback;
-                self.mark_dirty();
-                effects.actions.push(ClientAction::Redraw);
+                let changed = self.connected_clients != new_connected_clients
+                    || self.remote_listening != new_remote_listening
+                    || self.conpty_fallback != conpty_fallback
+                    || self.remote_tunnel != remote_tunnel
+                    || self.remote_tunnel_logs != remote_tunnel_logs;
+                if changed {
+                    self.connected_clients = new_connected_clients;
+                    self.remote_listening = new_remote_listening;
+                    self.conpty_fallback = conpty_fallback;
+                    self.remote_tunnel = remote_tunnel;
+                    self.remote_tunnel_logs = remote_tunnel_logs;
+                    if self.is_remote_status_visible() {
+                        self.mark_dirty();
+                        effects.actions.push(ClientAction::Redraw);
+                    }
+                }
             }
-            ServerControl::RemoteTunnelStatus { .. } => {}
+            ServerControl::RemoteTunnelStatus { state, logs } => {
+                let changed = self.remote_tunnel != state || self.remote_tunnel_logs != logs;
+                if changed {
+                    self.remote_tunnel = state;
+                    self.remote_tunnel_logs = logs;
+                    if self.is_remote_status_visible() {
+                        self.mark_dirty();
+                        effects.actions.push(ClientAction::Redraw);
+                    }
+                }
+            }
             ServerControl::Error { code, message } => {
                 if code == "workspace_not_empty" {
                     self.active_popover = PopoverKind::None;
@@ -2492,6 +2521,30 @@ impl WindowSessionView {
         self.active_modal.is_recording_shortcut()
     }
 
+    fn is_remote_status_visible(&self) -> bool {
+        matches!(
+            self.active_modal,
+            ActiveModal::Settings {
+                category: SettingsCategory::Remote,
+                ..
+            }
+        ) || self.active_popover == PopoverKind::Settings
+    }
+
+    /// Returns `true` ONLY when a local client currently has `Settings -> Remote` open
+    /// and the Cloudflare Quick Tunnel is `Connected`, enabling demand-only 3s RTT polling.
+    pub fn needs_remote_rtt_poll(&self) -> bool {
+        !self.is_remote
+            && matches!(
+                self.active_modal,
+                ActiveModal::Settings {
+                    category: SettingsCategory::Remote,
+                    ..
+                }
+            )
+            && matches!(self.remote_tunnel, RemoteTunnelState::Connected { .. })
+    }
+
     /// Unifies modal transitions so overriding or dismissing an open `ThemeBrowser` or
     /// `FontBrowser` always rolls back live preview state before activating `next`.
     pub fn replace_active_modal(&mut self, next: ActiveModal, eff: &mut ViewEffects) {
@@ -2724,6 +2777,8 @@ impl WindowSessionView {
                 is_remote: self.is_remote,
                 remote_host_label: self.remote_host_label.as_deref(),
                 remote_listening: self.remote_listening.as_deref(),
+                remote_tunnel: &self.remote_tunnel,
+                remote_tunnel_logs: &self.remote_tunnel_logs,
                 connected_clients: self.connected_clients,
                 history_dir_display: &self.history_dir_display,
                 config: &self.local_config,
@@ -2845,6 +2900,8 @@ impl WindowSessionView {
             is_remote: self.is_remote,
             remote_host_label: self.remote_host_label.clone(),
             remote_listening: self.remote_listening.clone(),
+            remote_tunnel: self.remote_tunnel.clone(),
+            remote_tunnel_logs: self.remote_tunnel_logs.clone(),
             remote_enabled: self.local_config.remote.enabled,
             remote_password_configured,
             connected_clients: self.connected_clients,
