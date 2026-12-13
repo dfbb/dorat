@@ -295,6 +295,7 @@ pub struct WindowSessionView {
     allow_edit_url_on_fail: bool,
     remote_login_return_on_fail: Option<RemoteLoginReturn>,
     last_remote_stop: Option<(String, RemoteStopReason)>,
+    last_remote_connect_failed: Option<(String, String, String, bool, bool, Option<RemoteLoginReturn>)>,
     last_remote_login_draft: Option<(String, bool)>,
     pending_remember_choice: Option<(Option<String>, bool)>,
     last_view_px: (f32, f32),
@@ -405,6 +406,7 @@ impl WindowSessionView {
             allow_edit_url_on_fail: false,
             remote_login_return_on_fail: None,
             last_remote_stop: None,
+            last_remote_connect_failed: None,
             last_remote_login_draft: None,
             pending_remember_choice: None,
             last_view_px: (1024.0, 720.0),
@@ -1287,6 +1289,7 @@ impl WindowSessionView {
                     self.allow_edit_url_on_fail = false;
                     self.remote_login_return_on_fail = None;
                     self.last_remote_stop = None;
+                    self.last_remote_connect_failed = None;
                     self.clear_remote_login_draft();
                     if matches!(self.active_modal, ActiveModal::RemoteConnecting { .. }) {
                         self.replace_active_modal(ActiveModal::None, effects);
@@ -2935,6 +2938,15 @@ impl WindowSessionView {
     }
 
     pub fn open_settings(&mut self) -> ViewEffects {
+        if matches!(
+            self.active_modal,
+            ActiveModal::RemoteConnecting { .. }
+                | ActiveModal::RemoteConnectFailed { .. }
+                | ActiveModal::RemoteServerStopped { .. }
+                | ActiveModal::RemoteLogin { .. }
+        ) {
+            return ViewEffects::default();
+        }
         self.open_settings_category(SettingsCategory::Appearance)
     }
 
@@ -3301,7 +3313,7 @@ impl WindowSessionView {
         if self.switching_to_local {
             return;
         }
-        self.apply_remote_connect_failed(summary, detail, retryable);
+        self.apply_remote_connect_failed(None, summary, detail, retryable);
     }
 
     /// Displays an explicit connection/startup failure (e.g., when local server startup fails
@@ -3312,22 +3324,36 @@ impl WindowSessionView {
         detail: String,
         retryable: bool,
     ) {
-        self.switching_to_local = false;
-        self.apply_remote_connect_failed(summary, detail, retryable);
+        let was_switching_to_local = std::mem::replace(&mut self.switching_to_local, false);
+        let host_override = was_switching_to_local
+            .then(|| t(self.resolved_language(), StrKey::CommonLocalServer).to_string());
+        self.apply_remote_connect_failed(host_override, summary, detail, retryable);
     }
 
     fn apply_remote_connect_failed(
         &mut self,
+        host_override: Option<String>,
         summary: String,
         detail: String,
         retryable: bool,
     ) {
         self.clear_pending_remember_choice();
         let lang = self.resolved_language();
-        let host_display = self
-            .remote_host_label
-            .clone()
-            .unwrap_or_else(|| t(lang, StrKey::CommonRemoteServer).to_string());
+        let host_display = host_override.unwrap_or_else(|| {
+            self.remote_host_label
+                .clone()
+                .unwrap_or_else(|| t(lang, StrKey::CommonRemoteServer).to_string())
+        });
+        let can_edit_url = self.allow_edit_url_on_fail;
+        let return_to = self.remote_login_return_on_fail;
+        self.last_remote_connect_failed = Some((
+            host_display.clone(),
+            summary.clone(),
+            detail.clone(),
+            retryable,
+            can_edit_url,
+            return_to,
+        ));
         let mut eff = ViewEffects::default();
         self.replace_active_modal(
             ActiveModal::RemoteConnectFailed {
@@ -3335,11 +3361,42 @@ impl WindowSessionView {
                 summary,
                 detail,
                 retryable,
-                can_edit_url: self.allow_edit_url_on_fail,
-                return_to: self.remote_login_return_on_fail,
+                can_edit_url,
+                return_to,
             },
             &mut eff,
         );
+    }
+
+    /// Restores [`ActiveModal::RemoteConnectFailed`] when cancelling `RemoteLogin` entered via `[Edit URL]`.
+    pub fn restore_remote_connect_failed(&mut self) -> ViewEffects {
+        let mut eff = ViewEffects::default();
+        let lang = self.resolved_language();
+        let (host_display, summary, detail, retryable, can_edit_url, return_to) =
+            self.last_remote_connect_failed.clone().unwrap_or_else(|| {
+                (
+                    self.remote_host_label
+                        .clone()
+                        .unwrap_or_else(|| t(lang, StrKey::CommonRemoteServer).to_string()),
+                    t(lang, StrKey::RemoteConnectFailedTitle).to_string(),
+                    String::new(),
+                    true,
+                    self.allow_edit_url_on_fail,
+                    self.remote_login_return_on_fail,
+                )
+            });
+        self.replace_active_modal(
+            ActiveModal::RemoteConnectFailed {
+                host_display,
+                summary,
+                detail,
+                retryable,
+                can_edit_url,
+                return_to,
+            },
+            &mut eff,
+        );
+        eff
     }
 
     /// Begins switching from remote mode (or a failed remote login) to the local server.
@@ -3350,6 +3407,7 @@ impl WindowSessionView {
         self.allow_edit_url_on_fail = false;
         self.remote_login_return_on_fail = None;
         self.last_remote_stop = None;
+        self.last_remote_connect_failed = None;
         self.clear_pending_remember_choice();
         self.clear_remote_login_draft();
         self.active_popover = PopoverKind::None;
@@ -3381,6 +3439,7 @@ impl WindowSessionView {
         self.allow_edit_url_on_fail = false;
         self.remote_login_return_on_fail = None;
         self.last_remote_stop = None;
+        self.last_remote_connect_failed = None;
         self.clear_pending_remember_choice();
         self.clear_remote_login_draft();
         self.clear_session_transport_state();

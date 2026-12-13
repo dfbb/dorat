@@ -1711,7 +1711,34 @@ fn emit_modal_button(
         radius: 5.0,
     });
 
-    let mut text_x = btn.rect.x + 8.0;
+    let left_aligned = matches!(
+        btn.target,
+        crate::modals::ModalAction::SelectSettingsCategory(_)
+            | crate::modals::ModalAction::ThemeBrowserSelectPreview(_)
+            | crate::modals::ModalAction::FontBrowserSelectPreview(_)
+            | crate::modals::ModalAction::StartRecordKeybinding(_)
+    );
+    let label_scale = 0.86_f32;
+    let label_w: f32 = btn
+        .label
+        .chars()
+        .map(|ch| {
+            let span = if is_wide_ui_char(ch) { 2.0 } else { 1.0 };
+            7.5 * label_scale * span
+        })
+        .sum();
+    let icon_sz = if btn.ui_icon.is_some() && !btn.label.is_empty() {
+        16.0_f32.min(btn.rect.w).min(btn.rect.h)
+    } else {
+        0.0
+    };
+    let icon_gap = if icon_sz > 0.0 { 6.0 } else { 0.0 };
+    let content_w = icon_sz + icon_gap + label_w;
+    let mut text_x = if left_aligned {
+        btn.rect.x + 8.0
+    } else {
+        btn.rect.x + ((btn.rect.w - content_w) * 0.5).max(8.0)
+    };
     if let Some(ui_icon) = btn.ui_icon {
         let alpha = if btn.enabled { 1.0 } else { 0.5 };
         if btn.label.is_empty() {
@@ -1727,17 +1754,16 @@ fn emit_modal_button(
             });
             return;
         }
-        let sz = 16.0_f32.min(btn.rect.w).min(btn.rect.h);
         icons.push(IconInstance {
             x: text_x,
-            y: btn.rect.y + (btn.rect.h - sz) * 0.5,
-            w: sz,
-            h: sz,
+            y: btn.rect.y + (btn.rect.h - icon_sz) * 0.5,
+            w: icon_sz,
+            h: icon_sz,
             icon_index: ui_icon.index(),
             alpha,
             atlas: IconAtlasKind::Ui,
         });
-        text_x += sz + 6.0;
+        text_x += icon_sz + icon_gap;
     }
 
     let fg = if !btn.enabled {

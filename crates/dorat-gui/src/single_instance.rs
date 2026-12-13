@@ -524,6 +524,7 @@ mod windows_impl {
         PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
         PIPE_WAIT, WaitNamedPipeW,
     };
+    use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
     use windows::Win32::System::Threading::{
         CreateEventW, GetCurrentProcess, INFINITE, OpenProcess, OpenProcessToken,
         PROCESS_QUERY_LIMITED_INFORMATION, ResetEvent, SetEvent, WaitForMultipleObjects,
@@ -712,6 +713,8 @@ mod windows_impl {
                     ),
                 )
             })?;
+            // Grant the verified existing GUI process permission to bring its window to foreground.
+            let _ = AllowSetForegroundWindow(server_pid);
         }
         Ok(())
     }

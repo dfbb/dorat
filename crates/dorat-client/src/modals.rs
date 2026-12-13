@@ -476,6 +476,7 @@ pub enum RemoteStopReason {
 pub enum RemoteLoginReturn {
     SettingsRemote,
     RemoteServerStopped,
+    ConnectFailed,
 }
 
 /// Active self-drawn foreground modal replacing all OS dialogs (`NSAlert`, Win32 prompts).

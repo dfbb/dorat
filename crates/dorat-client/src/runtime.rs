@@ -1162,14 +1162,10 @@ impl ClientRuntime {
                 let _ = self.cmd_tx.send(TransportCommand::RetryRemote);
             }
             ModalAction::EditRemoteLoginUrl => {
-                let return_to = match &view.active_modal {
-                    ActiveModal::RemoteConnectFailed {
-                        return_to: Some(ret),
-                        ..
-                    } => *ret,
-                    _ => RemoteLoginReturn::SettingsRemote,
-                };
-                actions.extend(view.open_remote_login(return_to, true).actions);
+                actions.extend(
+                    view.open_remote_login(RemoteLoginReturn::ConnectFailed, true)
+                        .actions,
+                );
             }
             ModalAction::OpenRemoteLoginFromStopped => {
                 actions.extend(
@@ -1206,6 +1202,9 @@ impl ClientRuntime {
                     }
                     Some(RemoteLoginReturn::RemoteServerStopped) => {
                         actions.extend(view.restore_remote_server_stopped().actions);
+                    }
+                    Some(RemoteLoginReturn::ConnectFailed) => {
+                        actions.extend(view.restore_remote_connect_failed().actions);
                     }
                     None => {}
                 }

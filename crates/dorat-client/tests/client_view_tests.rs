@@ -4906,3 +4906,85 @@ fn test_remote_server_stopped_host_disabled_and_ws_1008_revocation_recovery() {
     let _ = srv_thread.join();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_carbon_review_edit_url_cancel_open_settings_guard_and_local_host_label() {
+    use dorat_client::modals::ActiveModal;
+
+    // 1. Carbon Important #1: RemoteConnectFailed -> [Edit URL] -> [Cancel] must restore
+    //    RemoteConnectFailed (never drop into Settings or blank parked remote window).
+    let mut view = WindowSessionView::new(
+        ClientKind::RemoteDesktop,
+        english_config(),
+        true,
+        Some("https://bad-host.example.com".to_string()),
+    );
+    // Carbon Important #2: open_settings() must NOT overwrite RemoteConnecting.
+    assert!(matches!(view.active_modal, ActiveModal::RemoteConnecting { .. }));
+    let _ = view.open_settings();
+    assert!(matches!(view.active_modal, ActiveModal::RemoteConnecting { .. }));
+
+    // Transition into RemoteConnectFailed (as after in-app login failure with can_edit_url = true).
+    let _ = view.set_pending_remote_login(
+        "https://bad-host.example.com/#token=bad".to_string(),
+        true,
+        RemoteLoginReturn::SettingsRemote,
+        "https://bad-host.example.com".to_string(),
+    );
+    view.set_remote_connect_failed(
+        "Authentication failed".to_string(),
+        "Unauthorized".to_string(),
+        false,
+    );
+    assert!(matches!(
+        view.active_modal,
+        ActiveModal::RemoteConnectFailed {
+            can_edit_url: true,
+            ..
+        }
+    ));
+
+    // Carbon Important #2: open_settings() must NOT overwrite RemoteConnectFailed.
+    let _ = view.open_settings();
+    assert!(matches!(view.active_modal, ActiveModal::RemoteConnectFailed { .. }));
+
+    // Open RemoteLogin via Edit URL with RemoteLoginReturn::ConnectFailed.
+    let _ = view.open_remote_login(RemoteLoginReturn::ConnectFailed, true);
+    assert!(matches!(
+        view.active_modal,
+        ActiveModal::RemoteLogin {
+            return_to: RemoteLoginReturn::ConnectFailed,
+            ..
+        }
+    ));
+    // Carbon Important #2: open_settings() must NOT overwrite RemoteLogin.
+    let _ = view.open_settings();
+    assert!(matches!(view.active_modal, ActiveModal::RemoteLogin { .. }));
+
+    // Cancelling RemoteLogin returns directly to RemoteConnectFailed.
+    let _ = view.restore_remote_connect_failed();
+    assert!(matches!(
+        view.active_modal,
+        ActiveModal::RemoteConnectFailed {
+            ref host_display,
+            ref summary,
+            can_edit_url: true,
+            ..
+        } if host_display == "https://bad-host.example.com" && summary == "Authentication failed"
+    ));
+
+    // 2. Carbon Minor #2: [Switch to Local] failure shows Local Server, not stale remote host.
+    let _ = view.begin_switch_to_local();
+    view.set_explicit_connect_failed(
+        "Failed to start local server".to_string(),
+        String::new(),
+        false,
+    );
+    assert!(matches!(
+        view.active_modal,
+        ActiveModal::RemoteConnectFailed {
+            ref host_display,
+            ..
+        } if host_display == t(Language::En, StrKey::CommonLocalServer)
+    ));
+}
