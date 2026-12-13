@@ -136,11 +136,7 @@ minimize_window = \"\"
             ConfigPatch::UrlClickMode(UrlClickMode::Modifier),
             ConfigPatch::RemoteEnabled(true),
             ConfigPatch::RemotePassword("super-secret-passphrase-2026".to_string()),
-            ConfigPatch::RemoteBindAddr("0.0.0.0".to_string()),
             ConfigPatch::RemotePort(31999),
-            ConfigPatch::RemoteTrustedProxy("xff:2".to_string()),
-            ConfigPatch::RemoteTrustedProxyCidrs(vec!["10.0.0.0/8".to_string()]),
-            ConfigPatch::RemoteAllowInsecureHttp(true),
             ConfigPatch::Keybinding(
                 KeyActionId::NewTab,
                 Some(KeyBinding::new(
@@ -183,11 +179,7 @@ minimize_window = \"\"
     assert_eq!(reloaded.content.url_click_mode, UrlClickMode::Modifier);
     assert!(reloaded.remote.enabled);
     assert_eq!(reloaded.remote.password, "super-secret-passphrase-2026");
-    assert_eq!(reloaded.remote.bind_addr, "0.0.0.0");
     assert_eq!(reloaded.remote.port, 31999);
-    assert_eq!(reloaded.remote.trusted_proxy, "xff:2");
-    assert_eq!(reloaded.remote.trusted_proxy_cidrs, vec!["10.0.0.0/8"]);
-    assert!(reloaded.remote.allow_insecure_http);
     // Explicit "" unbound keybindings MUST stay None across reloads and subsequent batch writes!
     assert_eq!(reloaded.keybindings.get(KeyActionId::QuitGui), None);
     assert_eq!(reloaded.keybindings.get(KeyActionId::MinimizeWindow), None);

@@ -169,11 +169,7 @@ async fn test_remote_client_cannot_see_tunnel_status_or_retry() {
     let cfg = RemoteConfig {
         enabled: true,
         password: "strong-isolation-password-1234".to_string(),
-        bind_addr: "127.0.0.1".to_string(),
         port: 0,
-        trusted_proxy: "none".to_string(),
-        trusted_proxy_cidrs: Vec::new(),
-        allow_insecure_http: false,
     };
     mgr.rebind_remote_http(&cfg).await;
     let real_listen_addr = mgr

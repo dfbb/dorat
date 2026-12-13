@@ -445,7 +445,8 @@ fn test_osc7501_precedence_root_only_clear_and_trailing_idle_latch() {
     assert_eq!(store.root_state(), Some(ProgramStatusState::Working));
     assert!(store.get("task/299").is_some());
 
-    // Part B: Root-only precedence, child isolation, subtree clear, and root clear.
+    // Part B: WispTerm multi-record priority (scoped :id=... such as Codex dialogs/turns),
+    // subtree clear, and empty-id clear falling back to screen detection when agent still runs.
     let t0 = Instant::now();
     let codex_fg = Some(fg_proc("codex", None, false));
     let shell_fg = Some(fg_proc("zsh", None, true));
@@ -454,6 +455,7 @@ fn test_osc7501_precedence_root_only_clear_and_trailing_idle_latch() {
     let mut tracker = TabAgentStatusTracker::new();
     with_ctx(t0, false, codex_fg.clone(), idle_screen, |ctx| {
         assert_eq!(tracker.note_pty_output(ctx), TabAgentStatus::Idle);
+        assert!(tracker.suppresses_osc_tab_title());
         // OSC 7501 Working overrides screen Idle.
         assert_eq!(
             tracker.on_program_status(osc_report("", ProgramStatusState::Working), ctx),
@@ -461,15 +463,15 @@ fn test_osc7501_precedence_root_only_clear_and_trailing_idle_latch() {
         );
         assert!(tracker.is_osc_active());
 
-        // Child record with Error must NOT replace root Working.
+        // WispTerm Store.primary(): higher-priority child record (Error > Working) surfaces cleanly.
         assert_eq!(
             tracker.on_program_status(osc_report("sub/1", ProgramStatusState::Error), ctx),
-            TabAgentStatus::Working
+            TabAgentStatus::Error
         );
         tracker.on_program_status(osc_report("sub/1/deep", ProgramStatusState::Blocked), ctx);
         tracker.on_program_status(osc_report("sub2", ProgramStatusState::Idle), ctx);
 
-        // Subtree clear on "sub" deletes "sub/1" and "sub/1/deep", leaves "sub2" & root intact.
+        // Subtree clear on "sub" deletes "sub/1" and "sub/1/deep", restoring root Working.
         assert_eq!(
             tracker.on_program_status(osc_report("sub", ProgramStatusState::Clear), ctx),
             TabAgentStatus::Working
@@ -479,13 +481,49 @@ fn test_osc7501_precedence_root_only_clear_and_trailing_idle_latch() {
         assert!(tracker.osc_store().get("sub2").is_some());
         assert!(tracker.is_osc_active());
 
-        // Empty-id Clear releases osc_active and clears everything.
+        // Empty-id Clear releases osc_active and immediately falls back to screen detection
+        // while Codex is still running (`› ` -> Idle), matching WispTerm `screen_detect.zig:117-122`.
+        let t_clear = t0 + Duration::from_millis(200);
+        with_ctx(t_clear, false, codex_fg.clone(), idle_screen, |ctx_after| {
+            assert_eq!(
+                tracker.on_program_status(osc_report("", ProgramStatusState::Clear), ctx_after),
+                TabAgentStatus::Idle
+            );
+            assert!(!tracker.is_osc_active());
+            assert!(tracker.osc_store().is_empty());
+        });
+
+        // Empty-id Clear after returning to shell drops cleanly to None.
+        let t_shell = t0 + Duration::from_millis(400);
+        with_ctx(t_shell, false, shell_fg.clone(), "$ ", |ctx_shell| {
+            assert_eq!(
+                tracker.on_program_status(osc_report("", ProgramStatusState::Clear), ctx_shell),
+                TabAgentStatus::None
+            );
+        });
+    });
+
+    // Part B2: Codex scoped `:id=...` OSC 7501 reports (without root record) + inherited app + vendor binary name.
+    assert_eq!(
+        dorat_server::agent_status::AgentApp::from_process_name("codex-aarch64-apple-darwin"),
+        Some(dorat_server::agent_status::AgentApp::Codex)
+    );
+    let mut scoped = TabAgentStatusTracker::new();
+    with_ctx(t0, false, None, "", |ctx| {
+        let mut parent = osc_report("turn-1", ProgramStatusState::Working);
+        parent.app = "codex".to_string();
         assert_eq!(
-            tracker.on_program_status(osc_report("", ProgramStatusState::Clear), ctx),
-            TabAgentStatus::None
+            scoped.on_program_status(parent, ctx),
+            TabAgentStatus::Working
         );
-        assert!(!tracker.is_osc_active());
-        assert!(tracker.osc_store().is_empty());
+        assert!(scoped.suppresses_osc_tab_title());
+        let child = osc_report("turn-1/approval", ProgramStatusState::Blocked);
+        assert_eq!(scoped.on_program_status(child, ctx), TabAgentStatus::Blocked);
+        assert_eq!(scoped.osc_store().primary_app(), Some("codex"));
+        assert_eq!(
+            scoped.on_program_status(osc_report("turn-1/approval", ProgramStatusState::Clear), ctx),
+            TabAgentStatus::Working
+        );
     });
 
     // Part C (Review Focus #2): Background `working -> done -> idle` latches Done,

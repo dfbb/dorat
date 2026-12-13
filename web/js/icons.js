@@ -498,8 +498,8 @@ export function createStatusIconSvg(doc, status, frame = 0) {
 
     const svg = resolvedDoc.createElementNS(SVG_NS, "svg");
     svg.setAttribute("class", "tab-status-icon");
-    svg.setAttribute("width", "15");
-    svg.setAttribute("height", "15");
+    svg.setAttribute("width", "20");
+    svg.setAttribute("height", "20");
     svg.setAttribute("viewBox", "0 0 32 32");
     svg.setAttribute("aria-hidden", "true");
     svg.setAttribute("focusable", "false");

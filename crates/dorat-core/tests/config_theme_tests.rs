@@ -61,10 +61,7 @@ fn test_corrupt_config_loads_defaults_and_refuses_in_place_write() {
     assert_eq!(cfg.scrollback_max_bytes, 8 * 1024 * 1024);
     assert_eq!(cfg.shell, None);
     assert!(!cfg.remote.enabled);
-    assert_eq!(cfg.remote.bind_addr, "127.0.0.1");
     assert_eq!(cfg.remote.port, 31577);
-    assert_eq!(cfg.remote.trusted_proxy, "none");
-    assert!(!cfg.remote.allow_insecure_http);
     assert_eq!(
         default_config_path(),
         dorat_core::config_dir().join("config.toml")
@@ -108,14 +105,7 @@ extra_remote_key = "ignored"
     assert_eq!(partial_cfg.shell.as_deref(), Some("/bin/zsh"));
     assert!(!partial_cfg.remote.enabled);
     assert_eq!(partial_cfg.remote.password, "");
-    assert_eq!(partial_cfg.remote.bind_addr, "127.0.0.1");
     assert_eq!(partial_cfg.remote.port, 31577);
-    assert_eq!(partial_cfg.remote.trusted_proxy, "none");
-    assert_eq!(
-        partial_cfg.remote.trusted_proxy_cidrs,
-        vec!["10.0.0.0/8".to_string()]
-    );
-    assert!(partial_cfg.remote.allow_insecure_http);
 
     let warn_keys: Vec<&str> = partial_warnings.iter().map(|w| w.key.as_str()).collect();
     for expected_key in [
@@ -126,10 +116,7 @@ extra_remote_key = "ignored"
         "unknown_top_key",
         "remote.enabled",
         "remote.password",
-        "remote.bind_addr",
         "remote.port",
-        "remote.trusted_proxy",
-        "remote.trusted_proxy_cidrs",
         "remote.extra_remote_key",
     ] {
         assert!(
@@ -216,7 +203,8 @@ trusted_proxy = \"xff:1\"
     assert!((reloaded.opacity - 0.92).abs() < 1e-5);
     assert!(reloaded.remote.enabled);
     assert_eq!(reloaded.remote.password, "s3cr3t-p@ssphrase-2026");
-    assert_eq!(reloaded.remote.trusted_proxy, "xff:1");
+    assert!(!updated_text.contains("trusted_proxy"));
+    assert!(!updated_text.contains("bind_addr"));
 
     #[cfg(unix)]
     {
@@ -522,8 +510,7 @@ fn test_config_inline_dotted_remote_bom_and_edge_cases() {
     assert_eq!(cfg.opacity, 1.0);
     assert_eq!(cfg.shell, None);
     assert_eq!(cfg.scrollback_max_bytes, 0);
-    assert_eq!(cfg.remote.bind_addr, "::1");
-    assert_eq!(cfg.remote.trusted_proxy, "xff:2");
+    assert_eq!(cfg.remote.port, 31577);
 
     // 2. Inline table [remote] preserves password and sets 0o600 on Unix
     let inline_path = tmp.path().join("inline.toml");

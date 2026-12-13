@@ -2084,7 +2084,7 @@ fn test_tab_status_updates_scene_icon_and_replaces_attention_dot() {
         status_icons[0].icon_index,
         status_icon_frame_index(TabAgentStatus::Working, 0).unwrap()
     );
-    assert!((status_icons[0].w - 15.0).abs() < 0.01);
+    assert!((status_icons[0].w - 20.0).abs() < 0.01);
     assert!(
         !has_dot_in(&scene_working, t1_chrome.rect),
         "active status icon must replace the 6px attention dot"
@@ -2173,7 +2173,7 @@ fn test_tab_status_updates_scene_icon_and_replaces_attention_dot() {
         .collect();
     assert_eq!(narrow_status_icons.len(), narrow_scene.chrome.tabs.len());
     for (tab, icon) in narrow_scene.chrome.tabs.iter().zip(narrow_status_icons.iter()) {
-        assert!(icon.w > 0.0 && icon.w <= 15.0);
+        assert!(icon.w > 0.0 && icon.w <= 20.0);
         assert!(
             icon.x >= tab.rect.x && icon.x + icon.w <= tab.close_rect.x - 1.0 + 1e-3,
             "narrow tab status icon ({}..{}) must not overlap close_rect.x ({})",

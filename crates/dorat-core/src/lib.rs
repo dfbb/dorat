@@ -13,6 +13,10 @@ pub mod workspace;
 
 pub use ipc_path::{config_dir, history_dir, local_ipc_endpoint, state_dir};
 
+/// Compile-time application build version (e.g. `0.1.0+<git_short_sha>`), used to detect
+/// when a newly built `dorat` GUI attaches to an older already-running `dorat server`.
+pub const DORAT_BUILD_VERSION: &str = env!("DORAT_BUILD_VERSION");
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub struct Rgb {
     pub r: u8,

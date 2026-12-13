@@ -1,13 +1,11 @@
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use toml::Value as TomlValue;
-use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value as EditValue};
+use toml_edit::{DocumentMut, InlineTable, Item, Table, Value as EditValue};
 
 use crate::keybindings::{KeyActionId, KeyBinding, KeybindingsConfig};
 
@@ -22,7 +20,6 @@ pub const DEFAULT_SCROLLBACK_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_SCROLLBACK_MAX_BYTES: usize = 1024 * 1024 * 1024;
 pub const DEFAULT_REMOTE_BIND_ADDR: &str = "127.0.0.1";
 pub const DEFAULT_REMOTE_PORT: u16 = 31577;
-pub const DEFAULT_TRUSTED_PROXY: &str = "none";
 
 pub const DEFAULT_HISTORY_ENABLED: bool = true;
 pub const DEFAULT_HISTORY_SCREEN_MAX_LINES: usize = 5_000;
@@ -165,11 +162,7 @@ pub fn effective_scrollback_max_bytes(cfg: &Config) -> usize {
 pub struct RemoteConfig {
     pub enabled: bool,
     pub password: String,
-    pub bind_addr: String,
     pub port: u16,
-    pub trusted_proxy: String,
-    pub trusted_proxy_cidrs: Vec<String>,
-    pub allow_insecure_http: bool,
 }
 
 impl Default for RemoteConfig {
@@ -177,11 +170,7 @@ impl Default for RemoteConfig {
         Self {
             enabled: false,
             password: String::new(),
-            bind_addr: DEFAULT_REMOTE_BIND_ADDR.to_string(),
             port: DEFAULT_REMOTE_PORT,
-            trusted_proxy: DEFAULT_TRUSTED_PROXY.to_string(),
-            trusted_proxy_cidrs: Vec::new(),
-            allow_insecure_http: false,
         }
     }
 }
@@ -191,11 +180,7 @@ impl fmt::Debug for RemoteConfig {
         f.debug_struct("RemoteConfig")
             .field("enabled", &self.enabled)
             .field("password", &"<redacted>")
-            .field("bind_addr", &self.bind_addr)
             .field("port", &self.port)
-            .field("trusted_proxy", &self.trusted_proxy)
-            .field("trusted_proxy_cidrs", &self.trusted_proxy_cidrs)
-            .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
     }
 }
@@ -227,11 +212,7 @@ pub enum ConfigPatch {
     UrlClickMode(UrlClickMode),
     RemoteEnabled(bool),
     RemotePassword(String),
-    RemoteBindAddr(String),
     RemotePort(u16),
-    RemoteTrustedProxy(String),
-    RemoteTrustedProxyCidrs(Vec<String>),
-    RemoteAllowInsecureHttp(bool),
     Keybinding(KeyActionId, Option<KeyBinding>),
     ResetAllKeybindings,
 }
@@ -259,15 +240,7 @@ impl fmt::Debug for ConfigPatch {
                 .debug_tuple("RemotePassword")
                 .field(&"[REDACTED]")
                 .finish(),
-            Self::RemoteBindAddr(v) => f.debug_tuple("RemoteBindAddr").field(v).finish(),
             Self::RemotePort(v) => f.debug_tuple("RemotePort").field(v).finish(),
-            Self::RemoteTrustedProxy(v) => f.debug_tuple("RemoteTrustedProxy").field(v).finish(),
-            Self::RemoteTrustedProxyCidrs(v) => {
-                f.debug_tuple("RemoteTrustedProxyCidrs").field(v).finish()
-            }
-            Self::RemoteAllowInsecureHttp(v) => {
-                f.debug_tuple("RemoteAllowInsecureHttp").field(v).finish()
-            }
             Self::Keybinding(action, binding) => {
                 f.debug_tuple("Keybinding").field(action).field(binding).finish()
             }
@@ -559,77 +532,13 @@ fn parse_remote_lenient(
                 // Never include the offending value in warnings to avoid secret leaks.
                 None => push_warn(warnings, "remote.password", "expected a string"),
             },
-            "bind_addr" => match val.as_str() {
-                Some(s) => {
-                    let trimmed = s.trim();
-                    if is_valid_bind_addr(trimmed) {
-                        remote.bind_addr = trimmed.to_string();
-                    } else {
-                        push_warn(
-                            warnings,
-                            "remote.bind_addr",
-                            "must be a valid IP address or 'localhost'",
-                        );
-                    }
-                }
-                None => push_warn(warnings, "remote.bind_addr", "expected a string"),
-            },
             "port" => match val.as_integer() {
                 Some(p) if (1..=65535).contains(&p) => remote.port = p as u16,
                 Some(_) => push_warn(warnings, "remote.port", "must be an integer in 1..=65535"),
                 None => push_warn(warnings, "remote.port", "expected an integer"),
             },
-            "trusted_proxy" => match val.as_str() {
-                Some(s) => {
-                    let trimmed = s.trim();
-                    if is_valid_trusted_proxy(trimmed) {
-                        remote.trusted_proxy = trimmed.to_ascii_lowercase();
-                    } else {
-                        push_warn(
-                            warnings,
-                            "remote.trusted_proxy",
-                            "expected 'none', 'cloudflare', or 'xff:<hops>' (hops >= 1)",
-                        );
-                    }
-                }
-                None => push_warn(warnings, "remote.trusted_proxy", "expected a string"),
-            },
-            "trusted_proxy_cidrs" => match val.as_array() {
-                Some(arr) => {
-                    let mut valid = Vec::with_capacity(arr.len());
-                    for item in arr {
-                        match item.as_str() {
-                            Some(s) => {
-                                let trimmed = s.trim();
-                                if trimmed.parse::<IpNet>().is_ok() {
-                                    valid.push(trimmed.to_string());
-                                } else {
-                                    push_warn(
-                                        warnings,
-                                        "remote.trusted_proxy_cidrs",
-                                        format!("invalid CIDR entry '{trimmed}' skipped"),
-                                    );
-                                }
-                            }
-                            None => push_warn(
-                                warnings,
-                                "remote.trusted_proxy_cidrs",
-                                "non-string CIDR entry skipped",
-                            ),
-                        }
-                    }
-                    remote.trusted_proxy_cidrs = valid;
-                }
-                None => push_warn(
-                    warnings,
-                    "remote.trusted_proxy_cidrs",
-                    "expected an array of CIDR strings",
-                ),
-            },
-            "allow_insecure_http" => match val.as_bool() {
-                Some(b) => remote.allow_insecure_http = b,
-                None => push_warn(warnings, "remote.allow_insecure_http", "expected a boolean"),
-            },
+            // Silently ignore legacy removed keys (local listen is strictly 127.0.0.1; no proxy config).
+            "bind_addr" | "trusted_proxy" | "trusted_proxy_cidrs" | "allow_insecure_http" => {}
             unknown => push_warn(
                 warnings,
                 format!("remote.{unknown}"),
@@ -637,21 +546,6 @@ fn parse_remote_lenient(
             ),
         }
     }
-}
-
-fn is_valid_bind_addr(addr: &str) -> bool {
-    !addr.is_empty() && (addr.parse::<IpAddr>().is_ok() || addr.eq_ignore_ascii_case("localhost"))
-}
-
-fn is_valid_trusted_proxy(spec: &str) -> bool {
-    let lower = spec.to_ascii_lowercase();
-    if lower == "none" || lower == "cloudflare" {
-        return true;
-    }
-    if let Some(rest) = lower.strip_prefix("xff:") {
-        return rest.parse::<usize>().is_ok_and(|hops| hops >= 1);
-    }
-    false
 }
 
 fn as_f64(val: &TomlValue) -> Option<f64> {
@@ -902,7 +796,7 @@ fn materialize_missing_defaults(doc: &mut DocumentMut, defaults: &Config) {
         EditValue::from(defaults.content.url_click_mode.as_str()),
     );
 
-    // [remote]
+    // [remote] — local listen is strictly 127.0.0.1; remove any legacy bind/proxy keys on write.
     insert_section_key_if_missing(
         doc,
         "remote",
@@ -918,33 +812,17 @@ fn materialize_missing_defaults(doc: &mut DocumentMut, defaults: &Config) {
     insert_section_key_if_missing(
         doc,
         "remote",
-        "bind_addr",
-        EditValue::from(defaults.remote.bind_addr.as_str()),
-    );
-    insert_section_key_if_missing(
-        doc,
-        "remote",
         "port",
         EditValue::from(i64::from(defaults.remote.port.max(1))),
     );
-    insert_section_key_if_missing(
-        doc,
-        "remote",
+    for legacy_key in [
+        "bind_addr",
         "trusted_proxy",
-        EditValue::from(defaults.remote.trusted_proxy.as_str()),
-    );
-    insert_section_key_if_missing(
-        doc,
-        "remote",
         "trusted_proxy_cidrs",
-        strings_to_edit_array(&defaults.remote.trusted_proxy_cidrs),
-    );
-    insert_section_key_if_missing(
-        doc,
-        "remote",
         "allow_insecure_http",
-        EditValue::from(defaults.remote.allow_insecure_http),
-    );
+    ] {
+        remove_section_key_if_present(doc, "remote", legacy_key);
+    }
 
     // [keybindings] — strictly preserves existing keys (including explicit `""` unbound entries).
     for action in KeyActionId::ALL {
@@ -1004,15 +882,14 @@ fn set_section_value_preserving_decor(
     root.insert(section, Item::Table(tbl));
 }
 
-fn strings_to_edit_array(items: &[String]) -> EditValue {
-    let mut arr = Array::new();
-    for s in items {
-        let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            arr.push(trimmed);
+fn remove_section_key_if_present(doc: &mut DocumentMut, section: &str, key: &str) {
+    if let Some(item) = doc.as_table_mut().get_mut(section) {
+        if let Some(tbl) = item.as_table_mut() {
+            tbl.remove(key);
+        } else if let Some(inline) = item.as_inline_table_mut() {
+            inline.remove(key);
         }
     }
-    EditValue::Array(arr)
 }
 
 fn apply_patch(doc: &mut DocumentMut, patch: ConfigPatch) {
@@ -1109,44 +986,12 @@ fn apply_patch(doc: &mut DocumentMut, patch: ConfigPatch) {
                 EditValue::from(password),
             );
         }
-        ConfigPatch::RemoteBindAddr(bind_addr) => {
-            set_section_value_preserving_decor(
-                doc,
-                "remote",
-                "bind_addr",
-                EditValue::from(bind_addr.trim()),
-            );
-        }
         ConfigPatch::RemotePort(port) => {
             set_section_value_preserving_decor(
                 doc,
                 "remote",
                 "port",
                 EditValue::from(i64::from(port.max(1))),
-            );
-        }
-        ConfigPatch::RemoteTrustedProxy(proxy) => {
-            set_section_value_preserving_decor(
-                doc,
-                "remote",
-                "trusted_proxy",
-                EditValue::from(proxy.trim().to_ascii_lowercase()),
-            );
-        }
-        ConfigPatch::RemoteTrustedProxyCidrs(cidrs) => {
-            set_section_value_preserving_decor(
-                doc,
-                "remote",
-                "trusted_proxy_cidrs",
-                strings_to_edit_array(&cidrs),
-            );
-        }
-        ConfigPatch::RemoteAllowInsecureHttp(allow) => {
-            set_section_value_preserving_decor(
-                doc,
-                "remote",
-                "allow_insecure_http",
-                EditValue::from(allow),
             );
         }
         ConfigPatch::Keybinding(action, binding) => {

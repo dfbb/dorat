@@ -182,12 +182,38 @@ export function formatWorkspaceLabel(ws, index = 0) {
     return `Workspace ${index + 1}`;
 }
 
+const LEADING_STATUS_GLYPH_RE =
+    /^(?:[\u2800-\u28FF\u25D0-\u25D3✳✻✦✧✴✸✺✽✶✢✣✤✥●○◉◎◌◍✓✔✗✘⚠⏳⌛⚡][\uFE0E\uFE0F]?)\s+/u;
+const LEADING_EMOJI_PREFIX_RE =
+    /^(?:[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}][\uFE0E\uFE0F]?)\s+/u;
+
+export function sanitizeTabDisplayTitle(raw, stripLeadingEmoji = false) {
+    let cur = typeof raw === "string" ? raw.trim() : "";
+    if (!cur) {
+        return "";
+    }
+    for (let i = 0; i < 4; i += 1) {
+        let next = cur.replace(LEADING_STATUS_GLYPH_RE, "");
+        if (next === cur && stripLeadingEmoji) {
+            next = cur.replace(LEADING_EMOJI_PREFIX_RE, "");
+        }
+        next = next.trimStart();
+        if (!next || next === cur) {
+            break;
+        }
+        cur = next;
+    }
+    return cur;
+}
+
 export function formatTabTitle(tab, index = 0) {
     if (tab?.custom_title && tab.custom_title.trim()) {
         return tab.custom_title.trim();
     }
     if (tab?.title && tab.title.trim()) {
-        return tab.title.trim();
+        const hasStatus = normalizeTabAgentStatus(tab?.agent_status) !== "none";
+        const cleaned = sanitizeTabDisplayTitle(tab.title, hasStatus);
+        return cleaned || tab.title.trim();
     }
     if (typeof tab?.cwd === "string" && tab.cwd.trim()) {
         const trimmed = tab.cwd.trim();

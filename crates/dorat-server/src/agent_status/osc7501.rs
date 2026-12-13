@@ -5,12 +5,15 @@ pub const MAX_PROGRAM_STATUS_RECORDS: usize = 256;
 
 /// Per-tab store for authoritative OSC 7501 (`ProgramStatus`) reports.
 ///
-/// Follows the `libghostty-vt` / OSC 7501 contract:
+/// Follows WispTerm's `program_status.zig` & `libghostty-vt` OSC 7501 contract:
 /// - Records are keyed by `id` (`""` is the root record) and replaced in full on update.
 /// - Capacity is capped at [`MAX_PROGRAM_STATUS_RECORDS`] (256) with LRU eviction.
 /// - `Clear` with empty `id` clears all records; non-empty `id` clears that exact record
 ///   and any descendant whose `id` starts with `"{id}/"`.
-/// - `root_state()` extracts only the root record (`id == ""`).
+/// - `primary_record()` / `primary_state()` selects the highest-priority active record
+///   across ALL stored entries (`Error > Blocked > Working > Done > Idle`, newest wins ties),
+///   so agents like Codex (`:id=...`) work alongside root-only reporters.
+/// - `inherited_app()` resolves `app` up the `id` hierarchy (`a/b` -> `a` -> `""`).
 /// - `drop_transient()` removes `Working`/`Blocked`/`Idle` records while preserving
 ///   terminal `Done`/`Error` records until dismissed by the presentation layer.
 #[derive(Debug, Default, Clone)]
@@ -48,6 +51,48 @@ impl ProgramStatusStore {
 
     pub fn has_root(&self) -> bool {
         self.root_record().is_some()
+    }
+
+    /// Selects the highest-priority active record across all stored OSC 7501 entries
+    /// (matching WispTerm `Store.primary()`: `Error > Blocked > Working > Done > Idle`,
+    /// breaking ties in favor of the most recently inserted/updated entry).
+    pub fn primary_record(&self) -> Option<&ProgramStatusReport> {
+        let mut best: Option<&ProgramStatusReport> = None;
+        for record in &self.records {
+            if best.is_none_or(|cur| state_rank(record.state) >= state_rank(cur.state)) {
+                best = Some(record);
+            }
+        }
+        best
+    }
+
+    pub fn primary_state(&self) -> Option<ProgramStatusState> {
+        self.primary_record().map(|r| r.state)
+    }
+
+    /// Resolves `app` for `record`, walking parent `id` segments (`a/b` -> `a` -> `""`)
+    /// matching WispTerm's `Store.inheritedApp`.
+    pub fn inherited_app<'a>(&'a self, record: &'a ProgramStatusReport) -> Option<&'a str> {
+        if !record.app.is_empty() {
+            return Some(record.app.as_str());
+        }
+        let mut id = record.id.as_str();
+        while !id.is_empty() {
+            id = match id.rfind('/') {
+                Some(idx) => &id[..idx],
+                None => "",
+            };
+            if let Some(parent) = self.get(id)
+                && !parent.app.is_empty()
+            {
+                return Some(parent.app.as_str());
+            }
+        }
+        None
+    }
+
+    pub fn primary_app(&self) -> Option<&str> {
+        self.primary_record().and_then(|r| self.inherited_app(r))
     }
 
     /// Applies an incoming OSC 7501 report.
@@ -100,6 +145,17 @@ impl ProgramStatusStore {
             )
         });
         self.records.len() != before
+    }
+}
+
+fn state_rank(state: ProgramStatusState) -> u8 {
+    match state {
+        ProgramStatusState::Error => 5,
+        ProgramStatusState::Blocked => 4,
+        ProgramStatusState::Working => 3,
+        ProgramStatusState::Done => 2,
+        ProgramStatusState::Idle => 1,
+        ProgramStatusState::Clear => 0,
     }
 }
 

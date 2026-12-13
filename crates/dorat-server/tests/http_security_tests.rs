@@ -125,11 +125,7 @@ fn remote_cfg(password: &str) -> RemoteConfig {
     RemoteConfig {
         enabled: true,
         password: password.to_string(),
-        bind_addr: "127.0.0.1".to_string(),
         port: 0,
-        trusted_proxy: "none".to_string(),
-        trusted_proxy_cidrs: Vec::new(),
-        allow_insecure_http: false,
     }
 }
 
@@ -255,21 +251,12 @@ async fn test_http_dual_path_rate_limit_and_origin_enforcement() {
         spawn_remote_http(&weak_cfg, Arc::clone(&mgr_policy)).await,
         Err(HttpError::Security(SecurityError::PasswordTooShort))
     ));
-
-    let mut non_loopback_cfg = remote_cfg(VALID_PASSWORD);
-    non_loopback_cfg.bind_addr = "0.0.0.0".to_string();
-    non_loopback_cfg.allow_insecure_http = false;
-    assert!(matches!(
-        spawn_remote_http(&non_loopback_cfg, Arc::clone(&mgr_policy)).await,
-        Err(HttpError::Security(
-            SecurityError::InsecureNonLoopbackHttp { .. }
-        ))
-    ));
     mgr_policy.shutdown();
 
-    // 2. Start loopback server (trusted_proxy = "none") to test Origin, login, cookie, WS, logout, X-Remote-Password non-fallback.
+    // 2. Start loopback server (strictly 127.0.0.1, zero proxy trust) to test Origin, login, cookie, WS, logout, X-Remote-Password non-fallback.
     let (_dir1, mgr1, handle1) = start_test_server("main", remote_cfg(VALID_PASSWORD)).await;
     let addr1 = handle1.bound_addr();
+    assert_eq!(addr1.ip(), std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     assert_ne!(addr1.port(), 0);
     assert_eq!(handle1.listen_addr(), addr1.to_string());
     let valid_origin = format!("http://{addr1}");
@@ -637,13 +624,11 @@ async fn test_http_dual_path_rate_limit_and_origin_enforcement() {
     handle2.shutdown();
     mgr2.shutdown();
 
-    // 4. Trusted proxy (xff:1 from loopback) + X-Forwarded-Proto: https -> Secure cookie!
-    let mut proxy_cfg = remote_cfg(VALID_PASSWORD);
-    proxy_cfg.trusted_proxy = "xff:1".to_string();
-    let (_dir3, mgr3, handle3) = start_test_server("proxy-https", proxy_cfg).await;
+    // 4. Local loopback HTTP listener always ignores proxy headers (X-Forwarded-Proto/Host/For).
+    let (_dir3, mgr3, handle3) = start_test_server("no-proxy", remote_cfg(VALID_PASSWORD)).await;
     let addr3 = handle3.bound_addr();
 
-    let (st_https_login, hdrs_https_login, _) = send_http(
+    let (st_forged_origin, _, _) = send_http(
         addr3,
         Method::POST,
         "/_remote/login",
@@ -657,62 +642,11 @@ async fn test_http_dual_path_rate_limit_and_origin_enforcement() {
         serde_json::json!({ "password": VALID_PASSWORD }).to_string(),
     )
     .await;
-    assert_eq!(st_https_login, StatusCode::OK);
-    let secure_cookie = hdrs_https_login
-        .get(header::SET_COOKIE)
-        .expect("Set-Cookie")
-        .to_str()
-        .unwrap();
-    assert!(secure_cookie.contains("HttpOnly"));
-    assert!(secure_cookie.contains("SameSite=Lax"));
-    assert!(
-        secure_cookie.contains("Secure"),
-        "trusted proxy X-Forwarded-Proto: https must set Secure flag: {secure_cookie}"
+    assert_eq!(
+        st_forged_origin,
+        StatusCode::FORBIDDEN,
+        "local 127.0.0.1 listener must reject forged X-Forwarded-Host/Proto proxy headers"
     );
-    let proxy_cookie = extract_cookie_pair_from_set_cookie(&hdrs_https_login);
-
-    // Cookie WS upgrade via trusted proxy HTTPS headers succeeds, and HTTPS logout clears with Secure.
-    let proxy_ws_req = build_ws_request(
-        addr3,
-        &[
-            ("Origin", "https://term.example.com"),
-            ("X-Forwarded-Proto", "https"),
-            ("X-Forwarded-Host", "term.example.com"),
-            ("X-Forwarded-For", "203.0.113.42"),
-            ("Cookie", &proxy_cookie),
-        ],
-    );
-    let (mut proxy_ws, proxy_ws_resp) = connect_async(proxy_ws_req)
-        .await
-        .expect("trusted proxy HTTPS WS connect");
-    assert_eq!(proxy_ws_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
-
-    let (st_https_logout, hdrs_https_logout, _) = send_http(
-        addr3,
-        Method::POST,
-        "/_remote/logout",
-        &[
-            ("Origin", "https://term.example.com"),
-            ("X-Forwarded-Proto", "https"),
-            ("X-Forwarded-Host", "term.example.com"),
-            ("Cookie", &proxy_cookie),
-        ],
-        "",
-    )
-    .await;
-    assert_eq!(st_https_logout, StatusCode::OK);
-    let clear_secure_cookie = hdrs_https_logout
-        .get(header::SET_COOKIE)
-        .expect("clearing Set-Cookie")
-        .to_str()
-        .unwrap();
-    assert!(clear_secure_cookie.contains("Max-Age=0"));
-    assert!(clear_secure_cookie.contains("Secure"));
-
-    let proxy_close = tokio::time::timeout(Duration::from_secs(2), proxy_ws.next())
-        .await
-        .expect("proxy WS closes on logout");
-    assert!(matches!(proxy_close, Some(Ok(Message::Close(_))) | None));
 
     handle3.shutdown();
     mgr3.shutdown();
@@ -1448,8 +1382,6 @@ fn build_tunnel_ws_req(
 async fn test_tunnel_http_origin_and_secure_cookie() {
     let dir = TempDirGuard::new("tunnel-http-origin");
     let mgr = ServerManager::new(dir.opts()).expect("ServerManager::new");
-    // Keep remote.trusted_proxy = "none" to prove CloudflareTunnel works independently!
-    assert_eq!(mgr.config().remote.trusted_proxy, "none");
     mgr.auth_guard().update_password(VALID_PASSWORD);
 
     let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);

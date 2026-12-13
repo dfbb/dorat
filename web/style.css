@@ -745,9 +745,9 @@ select {
 }
 
 .tab-status-icon {
-    width: 15px;
-    height: 15px;
-    flex: 0 0 15px;
+    width: 20px;
+    height: 20px;
+    flex: 0 0 20px;
     display: inline-block;
     vertical-align: middle;
     pointer-events: none;

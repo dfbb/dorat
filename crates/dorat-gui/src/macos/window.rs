@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use dorat_client::{
@@ -29,14 +29,15 @@ use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel
 use objc2_app_kit::{
     NSAppearanceCustomization, NSApplication, NSApplicationActivationPolicy,
     NSApplicationDelegate, NSBackingStoreType, NSBeep, NSColor, NSCursor, NSEvent,
-    NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString,
-    NSRequestUserAttentionType, NSScreen, NSTextInputClient, NSTrackingRectTag, NSView, NSWindow,
-    NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSEventModifierFlags, NSEventType, NSImage, NSMenu, NSMenuItem, NSPasteboard,
+    NSPasteboardTypeString, NSRequestUserAttentionType, NSScreen, NSTextInputClient,
+    NSTrackingRectTag, NSView, NSWindow, NSWindowDelegate, NSWindowOcclusionState,
+    NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSData, NSInteger,
-    NSNotification, NSNotFound, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRangePointer,
-    NSRect, NSSize, NSString, NSUInteger, NSUserDefaults,
+    MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSData, NSDictionary,
+    NSInteger, NSNotification, NSNotFound, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRange,
+    NSRangePointer, NSRect, NSSize, NSString, NSUInteger, NSUserDefaults,
 };
 use objc2_quartz_core::CALayer;
 
@@ -80,7 +81,8 @@ struct WindowEntry {
     needs_surface_repaint: bool,
     is_visible: bool,
     sync_hold_timer_scheduled: bool,
-    status_anim_timer_scheduled: bool,
+    status_anim_deadline: Option<Instant>,
+    status_anim_seq: u64,
     deferred_retry_scheduled: Arc<AtomicBool>,
     last_has_exit_banner: bool,
     config: Config,
@@ -90,6 +92,7 @@ struct WindowEntry {
     preedit: String,
     marked_selected: NSRange,
     ime_handled_keydown: bool,
+    key_text_accumulator: Option<Vec<String>>,
     last_chrome: Option<ChromeLayout>,
     last_ime_cursor_rect: Option<RectF>,
     hand_cursor_active: bool,
@@ -130,6 +133,7 @@ struct AppState {
     app_icon_cache: HashMap<u8, Retained<NSImage>>,
     cached_monospace_fonts: Option<Vec<String>>,
     geometry_save_seq: u64,
+    launch_error: Option<GuiError>,
     menu_handler: Option<Retained<DoratMenuHandler>>,
     _app_delegate: Option<Retained<DoratAppDelegate>>,
 }
@@ -153,9 +157,6 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
     let mtm = MainThreadMarker::new().ok_or_else(|| {
         GuiError::Platform("macOS AppKit GUI must run on the main thread".to_string())
     })?;
-
-    // Disable macOS Press-and-Hold accent picker so holding keys repeats properly in Vim/TUIs.
-    disable_press_and_hold();
 
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
@@ -197,38 +198,51 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
             app_icon_cache,
             cached_monospace_fonts: None,
             geometry_save_seq: 0,
+            launch_error: None,
             menu_handler: Some(menu_handler),
             _app_delegate: Some(app_delegate),
         });
     });
 
-    if let Err(e) = open_new_window(mtm) {
-        APP_STATE.with(|cell| {
-            *cell.borrow_mut() = None;
-        });
-        return Err(e);
-    }
-
-    #[allow(deprecated)]
-    app.activateIgnoringOtherApps(true);
+    // Window creation, firstResponder assignment, and app activation occur inside
+    // `DoratAppDelegate::applicationDidFinishLaunching:` after AppKit completes
+    // `finishLaunching` and brings up the main CFRunLoop, preventing cold-start
+    // InputMethodKit (`IMKCFRunLoopWakeUpReliable`) Mach port races.
     app.run();
 
     // Cleanly tear down remaining window runtimes if AppKit returns from run().
-    APP_STATE.with(|cell| {
+    let launch_error = APP_STATE.with(|cell| {
         if let Some(mut state) = cell.borrow_mut().take() {
             for (_, entry) in state.windows.drain() {
                 entry.runtime.close();
             }
+            state.launch_error.take()
+        } else {
+            None
         }
     });
+
+    if let Some(err) = launch_error {
+        return Err(err);
+    }
 
     Ok(())
 }
 
-fn disable_press_and_hold() {
+fn register_app_defaults() {
     let defaults = NSUserDefaults::standardUserDefaults();
-    let key = NSString::from_str("ApplePressAndHoldEnabled");
-    defaults.setBool_forKey(false, &key);
+    let k_autofill = NSString::from_str("NSAutoFillHeuristicControllerEnabled");
+    let k_fullscreen = NSString::from_str("NSFullScreenMenuItemEverywhere");
+    let k_press_hold = NSString::from_str("ApplePressAndHoldEnabled");
+    let false_num = NSNumber::new_bool(false);
+    let false_obj: &AnyObject = &false_num;
+    let dict = NSDictionary::<NSString, AnyObject>::from_slices(
+        &[&*k_autofill, &*k_fullscreen, &*k_press_hold],
+        &[false_obj, false_obj, false_obj],
+    );
+    unsafe {
+        defaults.registerDefaults(&dict);
+    }
 }
 
 fn install_application_icon(app: &NSApplication) -> Option<Retained<NSImage>> {
@@ -902,7 +916,8 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
         needs_surface_repaint: true,
         is_visible: true,
         sync_hold_timer_scheduled: false,
-        status_anim_timer_scheduled: false,
+        status_anim_deadline: None,
+        status_anim_seq: 0,
         deferred_retry_scheduled: Arc::new(AtomicBool::new(false)),
         last_has_exit_banner: false,
         config: local_config,
@@ -912,6 +927,7 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
         preedit: String::new(),
         marked_selected: NSRange::new(0, 0),
         ime_handled_keydown: false,
+        key_text_accumulator: None,
         last_chrome: None,
         last_ime_cursor_rect: None,
         hand_cursor_active: false,
@@ -1008,24 +1024,37 @@ fn schedule_sync_hold_wake(entry: &mut WindowEntry, deadline: Instant) {
     }
 }
 
-/// Schedules a single coalesced one-shot main-queue wakeup for animated tab status icons.
+/// Schedules a coalesced one-shot main-queue wakeup for animated tab status icons.
 /// Zero timers run when the window is hidden/occluded or no visible tab is animating.
-fn schedule_status_anim_wake(entry: &mut WindowEntry, delay_ms: u64) {
-    if entry.status_anim_timer_scheduled || !entry.is_visible {
+/// If a background tab upgrades from slow-tier (`250ms`) to fast-tier (`125ms`), the
+/// earlier deadline immediately supersedes the slower pending wake.
+fn schedule_status_anim_wake(entry: &mut WindowEntry, now: Instant, delay_ms: u64) {
+    if !entry.is_visible {
         return;
     }
-    entry.status_anim_timer_scheduled = true;
+    let clamped_ms = delay_ms.clamp(1, 250);
+    let target_deadline = now + Duration::from_millis(clamped_ms);
+    if let Some(existing) = entry.status_anim_deadline
+        && existing <= target_deadline
+    {
+        return;
+    }
+    entry.status_anim_deadline = Some(target_deadline);
+    entry.status_anim_seq = entry.status_anim_seq.wrapping_add(1);
+    let seq = entry.status_anim_seq;
     let window_id = entry.id;
     let wake_pending = Arc::clone(&entry.wake_pending);
-    let clamped_ms = delay_ms.clamp(1, 250) as i64;
-    let when = DispatchTime::NOW.time(clamped_ms * 1_000_000);
+    let when = DispatchTime::NOW.time((clamped_ms as i64) * 1_000_000);
     if DispatchQueue::main()
         .after(when, move || {
             let should_wake = with_app_state(|state| {
                 let Some(e) = state.windows.get_mut(&window_id) else {
                     return false;
                 };
-                e.status_anim_timer_scheduled = false;
+                if e.status_anim_seq != seq {
+                    return false;
+                }
+                e.status_anim_deadline = None;
                 e.is_visible && e.runtime.active_animation_interval_ms().is_some()
             })
             .unwrap_or(false);
@@ -1035,7 +1064,7 @@ fn schedule_status_anim_wake(entry: &mut WindowEntry, delay_ms: u64) {
         })
         .is_err()
     {
-        entry.status_anim_timer_scheduled = false;
+        entry.status_anim_deadline = None;
     }
 }
 
@@ -1043,7 +1072,51 @@ fn reconcile_status_anim_wake(entry: &mut WindowEntry, now: Instant) {
     if entry.is_visible
         && let Some(delay_ms) = entry.runtime.next_animation_delay_ms_at(now)
     {
-        schedule_status_anim_wake(entry, delay_ms);
+        schedule_status_anim_wake(entry, now, delay_ms);
+    }
+}
+
+/// Schedules an asynchronous main-queue render wakeup for IMK callbacks (`insertText:`,
+/// `setMarkedText:`, `unmarkText`) invoked outside `keyDown:` so Metal/IOSurface work
+/// never blocks an active InputMethodKit Mach port reply.
+fn schedule_async_window_render(window_id: u64) {
+    let wake_pending = with_app_state(|state| {
+        state
+            .windows
+            .get(&window_id)
+            .map(|e| Arc::clone(&e.wake_pending))
+    })
+    .flatten();
+    if let Some(wake_pending) = wake_pending
+        && !wake_pending.swap(true, Ordering::SeqCst)
+    {
+        DispatchQueue::main().exec_async(move || {
+            process_window_wake(window_id);
+        });
+    }
+}
+
+/// Clears any in-flight IME preedit state on `window_id` and notifies AppKit's
+/// `NSTextInputContext` to discard marked text. MUST be called outside `with_app_state`.
+fn discard_ime_marked_text(window_id: u64, view: &DoratView) {
+    let (had_preedit, rt) = with_app_state(|state| {
+        let Some(entry) = state.windows.get_mut(&window_id) else {
+            return (false, None);
+        };
+        let had = !entry.preedit.is_empty();
+        entry.preedit.clear();
+        entry.marked_selected = NSRange::new(0, 0);
+        (had, Some(Arc::clone(&entry.runtime)))
+    })
+    .unwrap_or((false, None));
+    let cleared_modal = rt.is_some_and(|r| r.clear_text_preedit());
+    if had_preedit
+        && let Some(ctx) = view.inputContext()
+    {
+        ctx.discardMarkedText();
+    }
+    if had_preedit || cleared_modal {
+        schedule_async_window_render(window_id);
     }
 }
 
@@ -1782,6 +1855,35 @@ define_class!(
     unsafe impl NSObjectProtocol for DoratAppDelegate {}
 
     unsafe impl NSApplicationDelegate for DoratAppDelegate {
+        #[unsafe(method(applicationWillFinishLaunching:))]
+        fn will_finish_launching(&self, _notification: &NSNotification) {
+            register_app_defaults();
+        }
+
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn did_finish_launching(&self, _notification: &NSNotification) {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            if let Err(err) = open_new_window(mtm) {
+                with_app_state(|state| {
+                    state.launch_error = Some(err);
+                });
+                let app = NSApplication::sharedApplication(mtm);
+                app.stop(None);
+                return;
+            }
+            // Defer activation onto the running main queue (matches Ghostty AppDelegate)
+            // so AppKit's finishLaunching & IMK Mach port setup finish cleanly first.
+            DispatchQueue::main().exec_async(|| {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    let app = NSApplication::sharedApplication(mtm);
+                    #[allow(deprecated)]
+                    app.activateIgnoringOtherApps(true);
+                }
+            });
+        }
+
         #[unsafe(method(applicationSupportsSecureRestorableState:))]
         fn supports_secure_restorable_state(&self, _app: &NSApplication) -> bool {
             true
@@ -2112,7 +2214,7 @@ define_class!(
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
             let wid = self.ivars().window_id.get();
-            let cursor_reset = with_app_state(|state| {
+            let resign_info = with_app_state(|state| {
                 let entry = state.windows.get_mut(&wid)?;
                 entry.runtime.set_hovered_target(None);
                 entry.runtime.clear_url_hover();
@@ -2124,9 +2226,12 @@ define_class!(
                 Some((entry.window.clone(), entry.view.clone(), was_hand))
             })
             .flatten();
-            if let Some((win, view, true)) = cursor_reset {
-                win.invalidateCursorRectsForView(&view);
-                apply_window_cursor(false);
+            if let Some((win, view, was_hand)) = resign_info {
+                discard_ime_marked_text(wid, &view);
+                if was_hand {
+                    win.invalidateCursorRectsForView(&view);
+                    apply_window_cursor(false);
+                }
             }
             render_window(wid, false);
         }
@@ -2200,6 +2305,19 @@ define_class!(
         fn window_will_close(&self, _notification: &NSNotification) {
             let wid = self.ivars().window_id.get();
             save_window_geometry_now(wid);
+            // Detach IME / firstResponder BEFORE removing `wid` from `state.windows` so
+            // AppKit/IMK callbacks never hit a torn-down view during window deallocation.
+            let win_and_view = with_app_state(|state| {
+                state
+                    .windows
+                    .get(&wid)
+                    .map(|e| (e.window.clone(), e.view.clone()))
+            })
+            .flatten();
+            if let Some((win, view)) = win_and_view {
+                discard_ime_marked_text(wid, &view);
+                win.makeFirstResponder(None);
+            }
             let removed = with_app_state(|state| {
                 if state.active_window_id == Some(wid) {
                     state.active_window_id = None;
@@ -2251,6 +2369,18 @@ define_class!(
     impl DoratView {
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            let wid = self.ivars().window_id.get();
+            discard_ime_marked_text(wid, self);
             true
         }
 
@@ -2314,7 +2444,9 @@ define_class!(
             let wid = self.ivars().window_id.get();
             let key_mods = nsevent_mods_to_key_mods(event.modifierFlags());
             with_app_state(|state| {
-                if let Some(entry) = state.windows.get(&wid) {
+                if let Some(entry) = state.windows.get(&wid)
+                    && entry.preedit.is_empty()
+                {
                     entry.runtime.on_modifiers_changed(key_mods);
                 }
             });
@@ -2323,7 +2455,19 @@ define_class!(
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
             (|| -> bool {
-            if self.window().is_none_or(|w| !w.isKeyWindow()) {
+            if event.r#type() != NSEventType::KeyDown || event.timestamp() == 0.0 {
+                return false;
+            }
+            let Some(window) = self.window() else {
+                return false;
+            };
+            if !window.isKeyWindow() {
+                return false;
+            }
+            let is_first_responder = window
+                .firstResponder()
+                .is_some_and(|fr| std::ptr::eq(Retained::as_ptr(&fr).cast::<u8>(), (self as *const Self).cast::<u8>()));
+            if !is_first_responder {
                 return false;
             }
             let wid = self.ivars().window_id.get();
@@ -2340,6 +2484,7 @@ define_class!(
 
             // 1. Active shortcut recorder captures ALL chords before NSMenu.
             if rt.is_recording_shortcut() {
+                discard_ime_marked_text(wid, self);
                 return rt.handle_key_event(key_mods, key_code, true);
             }
 
@@ -2352,6 +2497,7 @@ define_class!(
             // 2. Focused text field (Settings / masked password / InlineTabRename / Search)
             //    intercepts Cmd+V/C/X/A/Arrows before NSMenu and prevents PTY/menu leakage.
             if rt.is_capturing_text_input() {
+                discard_ime_marked_text(wid, self);
                 let is_paste = (key_mods == KeyMods::SUPER && key_code == KeyCode::Char('v'))
                     || rt.match_keybinding(key_mods, key_code) == Some(KeyActionId::Paste);
                 if is_paste {
@@ -2373,12 +2519,14 @@ define_class!(
 
             // 3. Any open foreground modal or context menu captures chords before NSMenu.
             if rt.has_open_modal() {
+                discard_ime_marked_text(wid, self);
                 return rt.handle_key_event(key_mods, key_code, true);
             }
 
             // 4. Normal terminal mode: dispatch configured 24 keybindings uniformly through
             //    ClientRuntime (handles Cmd++ / Cmd+Shift+= / numpad equivalents too).
             if let Some(action) = rt.match_keybinding(key_mods, key_code) {
+                discard_ime_marked_text(wid, self);
                 if action == KeyActionId::Paste {
                     if let Some(text) = read_clipboard()
                         && !rt.handle_paste_text(&text)
@@ -2471,19 +2619,37 @@ define_class!(
                 with_app_state(|s| {
                     if let Some(entry) = s.windows.get_mut(&wid) {
                         entry.ime_handled_keydown = false;
+                        entry.key_text_accumulator = Some(Vec::new());
                     }
                 });
                 let events = NSArray::from_slice(&[event]);
                 self.interpretKeyEvents(&events);
 
-                let handled = with_app_state(|s| {
-                    s.windows.get(&wid).is_some_and(|e| e.ime_handled_keydown)
+                let (accumulated, handled, marked_after) = with_app_state(|s| {
+                    let Some(entry) = s.windows.get_mut(&wid) else {
+                        return (Vec::new(), false, false);
+                    };
+                    let acc = entry.key_text_accumulator.take().unwrap_or_default();
+                    (acc, entry.ime_handled_keydown, !entry.preedit.is_empty())
                 })
-                .unwrap_or(false);
+                .unwrap_or((Vec::new(), false, false));
 
-                if !handled && let Some(kc) = mapped_key {
+                if !accumulated.is_empty() {
+                    for committed in accumulated {
+                        if !committed.is_empty() {
+                            let _ = rt.handle_text_commit(&committed);
+                        } else {
+                            let _ = rt.clear_text_preedit();
+                        }
+                    }
+                } else if !handled
+                    && !has_marked
+                    && !marked_after
+                    && let Some(kc) = mapped_key
+                {
                     let _ = rt.handle_key_event(key_mods, kc, true);
                 }
+                render_window(wid, false);
                 return;
             }
 
@@ -2522,23 +2688,65 @@ define_class!(
             }
 
             // Route through Cocoa NSTextInputClient for CJK IME composition & normal typing.
+            // Accumulate committed text during `interpretKeyEvents:` so IMK callbacks return
+            // immediately without blocking the Mach port IPC reply on Metal rendering.
             with_app_state(|s| {
                 if let Some(entry) = s.windows.get_mut(&wid) {
                     entry.ime_handled_keydown = false;
+                    entry.key_text_accumulator = Some(Vec::new());
                 }
             });
 
             let events = NSArray::from_slice(&[event]);
             self.interpretKeyEvents(&events);
 
-            let handled = with_app_state(|s| {
-                s.windows.get(&wid).is_some_and(|e| e.ime_handled_keydown)
+            let (accumulated, handled, marked_after) = with_app_state(|s| {
+                let Some(entry) = s.windows.get_mut(&wid) else {
+                    return (Vec::new(), false, false);
+                };
+                let acc = entry.key_text_accumulator.take().unwrap_or_default();
+                (acc, entry.ime_handled_keydown, !entry.preedit.is_empty())
             })
-            .unwrap_or(false);
+            .unwrap_or((Vec::new(), false, false));
 
-            if !handled {
+            if !accumulated.is_empty() {
+                if accumulated.len() == 1 && !has_marked {
+                    let committed = &accumulated[0];
+                    if !committed.is_empty() {
+                        if !rt.handle_text_commit(committed) {
+                            let mut key_input = build_key_input(event, action, ghostty_key, mods);
+                            key_input.utf8 = committed.clone();
+                            key_input.composing = false;
+                            rt.send_key(key_input);
+                        }
+                    } else {
+                        let _ = rt.clear_text_preedit();
+                    }
+                } else {
+                    for committed in accumulated {
+                        if !committed.is_empty() {
+                            if !rt.handle_text_commit(&committed) {
+                                rt.send_key(KeyInput {
+                                    action: KeyAction::Press,
+                                    key: 0,
+                                    mods: Mods(0),
+                                    consumed_mods: Mods(0),
+                                    composing: false,
+                                    utf8: committed,
+                                    unshifted_codepoint: 0,
+                                });
+                            }
+                        } else {
+                            let _ = rt.clear_text_preedit();
+                        }
+                    }
+                }
+            } else if !handled && !has_marked && !marked_after {
                 let key_input = build_key_input(event, action, ghostty_key, mods);
                 rt.send_key(key_input);
+            }
+            if has_marked || marked_after || handled {
+                render_window(wid, false);
             }
         }
 
@@ -2658,7 +2866,7 @@ define_class!(
                     }
                 };
 
-                let discard_marked_text = had_marked && !entry.runtime.is_capturing_text_input();
+                let discard_marked_text = had_marked;
                 if discard_marked_text {
                     entry.preedit.clear();
                     entry.marked_selected = NSRange::new(0, 0);
@@ -2940,14 +3148,24 @@ define_class!(
             let wid = self.ivars().window_id.get();
             let committed = extract_ime_string(string);
 
-            let rt = with_app_state(|state| {
-                let entry = state.windows.get_mut(&wid)?;
+            let (accumulated_in_keydown, rt) = with_app_state(|state| {
+                let Some(entry) = state.windows.get_mut(&wid) else {
+                    return (false, None);
+                };
                 entry.preedit.clear();
                 entry.marked_selected = NSRange::new(0, 0);
                 entry.ime_handled_keydown = true;
-                Some(Arc::clone(&entry.runtime))
+                if let Some(acc) = entry.key_text_accumulator.as_mut() {
+                    acc.push(committed.clone());
+                    return (true, None);
+                }
+                (false, Some(Arc::clone(&entry.runtime)))
             })
-            .flatten();
+            .unwrap_or((false, None));
+
+            if accumulated_in_keydown {
+                return;
+            }
 
             if let Some(rt) = rt {
                 if !committed.is_empty() {
@@ -2967,7 +3185,7 @@ define_class!(
                     let _ = rt.clear_text_preedit();
                 }
             }
-            render_window(wid, false);
+            schedule_async_window_render(wid);
         }
 
         #[unsafe(method(doCommandBySelector:))]
@@ -2984,14 +3202,19 @@ define_class!(
         ) {
             let wid = self.ivars().window_id.get();
             let marked = extract_ime_string(string);
-            let rt = with_app_state(|state| {
-                let entry = state.windows.get_mut(&wid)?;
+            let (in_keydown, rt) = with_app_state(|state| {
+                let Some(entry) = state.windows.get_mut(&wid) else {
+                    return (false, None);
+                };
                 entry.preedit = marked.clone();
                 entry.marked_selected = selected_range;
                 entry.ime_handled_keydown = true;
-                Some(Arc::clone(&entry.runtime))
+                (
+                    entry.key_text_accumulator.is_some(),
+                    Some(Arc::clone(&entry.runtime)),
+                )
             })
-            .flatten();
+            .unwrap_or((false, None));
 
             if let Some(rt) = rt {
                 if marked.is_empty() {
@@ -3000,36 +3223,49 @@ define_class!(
                     let _ = rt.handle_text_preedit(&marked);
                 }
             }
-            render_window(wid, false);
+            if !in_keydown {
+                schedule_async_window_render(wid);
+            }
         }
 
         #[unsafe(method(unmarkText))]
         fn unmark_text(&self) {
             let wid = self.ivars().window_id.get();
-            let (had_preedit, rt) = with_app_state(|state| {
+            let (had_preedit, in_keydown, rt) = with_app_state(|state| {
                 let Some(entry) = state.windows.get_mut(&wid) else {
-                    return (false, None);
+                    return (false, false, None);
                 };
                 let had = !entry.preedit.is_empty();
                 entry.preedit.clear();
                 entry.marked_selected = NSRange::new(0, 0);
-                (had, Some(Arc::clone(&entry.runtime)))
+                if had {
+                    entry.ime_handled_keydown = true;
+                }
+                (
+                    had,
+                    entry.key_text_accumulator.is_some(),
+                    Some(Arc::clone(&entry.runtime)),
+                )
             })
-            .unwrap_or((false, None));
+            .unwrap_or((false, false, None));
             let cleared_modal = rt.is_some_and(|r| r.clear_text_preedit());
-            if had_preedit || cleared_modal {
-                render_window(wid, false);
+            if (had_preedit || cleared_modal) && !in_keydown {
+                schedule_async_window_render(wid);
             }
         }
 
         #[unsafe(method(selectedRange))]
         fn selected_range(&self) -> NSRange {
+            if self.window().is_none() {
+                return NSRange::new(NSNotFound as usize, 0);
+            }
             let wid = self.ivars().window_id.get();
             with_app_state(|state| {
                 let Some(entry) = state.windows.get(&wid) else {
-                    return NSRange::new(0, 0);
+                    return NSRange::new(NSNotFound as usize, 0);
                 };
                 if entry.preedit.is_empty() {
+                    // Return (0, 0) while active so macOS dictation/speech IME remains enabled.
                     NSRange::new(0, 0)
                 } else {
                     let utf16_len = entry.preedit.encode_utf16().count();
@@ -3038,7 +3274,7 @@ define_class!(
                     NSRange::new(loc, len)
                 }
             })
-            .unwrap_or_else(|| NSRange::new(0, 0))
+            .unwrap_or_else(|| NSRange::new(NSNotFound as usize, 0))
         }
 
         #[unsafe(method(markedRange))]
@@ -3072,16 +3308,46 @@ define_class!(
         #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
         unsafe fn attributed_substring_for_proposed_range_actual_range(
             &self,
-            _range: NSRange,
+            range: NSRange,
             actual_range: NSRangePointer,
         ) -> Option<Retained<NSAttributedString>> {
-            // Intentionally do not expose committed terminal scrollback for IME reconversion.
-            if !actual_range.is_null() {
-                unsafe {
-                    *actual_range = NSRange::new(NSNotFound as usize, 0);
+            let wid = self.ivars().window_id.get();
+            let preedit = with_app_state(|state| {
+                state
+                    .windows
+                    .get(&wid)
+                    .map(|e| e.preedit.clone())
+                    .filter(|p| !p.is_empty())
+            })
+            .flatten();
+
+            let matched = preedit.and_then(|text| {
+                let utf16: Vec<u16> = text.encode_utf16().collect();
+                let start = range.location.min(utf16.len());
+                let end = start.saturating_add(range.length).min(utf16.len());
+                if start < end {
+                    Some((String::from_utf16_lossy(&utf16[start..end]), start, end - start))
+                } else {
+                    None
                 }
+            });
+
+            if let Some((slice, loc, len)) = matched {
+                if !actual_range.is_null() {
+                    unsafe {
+                        *actual_range = NSRange::new(loc, len);
+                    }
+                }
+                let ns = NSString::from_str(&slice);
+                Some(NSAttributedString::from_nsstring(&ns))
+            } else {
+                if !actual_range.is_null() {
+                    unsafe {
+                        *actual_range = NSRange::new(NSNotFound as usize, 0);
+                    }
+                }
+                None
             }
-            None
         }
 
         #[unsafe(method_id(validAttributesForMarkedText))]
@@ -3095,41 +3361,61 @@ define_class!(
             range: NSRange,
             actual_range: NSRangePointer,
         ) -> NSRect {
-            if !actual_range.is_null() {
-                unsafe {
-                    *actual_range = range;
+            let Some(window) = self.window() else {
+                if !actual_range.is_null() {
+                    unsafe {
+                        *actual_range = NSRange::new(NSNotFound as usize, 0);
+                    }
                 }
-            }
+                return NSRect::ZERO;
+            };
+
             let wid = self.ivars().window_id.get();
             let bounds = self.bounds();
-            let rect_top_left = with_app_state(|state| {
+            let (rect_top_left, clamped_range) = with_app_state(|state| {
                 let entry = state.windows.get(&wid)?;
-                if let Some(r) = entry.last_ime_cursor_rect {
-                    return Some(r);
-                }
-                let vp = entry
-                    .last_chrome
-                    .as_ref()
-                    .map(|c| c.terminal_viewport)
-                    .unwrap_or(RectF::new(0.0, 36.0, bounds.size.width as f32, 20.0));
-                let m = entry.renderer.font_metrics();
-                Some(RectF::new(vp.x + 8.0, vp.y + 8.0, m.cell_w_pt(), m.cell_h_pt()))
+                let utf16_len = entry.preedit.encode_utf16().count();
+                let loc = if range.location == NSNotFound as usize {
+                    0
+                } else {
+                    range.location.min(utf16_len)
+                };
+                let len = range.length.min(utf16_len.saturating_sub(loc));
+                let rect = if let Some(r) = entry.last_ime_cursor_rect {
+                    r
+                } else {
+                    let vp = entry
+                        .last_chrome
+                        .as_ref()
+                        .map(|c| c.terminal_viewport)
+                        .unwrap_or(RectF::new(0.0, 36.0, bounds.size.width as f32, 20.0));
+                    let m = entry.renderer.font_metrics();
+                    RectF::new(vp.x + 8.0, vp.y + 8.0, m.cell_w_pt(), m.cell_h_pt())
+                };
+                Some((rect, NSRange::new(loc, len)))
             })
             .flatten()
-            .unwrap_or(RectF::new(8.0, 44.0, 10.0, 18.0));
+            .unwrap_or((RectF::new(8.0, 44.0, 10.0, 18.0), NSRange::new(0, 0)));
 
+            if !actual_range.is_null() {
+                unsafe {
+                    *actual_range = clamped_range;
+                }
+            }
+
+            let width = if clamped_range.length == 0 {
+                0.0
+            } else {
+                f64::from(rect_top_left.w)
+            };
             let view_y = (bounds.size.height - f64::from(rect_top_left.y + rect_top_left.h)).max(0.0);
             let view_rect = NSRect::new(
                 NSPoint::new(f64::from(rect_top_left.x), view_y),
-                NSSize::new(f64::from(rect_top_left.w), f64::from(rect_top_left.h)),
+                NSSize::new(width, f64::from(rect_top_left.h)),
             );
 
-            if let Some(window) = self.window() {
-                let win_rect = self.convertRect_toView(view_rect, None);
-                window.convertRectToScreen(win_rect)
-            } else {
-                view_rect
-            }
+            let win_rect = self.convertRect_toView(view_rect, None);
+            window.convertRectToScreen(win_rect)
         }
 
         #[unsafe(method(characterIndexForPoint:))]

@@ -66,6 +66,8 @@ impl AgentApp {
             "codex" => Some(Self::Codex),
             "claude" | "claude-code" | "claude_code" => Some(Self::ClaudeCode),
             "agy" | "antigravity" | "antigravity-cli" => Some(Self::Antigravity),
+            _ if stem.starts_with("codex-") => Some(Self::Codex),
+            _ if stem.starts_with("claude-") => Some(Self::ClaudeCode),
             _ => None,
         }
     }
@@ -261,11 +263,24 @@ impl TabAgentStatusTracker {
     }
 
     pub fn is_osc_active(&self) -> bool {
-        self.osc_store.has_root()
+        !self.osc_store.is_empty()
     }
 
     pub fn detected_agent(&self) -> Option<AgentApp> {
         self.agent
+    }
+
+    /// Returns `true` when the tab is currently running Codex (either via process/title
+    /// identity or an active OSC 7501 `app=codex` report) so Codex's session-summary OSC 0
+    /// title updates do not overwrite the user's clean directory/shell tab title.
+    pub fn suppresses_osc_tab_title(&self) -> bool {
+        if self.agent == Some(AgentApp::Codex) {
+            return true;
+        }
+        self.osc_store
+            .primary_app()
+            .and_then(AgentApp::from_process_name)
+            == Some(AgentApp::Codex)
     }
 
     /// Returns the `osc_title` passed to manifest rules after title-ownership filtering.
@@ -288,12 +303,12 @@ impl TabAgentStatusTracker {
         if let Some(latched) = self.presentation.latched {
             return latched;
         }
-        if let Some(root_state) = self.osc_store.root_state() {
-            return match root_state {
+        if let Some(primary_state) = self.osc_store.primary_state() {
+            return match primary_state {
                 ProgramStatusState::Working => TabAgentStatus::Working,
                 ProgramStatusState::Blocked => TabAgentStatus::Blocked,
                 ProgramStatusState::Idle => TabAgentStatus::Idle,
-                // Root record is Done/Error and no longer latched -> already dismissed
+                // Primary record is Done/Error and no longer latched -> already dismissed
                 // while program still running; retain osc_active and project Idle.
                 ProgramStatusState::Done | ProgramStatusState::Error => TabAgentStatus::Idle,
                 ProgramStatusState::Clear => TabAgentStatus::None,
@@ -358,6 +373,11 @@ impl TabAgentStatusTracker {
     }
 
     /// Handles an incoming `libghostty-vt` `TerminalEvent::ProgramStatus` (OSC 7501).
+    /// Matches WispTerm's `program_status.zig` + `screen_detect.zig`:
+    /// - All records (root `id == ""` and scoped `:id=...` such as Codex turn/dialog records)
+    ///   participate in priority selection (`Error > Blocked > Working > Done > Idle`).
+    /// - Clearing the last active record immediately re-enables screen-manifest fallback
+    ///   (`pending_screen_rescan = true`) if an agent is still running in the foreground.
     pub fn on_program_status(
         &mut self,
         report: ProgramStatusReport,
@@ -369,29 +389,61 @@ impl TabAgentStatusTracker {
 
         let is_root = report.id.is_empty();
         let state = report.state;
+        let report_app = AgentApp::from_process_name(&report.app);
         self.osc_store.apply(report);
 
-        if !is_root {
-            // Child records never override or clear the root record's tab status.
-            return self.status();
-        }
-
         if state == ProgramStatusState::Clear {
-            // Empty-id Clear (including RIS) clears all records, releases osc_active,
-            // and clears any unread latch and stale screen-fallback state.
-            self.presentation.clear_all();
-            self.program_exited_to_shell = false;
-            self.has_worked_in_turn = false;
-            self.had_agent_in_turn = false;
-            self.visible_idle_since = None;
-            self.pending_screen_rescan = false;
-            self.last_bottom_error = false;
-            self.osc_progress.clear();
-            self.screen_state = TabAgentStatus::None;
+            if self.osc_store.is_empty() {
+                if is_root {
+                    // Empty-id Clear (including RIS) clears all OSC records and stale latches,
+                    // then falls back to screen detection if an agent is still running
+                    // (matching WispTerm `screen_detect.zig:117-122`).
+                    self.presentation.clear_all();
+                    self.program_exited_to_shell = false;
+                    self.has_worked_in_turn = false;
+                    self.visible_idle_since = None;
+                    self.last_bottom_error = false;
+                    self.osc_progress.clear();
+                    self.screen_state = TabAgentStatus::None;
+                } else {
+                    self.presentation.osc_dismissed = false;
+                }
+                self.pending_identity_check = true;
+                self.pending_screen_rescan = true;
+                self.refresh_identity(ctx, false);
+                self.maybe_classify_screen(ctx);
+                return self.status();
+            }
+            // Remaining OSC records still active; refresh presentation from new primary.
+            if let Some(primary) = self.osc_store.primary_state() {
+                match primary {
+                    ProgramStatusState::Working | ProgramStatusState::Blocked => {
+                        self.presentation.on_active_signal();
+                    }
+                    ProgramStatusState::Done => {
+                        self.presentation.on_terminal_signal(TabAgentStatus::Done);
+                    }
+                    ProgramStatusState::Error => {
+                        self.presentation.on_terminal_signal(TabAgentStatus::Error);
+                    }
+                    ProgramStatusState::Idle | ProgramStatusState::Clear => {}
+                }
+            }
             return self.status();
         }
 
-        // Authoritative root report received from a live program.
+        // Seed known agent identity from OSC 7501 `app=` so subsequent `state=clear`
+        // fallback knows which manifest to evaluate.
+        if let Some(app) = report_app
+            .or_else(|| self.osc_store.primary_app().and_then(AgentApp::from_process_name))
+            && self.agent.is_none()
+        {
+            self.agent = Some(app);
+            self.identity = IdentitySource::Process;
+            self.title_miss_ticks = 0;
+        }
+
+        // Authoritative report received from a live program.
         self.program_exited_to_shell = false;
         self.had_agent_in_turn = true;
         self.visible_idle_since = None;
@@ -401,7 +453,8 @@ impl TabAgentStatusTracker {
         // immediately probe the shell and discard a freshly emitted OSC 7501 status.
         self.last_identity_check = Some(ctx.now);
 
-        match state {
+        let effective = self.osc_store.primary_state().unwrap_or(state);
+        match effective {
             ProgramStatusState::Working => {
                 if self.osc_progress.starts_with("4;0") {
                     self.osc_progress.clear();
@@ -427,7 +480,7 @@ impl TabAgentStatusTracker {
                     self.presentation.osc_dismissed = false;
                 }
             }
-            ProgramStatusState::Clear => unreachable!(),
+            ProgramStatusState::Clear => {}
         }
 
         self.status()
@@ -696,14 +749,14 @@ impl TabAgentStatusTracker {
         self.has_worked_in_turn = false;
         if self.is_osc_active() {
             if self.program_exited_to_shell {
-                // Program already returned to shell -> drop root record & release osc_active.
-                self.osc_store.clear_root();
+                // Program already returned to shell -> drop remaining records & release osc_active.
+                self.osc_store.clear_all();
                 self.presentation.osc_dismissed = false;
             } else if matches!(
-                self.osc_store.root_state(),
+                self.osc_store.primary_state(),
                 Some(ProgramStatusState::Done | ProgramStatusState::Error)
             ) {
-                // Program still running with Done/Error root -> keep osc_active, project Idle.
+                // Program still running with Done/Error -> keep osc_active, project Idle.
                 self.presentation.osc_dismissed = true;
             }
         }
@@ -713,7 +766,7 @@ impl TabAgentStatusTracker {
         self.program_exited_to_shell = true;
         self.osc_store.drop_transient();
         if self.presentation.osc_dismissed {
-            self.osc_store.clear_root();
+            self.osc_store.clear_all();
             self.presentation.osc_dismissed = false;
         }
         if self.agent.is_some() {

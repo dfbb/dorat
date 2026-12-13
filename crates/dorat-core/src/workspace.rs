@@ -88,6 +88,85 @@ pub fn default_tab_title_for_cwd(cwd: Option<&str>) -> String {
         .to_string()
 }
 
+/// Strips leading terminal-agent spinner / status-glyph prefixes from an OSC tab title
+/// (e.g. Claude Code's `◐ Claude Code` / `✳ Claude Code` / `⠋ ...`, or dsh-tui's
+/// `⠐ 🐋 Greeting` / `✦ 🐋 Greeting`) so the tab bar never displays duplicate icons
+/// alongside Dorat's native animated status icon.
+///
+/// Only strips prefix tokens followed by ASCII/Unicode whitespace and never returns an
+/// empty string if the input had non-empty content.
+pub fn sanitize_tab_display_title(raw: &str, strip_leading_emoji: bool) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "";
+    }
+    let mut cur = trimmed;
+    while let Some(first) = cur.chars().next() {
+        let is_spinner_or_status_glyph = matches!(
+            first,
+            '\u{2800}'..='\u{28FF}'
+                | '\u{25D0}'..='\u{25D3}'
+                | '✳'
+                | '✻'
+                | '✦'
+                | '✧'
+                | '✴'
+                | '✸'
+                | '✺'
+                | '✽'
+                | '✶'
+                | '✢'
+                | '✣'
+                | '✤'
+                | '✥'
+                | '●'
+                | '○'
+                | '◉'
+                | '◎'
+                | '◌'
+                | '◍'
+                | '✓'
+                | '✔'
+                | '✗'
+                | '✘'
+                | '⚠'
+                | '⏳'
+                | '⌛'
+                | '⚡'
+        );
+        let is_leading_emoji = strip_leading_emoji
+            && matches!(
+                first,
+                '\u{1F300}'..='\u{1FAFF}' | '\u{2600}'..='\u{27BF}'
+            );
+        if !is_spinner_or_status_glyph && !is_leading_emoji {
+            break;
+        }
+        let mut rest = &cur[first.len_utf8()..];
+        // Consume optional Unicode variation selector / ZWJ suffix on the symbol token.
+        while let Some(next) = rest.chars().next() {
+            if matches!(next, '\u{FE0E}' | '\u{FE0F}') {
+                rest = &rest[next.len_utf8()..];
+            } else {
+                break;
+            }
+        }
+        // Only strip when followed by whitespace separating the prefix symbol from the title.
+        let Some(ws) = rest.chars().next() else {
+            break;
+        };
+        if !ws.is_whitespace() {
+            break;
+        }
+        let next_cur = rest.trim_start();
+        if next_cur.is_empty() {
+            break;
+        }
+        cur = next_cur;
+    }
+    cur
+}
+
 impl TabMeta {
     pub fn display_title(&self) -> &str {
         if let Some(custom) = self
@@ -100,6 +179,11 @@ impl TabMeta {
         }
         let title = self.title.trim();
         if !title.is_empty() {
+            let cleaned =
+                sanitize_tab_display_title(title, self.agent_status != TabAgentStatus::None);
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
             return title;
         }
         if let Some(leaf) = self.cwd.as_deref().and_then(cwd_display_leaf) {

@@ -805,3 +805,35 @@ fn test_tab_agent_status_defaults_none_and_not_persisted() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_display_title_strips_duplicate_agent_spinner_and_emoji_prefixes() {
+    use dorat_core::workspace::sanitize_tab_display_title;
+
+    assert_eq!(sanitize_tab_display_title("◐ Claude Code", false), "Claude Code");
+    assert_eq!(sanitize_tab_display_title("✳ Claude Code", true), "Claude Code");
+    assert_eq!(sanitize_tab_display_title("⠋ Thinking", true), "Thinking");
+    assert_eq!(sanitize_tab_display_title("⠐ 🐋 Greeting", true), "Greeting");
+    assert_eq!(sanitize_tab_display_title("✦ 🐋 Greeting", true), "Greeting");
+    assert_eq!(sanitize_tab_display_title("✦ 🐋 Greeting", false), "🐋 Greeting");
+    // Never collapses to empty when title is only a symbol.
+    assert_eq!(sanitize_tab_display_title("✳", true), "✳");
+
+    let mut tab = TabMeta {
+        id: "t-agent".into(),
+        workspace_id: "ws-1".into(),
+        title: "⠐ 🐋 Greeting".into(),
+        custom_title: None,
+        cwd: Some("/Users/dfbb/dorat".into()),
+        exit_state: TabExitState::Running,
+        attention: false,
+        agent_status: TabAgentStatus::Working,
+        cols: 80,
+        rows: 25,
+    };
+    assert_eq!(tab.display_title(), "Greeting");
+
+    // Manual custom_title is never altered.
+    tab.custom_title = Some("🐋 My Tab".into());
+    assert_eq!(tab.display_title(), "🐋 My Tab");
+}

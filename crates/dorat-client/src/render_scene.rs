@@ -876,13 +876,14 @@ fn emit_chrome(
         if let Some(frame_idx) =
             status_anim_frame_at_elapsed(tab.agent_status, status_anim_elapsed_ms)
         {
-            let max_icon_sz = 15.0_f32.min((tab.rect.h - 4.0).max(0.0));
+            // Match the 20x20 pt workspace icon size in the 26pt tab/topbar row.
+            let max_icon_sz = 20.0_f32.min((tab.rect.h - 4.0).max(0.0));
             let (icon_x, icon_sz) = if tab.rect.w < 44.0 {
-                let ix = tab.rect.x + 3.0;
+                let ix = tab.rect.x + 2.0;
                 let sz = (tab.close_rect.x - ix - 1.0).clamp(0.0, max_icon_sz);
                 (ix, sz)
             } else {
-                let ix = tab.rect.x + 6.0;
+                let ix = tab.rect.x + 4.0;
                 let sz = max_icon_sz.min((tab.close_rect.x - ix - 1.0).max(0.0));
                 (ix, sz)
             };

@@ -6,7 +6,6 @@
 //! `h = desired_h.min((win_h - 24.0).max(0.0))`
 //! guaranteeing safe layout even at 6pt minimum `80×25` windows (`~296×221pt`).
 
-use std::net::IpAddr;
 use std::path::PathBuf;
 
 use dorat_core::Rgb;
@@ -91,10 +90,7 @@ pub enum SettingsFieldId {
     HistoryScreenMaxLines,
     HistoryShellMaxEntries,
     RemotePassword,
-    RemoteBindAddr,
     RemotePort,
-    RemoteTrustedProxy,
-    RemoteTrustedProxyCidrs,
     ContentSearchUrlTemplate,
 }
 
@@ -110,13 +106,7 @@ impl SettingsFieldId {
                 if is_remote {
                     &[]
                 } else {
-                    &[
-                        Self::RemotePassword,
-                        Self::RemoteBindAddr,
-                        Self::RemotePort,
-                        Self::RemoteTrustedProxy,
-                        Self::RemoteTrustedProxyCidrs,
-                    ]
+                    &[Self::RemotePort, Self::RemotePassword]
                 }
             }
             SettingsCategory::Content => &[Self::ContentSearchUrlTemplate],
@@ -133,10 +123,7 @@ pub struct SettingsFields {
     pub history_screen_max_lines: TextFieldState,
     pub history_shell_max_entries: TextFieldState,
     pub remote_password: TextFieldState,
-    pub remote_bind_addr: TextFieldState,
     pub remote_port: TextFieldState,
-    pub remote_trusted_proxy: TextFieldState,
-    pub remote_trusted_proxy_cidrs: TextFieldState,
     pub content_search_url_template: TextFieldState,
     pub focused: Option<SettingsFieldId>,
 }
@@ -159,15 +146,7 @@ impl SettingsFields {
             remote_password: TextFieldState::new(&cfg.remote.password)
                 .with_password(true)
                 .with_placeholder("Minimum 12 characters"),
-            remote_bind_addr: TextFieldState::new(&cfg.remote.bind_addr)
-                .with_placeholder("127.0.0.1"),
             remote_port: TextFieldState::new(cfg.remote.port.to_string()).with_placeholder("31577"),
-            remote_trusted_proxy: TextFieldState::new(&cfg.remote.trusted_proxy)
-                .with_placeholder("none | cloudflare | xff:1"),
-            remote_trusted_proxy_cidrs: TextFieldState::new(
-                cfg.remote.trusted_proxy_cidrs.join(", "),
-            )
-            .with_placeholder("10.0.0.0/8, 127.0.0.1/32"),
             content_search_url_template: TextFieldState::new(&cfg.content.search_url_template)
                 .with_placeholder("https://www.google.com/search?q={query}"),
             focused: None,
@@ -181,10 +160,7 @@ impl SettingsFields {
             SettingsFieldId::HistoryScreenMaxLines => &self.history_screen_max_lines,
             SettingsFieldId::HistoryShellMaxEntries => &self.history_shell_max_entries,
             SettingsFieldId::RemotePassword => &self.remote_password,
-            SettingsFieldId::RemoteBindAddr => &self.remote_bind_addr,
             SettingsFieldId::RemotePort => &self.remote_port,
-            SettingsFieldId::RemoteTrustedProxy => &self.remote_trusted_proxy,
-            SettingsFieldId::RemoteTrustedProxyCidrs => &self.remote_trusted_proxy_cidrs,
             SettingsFieldId::ContentSearchUrlTemplate => &self.content_search_url_template,
         }
     }
@@ -196,10 +172,7 @@ impl SettingsFields {
             SettingsFieldId::HistoryScreenMaxLines => &mut self.history_screen_max_lines,
             SettingsFieldId::HistoryShellMaxEntries => &mut self.history_shell_max_entries,
             SettingsFieldId::RemotePassword => &mut self.remote_password,
-            SettingsFieldId::RemoteBindAddr => &mut self.remote_bind_addr,
             SettingsFieldId::RemotePort => &mut self.remote_port,
-            SettingsFieldId::RemoteTrustedProxy => &mut self.remote_trusted_proxy,
-            SettingsFieldId::RemoteTrustedProxyCidrs => &mut self.remote_trusted_proxy_cidrs,
             SettingsFieldId::ContentSearchUrlTemplate => &mut self.content_search_url_template,
         }
     }
@@ -298,7 +271,7 @@ impl SettingsFields {
             ),
         }
 
-        // 5. Remote settings (local client only)
+        // 5. Remote settings (local client only: 127.0.0.1 port + password)
         if !is_remote {
             self.remote_password.set_error(None);
             let pw = &self.remote_password.text;
@@ -311,21 +284,6 @@ impl SettingsFields {
                 patches.push(ConfigPatch::RemotePassword(pw.clone()));
             }
 
-            self.remote_bind_addr.set_error(None);
-            let bind = self.remote_bind_addr.text.trim();
-            if !bind.is_empty()
-                && (bind.parse::<IpAddr>().is_ok() || bind.eq_ignore_ascii_case("localhost"))
-            {
-                if bind != current.remote.bind_addr {
-                    patches.push(ConfigPatch::RemoteBindAddr(bind.to_string()));
-                }
-            } else {
-                record_err(
-                    &mut self.remote_bind_addr,
-                    "Must be a valid IP or 'localhost'".to_string(),
-                );
-            }
-
             self.remote_port.set_error(None);
             match self.remote_port.text.trim().parse::<u16>() {
                 Ok(p) if p >= 1 => {
@@ -334,44 +292,6 @@ impl SettingsFields {
                     }
                 }
                 _ => record_err(&mut self.remote_port, "Port must be 1..=65535".to_string()),
-            }
-
-            self.remote_trusted_proxy.set_error(None);
-            let tp = self.remote_trusted_proxy.text.trim().to_ascii_lowercase();
-            let tp_valid = tp == "none"
-                || tp == "cloudflare"
-                || tp
-                    .strip_prefix("xff:")
-                    .and_then(|h| h.parse::<usize>().ok())
-                    .is_some_and(|h| h >= 1);
-            if tp_valid {
-                if tp != current.remote.trusted_proxy {
-                    patches.push(ConfigPatch::RemoteTrustedProxy(tp));
-                }
-            } else {
-                record_err(
-                    &mut self.remote_trusted_proxy,
-                    "Use 'none', 'cloudflare', or 'xff:<hops>'".to_string(),
-                );
-            }
-
-            self.remote_trusted_proxy_cidrs.set_error(None);
-            let raw_cidrs: Vec<String> = self
-                .remote_trusted_proxy_cidrs
-                .text
-                .split([',', ';', ' '])
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect();
-            let invalid_cidr = raw_cidrs.iter().find(|c| !is_plausible_cidr(c)).cloned();
-            if let Some(bad) = invalid_cidr {
-                record_err(
-                    &mut self.remote_trusted_proxy_cidrs,
-                    format!("Invalid CIDR '{bad}' (e.g. 10.0.0.0/8)"),
-                );
-            } else if raw_cidrs != current.remote.trusted_proxy_cidrs {
-                patches.push(ConfigPatch::RemoteTrustedProxyCidrs(raw_cidrs));
             }
         }
 
@@ -394,22 +314,6 @@ impl SettingsFields {
         } else {
             Ok(patches)
         }
-    }
-}
-
-fn is_plausible_cidr(s: &str) -> bool {
-    let Some((ip_part, prefix_part)) = s.split_once('/') else {
-        return false;
-    };
-    let Ok(ip) = ip_part.parse::<IpAddr>() else {
-        return false;
-    };
-    let Ok(prefix) = prefix_part.parse::<u8>() else {
-        return false;
-    };
-    match ip {
-        IpAddr::V4(_) => prefix <= 32,
-        IpAddr::V6(_) => prefix <= 128,
     }
 }
 
@@ -666,8 +570,6 @@ pub enum ModalAction {
     ConfirmConflictReplace,
     CancelConflict,
     ToggleRemoteEnabled,
-    ToggleRemoteAllowInsecureHttp,
-    SetRemoteTrustedProxyPreset(String),
     CopyPublicUrl,
     CopyRemoteToken,
     RetryRemoteTunnel,
@@ -1398,6 +1300,73 @@ fn build_settings_modal(
                 rect: RectF::new(0.0, card_y, content_w, cy - card_y),
                 title: Some("Shell & Buffer".to_string()),
             });
+            cy += 10.0;
+
+            let sys_card_y = cy;
+            cy += 24.0;
+            scroll_buttons.push(ModalButtonVisual {
+                rect: RectF::new(pad, cy, inner_w, row_h),
+                label: "Open config.toml".to_string(),
+                target: ModalAction::OpenConfigFile,
+                enabled: true,
+                active: false,
+                hovered: is_modal_hovered(input.hovered_target, &ModalAction::OpenConfigFile),
+                danger: false,
+                ui_icon: Some(UiIconId::ExternalLink),
+            });
+            cy += row_h + gap;
+            if !input.is_remote {
+                if confirm_stop_server {
+                    let half_w = ((inner_w - gap) * 0.5).max(0.0);
+                    scroll_buttons.push(ModalButtonVisual {
+                        rect: RectF::new(pad, cy, half_w, row_h),
+                        label: "Confirm Stop All".to_string(),
+                        target: ModalAction::ConfirmStopServer,
+                        enabled: true,
+                        active: false,
+                        hovered: is_modal_hovered(
+                            input.hovered_target,
+                            &ModalAction::ConfirmStopServer,
+                        ),
+                        danger: true,
+                        ui_icon: None,
+                    });
+                    scroll_buttons.push(ModalButtonVisual {
+                        rect: RectF::new(pad + half_w + gap, cy, half_w, row_h),
+                        label: "Cancel".to_string(),
+                        target: ModalAction::CancelStopServer,
+                        enabled: true,
+                        active: false,
+                        hovered: is_modal_hovered(
+                            input.hovered_target,
+                            &ModalAction::CancelStopServer,
+                        ),
+                        danger: false,
+                        ui_icon: None,
+                    });
+                } else {
+                    scroll_buttons.push(ModalButtonVisual {
+                        rect: RectF::new(pad, cy, inner_w, row_h),
+                        label: "Stop Background Server & Quit".to_string(),
+                        target: ModalAction::RequestStopServer,
+                        enabled: true,
+                        active: false,
+                        hovered: is_modal_hovered(
+                            input.hovered_target,
+                            &ModalAction::RequestStopServer,
+                        ),
+                        danger: true,
+                        ui_icon: None,
+                    });
+                }
+                cy += row_h + pad;
+            } else {
+                cy += pad - gap;
+            }
+            scroll_cards.push(ModalSectionCard {
+                rect: RectF::new(0.0, sys_card_y, content_w, cy - sys_card_y),
+                title: Some("Server & Config".to_string()),
+            });
         }
         SettingsCategory::History => {
             let card_y = cy;
@@ -1672,33 +1641,265 @@ fn build_settings_modal(
                     title: Some("Remote Server".to_string()),
                 });
             } else {
-                // Card 1: Cloudflare & Local Remote status, progress, latency, error, actions
+                // Card 1: Remote Access — Local 127.0.0.1 listen, Cloudflare URL, Password,
+                // single Remote Access toggle, and Progress + Tunnel Log directly underneath.
                 let card_y = cy;
                 cy += 24.0;
 
+                // 1. Local Listen Address (strictly 127.0.0.1 only) + editable Port
                 let local_str = if let Some(addr) = input.remote_listening {
-                    format!("Local: {addr} ({} client(s))", input.connected_clients)
+                    format!(
+                        "Local Listen: http://{addr} ({} client(s))",
+                        input.connected_clients
+                    )
                 } else if input.config.remote.enabled {
-                    format!("Local: Not listening ({} client(s))", input.connected_clients)
+                    format!(
+                        "Local Listen: http://127.0.0.1:{} (Starting...)",
+                        input.config.remote.port
+                    )
                 } else {
-                    format!("Local: Off ({} client(s))", input.connected_clients)
+                    format!(
+                        "Local Listen: http://127.0.0.1:{} (Off)",
+                        input.config.remote.port
+                    )
                 };
                 scroll_labels.push(ModalLabelVisual {
                     x: pad,
                     y: cy,
                     max_w: inner_w,
                     text: local_str,
-                    bold: false,
+                    bold: input.remote_listening.is_some(),
                     muted: input.remote_listening.is_none(),
                     danger: false,
                     scale: 0.84,
                 });
                 cy += 18.0;
 
+                cy = push_labeled_field(
+                    &mut scroll_labels,
+                    &mut scroll_fields,
+                    pad,
+                    cy,
+                    inner_w,
+                    "Local Port (127.0.0.1, 1..=65535)",
+                    SettingsFieldId::RemotePort,
+                    fields,
+                    input.hovered_target,
+                    false,
+                );
+                cy += 6.0;
+
+                // 2. Remote Cloudflare Listen Address + Copy URL
+                let (public_text, public_muted) = match input.remote_tunnel {
+                    RemoteTunnelState::Connected {
+                        public_url,
+                        edge_colo,
+                        rtt_ms,
+                    } => {
+                        let mut line = format!("Cloudflare: {public_url}");
+                        if let Some(colo) = edge_colo.as_deref().filter(|c| !c.is_empty()) {
+                            line.push_str(&format!(" ({colo})"));
+                        }
+                        if let Some(rtt) = rtt_ms {
+                            line.push_str(&format!(" \u{00B7} {rtt} ms"));
+                        }
+                        (line, false)
+                    }
+                    RemoteTunnelState::Reconnecting {
+                        public_url: Some(url),
+                        ..
+                    } => (format!("Cloudflare: {url}"), true),
+                    RemoteTunnelState::Connecting { detail, .. } if !detail.trim().is_empty() => {
+                        (format!("Cloudflare: {detail}"), true)
+                    }
+                    RemoteTunnelState::Connecting { .. } => {
+                        ("Cloudflare: Connecting...".to_string(), true)
+                    }
+                    RemoteTunnelState::Disabled
+                    | RemoteTunnelState::Reconnecting {
+                        public_url: None, ..
+                    }
+                    | RemoteTunnelState::Error { .. } => {
+                        ("Cloudflare: \u{2014}".to_string(), true)
+                    }
+                };
+                scroll_labels.push(ModalLabelVisual {
+                    x: pad,
+                    y: cy,
+                    max_w: inner_w,
+                    text: public_text,
+                    bold: matches!(input.remote_tunnel, RemoteTunnelState::Connected { .. }),
+                    muted: public_muted,
+                    danger: false,
+                    scale: 0.84,
+                });
+                cy += 18.0;
+
+                let has_public_url = match input.remote_tunnel {
+                    RemoteTunnelState::Connected { public_url, .. } => !public_url.is_empty(),
+                    RemoteTunnelState::Reconnecting {
+                        public_url: Some(url),
+                        ..
+                    } => !url.is_empty(),
+                    _ => false,
+                };
+                let has_active_password = !input.config.remote.password.is_empty();
+                let copy_btn_w = ((inner_w - gap) * 0.5).max(0.0);
+                scroll_buttons.push(ModalButtonVisual {
+                    rect: RectF::new(pad, cy, copy_btn_w, row_h),
+                    label: "Copy URL".to_string(),
+                    target: ModalAction::CopyPublicUrl,
+                    enabled: has_public_url,
+                    active: false,
+                    hovered: is_modal_hovered(input.hovered_target, &ModalAction::CopyPublicUrl),
+                    danger: false,
+                    ui_icon: Some(UiIconId::Copy),
+                });
+                scroll_buttons.push(ModalButtonVisual {
+                    rect: RectF::new(pad + copy_btn_w + gap, cy, copy_btn_w, row_h),
+                    label: "Copy Token".to_string(),
+                    target: ModalAction::CopyRemoteToken,
+                    enabled: has_active_password,
+                    active: false,
+                    hovered: is_modal_hovered(input.hovered_target, &ModalAction::CopyRemoteToken),
+                    danger: false,
+                    ui_icon: Some(UiIconId::Copy),
+                });
+                cy += row_h + 8.0;
+
+                // 3. Current Password (Show/Hide + Regenerate)
+                scroll_labels.push(ModalLabelVisual {
+                    x: pad,
+                    y: cy,
+                    max_w: inner_w,
+                    text: "Current Password (min 12 chars)".to_string(),
+                    bold: false,
+                    muted: false,
+                    danger: false,
+                    scale: 0.84,
+                });
+                cy += 17.0;
+
+                let pw_field_state = fields.remote_password.clone();
+                let regen_w = 88.0_f32.min(inner_w * 0.28);
+                let rev_w = 50.0_f32.min(inner_w * 0.18);
+                let pw_field_w = (inner_w - rev_w - regen_w - 12.0).max(0.0);
+                let field_h = 26.0_f32;
+                let rev_act = ModalAction::TogglePasswordReveal;
+                let reveal_button = Some(ModalButtonVisual {
+                    rect: RectF::new(pad + pw_field_w + 6.0, cy, rev_w, field_h),
+                    label: if pw_field_state.reveal_password {
+                        "Hide".to_string()
+                    } else {
+                        "Show".to_string()
+                    },
+                    target: rev_act.clone(),
+                    enabled: true,
+                    active: pw_field_state.reveal_password,
+                    hovered: is_modal_hovered(input.hovered_target, &rev_act),
+                    danger: false,
+                    ui_icon: None,
+                });
+                let pw_err_opt = pw_field_state.error.clone();
+                scroll_fields.push(ModalTextFieldVisual {
+                    rect: RectF::new(pad, cy, pw_field_w, field_h),
+                    field: pw_field_state,
+                    focused: fields.focused == Some(SettingsFieldId::RemotePassword),
+                    target: ModalAction::FocusSettingsField(SettingsFieldId::RemotePassword),
+                    reveal_button,
+                });
+                scroll_buttons.push(ModalButtonVisual {
+                    rect: RectF::new(pad + pw_field_w + 6.0 + rev_w + 6.0, cy, regen_w, field_h),
+                    label: "Regenerate".to_string(),
+                    target: ModalAction::RegenerateRemotePassword,
+                    enabled: true,
+                    active: false,
+                    hovered: is_modal_hovered(
+                        input.hovered_target,
+                        &ModalAction::RegenerateRemotePassword,
+                    ),
+                    danger: false,
+                    ui_icon: None,
+                });
+                cy += field_h + 4.0;
+                if let Some(err) = pw_err_opt {
+                    scroll_labels.push(ModalLabelVisual {
+                        x: pad,
+                        y: cy,
+                        max_w: inner_w,
+                        text: err,
+                        bold: false,
+                        muted: false,
+                        danger: true,
+                        scale: 0.8,
+                    });
+                    cy += 16.0;
+                }
+                cy += 6.0;
+
+                // 4. Single Remote Access Toggle (starts/stops BOTH local 127.0.0.1 and Cloudflare)
+                let toggle = ModalAction::ToggleRemoteEnabled;
+                let show_retry = matches!(
+                    input.remote_tunnel,
+                    RemoteTunnelState::Reconnecting { .. } | RemoteTunnelState::Error { .. }
+                );
+                if show_retry {
+                    let retry_w = 76.0_f32.min(inner_w * 0.28);
+                    let toggle_w = (inner_w - retry_w - gap).max(0.0);
+                    scroll_buttons.push(ModalButtonVisual {
+                        rect: RectF::new(pad, cy, toggle_w, row_h),
+                        label: if input.config.remote.enabled {
+                            "Remote Access: On".to_string()
+                        } else {
+                            "Remote Access: Off".to_string()
+                        },
+                        target: toggle.clone(),
+                        enabled: true,
+                        active: input.config.remote.enabled,
+                        hovered: is_modal_hovered(input.hovered_target, &toggle),
+                        danger: false,
+                        ui_icon: Some(UiIconId::Globe),
+                    });
+                    scroll_buttons.push(ModalButtonVisual {
+                        rect: RectF::new(pad + toggle_w + gap, cy, retry_w, row_h),
+                        label: "Retry".to_string(),
+                        target: ModalAction::RetryRemoteTunnel,
+                        enabled: true,
+                        active: true,
+                        hovered: is_modal_hovered(
+                            input.hovered_target,
+                            &ModalAction::RetryRemoteTunnel,
+                        ),
+                        danger: matches!(input.remote_tunnel, RemoteTunnelState::Error { .. }),
+                        ui_icon: None,
+                    });
+                } else {
+                    scroll_buttons.push(ModalButtonVisual {
+                        rect: RectF::new(pad, cy, inner_w, row_h),
+                        label: if input.config.remote.enabled {
+                            "Remote Access: On".to_string()
+                        } else {
+                            "Remote Access: Off".to_string()
+                        },
+                        target: toggle.clone(),
+                        enabled: true,
+                        active: input.config.remote.enabled,
+                        hovered: is_modal_hovered(input.hovered_target, &toggle),
+                        danger: false,
+                        ui_icon: Some(UiIconId::Globe),
+                    });
+                }
+                cy += row_h + 8.0;
+
+                // 5. Status + Progress Bar directly underneath the Remote Access button
                 let (status_text, status_bold, status_muted, status_danger) =
                     match input.remote_tunnel {
                         RemoteTunnelState::Disabled => {
-                            ("Status: Disabled".to_string(), false, true, false)
+                            if input.config.remote.enabled {
+                                ("Status: Starting local & Cloudflare...".to_string(), true, false, false)
+                            } else {
+                                ("Status: Off".to_string(), false, true, false)
+                            }
                         }
                         RemoteTunnelState::Connecting {
                             stage,
@@ -1751,46 +1952,22 @@ fn build_settings_modal(
                     bold: status_bold,
                     muted: status_muted,
                     danger: status_danger,
-                    scale: 0.84,
+                    scale: 0.82,
                 });
-                cy += 18.0;
-
-                let (public_text, public_muted) = match input.remote_tunnel {
-                    RemoteTunnelState::Connected { public_url, .. } => {
-                        (format!("Public: {public_url}"), false)
-                    }
-                    RemoteTunnelState::Reconnecting {
-                        public_url: Some(url),
-                        ..
-                    } => (format!("Public: {url}"), true),
-                    RemoteTunnelState::Connecting { detail, .. } if !detail.trim().is_empty() => {
-                        (format!("Public: {detail}"), true)
-                    }
-                    RemoteTunnelState::Connecting { .. } => {
-                        ("Public: Connecting...".to_string(), true)
-                    }
-                    RemoteTunnelState::Disabled
-                    | RemoteTunnelState::Reconnecting {
-                        public_url: None, ..
-                    }
-                    | RemoteTunnelState::Error { .. } => {
-                        ("Public: \u{2014}".to_string(), true)
-                    }
-                };
-                scroll_labels.push(ModalLabelVisual {
-                    x: pad,
-                    y: cy,
-                    max_w: inner_w,
-                    text: public_text,
-                    bold: false,
-                    muted: public_muted,
-                    danger: false,
-                    scale: 0.84,
-                });
-                cy += 18.0;
+                cy += 17.0;
 
                 match input.remote_tunnel {
-                    RemoteTunnelState::Disabled => {}
+                    RemoteTunnelState::Disabled => {
+                        if input.config.remote.enabled {
+                            scroll_progress_bars.push(ModalProgressBarVisual {
+                                rect: RectF::new(pad, cy, inner_w, 8.0),
+                                progress: 0.05,
+                                danger: false,
+                                active: true,
+                            });
+                            cy += 8.0 + gap;
+                        }
+                    }
                     RemoteTunnelState::Connecting { progress_pct, .. } => {
                         scroll_progress_bars.push(ModalProgressBarVisual {
                             rect: RectF::new(pad, cy, inner_w, 8.0),
@@ -1875,336 +2052,14 @@ fn build_settings_modal(
                     _ => {}
                 }
 
-                let has_public_url = match input.remote_tunnel {
-                    RemoteTunnelState::Connected { public_url, .. } => !public_url.is_empty(),
-                    RemoteTunnelState::Reconnecting {
-                        public_url: Some(url),
-                        ..
-                    } => !url.is_empty(),
-                    _ => false,
-                };
-                let has_active_password = !input.config.remote.password.is_empty();
-                let show_retry = matches!(
-                    input.remote_tunnel,
-                    RemoteTunnelState::Reconnecting { .. } | RemoteTunnelState::Error { .. }
-                );
-                if show_retry {
-                    let btn_w = ((inner_w - gap * 2.0) / 3.0).max(0.0);
-                    scroll_buttons.push(ModalButtonVisual {
-                        rect: RectF::new(pad, cy, btn_w, row_h),
-                        label: "Copy URL".to_string(),
-                        target: ModalAction::CopyPublicUrl,
-                        enabled: has_public_url,
-                        active: false,
-                        hovered: is_modal_hovered(
-                            input.hovered_target,
-                            &ModalAction::CopyPublicUrl,
-                        ),
-                        danger: false,
-                        ui_icon: Some(UiIconId::Copy),
-                    });
-                    scroll_buttons.push(ModalButtonVisual {
-                        rect: RectF::new(pad + btn_w + gap, cy, btn_w, row_h),
-                        label: "Copy Token".to_string(),
-                        target: ModalAction::CopyRemoteToken,
-                        enabled: has_active_password,
-                        active: false,
-                        hovered: is_modal_hovered(
-                            input.hovered_target,
-                            &ModalAction::CopyRemoteToken,
-                        ),
-                        danger: false,
-                        ui_icon: Some(UiIconId::Copy),
-                    });
-                    scroll_buttons.push(ModalButtonVisual {
-                        rect: RectF::new(pad + (btn_w + gap) * 2.0, cy, btn_w, row_h),
-                        label: "Retry".to_string(),
-                        target: ModalAction::RetryRemoteTunnel,
-                        enabled: true,
-                        active: true,
-                        hovered: is_modal_hovered(
-                            input.hovered_target,
-                            &ModalAction::RetryRemoteTunnel,
-                        ),
-                        danger: matches!(input.remote_tunnel, RemoteTunnelState::Error { .. }),
-                        ui_icon: None,
-                    });
-                } else {
-                    let btn_w = ((inner_w - gap) * 0.5).max(0.0);
-                    scroll_buttons.push(ModalButtonVisual {
-                        rect: RectF::new(pad, cy, btn_w, row_h),
-                        label: "Copy URL".to_string(),
-                        target: ModalAction::CopyPublicUrl,
-                        enabled: has_public_url,
-                        active: false,
-                        hovered: is_modal_hovered(
-                            input.hovered_target,
-                            &ModalAction::CopyPublicUrl,
-                        ),
-                        danger: false,
-                        ui_icon: Some(UiIconId::Copy),
-                    });
-                    scroll_buttons.push(ModalButtonVisual {
-                        rect: RectF::new(pad + btn_w + gap, cy, btn_w, row_h),
-                        label: "Copy Token".to_string(),
-                        target: ModalAction::CopyRemoteToken,
-                        enabled: has_active_password,
-                        active: false,
-                        hovered: is_modal_hovered(
-                            input.hovered_target,
-                            &ModalAction::CopyRemoteToken,
-                        ),
-                        danger: false,
-                        ui_icon: Some(UiIconId::Copy),
-                    });
-                }
-                cy += row_h + gap;
-
-                let toggle = ModalAction::ToggleRemoteEnabled;
-                scroll_buttons.push(ModalButtonVisual {
-                    rect: RectF::new(pad, cy, inner_w, row_h),
-                    label: if input.config.remote.enabled {
-                        "Remote Access: On".to_string()
-                    } else {
-                        "Remote Access: Off".to_string()
-                    },
-                    target: toggle.clone(),
-                    enabled: true,
-                    active: input.config.remote.enabled,
-                    hovered: is_modal_hovered(input.hovered_target, &toggle),
-                    danger: false,
-                    ui_icon: Some(UiIconId::Globe),
-                });
-                cy += row_h + pad;
-
+                cy += pad - gap;
                 scroll_cards.push(ModalSectionCard {
                     rect: RectF::new(0.0, card_y, content_w, cy - card_y),
-                    title: Some("Cloudflare & Local Remote".to_string()),
+                    title: Some("Remote Access".to_string()),
                 });
                 cy += 10.0;
 
-                // Card 2: Remote Settings (password + Regenerate, bind, port, proxy, controls)
-                let settings_card_y = cy;
-                cy += 24.0;
-
-                scroll_labels.push(ModalLabelVisual {
-                    x: pad,
-                    y: cy,
-                    max_w: inner_w,
-                    text: "Remote Password (min 12 chars)".to_string(),
-                    bold: false,
-                    muted: false,
-                    danger: false,
-                    scale: 0.84,
-                });
-                cy += 17.0;
-
-                let pw_field_state = fields.remote_password.clone();
-                let regen_w = 88.0_f32.min(inner_w * 0.28);
-                let rev_w = 50.0_f32.min(inner_w * 0.18);
-                let pw_field_w = (inner_w - rev_w - regen_w - 12.0).max(0.0);
-                let field_h = 26.0_f32;
-                let rev_act = ModalAction::TogglePasswordReveal;
-                let reveal_button = Some(ModalButtonVisual {
-                    rect: RectF::new(pad + pw_field_w + 6.0, cy, rev_w, field_h),
-                    label: if pw_field_state.reveal_password {
-                        "Hide".to_string()
-                    } else {
-                        "Show".to_string()
-                    },
-                    target: rev_act.clone(),
-                    enabled: true,
-                    active: pw_field_state.reveal_password,
-                    hovered: is_modal_hovered(input.hovered_target, &rev_act),
-                    danger: false,
-                    ui_icon: None,
-                });
-                let pw_err_opt = pw_field_state.error.clone();
-                scroll_fields.push(ModalTextFieldVisual {
-                    rect: RectF::new(pad, cy, pw_field_w, field_h),
-                    field: pw_field_state,
-                    focused: fields.focused == Some(SettingsFieldId::RemotePassword),
-                    target: ModalAction::FocusSettingsField(SettingsFieldId::RemotePassword),
-                    reveal_button,
-                });
-                scroll_buttons.push(ModalButtonVisual {
-                    rect: RectF::new(pad + pw_field_w + 6.0 + rev_w + 6.0, cy, regen_w, field_h),
-                    label: "Regenerate".to_string(),
-                    target: ModalAction::RegenerateRemotePassword,
-                    enabled: true,
-                    active: false,
-                    hovered: is_modal_hovered(
-                        input.hovered_target,
-                        &ModalAction::RegenerateRemotePassword,
-                    ),
-                    danger: false,
-                    ui_icon: None,
-                });
-                cy += field_h + 4.0;
-                if let Some(err) = pw_err_opt {
-                    scroll_labels.push(ModalLabelVisual {
-                        x: pad,
-                        y: cy,
-                        max_w: inner_w,
-                        text: err,
-                        bold: false,
-                        muted: false,
-                        danger: true,
-                        scale: 0.8,
-                    });
-                    cy += 16.0;
-                }
-                cy += 4.0;
-
-                cy = push_labeled_field(
-                    &mut scroll_labels,
-                    &mut scroll_fields,
-                    pad,
-                    cy,
-                    inner_w,
-                    "Bind Address",
-                    SettingsFieldId::RemoteBindAddr,
-                    fields,
-                    input.hovered_target,
-                    false,
-                );
-                cy += 4.0;
-                cy = push_labeled_field(
-                    &mut scroll_labels,
-                    &mut scroll_fields,
-                    pad,
-                    cy,
-                    inner_w,
-                    "Port (1..=65535)",
-                    SettingsFieldId::RemotePort,
-                    fields,
-                    input.hovered_target,
-                    false,
-                );
-                cy += 4.0;
-                cy = push_labeled_field(
-                    &mut scroll_labels,
-                    &mut scroll_fields,
-                    pad,
-                    cy,
-                    inner_w,
-                    "Trusted Proxy (none | cloudflare | xff:<hops>)",
-                    SettingsFieldId::RemoteTrustedProxy,
-                    fields,
-                    input.hovered_target,
-                    false,
-                );
-                cy += 4.0;
-                // Quick preset pills for trusted_proxy
-                let preset_w = ((inner_w - gap * 2.0) / 3.0).max(0.0);
-                for (i, preset) in ["none", "cloudflare", "xff:1"].iter().enumerate() {
-                    let act = ModalAction::SetRemoteTrustedProxyPreset((*preset).to_string());
-                    scroll_buttons.push(ModalButtonVisual {
-                        rect: RectF::new(pad + (i as f32) * (preset_w + gap), cy, preset_w, 22.0),
-                        label: (*preset).to_string(),
-                        target: act.clone(),
-                        enabled: true,
-                        active: fields.remote_trusted_proxy.text.eq_ignore_ascii_case(preset),
-                        hovered: is_modal_hovered(input.hovered_target, &act),
-                        danger: false,
-                        ui_icon: None,
-                    });
-                }
-                cy += 28.0;
-                cy = push_labeled_field(
-                    &mut scroll_labels,
-                    &mut scroll_fields,
-                    pad,
-                    cy,
-                    inner_w,
-                    "Trusted Proxy CIDRs (comma-separated)",
-                    SettingsFieldId::RemoteTrustedProxyCidrs,
-                    fields,
-                    input.hovered_target,
-                    false,
-                );
-                cy += 6.0;
-                let http_toggle = ModalAction::ToggleRemoteAllowInsecureHttp;
-                scroll_buttons.push(ModalButtonVisual {
-                    rect: RectF::new(pad, cy, inner_w, row_h),
-                    label: if input.config.remote.allow_insecure_http {
-                        "Allow Insecure HTTP: On".to_string()
-                    } else {
-                        "Allow Insecure HTTP: Off".to_string()
-                    },
-                    target: http_toggle.clone(),
-                    enabled: true,
-                    active: input.config.remote.allow_insecure_http,
-                    hovered: is_modal_hovered(input.hovered_target, &http_toggle),
-                    danger: false,
-                    ui_icon: None,
-                });
-                cy += row_h + gap;
-
-                scroll_buttons.push(ModalButtonVisual {
-                    rect: RectF::new(pad, cy, inner_w, row_h),
-                    label: "Open config.toml".to_string(),
-                    target: ModalAction::OpenConfigFile,
-                    enabled: true,
-                    active: false,
-                    hovered: is_modal_hovered(input.hovered_target, &ModalAction::OpenConfigFile),
-                    danger: false,
-                    ui_icon: Some(UiIconId::ExternalLink),
-                });
-                cy += row_h + gap;
-
-                if confirm_stop_server {
-                    let half_w = ((inner_w - gap) * 0.5).max(0.0);
-                    scroll_buttons.push(ModalButtonVisual {
-                        rect: RectF::new(pad, cy, half_w, row_h),
-                        label: "Confirm Stop All".to_string(),
-                        target: ModalAction::ConfirmStopServer,
-                        enabled: true,
-                        active: false,
-                        hovered: is_modal_hovered(
-                            input.hovered_target,
-                            &ModalAction::ConfirmStopServer,
-                        ),
-                        danger: true,
-                        ui_icon: None,
-                    });
-                    scroll_buttons.push(ModalButtonVisual {
-                        rect: RectF::new(pad + half_w + gap, cy, half_w, row_h),
-                        label: "Cancel".to_string(),
-                        target: ModalAction::CancelStopServer,
-                        enabled: true,
-                        active: false,
-                        hovered: is_modal_hovered(
-                            input.hovered_target,
-                            &ModalAction::CancelStopServer,
-                        ),
-                        danger: false,
-                        ui_icon: None,
-                    });
-                } else {
-                    scroll_buttons.push(ModalButtonVisual {
-                        rect: RectF::new(pad, cy, inner_w, row_h),
-                        label: "Stop Background Server & Quit".to_string(),
-                        target: ModalAction::RequestStopServer,
-                        enabled: true,
-                        active: false,
-                        hovered: is_modal_hovered(
-                            input.hovered_target,
-                            &ModalAction::RequestStopServer,
-                        ),
-                        danger: true,
-                        ui_icon: None,
-                    });
-                }
-                cy += row_h + pad;
-
-                scroll_cards.push(ModalSectionCard {
-                    rect: RectF::new(0.0, settings_card_y, content_w, cy - settings_card_y),
-                    title: Some("Remote Settings".to_string()),
-                });
-                cy += 10.0;
-
-                // Card 3: Tunnel Log (header + Copy Log + latest 12 entries)
+                // Card 2: Tunnel Log (UTC) directly below Remote Access card
                 let log_card_y = cy;
                 let copy_log_w = 82.0_f32.min(inner_w * 0.4).max(0.0);
                 scroll_buttons.push(ModalButtonVisual {

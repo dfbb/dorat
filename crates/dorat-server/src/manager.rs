@@ -21,7 +21,7 @@ use dorat_core::protocol::{
     read_ipc_frame, write_ipc_frame,
 };
 use dorat_core::security::{
-    AuthGuard, TrustedProxy, parse_cidrs, validate_password_strength,
+    AuthGuard, TrustedProxy, validate_password_strength,
 };
 use dorat_core::theme::{resolve_theme_spec, resolve_theme_watch_targets};
 use dorat_core::workspace::{
@@ -296,13 +296,10 @@ impl ServerManager {
             }
         }
 
-        let trusted_proxy =
-            TrustedProxy::parse(&cfg.remote.trusted_proxy).unwrap_or(TrustedProxy::None);
-        let trusted_cidrs = parse_cidrs(&cfg.remote.trusted_proxy_cidrs).unwrap_or_default();
         let auth_guard = Arc::new(AuthGuard::new(
             &cfg.remote.password,
-            trusted_proxy,
-            trusted_cidrs,
+            TrustedProxy::None,
+            Vec::new(),
         ));
 
         let state_path = opts.history_dir.join("state.json");
@@ -566,12 +563,8 @@ impl ServerManager {
                     let mut guard = self.config.lock().unwrap_or_else(|e| e.into_inner());
                     guard.remote.password = cfg.remote.password.clone();
                 }
-                let trusted_proxy = TrustedProxy::parse(&cfg.remote.trusted_proxy)
-                    .unwrap_or(TrustedProxy::None);
-                let trusted_cidrs =
-                    parse_cidrs(&cfg.remote.trusted_proxy_cidrs).unwrap_or_default();
                 self.auth_guard
-                    .update_proxy_policy(trusted_proxy, trusted_cidrs);
+                    .update_proxy_policy(TrustedProxy::None, Vec::new());
                 if populated || !self.auth_guard.has_valid_password() {
                     self.auth_guard.update_password(&cfg.remote.password);
                 }
@@ -881,12 +874,9 @@ impl ServerManager {
             self.history_writer.flush().await;
         }
 
-        // 2. Update proxy policy on AuthGuard.
-        let trusted_proxy =
-            TrustedProxy::parse(&new_cfg.remote.trusted_proxy).unwrap_or(TrustedProxy::None);
-        let trusted_cidrs = parse_cidrs(&new_cfg.remote.trusted_proxy_cidrs).unwrap_or_default();
+        // 2. Keep local HTTP proxy policy locked to None (127.0.0.1 loopback only).
         self.auth_guard
-            .update_proxy_policy(trusted_proxy, trusted_cidrs);
+            .update_proxy_policy(TrustedProxy::None, Vec::new());
 
         // 3. Synchronize AuthGuard, local HTTP/WS listener, and persistent Cloudflare Quick Tunnel.
         let password_changed = new_cfg.remote.password != old_cfg.remote.password;
@@ -930,9 +920,7 @@ impl ServerManager {
             }
 
             let listener_changed = new_cfg.remote.enabled != old_cfg.remote.enabled
-                || new_cfg.remote.bind_addr != old_cfg.remote.bind_addr
-                || new_cfg.remote.port != old_cfg.remote.port
-                || new_cfg.remote.allow_insecure_http != old_cfg.remote.allow_insecure_http;
+                || new_cfg.remote.port != old_cfg.remote.port;
             if self.opts.enable_remote_http {
                 let need_rebind = listener_changed || self.remote_http.lock().await.is_none();
                 if need_rebind {
@@ -940,8 +928,7 @@ impl ServerManager {
                 }
             }
 
-            // NEVER restart an already-running tunnel when only password, bind_addr, port,
-            // or allow_insecure_http change.
+            // NEVER restart an already-running tunnel when only password or local port changes.
             if self.opts.enable_cloudflare_tunnel {
                 self.ensure_remote_tunnel_running().await;
             } else {
@@ -1469,7 +1456,7 @@ impl ServerManager {
 
         ServerStatus {
             pid: std::process::id(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: dorat_core::DORAT_BUILD_VERSION.to_string(),
             vt_build_id: dorat_vt::vt_build_id().to_string(),
             workspace_count,
             tab_count,
@@ -2153,7 +2140,7 @@ impl ServerManager {
         let welcome = ServerControl::Welcome {
             protocol_version: PROTOCOL_VERSION,
             vt_build_id: dorat_vt::vt_build_id().to_string(),
-            server_version: env!("CARGO_PKG_VERSION").to_string(),
+            server_version: dorat_core::DORAT_BUILD_VERSION.to_string(),
             server_pid: std::process::id(),
             server_instance_id: self.server_instance_id.clone(),
             resize_pull_scrollback: !cfg!(target_os = "windows"),
@@ -2935,6 +2922,7 @@ impl ServerManager {
         let mut state_dirty = false;
         let mut persist_needed = false;
         let mut status_events = Vec::new();
+        let mut pending_osc_title: Option<String> = None;
 
         for ev in events {
             match ev {
@@ -2949,13 +2937,10 @@ impl ServerManager {
                     status_events.push(StatusInputEvent::ProgressReport(state, progress));
                 }
                 TerminalEvent::TitleChanged(title) => {
-                    // Feed raw OSC title BEFORE `store.set_tab_title` applies CWD fallback.
+                    // Feed raw OSC title to `TabAgentStatusTracker` FIRST so agent identity
+                    // is known before deciding whether to apply the title to `TabMeta`.
                     status_events.push(StatusInputEvent::TitleChanged(title.clone()));
-                    let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-                    if store.set_tab_title(tab_id, title).is_ok() {
-                        state_dirty = true;
-                        persist_needed = true;
-                    }
+                    pending_osc_title = Some(title);
                 }
                 TerminalEvent::PwdChanged(raw_uri) => {
                     if let Some(path) =
@@ -3033,6 +3018,7 @@ impl ServerManager {
             }
         }
 
+        let mut suppress_osc_title = false;
         if (!status_events.is_empty() || had_pty_output)
             && let Some(tab) = self.tab_session(tab_id)
         {
@@ -3056,8 +3042,19 @@ impl ServerManager {
                 if had_pty_output {
                     tracker.note_pty_output(ctx);
                 }
+                suppress_osc_title = tracker.suppresses_osc_tab_title();
             });
             self.commit_tab_agent_status(tab_id, status, hint);
+        }
+
+        if let Some(title) = pending_osc_title
+            && !suppress_osc_title
+        {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            if store.set_tab_title(tab_id, title).is_ok() {
+                state_dirty = true;
+                persist_needed = true;
+            }
         }
 
         if persist_needed {

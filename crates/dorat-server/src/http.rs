@@ -1,13 +1,11 @@
 //! Single-port HTTP/1.1 + WebSocket remote entry for `dorat server`.
 //!
 //! Supports two explicit request transports:
-//! - [`RequestTransport::LocalTcp`]: loopback/local TCP listener (`is_direct_tls` is always `false`;
-//!   external HTTPS/WSS is provided via reverse proxies configured through `remote.trusted_proxy`
-//!   and `remote.trusted_proxy_cidrs`).
+//! - [`RequestTransport::LocalTcp`]: loopback-only TCP listener strictly bound to `127.0.0.1:<port>`
+//!   (no reverse-proxy header trust).
 //! - [`RequestTransport::CloudflareTunnel`]: in-process Cloudflare Quick Tunnel QUIC `DataStream`
 //!   bridge (`ServerTunnelOrigin`), which always treats traffic as HTTPS terminated at Cloudflare
-//!   Edge and strictly enforces `Origin == https://<public_hostname>` independent of
-//!   `remote.trusted_proxy`.
+//!   Edge and strictly enforces `Origin == https://<public_hostname>`.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -24,8 +22,8 @@ use dorat_core::protocol::{
 };
 use dorat_core::security::{
     AuthResult, REMOTE_PASSWORD_HEADER, SecurityError, TrustedProxy, canonical_ip,
-    extract_session_cookie, format_clear_session_cookie, format_session_cookie, is_loopback_ip,
-    parse_cidrs, validate_password_strength, validate_remote_bind_addr,
+    extract_session_cookie, format_clear_session_cookie, format_session_cookie,
+    validate_password_strength,
 };
 use dorat_tunnel::{
     QuicBidiStream, TunnelHttpRequest, TunnelHttpResponse, TunnelOrigin, TunnelWsDecision,
@@ -237,8 +235,8 @@ impl Drop for RegisteredClientGuard {
     }
 }
 
-/// Validates `RemoteConfig` against all security policies and starts the single-port
-/// HTTP/1.1 + WebSocket server bound to `(cfg.bind_addr, cfg.port)`.
+/// Validates `RemoteConfig` and starts the single-port HTTP/1.1 + WebSocket server
+/// strictly bound to `127.0.0.1:<cfg.port>`.
 pub async fn spawn_remote_http(
     cfg: &RemoteConfig,
     manager: Arc<ServerManager>,
@@ -248,22 +246,12 @@ pub async fn spawn_remote_http(
     }
 
     validate_password_strength(&cfg.password)?;
-    let bind_ip = validate_remote_bind_addr(&cfg.bind_addr, cfg.allow_insecure_http)?;
-    let trusted_proxy = TrustedProxy::parse(&cfg.trusted_proxy)?;
-    let trusted_cidrs = parse_cidrs(&cfg.trusted_proxy_cidrs)?;
-
-    if !is_loopback_ip(bind_ip) && cfg.allow_insecure_http {
-        tracing::warn!(
-            bind_addr = %cfg.bind_addr,
-            port = cfg.port,
-            "binding plaintext HTTP/WS on non-loopback address because remote.allow_insecure_http = true"
-        );
-    }
+    let bind_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
     // Keep ServerManager's shared AuthGuard synchronized with `cfg` without clearing
     // valid sessions unnecessarily during listener-only rebinds (e.g. port changes).
     let auth = manager.auth_guard();
-    auth.update_proxy_policy(trusted_proxy, trusted_cidrs);
+    auth.update_proxy_policy(TrustedProxy::None, Vec::new());
     if !auth.has_valid_password() || manager.config().remote.password != cfg.password {
         auth.update_password(&cfg.password);
     }

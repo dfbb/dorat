@@ -120,7 +120,7 @@ fn test_remote_snapshot_reapplies_local_theme_preserving_dynamic_osc() {
     let welcome = WireFrame::server_control(&ServerControl::Welcome {
         protocol_version: PROTOCOL_VERSION,
         vt_build_id: vt_build_id().to_string(),
-        server_version: "0.1.0".to_string(),
+        server_version: dorat_core::DORAT_BUILD_VERSION.to_string(),
         server_pid: 4242,
         server_instance_id: "inst-remote-1".to_string(),
         resize_pull_scrollback: false,
@@ -3085,7 +3085,8 @@ fn test_settings_remote_modal_renders_progress_status_latency_error_and_logs() {
         *category = SettingsCategory::Remote;
     }
 
-    // 1. Disabled + empty password: no progress bar, 3 cards present, Remote Access toggle ENABLED.
+    // 1. Disabled + empty password: no progress bar, 2 clean cards (Remote Access + Tunnel Log),
+    //    zero proxy/bind-address fields, Remote Access toggle ENABLED.
     let scene_disabled = view
         .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
         .unwrap();
@@ -3095,19 +3096,20 @@ fn test_settings_remote_modal_renders_progress_status_latency_error_and_logs() {
         modal_disabled
             .scroll_cards
             .iter()
-            .any(|c| c.title.as_deref() == Some("Cloudflare & Local Remote"))
-    );
-    assert!(
-        modal_disabled
-            .scroll_cards
-            .iter()
-            .any(|c| c.title.as_deref() == Some("Remote Settings"))
+            .any(|c| c.title.as_deref() == Some("Remote Access"))
     );
     assert!(
         modal_disabled
             .scroll_cards
             .iter()
             .any(|c| c.title.as_deref() == Some("Tunnel Log (UTC)"))
+    );
+    assert!(
+        !modal_disabled
+            .scroll_labels
+            .iter()
+            .any(|l| l.text.contains("Trusted Proxy") || l.text.contains("Bind Address")),
+        "Settings -> Remote must not expose proxy or non-127.0.0.1 bind settings"
     );
     let toggle = modal_disabled
         .scroll_buttons
@@ -3121,6 +3123,29 @@ fn test_settings_remote_modal_renders_progress_status_latency_error_and_logs() {
             .iter()
             .any(|b| b.target == ModalAction::RegenerateRemotePassword && b.enabled)
     );
+    // Also verify build-version skew notice fires for stale server_version while keeping snapshot compat.
+    let mut skew_check = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    skew_check
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                vt_build_id: vt_build_id().to_string(),
+                server_version: "0.0.0-stale".to_string(),
+                server_pid: 99,
+                server_instance_id: "stale-inst".to_string(),
+                resize_pull_scrollback: true,
+                scrollback_max_bytes: 1024 * 1024,
+                continuation_max_bytes: 65536,
+                is_local: true,
+                conpty_fallback: false,
+                client_id: 1,
+                search_url_template: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(skew_check.version_skew_notice);
+    assert!(skew_check.prefer_snapshot());
 
     // 2. Connecting (ConnectingQuic, 65%): progress == 0.65, danger == false, emits track+fill quads.
     view.local_config.remote.enabled = true;

@@ -1127,28 +1127,6 @@ impl ClientRuntime {
                     }
                 }
             }
-            ModalAction::ToggleRemoteAllowInsecureHttp => {
-                if !view.is_remote {
-                    let next = !view.local_config.remote.allow_insecure_http;
-                    self.persist_and_apply_config_patch(
-                        view,
-                        ConfigPatch::RemoteAllowInsecureHttp(next),
-                        actions,
-                    );
-                }
-            }
-            ModalAction::SetRemoteTrustedProxyPreset(preset) => {
-                if !view.is_remote {
-                    if let ActiveModal::Settings { fields, .. } = &mut view.active_modal {
-                        fields.remote_trusted_proxy.set_text(&preset);
-                    }
-                    self.persist_and_apply_config_patch(
-                        view,
-                        ConfigPatch::RemoteTrustedProxy(preset),
-                        actions,
-                    );
-                }
-            }
             ModalAction::FitRemotePty => {
                 let mut eff = ViewEffects::default();
                 view.replace_active_modal(ActiveModal::None, &mut eff);
@@ -2750,11 +2728,7 @@ fn apply_config_patch_in_memory(cfg: &mut Config, patch: ConfigPatch, is_macos: 
         ConfigPatch::UrlClickMode(m) => cfg.content.url_click_mode = m,
         ConfigPatch::RemoteEnabled(en) => cfg.remote.enabled = en,
         ConfigPatch::RemotePassword(pw) => cfg.remote.password = pw,
-        ConfigPatch::RemoteBindAddr(addr) => cfg.remote.bind_addr = addr,
         ConfigPatch::RemotePort(port) => cfg.remote.port = port.max(1),
-        ConfigPatch::RemoteTrustedProxy(tp) => cfg.remote.trusted_proxy = tp,
-        ConfigPatch::RemoteTrustedProxyCidrs(cidrs) => cfg.remote.trusted_proxy_cidrs = cidrs,
-        ConfigPatch::RemoteAllowInsecureHttp(allow) => cfg.remote.allow_insecure_http = allow,
         ConfigPatch::Keybinding(action, binding) => cfg.keybindings.set(action, binding),
         ConfigPatch::ResetAllKeybindings => cfg.keybindings.reset_all(is_macos),
     }

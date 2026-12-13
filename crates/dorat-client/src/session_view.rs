@@ -227,6 +227,7 @@ pub struct WindowSessionView {
     pub focused: bool,
     pub is_remote: bool,
     pub version_skew_notice: bool,
+    vt_build_mismatch: bool,
     pub conpty_fallback: bool,
     pub remote_listening: Option<String>,
     pub remote_tunnel: RemoteTunnelState,
@@ -316,6 +317,7 @@ impl WindowSessionView {
             focused: true,
             is_remote,
             version_skew_notice: false,
+            vt_build_mismatch: false,
             conpty_fallback: false,
             remote_listening: None,
             remote_tunnel: RemoteTunnelState::Disabled,
@@ -711,7 +713,7 @@ impl WindowSessionView {
     }
 
     pub fn prefer_snapshot(&self) -> bool {
-        !self.version_skew_notice
+        !self.vt_build_mismatch
     }
 
     /// Converts the resolved local `GhosttyTheme` into `dorat_vt::ThemeColors`.
@@ -987,7 +989,21 @@ impl WindowSessionView {
                 };
                 self.is_remote = !is_local || !self.client_kind.is_local();
                 self.conpty_fallback = conpty_fallback;
-                self.version_skew_notice = vt_build_id != dorat_vt::vt_build_id();
+                let vt_mismatch = vt_build_id != dorat_vt::vt_build_id();
+                let build_mismatch = self
+                    .server_version
+                    .as_deref()
+                    .is_some_and(|v| !v.is_empty() && v != dorat_core::DORAT_BUILD_VERSION);
+                self.vt_build_mismatch = vt_mismatch;
+                self.version_skew_notice = vt_mismatch || build_mismatch;
+                if build_mismatch {
+                    tracing::warn!(
+                        server_version = self.server_version.as_deref().unwrap_or(""),
+                        client_version = dorat_core::DORAT_BUILD_VERSION,
+                        server_pid,
+                        "connected to an older/mismatched dorat server build; restart server when idle"
+                    );
+                }
                 self.attached_tab_id = None;
                 self.last_sent_resize = None;
 
