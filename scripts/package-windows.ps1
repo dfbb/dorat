@@ -131,15 +131,15 @@ if (-not (Test-Path $ExpectedStaticLib)) {
             $env:ZIG_GLOBAL_CACHE_DIR = $DepsCache
             & zig build `
                 --prefix $VtOutDir `
-                -Demit-lib-vt `
-                -Doptimize=ReleaseFast `
-                -Dsimd=true `
-                -Dstrip=true `
-                -Dcpu=baseline `
-                -Demit-xcframework=false `
-                -Dvt-features=-kitty-graphics `
-                -Dlib-version-string=1.1.0 `
-                -Dtarget=$ZigTarget
+                "-Demit-lib-vt" `
+                "-Doptimize=ReleaseFast" `
+                "-Dsimd=true" `
+                "-Dstrip=true" `
+                "-Dcpu=baseline" `
+                "-Demit-xcframework=false" `
+                "-Dvt-features=-kitty-graphics" `
+                "-Dlib-version-string=1.1.0" `
+                "-Dtarget=$ZigTarget"
             if ($LASTEXITCODE -ne 0) {
                 throw "zig build libghostty-vt failed with exit code $LASTEXITCODE"
             }

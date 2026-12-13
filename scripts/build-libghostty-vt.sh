@@ -168,7 +168,7 @@ set +e
   ZIG_GLOBAL_CACHE_DIR="${EMPTY_CACHE}" \
     "${ZIG_BIN}" build \
       --system "${DEPS_CACHE}/p" \
-      "${ZIG_EXTRA_ARGS[@]}" \
+      ${ZIG_EXTRA_ARGS[@]+"${ZIG_EXTRA_ARGS[@]}"} \
       --prefix "${OUT_PREFIX}" \
       -Demit-lib-vt \
       -Doptimize=ReleaseFast \
