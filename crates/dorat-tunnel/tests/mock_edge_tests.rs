@@ -1094,35 +1094,58 @@ async fn live_quick_tunnel_smoke() {
     );
     let connector = TlsConnector::from(tls_cfg);
 
-    // Wait for trycloudflare.com DNS propagation and verify HTTPS GET /smoke.
+    // Wait briefly for *.trycloudflare.com DNS propagation before querying system DNS
+    // (macOS mDNSResponder negative-caches NXDOMAIN if queried immediately at t=0).
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    // Verify HTTPS GET /smoke over the live public URL.
     let mut http_ok = false;
     for attempt in 1..=12 {
-        if let Ok(tcp) = tokio::net::TcpStream::connect((hostname.as_str(), 443)).await {
-            let sni = ServerName::try_from(hostname.clone()).unwrap();
-            if let Ok(tls) = connector.connect(sni, tcp).await {
-                let io = TokioIo::new(tls);
-                if let Ok((mut sender, conn)) = http1::handshake(io).await {
-                    tokio::spawn(async move {
-                        let _ = conn.await;
-                    });
-                    let req = http::Request::builder()
-                        .method(http::Method::GET)
-                        .uri("/smoke")
-                        .header(header::HOST, &hostname)
-                        .header(header::CONNECTION, "close")
-                        .body(Empty::<Bytes>::new())
-                        .unwrap();
-                    if let Ok(resp) = sender.send_request(req).await {
-                        let status = resp.status();
-                        let body = resp.into_body().collect().await.unwrap().to_bytes();
-                        if status == StatusCode::OK && body.as_ref() == b"<h1>hello dorat</h1>" {
-                            http_ok = true;
-                            break;
+        match tokio::net::TcpStream::connect((hostname.as_str(), 443)).await {
+            Ok(tcp) => {
+                let sni = ServerName::try_from(hostname.clone()).unwrap();
+                match connector.connect(sni, tcp).await {
+                    Ok(tls) => {
+                        let io = TokioIo::new(tls);
+                        match http1::handshake(io).await {
+                            Ok((mut sender, conn)) => {
+                                tokio::spawn(async move {
+                                    let _ = conn.await;
+                                });
+                                let req = http::Request::builder()
+                                    .method(http::Method::GET)
+                                    .uri("/smoke")
+                                    .header(header::HOST, &hostname)
+                                    .header(header::CONNECTION, "close")
+                                    .body(Empty::<Bytes>::new())
+                                    .unwrap();
+                                match sender.send_request(req).await {
+                                    Ok(resp) => {
+                                        let status = resp.status();
+                                        let body = resp
+                                            .into_body()
+                                            .collect()
+                                            .await
+                                            .unwrap()
+                                            .to_bytes();
+                                        if status == StatusCode::OK
+                                            && body.as_ref() == b"<h1>hello dorat</h1>"
+                                        {
+                                            http_ok = true;
+                                            break;
+                                        }
+                                        eprintln!("attempt {attempt}: status={status}");
+                                    }
+                                    Err(e) => eprintln!("attempt {attempt}: http err={e}"),
+                                }
+                            }
+                            Err(e) => eprintln!("attempt {attempt}: handshake err={e}"),
                         }
-                        eprintln!("attempt {attempt}: status={status}");
                     }
+                    Err(e) => eprintln!("attempt {attempt}: tls err={e}"),
                 }
             }
+            Err(e) => eprintln!("attempt {attempt}: tcp/dns err={e}"),
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
