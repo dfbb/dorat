@@ -28,9 +28,9 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearanceCustomization, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationDelegate, NSBackingStoreType, NSBeep, NSColor, NSCursor, NSEvent,
-    NSEventModifierFlags, NSEventType, NSImage, NSMenu, NSMenuItem, NSPasteboard,
-    NSPasteboardTypeString, NSRequestUserAttentionType, NSScreen, NSTextInputClient,
+    NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSBeep, NSColor,
+    NSCursor, NSEvent, NSEventModifierFlags, NSEventType, NSImage, NSMenu, NSMenuItem,
+    NSPasteboard, NSPasteboardTypeString, NSRequestUserAttentionType, NSScreen, NSTextInputClient,
     NSTrackingRectTag, NSView, NSWindow, NSWindowDelegate, NSWindowOcclusionState,
     NSWindowStyleMask, NSWindowTitleVisibility,
 };
@@ -133,6 +133,7 @@ struct AppState {
     app_icon_cache: HashMap<u8, Retained<NSImage>>,
     cached_monospace_fonts: Option<Vec<String>>,
     geometry_save_seq: u64,
+    app_quitting_confirmed: bool,
     launch_error: Option<GuiError>,
     menu_handler: Option<Retained<DoratMenuHandler>>,
     _app_delegate: Option<Retained<DoratAppDelegate>>,
@@ -198,6 +199,7 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
             app_icon_cache,
             cached_monospace_fonts: None,
             geometry_save_seq: 0,
+            app_quitting_confirmed: false,
             launch_error: None,
             menu_handler: Some(menu_handler),
             _app_delegate: Some(app_delegate),
@@ -1055,7 +1057,7 @@ fn schedule_status_anim_wake(entry: &mut WindowEntry, now: Instant, delay_ms: u6
                     return false;
                 }
                 e.status_anim_deadline = None;
-                e.is_visible && e.runtime.active_animation_interval_ms().is_some()
+                e.is_visible && e.runtime.next_animation_delay_ms().is_some()
             })
             .unwrap_or(false);
             if should_wake && !wake_pending.swap(true, Ordering::SeqCst) {
@@ -1779,6 +1781,9 @@ fn render_window(window_id: u64, force: bool) {
 }
 
 fn terminate_application(mtm: MainThreadMarker) {
+    with_app_state(|state| {
+        state.app_quitting_confirmed = true;
+    });
     let app = NSApplication::sharedApplication(mtm);
     app.terminate(None);
 }
@@ -1889,6 +1894,40 @@ define_class!(
             true
         }
 
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _sender: &NSApplication) -> NSApplicationTerminateReply {
+            let prompt_target = with_app_state(|state| {
+                if state.app_quitting_confirmed || state.windows.is_empty() {
+                    return None;
+                }
+                let target_id = state
+                    .active_window_id
+                    .filter(|id| state.windows.contains_key(id))
+                    .or_else(|| state.windows.keys().next().copied())?;
+                let entry = state.windows.get_mut(&target_id)?;
+                if entry.runtime.is_remote() {
+                    state.app_quitting_confirmed = true;
+                    return None;
+                }
+                entry.is_visible = true;
+                Some((entry.window.clone(), Arc::clone(&entry.runtime)))
+            })
+            .flatten();
+
+            if let Some((window, rt)) = prompt_target {
+                window.makeKeyAndOrderFront(None);
+                if let Some(mtm) = MainThreadMarker::new() {
+                    let app = NSApplication::sharedApplication(mtm);
+                    #[allow(deprecated)]
+                    app.activateIgnoringOtherApps(true);
+                }
+                rt.request_quit_app();
+                NSApplicationTerminateReply::TerminateCancel
+            } else {
+                NSApplicationTerminateReply::TerminateNow
+            }
+        }
+
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn should_terminate_after_last_window_closed(&self, _sender: &NSApplication) -> bool {
             true
@@ -1944,12 +1983,15 @@ define_class!(
             }
         }
 
-        /// Cmd+Q: closes GUI only — background `dorat server` & sessions remain alive!
+        /// Cmd+Q: for local sessions opens the 5-second countdown quit prompt (defaulting to
+        /// keeping the background server running); for remote sessions quits immediately.
         #[unsafe(method(quitGuiOnly:))]
         fn quit_gui_only(&self, _sender: Option<&AnyObject>) {
-            if let Some(rt) = active_runtime()
-                && rt.is_recording_shortcut()
-            {
+            if let Some(rt) = active_runtime() {
+                if rt.is_recording_shortcut() {
+                    return;
+                }
+                rt.request_quit_app();
                 return;
             }
             if let Some(mtm) = MainThreadMarker::new() {
@@ -2299,6 +2341,29 @@ define_class!(
             let wid = self.ivars().window_id.get();
             sync_backing_scale_and_min_size(wid);
             handle_visibility_event(wid, true);
+        }
+
+        #[unsafe(method(windowShouldClose:))]
+        fn window_should_close(&self, _sender: &NSWindow) -> bool {
+            let wid = self.ivars().window_id.get();
+            let prompt_rt = with_app_state(|state| {
+                if state.app_quitting_confirmed || state.windows.len() > 1 {
+                    return None;
+                }
+                let entry = state.windows.get_mut(&wid)?;
+                if entry.runtime.is_remote() {
+                    return None;
+                }
+                entry.is_visible = true;
+                Some(Arc::clone(&entry.runtime))
+            })
+            .flatten();
+            if let Some(rt) = prompt_rt {
+                rt.request_quit_app();
+                false
+            } else {
+                true
+            }
         }
 
         #[unsafe(method(windowWillClose:))]

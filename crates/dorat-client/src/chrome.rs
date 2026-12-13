@@ -714,6 +714,11 @@ impl ChromeLayout {
 
         // 1. Open foreground modal captures all clicks before popovers/topbar/terminal.
         if let Some(modal) = &self.modal {
+            // Allow clicking the top-bar Settings button again to toggle Settings closed
+            // while clicks anywhere on the terminal area stay captured (never hiding Settings).
+            if self.settings_button.active && self.settings_button.rect.contains(x, y) {
+                return HitTarget::SettingsButton;
+            }
             return modal.hit_test(x, y);
         }
 

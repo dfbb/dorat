@@ -1174,6 +1174,186 @@ fn test_posix_live_bash_env_and_tab_id_injection() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn test_zsh_per_tab_history_survives_etc_zshrc_and_abrupt_kill() {
+    use dorat_pty::shell_hook::{apply_zsh_zdotdir_shim, zsh_has_explicit_command_or_no_rcs};
+    use std::collections::BTreeMap;
+    use std::ffi::{OsStr, OsString};
+    use std::path::{Path, PathBuf};
+
+    assert!(zsh_has_explicit_command_or_no_rcs(&["-c".to_string(), "echo hi".to_string()]));
+    assert!(zsh_has_explicit_command_or_no_rcs(&["-f".to_string()]));
+    assert!(zsh_has_explicit_command_or_no_rcs(&["--no-rcs".to_string()]));
+    assert!(!zsh_has_explicit_command_or_no_rcs(&[]));
+    assert!(!zsh_has_explicit_command_or_no_rcs(&["-i".to_string(), "-l".to_string()]));
+
+    let base = std::env::temp_dir().join(format!(
+        "dorat-zsh-hist-iso-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let fake_home = base.join("home");
+    let tab_a_dir = base.join("tab-a");
+    let tab_b_dir = base.join("tab-b");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&tab_a_dir).unwrap();
+    std::fs::create_dir_all(&tab_b_dir).unwrap();
+
+    // Simulate user ~/.zshrc (and Oh My Zsh) aggressively overriding HISTFILE + SHARE_HISTORY
+    // and pre-seeding global ~/.zsh_history with polluting entries.
+    std::fs::write(
+        fake_home.join(".zsh_history"),
+        "echo GLOBAL_POLLUTION_ENTRY_000\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fake_home.join(".zshrc"),
+        "HISTFILE=\"$HOME/.zsh_history\"\nHISTSIZE=500\nSAVEHIST=500\nsetopt SHARE_HISTORY\nexport USER_ZSHRC_RAN=yes\n",
+    )
+    .unwrap();
+
+    // Unit-check shim generation + original ZDOTDIR preservation.
+    let hist_a = tab_a_dir.join("shell_history");
+    let hist_b = tab_b_dir.join("shell_history");
+    let mut env = BTreeMap::new();
+    env.insert(OsString::from("ZDOTDIR"), OsString::from("/custom/zdot"));
+    let shim_opts = PtySpawnOpts {
+        tab_id: Some("tab-a".to_string()),
+        history_file: Some(hist_a.clone()),
+        history_max_entries: 2000,
+        ..PtySpawnOpts::default()
+    };
+    apply_zsh_zdotdir_shim("/bin/zsh", &shim_opts, &mut env);
+    assert_eq!(
+        env.get(OsStr::new("ZDOTDIR")),
+        Some(&tab_a_dir.join(".zdotdir").into_os_string())
+    );
+    assert_eq!(
+        env.get(OsStr::new("DORAT_ORIG_ZDOTDIR")),
+        Some(&OsString::from("/custom/zdot"))
+    );
+    assert_eq!(
+        env.get(OsStr::new("DORAT_HAD_ZDOTDIR")),
+        Some(&OsString::from("1"))
+    );
+    assert!(tab_a_dir.join(".zdotdir/.zshrc").is_file());
+
+    // Live interactive /bin/zsh test (runs real /etc/zshrc + fake ~/.zshrc on macOS/Linux).
+    if Path::new("/bin/zsh").is_file() {
+        let spawn_tab = |tab_id: &str, hist: &PathBuf| {
+            let col = Collector::default();
+            let opts = PtySpawnOpts {
+                shell: Some("/bin/zsh".to_string()),
+                args: vec!["-i".to_string(), "-l".to_string()],
+                cwd: Some(fake_home.clone()),
+                env: vec![
+                    ("HOME".to_string(), fake_home.to_string_lossy().into_owned()),
+                    ("ZDOTDIR".to_string(), String::new()),
+                ],
+                tab_id: Some(tab_id.to_string()),
+                history_file: Some(hist.clone()),
+                history_max_entries: 2000,
+                ..PtySpawnOpts::default()
+            };
+            // Note: clear empty ZDOTDIR by relying on HOME directly
+            let mut opts = opts;
+            opts.env.retain(|(k, _)| k != "ZDOTDIR");
+            let pty = spawn_pty(opts, col.callback()).expect("spawn live zsh");
+            (pty, col)
+        };
+
+        // Round 1: Run distinct commands in Tab A and Tab B, then abruptly terminate (no `exit`).
+        {
+            let (pty_a, col_a) = spawn_tab("tab-a", &hist_a);
+            let (pty_b, col_b) = spawn_tab("tab-b", &hist_b);
+
+            pty_a
+                .write_all(b"printf 'A_''READY:%s:%s:%s\\n' \"$USER_ZSHRC_RAN\" \"$HISTFILE\" \"${ZDOTDIR:-UNSET}\"\n")
+                .unwrap();
+            assert!(
+                col_a.wait_for_output("A_READY:yes:", Duration::from_secs(5)),
+                "Tab A zsh failed to source ~/.zshrc and restore ZDOTDIR; got: {:?}",
+                col_a.output_text()
+            );
+            let out_a = col_a.output_text();
+            assert!(
+                out_a.contains(&format!("A_READY:yes:{}:UNSET", hist_a.display())),
+                "Tab A HISTFILE or ZDOTDIR wrong; got: {out_a:?}"
+            );
+
+            pty_a
+                .write_all(b"echo TAB_A_UNIQUE_ALPHA_91 && printf 'A_CMD_''DONE\\n'\n")
+                .unwrap();
+            assert!(col_a.wait_for_output("A_CMD_DONE", Duration::from_secs(5)));
+
+            pty_b
+                .write_all(b"echo TAB_B_UNIQUE_BETA_92 && printf 'B_CMD_''DONE\\n'\n")
+                .unwrap();
+            assert!(col_b.wait_for_output("B_CMD_DONE", Duration::from_secs(5)));
+
+            // Give INC_APPEND_HISTORY a moment to finish flushing to disk before hard teardown.
+            std::thread::sleep(Duration::from_millis(200));
+            // Drop PTYs abruptly (simulating `kill -9 dorat server` without graceful shell exit).
+            drop(pty_a);
+            drop(pty_b);
+        }
+
+        // Round 2: Respawn Tab A and Tab B after "server restart" and verify per-tab isolation.
+        let (pty_a2, col_a2) = spawn_tab("tab-a", &hist_a);
+        let (pty_b2, col_b2) = spawn_tab("tab-b", &hist_b);
+
+        pty_a2
+            .write_all(b"fc -l 1; printf 'HIST_A_''END\\n'\n")
+            .unwrap();
+        assert!(
+            col_a2.wait_for_output("HIST_A_END", Duration::from_secs(5)),
+            "Tab A2 fc output missing; got: {:?}",
+            col_a2.output_text()
+        );
+        let hist_out_a = col_a2.output_text();
+        assert!(
+            hist_out_a.contains("TAB_A_UNIQUE_ALPHA_91"),
+            "Tab A2 must retain Tab A history after kill; got: {hist_out_a:?}"
+        );
+        assert!(
+            !hist_out_a.contains("TAB_B_UNIQUE_BETA_92"),
+            "Tab A2 must NOT contain Tab B history; got: {hist_out_a:?}"
+        );
+        assert!(
+            !hist_out_a.contains("GLOBAL_POLLUTION_ENTRY_000"),
+            "Tab A2 must NOT be polluted by ~/.zsh_history; got: {hist_out_a:?}"
+        );
+
+        pty_b2
+            .write_all(b"fc -l 1; printf 'HIST_B_''END\\n'\n")
+            .unwrap();
+        assert!(
+            col_b2.wait_for_output("HIST_B_END", Duration::from_secs(5)),
+            "Tab B2 fc output missing; got: {:?}",
+            col_b2.output_text()
+        );
+        let hist_out_b = col_b2.output_text();
+        assert!(
+            hist_out_b.contains("TAB_B_UNIQUE_BETA_92"),
+            "Tab B2 must retain Tab B history after kill; got: {hist_out_b:?}"
+        );
+        assert!(
+            !hist_out_b.contains("TAB_A_UNIQUE_ALPHA_91"),
+            "Tab B2 must NOT contain Tab A history; got: {hist_out_b:?}"
+        );
+        assert!(
+            !hist_out_b.contains("GLOBAL_POLLUTION_ENTRY_000"),
+            "Tab B2 must NOT be polluted by ~/.zsh_history; got: {hist_out_b:?}"
+        );
+
+        let _ = pty_a2.write_all(b"exit 0\n");
+        let _ = pty_b2.write_all(b"exit 0\n");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn test_macos_foreground_cwd_after_cd_tmp() {

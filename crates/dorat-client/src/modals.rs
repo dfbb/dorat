@@ -7,6 +7,7 @@
 //! guaranteeing safe layout even at 6pt minimum `80×25` windows (`~296×221pt`).
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use dorat_core::Rgb;
 use dorat_core::config::{
@@ -463,11 +464,25 @@ pub enum ActiveModal {
         workspace_id: WorkspaceId,
         workspace_name: String,
     },
+    ConfirmQuit {
+        deadline: Instant,
+        remaining_secs: u8,
+    },
     ConfirmQuitStopServer,
     Notice {
         title: String,
         message: String,
     },
+}
+
+/// Computes remaining whole seconds (`1..=255`, or `0` once expired) for a `ConfirmQuit` deadline.
+pub fn confirm_quit_remaining_secs(deadline: Instant, now: Instant) -> u8 {
+    let rem_ms = deadline.saturating_duration_since(now).as_millis();
+    if rem_ms == 0 {
+        0
+    } else {
+        rem_ms.div_ceil(1000).min(255) as u8
+    }
 }
 
 impl ActiveModal {
@@ -600,6 +615,9 @@ pub enum ModalAction {
     WorkspaceIconPickerCancel,
     DeleteWorkspaceConfirm(WorkspaceId),
     DeleteWorkspaceCancel,
+    QuitKeepServerConfirm,
+    QuitAndStopServerConfirm,
+    QuitCancel,
     QuitStopServerConfirm,
     QuitStopServerCancel,
     DismissNotice,
@@ -960,6 +978,9 @@ pub fn compute_modal_layout(input: &ModalLayoutInput<'_>) -> Option<ModalLayout>
             workspace_id,
             workspace_name,
         )),
+        ActiveModal::ConfirmQuit { remaining_secs, .. } => {
+            Some(build_confirm_quit_modal(input, *remaining_secs))
+        }
         ActiveModal::ConfirmQuitStopServer => Some(build_confirm_quit_stop_server_modal(input)),
         ActiveModal::Notice { title, message } => Some(build_notice_modal(input, title, message)),
     }
@@ -2266,7 +2287,7 @@ fn build_settings_modal(
     });
 
     ModalLayout {
-        backdrop_dismissible: true,
+        backdrop_dismissible: false,
         modal_rect,
         title: if input.is_remote {
             "Settings (Remote)".to_string()
@@ -2619,7 +2640,7 @@ fn build_theme_browser_modal(
     });
 
     ModalLayout {
-        backdrop_dismissible: true,
+        backdrop_dismissible: false,
         modal_rect,
         title: "Themes".to_string(),
         close_button,
@@ -2770,7 +2791,7 @@ fn build_font_browser_modal(
     });
 
     ModalLayout {
-        backdrop_dismissible: true,
+        backdrop_dismissible: false,
         modal_rect,
         title: "Fonts".to_string(),
         close_button,
@@ -3206,6 +3227,189 @@ fn build_confirm_delete_workspace_modal(
         backdrop_dismissible: false,
         modal_rect,
         title: "Delete Workspace".to_string(),
+        close_button: None,
+        sidebar_rect: None,
+        static_cards: Vec::new(),
+        static_labels,
+        static_buttons,
+        static_fields: Vec::new(),
+        scroll_viewport: None,
+        scroll_content_h: 0.0,
+        scroll_y: 0.0,
+        scroll_cards: Vec::new(),
+        scroll_labels: Vec::new(),
+        scroll_buttons: Vec::new(),
+        scroll_fields: Vec::new(),
+        scroll_progress_bars: Vec::new(),
+        scroll_swatches: Vec::new(),
+        scroll_font_rows: Vec::new(),
+        scroll_icon_tiles: Vec::new(),
+        font_preview_rect: None,
+        font_preview_name: None,
+        font_preview_size: input.config.font_size,
+    }
+}
+
+fn build_confirm_quit_modal(input: &ModalLayoutInput<'_>, remaining_secs: u8) -> ModalLayout {
+    let desired_w = 460.0_f32;
+    let pad = 12.0_f32;
+    let gap = 8.0_f32;
+    let btn_h = 28.0_f32;
+    let primary_scale = 0.9_f32;
+    let secondary_scale = 0.82_f32;
+    let primary_lh = 20.0_f32;
+    let secondary_lh = 18.0_f32;
+    let rem = remaining_secs.max(1);
+
+    let preview_w = clamp_modal_rect(desired_w, 176.0, input.win_w, input.win_h).w;
+    let preview_inner_w = (preview_w - pad * 2.0).max(0.0);
+    let stacked_buttons = preview_inner_w < 340.0;
+    let buttons_block_h = if stacked_buttons {
+        btn_h * 2.0 + gap
+    } else {
+        btn_h
+    };
+    let primary_lines = wrap_modal_text(
+        "Stop the background dorat server when quitting?",
+        preview_inner_w,
+        primary_scale,
+    );
+    let secondary_text = format!(
+        "Default keeps the server & live tabs running. Continuing in {rem}s..."
+    );
+    let secondary_lines = wrap_modal_text(&secondary_text, preview_inner_w, secondary_scale);
+    let body_h = (primary_lines.len().max(1) as f32) * primary_lh
+        + 4.0
+        + (secondary_lines.len().max(1) as f32) * secondary_lh;
+    let needed_h = (42.0 + body_h + 16.0 + buttons_block_h + 12.0).max(168.0);
+
+    let modal_rect = clamp_modal_rect(desired_w, needed_h, input.win_w, input.win_h);
+    let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
+    let btn_block_top = (modal_rect.bottom() - buttons_block_h - 12.0).max(modal_rect.y + 88.0);
+
+    let mut static_labels = Vec::with_capacity(primary_lines.len() + secondary_lines.len());
+    let mut y = modal_rect.y + 42.0;
+    for (idx, line) in primary_lines.into_iter().enumerate() {
+        if idx > 0 && y + 16.0 > btn_block_top - 4.0 {
+            break;
+        }
+        static_labels.push(ModalLabelVisual {
+            x: modal_rect.x + pad,
+            y,
+            max_w: inner_w,
+            text: line,
+            bold: false,
+            muted: false,
+            danger: false,
+            scale: primary_scale,
+        });
+        y += primary_lh;
+    }
+    y += 4.0;
+    for line in secondary_lines {
+        if y + 15.0 > btn_block_top - 4.0 {
+            break;
+        }
+        static_labels.push(ModalLabelVisual {
+            x: modal_rect.x + pad,
+            y,
+            max_w: inner_w,
+            text: line,
+            bold: false,
+            muted: true,
+            danger: false,
+            scale: secondary_scale,
+        });
+        y += secondary_lh;
+    }
+
+    let keep_label = format!("Keep Server & Quit ({rem}s)");
+    let static_buttons = if stacked_buttons {
+        let half_w = ((inner_w - gap) * 0.5).max(0.0);
+        let row2_y = btn_block_top + btn_h + gap;
+        vec![
+            ModalButtonVisual {
+                rect: RectF::new(modal_rect.x + pad, btn_block_top, inner_w, btn_h),
+                label: keep_label,
+                target: ModalAction::QuitKeepServerConfirm,
+                enabled: true,
+                active: true,
+                hovered: is_modal_hovered(input.hovered_target, &ModalAction::QuitKeepServerConfirm),
+                danger: false,
+                ui_icon: None,
+            },
+            ModalButtonVisual {
+                rect: RectF::new(modal_rect.x + pad, row2_y, half_w, btn_h),
+                label: "Cancel".to_string(),
+                target: ModalAction::QuitCancel,
+                enabled: true,
+                active: false,
+                hovered: is_modal_hovered(input.hovered_target, &ModalAction::QuitCancel),
+                danger: false,
+                ui_icon: None,
+            },
+            ModalButtonVisual {
+                rect: RectF::new(modal_rect.x + pad + half_w + gap, row2_y, half_w, btn_h),
+                label: "Stop Server & Quit".to_string(),
+                target: ModalAction::QuitAndStopServerConfirm,
+                enabled: true,
+                active: false,
+                hovered: is_modal_hovered(
+                    input.hovered_target,
+                    &ModalAction::QuitAndStopServerConfirm,
+                ),
+                danger: true,
+                ui_icon: None,
+            },
+        ]
+    } else {
+        let cancel_w = 72.0_f32;
+        let stop_w = 142.0_f32;
+        let keep_w = (inner_w - cancel_w - stop_w - gap * 2.0).max(120.0);
+        let x0 = modal_rect.x + pad;
+        let x1 = x0 + cancel_w + gap;
+        let x2 = x1 + stop_w + gap;
+        vec![
+            ModalButtonVisual {
+                rect: RectF::new(x0, btn_block_top, cancel_w, btn_h),
+                label: "Cancel".to_string(),
+                target: ModalAction::QuitCancel,
+                enabled: true,
+                active: false,
+                hovered: is_modal_hovered(input.hovered_target, &ModalAction::QuitCancel),
+                danger: false,
+                ui_icon: None,
+            },
+            ModalButtonVisual {
+                rect: RectF::new(x1, btn_block_top, stop_w, btn_h),
+                label: "Stop Server & Quit".to_string(),
+                target: ModalAction::QuitAndStopServerConfirm,
+                enabled: true,
+                active: false,
+                hovered: is_modal_hovered(
+                    input.hovered_target,
+                    &ModalAction::QuitAndStopServerConfirm,
+                ),
+                danger: true,
+                ui_icon: None,
+            },
+            ModalButtonVisual {
+                rect: RectF::new(x2, btn_block_top, keep_w, btn_h),
+                label: keep_label,
+                target: ModalAction::QuitKeepServerConfirm,
+                enabled: true,
+                active: true,
+                hovered: is_modal_hovered(input.hovered_target, &ModalAction::QuitKeepServerConfirm),
+                danger: false,
+                ui_icon: None,
+            },
+        ]
+    };
+
+    ModalLayout {
+        backdrop_dismissible: false,
+        modal_rect,
+        title: "Quit Dorat".to_string(),
         close_button: None,
         sidebar_rect: None,
         static_cards: Vec::new(),

@@ -43,6 +43,7 @@ use crate::content_processor::{
 use crate::modals::{
     ActiveModal, ContextMenuState, InlineTabRename, ModalLayoutInput, SettingsCategory,
     SettingsFields, ThemeFilter, ThemeTargetMode, build_theme_swatches, compute_modal_layout,
+    confirm_quit_remaining_secs,
 };
 use crate::render_scene::{
     STATUS_ANIM_FAST_STEP_MS, SceneFrame, build_scene_with_status_anim,
@@ -473,14 +474,33 @@ impl WindowSessionView {
         min_step
     }
 
-    /// Returns milliseconds remaining until the next animation frame boundary (+1ms guard
-    /// clamped to `1..=step_ms` so sub-millisecond early timer wakeups never miss a frame),
-    /// or `None` when no visible tab in the active workspace is animating.
+    /// Returns milliseconds remaining until the next animation frame boundary or active
+    /// modal countdown tick (+1ms guard so sub-millisecond early wakeups never miss a tick),
+    /// or `None` when neither tab status animations nor countdown modals are active.
     pub fn next_animation_delay_ms_at(&self, now: Instant) -> Option<u64> {
-        let step_ms = self.active_animation_interval_ms()?;
-        let elapsed_ms = self.status_anim_elapsed_ms_at(now);
-        let remaining = step_ms - (elapsed_ms % step_ms);
-        Some(remaining.saturating_add(1).clamp(1, step_ms))
+        let tab_delay = self.active_animation_interval_ms().map(|step_ms| {
+            let elapsed_ms = self.status_anim_elapsed_ms_at(now);
+            let remaining = step_ms - (elapsed_ms % step_ms);
+            remaining.saturating_add(1).clamp(1, step_ms)
+        });
+        let modal_delay = match self.active_modal {
+            ActiveModal::ConfirmQuit { deadline, .. } => {
+                let rem_ms = deadline.saturating_duration_since(now).as_millis() as u64;
+                if rem_ms == 0 {
+                    Some(1)
+                } else {
+                    let to_tick = ((rem_ms - 1) % 1000) + 1;
+                    Some(to_tick.saturating_add(1).min(rem_ms.saturating_add(1)))
+                }
+            }
+            _ => None,
+        };
+        match (tab_delay, modal_delay) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     pub fn next_animation_delay_ms(&self) -> Option<u64> {
@@ -488,7 +508,7 @@ impl WindowSessionView {
     }
 
     /// Computes a deterministic signature of currently visible tabs' `(status, frame_index)`
-    /// at `now`. Always returns `0` when no visible tab in the active workspace is animating.
+    /// and any live modal countdown at `now`. Always returns `0` when idle.
     pub fn status_anim_signature_at(&self, now: Instant) -> u64 {
         let renaming_id = self.inline_tab_rename.as_ref().map(|r| r.tab_id.as_str());
         let elapsed_ms = self.status_anim_elapsed_ms_at(now);
@@ -507,6 +527,14 @@ impl WindowSessionView {
                 hash ^= u64::from(frame_idx);
                 hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             }
+        }
+        if let ActiveModal::ConfirmQuit { deadline, .. } = self.active_modal {
+            has_any = true;
+            let rem = confirm_quit_remaining_secs(deadline, now);
+            hash ^= 0xA5_u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            hash ^= u64::from(rem);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
         if !has_any {
             0
@@ -2739,6 +2767,53 @@ impl WindowSessionView {
             }
         };
         self.replace_active_modal(next, &mut eff);
+        eff
+    }
+
+    /// Opens the 5-second quit confirmation dialog for local sessions (defaulting to keeping
+    /// the background server running). Remote sessions quit immediately without prompting
+    /// and never stop the remote server.
+    pub fn open_quit_confirm_at(&mut self, now: Instant) -> ViewEffects {
+        let mut eff = ViewEffects::default();
+        if self.is_remote {
+            eff.actions.push(ClientAction::QuitGuiOnly);
+            return eff;
+        }
+        if matches!(self.active_modal, ActiveModal::ConfirmQuit { .. }) {
+            return eff;
+        }
+        self.active_popover = PopoverKind::None;
+        self.context_menu = None;
+        self.inline_tab_rename = None;
+        self.replace_active_modal(
+            ActiveModal::ConfirmQuit {
+                deadline: now + Duration::from_secs(5),
+                remaining_secs: 5,
+            },
+            &mut eff,
+        );
+        eff
+    }
+
+    /// Advances active modal timers (such as the 5-second quit countdown) against `now`.
+    /// When the quit countdown expires, automatically closes the modal and emits
+    /// `ClientAction::QuitGuiOnly` (keeping the background server alive).
+    pub fn tick_modal_timers_at(&mut self, now: Instant) -> ViewEffects {
+        let mut eff = ViewEffects::default();
+        if let ActiveModal::ConfirmQuit {
+            deadline,
+            remaining_secs,
+        } = &mut self.active_modal
+        {
+            let rem = confirm_quit_remaining_secs(*deadline, now);
+            if rem == 0 {
+                self.replace_active_modal(ActiveModal::None, &mut eff);
+                eff.actions.push(ClientAction::QuitGuiOnly);
+            } else if rem != *remaining_secs {
+                *remaining_secs = rem;
+                self.mark_dirty();
+            }
+        }
         eff
     }
 

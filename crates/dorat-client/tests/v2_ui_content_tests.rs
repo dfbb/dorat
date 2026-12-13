@@ -2504,3 +2504,166 @@ fn test_demand_only_animation_interval_and_render_key_invalidation() {
         &s_key_later,
     ));
 }
+
+#[test]
+fn confirm_quit_5s_countdown_local_default_keep_server_and_remote_no_prompt() {
+    let t0 = std::time::Instant::now();
+
+    // 1. Local session: opens 5s countdown modal, defaults to Keep Server & Quit,
+    //    ticks every second even with zero animating tabs, and auto-quits at 5s.
+    let mut local_view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    let open_eff = local_view.open_quit_confirm_at(t0);
+    assert!(open_eff.actions.is_empty());
+    assert!(matches!(
+        local_view.active_modal,
+        ActiveModal::ConfirmQuit { remaining_secs: 5, .. }
+    ));
+
+    // Repeated quit request must NOT reset the countdown deadline.
+    let again_eff = local_view.open_quit_confirm_at(t0 + Duration::from_secs(2));
+    assert!(again_eff.actions.is_empty());
+    assert!(matches!(
+        local_view.active_modal,
+        ActiveModal::ConfirmQuit { deadline, .. } if deadline == t0 + Duration::from_secs(5)
+    ));
+
+    // Animation scheduler wakes for the countdown even when no tabs are animating.
+    assert!(local_view.next_animation_delay_ms_at(t0).is_some());
+    let sig_5 = local_view.status_anim_signature_at(t0);
+    let sig_4 = local_view.status_anim_signature_at(t0 + Duration::from_millis(1100));
+    assert_ne!(sig_5, 0);
+    assert_ne!(sig_5, sig_4);
+
+    // Mid-countdown tick updates remaining_secs without quitting.
+    let tick_mid = local_view.tick_modal_timers_at(t0 + Duration::from_millis(2100));
+    assert!(tick_mid.actions.is_empty());
+    assert!(matches!(
+        local_view.active_modal,
+        ActiveModal::ConfirmQuit { remaining_secs: 3, .. }
+    ));
+
+    // Verify rendered modal layout has Keep Server & Quit (3s) as active default + Stop Server & Quit (danger) + Cancel.
+    let scene = local_view
+        .build_scene_at(
+            PlatformChrome::MacOs,
+            1024.0,
+            680.0,
+            8.0,
+            16.0,
+            None,
+            t0 + Duration::from_millis(2100),
+        )
+        .unwrap();
+    let modal = scene.chrome.modal.expect("ConfirmQuit modal layout");
+    assert!(!modal.backdrop_dismissible);
+    assert_eq!(modal.title, "Quit Dorat");
+    assert!(modal.static_buttons.iter().any(|b| {
+        b.target == ModalAction::QuitKeepServerConfirm && b.active && b.label.contains("(3s)")
+    }));
+    assert!(modal.static_buttons.iter().any(|b| {
+        b.target == ModalAction::QuitAndStopServerConfirm && b.danger
+    }));
+    assert!(modal.static_buttons.iter().any(|b| b.target == ModalAction::QuitCancel));
+
+    // At t0 + 5s: expires automatically -> closes modal and emits QuitGuiOnly (keeps server alive).
+    let tick_end = local_view.tick_modal_timers_at(t0 + Duration::from_secs(5));
+    assert!(matches!(local_view.active_modal, ActiveModal::None));
+    assert_eq!(tick_end.actions, vec![ClientAction::QuitGuiOnly]);
+
+    // 2. Remote session: NEVER prompts and NEVER stops remote server — quits immediately!
+    let mut remote_view = WindowSessionView::new(
+        ClientKind::RemoteDesktop,
+        Config::default(),
+        true,
+        Some("https://demo.trycloudflare.com".to_string()),
+    );
+    let remote_eff = remote_view.open_quit_confirm_at(t0);
+    assert!(matches!(remote_view.active_modal, ActiveModal::None));
+    assert_eq!(remote_eff.actions, vec![ClientAction::QuitGuiOnly]);
+}
+
+#[test]
+fn settings_modal_stays_in_front_on_terminal_backdrop_click_and_quit_keys_work() {
+    let h = MockWsHarness::spawn(
+        "settings-front-quit",
+        Config::default(),
+        vec![make_workspace("ws-1", Some("Main"), &["tab-1"])],
+        vec![make_tab("tab-1", "ws-1", "Shell")],
+        b"PROMPT> ",
+    );
+
+    // 1. Open Settings -> clicking terminal area (ModalBackdrop) MUST NOT close or hide Settings.
+    h.runtime.open_settings();
+    assert!(h.runtime.has_open_modal());
+    h.runtime.handle_hit_target(HitTarget::ModalBackdrop, (1024.0, 680.0), (8.0, 16.0));
+    assert!(
+        h.runtime.has_open_modal(),
+        "Settings modal must stay always in front when clicking terminal backdrop"
+    );
+
+    // Opening ThemeBrowser from Settings also ignores backdrop clicks.
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::OpenThemeBrowser),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    h.runtime.handle_hit_target(HitTarget::ModalBackdrop, (1024.0, 680.0), (8.0, 16.0));
+    assert!(
+        h.runtime.has_open_modal(),
+        "ThemeBrowser modal must stay in front when clicking terminal backdrop"
+    );
+
+    // Explicit Escape closes the modal cleanly.
+    assert!(h.runtime.handle_key_event(KeyMods::default(), KeyCode::Escape, true));
+    assert!(!h.runtime.has_open_modal());
+
+    // Clicking top-bar SettingsButton while Settings is open still toggles it closed.
+    h.runtime.open_settings();
+    let prep = h
+        .runtime
+        .prepare_scene(
+            PlatformChrome::MacOs,
+            1024.0,
+            680.0,
+            2.0,
+            8.0,
+            16.0,
+            None,
+            0,
+            None,
+            true,
+        )
+        .unwrap();
+    let sb = prep.scene.chrome.settings_button.rect;
+    assert_eq!(
+        prep.scene.chrome.hit_test(sb.x + sb.w * 0.5, sb.y + sb.h * 0.5),
+        HitTarget::SettingsButton,
+        "top-bar Settings gear button must remain clickable to toggle Settings closed"
+    );
+    assert_eq!(
+        prep.scene.chrome.hit_test(50.0, 400.0),
+        HitTarget::ModalBackdrop,
+        "clicking terminal area outside Settings hits ModalBackdrop (ignored)"
+    );
+    h.runtime.handle_hit_target(HitTarget::SettingsButton, (1024.0, 680.0), (8.0, 16.0));
+    assert!(!h.runtime.has_open_modal());
+
+    // 2. Local Quit prompt via request_quit_app: Esc cancels; Enter keeps server & emits QuitGuiOnly.
+    let _ = h.runtime.poll_actions();
+    h.runtime.request_quit_app();
+    assert!(h.runtime.has_open_modal());
+    h.runtime.handle_hit_target(HitTarget::ModalBackdrop, (1024.0, 680.0), (8.0, 16.0));
+    assert!(h.runtime.has_open_modal(), "ConfirmQuit must ignore backdrop click");
+    assert!(h.runtime.handle_key_event(KeyMods::default(), KeyCode::Escape, true));
+    assert!(!h.runtime.has_open_modal());
+    assert!(!h.runtime.poll_actions().contains(&ClientAction::QuitGuiOnly));
+
+    h.runtime.request_quit_app();
+    assert!(h.runtime.handle_key_event(KeyMods::default(), KeyCode::Enter, true));
+    assert!(!h.runtime.has_open_modal());
+    let actions = h.runtime.poll_actions();
+    assert!(
+        actions.contains(&ClientAction::QuitGuiOnly),
+        "Enter on ConfirmQuit must execute default Keep Server & Quit; got {actions:?}"
+    );
+}

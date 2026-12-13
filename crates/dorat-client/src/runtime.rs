@@ -476,6 +476,7 @@ impl ClientRuntime {
         force: bool,
         now: Instant,
     ) -> Option<PreparedScene> {
+        let _ = self.tick_modal_timers_at(now);
         let mut view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
         if !force && view.is_sync_output_held(now) {
             return None;
@@ -522,8 +523,23 @@ impl ClientRuntime {
 
     /// Drains all pending `ClientAction`s queued for the native GUI shell.
     pub fn poll_actions(&self) -> Vec<ClientAction> {
+        let _ = self.tick_modal_timers_at(Instant::now());
         let mut actions = self.shared.actions.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *actions)
+    }
+
+    /// Advances active modal timers (e.g. 5-second quit countdown) against `now`.
+    /// Returns `true` if any action (such as auto-quit) was emitted.
+    pub fn tick_modal_timers_at(&self, now: Instant) -> bool {
+        let actions = self
+            .shared
+            .with_view_mut(|view| view.tick_modal_timers_at(now).actions);
+        let has_actions = !actions.is_empty();
+        if has_actions {
+            self.shared.push_actions(actions);
+            self.shared.wake();
+        }
+        has_actions
     }
 
     /// Handles a clicked chrome, popover, modal, context-menu, or inline-rename `HitTarget`.
@@ -716,7 +732,12 @@ impl ClientRuntime {
     ) {
         match &view.active_modal {
             ActiveModal::None => return,
-            ActiveModal::ConfirmDeleteWorkspace { .. } | ActiveModal::ConfirmQuitStopServer
+            ActiveModal::Settings { .. }
+            | ActiveModal::ThemeBrowser { .. }
+            | ActiveModal::FontBrowser { .. }
+            | ActiveModal::ConfirmDeleteWorkspace { .. }
+            | ActiveModal::ConfirmQuit { .. }
+            | ActiveModal::ConfirmQuitStopServer
                 if !allow_dangerous_cancel =>
             {
                 return;
@@ -1333,6 +1354,27 @@ impl ClientRuntime {
                 }
             }
             ModalAction::DeleteWorkspaceCancel => {
+                let mut eff = ViewEffects::default();
+                view.replace_active_modal(ActiveModal::None, &mut eff);
+                actions.extend(eff.actions);
+            }
+            ModalAction::QuitKeepServerConfirm => {
+                let mut eff = ViewEffects::default();
+                view.replace_active_modal(ActiveModal::None, &mut eff);
+                actions.extend(eff.actions);
+                actions.push(ClientAction::QuitGuiOnly);
+            }
+            ModalAction::QuitAndStopServerConfirm => {
+                let mut eff = ViewEffects::default();
+                view.replace_active_modal(ActiveModal::None, &mut eff);
+                actions.extend(eff.actions);
+                if view.is_remote {
+                    actions.push(ClientAction::QuitGuiOnly);
+                } else {
+                    *trigger_shutdown = true;
+                }
+            }
+            ModalAction::QuitCancel => {
                 let mut eff = ViewEffects::default();
                 view.replace_active_modal(ActiveModal::None, &mut eff);
                 actions.extend(eff.actions);
@@ -2168,6 +2210,7 @@ impl ClientRuntime {
                     ActiveModal::ConfirmDeleteWorkspace { workspace_id, .. } => {
                         Some(ModalAction::DeleteWorkspaceConfirm(workspace_id.clone()))
                     }
+                    ActiveModal::ConfirmQuit { .. } => Some(ModalAction::QuitKeepServerConfirm),
                     ActiveModal::ConfirmQuitStopServer => Some(ModalAction::QuitStopServerConfirm),
                     ActiveModal::ThemeBrowser { .. } => Some(ModalAction::ThemeBrowserConfirm),
                     ActiveModal::FontBrowser { .. } => Some(ModalAction::FontBrowserConfirm),
@@ -2211,7 +2254,7 @@ impl ClientRuntime {
         let (view_px, cell_px) = view.last_viewport_metrics();
         match action {
             KeyActionId::QuitGui => {
-                actions.push(ClientAction::QuitGuiOnly);
+                actions.extend(view.open_quit_confirm_at(Instant::now()).actions);
                 true
             }
             KeyActionId::QuitStopServer => {
@@ -2377,6 +2420,20 @@ impl ClientRuntime {
             self.shared.push_actions(actions);
             self.shared.wake();
         }
+    }
+
+    /// Requests quitting the app: for local sessions opens the 5-second countdown prompt
+    /// (defaulting to keeping the background server running); for remote sessions quits
+    /// immediately without prompting and without stopping the remote server.
+    pub fn request_quit_app(&self) {
+        let actions = self
+            .shared
+            .with_view_mut(|view| view.open_quit_confirm_at(Instant::now()).actions);
+        if !actions.is_empty() {
+            self.shared.push_actions(actions);
+        }
+        self.shared.push_action(ClientAction::Redraw);
+        self.shared.wake();
     }
 
     /// Opens the self-drawn "Quit & Stop Server" confirmation modal (replacing native `NSAlert`).

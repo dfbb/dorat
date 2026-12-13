@@ -2548,12 +2548,6 @@ function initApp() {
         closeSettingsModal();
     });
 
-    dom.settingsModal?.addEventListener("click", (e) => {
-        if (e.target === dom.settingsModal) {
-            closeSettingsModal();
-        }
-    });
-
     dom.settingsFontDecBtn?.addEventListener("click", () => {
         if (!terminalPane) return;
         terminalPane.setFontSize(terminalPane.getFontSize() - 1);

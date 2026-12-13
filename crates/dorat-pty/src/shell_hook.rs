@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::PtySpawnOpts;
@@ -568,9 +570,17 @@ pub fn apply_posix_shell_integration(
                 OsString::from("HISTFILE"),
                 history_file.as_os_str().to_os_string(),
             );
+            env.insert(
+                OsString::from("DORAT_HISTFILE"),
+                history_file.as_os_str().to_os_string(),
+            );
             env.insert(OsString::from("HISTSIZE"), OsString::from(&max_entries));
             env.insert(
                 OsString::from("HISTFILESIZE"),
+                OsString::from(&max_entries),
+            );
+            env.insert(
+                OsString::from("DORAT_HISTSIZE"),
                 OsString::from(&max_entries),
             );
             let existing = env
@@ -584,11 +594,205 @@ pub fn apply_posix_shell_integration(
                 OsString::from("HISTFILE"),
                 history_file.as_os_str().to_os_string(),
             );
+            env.insert(
+                OsString::from("DORAT_HISTFILE"),
+                history_file.as_os_str().to_os_string(),
+            );
             env.insert(OsString::from("SAVEHIST"), OsString::from(&max_entries));
             env.insert(OsString::from("HISTSIZE"), OsString::from(&max_entries));
+            env.insert(
+                OsString::from("DORAT_HISTSIZE"),
+                OsString::from(&max_entries),
+            );
+            env.insert(OsString::from("SHELL_SESSIONS_DISABLE"), OsString::from("1"));
         }
         ShellKind::PowerShell | ShellKind::Other => {}
     }
+}
+
+const ZSH_SHIM_ZSHENV: &str = r#"# dorat per-tab history bootstrap (.zshenv)
+if [[ "${DORAT_HAD_ZDOTDIR:-0}" == "1" ]]; then
+  export ZDOTDIR="$DORAT_ORIG_ZDOTDIR"
+else
+  unset ZDOTDIR
+fi
+if [[ -r "${ZDOTDIR:-$HOME}/.zshenv" ]]; then
+  source "${ZDOTDIR:-$HOME}/.zshenv"
+fi
+if [[ -o interactive && -n "${DORAT_ZDOTDIR:-}" ]]; then
+  if (( $+parameters[ZDOTDIR] )); then
+    DORAT_ORIG_ZDOTDIR="$ZDOTDIR"
+    DORAT_HAD_ZDOTDIR=1
+  else
+    unset DORAT_ORIG_ZDOTDIR
+    DORAT_HAD_ZDOTDIR=0
+  fi
+  ZDOTDIR="$DORAT_ZDOTDIR"
+fi
+"#;
+
+const ZSH_SHIM_ZPROFILE: &str = r#"# dorat per-tab history bootstrap (.zprofile)
+if [[ "${DORAT_HAD_ZDOTDIR:-0}" == "1" ]]; then
+  export ZDOTDIR="$DORAT_ORIG_ZDOTDIR"
+else
+  unset ZDOTDIR
+fi
+if [[ -r "${ZDOTDIR:-$HOME}/.zprofile" ]]; then
+  source "${ZDOTDIR:-$HOME}/.zprofile"
+fi
+if [[ -o interactive && -n "${DORAT_ZDOTDIR:-}" ]]; then
+  if (( $+parameters[ZDOTDIR] )); then
+    DORAT_ORIG_ZDOTDIR="$ZDOTDIR"
+    DORAT_HAD_ZDOTDIR=1
+  else
+    unset DORAT_ORIG_ZDOTDIR
+    DORAT_HAD_ZDOTDIR=0
+  fi
+  ZDOTDIR="$DORAT_ZDOTDIR"
+fi
+"#;
+
+const ZSH_SHIM_ZSHRC: &str = r#"# dorat per-tab history bootstrap (.zshrc)
+if [[ "${DORAT_HAD_ZDOTDIR:-0}" == "1" ]]; then
+  export ZDOTDIR="$DORAT_ORIG_ZDOTDIR"
+else
+  unset ZDOTDIR
+fi
+if [[ -r "${ZDOTDIR:-$HOME}/.zshrc" ]]; then
+  source "${ZDOTDIR:-$HOME}/.zshrc"
+fi
+if [[ -n "${DORAT_HISTFILE:-}" && -d "${DORAT_HISTFILE:h}" ]]; then
+  HISTFILE="$DORAT_HISTFILE"
+  HISTSIZE="${DORAT_HISTSIZE:-2000}"
+  SAVEHIST="${DORAT_HISTSIZE:-2000}"
+  unsetopt SHARE_HISTORY 2>/dev/null
+  setopt APPEND_HISTORY INC_APPEND_HISTORY
+fi
+if [[ -o login && -n "${DORAT_ZDOTDIR:-}" ]]; then
+  if (( $+parameters[ZDOTDIR] )); then
+    DORAT_ORIG_ZDOTDIR="$ZDOTDIR"
+    DORAT_HAD_ZDOTDIR=1
+  else
+    unset DORAT_ORIG_ZDOTDIR
+    DORAT_HAD_ZDOTDIR=0
+  fi
+  ZDOTDIR="$DORAT_ZDOTDIR"
+else
+  unset DORAT_ZDOTDIR DORAT_ORIG_ZDOTDIR DORAT_HAD_ZDOTDIR
+fi
+"#;
+
+const ZSH_SHIM_ZLOGIN: &str = r#"# dorat per-tab history bootstrap (.zlogin)
+if [[ "${DORAT_HAD_ZDOTDIR:-0}" == "1" ]]; then
+  export ZDOTDIR="$DORAT_ORIG_ZDOTDIR"
+else
+  unset ZDOTDIR
+fi
+if [[ -r "${ZDOTDIR:-$HOME}/.zlogin" ]]; then
+  source "${ZDOTDIR:-$HOME}/.zlogin"
+fi
+if [[ -n "${DORAT_HISTFILE:-}" && -d "${DORAT_HISTFILE:h}" ]]; then
+  HISTFILE="$DORAT_HISTFILE"
+  HISTSIZE="${DORAT_HISTSIZE:-2000}"
+  SAVEHIST="${DORAT_HISTSIZE:-2000}"
+  unsetopt SHARE_HISTORY 2>/dev/null
+  setopt APPEND_HISTORY INC_APPEND_HISTORY
+fi
+unset DORAT_ZDOTDIR DORAT_ORIG_ZDOTDIR DORAT_HAD_ZDOTDIR
+"#;
+
+/// Returns `true` when zsh arguments include `-c` (explicit command), `-f` / `--no-rcs`
+/// (skip rc files), or `--version` / `--help`.
+pub fn zsh_has_explicit_command_or_no_rcs(args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--no-rcs" || arg == "--version" || arg == "--help" {
+            return true;
+        }
+        if let Some(short) = arg.strip_prefix('-')
+            && !short.starts_with('-')
+            && !short.is_empty()
+            && short.chars().any(|c| matches!(c, 'c' | 'f'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn write_shim_file_if_changed(path: &Path, content: &str) -> io::Result<()> {
+    if let Ok(existing) = fs::read_to_string(path)
+        && existing == content
+    {
+        return Ok(());
+    }
+    fs::write(path, content)
+}
+
+/// Writes the per-tab Zsh `ZDOTDIR` bootstrap shim next to `history_file` so that
+/// macOS `/etc/zshrc` (which unconditionally overwrites `HISTFILE=${ZDOTDIR:-$HOME}/.zsh_history`)
+/// and user `~/.zshrc` / Oh My Zsh `SHARE_HISTORY` settings cannot defeat per-tab history
+/// isolation or crash-safe incremental persistence (`INC_APPEND_HISTORY`).
+pub fn write_zsh_zdotdir_shim(history_file: &Path) -> io::Result<PathBuf> {
+    let tab_dir = history_file.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "history_file has no parent directory for .zdotdir shim",
+        )
+    })?;
+    let zdotdir = tab_dir.join(".zdotdir");
+    fs::create_dir_all(&zdotdir)?;
+    write_shim_file_if_changed(&zdotdir.join(".zshenv"), ZSH_SHIM_ZSHENV)?;
+    write_shim_file_if_changed(&zdotdir.join(".zprofile"), ZSH_SHIM_ZPROFILE)?;
+    write_shim_file_if_changed(&zdotdir.join(".zshrc"), ZSH_SHIM_ZSHRC)?;
+    write_shim_file_if_changed(&zdotdir.join(".zlogin"), ZSH_SHIM_ZLOGIN)?;
+    Ok(zdotdir)
+}
+
+/// Applies the Zsh `ZDOTDIR` shim to `env` for interactive Zsh shells when per-tab history
+/// is enabled. Silently falls back to plain env variables if creating `.zdotdir` fails.
+pub fn apply_zsh_zdotdir_shim(
+    shell: &str,
+    opts: &PtySpawnOpts,
+    env: &mut BTreeMap<OsString, OsString>,
+) {
+    if detect_shell_kind(shell) != ShellKind::Zsh {
+        return;
+    }
+    if opts.history_max_entries == 0 || zsh_has_explicit_command_or_no_rcs(&opts.args) {
+        return;
+    }
+    let Some(history_file) = opts.history_file.as_deref() else {
+        return;
+    };
+    if history_file.as_os_str().is_empty() {
+        return;
+    }
+    let Ok(zdotdir) = write_zsh_zdotdir_shim(history_file) else {
+        return;
+    };
+
+    let existing_zdotdir = env.get(OsStr::new("ZDOTDIR")).cloned();
+    if let Some(orig) = existing_zdotdir
+        && !orig.is_empty()
+        && orig != zdotdir.as_os_str()
+    {
+        env.insert(OsString::from("DORAT_ORIG_ZDOTDIR"), orig);
+        env.insert(OsString::from("DORAT_HAD_ZDOTDIR"), OsString::from("1"));
+    } else {
+        env.remove(OsStr::new("DORAT_ORIG_ZDOTDIR"));
+        env.insert(OsString::from("DORAT_HAD_ZDOTDIR"), OsString::from("0"));
+    }
+    env.insert(
+        OsString::from("DORAT_ZDOTDIR"),
+        zdotdir.as_os_str().to_os_string(),
+    );
+    env.insert(
+        OsString::from("ZDOTDIR"),
+        zdotdir.as_os_str().to_os_string(),
+    );
 }
 
 /// Unified shell history & CWD integration entry point for both POSIX shells (env)

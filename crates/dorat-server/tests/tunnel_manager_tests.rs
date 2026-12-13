@@ -48,6 +48,7 @@ impl TempDirGuard {
             watch_config: false,
             enable_remote_http,
             enable_cloudflare_tunnel,
+            ..ServerOpts::default()
         }
     }
 }

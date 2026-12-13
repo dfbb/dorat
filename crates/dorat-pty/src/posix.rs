@@ -833,6 +833,7 @@ fn prepare_envp(opts: &PtySpawnOpts, shell_path: &str) -> io::Result<(Vec<CStrin
     // Apply shell-specific tab ID & history integration (Bash/Zsh) while preserving
     // any inherited or caller-provided PROMPT_COMMAND.
     crate::shell_hook::apply_posix_shell_integration(shell_path, opts, &mut env_map);
+    crate::shell_hook::apply_zsh_zdotdir_shim(shell_path, opts, &mut env_map);
 
     let home_cstr = env_map
         .get(OsStr::new("HOME"))

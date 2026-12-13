@@ -578,6 +578,7 @@ struct WindowState {
     geometry_ready: bool,
     geometry_save_dirty: bool,
     geometry_flushed_on_close: bool,
+    quit_confirmed: bool,
     last_normal_rect: Option<(f64, f64, f64, f64)>,
 
     last_chrome: ChromeLayout,
@@ -634,6 +635,7 @@ impl WindowState {
             geometry_ready: false,
             geometry_save_dirty: false,
             geometry_flushed_on_close: false,
+            quit_confirmed: false,
             last_normal_rect: None,
             last_chrome: default_chrome,
             last_cursor_dip: (0.0, 36.0, 8.0, 16.0),
@@ -956,7 +958,7 @@ impl WindowState {
         let desired_ms = self
             .runtime
             .as_ref()
-            .and_then(|rt| rt.active_animation_interval_ms())
+            .and_then(|rt| rt.next_animation_delay_ms())
             .map(|ms| ms.clamp(1, 250) as u32);
         match desired_ms {
             Some(ms) => self.arm_status_anim_timer(ms),
@@ -2318,7 +2320,7 @@ fn dispatch_wake(hwnd: HWND) {
     }
     if deferred.close_self {
         unsafe {
-            let _ = DestroyWindow(hwnd);
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
         return;
     }
@@ -2874,12 +2876,27 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         WM_CLOSE => {
-            unsafe {
+            let is_last_window = ACTIVE_WINDOWS.with(|list| list.borrow().len() <= 1);
+            let prompt_for_quit = unsafe {
                 with_state_mut(hwnd, |state| {
+                    if is_last_window
+                        && !state.quit_confirmed
+                        && let Some(rt) = &state.runtime
+                        && !rt.is_remote()
+                    {
+                        rt.request_quit_app();
+                        return true;
+                    }
                     state.flush_geometry_save();
                     state.geometry_flushed_on_close = true;
-                });
-                let _ = DestroyWindow(hwnd);
+                    false
+                })
+                .unwrap_or(false)
+            };
+            if !prompt_for_quit {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
             }
             LRESULT(0)
         }
@@ -2953,8 +2970,14 @@ fn spawn_sibling_window() {
 fn close_all_windows() {
     let hwnds: Vec<isize> = ACTIVE_WINDOWS.with(|list| list.borrow().clone());
     for raw in hwnds {
+        let hwnd = HWND(raw as *mut c_void);
         unsafe {
-            let _ = DestroyWindow(HWND(raw as *mut c_void));
+            with_state_mut(hwnd, |state| {
+                state.quit_confirmed = true;
+                state.flush_geometry_save();
+                state.geometry_flushed_on_close = true;
+            });
+            let _ = DestroyWindow(hwnd);
         }
     }
     unsafe {

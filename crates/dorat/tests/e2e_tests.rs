@@ -1466,3 +1466,120 @@ fn test_e2e_remote_host_non_loopback_never_uses_local_config_password() {
         "stderr/stdout must NEVER leak plaintext HTTP #token secret; stderr: {http_stderr}"
     );
 }
+
+#[tokio::test]
+async fn e2e_second_dorat_server_replaces_first_and_rebinds_remote_port() {
+    use dorat_core::protocol::ServerControl;
+    use dorat_server::send_server_admin_cmd;
+
+    let env = IsolatedEnv::new("replace-server");
+
+    // Pick a free loopback port for remote HTTP listener.
+    let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    std::fs::write(
+        env.config_dir.join("config.toml"),
+        format!(
+            "[remote]\nenabled = true\nport = {port}\npassword = \"e2e-replace-server-pass-1234\"\n"
+        ),
+    )
+    .unwrap();
+
+    // Launch Server #1 directly via `dorat server`.
+    let mut srv1 = Command::new(IsolatedEnv::bin())
+        .arg("server")
+        .env("DORAT_CONFIG_DIR", &env.config_dir)
+        .env("DORAT_STATE_DIR", &env.state_dir)
+        .env("DORAT_HISTORY_DIR", &env.history_dir)
+        .env("HOME", &env.home_dir)
+        .env("DORAT_DISABLE_CLOUDFLARE_TUNNEL", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn dorat server #1");
+
+    let wait_ready = |expected_pid: u32| {
+        let state_dir = env.state_dir.clone();
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if let Ok(ServerControl::ServerStatusReport {
+                    pid,
+                    remote_listen_addr,
+                    ..
+                }) = send_server_admin_cmd(&state_dir, ClientControl::QueryServerStatus).await
+                    && pid == expected_pid
+                    && remote_listen_addr.as_deref() == Some(&format!("127.0.0.1:{port}"))
+                {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        }
+    };
+
+    let pid1 = srv1.id();
+    assert!(
+        wait_ready(pid1).await,
+        "Server #1 (pid={pid1}) did not come up on 127.0.0.1:{port}"
+    );
+
+    // Launch Server #2 on the EXACT same isolated state_dir + config_dir ->
+    // Server #2 must terminate Server #1, wait for IPC + 127.0.0.1:<port> to release, and bind cleanly!
+    let mut srv2 = Command::new(IsolatedEnv::bin())
+        .arg("server")
+        .env("DORAT_CONFIG_DIR", &env.config_dir)
+        .env("DORAT_STATE_DIR", &env.state_dir)
+        .env("DORAT_HISTORY_DIR", &env.history_dir)
+        .env("HOME", &env.home_dir)
+        .env("DORAT_DISABLE_CLOUDFLARE_TUNNEL", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn dorat server #2");
+
+    let pid2 = srv2.id();
+    assert_ne!(pid1, pid2);
+
+    // Server #1 must exit cleanly/promptly when replaced by Server #2.
+    let exit_deadline = Instant::now() + Duration::from_secs(8);
+    let mut srv1_exited = false;
+    while Instant::now() < exit_deadline {
+        if srv1.try_wait().unwrap().is_some() {
+            srv1_exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !srv1_exited {
+        let _ = srv1.kill();
+    }
+    let _ = srv1.wait();
+    assert!(
+        srv1_exited,
+        "Server #1 (pid={pid1}) must be terminated by newly launched Server #2 (pid={pid2})"
+    );
+
+    // Server #2 must now own IPC AND 127.0.0.1:<port>.
+    assert!(
+        wait_ready(pid2).await,
+        "Server #2 (pid={pid2}) must cleanly take over IPC and 127.0.0.1:{port}"
+    );
+
+    // Shut down Server #2 cleanly before dropping IsolatedEnv.
+    let _ = send_server_admin_cmd(&env.state_dir, ClientControl::ShutdownServer).await;
+    let stop_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < stop_deadline {
+        if srv2.try_wait().unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = srv2.kill();
+    let _ = srv2.wait();
+}

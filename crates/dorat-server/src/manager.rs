@@ -85,6 +85,12 @@ pub struct ServerOpts {
     pub enable_remote_http: bool,
     /// Spawn a persistent Cloudflare Quick Tunnel when `remote.enabled == true`.
     pub enable_cloudflare_tunnel: bool,
+    /// When `true`, `run_server` terminates any previous `dorat server` holding `state_dir`
+    /// and waits for its IPC endpoint and configured remote HTTP port to release before binding.
+    pub replace_existing: bool,
+    /// When `true` alongside `replace_existing`, also terminates any other `dorat server`
+    /// processes owned by the current user (preventing duplicate servers across drifted env dirs).
+    pub replace_all_user_servers: bool,
 }
 
 impl Default for ServerOpts {
@@ -97,6 +103,8 @@ impl Default for ServerOpts {
             watch_config: true,
             enable_remote_http: true,
             enable_cloudflare_tunnel: false,
+            replace_existing: false,
+            replace_all_user_servers: false,
         }
     }
 }

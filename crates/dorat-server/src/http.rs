@@ -1597,6 +1597,7 @@ mod tests {
                 watch_config: false,
                 enable_remote_http: false,
                 enable_cloudflare_tunnel: false,
+                ..ServerOpts::default()
             }
         }
     }
