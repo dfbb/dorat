@@ -55,6 +55,8 @@ const CWD_SAMPLE_MIN_INTERVAL: Duration = Duration::from_secs(1);
 const PTY_COALESCE_MAX_BYTES: usize = 64 * 1024;
 const MAX_TUNNEL_LOG_MESSAGE_CHARS: usize = 200;
 const RESTART_DIVIDER: &[u8] = b"\r\n--- Process restarted ---\r\n";
+const REMOTE_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const REMOTE_SHUTDOWN_DRAIN_POLL: Duration = Duration::from_millis(10);
 
 /// Injectable factory spawning a persistent Cloudflare Quick Tunnel supervisor.
 ///
@@ -152,6 +154,7 @@ struct ClientRecord {
     hello_done: bool,
     vt_build_id: Option<String>,
     supports_snapshot: bool,
+    supports_compression: bool,
     session_token: Option<String>,
     viewed_workspace_id: Option<WorkspaceId>,
     viewed_tab_id: Option<TabId>,
@@ -917,11 +920,17 @@ impl ServerManager {
         if !new_cfg.remote.enabled {
             let remote_disabled = old_cfg.remote.enabled && !new_cfg.remote.enabled;
             if remote_disabled {
+                let notified = self.notify_remote_clients_shutdown("remote_disabled");
+                if notified > 0 || self.remote_client_count() > 0 {
+                    self.wait_remote_clients_drain(REMOTE_SHUTDOWN_DRAIN_TIMEOUT)
+                        .await;
+                }
                 self.auth_guard.update_password("");
                 let kicked = self.kick_remote_clients(None);
                 tracing::info!(
+                    notified,
                     kicked,
-                    "remote access disabled; cleared auth and disconnected remote clients"
+                    "remote access disabled; notified remote clients, cleared auth, and stopped remote access"
                 );
             } else if password_changed {
                 self.auth_guard.update_password(&new_cfg.remote.password);
@@ -1315,6 +1324,15 @@ impl ServerManager {
         if self.shutdown_flag.swap(true, Ordering::AcqRel) {
             return;
         }
+        // Notify connected remote clients IMMEDIATELY before running potentially slow
+        // shutdown compaction so WS writers begin flushing ServerShuttingDown right away.
+        let notified = self.notify_remote_clients_shutdown("host_stopped");
+        if notified > 0 {
+            tracing::info!(
+                notified,
+                "broadcast ServerShuttingDown(host_stopped) to remote clients"
+            );
+        }
         *self
             .config_watcher
             .lock()
@@ -1409,6 +1427,8 @@ impl ServerManager {
     /// bounded graceful teardown (`unregisterConnection`) on any active Cloudflare Quick Tunnel.
     pub async fn shutdown_async(&self) {
         self.shutdown();
+        self.wait_remote_clients_drain(REMOTE_SHUTDOWN_DRAIN_TIMEOUT)
+            .await;
         self.stop_remote_http().await;
         self.stop_remote_tunnel().await;
         self.set_remote_tunnel_state(RemoteTunnelState::Disabled, false);
@@ -1563,6 +1583,7 @@ impl ServerManager {
             hello_done: false,
             vt_build_id: None,
             supports_snapshot: false,
+            supports_compression: false,
             session_token,
             viewed_workspace_id: None,
             viewed_tab_id: None,
@@ -1623,6 +1644,83 @@ impl ServerManager {
             self.disconnect_client(cid);
         }
         count
+    }
+
+    /// Returns whether `client_id` negotiated `supports_compression` during `Hello`.
+    pub fn client_supports_compression(&self, client_id: u64) -> bool {
+        self.clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&client_id)
+            .is_some_and(|c| c.supports_compression)
+    }
+
+    /// Returns the count of ALL currently registered remote (`!is_local`) client connections,
+    /// regardless of whether `Hello` has completed.
+    pub fn remote_client_count(&self) -> usize {
+        self.clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|c| !c.is_local)
+            .count()
+    }
+
+    /// Closes a client's outbound queue without removing its record from `self.clients`.
+    /// Preserves any already-queued graceful `closing_frame` so WS writer tasks finish
+    /// flushing before unregistering via [`Self::disconnect_client`].
+    pub fn close_client_outbound(&self, client_id: u64) {
+        if let Some(sender) = self.client_sender(client_id) {
+            sender.close();
+        }
+    }
+
+    /// Broadcasts `ServerControl::ServerShuttingDown { reason }` to all currently registered
+    /// remote clients (`!is_local`) and closes their outbound queues with graceful-shutdown
+    /// status WITHOUT removing them from `self.clients` so [`Self::wait_remote_clients_drain`]
+    /// waits for actual WebSocket flush completion.
+    pub fn notify_remote_clients_shutdown(&self, reason: &str) -> usize {
+        let msg = ServerControl::ServerShuttingDown {
+            reason: reason.to_string(),
+        };
+        let Ok(frame) = WireFrame::server_control(&msg) else {
+            return 0;
+        };
+        let remote_senders: Vec<ClientSender> = {
+            let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+            clients
+                .values()
+                .filter(|c| !c.is_local)
+                .map(|c| c.sender.clone())
+                .collect()
+        };
+        let mut notified = 0usize;
+        for sender in remote_senders {
+            if sender.close_with_graceful_frame(Some(frame.clone())) {
+                notified += 1;
+            }
+        }
+        notified
+    }
+
+    /// Waits up to `max_wait` (polling every 10 ms) for all active remote clients to finish
+    /// flushing `ServerShuttingDown` + Close `1001` and exit via [`Self::disconnect_client`].
+    pub async fn wait_remote_clients_drain(&self, max_wait: Duration) {
+        if self.remote_client_count() == 0 {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + max_wait;
+        loop {
+            if self.remote_client_count() == 0 {
+                return;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let sleep_for = REMOTE_SHUTDOWN_DRAIN_POLL.min(deadline - now);
+            tokio::time::sleep(sleep_for).await;
+        }
     }
 
     /// Drives a full local IPC connection (`AsyncRead + AsyncWrite`) using length-prefixed wire frames.
@@ -1801,8 +1899,8 @@ impl ServerManager {
                 vt_build_id,
                 supports_snapshot,
                 dark,
-                supports_compression: _,
-                initial_attach_size: _,
+                supports_compression,
+                initial_attach_size,
             } => {
                 self.handle_hello(
                     client_id,
@@ -1811,7 +1909,10 @@ impl ServerManager {
                     vt_build_id,
                     supports_snapshot,
                     dark,
-                );
+                    supports_compression,
+                    initial_attach_size,
+                )
+                .await;
             }
             ClientControl::ListState => {
                 self.send_state_snapshot_to(client_id);
@@ -2114,7 +2215,24 @@ impl ServerManager {
         Ok(())
     }
 
-    fn handle_hello(
+    fn resolve_default_auto_attach_tab_id(&self) -> Option<TabId> {
+        let active_ws_id = self.active_workspace_id()?;
+        let tab_id = {
+            let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let ws = store.workspace(&active_ws_id)?;
+            if let Some(last) = ws.last_active_tab_id.as_deref()
+                && ws.tab_ids.iter().any(|id| id == last)
+            {
+                Some(last.to_string())
+            } else {
+                ws.tab_ids.first().cloned()
+            }
+        }?;
+        self.tab_session(&tab_id).map(|_| tab_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_hello(
         self: &Arc<Self>,
         client_id: u64,
         protocol_version: u32,
@@ -2122,6 +2240,8 @@ impl ServerManager {
         vt_build_id: Option<String>,
         supports_snapshot: bool,
         dark: Option<bool>,
+        supports_compression: bool,
+        initial_attach_size: Option<TabGridSize>,
     ) {
         if protocol_version != PROTOCOL_VERSION {
             let err = ServerControl::Error {
@@ -2156,6 +2276,7 @@ impl ServerManager {
             rec.hello_done = true;
             rec.vt_build_id = vt_build_id;
             rec.supports_snapshot = supports_snapshot;
+            rec.supports_compression = supports_compression;
             (rec.is_local, rec.sender.clone())
         };
 
@@ -2165,6 +2286,12 @@ impl ServerManager {
         {
             self.apply_host_appearance(d);
         }
+
+        let auto_attached_tab_id = if initial_attach_size.is_some() {
+            self.resolve_default_auto_attach_tab_id()
+        } else {
+            None
+        };
 
         let cfg = self.config();
         let conpty_fallback = self
@@ -2186,10 +2313,35 @@ impl ServerManager {
             conpty_fallback,
             client_id,
             search_url_template: Some(cfg.content.search_url_template.clone()),
-            auto_attached_tab_id: None,
+            auto_attached_tab_id: auto_attached_tab_id.clone(),
         };
         sender.enqueue_control(&welcome);
         self.send_state_snapshot_to(client_id);
+
+        if let (Some(size), Some(tab_id)) = (initial_attach_size, auto_attached_tab_id) {
+            let (cols, rows, cell_w_px, cell_h_px) = if size.cols > 0 && size.rows > 0 {
+                (
+                    Some(size.cols),
+                    Some(size.rows),
+                    Some(size.cell_w_px.max(1)),
+                    Some(size.cell_h_px.max(1)),
+                )
+            } else {
+                (None, None, None, None)
+            };
+            self.handle_attach_tab(
+                client_id,
+                &tab_id,
+                None,
+                supports_snapshot,
+                cols,
+                rows,
+                cell_w_px,
+                cell_h_px,
+                None,
+            )
+            .await;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

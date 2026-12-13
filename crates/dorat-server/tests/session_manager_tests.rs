@@ -8,7 +8,7 @@ use dorat_core::history_format::{
 };
 use dorat_core::protocol::{
     ClientControl, ClientKind, PROTOCOL_VERSION, ResizeReason, ServerControl, SnapshotPhase,
-    WireFrame, read_ipc_frame, write_ipc_frame,
+    TabGridSize, WireFrame, read_ipc_frame, write_ipc_frame,
 };
 use dorat_core::workspace::{TabAgentStatus, TabExitState};
 #[cfg(unix)]
@@ -4390,6 +4390,241 @@ async fn test_abnormal_tab_exit_sets_error_status_and_restart_clears_it() {
     assert!(
         cleared.is_some(),
         "RestartTab must clear TabAgentStatus::Error back to None"
+    );
+
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_hello_with_initial_attach_size_auto_attaches_active_tab() {
+    let tmp = TempDirGuard::new("hello-auto-attach");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+    let mgr = ServerManager::new(opts).expect("create server manager");
+
+    let (workspaces, tabs, _) = mgr.workspaces_snapshot();
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(tabs.len(), 1);
+    let ws_id = workspaces[0].id.clone();
+    let tab1_id = tabs[0].id.clone();
+
+    // 1. Hello WITHOUT initial_attach_size must NOT auto-attach and must return auto_attached_tab_id: None.
+    let (setup_id, mut setup_out) = mgr.register_client(true, None);
+    mgr.process_client_control(
+        setup_id,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!mgr.client_supports_compression(setup_id));
+    let setup_init = drain_available_frames(&mut setup_out);
+    assert!(
+        extract_controls(&setup_init).iter().any(|c| matches!(
+            c,
+            ServerControl::Welcome {
+                auto_attached_tab_id: None,
+                ..
+            }
+        )),
+        "Hello without initial_attach_size must return auto_attached_tab_id: None"
+    );
+    assert!(
+        !setup_init.iter().any(|f| matches!(
+            f,
+            WireFrame::SnapshotChunk { .. } | WireFrame::FormatterSync { .. }
+        )),
+        "Hello without initial_attach_size must not auto-attach any tab"
+    );
+
+    // 2. Create a second tab in the active workspace and select it so last_active_tab_id == Some(tab2_id).
+    mgr.process_client_control(
+        setup_id,
+        ClientControl::CreateTab {
+            workspace_id: ws_id,
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+    let (_, tabs_after, _) = mgr.workspaces_snapshot();
+    let tab2_id = tabs_after
+        .iter()
+        .find(|t| t.id != tab1_id)
+        .expect("second tab must exist")
+        .id
+        .clone();
+    mgr.process_client_control(
+        setup_id,
+        ClientControl::AttachTab {
+            tab_id: tab2_id.clone(),
+            last_seq: None,
+            prefer_snapshot: true,
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut setup_out);
+    assert!(mgr.inject_tab_output(&tab2_id, b"auto-attach-screen-content\r\n".to_vec()));
+
+    // 3. RemoteDesktop Hello with initial_attach_size auto-attaches tab2 on the same RTT,
+    //    records supports_compression, resizes tab2, and queues Welcome -> StateSnapshot -> Ready.
+    let (remote_id, mut remote_out) = mgr.register_client(false, None);
+    mgr.process_client_control(
+        remote_id,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::RemoteDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: None,
+            supports_compression: true,
+            initial_attach_size: Some(TabGridSize {
+                cols: 110,
+                rows: 35,
+                cell_w_px: 9,
+                cell_h_px: 18,
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(mgr.client_supports_compression(remote_id));
+
+    let frames = drain_available_frames(&mut remote_out);
+    let welcome_idx = frames
+        .iter()
+        .position(|f| {
+            matches!(
+                f.parse_server_control().ok().flatten(),
+                Some(ServerControl::Welcome {
+                    auto_attached_tab_id: Some(tid),
+                    ..
+                }) if tid == tab2_id
+            )
+        })
+        .expect("expected Welcome with auto_attached_tab_id == tab2_id");
+    let state_idx = frames
+        .iter()
+        .position(|f| {
+            matches!(
+                f.parse_server_control().ok().flatten(),
+                Some(ServerControl::StateSnapshot { .. })
+            )
+        })
+        .expect("expected StateSnapshot after Welcome");
+    let ready_idx = frames
+        .iter()
+        .position(|f| {
+            matches!(
+                f,
+                WireFrame::SnapshotChunk {
+                    tab_id,
+                    phase: SnapshotPhase::Ready,
+                    data,
+                    ..
+                } if tab_id.as_str() == tab2_id && !data.is_empty()
+            )
+        })
+        .expect("expected SnapshotChunk(Ready) for auto-attached tab");
+    assert!(
+        welcome_idx < state_idx && state_idx < ready_idx,
+        "expected Welcome ({welcome_idx}) < StateSnapshot ({state_idx}) < SnapshotChunk(Ready) ({ready_idx})"
+    );
+
+    let tab2 = mgr.tab_session(&tab2_id).unwrap();
+    assert_eq!(tab2.size().cols, 110);
+    assert_eq!(tab2.size().rows, 35);
+
+    // 4. Web Hello with initial_attach_size auto-attaches with FormatterSync and must NOT
+    //    hijack the focused desktop's grid dimensions.
+    mgr.process_client_control(
+        remote_id,
+        ClientControl::SetFocus {
+            tab_id: Some(tab2_id.clone()),
+            focused: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let (web_id, mut web_out) = mgr.register_client(false, Some("tok-web-auto".to_string()));
+    mgr.process_client_control(
+        web_id,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::Web,
+            vt_build_id: Some("web-xterm".to_string()),
+            supports_snapshot: false,
+            dark: None,
+            supports_compression: true,
+            initial_attach_size: Some(TabGridSize {
+                cols: 80,
+                rows: 25,
+                cell_w_px: 8,
+                cell_h_px: 16,
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let web_frames = drain_available_frames(&mut web_out);
+    let web_welcome_idx = web_frames
+        .iter()
+        .position(|f| {
+            matches!(
+                f.parse_server_control().ok().flatten(),
+                Some(ServerControl::Welcome {
+                    auto_attached_tab_id: Some(tid),
+                    ..
+                }) if tid == tab2_id
+            )
+        })
+        .expect("Web Welcome must include auto_attached_tab_id == tab2_id");
+    let web_state_idx = web_frames
+        .iter()
+        .position(|f| {
+            matches!(
+                f.parse_server_control().ok().flatten(),
+                Some(ServerControl::StateSnapshot { .. })
+            )
+        })
+        .expect("Web StateSnapshot expected");
+    let web_sync_idx = web_frames
+        .iter()
+        .position(|f| {
+            matches!(
+                f,
+                WireFrame::FormatterSync { tab_id, .. } if tab_id.as_str() == tab2_id
+            )
+        })
+        .expect("Web auto-attach must emit FormatterSync");
+    assert!(web_welcome_idx < web_state_idx && web_state_idx < web_sync_idx);
+    assert_eq!(
+        tab2.size().cols,
+        110,
+        "Web auto-attach must not hijack focused desktop cols"
+    );
+    assert_eq!(
+        tab2.size().rows,
+        35,
+        "Web auto-attach must not hijack focused desktop rows"
     );
 
     mgr.shutdown();

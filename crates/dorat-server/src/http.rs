@@ -18,7 +18,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use dorat_core::config::RemoteConfig;
 use dorat_core::protocol::{
-    ClientControl, ClientKind, MAX_FRAME_LEN, WireFrame, decode_frame, try_encode_frame,
+    ClientControl, ClientKind, MAX_FRAME_LEN, ProtocolError, WireFrame, decode_wire_packet,
+    encode_wire_packet, try_encode_frame,
 };
 use dorat_core::security::{
     AuthResult, REMOTE_PASSWORD_HEADER, SecurityError, TrustedProxy, canonical_ip,
@@ -47,7 +48,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, Role, WebSocketConfig};
 
 use crate::manager::ServerManager;
-use crate::session::ClientOutbound;
+use crate::session::{ClientOutbound, RemoteHistoryPacer, approx_frame_bytes};
 use crate::web_assets::serve_web_asset;
 
 const MAX_LOGIN_BODY_BYTES: usize = 4096;
@@ -55,6 +56,8 @@ const WS_CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 const WS_WRITER_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 const WS_SERVER_PING_INTERVAL: Duration = Duration::from_secs(30);
 const WS_SERVER_LIVENESS_TIMEOUT: Duration = Duration::from_secs(90);
+const WS_BATCH_MAX_FRAMES: usize = 64;
+const WS_BATCH_MAX_BYTES: usize = 192 * 1024;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const IS_DIRECT_TLS: bool = false;
 
@@ -357,6 +360,7 @@ async fn serve_tcp_connection(
     mut shutdown_rx: watch::Receiver<bool>,
     http_shutting_down: Arc<AtomicBool>,
 ) {
+    let _ = stream.set_nodelay(true);
     let io = TokioIo::new(stream);
     let peer_ip = peer_addr.ip();
     let svc_mgr = Arc::clone(&manager);
@@ -1063,7 +1067,7 @@ async fn drive_websocket_session<S>(
 async fn drive_websocket_session_with_timeouts<S>(
     ws_stream: WebSocketStream<S>,
     client_id: u64,
-    mut outbound: ClientOutbound,
+    outbound: ClientOutbound,
     ws_auth: WsAuth,
     manager: Arc<ServerManager>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -1085,6 +1089,8 @@ async fn drive_websocket_session_with_timeouts<S>(
 
     let mut writer_task = tokio::spawn(async move {
         let mut ctrl_closed = false;
+        let mut history_pacer = RemoteHistoryPacer::new();
+        let mut batch: Vec<WireFrame> = Vec::with_capacity(WS_BATCH_MAX_FRAMES);
         loop {
             tokio::select! {
                 biased;
@@ -1105,21 +1111,94 @@ async fn drive_websocket_session_with_timeouts<S>(
                         }
                     }
                 }
-                maybe_frame = outbound.next_frame() => {
+                maybe_frame = outbound.next_frame_with_history_gate(true, &mut history_pacer) => {
                     match maybe_frame {
-                        Some(frame) => {
-                            match try_encode_frame(&frame) {
-                                Ok(payload) => {
-                                    if ws_tx.send(Message::Binary(payload)).await.is_err() {
+                        Some(first) => {
+                            batch.clear();
+                            let mut batch_bytes = approx_frame_bytes(&first);
+                            batch.push(first);
+                            while batch.len() < WS_BATCH_MAX_FRAMES
+                                && batch_bytes < WS_BATCH_MAX_BYTES
+                            {
+                                let Some(next) = outbound
+                                    .try_next_frame_with_history_gate(true, &mut history_pacer)
+                                else {
+                                    break;
+                                };
+                                batch_bytes = batch_bytes.saturating_add(approx_frame_bytes(&next));
+                                batch.push(next);
+                            }
+
+                            if writer_mgr.client_supports_compression(client_id) {
+                                match encode_wire_packet(&batch, true) {
+                                    Ok(payload) => {
+                                        if ws_tx.send(Message::Binary(payload)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(ProtocolError::FrameTooLarge { .. }) if batch.len() > 1 => {
+                                        let mut send_ok = true;
+                                        for frame in &batch {
+                                            match encode_wire_packet(
+                                                std::slice::from_ref(frame),
+                                                true,
+                                            ) {
+                                                Ok(payload) => {
+                                                    if ws_tx
+                                                        .feed(Message::Binary(payload))
+                                                        .await
+                                                        .is_err()
+                                                    {
+                                                        send_ok = false;
+                                                        break;
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    tracing::warn!(
+                                                        client_id,
+                                                        error = %e,
+                                                        "failed to encode outbound WS wire frame"
+                                                    );
+                                                    send_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if !send_ok || ws_tx.flush().await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            client_id,
+                                            error = %e,
+                                            "failed to encode outbound WS wire packet"
+                                        );
                                         break;
                                     }
                                 }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        client_id,
-                                        error = %e,
-                                        "failed to encode outbound WS wire frame"
-                                    );
+                            } else {
+                                let mut send_ok = true;
+                                for frame in &batch {
+                                    match try_encode_frame(frame) {
+                                        Ok(payload) => {
+                                            if ws_tx.feed(Message::Binary(payload)).await.is_err() {
+                                                send_ok = false;
+                                                break;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!(
+                                                client_id,
+                                                error = %e,
+                                                "failed to encode outbound WS wire frame"
+                                            );
+                                            send_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !send_ok || ws_tx.flush().await.is_err() {
                                     break;
                                 }
                             }
@@ -1172,7 +1251,7 @@ async fn drive_websocket_session_with_timeouts<S>(
             }
             _ = wait_for_shutdown(&mut shutdown_rx) => {
                 http_shutting_down.store(true, Ordering::Release);
-                manager.disconnect_client(client_id);
+                manager.close_client_outbound(client_id);
                 break;
             }
             _ = ping_ticker.tick() => {
@@ -1192,15 +1271,17 @@ async fn drive_websocket_session_with_timeouts<S>(
                     Some(Ok(Message::Binary(data))) => {
                         last_rx = tokio::time::Instant::now();
                         liveness_sleep.as_mut().reset(last_rx + liveness_timeout);
-                        match decode_frame(&data) {
-                            Ok(frame) => {
-                                let frame = enforce_ws_client_kind(frame, auth_kind);
-                                if let Err(e) = manager.process_client_frame(client_id, frame).await {
-                                    tracing::debug!(client_id, error = %e, "error handling WS frame");
+                        match decode_wire_packet(&data) {
+                            Ok(frames) => {
+                                for frame in frames {
+                                    let frame = enforce_ws_client_kind(frame, auth_kind);
+                                    if let Err(e) = manager.process_client_frame(client_id, frame).await {
+                                        tracing::debug!(client_id, error = %e, "error handling WS frame");
+                                    }
                                 }
                             }
                             Err(e) => {
-                                tracing::debug!(client_id, error = %e, "invalid binary wire frame over WS");
+                                tracing::debug!(client_id, error = %e, "invalid binary wire packet over WS");
                                 break;
                             }
                         }
@@ -1231,7 +1312,7 @@ async fn drive_websocket_session_with_timeouts<S>(
         }
     }
 
-    manager.disconnect_client(client_id);
+    manager.close_client_outbound(client_id);
     drop(ctrl_tx);
     if !writer_finished
         && tokio::time::timeout(WS_WRITER_JOIN_TIMEOUT, &mut writer_task)
@@ -1240,10 +1321,12 @@ async fn drive_websocket_session_with_timeouts<S>(
     {
         writer_task.abort();
     }
+    manager.disconnect_client(client_id);
 }
 
 /// Selects the RFC 6455 close code sent when the server terminates a WebSocket session:
-/// - `CloseCode::Away (1001)` for slow-client eviction, server shutdown, or HTTP listener rebind/shutdown
+/// - `CloseCode::Away (1001)` for slow-client eviction, server shutdown, graceful remote disable,
+///   or HTTP listener rebind/shutdown
 /// - `CloseCode::Policy (1008)` strictly for authentication / session revocation
 pub fn select_server_close_frame(
     outbound: &ClientOutbound,
@@ -1261,6 +1344,12 @@ pub fn select_server_close_frame(
         return CloseFrame {
             code: CloseCode::Away,
             reason: "server shutting down".into(),
+        };
+    }
+    if outbound.is_graceful_shutdown() {
+        return CloseFrame {
+            code: CloseCode::Away,
+            reason: "remote access disabled".into(),
         };
     }
     if session_token.is_some_and(|tok| !manager.auth_guard().validate_session(tok)) {

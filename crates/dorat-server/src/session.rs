@@ -34,6 +34,12 @@ pub const MAX_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum consecutive `high_prio` frames popped while `history_cursors` is non-empty
 /// before fairly interleaving one lazy `HistoryRecord` (or `Finish`) chunk.
 pub const HISTORY_INTERLEAVE_INTERVAL: usize = 8;
+/// Pacing window for remote background `SnapshotPhase::HistoryRecord` streaming.
+pub const REMOTE_HISTORY_WINDOW: Duration = Duration::from_millis(20);
+/// Maximum `HistoryRecord` payload bytes emitted per remote pacing window (16 KiB).
+pub const REMOTE_HISTORY_MAX_BYTES: usize = 16 * 1024;
+/// Maximum `HistoryRecord` chunks emitted per remote pacing window.
+pub const REMOTE_HISTORY_MAX_CHUNKS: usize = 4;
 /// Maximum concurrent in-flight snapshot memory across all connected clients (64 MiB).
 pub const MAX_GLOBAL_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 /// Continuation byte budget passed to `libghostty-vt` terminals.
@@ -165,7 +171,7 @@ impl HistoryCursor {
     }
 }
 
-fn approx_frame_bytes(frame: &WireFrame) -> usize {
+pub(crate) fn approx_frame_bytes(frame: &WireFrame) -> usize {
     match frame {
         WireFrame::ControlJson(s) => 1 + s.len(),
         WireFrame::PtyInput { tab_id, data } => 3 + tab_id.len() + data.len(),
@@ -173,6 +179,56 @@ fn approx_frame_bytes(frame: &WireFrame) -> usize {
         WireFrame::PtyResizeEvent { tab_id, .. } => 23 + tab_id.len(),
         WireFrame::SnapshotChunk { tab_id, data, .. } => 20 + tab_id.len() + data.len(),
         WireFrame::FormatterSync { tab_id, data, .. } => 23 + tab_id.len() + data.len(),
+    }
+}
+
+/// Per-connection token-window pacer for remote background `SnapshotPhase::HistoryRecord`
+/// streaming, limiting bursts to [`REMOTE_HISTORY_MAX_BYTES`] (16 KiB) and
+/// [`REMOTE_HISTORY_MAX_CHUNKS`] (4) per [`REMOTE_HISTORY_WINDOW`] (20 ms) while never
+/// delaying `high_prio` live frames.
+#[derive(Debug, Clone, Default)]
+pub struct RemoteHistoryPacer {
+    window_start: Option<tokio::time::Instant>,
+    bytes_in_window: usize,
+    chunks_in_window: usize,
+}
+
+impl RemoteHistoryPacer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn refresh_window(&mut self, now: tokio::time::Instant) {
+        if let Some(start) = self.window_start
+            && now.saturating_duration_since(start) >= REMOTE_HISTORY_WINDOW
+        {
+            self.window_start = None;
+            self.bytes_in_window = 0;
+            self.chunks_in_window = 0;
+        }
+    }
+
+    /// Returns `Some(deadline)` if the current pacing window's byte or chunk budget is
+    /// exhausted and further `HistoryRecord` frames must wait until `deadline`.
+    pub fn next_allowed_at(&mut self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        self.refresh_window(now);
+        if self.bytes_in_window >= REMOTE_HISTORY_MAX_BYTES
+            || self.chunks_in_window >= REMOTE_HISTORY_MAX_CHUNKS
+        {
+            self.window_start.map(|start| start + REMOTE_HISTORY_WINDOW)
+        } else {
+            None
+        }
+    }
+
+    /// Records one emitted `SnapshotPhase::HistoryRecord` chunk against the current window.
+    pub fn record_history_chunk(&mut self, payload_bytes: usize, now: tokio::time::Instant) {
+        self.refresh_window(now);
+        if self.window_start.is_none() {
+            self.window_start = Some(now);
+        }
+        self.bytes_in_window = self.bytes_in_window.saturating_add(payload_bytes);
+        self.chunks_in_window = self.chunks_in_window.saturating_add(1);
     }
 }
 
@@ -186,6 +242,7 @@ struct OutboundState {
     closing_frame: Option<WireFrame>,
     closed: bool,
     evicted: bool,
+    graceful_shutdown: bool,
 }
 
 struct OutboundShared {
@@ -233,6 +290,7 @@ pub fn create_client_outbound_with_limits(
             closing_frame: None,
             closed: false,
             evicted: false,
+            graceful_shutdown: false,
         }),
         notify: Notify::new(),
         max_frames,
@@ -670,6 +728,43 @@ impl ClientSender {
         self.shared.notify.notify_waiters();
     }
 
+    /// Marks the outbound stream as undergoing a graceful server-initiated shutdown
+    /// (e.g. daemon exit or `Remote Access: Off`) so WebSocket close-code selection sends
+    /// `CloseCode::Away (1001)` instead of `CloseCode::Policy (1008)`.
+    pub fn mark_graceful_shutdown(&self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.graceful_shutdown = true;
+    }
+
+    /// Atomically marks graceful shutdown and closes the outbound stream after flushing
+    /// an optional final frame (e.g., `ServerControl::ServerShuttingDown`). Returns `false`
+    /// if the stream was already closed or evicted.
+    pub fn close_with_graceful_frame(&self, final_frame: Option<WireFrame>) -> bool {
+        let notified = {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed || state.evicted {
+                false
+            } else {
+                state.graceful_shutdown = true;
+                state.closed = true;
+                state.high_prio.clear();
+                state.high_prio_bytes = 0;
+                state.pending_ready_count = 0;
+                state.history_cursors.clear();
+                state.consecutive_high_prio = 0;
+                state.lagged_tabs.clear();
+                if final_frame.is_some() {
+                    state.closing_frame = final_frame;
+                }
+                true
+            }
+        };
+        if notified {
+            self.shared.notify.notify_waiters();
+        }
+        notified
+    }
+
     pub fn is_closed_or_evicted(&self) -> bool {
         let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.closed || state.evicted
@@ -679,36 +774,45 @@ impl ClientSender {
         let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.evicted
     }
+
+    pub fn is_graceful_shutdown(&self) -> bool {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.graceful_shutdown
+    }
 }
 
 enum PullOutcome {
     Frame(WireFrame),
     Empty,
+    PacedHistory,
     Closed,
 }
 
 impl ClientOutbound {
-    fn poll_next_history_locked(state: &mut OutboundState) -> Option<WireFrame> {
+    fn ready_history_cursor_idx_locked(state: &OutboundState) -> Option<usize> {
         if state.history_cursors.is_empty() {
             return None;
         }
-        let ready_idx = if state.pending_ready_count == 0 {
-            0
-        } else {
-            state.history_cursors.iter().position(|cursor| {
-                !state.high_prio.iter().any(|(f, _)| {
-                    matches!(
-                        f,
-                        WireFrame::SnapshotChunk {
-                            tab_id,
-                            sync_id,
-                            phase: SnapshotPhase::Ready,
-                            ..
-                        } if *tab_id == cursor.tab_id && *sync_id == cursor.sync_id
-                    )
-                })
-            })?
-        };
+        if state.pending_ready_count == 0 {
+            return Some(0);
+        }
+        state.history_cursors.iter().position(|cursor| {
+            !state.high_prio.iter().any(|(f, _)| {
+                matches!(
+                    f,
+                    WireFrame::SnapshotChunk {
+                        tab_id,
+                        sync_id,
+                        phase: SnapshotPhase::Ready,
+                        ..
+                    } if *tab_id == cursor.tab_id && *sync_id == cursor.sync_id
+                )
+            })
+        })
+    }
+
+    fn poll_next_history_locked(state: &mut OutboundState) -> Option<WireFrame> {
+        let ready_idx = Self::ready_history_cursor_idx_locked(state)?;
 
         if let Some(cursor) = state.history_cursors.get_mut(ready_idx)
             && let Some(chunk_slice) = cursor.snapshot.history_chunk(cursor.next_idx)
@@ -735,7 +839,10 @@ impl ClientOutbound {
         })
     }
 
-    fn poll_pull_locked(state: &mut OutboundState) -> PullOutcome {
+    fn poll_pull_locked_with_history(
+        state: &mut OutboundState,
+        allow_history_record: bool,
+    ) -> PullOutcome {
         if state.evicted || state.closed {
             if let Some(final_frame) = state.closing_frame.take() {
                 return PullOutcome::Frame(final_frame);
@@ -746,7 +853,8 @@ impl ClientOutbound {
         // Fair interleaving: after K consecutive high_prio frames while lazy history is
         // queued (and its Ready frame has already been emitted), emit 1 history chunk
         // (or Finish) so continuous output can never starve scrollback or leak snapshot budget.
-        if state.consecutive_high_prio >= HISTORY_INTERLEAVE_INTERVAL
+        if allow_history_record
+            && state.consecutive_high_prio >= HISTORY_INTERLEAVE_INTERVAL
             && let Some(hist_frame) = Self::poll_next_history_locked(state)
         {
             state.consecutive_high_prio = 0;
@@ -766,9 +874,29 @@ impl ClientOutbound {
             return PullOutcome::Frame(frame);
         }
 
-        if let Some(hist_frame) = Self::poll_next_history_locked(state) {
+        if allow_history_record {
+            if let Some(hist_frame) = Self::poll_next_history_locked(state) {
+                state.consecutive_high_prio = 0;
+                return PullOutcome::Frame(hist_frame);
+            }
             state.consecutive_high_prio = 0;
-            return PullOutcome::Frame(hist_frame);
+            return PullOutcome::Empty;
+        }
+
+        if let Some(ready_idx) = Self::ready_history_cursor_idx_locked(state) {
+            if state.history_cursors[ready_idx].remaining_chunks() > 0 {
+                return PullOutcome::PacedHistory;
+            }
+            if let Some(finished) = state.history_cursors.remove(ready_idx) {
+                state.consecutive_high_prio = 0;
+                return PullOutcome::Frame(WireFrame::SnapshotChunk {
+                    tab_id: finished.tab_id,
+                    sync_id: finished.sync_id,
+                    snapshot_seq: finished.snapshot_seq,
+                    phase: SnapshotPhase::Finish,
+                    data: Bytes::new(),
+                });
+            }
         }
 
         state.consecutive_high_prio = 0;
@@ -787,13 +915,13 @@ impl ClientOutbound {
 
             let outcome = {
                 let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                Self::poll_pull_locked(&mut state)
+                Self::poll_pull_locked_with_history(&mut state, true)
             };
 
             match outcome {
                 PullOutcome::Frame(f) => return Some(f),
                 PullOutcome::Closed => return None,
-                PullOutcome::Empty => {
+                PullOutcome::Empty | PullOutcome::PacedHistory => {
                     notified.await;
                 }
             }
@@ -803,10 +931,99 @@ impl ClientOutbound {
     /// Non-blocking single frame pull (useful for deterministic unit tests and draining).
     pub fn try_next_frame(&mut self) -> Option<WireFrame> {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        match Self::poll_pull_locked(&mut state) {
+        match Self::poll_pull_locked_with_history(&mut state, true) {
             PullOutcome::Frame(f) => Some(f),
-            PullOutcome::Empty | PullOutcome::Closed => None,
+            PullOutcome::Empty | PullOutcome::PacedHistory | PullOutcome::Closed => None,
         }
+    }
+
+    /// Asynchronously waits for the next outbound frame with an optional remote background
+    /// `SnapshotPhase::HistoryRecord` pacing gate.
+    ///
+    /// High-priority live frames (`ControlJson`, `PtyOutput`, `PtyResizeEvent`,
+    /// `SnapshotPhase::Ready`, `FormatterSync`) and close notifications are NEVER throttled
+    /// and immediately wake this call even while a `HistoryRecord` pacing sleep is pending.
+    pub async fn next_frame_with_history_gate(
+        &self,
+        pace_history: bool,
+        history_budget: &mut RemoteHistoryPacer,
+    ) -> Option<WireFrame> {
+        loop {
+            let notified = self.shared.notify.notified();
+            tokio::pin!(notified);
+            // Register waiter BEFORE inspecting state to avoid missed wakeups.
+            notified.as_mut().enable();
+
+            let now = tokio::time::Instant::now();
+            let pace_deadline = if pace_history {
+                history_budget.next_allowed_at(now)
+            } else {
+                None
+            };
+            let allow_history = pace_deadline.is_none();
+
+            let outcome = {
+                let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                Self::poll_pull_locked_with_history(&mut state, allow_history)
+            };
+
+            match outcome {
+                PullOutcome::Frame(frame) => {
+                    if pace_history
+                        && let WireFrame::SnapshotChunk {
+                            phase: SnapshotPhase::HistoryRecord,
+                            data,
+                            ..
+                        } = &frame
+                    {
+                        history_budget.record_history_chunk(data.len(), now);
+                    }
+                    return Some(frame);
+                }
+                PullOutcome::Closed => return None,
+                PullOutcome::Empty => {
+                    notified.await;
+                }
+                PullOutcome::PacedHistory => {
+                    if let Some(deadline) = pace_deadline {
+                        tokio::select! {
+                            biased;
+                            _ = notified => {}
+                            _ = tokio::time::sleep_until(deadline) => {}
+                        }
+                    } else {
+                        notified.await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Non-blocking single frame pull honoring the remote `HistoryRecord` pacing gate.
+    pub fn try_next_frame_with_history_gate(
+        &self,
+        pace_history: bool,
+        history_budget: &mut RemoteHistoryPacer,
+    ) -> Option<WireFrame> {
+        let now = tokio::time::Instant::now();
+        let allow_history = !pace_history || history_budget.next_allowed_at(now).is_none();
+        let frame = {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            match Self::poll_pull_locked_with_history(&mut state, allow_history) {
+                PullOutcome::Frame(f) => Some(f),
+                PullOutcome::Empty | PullOutcome::PacedHistory | PullOutcome::Closed => None,
+            }
+        };
+        if pace_history
+            && let Some(WireFrame::SnapshotChunk {
+                phase: SnapshotPhase::HistoryRecord,
+                data,
+                ..
+            }) = &frame
+        {
+            history_budget.record_history_chunk(data.len(), now);
+        }
+        frame
     }
 
     pub fn is_closed(&self) -> bool {
@@ -817,6 +1034,11 @@ impl ClientOutbound {
     pub fn is_evicted(&self) -> bool {
         let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.evicted
+    }
+
+    pub fn is_graceful_shutdown(&self) -> bool {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.graceful_shutdown
     }
 
     pub fn high_prio_len(&self) -> usize {

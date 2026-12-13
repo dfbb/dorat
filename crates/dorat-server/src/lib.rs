@@ -20,8 +20,9 @@ pub use session::{
     CONTINUATION_GROUND_WAIT, CONTINUATION_MAX_BYTES, ClientOutbound, ClientSender,
     DEFAULT_EVENT_RING_BYTES, FORMATTER_MAX_SCROLLBACK_ROWS, HISTORY_INTERLEAVE_INTERVAL,
     HistoryCursor, IDLE_COMPRESS_AFTER, MAX_GLOBAL_SNAPSHOT_BYTES, MAX_OUTBOUND_BYTES,
-    MAX_OUTBOUND_FRAMES, SnapshotBudget, SnapshotBudgetLease, TabSession, create_client_outbound,
-    create_client_outbound_with_limits, ghostty_theme_to_vt,
+    MAX_OUTBOUND_FRAMES, REMOTE_HISTORY_MAX_BYTES, REMOTE_HISTORY_MAX_CHUNKS,
+    REMOTE_HISTORY_WINDOW, RemoteHistoryPacer, SnapshotBudget, SnapshotBudgetLease, TabSession,
+    create_client_outbound, create_client_outbound_with_limits, ghostty_theme_to_vt,
 };
 
 #[derive(Debug, thiserror::Error)]

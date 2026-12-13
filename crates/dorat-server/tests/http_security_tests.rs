@@ -9,8 +9,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use dorat_core::config::RemoteConfig;
 use dorat_core::protocol::{
-    ClientControl, ClientKind, PROTOCOL_VERSION, ResizeReason, ServerControl, WireFrame,
-    decode_frame, try_encode_frame,
+    ClientControl, ClientKind, PROTOCOL_VERSION, ResizeReason, ServerControl,
+    TAG_COMPRESSED_DEFLATE, TabGridSize, WireFrame, decode_frame, decode_wire_packet,
+    encode_wire_packet, read_ipc_frame, try_encode_frame, write_ipc_frame,
 };
 use dorat_core::security::{
     REMOTE_PASSWORD_HEADER, SESSION_COOKIE_NAME, SecurityError, extract_session_cookie,
@@ -19,8 +20,10 @@ use dorat_server::web_assets::{
     DORAT_WEB_DIR_ENV, serve_embedded_asset, serve_web_asset_from_dir,
 };
 use dorat_server::{
-    HttpError, RemoteHttpHandle, ServerManager, ServerOpts, ServerTunnelOrigin,
-    select_server_close_frame, spawn_remote_http,
+    HistoryCursor, HttpError, REMOTE_HISTORY_MAX_CHUNKS, RemoteHistoryPacer, RemoteHttpHandle,
+    ServerManager, ServerOpts, ServerTunnelOrigin, SnapshotBudget, create_client_outbound,
+    is_local_server_running, run_server_with_manager, select_server_close_frame,
+    send_server_admin_cmd, spawn_remote_http,
 };
 use dorat_tunnel::{TunnelHttpRequest, TunnelOrigin, TunnelWsDecision, TunnelWsRequest};
 use futures_util::{SinkExt, StreamExt};
@@ -1768,6 +1771,712 @@ async fn test_tunnel_websocket_upgrade_without_hop_by_hop_headers() {
         TunnelWsDecision::Reject(resp) => assert_eq!(resp.status, StatusCode::NOT_FOUND),
         TunnelWsDecision::Accept { .. } => panic!("must reject non-/ws path"),
     }
+
+    mgr.shutdown_async().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ws_batches_and_compresses_pty_burst_and_paces_remote_history() {
+    use dorat_core::protocol::SnapshotPhase;
+
+    // Part A: Deterministic ClientOutbound remote HistoryRecord pacing gate
+    // (4 chunks / 16 KiB per 20 ms window) with instant high_prio preemption.
+    {
+        let (sender, outbound) = create_client_outbound();
+        let budget = SnapshotBudget::new(1024 * 1024);
+
+        // 1. Chunk-count cap (REMOTE_HISTORY_MAX_CHUNKS = 4 chunks of 1 KiB each).
+        let mut raw = vec![b'R'; 100];
+        let mut history_ranges = Vec::new();
+        for i in 0..6u8 {
+            let start = raw.len();
+            raw.resize(start + 1024, b'A' + i);
+            history_ranges.push(start..raw.len());
+        }
+        let snap = Arc::new(dorat_vt::FramedSnapshot {
+            raw: Arc::from(raw.into_boxed_slice()),
+            ready_range: 0..100,
+            history_ranges,
+        });
+        let lease = budget
+            .try_acquire(snap.raw.len())
+            .expect("acquire snapshot budget");
+        let ready = WireFrame::SnapshotChunk {
+            tab_id: "tab-pace".to_string(),
+            sync_id: 1,
+            snapshot_seq: 10,
+            phase: SnapshotPhase::Ready,
+            data: Bytes::from_static(b"ready-screen"),
+        };
+        let cursor = HistoryCursor::new("tab-pace".to_string(), 1, 10, snap, lease);
+        assert!(sender.enqueue_snapshot_ready_and_history("tab-pace", ready, cursor));
+
+        let mut pacer = RemoteHistoryPacer::new();
+        assert!(matches!(
+            outbound.try_next_frame_with_history_gate(true, &mut pacer),
+            Some(WireFrame::SnapshotChunk {
+                phase: SnapshotPhase::Ready,
+                ..
+            })
+        ));
+        for idx in 0..REMOTE_HISTORY_MAX_CHUNKS {
+            assert!(
+                matches!(
+                    outbound.try_next_frame_with_history_gate(true, &mut pacer),
+                    Some(WireFrame::SnapshotChunk {
+                        phase: SnapshotPhase::HistoryRecord,
+                        ..
+                    })
+                ),
+                "expected HistoryRecord #{idx} within first pacing window"
+            );
+        }
+        assert!(
+            outbound
+                .try_next_frame_with_history_gate(true, &mut pacer)
+                .is_none(),
+            "5th HistoryRecord chunk in same 20 ms window must be gated by RemoteHistoryPacer"
+        );
+
+        // High-priority live frame must immediately wake and preempt paced history.
+        let sender_wake = sender.clone();
+        let wake_task = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            assert!(sender_wake.enqueue_high_prio(
+                WireFrame::PtyOutput {
+                    tab_id: "tab-pace".to_string(),
+                    seq: 11,
+                    data: Bytes::from_static(b"live-echo"),
+                },
+                Some("tab-pace"),
+            ));
+        });
+        let woken = tokio::time::timeout(
+            Duration::from_secs(1),
+            outbound.next_frame_with_history_gate(true, &mut pacer),
+        )
+        .await
+        .expect("live frame must wake paced history gate")
+        .expect("expected woken live frame");
+        wake_task.await.expect("wake task join");
+        assert!(
+            matches!(woken, WireFrame::PtyOutput { seq: 11, .. }),
+            "live PtyOutput must preempt paced HistoryRecord; got {woken:?}"
+        );
+
+        // Remaining 2 HistoryRecord chunks + Finish drain once the 20 ms window refreshes.
+        let mut remaining_hist = 0usize;
+        let mut saw_finish = false;
+        while !saw_finish {
+            let frame = tokio::time::timeout(
+                Duration::from_secs(1),
+                outbound.next_frame_with_history_gate(true, &mut pacer),
+            )
+            .await
+            .expect("paced history drain timeout")
+            .expect("expected history/finish frame");
+            match frame {
+                WireFrame::SnapshotChunk {
+                    phase: SnapshotPhase::HistoryRecord,
+                    ..
+                } => remaining_hist += 1,
+                WireFrame::SnapshotChunk {
+                    phase: SnapshotPhase::Finish,
+                    ..
+                } => saw_finish = true,
+                other => panic!("unexpected frame during history drain: {other:?}"),
+            }
+        }
+        assert_eq!(remaining_hist, 2);
+
+        // 2. Byte-budget cap (REMOTE_HISTORY_MAX_BYTES = 16 KiB -> 2 x 10 KiB chunks gate 3rd).
+        let mut big_raw = vec![b'R'; 64];
+        let mut big_ranges = Vec::new();
+        for i in 0..3u8 {
+            let start = big_raw.len();
+            big_raw.resize(start + 10 * 1024, b'a' + i);
+            big_ranges.push(start..big_raw.len());
+        }
+        let big_snap = Arc::new(dorat_vt::FramedSnapshot {
+            raw: Arc::from(big_raw.into_boxed_slice()),
+            ready_range: 0..64,
+            history_ranges: big_ranges,
+        });
+        let big_lease = budget
+            .try_acquire(big_snap.raw.len())
+            .expect("acquire big snapshot budget");
+        let big_ready = WireFrame::SnapshotChunk {
+            tab_id: "tab-bytes".to_string(),
+            sync_id: 2,
+            snapshot_seq: 20,
+            phase: SnapshotPhase::Ready,
+            data: Bytes::from_static(b"ready-big"),
+        };
+        let big_cursor =
+            HistoryCursor::new("tab-bytes".to_string(), 2, 20, big_snap, big_lease);
+        assert!(sender.enqueue_snapshot_ready_and_history("tab-bytes", big_ready, big_cursor));
+
+        let mut byte_pacer = RemoteHistoryPacer::new();
+        assert!(matches!(
+            outbound.try_next_frame_with_history_gate(true, &mut byte_pacer),
+            Some(WireFrame::SnapshotChunk {
+                phase: SnapshotPhase::Ready,
+                ..
+            })
+        ));
+        assert!(matches!(
+            outbound.try_next_frame_with_history_gate(true, &mut byte_pacer),
+            Some(WireFrame::SnapshotChunk {
+                phase: SnapshotPhase::HistoryRecord,
+                ..
+            })
+        ));
+        assert!(matches!(
+            outbound.try_next_frame_with_history_gate(true, &mut byte_pacer),
+            Some(WireFrame::SnapshotChunk {
+                phase: SnapshotPhase::HistoryRecord,
+                ..
+            })
+        ));
+        assert!(
+            outbound
+                .try_next_frame_with_history_gate(true, &mut byte_pacer)
+                .is_none(),
+            "3rd 10 KiB HistoryRecord chunk must be gated once 16 KiB byte budget is exhausted"
+        );
+    }
+
+    // Part B: Real WebSocket compressed batch writer & inbound decode_wire_packet.
+    let (_dir, mgr, handle) = start_test_server("ws-batch-compress", remote_cfg(VALID_PASSWORD)).await;
+    let addr = handle.bound_addr();
+
+    let ws_req = build_ws_request(addr, &[(REMOTE_PASSWORD_HEADER, VALID_PASSWORD)]);
+    let (mut ws_stream, _) = connect_async(ws_req).await.expect("connect WS");
+
+    let hello = WireFrame::client_control(&ClientControl::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        client_kind: ClientKind::RemoteDesktop,
+        vt_build_id: Some(dorat_vt::vt_build_id().to_string()),
+        supports_snapshot: true,
+        dark: Some(true),
+        supports_compression: true,
+        initial_attach_size: Some(TabGridSize {
+            cols: 80,
+            rows: 25,
+            cell_w_px: 8,
+            cell_h_px: 16,
+        }),
+    })
+    .unwrap();
+    ws_stream
+        .send(Message::Binary(encode_wire_packet(&[hello], true).unwrap()))
+        .await
+        .expect("send Hello");
+
+    // Wait for Welcome (with auto_attached_tab_id) + SnapshotChunk(Ready).
+    let mut attached_tab_id: Option<String> = None;
+    let mut saw_ready = false;
+    let init_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(attached_tab_id.is_some() && saw_ready) && tokio::time::Instant::now() < init_deadline {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+            .await
+            .expect("init WS timeout")
+            .expect("WS stream item")
+            .expect("WS frame ok");
+        if let Message::Binary(bytes) = msg {
+            for frame in decode_wire_packet(&bytes).expect("decode_wire_packet init") {
+                match frame {
+                    WireFrame::SnapshotChunk {
+                        tab_id,
+                        phase: SnapshotPhase::Ready,
+                        ..
+                    } if attached_tab_id.as_deref() == Some(tab_id.as_str()) => {
+                        saw_ready = true;
+                    }
+                    other => {
+                        if let Ok(Some(ServerControl::Welcome {
+                            auto_attached_tab_id,
+                            ..
+                        })) = other.parse_server_control()
+                        {
+                            attached_tab_id = auto_attached_tab_id;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let tab_id = attached_tab_id.expect("Hello with initial_attach_size must auto-attach tab");
+    assert!(saw_ready, "expected SnapshotChunk(Ready) on zero-RTT auto-attach");
+
+    // Verify server inbound decode_wire_packet handles a batched client packet (2 Pings in 1 msg).
+    let ping1 = WireFrame::client_control(&ClientControl::Ping { nonce: 101 }).unwrap();
+    let ping2 = WireFrame::client_control(&ClientControl::Ping { nonce: 102 }).unwrap();
+    let ping_batch = encode_wire_packet(&[ping1, ping2], false).expect("encode ping batch");
+    ws_stream
+        .send(Message::Binary(ping_batch))
+        .await
+        .expect("send batched pings");
+
+    let mut pongs = Vec::new();
+    let ping_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while pongs.len() < 2 && tokio::time::Instant::now() < ping_deadline {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+            .await
+            .expect("pong timeout")
+            .expect("pong item")
+            .expect("pong ok");
+        if let Message::Binary(bytes) = msg {
+            for frame in decode_wire_packet(&bytes).expect("decode pong packet") {
+                if let Ok(Some(ServerControl::Pong { nonce })) = frame.parse_server_control()
+                    && (nonce == 101 || nonce == 102)
+                {
+                    pongs.push(nonce);
+                }
+            }
+        }
+    }
+    assert_eq!(pongs, vec![101, 102], "batched inbound Ping frames must be processed in order");
+
+    // Inject a 24-chunk compressible PtyOutput burst and verify compressed WS packets + monotonic seq.
+    let repeat_pad = "X".repeat(512);
+    let mut expected_raw_bytes = 0usize;
+    for i in 0..24usize {
+        let payload = format!("BURST-{i:02}:{repeat_pad}\r\n");
+        expected_raw_bytes += payload.len();
+        assert!(mgr.inject_tab_output(&tab_id, payload.into_bytes()));
+    }
+
+    let mut saw_compressed_packet = false;
+    let mut total_wire_bytes = 0usize;
+    let mut prev_seq: Option<u64> = None;
+    let mut collected = String::new();
+    let burst_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !collected.contains("BURST-23:") && tokio::time::Instant::now() < burst_deadline {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+            .await
+            .expect("burst WS timeout")
+            .expect("burst WS item")
+            .expect("burst WS ok");
+        if let Message::Binary(bytes) = msg {
+            if bytes.first().copied() == Some(TAG_COMPRESSED_DEFLATE) {
+                saw_compressed_packet = true;
+            }
+            let frames = decode_wire_packet(&bytes).expect("decode burst wire packet");
+            let mut has_burst_pty = false;
+            for frame in frames {
+                match frame {
+                    WireFrame::PtyOutput {
+                        tab_id: tid,
+                        seq,
+                        data,
+                    } if tid == tab_id => {
+                        if let Some(prev) = prev_seq {
+                            assert_eq!(
+                                seq,
+                                prev + 1,
+                                "PtyOutput seq must be strictly consecutive without gaps"
+                            );
+                        }
+                        prev_seq = Some(seq);
+                        let s = String::from_utf8_lossy(&data);
+                        if s.contains("BURST-") {
+                            has_burst_pty = true;
+                        }
+                        collected.push_str(&s);
+                    }
+                    WireFrame::PtyResizeEvent {
+                        tab_id: tid, seq, ..
+                    } if tid == tab_id => {
+                        if let Some(prev) = prev_seq {
+                            assert_eq!(seq, prev + 1);
+                        }
+                        prev_seq = Some(seq);
+                    }
+                    _ => {}
+                }
+            }
+            if has_burst_pty {
+                total_wire_bytes += bytes.len();
+            }
+        }
+    }
+    assert!(
+        collected.contains("BURST-00:") && collected.contains("BURST-23:"),
+        "all 24 PtyOutput burst chunks must be delivered cleanly"
+    );
+    assert!(
+        saw_compressed_packet,
+        "server WS writer must emit TAG_COMPRESSED_DEFLATE (0x80) for compressible PtyOutput burst"
+    );
+    assert!(
+        total_wire_bytes < expected_raw_bytes / 2,
+        "expected compressed WS burst ({total_wire_bytes} B) to be < 50% of raw payload ({expected_raw_bytes} B)"
+    );
+
+    mgr.shutdown_async().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_daemon_shutdown_broadcasts_server_shutting_down_to_remote_ws_before_close() {
+    let dir = TempDirGuard::new("daemon-shutdown-broadcast");
+    let mut opts = dir.opts();
+    opts.enable_remote_http = false;
+    opts.enable_cloudflare_tunnel = false;
+    std::fs::write(
+        &opts.config_path,
+        format!("[remote]\nenabled = true\npassword = \"{VALID_PASSWORD}\"\nport = 0\n"),
+    )
+    .expect("write config.toml");
+
+    let mgr = ServerManager::new(opts.clone()).expect("ServerManager::new");
+    let mut cfg = mgr.config().remote;
+    cfg.port = 0;
+    mgr.rebind_remote_http(&cfg).await;
+    let addr: SocketAddr = mgr
+        .status_snapshot()
+        .remote_listen_addr
+        .expect("bound remote addr")
+        .parse()
+        .expect("parse remote addr");
+
+    let server_mgr = Arc::clone(&mgr);
+    let server_opts = opts.clone();
+    let server_task = tokio::spawn(async move {
+        run_server_with_manager(server_mgr, server_opts).await
+    });
+
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !is_local_server_running(&opts.state_dir) {
+        assert!(
+            tokio::time::Instant::now() < ready_deadline,
+            "local IPC server failed to become ready"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 1. Connect real remote WS client and complete Hello.
+    let ws_req = build_ws_request(addr, &[(REMOTE_PASSWORD_HEADER, VALID_PASSWORD)]);
+    let (mut ws_stream, _) = connect_async(ws_req).await.expect("connect remote WS");
+    let remote_hello = WireFrame::client_control(&ClientControl::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        client_kind: ClientKind::RemoteDesktop,
+        vt_build_id: Some(dorat_vt::vt_build_id().to_string()),
+        supports_snapshot: true,
+        dark: Some(true),
+        supports_compression: true,
+        initial_attach_size: None,
+    })
+    .unwrap();
+    ws_stream
+        .send(Message::Binary(try_encode_frame(&remote_hello).unwrap()))
+        .await
+        .expect("send remote Hello");
+
+    let mut saw_remote_welcome = false;
+    let mut saw_remote_state = false;
+    let init_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !(saw_remote_welcome && saw_remote_state)
+        && tokio::time::Instant::now() < init_deadline
+    {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+            .await
+            .expect("remote init timeout")
+            .expect("remote init item")
+            .expect("remote init ok");
+        if let Message::Binary(bytes) = msg {
+            for frame in decode_wire_packet(&bytes).expect("decode remote init") {
+                match frame.parse_server_control().ok().flatten() {
+                    Some(ServerControl::Welcome { .. }) => saw_remote_welcome = true,
+                    Some(ServerControl::StateSnapshot { .. }) => saw_remote_state = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(saw_remote_welcome && saw_remote_state);
+    assert_eq!(mgr.remote_client_count(), 1);
+
+    // 2. Connect a passive local IPC client over an in-memory duplex stream.
+    let (mut ipc_client, ipc_server) = tokio::io::duplex(64 * 1024);
+    let ipc_mgr = Arc::clone(&mgr);
+    let ipc_task = tokio::spawn(async move {
+        ipc_mgr.handle_client_connection(ipc_server, true, None).await;
+    });
+    let local_hello = WireFrame::client_control(&ClientControl::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        client_kind: ClientKind::LocalDesktop,
+        vt_build_id: Some(dorat_vt::vt_build_id().to_string()),
+        supports_snapshot: true,
+        dark: Some(true),
+        supports_compression: false,
+        initial_attach_size: None,
+    })
+    .unwrap();
+    write_ipc_frame(&mut ipc_client, &local_hello)
+        .await
+        .expect("send local IPC Hello");
+    let _ = tokio::time::timeout(Duration::from_secs(2), read_ipc_frame(&mut ipc_client))
+        .await
+        .expect("local Welcome timeout")
+        .expect("local Welcome ok")
+        .expect("local Welcome frame");
+    let _ = tokio::time::timeout(Duration::from_secs(2), read_ipc_frame(&mut ipc_client))
+        .await
+        .expect("local StateSnapshot timeout")
+        .expect("local StateSnapshot ok")
+        .expect("local StateSnapshot frame");
+
+    // 3. Trigger graceful daemon shutdown over real local IPC (Quit & Stop Server path).
+    let stop_reply = send_server_admin_cmd(&opts.state_dir, ClientControl::ShutdownServer)
+        .await
+        .expect("ShutdownServer over local IPC");
+    assert!(matches!(stop_reply, ServerControl::Pong { .. }));
+
+    // 4. Remote WS MUST receive ServerShuttingDown { reason: "host_stopped" } BEFORE Close 1001!
+    let mut shutdown_reason: Option<String> = None;
+    let mut close_code: Option<CloseCode> = None;
+    let ws_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < ws_deadline {
+        match tokio::time::timeout(Duration::from_secs(2), ws_stream.next()).await {
+            Ok(Some(Ok(Message::Binary(bytes)))) => {
+                for frame in decode_wire_packet(&bytes).expect("decode shutdown packet") {
+                    if let Ok(Some(ServerControl::ServerShuttingDown { reason })) =
+                        frame.parse_server_control()
+                    {
+                        assert!(
+                            close_code.is_none(),
+                            "ServerShuttingDown must arrive BEFORE WS Close"
+                        );
+                        shutdown_reason = Some(reason);
+                    }
+                }
+            }
+            Ok(Some(Ok(Message::Close(Some(cf))))) => {
+                close_code = Some(cf.code);
+                break;
+            }
+            Ok(Some(Ok(Message::Close(None)))) | Ok(None) => break,
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(_))) => break,
+            Err(_) => break,
+        }
+    }
+    assert_eq!(
+        shutdown_reason.as_deref(),
+        Some("host_stopped"),
+        "remote WS must receive ServerShuttingDown(host_stopped) before close"
+    );
+    assert_eq!(
+        close_code,
+        Some(CloseCode::Away),
+        "remote WS must receive CloseCode::Away (1001) after ServerShuttingDown"
+    );
+
+    // 5. Passive local IPC client MUST NOT receive ServerShuttingDown (clean EOF only).
+    let mut local_saw_shutting_down = false;
+    let local_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < local_deadline {
+        match tokio::time::timeout(Duration::from_secs(2), read_ipc_frame(&mut ipc_client)).await {
+            Ok(Ok(Some(frame))) => {
+                if matches!(
+                    frame.parse_server_control().ok().flatten(),
+                    Some(ServerControl::ServerShuttingDown { .. })
+                ) {
+                    local_saw_shutting_down = true;
+                }
+            }
+            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+        }
+    }
+    assert!(
+        !local_saw_shutting_down,
+        "local IPC clients must NOT receive ServerControl::ServerShuttingDown"
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(3), ipc_task).await;
+    let server_res = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("server task must exit promptly")
+        .expect("server task join");
+    assert!(server_res.is_ok(), "server exited with error: {server_res:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_remote_access_disable_broadcasts_server_shutting_down_remote_disabled() {
+    let dir = TempDirGuard::new("remote-disable-broadcast");
+    let free_port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve free loopback port");
+        probe.local_addr().expect("probe local_addr").port()
+    };
+    let mut opts = dir.opts();
+    opts.enable_remote_http = true;
+    opts.enable_cloudflare_tunnel = false;
+    std::fs::write(
+        &opts.config_path,
+        format!("[remote]\nenabled = true\npassword = \"{VALID_PASSWORD}\"\nport = {free_port}\n"),
+    )
+    .expect("write initial config.toml");
+
+    let mgr = ServerManager::new(opts.clone()).expect("ServerManager::new");
+    mgr.start_remote_services().await;
+    let addr: SocketAddr = mgr
+        .status_snapshot()
+        .remote_listen_addr
+        .expect("remote_listen_addr populated")
+        .parse()
+        .expect("parse remote_listen_addr");
+
+    // 1. Connect a cookie-authenticated Web WS client (exercises Carbon Fix #5 Close 1001 vs 1008).
+    let origin = format!("http://{addr}");
+    let (login_status, login_headers, _) = send_http(
+        addr,
+        Method::POST,
+        "/_remote/login",
+        &[("origin", &origin), ("content-type", "application/json")],
+        format!(r#"{{"password":"{VALID_PASSWORD}"}}"#),
+    )
+    .await;
+    assert_eq!(login_status, StatusCode::OK);
+    let cookie_pair = extract_cookie_pair_from_set_cookie(&login_headers);
+
+    let web_req = build_ws_request(addr, &[("Origin", &origin), ("Cookie", &cookie_pair)]);
+    let (mut ws_web, _) = connect_async(web_req).await.expect("connect Web WS");
+    let web_hello = WireFrame::client_control(&ClientControl::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        client_kind: ClientKind::Web,
+        vt_build_id: Some("web-xterm".to_string()),
+        supports_snapshot: false,
+        dark: Some(true),
+        supports_compression: true,
+        initial_attach_size: None,
+    })
+    .unwrap();
+    ws_web
+        .send(Message::Binary(try_encode_frame(&web_hello).unwrap()))
+        .await
+        .expect("send Web Hello");
+
+    // 2. Connect a password-header RemoteDesktop WS client.
+    let desktop_req = build_ws_request(addr, &[(REMOTE_PASSWORD_HEADER, VALID_PASSWORD)]);
+    let (mut ws_desktop, _) = connect_async(desktop_req)
+        .await
+        .expect("connect RemoteDesktop WS");
+    let desktop_hello = WireFrame::client_control(&ClientControl::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        client_kind: ClientKind::RemoteDesktop,
+        vt_build_id: Some(dorat_vt::vt_build_id().to_string()),
+        supports_snapshot: true,
+        dark: Some(true),
+        supports_compression: true,
+        initial_attach_size: None,
+    })
+    .unwrap();
+    ws_desktop
+        .send(Message::Binary(try_encode_frame(&desktop_hello).unwrap()))
+        .await
+        .expect("send RemoteDesktop Hello");
+
+    // Drain initial Welcome + StateSnapshot on both WS sessions.
+    for ws in [&mut ws_web, &mut ws_desktop] {
+        let mut got_welcome = false;
+        let mut got_state = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !(got_welcome && got_state) && tokio::time::Instant::now() < deadline {
+            let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("WS init timeout")
+                .expect("WS init item")
+                .expect("WS init ok");
+            if let Message::Binary(bytes) = msg {
+                for frame in decode_wire_packet(&bytes).expect("decode init packet") {
+                    match frame.parse_server_control().ok().flatten() {
+                        Some(ServerControl::Welcome { .. }) => got_welcome = true,
+                        Some(ServerControl::StateSnapshot { .. }) => got_state = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(got_welcome && got_state);
+    }
+    assert_eq!(mgr.remote_client_count(), 2);
+
+    // 3. Toggle remote.enabled = false and trigger reload_config().
+    std::fs::write(
+        &opts.config_path,
+        format!("[remote]\nenabled = false\npassword = \"{VALID_PASSWORD}\"\nport = {free_port}\n"),
+    )
+    .expect("write disabled config.toml");
+    mgr.reload_config().await;
+
+    // 4. Both Web (cookie) and RemoteDesktop clients MUST receive
+    //    ServerShuttingDown { reason: "remote_disabled" } + CloseCode::Away (1001), NEVER 1008!
+    for (label, ws) in [("web", &mut ws_web), ("remote_desktop", &mut ws_desktop)] {
+        let mut reason_seen: Option<String> = None;
+        let mut close_code: Option<CloseCode> = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
+                Ok(Some(Ok(Message::Binary(bytes)))) => {
+                    for frame in decode_wire_packet(&bytes).expect("decode remote_disabled packet") {
+                        if let Ok(Some(ServerControl::ServerShuttingDown { reason })) =
+                            frame.parse_server_control()
+                        {
+                            assert!(
+                                close_code.is_none(),
+                                "{label}: ServerShuttingDown must arrive before WS Close"
+                            );
+                            reason_seen = Some(reason);
+                        }
+                    }
+                }
+                Ok(Some(Ok(Message::Close(Some(cf))))) => {
+                    close_code = Some(cf.code);
+                    break;
+                }
+                Ok(Some(Ok(Message::Close(None)))) | Ok(None) => break,
+                Ok(Some(Ok(_))) => {}
+                Ok(Some(Err(_))) => break,
+                Err(_) => break,
+            }
+        }
+        assert_eq!(
+            reason_seen.as_deref(),
+            Some("remote_disabled"),
+            "{label}: must receive ServerShuttingDown(remote_disabled)"
+        );
+        assert_eq!(
+            close_code,
+            Some(CloseCode::Away),
+            "{label}: Remote Access: Off must send CloseCode::Away (1001), never CloseCode::Policy (1008)"
+        );
+    }
+
+    assert_eq!(mgr.remote_client_count(), 0);
+    assert_eq!(mgr.status_snapshot().remote_listen_addr, None);
+    assert!(!mgr.auth_guard().has_valid_password());
+
+    // 5. Pin Carbon Fix #5 directly in worst-case race: even if AuthGuard clears password BEFORE
+    //    select_server_close_frame runs on a graceful_shutdown client, close code stays 1001 Away!
+    mgr.auth_guard().update_password(VALID_PASSWORD);
+    let race_tok = mgr.auth_guard().issue_session().expect("issue session");
+    let (race_cid, race_outbound) = mgr.register_client(false, Some(race_tok.clone()));
+    assert_eq!(mgr.notify_remote_clients_shutdown("remote_disabled"), 1);
+    assert_eq!(
+        mgr.remote_client_count(),
+        1,
+        "notify_remote_clients_shutdown must NOT remove clients from self.clients"
+    );
+    mgr.auth_guard().update_password("");
+    assert!(!mgr.auth_guard().validate_session(&race_tok));
+    let race_close = select_server_close_frame(&race_outbound, &mgr, Some(&race_tok), true);
+    assert_eq!(
+        race_close.code,
+        CloseCode::Away,
+        "graceful_shutdown must emit CloseCode::Away (1001) even after auth_guard clears session"
+    );
+    mgr.disconnect_client(race_cid);
 
     mgr.shutdown_async().await;
 }
