@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dorat_core::protocol::{RemoteTunnelState, TunnelLogEntry, TunnelLogLevel, TunnelStage};
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::api::{QuickTunnelCredentials, provision_quick_tunnel};
 use crate::capnp_wire::TunnelAuth;
@@ -31,6 +31,11 @@ use crate::rpc::{DEFAULT_RPC_TIMEOUT, TunnelRpcClient, default_connection_option
 use crate::stream::{TunnelOrigin, serve_data_streams};
 
 const MAX_LOG_MESSAGE_CHARS: usize = 200;
+
+/// Maximum number of candidate Cloudflare edge addresses raced concurrently per batch.
+pub const EDGE_RACE_CONCURRENCY: usize = 4;
+/// Happy-Eyeballs stagger interval between launching consecutive edge QUIC probes.
+pub const EDGE_RACE_STAGGER: Duration = Duration::from_millis(25);
 
 /// Discrete events emitted by the Quick Tunnel supervisor to its host (`ServerManager`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +57,8 @@ pub struct SupervisorTimings {
     pub reprovision_cooldown: Duration,
     pub graceful_unregister_timeout: Duration,
     pub quic_handshake_timeout: Duration,
+    pub edge_race_concurrency: usize,
+    pub edge_race_stagger: Duration,
     pub rpc_timeout: Duration,
     pub max_reconnect_attempts: u32,
     pub max_provision_failures_before_error: u32,
@@ -69,6 +76,8 @@ impl Default for SupervisorTimings {
             reprovision_cooldown: Duration::from_secs(5),
             graceful_unregister_timeout: Duration::from_secs(2),
             quic_handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            edge_race_concurrency: EDGE_RACE_CONCURRENCY,
+            edge_race_stagger: EDGE_RACE_STAGGER,
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
             max_reconnect_attempts: 3,
             max_provision_failures_before_error: 3,
@@ -540,32 +549,60 @@ async fn run_supervisor(mut ctx: SupervisorContext) {
             }
         }
 
-        let edge_addr = edge_addrs[next_edge_idx];
-        next_edge_idx += 1;
+        let race_concurrency = timings.edge_race_concurrency.max(1);
+        let batch_end = next_edge_idx
+            .saturating_add(race_concurrency)
+            .min(edge_addrs.len());
+        let race_batch: Vec<(usize, SocketAddr)> = edge_addrs[next_edge_idx..batch_end]
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(offset, addr)| (next_edge_idx + offset, addr))
+            .collect();
 
-        // Step 2b: QUIC + TLS 1.3 handshake
+        // Step 2b: Staggered Happy-Eyeballs QUIC + TLS 1.3 handshake race
+        let connect_detail = if race_batch.len() == 1 {
+            format!("Connecting QUIC to {}...", race_batch[0].1)
+        } else {
+            format!(
+                "Racing QUIC across {} edge nodes (primary {})...",
+                race_batch.len(),
+                race_batch[0].1
+            )
+        };
         emit_phase2_state(
             &ctx,
             reconnect_attempts_with_creds,
             &public_url,
             TunnelStage::ConnectingQuic,
             65,
-            &format!("Connecting QUIC to {edge_addr}..."),
+            &connect_detail,
             &last_error_msg,
         );
 
         let extra_ca = ctx.backend.extra_root_certs_pem();
-        let connect_fut = QuicConnection::connect(
-            edge_addr,
-            extra_ca.as_deref(),
+        let (edge_addr, quic_conn) = match race_edge_batch(
+            &race_batch,
+            extra_ca,
             timings.quic_handshake_timeout,
-        );
-        let quic_conn = match tokio::select! {
-            res = connect_fut => res,
-            _ = wait_shutdown(&mut ctx.shutdown_rx) => break 'supervisor,
-        } {
-            Ok(conn) => conn,
-            Err(err) if err.is_fatal() => {
+            timings.edge_race_stagger,
+            &mut ctx.shutdown_rx,
+        )
+        .await
+        {
+            EdgeRaceOutcome::Shutdown => break 'supervisor,
+            EdgeRaceOutcome::Connected {
+                edge_idx,
+                edge_addr,
+                conn,
+            } => {
+                // Consume ONLY the winning address so untested/losing candidates stay intact
+                // for subsequent `EDUPCONN` rotations without re-provisioning.
+                consume_winning_edge(&mut edge_addrs, &mut next_edge_idx, edge_idx);
+                (edge_addr, conn)
+            }
+            EdgeRaceOutcome::Failed(err) if err.is_fatal() => {
+                next_edge_idx = batch_end;
                 let msg = sanitize_log_message(&err.to_string());
                 ctx.log(TunnelLogLevel::Error, format!("Fatal QUIC setup error: {msg}"));
                 ctx.set_state(RemoteTunnelState::Error {
@@ -583,7 +620,9 @@ async fn run_supervisor(mut ctx: SupervisorContext) {
                     }
                 }
             }
-            Err(err) => {
+            EdgeRaceOutcome::Failed(err) => {
+                // Advance past the entire raced batch ONLY when every probe in the batch failed.
+                next_edge_idx = batch_end;
                 match handle_phase2_failure(
                     &mut ctx,
                     &timings,
@@ -850,6 +889,207 @@ async fn run_supervisor(mut ctx: SupervisorContext) {
     ctx.set_state(RemoteTunnelState::Disabled);
 }
 
+enum EdgeRaceOutcome {
+    Connected {
+        edge_idx: usize,
+        edge_addr: SocketAddr,
+        conn: QuicConnection,
+    },
+    Failed(TunnelError),
+    Shutdown,
+}
+
+type ProbeResult = (usize, SocketAddr, Result<QuicConnection, TunnelError>);
+
+/// Marks ONLY `winner_idx` as consumed within `&mut edge_addrs[*next_edge_idx..]`,
+/// preserving all untested/losing candidates in their original order for subsequent
+/// `EDUPCONN` rotations while keeping `edge_addrs.len()` equal to the discovered pool size.
+fn consume_winning_edge(
+    edge_addrs: &mut [SocketAddr],
+    next_edge_idx: &mut usize,
+    winner_idx: usize,
+) {
+    debug_assert!(winner_idx >= *next_edge_idx && winner_idx < edge_addrs.len());
+    edge_addrs[*next_edge_idx..=winner_idx].rotate_right(1);
+    *next_edge_idx += 1;
+}
+
+/// Races QUIC + TLS 1.3 handshakes across `batch` using staggered Happy-Eyeballs probing.
+///
+/// Launches `batch[0]` immediately and staggers each subsequent candidate by `stagger`
+/// (or launches immediately if all in-flight probes have already failed). As soon as the
+/// first probe succeeds, all remaining probe tasks are aborted and any already-established
+/// runner-up connection is cleanly closed.
+async fn race_edge_batch(
+    batch: &[(usize, SocketAddr)],
+    extra_ca: Option<Vec<u8>>,
+    handshake_timeout: Duration,
+    stagger: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> EdgeRaceOutcome {
+    debug_assert!(!batch.is_empty());
+
+    let extra_ca = Arc::new(extra_ca);
+    let mut probes: JoinSet<ProbeResult> = JoinSet::new();
+
+    let spawn_probe = |probes: &mut JoinSet<ProbeResult>, edge_idx: usize, addr: SocketAddr| {
+        let ca = Arc::clone(&extra_ca);
+        probes.spawn(async move {
+            let res = QuicConnection::connect(addr, ca.as_deref(), handshake_timeout).await;
+            (edge_idx, addr, res)
+        });
+    };
+
+    let mut next_to_launch = 0usize;
+    let (first_idx, first_addr) = batch[next_to_launch];
+    spawn_probe(&mut probes, first_idx, first_addr);
+    next_to_launch += 1;
+
+    let mut tls_fatal_err: Option<TunnelError> = None;
+    let mut non_fatal_err: Option<TunnelError> = None;
+    let mut other_fatal_err: Option<TunnelError> = None;
+
+    let mut record_err = |err: TunnelError| match &err {
+        TunnelError::TlsConfig(_) => {
+            if tls_fatal_err.is_none() {
+                tls_fatal_err = Some(err);
+            }
+        }
+        e if e.is_fatal() => {
+            if other_fatal_err.is_none() {
+                other_fatal_err = Some(err);
+            }
+        }
+        _ => {
+            non_fatal_err = Some(err);
+        }
+    };
+
+    let stagger_sleep = tokio::time::sleep(stagger);
+    tokio::pin!(stagger_sleep);
+
+    let winner: Option<(usize, SocketAddr, QuicConnection)> = loop {
+        if *shutdown_rx.borrow() {
+            abort_and_close_probes(&mut probes).await;
+            return EdgeRaceOutcome::Shutdown;
+        }
+
+        if next_to_launch < batch.len() {
+            tokio::select! {
+                biased;
+                _ = wait_shutdown(shutdown_rx) => {
+                    abort_and_close_probes(&mut probes).await;
+                    return EdgeRaceOutcome::Shutdown;
+                }
+                joined = probes.join_next() => {
+                    match joined {
+                        Some(Ok((edge_idx, edge_addr, Ok(conn)))) => {
+                            break Some((edge_idx, edge_addr, conn));
+                        }
+                        Some(Ok((_edge_idx, _edge_addr, Err(err)))) => {
+                            record_err(err);
+                            if probes.is_empty() {
+                                let (idx, addr) = batch[next_to_launch];
+                                spawn_probe(&mut probes, idx, addr);
+                                next_to_launch += 1;
+                                if next_to_launch < batch.len() {
+                                    stagger_sleep
+                                        .as_mut()
+                                        .reset(tokio::time::Instant::now() + stagger);
+                                }
+                            }
+                        }
+                        Some(Err(join_err)) => {
+                            record_err(TunnelError::QuicConnect(format!(
+                                "QUIC probe task failed: {join_err}"
+                            )));
+                            if probes.is_empty() {
+                                let (idx, addr) = batch[next_to_launch];
+                                spawn_probe(&mut probes, idx, addr);
+                                next_to_launch += 1;
+                                if next_to_launch < batch.len() {
+                                    stagger_sleep
+                                        .as_mut()
+                                        .reset(tokio::time::Instant::now() + stagger);
+                                }
+                            }
+                        }
+                        None => {
+                            let (idx, addr) = batch[next_to_launch];
+                            spawn_probe(&mut probes, idx, addr);
+                            next_to_launch += 1;
+                            if next_to_launch < batch.len() {
+                                stagger_sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + stagger);
+                            }
+                        }
+                    }
+                }
+                _ = &mut stagger_sleep => {
+                    let (idx, addr) = batch[next_to_launch];
+                    spawn_probe(&mut probes, idx, addr);
+                    next_to_launch += 1;
+                    if next_to_launch < batch.len() {
+                        stagger_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + stagger);
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = wait_shutdown(shutdown_rx) => {
+                    abort_and_close_probes(&mut probes).await;
+                    return EdgeRaceOutcome::Shutdown;
+                }
+                joined = probes.join_next() => {
+                    match joined {
+                        Some(Ok((edge_idx, edge_addr, Ok(conn)))) => {
+                            break Some((edge_idx, edge_addr, conn));
+                        }
+                        Some(Ok((_edge_idx, _edge_addr, Err(err)))) => {
+                            record_err(err);
+                        }
+                        Some(Err(join_err)) => {
+                            record_err(TunnelError::QuicConnect(format!(
+                                "QUIC probe task failed: {join_err}"
+                            )));
+                        }
+                        None => break None,
+                    }
+                }
+            }
+        }
+    };
+
+    if let Some((edge_idx, edge_addr, conn)) = winner {
+        abort_and_close_probes(&mut probes).await;
+        return EdgeRaceOutcome::Connected {
+            edge_idx,
+            edge_addr,
+            conn,
+        };
+    }
+
+    let err = tls_fatal_err
+        .or(non_fatal_err)
+        .or(other_fatal_err)
+        .unwrap_or_else(|| TunnelError::QuicConnect("all edge QUIC probes failed".to_string()));
+    EdgeRaceOutcome::Failed(err)
+}
+
+async fn abort_and_close_probes(probes: &mut JoinSet<ProbeResult>) {
+    probes.abort_all();
+    while let Some(res) = probes.join_next().await {
+        if let Ok((_, _, Ok(loser_conn))) = res {
+            loser_conn.close();
+            drop(loser_conn);
+        }
+    }
+}
+
 enum Phase2Action {
     Continue,
     Shutdown,
@@ -1048,5 +1288,46 @@ mod tests {
         assert!(!clean.contains('\r'));
         assert!(clean.chars().count() <= MAX_LOG_MESSAGE_CHARS);
         assert!(clean.starts_with("line1 line2 "));
+    }
+
+    #[test]
+    fn test_edge_race_defaults() {
+        assert_eq!(EDGE_RACE_CONCURRENCY, 4);
+        assert_eq!(EDGE_RACE_STAGGER, Duration::from_millis(25));
+        let timings = SupervisorTimings::default();
+        assert_eq!(timings.edge_race_concurrency, 4);
+        assert_eq!(timings.edge_race_stagger, Duration::from_millis(25));
+    }
+
+    #[test]
+    fn test_consume_winning_edge_preserves_untested_and_losing_order() {
+        let addrs: Vec<SocketAddr> = (1..=6)
+            .map(|p| format!("127.0.0.1:{}", 7840 + p).parse().unwrap())
+            .collect();
+
+        // Winner is index 2 within batch 0..4: only addrs[2] is consumed; others stay in order.
+        let mut pool = addrs.clone();
+        let mut next_idx = 0usize;
+        consume_winning_edge(&mut pool, &mut next_idx, 2);
+        assert_eq!(next_idx, 1);
+        assert_eq!(pool[0], addrs[2]);
+        assert_eq!(
+            &pool[next_idx..],
+            &[addrs[0], addrs[1], addrs[3], addrs[4], addrs[5]]
+        );
+
+        // Next winner is index 1 (original addrs[0]): remaining keeps exact order.
+        consume_winning_edge(&mut pool, &mut next_idx, 1);
+        assert_eq!(next_idx, 2);
+        assert_eq!(pool[1], addrs[0]);
+        assert_eq!(&pool[next_idx..], &[addrs[1], addrs[3], addrs[4], addrs[5]]);
+
+        // Winner inside second batch (after first batch 0..4 failed and next_idx advanced to 4).
+        let mut pool2 = addrs.clone();
+        let mut next_idx2 = 4usize;
+        consume_winning_edge(&mut pool2, &mut next_idx2, 5);
+        assert_eq!(next_idx2, 5);
+        assert_eq!(pool2[4], addrs[5]);
+        assert_eq!(&pool2[next_idx2..], &[addrs[4]]);
     }
 }

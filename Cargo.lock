@@ -243,6 +243,8 @@ dependencies = [
  "flate2",
  "getrandom 0.3.4",
  "ipnet",
+ "objc2-foundation",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -251,6 +253,8 @@ dependencies = [
  "tokio",
  "toml",
  "toml_edit",
+ "tracing",
+ "windows",
 ]
 
 [[package]]

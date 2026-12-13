@@ -120,6 +120,7 @@ impl MockWsHarness {
                     conpty_fallback: false,
                     client_id: 1,
                     search_url_template: None,
+                    auto_attached_tab_id: None,
                 })
                 .unwrap();
                 let _ = sink.send(Message::Binary(encode_frame(&welcome))).await;

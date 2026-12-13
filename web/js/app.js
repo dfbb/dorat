@@ -1,6 +1,7 @@
 import { createWsClient } from "./ws.js";
 import { createTerminalPane } from "./terminal.js";
 import { mountKeypad } from "./keypad.js";
+import { resolveLanguage, setLanguage, t, applyDomTranslations } from "./i18n.js";
 import {
     DEFAULT_WORKSPACE_ICON_ID,
     WORKSPACE_ICONS,
@@ -179,7 +180,7 @@ export function formatWorkspaceLabel(ws, index = 0) {
     if (ws?.name && ws.name.trim()) {
         return ws.name.trim();
     }
-    return `Workspace ${index + 1}`;
+    return t("workspace.default_name", { index: index + 1 });
 }
 
 const LEADING_SPINNER_GLYPH_RE =
@@ -226,7 +227,7 @@ export function formatTabTitle(tab, index = 0) {
             return parts[parts.length - 1];
         }
     }
-    return `Tab ${index + 1}`;
+    return t("tab.default_name", { index: index + 1 });
 }
 
 /**
@@ -388,15 +389,20 @@ export function evaluateWorkspaceDelete(ws, index = 0) {
     const activeTabs = Array.isArray(ws?.tab_ids) ? ws.tab_ids.length : 0;
     const workspaceName = formatWorkspaceLabel(ws, index);
     if (activeTabs > 0) {
-        const tabWord = activeTabs === 1 ? "active tab" : "active tabs";
         return {
             allowed: false,
             kind: "notice",
             activeTabs,
             workspaceId: ws?.id ?? null,
             workspaceName,
-            title: "Cannot Delete Workspace",
-            message: `"${workspaceName}" still has ${activeTabs} ${tabWord}. Close all tabs in this workspace before deleting it.`,
+            title: t("workspace.cannot_delete_title"),
+            message:
+                activeTabs === 1
+                    ? t("workspace.cannot_delete_single", { name: workspaceName })
+                    : t("workspace.cannot_delete_plural", {
+                          name: workspaceName,
+                          count: activeTabs,
+                      }),
         };
     }
     return {
@@ -405,8 +411,8 @@ export function evaluateWorkspaceDelete(ws, index = 0) {
         activeTabs: 0,
         workspaceId: ws?.id ?? null,
         workspaceName,
-        title: "Delete Workspace",
-        message: `Delete empty workspace "${workspaceName}"?`,
+        title: t("workspace.delete_title"),
+        message: t("workspace.delete_confirm_message", { name: workspaceName }),
     };
 }
 
@@ -773,8 +779,8 @@ export function createTabStripController({
                 input.className = "tab-rename-input";
                 input.maxLength = 64;
                 input.value = draftValue;
-                input.placeholder = `Tab ${i + 1}`;
-                input.setAttribute("aria-label", "Rename tab");
+                input.placeholder = t("tab.default_name", { index: i + 1 });
+                input.setAttribute("aria-label", t("tab.rename_aria"));
 
                 let settled = false;
                 input.addEventListener("input", () => {
@@ -817,7 +823,7 @@ export function createTabStripController({
                 } else if (hasAttention) {
                     const dot = doc.createElement("span");
                     dot.className = "tab-attention-dot";
-                    dot.setAttribute("aria-label", "Attention");
+                    dot.setAttribute("aria-label", t("tab.attention_aria"));
                     pill.appendChild(dot);
                 }
 
@@ -826,8 +832,8 @@ export function createTabStripController({
                 selectBtn.className = "tab-select-btn";
                 selectBtn.textContent = formatTabTitle(tab, i);
                 selectBtn.title = tab?.cwd
-                    ? `${selectBtn.textContent} — ${tab.cwd} (double-click to rename)`
-                    : `${selectBtn.textContent} (double-click to rename)`;
+                    ? t("tab.title_with_cwd", { title: selectBtn.textContent, cwd: tab.cwd })
+                    : t("tab.title_no_cwd", { title: selectBtn.textContent });
                 selectBtn.addEventListener("click", () => {
                     onSelectTab?.(tabId);
                 });
@@ -841,8 +847,11 @@ export function createTabStripController({
                 closeBtn.type = "button";
                 closeBtn.className = "tab-close-btn";
                 closeBtn.appendChild(createUiIconSvg("close", 13, doc));
-                closeBtn.title = "Close tab";
-                closeBtn.setAttribute("aria-label", `Close ${selectBtn.textContent}`);
+                closeBtn.title = t("tab.close_title");
+                closeBtn.setAttribute(
+                    "aria-label",
+                    t("tab.close_aria", { title: selectBtn.textContent }),
+                );
                 closeBtn.addEventListener("click", (e) => {
                     e.stopPropagation();
                     onCloseTab?.(tabId);
@@ -996,17 +1005,21 @@ export async function bootstrapRemoteAuth({ hashToken, fetchStatus, login } = {}
             await login(hashToken);
             return { authenticated: true, status, errorMessage: null };
         } catch (err) {
+            const authFailedText = t("login.auth_failed");
             let errorMessage =
                 typeof err?.message === "string" && err.message.trim().length > 0
                     ? err.message.trim()
-                    : "Authentication failed";
+                    : authFailedText;
             if (
                 err?.status === 429 &&
                 typeof err.retryAfter === "number" &&
                 err.retryAfter > 0 &&
                 !errorMessage.includes(String(err.retryAfter))
             ) {
-                errorMessage = `${errorMessage.replace(/\.$/, "")}. Try again in ${err.retryAfter}s.`;
+                errorMessage = t("login.rate_limited_suffix", {
+                    message: errorMessage.replace(/\.$/, ""),
+                    sec: err.retryAfter,
+                });
             }
             let encodedToken = "";
             try {
@@ -1015,16 +1028,58 @@ export async function bootstrapRemoteAuth({ hashToken, fetchStatus, login } = {}
                 encodedToken = "";
             }
             if (
-                !"Authentication failed".includes(hashToken) &&
+                !authFailedText.includes(hashToken) &&
                 (errorMessage.includes(hashToken) ||
                     (encodedToken.length > 0 && errorMessage.includes(encodedToken)))
             ) {
-                errorMessage = "Authentication failed";
+                errorMessage = authFailedText;
             }
             return { authenticated: false, status, errorMessage };
         }
     }
     return { authenticated: false, status, errorMessage: null };
+}
+
+/**
+ * Resolve the localized login notice shown when the remote server broadcasts
+ * `server_shutting_down` (`remote_disabled` vs `host_stopped`).
+ */
+export function resolveServerShutdownMessage(msg) {
+    return msg?.reason === "remote_disabled"
+        ? t("remote.disabled")
+        : t("remote.server_stopped");
+}
+
+/**
+ * Resolve the localized login notice shown on WebSocket auth loss, distinguishing
+ * WS Close `1008` (password change / credential revocation) from normal session expiry.
+ */
+export function resolveAuthLostMessage(info) {
+    return info?.code === 1008
+        ? t("remote.credentials_revoked")
+        : t("login.session_expired");
+}
+
+/**
+ * Handle an incoming `server_shutting_down` control message by permanently stopping
+ * auto-reconnect, clearing all local workspace/tab/terminal state, and returning
+ * the localized notice for `#login-view`.
+ */
+export function handleServerShuttingDown(
+    msg,
+    { state, wsClient, terminalPane, onTeardown } = {},
+) {
+    const reasonText = resolveServerShutdownMessage(msg);
+    if (typeof onTeardown === "function") {
+        onTeardown(reasonText);
+        return reasonText;
+    }
+    if (state && typeof state === "object") {
+        Object.assign(state, createInitialViewState());
+    }
+    wsClient?.disconnect?.();
+    terminalPane?.resetSessionState?.();
+    return reasonText;
 }
 
 function initApp() {
@@ -1125,6 +1180,17 @@ function initApp() {
         settingsServerInfo: document.getElementById("settings-server-info"),
     };
 
+    const browserLanguages =
+        typeof navigator !== "undefined"
+            ? navigator.languages?.length
+                ? navigator.languages
+                : navigator.language
+                  ? [navigator.language]
+                  : []
+            : [];
+    setLanguage(resolveLanguage(browserLanguages));
+    applyDomTranslations(document);
+
     const darkMediaQuery = globalThis.matchMedia?.("(prefers-color-scheme: dark)") ?? null;
 
     function isDarkPreferred() {
@@ -1185,7 +1251,10 @@ function initApp() {
             return { authenticated: false, status: null };
         }
         if (!resp.ok) {
-            throw await readErrorDetails(resp, `Status check failed (${resp.status})`);
+            throw await readErrorDetails(
+                resp,
+                t("login.status_check_failed", { status: resp.status }),
+            );
         }
         let json = null;
         try {
@@ -1206,7 +1275,7 @@ function initApp() {
             body: JSON.stringify({ password }),
         });
         if (!resp.ok) {
-            throw await readErrorDetails(resp, `Login failed (${resp.status})`);
+            throw await readErrorDetails(resp, t("login.failed_status", { status: resp.status }));
         }
         try {
             return await resp.json();
@@ -1221,7 +1290,7 @@ function initApp() {
             credentials: "same-origin",
         });
         if (!resp.ok && resp.status !== 401) {
-            throw await readErrorDetails(resp, `Logout failed (${resp.status})`);
+            throw await readErrorDetails(resp, t("login.logout_failed", { status: resp.status }));
         }
     }
 
@@ -1279,21 +1348,21 @@ function initApp() {
 
         if (dom.wsPopoverNewBtn) {
             const label = document.createElement("span");
-            label.textContent = "New Workspace";
+            label.textContent = t("workspace.new");
             dom.wsPopoverNewBtn.replaceChildren(createUiIconSvg("plus", 14), label);
         }
 
         if (dom.ctxCopyBtn) {
             const label = document.createElement("span");
             label.className = "context-menu-label";
-            label.textContent = "Copy";
+            label.textContent = t("context.copy");
             dom.ctxCopyBtn.replaceChildren(createUiIconSvg("copy", 15), label);
         }
 
         if (dom.ctxSearchBtn) {
             const label = document.createElement("span");
             label.className = "context-menu-label";
-            label.textContent = "Search";
+            label.textContent = t("context.search");
             const ext = createUiIconSvg("external-link", 12);
             ext.classList?.add("context-menu-trailing");
             dom.ctxSearchBtn.replaceChildren(createUiIconSvg("search", 15), label, ext);
@@ -1330,15 +1399,15 @@ function initApp() {
 
     function updateWsStatusDot(status) {
         const labels = {
-            connected: "Connected",
-            connecting: "Connecting...",
-            reconnecting: "Reconnecting (click to retry now)",
-            disconnected: "Disconnected (click to reconnect)",
+            connected: t("status.connected"),
+            connecting: t("status.connecting"),
+            reconnecting: t("status.reconnecting"),
+            disconnected: t("status.disconnected"),
         };
         const label = labels[status] || labels.disconnected;
         dom.wsStatusDot.dataset.status = status || "disconnected";
         dom.wsStatusDot.title = label;
-        dom.wsStatusDot.setAttribute("aria-label", `Connection status: ${label}`);
+        dom.wsStatusDot.setAttribute("aria-label", t("status.aria", { label }));
     }
 
     function getViewedWorkspace() {
@@ -1361,7 +1430,7 @@ function initApp() {
         const grid = document.createElement("div");
         grid.className = "ws-icon-grid";
         grid.setAttribute("role", "grid");
-        grid.setAttribute("aria-label", "Choose workspace icon");
+        grid.setAttribute("aria-label", t("workspace.choose_icon_aria"));
 
         for (const icon of WORKSPACE_ICONS) {
             const btn = document.createElement("button");
@@ -1426,12 +1495,19 @@ function initApp() {
         if (currentWs) {
             const wsLabel = formatWorkspaceLabel(currentWs, Math.max(0, currentIdx));
             const tabCount = Array.isArray(currentWs.tab_ids) ? currentWs.tab_ids.length : 0;
-            const tabWord = tabCount === 1 ? "tab" : "tabs";
-            dom.wsPickerBtn.title = `Workspace: ${wsLabel}`;
-            dom.wsPickerBtn.setAttribute("aria-label", `Workspace: ${wsLabel} (${tabCount} ${tabWord})`);
+            const tabCountLabel =
+                tabCount === 1
+                    ? t("workspace.tab_count_one")
+                    : t("workspace.tab_count_other", { count: tabCount });
+            dom.wsPickerBtn.title = t("workspace.button_title", { name: wsLabel });
+            dom.wsPickerBtn.setAttribute(
+                "aria-label",
+                t("workspace.button_aria", { name: wsLabel, tabs: tabCountLabel }),
+            );
         } else {
-            dom.wsPickerBtn.title = "Workspaces";
-            dom.wsPickerBtn.setAttribute("aria-label", "Workspaces");
+            const workspacesLabel = t("topbar.workspaces");
+            dom.wsPickerBtn.title = workspacesLabel;
+            dom.wsPickerBtn.setAttribute("aria-label", workspacesLabel);
         }
         dom.wsPickerBtn.setAttribute("aria-expanded", state.popoverOpen ? "true" : "false");
         dom.wsPickerBtn.classList.toggle("is-open", state.popoverOpen);
@@ -1519,7 +1595,7 @@ function initApp() {
         const iconMeta = resolveWorkspaceIcon(ws.icon);
         const wsLabel = formatWorkspaceLabel(ws, index);
         if (dom.wsIconModalTitle) {
-            dom.wsIconModalTitle.textContent = `Choose Icon — ${wsLabel}`;
+            dom.wsIconModalTitle.textContent = t("workspace.choose_icon_for", { name: wsLabel });
         }
         const grid = buildIconGridElement(iconMeta.id, dom.wsIconModalCaption, (chosenId) => {
             updateWorkspaceIcon(ws.id, chosenId);
@@ -1541,7 +1617,7 @@ function initApp() {
     function openNoticeModal(title, message) {
         closeContextMenu();
         state.noticeModal = { title, message };
-        dom.noticeTitle.textContent = title || "Notice";
+        dom.noticeTitle.textContent = title || t("common.notice");
         dom.noticeMessage.textContent = message || "";
         dom.noticeModal.hidden = false;
         dom.noticeOkBtn.focus();
@@ -1610,9 +1686,11 @@ function initApp() {
             if (state.serverInfo && wsClient?.isConnected()) {
                 const ver = state.serverInfo.serverVersion || "dorat";
                 const vt = state.serverInfo.vtBuildId ? ` · ${state.serverInfo.vtBuildId}` : "";
-                dom.settingsServerInfo.textContent = `Connected (${ver}${vt})`;
+                dom.settingsServerInfo.textContent = t("settings.connected_info", {
+                    info: `${ver}${vt}`,
+                });
             } else {
-                dom.settingsServerInfo.textContent = "Disconnected";
+                dom.settingsServerInfo.textContent = t("settings.disconnected");
             }
         }
     }
@@ -1678,7 +1756,7 @@ function initApp() {
         if (state.workspaces.length === 0) {
             const empty = document.createElement("div");
             empty.className = "ws-popover-empty";
-            empty.textContent = "No workspaces yet.";
+            empty.textContent = t("workspace.empty_list");
             dom.wsPopoverList.replaceChildren(empty);
             return;
         }
@@ -1703,8 +1781,8 @@ function initApp() {
             const iconBtn = document.createElement("button");
             iconBtn.type = "button";
             iconBtn.className = "ws-row-icon-btn";
-            iconBtn.title = `Change icon (${iconMeta.label})`;
-            iconBtn.setAttribute("aria-label", `Change icon for ${wsLabel}`);
+            iconBtn.title = t("workspace.change_icon_title", { icon: iconMeta.label });
+            iconBtn.setAttribute("aria-label", t("workspace.change_icon_aria", { name: wsLabel }));
             iconBtn.appendChild(createWorkspaceIconSvg(iconMeta.id, 20));
             iconBtn.addEventListener("click", (e) => {
                 e.stopPropagation();
@@ -1727,7 +1805,10 @@ function initApp() {
 
             const countSpan = document.createElement("span");
             countSpan.className = "ws-row-count";
-            countSpan.textContent = `${tabCount} ${tabCount === 1 ? "tab" : "tabs"}`;
+            countSpan.textContent =
+                tabCount === 1
+                    ? t("workspace.tab_count_one")
+                    : t("workspace.tab_count_other", { count: tabCount });
 
             mainBtn.append(nameSpan, countSpan);
             row.appendChild(mainBtn);
@@ -1738,8 +1819,8 @@ function initApp() {
             const renameBtn = document.createElement("button");
             renameBtn.type = "button";
             renameBtn.className = "ws-row-action-btn";
-            renameBtn.title = "Rename workspace";
-            renameBtn.setAttribute("aria-label", `Rename ${wsLabel}`);
+            renameBtn.title = t("workspace.rename_action");
+            renameBtn.setAttribute("aria-label", t("workspace.rename_aria", { name: wsLabel }));
             renameBtn.appendChild(createUiIconSvg("rename", 15));
             renameBtn.disabled = !connected;
             renameBtn.addEventListener("click", (e) => {
@@ -1750,8 +1831,11 @@ function initApp() {
             const deleteBtn = document.createElement("button");
             deleteBtn.type = "button";
             deleteBtn.className = "ws-row-action-btn is-danger";
-            deleteBtn.title = tabCount > 0 ? "Close all tabs before deleting" : "Delete workspace";
-            deleteBtn.setAttribute("aria-label", `Delete ${wsLabel}`);
+            deleteBtn.title =
+                tabCount > 0
+                    ? t("workspace.close_tabs_before_delete")
+                    : t("workspace.delete_action");
+            deleteBtn.setAttribute("aria-label", t("workspace.delete_aria", { name: wsLabel }));
             deleteBtn.appendChild(createUiIconSvg("trash", 15));
             deleteBtn.disabled = !connected;
             deleteBtn.addEventListener("click", (e) => {
@@ -1825,8 +1909,8 @@ function initApp() {
         }
         const { code, signal } = tab.exit_state;
         dom.exitBannerText.textContent = signal
-            ? `Process exited with signal ${signal} (code ${code})`
-            : `Process exited with code ${code}`;
+            ? t("banner.exited_signal", { signal, code })
+            : t("banner.exited_code", { code });
         dom.exitBanner.hidden = false;
     }
 
@@ -1841,14 +1925,15 @@ function initApp() {
 
         const labelSpan = document.createElement("span");
         if (!ws) {
-            dom.emptyStateTitle.textContent = "No Workspaces";
-            dom.emptyStateDesc.textContent = "Create a workspace to start a new terminal session.";
-            labelSpan.textContent = "New Workspace";
+            dom.emptyStateTitle.textContent = t("empty.no_workspaces_title");
+            dom.emptyStateDesc.textContent = t("empty.no_workspaces_desc");
+            labelSpan.textContent = t("workspace.new");
         } else {
-            const wsLabel = ws.name ? `"${ws.name}"` : "This workspace";
-            dom.emptyStateTitle.textContent = "No Tabs Open";
-            dom.emptyStateDesc.textContent = `${wsLabel} has no running tabs.`;
-            labelSpan.textContent = "New Tab";
+            dom.emptyStateTitle.textContent = t("empty.no_tabs_title");
+            dom.emptyStateDesc.textContent = ws.name
+                ? t("empty.workspace_no_tabs_named", { name: ws.name })
+                : t("empty.workspace_no_tabs_unnamed");
+            labelSpan.textContent = t("topbar.new_tab");
         }
         dom.emptyActionBtn.classList.add("btn-with-icon");
         dom.emptyActionBtn.replaceChildren(createUiIconSvg("plus", 14), labelSpan);
@@ -2074,14 +2159,20 @@ function initApp() {
                 terminalPane?.handleResyncRequired(msg);
                 break;
             }
+            case "server_shutting_down": {
+                handleServerShuttingDown(msg, {
+                    onTeardown: (reasonText) => teardownSession(reasonText),
+                });
+                break;
+            }
             case "error": {
                 if (msg.code === "workspace_not_empty") {
                     openNoticeModal(
-                        "Cannot Delete Workspace",
-                        msg.message || "Close all active tabs in this workspace before deleting it.",
+                        t("workspace.cannot_delete_title"),
+                        msg.message || t("workspace.cannot_delete_fallback"),
                     );
                 } else {
-                    showErrorBanner(msg.message || msg.code || "Server error");
+                    showErrorBanner(msg.message || msg.code || t("error.server_error"));
                 }
                 break;
             }
@@ -2237,8 +2328,8 @@ function initApp() {
                 onFrame(frame) {
                     terminalPane?.handleWireFrame(frame);
                 },
-                onAuthLost() {
-                    teardownSession("Session expired. Please log in again.");
+                onAuthLost(info) {
+                    teardownSession(resolveAuthLostMessage(info));
                 },
             });
         }
@@ -2255,7 +2346,11 @@ function initApp() {
                 onTransformChange(tf) {
                     if (tf && tf.cols > 0 && tf.rows > 0) {
                         const pct = Math.round(tf.scale * 100);
-                        dom.fitBtn.title = `Fit server PTY to viewport (current ${tf.cols}×${tf.rows} @ ${pct}%)`;
+                        dom.fitBtn.title = t("topbar.fit_title_with_size", {
+                            cols: tf.cols,
+                            rows: tf.rows,
+                            pct,
+                        });
                     }
                 },
             });
@@ -2274,12 +2369,16 @@ function initApp() {
         closeWorkspacePopover();
         closeWorkspaceModal();
         closeWorkspaceRenameModal();
+        closeWorkspaceIconModal();
         closeConfirmDeleteModal();
         closeNoticeModal();
         closeSettingsModal();
         closePasteModal();
         showErrorBanner("");
         dom.exitBanner.hidden = true;
+        if (dom.loginPassword) {
+            dom.loginPassword.value = "";
+        }
         renderAllChrome();
         showLoginView(loginError);
     }
@@ -2298,11 +2397,11 @@ function initApp() {
             dom.loginPassword.value = "";
             startSession();
         } catch (err) {
-            let msg = err?.message || "Login failed";
+            let msg = err?.message || t("login.failed");
             if (err?.status === 429 && err.retryAfter) {
-                msg = `Too many attempts. Try again in ${err.retryAfter}s.`;
+                msg = t("login.too_many_attempts", { sec: err.retryAfter });
             } else if (err?.status === 401) {
-                msg = "Invalid password.";
+                msg = t("login.invalid_password");
             }
             dom.loginError.textContent = msg;
             dom.loginError.hidden = false;
@@ -2452,8 +2551,8 @@ function initApp() {
         const res = openExternalSearchUrl(state.searchUrlTemplate, text);
         if (!res.ok) {
             openNoticeModal(
-                "Search Unavailable",
-                "Unable to build a safe external search URL. Verify [content].search_url_template uses http:// or https:// with {query}.",
+                t("search.unavailable_title"),
+                t("search.unavailable_desc"),
             );
         } else {
             terminalPane?.focus();
@@ -2697,7 +2796,7 @@ function initApp() {
                 showLoginView(auth.errorMessage || "");
             }
         } catch (err) {
-            showLoginView(err?.message || "Unable to reach host server.");
+            showLoginView(err?.message || t("login.unreachable"));
         }
     }
 

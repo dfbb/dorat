@@ -45,6 +45,8 @@ fn fast_timings() -> SupervisorTimings {
         reprovision_cooldown: Duration::from_millis(20),
         graceful_unregister_timeout: Duration::from_secs(2),
         quic_handshake_timeout: Duration::from_secs(5),
+        edge_race_concurrency: dorat_tunnel::supervisor::EDGE_RACE_CONCURRENCY,
+        edge_race_stagger: dorat_tunnel::supervisor::EDGE_RACE_STAGGER,
         rpc_timeout: Duration::from_secs(5),
         max_reconnect_attempts: 3,
         max_provision_failures_before_error: 3,
@@ -1042,6 +1044,254 @@ async fn test_supervisor_sustained_outage_enters_error_with_60s_probe() {
 
     handle.shutdown().await;
     edge_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_supervisor_races_multiple_edges_and_selects_fastest() {
+    let cert = generate_mock_edge_cert();
+    // Edge #0: bound UDP socket that never responds (simulates blackholed/unresponsive edge).
+    let blackhole_udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind blackhole udp");
+    blackhole_udp
+        .set_nonblocking(true)
+        .expect("set nonblocking");
+    let blackhole_addr = blackhole_udp.local_addr().expect("blackhole addr");
+
+    // Edge #1: live mock QUIC edge responding immediately.
+    let (live_ep, live_addr) = bind_mock_edge_endpoint(cert.server_config);
+    let provision_calls = Arc::new(AtomicUsize::new(0));
+
+    let backend = Arc::new(ScriptedBackend {
+        provision_fn: Box::new(|_| Ok(sample_creds("race.trycloudflare.com", 0x55))),
+        provision_calls: Arc::clone(&provision_calls),
+        edge_addrs: vec![blackhole_addr, live_addr],
+        cert_pem: cert.cert_pem,
+        timings: fast_timings(),
+    });
+
+    let edge_task = tokio::spawn(async move {
+        let conn = live_ep.accept().await.unwrap().await.unwrap();
+        let (mut s, mut r) = conn.accept_bi().await.unwrap();
+        let _ = perform_mock_control_handshake(
+            &mut s,
+            &mut r,
+            ConnectionResponse::ConnectionDetails(ConnectionDetails {
+                uuid: vec![0x55; 16],
+                location_name: "SJC".to_string(),
+                tunnel_is_remotely_managed: false,
+            }),
+        )
+        .await;
+        let _ = conn.closed().await;
+    });
+
+    let collector = EventCollector::new();
+    let started = tokio::time::Instant::now();
+    let handle =
+        spawn_quick_tunnel_with_backend(Arc::new(TestOrigin), backend, collector.callback());
+
+    let connected = collector
+        .wait_for_state(Duration::from_secs(1), |s| {
+            matches!(s, RemoteTunnelState::Connected { .. })
+        })
+        .await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "Happy-Eyeballs race must connect via edge #1 in < 1s despite blackholed edge #0 (took {elapsed:?})"
+    );
+    assert!(matches!(
+        connected,
+        RemoteTunnelState::Connected {
+            ref public_url,
+            edge_colo: Some(ref colo),
+            ..
+        } if public_url == "https://race.trycloudflare.com" && colo == "SJC"
+    ));
+    assert_eq!(provision_calls.load(Ordering::SeqCst), 1);
+
+    // Confirm edge #0 was actually probed while edge #1 won the race.
+    let mut pkt = [0u8; 2048];
+    assert!(
+        blackhole_udp.recv(&mut pkt).is_ok(),
+        "expected blackholed edge #0 to have received at least one QUIC Initial datagram"
+    );
+
+    // Confirm logs show connection established via live_addr (edge #1).
+    let logs = collector.logs();
+    assert!(
+        logs.iter()
+            .any(|l| l.message.contains(&format!("Connected via {live_addr}"))),
+        "expected Connected log naming live edge {live_addr}; logs: {logs:?}"
+    );
+
+    handle.shutdown().await;
+    edge_task.await.unwrap();
+    drop(blackhole_udp);
+}
+
+#[tokio::test]
+async fn test_supervisor_race_winner_only_consumed_preserves_edupconn_rotation() {
+    let cert = generate_mock_edge_cert();
+    let blackhole_udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind blackhole udp");
+    let blackhole_addr = blackhole_udp.local_addr().expect("blackhole addr");
+
+    let (ep_dup, addr_dup) = bind_mock_edge_endpoint(cert.server_config.clone());
+    let (ep_ok, addr_ok) = bind_mock_edge_endpoint(cert.server_config);
+    let provision_calls = Arc::new(AtomicUsize::new(0));
+
+    let backend = Arc::new(ScriptedBackend {
+        provision_fn: Box::new(|_| Ok(sample_creds("race-edup.trycloudflare.com", 0x66))),
+        provision_calls: Arc::clone(&provision_calls),
+        edge_addrs: vec![blackhole_addr, addr_dup, addr_ok],
+        cert_pem: cert.cert_pem,
+        timings: fast_timings(),
+    });
+
+    // Edge #1 wins first race past blackhole #0, then responds EDUPCONN.
+    let dup_task = tokio::spawn(async move {
+        let conn = ep_dup.accept().await.unwrap().await.unwrap();
+        let (mut s, mut r) = conn.accept_bi().await.unwrap();
+        let _ = perform_mock_control_handshake(
+            &mut s,
+            &mut r,
+            ConnectionResponse::Error(ConnectionError {
+                cause: "EDUPCONN".to_string(),
+                retry_after_ns: 0,
+                should_retry: false,
+            }),
+        )
+        .await;
+    });
+
+    // Edge #2 remains unconsumed after Edge #1 wins, and handles the EDUPCONN rotation.
+    // Loop accepts in case a runner-up probe ever reaches Edge #2 under heavy CPU load.
+    let ok_task = tokio::spawn(async move {
+        while let Some(incoming) = ep_ok.accept().await {
+            let Ok(conn) = incoming.await else {
+                continue;
+            };
+            let Ok((mut s, mut r)) = conn.accept_bi().await else {
+                continue;
+            };
+            let _ = perform_mock_control_handshake(
+                &mut s,
+                &mut r,
+                ConnectionResponse::ConnectionDetails(ConnectionDetails {
+                    uuid: vec![0x66; 16],
+                    location_name: "YYZ".to_string(),
+                    tunnel_is_remotely_managed: false,
+                }),
+            )
+            .await;
+            let _ = conn.closed().await;
+            break;
+        }
+    });
+
+    let collector = EventCollector::new();
+    let started = tokio::time::Instant::now();
+    let handle =
+        spawn_quick_tunnel_with_backend(Arc::new(TestOrigin), backend, collector.callback());
+
+    let connected = collector
+        .wait_for_state(Duration::from_secs(2), |s| {
+            matches!(s, RemoteTunnelState::Connected { .. })
+        })
+        .await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "raced EDUPCONN rotation must complete promptly without re-provisioning (took {elapsed:?})"
+    );
+    assert!(matches!(
+        connected,
+        RemoteTunnelState::Connected {
+            edge_colo: Some(ref colo),
+            ..
+        } if colo == "YYZ"
+    ));
+    assert_eq!(
+        provision_calls.load(Ordering::SeqCst),
+        1,
+        "EDUPCONN rotation after race win must NOT re-provision"
+    );
+
+    handle.shutdown().await;
+    dup_task.await.unwrap();
+    ok_task.await.unwrap();
+    drop(blackhole_udp);
+}
+
+#[tokio::test]
+async fn test_supervisor_race_advances_full_batch_when_all_probes_fail() {
+    let cert = generate_mock_edge_cert();
+    let blackholes: Vec<std::net::UdpSocket> = (0..4)
+        .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").expect("bind blackhole udp"))
+        .collect();
+    let mut edge_addrs: Vec<SocketAddr> = blackholes
+        .iter()
+        .map(|s| s.local_addr().expect("blackhole addr"))
+        .collect();
+
+    let (live_ep, live_addr) = bind_mock_edge_endpoint(cert.server_config);
+    edge_addrs.push(live_addr);
+
+    let provision_calls = Arc::new(AtomicUsize::new(0));
+    let mut timings = fast_timings();
+    timings.quic_handshake_timeout = Duration::from_millis(120);
+    timings.edge_race_stagger = Duration::from_millis(10);
+
+    let backend = Arc::new(ScriptedBackend {
+        provision_fn: Box::new(|_| Ok(sample_creds("batch-fail.trycloudflare.com", 0x77))),
+        provision_calls: Arc::clone(&provision_calls),
+        edge_addrs,
+        cert_pem: cert.cert_pem,
+        timings,
+    });
+
+    let edge_task = tokio::spawn(async move {
+        let conn = live_ep.accept().await.unwrap().await.unwrap();
+        let (mut s, mut r) = conn.accept_bi().await.unwrap();
+        let _ = perform_mock_control_handshake(
+            &mut s,
+            &mut r,
+            ConnectionResponse::ConnectionDetails(ConnectionDetails {
+                uuid: vec![0x77; 16],
+                location_name: "LHR".to_string(),
+                tunnel_is_remotely_managed: false,
+            }),
+        )
+        .await;
+        let _ = conn.closed().await;
+    });
+
+    let collector = EventCollector::new();
+    let handle =
+        spawn_quick_tunnel_with_backend(Arc::new(TestOrigin), backend, collector.callback());
+
+    let connected = collector
+        .wait_for_state(Duration::from_secs(2), |s| {
+            matches!(s, RemoteTunnelState::Connected { .. })
+        })
+        .await;
+    assert!(matches!(
+        connected,
+        RemoteTunnelState::Connected {
+            edge_colo: Some(ref colo),
+            ..
+        } if colo == "LHR"
+    ));
+    assert_eq!(
+        provision_calls.load(Ordering::SeqCst),
+        1,
+        "failing batch of 4 should advance to edge #4 on first retry without re-provisioning"
+    );
+
+    handle.shutdown().await;
+    edge_task.await.unwrap();
+    drop(blackholes);
 }
 
 /// Optional real-network smoke test against live `api.trycloudflare.com` and Cloudflare Edge.

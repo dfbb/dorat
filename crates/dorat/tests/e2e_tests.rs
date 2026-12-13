@@ -270,6 +270,8 @@ async fn test_e2e_local_ipc_pty_roundtrip_and_workspace_persistence() {
         client_kind: ClientKind::LocalDesktop,
         supports_snapshot: true,
         dark: Some(true),
+        supports_compression: false,
+        initial_attach_size: None,
     }))
     .await
     .unwrap();
@@ -356,6 +358,8 @@ async fn test_e2e_local_ipc_pty_roundtrip_and_workspace_persistence() {
         client_kind: ClientKind::LocalDesktop,
         supports_snapshot: true,
         dark: Some(true),
+        supports_compression: false,
+        initial_attach_size: None,
     }))
     .await
     .unwrap();
@@ -421,6 +425,8 @@ async fn test_e2e_local_ipc_pty_roundtrip_and_workspace_persistence() {
         client_kind: ClientKind::LocalDesktop,
         supports_snapshot: true,
         dark: Some(true),
+        supports_compression: false,
+        initial_attach_size: None,
     }))
     .await
     .unwrap();
@@ -489,6 +495,8 @@ async fn test_e2e_remote_ws_auth_snapshot_and_logout_disconnect() {
             client_kind: ClientKind::RemoteDesktop,
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         }))
         .await
         .unwrap();
@@ -749,6 +757,8 @@ async fn test_e2e_v2_cold_start_double_crash_histfile_wal_repair_delete_guard_an
         client_kind: ClientKind::LocalDesktop,
         supports_snapshot: true,
         dark: Some(true),
+        supports_compression: false,
+        initial_attach_size: None,
     }))
     .await
     .unwrap();
@@ -1031,6 +1041,8 @@ async fn test_e2e_v2_cold_start_double_crash_histfile_wal_repair_delete_guard_an
         client_kind: ClientKind::LocalDesktop,
         supports_snapshot: true,
         dark: Some(true),
+        supports_compression: false,
+        initial_attach_size: None,
     }))
     .await
     .unwrap();
@@ -1166,6 +1178,8 @@ async fn test_e2e_v2_cold_start_double_crash_histfile_wal_repair_delete_guard_an
         client_kind: ClientKind::LocalDesktop,
         supports_snapshot: true,
         dark: Some(true),
+        supports_compression: false,
+        initial_attach_size: None,
     }))
     .await
     .unwrap();

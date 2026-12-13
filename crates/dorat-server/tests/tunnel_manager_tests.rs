@@ -105,6 +105,8 @@ async fn complete_hello(
             vt_build_id: Some("test-vt".to_string()),
             supports_snapshot: false,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -171,6 +173,7 @@ async fn test_remote_client_cannot_see_tunnel_status_or_retry() {
         enabled: true,
         password: "strong-isolation-password-1234".to_string(),
         port: 0,
+        ..RemoteConfig::default()
     };
     mgr.rebind_remote_http(&cfg).await;
     let real_listen_addr = mgr

@@ -21,18 +21,22 @@ pub const EDGE_ALPN: &[u8] = b"argotunnel";
 
 /// Default QUIC handshake timeout (10s).
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// QUIC max idle timeout matching `cloudflared` (5s).
-pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
-/// QUIC keepalive interval matching `cloudflared` (1s).
+/// QUIC max idle timeout tolerating cross-border jitter (15s).
+pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+/// QUIC keepalive interval matching `cloudflared` (1s) for NAT keepalive and live RTT reads.
 pub const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(1);
+/// Initial QUIC RTT estimate tuned for cross-continent links (150ms).
+pub const INITIAL_RTT: Duration = Duration::from_millis(150);
 /// Initial QUIC packet size for IPv4 peers (WARP-safe MTU).
 pub const INITIAL_MTU_V4: u16 = 1232;
 /// Initial QUIC packet size for IPv6 peers (WARP-safe MTU).
 pub const INITIAL_MTU_V6: u16 = 1252;
-/// QUIC connection-level receive window (2 MiB).
-pub const CONNECTION_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
-/// QUIC per-stream receive window (512 KiB).
-pub const STREAM_RECEIVE_WINDOW: u32 = 512 * 1024;
+/// QUIC connection-level receive window tuned for high-BDP links (8 MiB).
+pub const CONNECTION_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
+/// QUIC per-stream receive window tuned for high-BDP links (2 MiB).
+pub const STREAM_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
+/// QUIC send window matching `CONNECTION_RECEIVE_WINDOW` (8 MiB).
+pub const SEND_WINDOW: u64 = CONNECTION_RECEIVE_WINDOW as u64;
 /// Maximum concurrent bidirectional streams accepted from edge.
 pub const MAX_CONCURRENT_BIDI_STREAMS: u32 = 256;
 /// Maximum concurrent unidirectional streams accepted from edge.
@@ -103,20 +107,25 @@ fn add_pem_certs(
     Ok(added)
 }
 
-/// Builds a `quinn::TransportConfig` tuned for Cloudflare Quick Tunnel.
+/// Builds a `quinn::TransportConfig` tuned for high-BDP / cross-continent Cloudflare Quick Tunnels
+/// using Quinn's built-in BBR congestion controller and safe MTU discovery.
 pub fn build_transport_config(peer_is_ipv6: bool) -> TransportConfig {
     let mut cfg = TransportConfig::default();
     cfg.max_idle_timeout(Some(
-        IdleTimeout::try_from(MAX_IDLE_TIMEOUT).expect("5s idle timeout fits VarInt"),
+        IdleTimeout::try_from(MAX_IDLE_TIMEOUT).expect("15s idle timeout fits VarInt"),
     ));
     cfg.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
+    cfg.initial_rtt(INITIAL_RTT);
     cfg.initial_mtu(if peer_is_ipv6 {
         INITIAL_MTU_V6
     } else {
         INITIAL_MTU_V4
     });
+    cfg.mtu_discovery_config(Some(quinn::MtuDiscoveryConfig::default()));
     cfg.receive_window(VarInt::from_u32(CONNECTION_RECEIVE_WINDOW));
     cfg.stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW));
+    cfg.send_window(SEND_WINDOW);
+    cfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     cfg.max_concurrent_bidi_streams(VarInt::from_u32(MAX_CONCURRENT_BIDI_STREAMS));
     cfg.max_concurrent_uni_streams(VarInt::from_u32(MAX_CONCURRENT_UNI_STREAMS));
     cfg
@@ -238,6 +247,17 @@ impl QuicConnection {
             .local_addr()
             .map_err(|e| TunnelError::UdpBind(format!("local_addr failed: {e}")))?;
 
+        // Ensure aborted/failed handshake futures immediately close the QUIC endpoint
+        // so Happy-Eyeballs racing never leaks orphan UDP sockets or EndpointDriver tasks.
+        struct EndpointCloseGuard(Option<Endpoint>);
+        impl Drop for EndpointCloseGuard {
+            fn drop(&mut self) {
+                if let Some(ep) = self.0.take() {
+                    ep.close(0u32.into(), b"");
+                }
+            }
+        }
+
         let endpoint = Endpoint::new(
             EndpointConfig::default(),
             None,
@@ -245,24 +265,27 @@ impl QuicConnection {
             Arc::new(quinn::TokioRuntime),
         )
         .map_err(|e| TunnelError::UdpBind(format!("failed to create QUIC endpoint: {e}")))?;
+        let mut endpoint_guard = EndpointCloseGuard(Some(endpoint));
 
-        let connecting = endpoint
+        let connecting = endpoint_guard
+            .0
+            .as_ref()
+            .expect("endpoint present")
             .connect_with(client_cfg, peer, EDGE_SNI)
             .map_err(|e| TunnelError::QuicConnect(format!("QUIC connect init failed: {e}")))?;
 
         let connection = tokio::time::timeout(handshake_timeout, connecting)
             .await
             .map_err(|_| {
-                endpoint.close(0u32.into(), b"");
                 TunnelError::QuicConnect(format!(
                     "QUIC handshake to {peer} timed out (UDP 7844 blocked?)"
                 ))
             })?
             .map_err(|e| {
-                endpoint.close(0u32.into(), b"");
                 TunnelError::QuicConnect(format!("QUIC handshake to {peer} failed: {e}"))
             })?;
 
+        let endpoint = endpoint_guard.0.take().expect("endpoint present");
         Ok(Self {
             connection,
             endpoint,
@@ -375,5 +398,59 @@ mod tests {
     fn test_quic_bidi_stream_is_unpin_send_static() {
         fn assert_traits<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>() {}
         assert_traits::<QuicBidiStream>();
+    }
+
+    #[test]
+    fn test_build_transport_config_high_bdp_bbr() {
+        assert_eq!(MAX_IDLE_TIMEOUT, Duration::from_secs(15));
+        assert_eq!(KEEP_ALIVE_INTERVAL, Duration::from_secs(1));
+        assert_eq!(INITIAL_RTT, Duration::from_millis(150));
+        assert_eq!(CONNECTION_RECEIVE_WINDOW, 8 * 1024 * 1024);
+        assert_eq!(STREAM_RECEIVE_WINDOW, 2 * 1024 * 1024);
+        assert_eq!(SEND_WINDOW, 8 * 1024 * 1024);
+
+        let cfg_v4 = format!("{:?}", build_transport_config(false));
+        assert!(
+            cfg_v4.contains("max_idle_timeout: Some(15000)"),
+            "expected 15s idle timeout in {cfg_v4}"
+        );
+        assert!(
+            cfg_v4.contains("keep_alive_interval: Some(1s)"),
+            "expected 1s keepalive in {cfg_v4}"
+        );
+        assert!(
+            cfg_v4.contains("receive_window: 8388608"),
+            "expected 8 MiB receive_window in {cfg_v4}"
+        );
+        assert!(
+            cfg_v4.contains("stream_receive_window: 2097152"),
+            "expected 2 MiB stream_receive_window in {cfg_v4}"
+        );
+        assert!(
+            cfg_v4.contains("send_window: 8388608"),
+            "expected 8 MiB send_window in {cfg_v4}"
+        );
+        assert!(
+            cfg_v4.contains("initial_rtt: 150ms"),
+            "expected 150ms initial_rtt in {cfg_v4}"
+        );
+        assert!(
+            cfg_v4.contains("initial_mtu: 1232"),
+            "expected IPv4 WARP-safe initial_mtu in {cfg_v4}"
+        );
+        assert!(
+            cfg_v4.contains("mtu_discovery_config: Some("),
+            "expected MTU discovery enabled in {cfg_v4}"
+        );
+
+        let cfg_v6 = format!("{:?}", build_transport_config(true));
+        assert!(
+            cfg_v6.contains("initial_mtu: 1252"),
+            "expected IPv6 WARP-safe initial_mtu in {cfg_v6}"
+        );
+        assert!(
+            cfg_v6.contains("mtu_discovery_config: Some("),
+            "expected MTU discovery enabled for IPv6 in {cfg_v6}"
+        );
     }
 }

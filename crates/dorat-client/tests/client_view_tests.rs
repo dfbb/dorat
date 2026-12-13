@@ -130,6 +130,7 @@ fn test_remote_snapshot_reapplies_local_theme_preserving_dynamic_osc() {
         conpty_fallback: true,
         client_id: 7,
         search_url_template: None,
+        auto_attached_tab_id: None,
     })
     .unwrap();
     view.handle_server_frame(welcome).expect("handle welcome");
@@ -603,6 +604,7 @@ fn test_box_drawing_graphemes_and_version_skew_fallback() {
         conpty_fallback: false,
         client_id: 1,
         search_url_template: None,
+        auto_attached_tab_id: None,
     })
     .unwrap();
     skew_view.handle_server_frame(welcome_skew).unwrap();
@@ -659,6 +661,7 @@ fn test_box_drawing_graphemes_and_version_skew_fallback() {
         conpty_fallback: false,
         client_id: 1,
         search_url_template: None,
+        auto_attached_tab_id: None,
     })
     .unwrap();
     let err = bad_view.handle_server_frame(bad_welcome).unwrap_err();
@@ -687,6 +690,7 @@ fn test_desktop_auto_resize_inverse_mouse_key_paste_and_selection() {
         conpty_fallback: false,
         client_id: 2,
         search_url_template: None,
+        auto_attached_tab_id: None,
     })
     .unwrap();
     view.handle_server_frame(welcome).unwrap();
@@ -956,6 +960,7 @@ fn test_client_runtime_background_uds_roundtrip_and_secret_redaction() {
                 conpty_fallback: false,
                 client_id: 1,
                 search_url_template: None,
+                auto_attached_tab_id: None,
             })
             .unwrap();
             write_ipc_frame(&mut stream, &welcome).await.unwrap();
@@ -1229,6 +1234,7 @@ fn test_tab_resized_before_attach_does_not_skip_pty_output() {
             conpty_fallback: false,
             client_id,
             search_url_template: None,
+            auto_attached_tab_id: None,
         })
         .unwrap()
     };
@@ -1758,6 +1764,7 @@ fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize()
                 conpty_fallback: false,
                 client_id: 1,
                 search_url_template: None,
+                auto_attached_tab_id: None,
             })
             .unwrap();
             write_ipc_frame(&mut stream, &welcome).await.unwrap();
@@ -2049,6 +2056,7 @@ fn test_prepare_scene_two_phase_monotonic_contract_and_deferred_present() {
                 conpty_fallback: false,
                 client_id: 1,
                 search_url_template: None,
+                auto_attached_tab_id: None,
             })
             .unwrap();
             sink.send(Message::Binary(encode_frame(&welcome)))
@@ -2452,6 +2460,7 @@ fn test_server_restart_seq_gap_resync_all_ready_fallback_late_detach_and_sync_ou
             conpty_fallback: false,
             client_id,
             search_url_template: None,
+            auto_attached_tab_id: None,
         })
         .unwrap()
     };
@@ -3140,6 +3149,7 @@ fn test_settings_remote_modal_renders_progress_status_latency_error_and_logs() {
                 conpty_fallback: false,
                 client_id: 1,
                 search_url_template: None,
+                auto_attached_tab_id: None,
             })
             .unwrap(),
         )
@@ -3394,6 +3404,7 @@ fn test_modal_actions_copy_url_copy_token_regenerate_retry_copy_log() {
                 conpty_fallback: false,
                 client_id: 1,
                 search_url_template: None,
+                auto_attached_tab_id: None,
             })
             .unwrap();
             write_ipc_frame(&mut stream, &welcome).await.unwrap();

@@ -926,3 +926,17 @@ fn test_ui_icons_registry_and_workspace_v2_state_persistence_and_migration() {
     assert!(is_safe_tab_id(&ws_leg.tab_ids[1]));
     assert_ne!(ws_leg.tab_ids[1], "bad/slash");
 }
+
+#[test]
+fn test_key_action_id_str_key_matches_english_labels() {
+    use dorat_core::i18n::{Language, t};
+
+    for action in KeyActionId::ALL {
+        let key = action.str_key();
+        assert_eq!(
+            t(Language::En, key),
+            action.label(),
+            "English translation for {action:?} ({key:?}) must match label()"
+        );
+    }
+}

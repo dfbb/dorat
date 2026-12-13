@@ -17,23 +17,24 @@
 </head>
 <body>
     <main id="login-view" class="login-view" hidden>
-        <section class="login-card" aria-label="dorat remote login">
+        <section class="login-card" aria-label="dorat remote login" data-i18n-aria-label="login.card_aria">
             <div class="login-brand">
                 <img src="./favicon.svg" class="brand-icon" alt="dorat" width="36" height="36" />
                 <h1 class="login-title">dorat</h1>
             </div>
-            <p class="login-subtitle">Enter your remote password to attach to host sessions.</p>
+            <p class="login-subtitle" data-i18n="login.subtitle">Enter your remote password to attach to host sessions.</p>
             <form id="login-form" class="login-form">
-                <label class="login-label" for="login-password">Remote Password</label>
+                <label class="login-label" for="login-password" data-i18n="login.password_label">Remote Password</label>
                 <input
                     id="login-password"
                     class="login-input"
                     type="password"
                     autocomplete="current-password"
                     placeholder="Password"
+                    data-i18n-placeholder="login.password_placeholder"
                     required
                 />
-                <button id="login-submit" class="btn btn-primary login-btn" type="submit">Connect</button>
+                <button id="login-submit" class="btn btn-primary login-btn" type="submit" data-i18n="login.connect">Connect</button>
                 <p id="login-error" class="login-error" role="alert" hidden></p>
             </form>
         </section>
@@ -48,13 +49,15 @@
                     type="button"
                     title="Workspaces"
                     aria-label="Workspaces"
+                    data-i18n-title="topbar.workspaces"
+                    data-i18n-aria-label="topbar.workspaces"
                     aria-haspopup="dialog"
                     aria-expanded="false"
                     aria-controls="ws-popover"
                 ></button>
             </div>
 
-            <div id="tab-strip" class="tab-strip" role="tablist" aria-label="Tabs">
+            <div id="tab-strip" class="tab-strip" role="tablist" aria-label="Tabs" data-i18n-aria-label="topbar.tabs_aria">
                 <div id="tab-list" class="tab-list"></div>
                 <button
                     id="new-tab-btn"
@@ -62,6 +65,8 @@
                     type="button"
                     title="New Tab"
                     aria-label="New Tab"
+                    data-i18n-title="topbar.new_tab"
+                    data-i18n-aria-label="topbar.new_tab"
                 ></button>
             </div>
 
@@ -72,6 +77,8 @@
                     type="button"
                     title="Decrease font size"
                     aria-label="Decrease font size"
+                    data-i18n-title="topbar.font_decrease"
+                    data-i18n-aria-label="topbar.font_decrease"
                 >A-</button>
                 <button
                     id="font-inc-btn"
@@ -79,12 +86,16 @@
                     type="button"
                     title="Increase font size"
                     aria-label="Increase font size"
+                    data-i18n-title="topbar.font_increase"
+                    data-i18n-aria-label="topbar.font_increase"
                 >A+</button>
                 <button
                     id="fit-btn"
                     class="btn btn-chip btn-accent"
                     type="button"
                     title="Fit server PTY grid to current viewport"
+                    data-i18n="topbar.fit"
+                    data-i18n-title="topbar.fit_title"
                 >Fit</button>
                 <button
                     id="ws-status-dot"
@@ -93,6 +104,8 @@
                     data-status="disconnected"
                     title="Connection status (click to reconnect)"
                     aria-label="Status: disconnected"
+                    data-i18n-title="status.title_default"
+                    data-i18n-aria-label="status.aria_disconnected"
                 >
                     <span class="status-dot" aria-hidden="true"></span>
                 </button>
@@ -102,6 +115,8 @@
                     type="button"
                     title="Settings"
                     aria-label="Settings"
+                    data-i18n-title="topbar.settings"
+                    data-i18n-aria-label="topbar.settings"
                     aria-haspopup="dialog"
                     aria-controls="settings-modal"
                 ></button>
@@ -111,28 +126,30 @@
                     type="button"
                     title="Log out"
                     aria-label="Log out"
+                    data-i18n-title="topbar.logout"
+                    data-i18n-aria-label="topbar.logout"
                 >⏻</button>
             </div>
         </header>
 
         <div id="exit-banner" class="banner banner-exit" role="status" hidden>
             <span id="exit-banner-text" class="banner-text"></span>
-            <button id="exit-restart-btn" class="btn btn-chip btn-primary" type="button">Restart</button>
+            <button id="exit-restart-btn" class="btn btn-chip btn-primary" type="button" data-i18n="banner.restart">Restart</button>
         </div>
 
         <div id="error-banner" class="banner banner-error" role="alert" hidden>
             <span id="error-banner-text" class="banner-text"></span>
-            <button id="error-dismiss-btn" class="btn btn-chip" type="button">Dismiss</button>
+            <button id="error-dismiss-btn" class="btn btn-chip" type="button" data-i18n="banner.dismiss">Dismiss</button>
         </div>
 
-        <section id="terminal-stage" class="terminal-stage" aria-label="Terminal">
+        <section id="terminal-stage" class="terminal-stage" aria-label="Terminal" data-i18n-aria-label="terminal.stage_aria">
             <div id="terminal-mount" class="terminal-mount"></div>
             <div id="empty-state" class="empty-state" hidden>
                 <div class="empty-card">
-                    <h2 id="empty-state-title" class="empty-title">No active tabs</h2>
-                    <p id="empty-state-desc" class="empty-desc">Create a tab or workspace to start a terminal session.</p>
+                    <h2 id="empty-state-title" class="empty-title" data-i18n="empty.no_active_tabs">No active tabs</h2>
+                    <p id="empty-state-desc" class="empty-desc" data-i18n="empty.default_desc">Create a tab or workspace to start a terminal session.</p>
                     <div class="empty-actions">
-                        <button id="empty-action-btn" class="btn btn-primary" type="button">New Tab</button>
+                        <button id="empty-action-btn" class="btn btn-primary" type="button" data-i18n="topbar.new_tab">New Tab</button>
                     </div>
                 </div>
             </div>
@@ -145,15 +162,16 @@
             class="ws-popover"
             role="dialog"
             aria-label="Workspaces"
+            data-i18n-aria-label="topbar.workspaces"
             hidden
         >
             <div class="ws-popover-header">
-                <span class="ws-popover-title">Workspaces</span>
-                <span class="ws-popover-hint">Double-click tab to rename</span>
+                <span class="ws-popover-title" data-i18n="topbar.workspaces">Workspaces</span>
+                <span class="ws-popover-hint" data-i18n="workspace.rename_tab_hint">Double-click tab to rename</span>
             </div>
             <div id="ws-popover-list" class="ws-popover-list"></div>
             <div class="ws-popover-footer">
-                <button id="ws-popover-new-btn" class="btn btn-primary ws-popover-new-btn" type="button">
+                <button id="ws-popover-new-btn" class="btn btn-primary ws-popover-new-btn" type="button" data-i18n="workspace.new_with_plus">
                     + New Workspace
                 </button>
             </div>
@@ -164,6 +182,7 @@
             class="context-menu"
             role="menu"
             aria-label="Selection actions"
+            data-i18n-aria-label="context.menu_aria"
             hidden
         >
             <button id="ctx-copy-btn" class="context-menu-item" type="button" role="menuitem"></button>
@@ -180,14 +199,15 @@
         hidden
     >
         <form id="workspace-form" class="modal-card">
-            <h2 id="workspace-modal-title" class="modal-title">New Workspace</h2>
-            <p class="modal-message">Leave name empty for an unnamed workspace, or enter a custom name.</p>
+            <h2 id="workspace-modal-title" class="modal-title" data-i18n="workspace.new">New Workspace</h2>
+            <p class="modal-message" data-i18n="workspace.new_desc">Leave name empty for an unnamed workspace, or enter a custom name.</p>
             <input
                 id="workspace-name-input"
                 class="login-input"
                 type="text"
                 maxlength="64"
                 placeholder="Workspace name (optional)"
+                data-i18n-placeholder="workspace.name_placeholder"
             />
             <div class="modal-icon-section">
                 <div class="modal-icon-row">
@@ -202,7 +222,7 @@
                         <span id="workspace-modal-icon-label" class="modal-icon-label">Terminal</span>
                         <span class="modal-icon-chevron" aria-hidden="true">▾</span>
                     </button>
-                    <span class="modal-icon-hint">Icon (optional)</span>
+                    <span class="modal-icon-hint" data-i18n="workspace.icon_optional">Icon (optional)</span>
                 </div>
                 <div id="workspace-modal-icon-grid" class="ws-icon-picker-panel" hidden>
                     <div id="workspace-modal-icon-caption" class="ws-icon-picker-caption">Terminal · Coding</div>
@@ -211,12 +231,13 @@
                         class="ws-icon-grid"
                         role="grid"
                         aria-label="Choose workspace icon"
+                        data-i18n-aria-label="workspace.choose_icon_aria"
                     ></div>
                 </div>
             </div>
             <div class="modal-actions">
-                <button id="workspace-cancel-btn" class="btn" type="button">Cancel</button>
-                <button id="workspace-create-btn" class="btn btn-primary" type="submit">Create</button>
+                <button id="workspace-cancel-btn" class="btn" type="button" data-i18n="common.cancel">Cancel</button>
+                <button id="workspace-create-btn" class="btn btn-primary" type="submit" data-i18n="common.create">Create</button>
             </div>
         </form>
     </div>
@@ -230,17 +251,18 @@
         hidden
     >
         <form id="paste-form" class="modal-card">
-            <h2 id="paste-title" class="modal-title">Paste to Terminal</h2>
-            <p class="modal-message">Clipboard access is unavailable here. Paste text below and send.</p>
+            <h2 id="paste-title" class="modal-title" data-i18n="paste.title">Paste to Terminal</h2>
+            <p class="modal-message" data-i18n="paste.desc">Clipboard access is unavailable here. Paste text below and send.</p>
             <textarea
                 id="paste-textarea"
                 class="paste-textarea"
                 rows="4"
                 placeholder="Paste text here..."
+                data-i18n-placeholder="paste.placeholder"
             ></textarea>
             <div class="modal-actions">
-                <button id="paste-cancel-btn" class="btn" type="button">Cancel</button>
-                <button id="paste-send-btn" class="btn btn-primary" type="submit">Send</button>
+                <button id="paste-cancel-btn" class="btn" type="button" data-i18n="common.cancel">Cancel</button>
+                <button id="paste-send-btn" class="btn btn-primary" type="submit" data-i18n="common.send">Send</button>
             </div>
         </form>
     </div>
@@ -254,18 +276,19 @@
         hidden
     >
         <form id="ws-rename-form" class="modal-card">
-            <h2 id="ws-rename-modal-title" class="modal-title">Rename Workspace</h2>
-            <p class="modal-message">Enter a new name, or leave blank for an unnamed workspace.</p>
+            <h2 id="ws-rename-modal-title" class="modal-title" data-i18n="workspace.rename_title">Rename Workspace</h2>
+            <p class="modal-message" data-i18n="workspace.rename_desc">Enter a new name, or leave blank for an unnamed workspace.</p>
             <input
                 id="ws-rename-input"
                 class="login-input"
                 type="text"
                 maxlength="64"
                 placeholder="Workspace name (optional)"
+                data-i18n-placeholder="workspace.name_placeholder"
             />
             <div class="modal-actions">
-                <button id="ws-rename-cancel-btn" class="btn" type="button">Cancel</button>
-                <button id="ws-rename-save-btn" class="btn btn-primary" type="submit">Save</button>
+                <button id="ws-rename-cancel-btn" class="btn" type="button" data-i18n="common.cancel">Cancel</button>
+                <button id="ws-rename-save-btn" class="btn btn-primary" type="submit" data-i18n="common.save">Save</button>
             </div>
         </form>
     </div>
@@ -279,11 +302,11 @@
         hidden
     >
         <div class="modal-card ws-icon-modal-card">
-            <h2 id="ws-icon-modal-title" class="modal-title">Choose Workspace Icon</h2>
+            <h2 id="ws-icon-modal-title" class="modal-title" data-i18n="workspace.choose_icon_title">Choose Workspace Icon</h2>
             <p id="ws-icon-modal-caption" class="ws-icon-picker-caption"></p>
             <div id="ws-icon-modal-grid" class="ws-icon-modal-grid"></div>
             <div class="modal-actions">
-                <button id="ws-icon-modal-cancel-btn" class="btn" type="button">Cancel</button>
+                <button id="ws-icon-modal-cancel-btn" class="btn" type="button" data-i18n="common.cancel">Cancel</button>
             </div>
         </div>
     </div>
@@ -297,11 +320,11 @@
         hidden
     >
         <div class="modal-card">
-            <h2 id="confirm-delete-title" class="modal-title">Delete Workspace</h2>
+            <h2 id="confirm-delete-title" class="modal-title" data-i18n="workspace.delete_title">Delete Workspace</h2>
             <p id="confirm-delete-message" class="modal-message"></p>
             <div class="modal-actions">
-                <button id="confirm-delete-cancel-btn" class="btn" type="button">Cancel</button>
-                <button id="confirm-delete-confirm-btn" class="btn btn-danger" type="button">Delete</button>
+                <button id="confirm-delete-cancel-btn" class="btn" type="button" data-i18n="common.cancel">Cancel</button>
+                <button id="confirm-delete-confirm-btn" class="btn btn-danger" type="button" data-i18n="common.delete">Delete</button>
             </div>
         </div>
     </div>
@@ -315,10 +338,10 @@
         hidden
     >
         <div class="modal-card">
-            <h2 id="notice-title" class="modal-title">Notice</h2>
+            <h2 id="notice-title" class="modal-title" data-i18n="common.notice">Notice</h2>
             <p id="notice-message" class="modal-message"></p>
             <div class="modal-actions">
-                <button id="notice-ok-btn" class="btn btn-primary" type="button">OK</button>
+                <button id="notice-ok-btn" class="btn btn-primary" type="button" data-i18n="common.ok">OK</button>
             </div>
         </div>
     </div>
@@ -333,49 +356,51 @@
     >
         <div class="modal-card settings-card">
             <div class="settings-header">
-                <h2 id="settings-modal-title" class="modal-title">Web Client Settings</h2>
+                <h2 id="settings-modal-title" class="modal-title" data-i18n="settings.title">Web Client Settings</h2>
                 <button
                     id="settings-close-btn"
                     class="btn btn-icon settings-close-btn"
                     type="button"
                     title="Close settings"
                     aria-label="Close settings"
+                    data-i18n-title="settings.close"
+                    data-i18n-aria-label="settings.close"
                 ></button>
             </div>
             <div class="settings-section">
                 <div class="settings-row">
                     <div class="settings-label-col">
-                        <span class="settings-row-title">Terminal Font Size</span>
-                        <span class="settings-row-desc">Saved locally in this browser</span>
+                        <span class="settings-row-title" data-i18n="settings.font_size_title">Terminal Font Size</span>
+                        <span class="settings-row-desc" data-i18n="settings.font_size_desc">Saved locally in this browser</span>
                     </div>
                     <div class="settings-control-group">
-                        <button id="settings-font-dec-btn" class="btn btn-chip" type="button" aria-label="Decrease font size">A-</button>
+                        <button id="settings-font-dec-btn" class="btn btn-chip" type="button" aria-label="Decrease font size" data-i18n-aria-label="topbar.font_decrease">A-</button>
                         <span id="settings-font-value" class="settings-value-pill">14px</span>
-                        <button id="settings-font-inc-btn" class="btn btn-chip" type="button" aria-label="Increase font size">A+</button>
-                        <button id="settings-font-reset-btn" class="btn btn-chip" type="button">Reset</button>
+                        <button id="settings-font-inc-btn" class="btn btn-chip" type="button" aria-label="Increase font size" data-i18n-aria-label="topbar.font_increase">A+</button>
+                        <button id="settings-font-reset-btn" class="btn btn-chip" type="button" data-i18n="settings.reset">Reset</button>
                     </div>
                 </div>
                 <div class="settings-row">
                     <div class="settings-label-col">
-                        <span class="settings-row-title">Remote Grid Size</span>
-                        <span class="settings-row-desc">Match server PTY grid to this viewport</span>
+                        <span class="settings-row-title" data-i18n="settings.grid_size_title">Remote Grid Size</span>
+                        <span class="settings-row-desc" data-i18n="settings.grid_size_desc">Match server PTY grid to this viewport</span>
                     </div>
-                    <button id="settings-fit-btn" class="btn btn-accent btn-chip" type="button">Fit PTY</button>
+                    <button id="settings-fit-btn" class="btn btn-accent btn-chip" type="button" data-i18n="settings.fit_pty">Fit PTY</button>
                 </div>
             </div>
             <div class="settings-section">
                 <div class="settings-row settings-row-stacked">
-                    <span class="settings-row-title">Selection Search URL Template</span>
+                    <span class="settings-row-title" data-i18n="settings.search_template_title">Selection Search URL Template</span>
                     <code id="settings-search-template" class="settings-code-value"></code>
-                    <span class="settings-row-desc">Configured on host via config.toml [content].search_url_template</span>
+                    <span class="settings-row-desc" data-i18n="settings.search_template_desc">Configured on host via config.toml [content].search_url_template</span>
                 </div>
                 <div class="settings-row settings-row-stacked">
-                    <span class="settings-row-title">Host Session</span>
-                    <span id="settings-server-info" class="settings-row-desc">Not connected</span>
+                    <span class="settings-row-title" data-i18n="settings.host_session_title">Host Session</span>
+                    <span id="settings-server-info" class="settings-row-desc" data-i18n="settings.not_connected">Not connected</span>
                 </div>
             </div>
             <div class="modal-actions">
-                <button id="settings-done-btn" class="btn btn-primary" type="button">Done</button>
+                <button id="settings-done-btn" class="btn btn-primary" type="button" data-i18n="common.done">Done</button>
             </div>
         </div>
     </div>

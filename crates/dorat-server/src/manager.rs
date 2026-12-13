@@ -1801,6 +1801,8 @@ impl ServerManager {
                 vt_build_id,
                 supports_snapshot,
                 dark,
+                supports_compression: _,
+                initial_attach_size: _,
             } => {
                 self.handle_hello(
                     client_id,
@@ -2184,6 +2186,7 @@ impl ServerManager {
             conpty_fallback,
             client_id,
             search_url_template: Some(cfg.content.search_url_template.clone()),
+            auto_attached_tab_id: None,
         };
         sender.enqueue_control(&welcome);
         self.send_state_snapshot_to(client_id);

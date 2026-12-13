@@ -415,6 +415,8 @@ impl WindowSessionView {
             vt_build_id: Some(dorat_vt::vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(self.dark_appearance),
+            supports_compression: false,
+            initial_attach_size: None,
         })
         .expect("Hello serializes cleanly")
     }
@@ -987,6 +989,7 @@ impl WindowSessionView {
                 conpty_fallback,
                 client_id,
                 search_url_template: _,
+                auto_attached_tab_id: _,
             } => {
                 if protocol_version != PROTOCOL_VERSION {
                     return Err(ClientViewError::ProtocolVersionMismatch {
@@ -1374,6 +1377,7 @@ impl WindowSessionView {
                 effects.actions.push(ClientAction::Redraw);
             }
             ServerControl::Pong { .. } => {}
+            ServerControl::ServerShuttingDown { .. } => {}
         }
         Ok(())
     }

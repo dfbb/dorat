@@ -772,12 +772,18 @@ pub fn extract_session_cookie(cookie_header: &str) -> Option<String> {
     None
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NormalizedRemoteUrl {
     pub http_base: String,
     pub ws_url: String,
     pub is_loopback: bool,
     pub is_tls: bool,
+}
+
+impl NormalizedRemoteUrl {
+    pub fn display_host(&self) -> String {
+        self.http_base.clone()
+    }
 }
 
 /// Returns everything before the first `#` so error and debug messages never leak `#token=...`.

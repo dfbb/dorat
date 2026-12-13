@@ -8,10 +8,13 @@
  * - 0x04 PtyResizeEvent: [0x04][tab_id: str][seq: u64 LE][cols: u16 LE][rows: u16 LE][cell_w_px: u32 LE][cell_h_px: u32 LE]
  * - 0x05 SnapshotChunk:  [0x05][tab_id: str][sync_id: u64 LE][snapshot_seq: u64 LE][phase: u8 (0|1|2)][raw_bytes...]
  * - 0x06 FormatterSync:  [0x06][tab_id: str][sync_id: u64 LE][seq: u64 LE][cols: u16 LE][rows: u16 LE][raw_bytes...]
+ * - 0x80 CompressedDeflate: [0x80][uncompressed_len: u32 LE][raw_deflate_bytes...]
+ * - 0x81 FrameBatch:     [0x81][count: u16 LE]([frame_len: u32 LE][encoded_inner_frame]) * count
  */
 
 export const PROTOCOL_VERSION = 1;
 export const MAX_FRAME_LEN = 16 * 1024 * 1024;
+export const MAX_WIRE_BATCH_FRAMES = 128;
 
 export const TAG_CONTROL_JSON = 0x01;
 export const TAG_PTY_INPUT = 0x02;
@@ -19,6 +22,8 @@ export const TAG_PTY_OUTPUT = 0x03;
 export const TAG_PTY_RESIZE_EVENT = 0x04;
 export const TAG_SNAPSHOT_CHUNK = 0x05;
 export const TAG_FORMATTER_SYNC = 0x06;
+export const TAG_COMPRESSED_DEFLATE = 0x80;
+export const TAG_FRAME_BATCH = 0x81;
 
 export const SNAPSHOT_PHASE = Object.freeze({
     READY: 0,
@@ -385,6 +390,198 @@ export function decodeWireFrame(input) {
     }
 }
 
+function decodeFrameBatch(bytes) {
+    if (bytes.byteLength < 3) {
+        throw new Error(
+            `truncated frame batch header: expected at least 3 bytes, got ${bytes.byteLength}`,
+        );
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const count = view.getUint16(1, true);
+    if (count === 0) {
+        throw new Error("empty frame batch: count must be >= 1");
+    }
+    if (count > MAX_WIRE_BATCH_FRAMES) {
+        throw new RangeError(
+            `frame batch count ${count} exceeds MAX_WIRE_BATCH_FRAMES (${MAX_WIRE_BATCH_FRAMES})`,
+        );
+    }
+
+    const frames = [];
+    let off = 3;
+    for (let i = 0; i < count; i += 1) {
+        if (bytes.byteLength - off < 4) {
+            throw new Error(`truncated frame batch entry length at index ${i}`);
+        }
+        const frameLen = view.getUint32(off, true);
+        off += 4;
+        if (frameLen === 0) {
+            throw new Error(`empty inner frame in batch at index ${i}`);
+        }
+        if (frameLen > MAX_FRAME_LEN) {
+            throw new RangeError(
+                `inner frame length ${frameLen} exceeds MAX_FRAME_LEN (${MAX_FRAME_LEN})`,
+            );
+        }
+        if (frameLen > bytes.byteLength - off) {
+            throw new Error(
+                `truncated inner frame in batch at index ${i}: expected ${frameLen} bytes, got ${bytes.byteLength - off}`,
+            );
+        }
+        const inner = bytes.subarray(off, off + frameLen);
+        off += frameLen;
+        if (inner[0] === TAG_COMPRESSED_DEFLATE || inner[0] === TAG_FRAME_BATCH) {
+            throw new Error(
+                `nested envelope tag 0x${inner[0].toString(16).padStart(2, "0")} is not allowed inside frame batch`,
+            );
+        }
+        frames.push(decodeWireFrame(inner));
+    }
+
+    if (off !== bytes.byteLength) {
+        throw new Error(`trailing bytes in frame batch: ${bytes.byteLength - off}`);
+    }
+    return frames;
+}
+
+async function decompressRawDeflateBounded(compressed, uncompressedLen) {
+    if (typeof globalThis.DecompressionStream !== "function") {
+        throw new Error("DecompressionStream is not available in this environment");
+    }
+    const ds = new globalThis.DecompressionStream("deflate-raw");
+    const writer = ds.writable.getWriter();
+    const reader = ds.readable.getReader();
+
+    // Feed compressed bytes concurrently with reading to avoid backpressure deadlocks,
+    // attaching .catch(() => {}) so cancelling the reader on a zip-bomb never leaks
+    // an unhandled rejection.
+    const writePromise = (async () => {
+        try {
+            await writer.write(compressed);
+            await writer.close();
+        } finally {
+            try {
+                writer.releaseLock();
+            } catch {
+                // Ignore lock release errors after stream cancellation/error.
+            }
+        }
+    })();
+    writePromise.catch(() => {});
+
+    const chunks = [];
+    let totalBytes = 0;
+    try {
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) {
+                break;
+            }
+            if (!value || value.byteLength === 0) {
+                continue;
+            }
+            totalBytes += value.byteLength;
+            if (totalBytes > uncompressedLen || totalBytes > MAX_FRAME_LEN) {
+                await reader.cancel("decompressed payload exceeded declared length").catch(() => {});
+                throw new RangeError(
+                    `decompressed payload exceeded declared uncompressed length (${uncompressedLen})`,
+                );
+            }
+            chunks.push(value);
+        }
+        await writePromise;
+    } catch (err) {
+        await reader.cancel().catch(() => {});
+        throw err;
+    } finally {
+        try {
+            reader.releaseLock();
+        } catch {
+            // Ignore lock release errors.
+        }
+    }
+
+    if (totalBytes !== uncompressedLen) {
+        throw new Error(
+            `decompressed length mismatch: expected ${uncompressedLen} bytes, got ${totalBytes}`,
+        );
+    }
+    if (chunks.length === 1) {
+        return chunks[0];
+    }
+    const out = new Uint8Array(totalBytes);
+    let off = 0;
+    for (const chunk of chunks) {
+        out.set(chunk, off);
+        off += chunk.byteLength;
+    }
+    return out;
+}
+
+/**
+ * Synchronous fast-path wire packet decoder for uncompressed single frames and 0x81 batches.
+ * Throws if given a 0x80 compressed packet (use `decodeWirePacket` instead).
+ */
+export function decodeWirePacketSync(input) {
+    const bytes = toUint8Array(input);
+    if (bytes.byteLength === 0) {
+        throw new Error("empty wire frame");
+    }
+    if (bytes.byteLength > MAX_FRAME_LEN) {
+        throw new RangeError(`frame length ${bytes.byteLength} exceeds MAX_FRAME_LEN`);
+    }
+    if (bytes[0] === TAG_COMPRESSED_DEFLATE) {
+        throw new Error("compressed wire packet (0x80) requires async decodeWirePacket()");
+    }
+    if (bytes[0] === TAG_FRAME_BATCH) {
+        return decodeFrameBatch(bytes);
+    }
+    return [decodeWireFrame(bytes)];
+}
+
+/**
+ * Decode any WebSocket wire packet (single frame, 0x81 batch, or 0x80 raw-deflate envelope)
+ * into an ordered array of decoded WireFrame objects.
+ */
+export async function decodeWirePacket(input) {
+    const bytes = toUint8Array(input);
+    if (bytes.byteLength === 0) {
+        throw new Error("empty wire frame");
+    }
+    if (bytes.byteLength > MAX_FRAME_LEN) {
+        throw new RangeError(`frame length ${bytes.byteLength} exceeds MAX_FRAME_LEN`);
+    }
+    if (bytes[0] !== TAG_COMPRESSED_DEFLATE) {
+        return decodeWirePacketSync(bytes);
+    }
+    if (bytes.byteLength < 5) {
+        throw new Error(
+            `truncated compressed wire packet header: expected at least 5 bytes, got ${bytes.byteLength}`,
+        );
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const uncompressedLen = view.getUint32(1, true);
+    if (uncompressedLen === 0) {
+        throw new RangeError("invalid compressed wire packet: uncompressed_len must be > 0");
+    }
+    if (uncompressedLen > MAX_FRAME_LEN) {
+        throw new RangeError(
+            `compressed wire packet uncompressed_len ${uncompressedLen} exceeds MAX_FRAME_LEN (${MAX_FRAME_LEN})`,
+        );
+    }
+    if (bytes.byteLength === 5) {
+        throw new Error("truncated compressed wire packet: empty deflate payload");
+    }
+    const inflated = await decompressRawDeflateBounded(bytes.subarray(5), uncompressedLen);
+    if (inflated[0] === TAG_COMPRESSED_DEFLATE) {
+        throw new Error("nested compressed wire packet (0x80) is not allowed");
+    }
+    if (inflated[0] === TAG_FRAME_BATCH) {
+        return decodeFrameBatch(inflated);
+    }
+    return [decodeWireFrame(inflated)];
+}
+
 /**
  * Exponential backoff delay with ±20% jitter.
  */
@@ -534,7 +731,7 @@ export function createWsClient({
         if (closeEvent?.code === 4401 || closeEvent?.code === 1008) {
             shouldReconnect = false;
             setStatus("disconnected");
-            onAuthLost?.();
+            onAuthLost?.({ code: closeEvent?.code, reason: closeEvent?.reason ?? "" });
             return;
         }
 
@@ -547,7 +744,7 @@ export function createWsClient({
                 if (ok === false) {
                     shouldReconnect = false;
                     setStatus("disconnected");
-                    onAuthLost?.();
+                    onAuthLost?.({ code: closeEvent?.code, reason: closeEvent?.reason ?? "" });
                     return;
                 }
             } catch {
@@ -566,15 +763,7 @@ export function createWsClient({
         }, delay);
     }
 
-    function handleIncomingBytes(rawBytes, isReconnect) {
-        let frame;
-        try {
-            frame = decodeWireFrame(rawBytes);
-        } catch (err) {
-            onError?.(err);
-            return;
-        }
-
+    function dispatchWireFrame(frame, isReconnect) {
         if (frame.kind === "control") {
             const msg = frame.message;
             if (msg?.type === "pong") {
@@ -599,6 +788,26 @@ export function createWsClient({
         onFrame?.(frame);
     }
 
+    function dispatchWireFrames(frames, isReconnect, isCurrent) {
+        for (const frame of frames) {
+            if (!isCurrent()) {
+                return;
+            }
+            dispatchWireFrame(frame, isReconnect);
+        }
+    }
+
+    function handleIncomingSyncBytes(rawBytes, isReconnect, isCurrent) {
+        let frames;
+        try {
+            frames = decodeWirePacketSync(rawBytes);
+        } catch (err) {
+            onError?.(err);
+            return;
+        }
+        dispatchWireFrames(frames, isReconnect, isCurrent);
+    }
+
     function openSocket() {
         if (!WebSocketImpl) {
             throw new Error("WebSocket is not available in this environment");
@@ -614,11 +823,12 @@ export function createWsClient({
         ws = sock;
 
         const connIsReconnect = currentConnIsReconnect;
+        const isCurrent = () => ws === sock && gen === generation;
         let decodeChain = Promise.resolve();
         let pendingAsyncFrames = 0;
 
         sock.addEventListener("open", () => {
-            if (ws !== sock || gen !== generation) {
+            if (!isCurrent()) {
                 return;
             }
             const hello = {
@@ -627,6 +837,7 @@ export function createWsClient({
                 client_kind: "web",
                 vt_build_id: "web-xterm",
                 supports_snapshot: false,
+                supports_compression: typeof globalThis.DecompressionStream === "function",
                 dark: Boolean(getDark?.()),
             };
             sendControl(hello);
@@ -634,24 +845,31 @@ export function createWsClient({
         });
 
         sock.addEventListener("message", (ev) => {
-            if (ws !== sock || gen !== generation) {
+            if (!isCurrent()) {
                 return;
             }
             const data = ev?.data;
             if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
-                if (pendingAsyncFrames === 0) {
-                    handleIncomingBytes(data, connIsReconnect);
+                const bytes = toUint8Array(data);
+                const isCompressed =
+                    bytes.byteLength > 0 && bytes[0] === TAG_COMPRESSED_DEFLATE;
+                if (pendingAsyncFrames === 0 && !isCompressed) {
+                    handleIncomingSyncBytes(bytes, connIsReconnect, isCurrent);
                     return;
                 }
                 pendingAsyncFrames += 1;
                 decodeChain = decodeChain
-                    .then(() => {
-                        if (ws === sock && gen === generation) {
-                            handleIncomingBytes(data, connIsReconnect);
+                    .then(async () => {
+                        if (!isCurrent()) {
+                            return;
                         }
+                        const frames = isCompressed
+                            ? await decodeWirePacket(bytes)
+                            : decodeWirePacketSync(bytes);
+                        dispatchWireFrames(frames, connIsReconnect, isCurrent);
                     })
                     .catch((err) => {
-                        if (ws === sock && gen === generation) {
+                        if (isCurrent()) {
                             onError?.(err);
                         }
                     })
@@ -670,13 +888,15 @@ export function createWsClient({
                 pendingAsyncFrames += 1;
                 decodeChain = decodeChain
                     .then(() => bufPromise)
-                    .then((buf) => {
-                        if (ws === sock && gen === generation) {
-                            handleIncomingBytes(buf, connIsReconnect);
+                    .then(async (buf) => {
+                        if (!isCurrent()) {
+                            return;
                         }
+                        const frames = await decodeWirePacket(buf);
+                        dispatchWireFrames(frames, connIsReconnect, isCurrent);
                     })
                     .catch((err) => {
-                        if (ws === sock && gen === generation) {
+                        if (isCurrent()) {
                             onError?.(err);
                         }
                     })
@@ -687,23 +907,34 @@ export function createWsClient({
         });
 
         sock.addEventListener("error", (err) => {
-            if (ws !== sock || gen !== generation) {
+            if (!isCurrent()) {
                 return;
             }
             onError?.(err);
         });
 
         sock.addEventListener("close", (ev) => {
-            if (ws !== sock || gen !== generation) {
+            if (!isCurrent()) {
                 return;
             }
-            ws = null;
             clearHeartbeat();
-            if (!shouldReconnect) {
-                setStatus("disconnected");
+            const finalizeClose = () => {
+                if (!isCurrent()) {
+                    return;
+                }
+                ws = null;
+                clearHeartbeat();
+                if (!shouldReconnect) {
+                    setStatus("disconnected");
+                    return;
+                }
+                handleUnexpectedClose(gen, ev);
+            };
+            if (pendingAsyncFrames > 0) {
+                decodeChain.then(finalizeClose, finalizeClose);
                 return;
             }
-            handleUnexpectedClose(gen, ev);
+            finalizeClose();
         });
     }
 

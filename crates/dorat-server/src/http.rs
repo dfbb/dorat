@@ -1294,6 +1294,8 @@ fn enforce_ws_client_kind(frame: WireFrame, auth_kind: ClientKind) -> WireFrame 
             vt_build_id,
             supports_snapshot,
             dark,
+            supports_compression,
+            initial_attach_size,
         }) = serde_json::from_str::<ClientControl>(raw)
         && client_kind != ClientKind::Web
     {
@@ -1307,6 +1309,8 @@ fn enforce_ws_client_kind(frame: WireFrame, auth_kind: ClientKind) -> WireFrame 
             vt_build_id,
             supports_snapshot,
             dark,
+            supports_compression,
+            initial_attach_size,
         };
         if let Ok(rewritten) = WireFrame::client_control(&clamped) {
             return rewritten;

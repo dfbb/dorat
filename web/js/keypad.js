@@ -3,6 +3,8 @@
  * Home/End/PgUp/PgDn, Paste) that never steals focus from xterm.js's hidden textarea.
  */
 
+import { t } from "./i18n.js";
+
 const DOUBLE_TAP_MS = 350;
 const STORAGE_KEY_KEYPAD_COLLAPSED = "dorat_web_keypad_collapsed";
 
@@ -18,20 +20,20 @@ const CTRL_EXACT_MAP = {
 };
 
 const KEYPAD_BUTTONS = [
-    { label: "Esc", seq: "\x1b", title: "Escape" },
-    { label: "Tab", seq: "\t", title: "Tab" },
-    { label: "Ctrl", mod: "ctrl", title: "Ctrl (tap: once, double-tap: lock)" },
-    { label: "Alt", mod: "alt", title: "Alt (tap: once, double-tap: lock)" },
-    { label: "←", seq: "\x1b[D", ctrlSeq: "\x1b[1;5D", title: "Left Arrow" },
-    { label: "↓", seq: "\x1b[B", ctrlSeq: "\x1b[1;5B", title: "Down Arrow" },
-    { label: "↑", seq: "\x1b[A", ctrlSeq: "\x1b[1;5A", title: "Up Arrow" },
-    { label: "→", seq: "\x1b[C", ctrlSeq: "\x1b[1;5C", title: "Right Arrow" },
-    { label: "Home", seq: "\x1b[H", ctrlSeq: "\x1b[1;5H", title: "Home" },
-    { label: "End", seq: "\x1b[F", ctrlSeq: "\x1b[1;5F", title: "End" },
-    { label: "PgUp", seq: "\x1b[5~", title: "Page Up" },
-    { label: "PgDn", seq: "\x1b[6~", title: "Page Down" },
-    { label: "Paste", action: "paste", title: "Paste clipboard" },
-    { label: "▾", action: "collapse", title: "Collapse keypad" },
+    { label: "Esc", seq: "\x1b", titleKey: "keypad.esc" },
+    { label: "Tab", seq: "\t", titleKey: "keypad.tab" },
+    { label: "Ctrl", mod: "ctrl", titleKey: "keypad.ctrl_title" },
+    { label: "Alt", mod: "alt", titleKey: "keypad.alt_title" },
+    { label: "←", seq: "\x1b[D", ctrlSeq: "\x1b[1;5D", titleKey: "keypad.left" },
+    { label: "↓", seq: "\x1b[B", ctrlSeq: "\x1b[1;5B", titleKey: "keypad.down" },
+    { label: "↑", seq: "\x1b[A", ctrlSeq: "\x1b[1;5A", titleKey: "keypad.up" },
+    { label: "→", seq: "\x1b[C", ctrlSeq: "\x1b[1;5C", titleKey: "keypad.right" },
+    { label: "Home", seq: "\x1b[H", ctrlSeq: "\x1b[1;5H", titleKey: "keypad.home" },
+    { label: "End", seq: "\x1b[F", ctrlSeq: "\x1b[1;5F", titleKey: "keypad.end" },
+    { label: "PgUp", seq: "\x1b[5~", titleKey: "keypad.pgup" },
+    { label: "PgDn", seq: "\x1b[6~", titleKey: "keypad.pgdn" },
+    { labelKey: "keypad.paste", action: "paste", titleKey: "keypad.paste_title" },
+    { label: "▾", action: "collapse", titleKey: "keypad.collapse" },
 ];
 
 function mapCtrlChar(ch) {
@@ -170,7 +172,7 @@ export function mountKeypad(container, { onSend, onRequestPaste, onToggleCollaps
     const barEl = document.createElement("div");
     barEl.className = "keypad-bar";
     barEl.setAttribute("role", "toolbar");
-    barEl.setAttribute("aria-label", "Virtual terminal keypad");
+    barEl.setAttribute("aria-label", t("keypad.toolbar_aria"));
 
     function syncModifierButtons() {
         for (const [mod, btn] of modButtons) {
@@ -220,9 +222,11 @@ export function mountKeypad(container, { onSend, onRequestPaste, onToggleCollaps
         } else if (def.action === "paste") {
             btn.classList.add("keypad-paste-btn");
         }
-        btn.textContent = def.label;
-        btn.title = def.title || def.label;
-        btn.setAttribute("aria-label", def.title || def.label);
+        const labelText = def.labelKey ? t(def.labelKey) : def.label;
+        const titleText = def.titleKey ? t(def.titleKey) : labelText;
+        btn.textContent = labelText;
+        btn.title = titleText;
+        btn.setAttribute("aria-label", titleText);
 
         const unbind = bindNoFocusPress(btn, () => {
             if (def.mod) {
@@ -258,8 +262,9 @@ export function mountKeypad(container, { onSend, onRequestPaste, onToggleCollaps
     restoreBtn.tabIndex = -1;
     restoreBtn.className = "keypad-restore-btn";
     restoreBtn.textContent = "⌨";
-    restoreBtn.title = "Show virtual keypad";
-    restoreBtn.setAttribute("aria-label", "Show virtual keypad");
+    const showLabel = t("keypad.show");
+    restoreBtn.title = showLabel;
+    restoreBtn.setAttribute("aria-label", showLabel);
     restoreBtn.hidden = true;
     cleanups.push(bindNoFocusPress(restoreBtn, () => setCollapsed(false, true)));
 

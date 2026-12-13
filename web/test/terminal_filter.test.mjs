@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { deflateRawSync } from "node:zlib";
 
 import { Terminal } from "../vendor/xterm.mjs";
 import {
@@ -14,19 +15,38 @@ import { applyStickyModifiers, nextModifierMode } from "../js/keypad.js";
 import {
     PROTOCOL_VERSION,
     MAX_FRAME_LEN,
+    MAX_WIRE_BATCH_FRAMES,
     TAG_CONTROL_JSON,
     TAG_PTY_INPUT,
     TAG_PTY_OUTPUT,
     TAG_PTY_RESIZE_EVENT,
     TAG_SNAPSHOT_CHUNK,
     TAG_FORMATTER_SYNC,
+    TAG_COMPRESSED_DEFLATE,
+    TAG_FRAME_BATCH,
     SNAPSHOT_PHASE,
     encodeWireFrame,
     decodeWireFrame,
+    decodeWirePacket,
+    decodeWirePacketSync,
     encodeControlFrame,
     encodePtyInputFrame,
     createWsClient,
 } from "../js/ws.js";
+import {
+    createInitialViewState,
+    handleServerShuttingDown,
+    resolveAuthLostMessage,
+} from "../js/app.js";
+import {
+    SUPPORTED_LANGUAGES,
+    TRANSLATIONS,
+    resolveLanguage,
+    setLanguage,
+    getLanguage,
+    t,
+    applyDomTranslations,
+} from "../js/i18n.js";
 
 function writeSync(term, data) {
     return new Promise((resolve) => term.write(data, resolve));
@@ -872,4 +892,441 @@ test("web/index.html is 100% offline with zero external CDN URLs, favicon, and i
     assert.match(html, /id="ws-popover"/);
     assert.doesNotMatch(html, /id="ws-select"/);
     assert.doesNotMatch(html, /id="ws-color-dot"/);
+    assert.doesNotMatch(html, /<script\s+src="\.\/js\/i18n\.js"/, "index.html must not add a non-module <script> tag for i18n.js");
+});
+
+function buildBatchPacketLe(encodedFrames) {
+    let total = 1 + 2;
+    for (const f of encodedFrames) {
+        total += 4 + f.byteLength;
+    }
+    const out = new Uint8Array(total);
+    const view = new DataView(out.buffer);
+    let off = 0;
+    out[off++] = TAG_FRAME_BATCH;
+    view.setUint16(off, encodedFrames.length, true);
+    off += 2;
+    for (const f of encodedFrames) {
+        view.setUint32(off, f.byteLength, true);
+        off += 4;
+        out.set(f, off);
+        off += f.byteLength;
+    }
+    return out;
+}
+
+function buildCompressedPacketLe(rawPayload, declaredLen = rawPayload.byteLength) {
+    const compressed = new Uint8Array(deflateRawSync(rawPayload));
+    const out = new Uint8Array(1 + 4 + compressed.byteLength);
+    const view = new DataView(out.buffer);
+    out[0] = TAG_COMPRESSED_DEFLATE;
+    view.setUint32(1, declaredLen, true);
+    out.set(compressed, 5);
+    return out;
+}
+
+test("0x81 batch wire packet decodes multiple frames in LE format and rejects malformed batches", async () => {
+    assert.equal(TAG_COMPRESSED_DEFLATE, 0x80);
+    assert.equal(TAG_FRAME_BATCH, 0x81);
+    assert.equal(MAX_WIRE_BATCH_FRAMES, 128);
+
+    const f1 = encodeWireFrame({
+        kind: "pty_output",
+        tab_id: "t1",
+        seq: 10,
+        data: new TextEncoder().encode("hello "),
+    });
+    const f2 = encodeWireFrame({
+        kind: "pty_output",
+        tab_id: "t1",
+        seq: 11,
+        data: new TextEncoder().encode("world"),
+    });
+    const f3 = encodeControlFrame({ type: "tab_attention", tab_id: "t1", attention: true });
+
+    const batch = buildBatchPacketLe([f1, f2, f3]);
+    const syncFrames = decodeWirePacketSync(batch);
+    assert.equal(syncFrames.length, 3);
+    assert.equal(syncFrames[0].kind, "pty_output");
+    assert.equal(syncFrames[0].seq, 10);
+    assert.equal(new TextDecoder().decode(syncFrames[0].data), "hello ");
+    assert.equal(syncFrames[1].seq, 11);
+    assert.equal(new TextDecoder().decode(syncFrames[1].data), "world");
+    assert.equal(syncFrames[2].kind, "control");
+    assert.equal(syncFrames[2].message.type, "tab_attention");
+
+    const asyncFrames = await decodeWirePacket(batch);
+    assert.equal(asyncFrames.length, 3);
+    assert.equal(asyncFrames[1].seq, 11);
+
+    // Reject count == 0
+    assert.throws(() => decodeWirePacketSync(new Uint8Array([TAG_FRAME_BATCH, 0x00, 0x00])), /count|empty|batch/i);
+
+    // Reject count > 128
+    const tooMany = new Uint8Array([TAG_FRAME_BATCH, 129, 0x00]);
+    assert.throws(() => decodeWirePacketSync(tooMany), /128|count|batch/i);
+
+    // Reject truncated batch
+    assert.throws(() => decodeWirePacketSync(batch.subarray(0, batch.byteLength - 2)), /truncated/i);
+
+    // Reject trailing bytes
+    const withTrailing = new Uint8Array(batch.byteLength + 1);
+    withTrailing.set(batch);
+    withTrailing[batch.byteLength] = 0x42;
+    assert.throws(() => decodeWirePacketSync(withTrailing), /trailing/i);
+
+    // Reject nested 0x81 inside 0x81
+    const nestedBatch = buildBatchPacketLe([batch]);
+    assert.throws(() => decodeWirePacketSync(nestedBatch), /nested/i);
+
+    // Reject nested 0x80 inside 0x81
+    const innerCompressed = buildCompressedPacketLe(f1);
+    const batchWithCompressed = buildBatchPacketLe([innerCompressed]);
+    assert.throws(() => decodeWirePacketSync(batchWithCompressed), /nested/i);
+});
+
+test("0x80 raw deflate wire packet decodes single frame and inner 0x81 batch and rejects zip-bombs / nested 0x80", async () => {
+    const bigText = "dorat high-latency terminal output line\r\n".repeat(400);
+    const f1 = encodeWireFrame({
+        kind: "pty_output",
+        tab_id: "tab-z",
+        seq: 1,
+        data: new TextEncoder().encode(bigText),
+    });
+    const f2 = encodeWireFrame({
+        kind: "pty_output",
+        tab_id: "tab-z",
+        seq: 2,
+        data: new TextEncoder().encode("tail"),
+    });
+
+    // Single compressed frame
+    const compSingle = buildCompressedPacketLe(f1);
+    assert.ok(compSingle.byteLength < f1.byteLength, "deflate-raw should shrink repetitive output");
+    const decodedSingle = await decodeWirePacket(compSingle);
+    assert.equal(decodedSingle.length, 1);
+    assert.equal(decodedSingle[0].kind, "pty_output");
+    assert.equal(decodedSingle[0].seq, 1);
+    assert.equal(new TextDecoder().decode(decodedSingle[0].data), bigText);
+
+    // Compressed 0x81 batch
+    const batchBytes = buildBatchPacketLe([f1, f2]);
+    const compBatch = buildCompressedPacketLe(batchBytes);
+    const decodedBatch = await decodeWirePacket(compBatch);
+    assert.equal(decodedBatch.length, 2);
+    assert.equal(decodedBatch[0].seq, 1);
+    assert.equal(decodedBatch[1].seq, 2);
+    assert.equal(new TextDecoder().decode(decodedBatch[1].data), "tail");
+
+    // Reject uncompressed_len == 0
+    await assert.rejects(
+        () => decodeWirePacket(new Uint8Array([TAG_COMPRESSED_DEFLATE, 0, 0, 0, 0, 0x03, 0x00])),
+        /uncompressed|zero|length/i,
+    );
+
+    // Reject uncompressed_len > MAX_FRAME_LEN
+    const overMax = new Uint8Array([TAG_COMPRESSED_DEFLATE, 0, 0, 0, 0, 0x03, 0x00]);
+    new DataView(overMax.buffer).setUint32(1, MAX_FRAME_LEN + 1, true);
+    await assert.rejects(() => decodeWirePacket(overMax), /MAX_FRAME_LEN|exceeds/i);
+
+    // Zip-bomb guard: actual decompressed bytes (2 MiB) exceed declared length (64 bytes)
+    const bombPayload = new Uint8Array(2 * 1024 * 1024).fill(0x41);
+    const zipBomb = buildCompressedPacketLe(bombPayload, 64);
+    await assert.rejects(() => decodeWirePacket(zipBomb), /exceed|length|mismatch/i);
+
+    // Length mismatch when actual decompressed bytes < declared length
+    const underLen = buildCompressedPacketLe(f2, f2.byteLength + 100);
+    await assert.rejects(() => decodeWirePacket(underLen), /mismatch|length/i);
+
+    // Reject nested 0x80 inside 0x80
+    const nestedComp = buildCompressedPacketLe(compSingle);
+    await assert.rejects(() => decodeWirePacket(nestedComp), /nested/i);
+});
+
+test("createWsClient advertises supports_compression and preserves exact arrival order across mixed 0x80 and raw frames", async () => {
+    const sockets = [];
+    class FakeWebSocket {
+        static OPEN = 1;
+        static CLOSED = 3;
+        constructor(url) {
+            this.url = url;
+            this.binaryType = "blob";
+            this.readyState = 0;
+            this.sent = [];
+            this._listeners = new Map();
+            sockets.push(this);
+        }
+        addEventListener(type, fn) {
+            if (!this._listeners.has(type)) this._listeners.set(type, []);
+            this._listeners.get(type).push(fn);
+        }
+        send(data) {
+            this.sent.push(new Uint8Array(data));
+        }
+        close(code = 1000, reason = "") {
+            this.readyState = 3;
+            this._emit("close", { code, reason });
+        }
+        _emit(type, ev = {}) {
+            for (const fn of this._listeners.get(type) ?? []) fn(ev);
+        }
+        open() {
+            this.readyState = 1;
+            this._emit("open", {});
+        }
+        receiveRaw(bytes) {
+            const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+            this._emit("message", { data: ab });
+        }
+    }
+
+    const receivedSeqs = [];
+    const errors = [];
+    const client = createWsClient({
+        url: "ws://127.0.0.1:31577/ws",
+        WebSocketImpl: FakeWebSocket,
+        pingIntervalMs: 60000,
+        onFrame(frame) {
+            receivedSeqs.push(frame.seq);
+        },
+        onError(err) {
+            errors.push(err);
+        },
+    });
+
+    client.connect();
+    const ws = sockets[0];
+    ws.open();
+
+    // Verify supports_compression advertised in Hello
+    const hello = decodeWireFrame(ws.sent[0]).message;
+    assert.equal(hello.supports_compression, typeof globalThis.DecompressionStream === "function");
+
+    // Packet 1: 0x80 compressed 0x81 batch [seq 1, seq 2] (large payload so inflate is async)
+    const f1 = encodeWireFrame({
+        kind: "pty_output",
+        tab_id: "tab-ord",
+        seq: 1,
+        data: new TextEncoder().encode("A".repeat(32768)),
+    });
+    const f2 = encodeWireFrame({
+        kind: "pty_output",
+        tab_id: "tab-ord",
+        seq: 2,
+        data: new TextEncoder().encode("B".repeat(32768)),
+    });
+    const pkt1 = buildCompressedPacketLe(buildBatchPacketLe([f1, f2]));
+
+    // Packet 2: tiny raw uncompressed PtyOutput [seq 3] arriving immediately in same tick!
+    const pkt2 = encodeWireFrame({
+        kind: "pty_output",
+        tab_id: "tab-ord",
+        seq: 3,
+        data: new TextEncoder().encode("c"),
+    });
+
+    // Packet 3: compressed single PtyOutput [seq 4]
+    const pkt3 = buildCompressedPacketLe(
+        encodeWireFrame({
+            kind: "pty_output",
+            tab_id: "tab-ord",
+            seq: 4,
+            data: new TextEncoder().encode("D".repeat(4096)),
+        }),
+    );
+
+    // Packet 4: tiny raw uncompressed PtyOutput [seq 5]
+    const pkt4 = encodeWireFrame({
+        kind: "pty_output",
+        tab_id: "tab-ord",
+        seq: 5,
+        data: new TextEncoder().encode("e"),
+    });
+
+    ws.receiveRaw(pkt1);
+    ws.receiveRaw(pkt2);
+    ws.receiveRaw(pkt3);
+    ws.receiveRaw(pkt4);
+
+    // Wait for async decode chain to flush
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.deepEqual(errors, []);
+    assert.deepEqual(
+        receivedSeqs,
+        [1, 2, 3, 4, 5],
+        "small raw frames must NEVER overtake a preceding in-flight 0x80 compressed frame",
+    );
+
+    // Zip-bomb 0x80 triggers onError without wedging decodeChain for subsequent frames
+    const bomb = buildCompressedPacketLe(new Uint8Array(512 * 1024).fill(0x5a), 32);
+    const pkt6 = encodeWireFrame({
+        kind: "pty_output",
+        tab_id: "tab-ord",
+        seq: 6,
+        data: new TextEncoder().encode("after-bomb"),
+    });
+    ws.receiveRaw(bomb);
+    ws.receiveRaw(pkt6);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(errors.length, 1, "zip-bomb packet must report error via onError");
+    assert.deepEqual(receivedSeqs, [1, 2, 3, 4, 5, 6], "decodeChain must recover after malformed 0x80 packet");
+
+    // Stale in-flight 0x80 packet is discarded immediately on disconnect()
+    const stalePkt = buildCompressedPacketLe(
+        encodeWireFrame({
+            kind: "pty_output",
+            tab_id: "tab-ord",
+            seq: 7,
+            data: new TextEncoder().encode("S".repeat(32768)),
+        }),
+    );
+    ws.receiveRaw(stalePkt);
+    client.disconnect();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(receivedSeqs, [1, 2, 3, 4, 5, 6], "stale 0x80 frame must be discarded after disconnect()");
+});
+
+test("server_shutting_down (snake_case) and WS Close 1008 wipe state, stop reconnect, and surface localized notices", async () => {
+    // 1. Default Node module state stays "en" regardless of host locale
+    assert.equal(getLanguage(), "en");
+    assert.deepEqual(SUPPORTED_LANGUAGES, ["zh-CN", "zh-TW", "ja", "ko", "en", "fr", "de", "es", "ru"]);
+    assert.equal(resolveLanguage(["zh-Hant-HK"]), "zh-TW");
+    assert.equal(resolveLanguage(["zh-Hans-CN"]), "zh-CN");
+    assert.equal(resolveLanguage(["zh"]), "zh-CN");
+    assert.equal(resolveLanguage(["pt-BR", "ja-JP"]), "ja");
+    assert.equal(resolveLanguage(["pt-BR"]), "en");
+
+    // 2. Compressed server_shutting_down immediately followed by WS Close 1001 still delivers control and stops reconnect
+    const sockets = [];
+    class FakeWebSocket {
+        static OPEN = 1;
+        static CLOSED = 3;
+        constructor(url) {
+            this.url = url;
+            this.binaryType = "blob";
+            this.readyState = 0;
+            this._listeners = new Map();
+            sockets.push(this);
+        }
+        addEventListener(type, fn) {
+            if (!this._listeners.has(type)) this._listeners.set(type, []);
+            this._listeners.get(type).push(fn);
+        }
+        send() {}
+        close(code = 1000, reason = "") {
+            this.readyState = 3;
+            this._emit("close", { code, reason });
+        }
+        _emit(type, ev = {}) {
+            for (const fn of this._listeners.get(type) ?? []) fn(ev);
+        }
+        open() {
+            this.readyState = 1;
+            this._emit("open", {});
+        }
+        receiveRaw(bytes) {
+            const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+            this._emit("message", { data: ab });
+        }
+    }
+
+    const state = createInitialViewState();
+    state.sessionActive = true;
+    state.workspaces = [{ id: "ws-1", name: "Work", tab_ids: ["t1"] }];
+    state.tabsById.set("t1", { id: "t1", workspace_id: "ws-1" });
+    state.viewedWorkspaceId = "ws-1";
+    state.viewedTabId = "t1";
+    state.attachedTabId = "t1";
+
+    let terminalResetCount = 0;
+    const terminalPaneStub = {
+        resetSessionState() {
+            terminalResetCount += 1;
+        },
+    };
+    const shutdownMessages = [];
+    const authLostEvents = [];
+
+    const client = createWsClient({
+        url: "ws://127.0.0.1:31577/ws",
+        WebSocketImpl: FakeWebSocket,
+        baseReconnectMs: 10,
+        maxReconnectMs: 20,
+        pingIntervalMs: 60000,
+        onControl(msg) {
+            if (msg?.type === "server_shutting_down") {
+                const reasonText = handleServerShuttingDown(msg, {
+                    state,
+                    wsClient: client,
+                    terminalPane: terminalPaneStub,
+                });
+                shutdownMessages.push(reasonText);
+            }
+        },
+        onAuthLost(info) {
+            authLostEvents.push(info);
+        },
+    });
+
+    client.connect();
+    const ws1 = sockets[0];
+    ws1.open();
+
+    // Send 0x80-compressed server_shutting_down ("remote_disabled") immediately followed by close(1001)
+    const shutFrame = encodeControlFrame({ type: "server_shutting_down", reason: "remote_disabled" });
+    ws1.receiveRaw(buildCompressedPacketLe(shutFrame));
+    ws1.close(1001, "remote_disabled");
+
+    await new Promise((r) => setTimeout(r, 50));
+
+    assert.equal(sockets.length, 1, "must NOT auto-reconnect after server_shutting_down");
+    assert.equal(client.getStatus(), "disconnected");
+    assert.equal(state.workspaces.length, 0);
+    assert.equal(state.tabsById.size, 0);
+    assert.equal(state.viewedTabId, null);
+    assert.equal(state.attachedTabId, null);
+    assert.equal(terminalResetCount, 1);
+    assert.deepEqual(shutdownMessages, [t("remote.disabled")]);
+    assert.deepEqual(authLostEvents, []);
+
+    // Host stopped variant maps to remote.server_stopped
+    const hostStoppedMsg = handleServerShuttingDown({ type: "server_shutting_down", reason: "host_stopped" });
+    assert.equal(hostStoppedMsg, t("remote.server_stopped"));
+
+    // 3. WS Close 1008 passes { code: 1008 } to onAuthLost and maps to remote.credentials_revoked
+    client.connect();
+    const ws2 = sockets[1];
+    ws2.open();
+    ws2.close(1008, "password changed");
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(sockets.length, 2, "must NOT auto-reconnect after WS Close 1008");
+    assert.equal(authLostEvents.length, 1);
+    assert.equal(authLostEvents[0].code, 1008);
+    assert.equal(resolveAuthLostMessage(authLostEvents[0]), t("remote.credentials_revoked"));
+    assert.equal(resolveAuthLostMessage({ code: 4401 }), t("login.session_expired"));
+
+    // 4. Verify web/js/app.js matches snake_case "server_shutting_down" (NOT PascalCase)
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const appSrc = fs.readFileSync(path.join(dir, "..", "js", "app.js"), "utf8");
+    assert.match(appSrc, /case\s+"server_shutting_down":/);
+    assert.doesNotMatch(appSrc, /case\s+"ServerShuttingDown":/);
+
+    // 5. applyDomTranslations updates documentElement.lang and data-i18n* attributes
+    const elText = { attrs: new Map([["data-i18n", "login.connect"]]), textContent: "", getAttribute(k) { return this.attrs.get(k); } };
+    const elPh = { attrs: new Map([["data-i18n-placeholder", "login.password_placeholder"]]), setAttribute(k, v) { this.attrs.set(k, v); }, getAttribute(k) { return this.attrs.get(k); } };
+    const mockRoot = {
+        documentElement: { lang: "" },
+        querySelectorAll(sel) {
+            if (sel === "[data-i18n]") return [elText];
+            if (sel === "[data-i18n-placeholder]") return [elPh];
+            return [];
+        },
+    };
+    setLanguage("en");
+    applyDomTranslations(mockRoot);
+    assert.equal(mockRoot.documentElement.lang, "en");
+    assert.equal(elText.textContent, TRANSLATIONS.en["login.connect"]);
+    assert.equal(elPh.attrs.get("placeholder"), TRANSLATIONS.en["login.password_placeholder"]);
 });

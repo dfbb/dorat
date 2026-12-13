@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use toml::Value as TomlValue;
 use toml_edit::{DocumentMut, InlineTable, Item, Table, Value as EditValue};
 
+use crate::i18n::{Language, LanguagePreference};
 use crate::keybindings::{KeyActionId, KeyBinding, KeybindingsConfig};
 
 pub const DEFAULT_THEME: &str = "light:Catppuccin Latte,dark:Catppuccin Mocha";
@@ -108,6 +109,8 @@ pub fn is_valid_search_url_template(template: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    #[serde(default)]
+    pub language: LanguagePreference,
     pub theme: String,
     pub font_family: String,
     pub font_size: f32,
@@ -120,9 +123,17 @@ pub struct Config {
     pub keybindings: KeybindingsConfig,
 }
 
+impl Config {
+    /// Resolves the effective UI language (`Auto` probes OS locale; `Fixed` uses configured language).
+    pub fn resolved_language(&self) -> Language {
+        self.language.resolve()
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
+            language: LanguagePreference::Auto,
             theme: DEFAULT_THEME.to_string(),
             font_family: default_font_family().to_string(),
             font_size: DEFAULT_FONT_SIZE,
@@ -157,12 +168,18 @@ pub fn effective_scrollback_max_bytes(cfg: &Config) -> usize {
         .min(MAX_SCROLLBACK_MAX_BYTES)
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RemoteConfig {
     pub enabled: bool,
     pub password: String,
     pub port: u16,
+    #[serde(default = "default_true")]
+    pub local_echo: bool,
 }
 
 impl Default for RemoteConfig {
@@ -171,6 +188,7 @@ impl Default for RemoteConfig {
             enabled: false,
             password: String::new(),
             port: DEFAULT_REMOTE_PORT,
+            local_echo: true,
         }
     }
 }
@@ -181,6 +199,7 @@ impl fmt::Debug for RemoteConfig {
             .field("enabled", &self.enabled)
             .field("password", &"<redacted>")
             .field("port", &self.port)
+            .field("local_echo", &self.local_echo)
             .finish()
     }
 }
@@ -199,6 +218,7 @@ impl fmt::Display for ConfigWarning {
 
 #[derive(Clone, PartialEq)]
 pub enum ConfigPatch {
+    Language(LanguagePreference),
     Theme(String),
     FontFamily(String),
     FontSize(f32),
@@ -213,6 +233,7 @@ pub enum ConfigPatch {
     RemoteEnabled(bool),
     RemotePassword(String),
     RemotePort(u16),
+    RemoteLocalEcho(bool),
     Keybinding(KeyActionId, Option<KeyBinding>),
     ResetAllKeybindings,
 }
@@ -220,6 +241,7 @@ pub enum ConfigPatch {
 impl fmt::Debug for ConfigPatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Language(v) => f.debug_tuple("Language").field(v).finish(),
             Self::Theme(v) => f.debug_tuple("Theme").field(v).finish(),
             Self::FontFamily(v) => f.debug_tuple("FontFamily").field(v).finish(),
             Self::FontSize(v) => f.debug_tuple("FontSize").field(v).finish(),
@@ -241,6 +263,7 @@ impl fmt::Debug for ConfigPatch {
                 .field(&"[REDACTED]")
                 .finish(),
             Self::RemotePort(v) => f.debug_tuple("RemotePort").field(v).finish(),
+            Self::RemoteLocalEcho(v) => f.debug_tuple("RemoteLocalEcho").field(v).finish(),
             Self::Keybinding(action, binding) => {
                 f.debug_tuple("Keybinding").field(action).field(binding).finish()
             }
@@ -305,6 +328,17 @@ pub fn parse_config_lenient(text: &str) -> (Config, Vec<ConfigWarning>) {
 
     for (key, val) in &table {
         match key.as_str() {
+            "language" => match val.as_str() {
+                Some(s) => match LanguagePreference::from_config_str(s) {
+                    Some(pref) => cfg.language = pref,
+                    None => push_warn(
+                        &mut warnings,
+                        "language",
+                        "expected 'auto' or a supported language code (zh-CN, zh-TW, ja, ko, en, fr, de, es, ru)",
+                    ),
+                },
+                None => push_warn(&mut warnings, "language", "expected a string"),
+            },
             "theme" => match val.as_str() {
                 Some(s) if !s.trim().is_empty() => cfg.theme = s.trim().to_string(),
                 Some(_) => push_warn(&mut warnings, "theme", "must be a non-empty string"),
@@ -537,6 +571,10 @@ fn parse_remote_lenient(
                 Some(_) => push_warn(warnings, "remote.port", "must be an integer in 1..=65535"),
                 None => push_warn(warnings, "remote.port", "expected an integer"),
             },
+            "local_echo" => match val.as_bool() {
+                Some(b) => remote.local_echo = b,
+                None => push_warn(warnings, "remote.local_echo", "expected a boolean"),
+            },
             // Silently ignore legacy removed keys (local listen is strictly 127.0.0.1; no proxy config).
             "bind_addr" | "trusted_proxy" | "trusted_proxy_cidrs" | "allow_insecure_http" => {}
             unknown => push_warn(
@@ -725,6 +763,11 @@ fn new_default_document() -> DocumentMut {
 
 fn materialize_missing_defaults(doc: &mut DocumentMut, defaults: &Config) {
     let root = doc.as_table_mut();
+    insert_root_if_missing(
+        root,
+        "language",
+        EditValue::from(defaults.language.as_config_str()),
+    );
     insert_root_if_missing(root, "theme", EditValue::from(defaults.theme.as_str()));
     insert_root_if_missing(
         root,
@@ -815,6 +858,12 @@ fn materialize_missing_defaults(doc: &mut DocumentMut, defaults: &Config) {
         "port",
         EditValue::from(i64::from(defaults.remote.port.max(1))),
     );
+    insert_section_key_if_missing(
+        doc,
+        "remote",
+        "local_echo",
+        EditValue::from(defaults.remote.local_echo),
+    );
     for legacy_key in [
         "bind_addr",
         "trusted_proxy",
@@ -894,6 +943,13 @@ fn remove_section_key_if_present(doc: &mut DocumentMut, section: &str, key: &str
 
 fn apply_patch(doc: &mut DocumentMut, patch: ConfigPatch) {
     match patch {
+        ConfigPatch::Language(pref) => {
+            set_table_value_preserving_decor(
+                doc.as_table_mut(),
+                "language",
+                EditValue::from(pref.as_config_str()),
+            );
+        }
         ConfigPatch::Theme(val) => {
             set_table_value_preserving_decor(doc.as_table_mut(), "theme", EditValue::from(val));
         }
@@ -992,6 +1048,14 @@ fn apply_patch(doc: &mut DocumentMut, patch: ConfigPatch) {
                 "remote",
                 "port",
                 EditValue::from(i64::from(port.max(1))),
+            );
+        }
+        ConfigPatch::RemoteLocalEcho(enabled) => {
+            set_section_value_preserving_decor(
+                doc,
+                "remote",
+                "local_echo",
+                EditValue::from(enabled),
             );
         }
         ConfigPatch::Keybinding(action, binding) => {

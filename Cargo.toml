@@ -45,6 +45,7 @@ ipnet = "2"
 notify = { version = "8", default-features = false, features = ["macos_kqueue"] }
 flate2 = "1"
 libc = "0.2"
+ring = "0.17"
 
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "signal", "macros", "process"] }
 hyper = { version = "1", features = ["http1", "server", "client"] }
@@ -65,7 +66,7 @@ rcgen = "0.13"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = [
     "NSArray", "NSAutoreleasePool", "NSData", "NSDictionary", "NSError",
-    "NSGeometry", "NSNotification", "NSObject", "NSRange", "NSRunLoop",
+    "NSGeometry", "NSLocale", "NSNotification", "NSObject", "NSRange", "NSRunLoop",
     "NSString", "NSThread", "NSUserDefaults", "NSValue",
 ] }
 objc2-app-kit = { version = "0.3", features = [
@@ -95,7 +96,9 @@ dispatch2 = "0.3"
 
 windows = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_System_Console",
+    "Win32_System_IO",
     "Win32_System_Threading",
     "Win32_System_Pipes",
     "Win32_System_LibraryLoader",
@@ -104,6 +107,8 @@ windows = { version = "0.61", features = [
     "Win32_System_Memory",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
     "Win32_UI_HiDpi",

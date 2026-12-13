@@ -2803,6 +2803,7 @@ impl Drop for ClientRuntime {
 
 fn apply_config_patch_in_memory(cfg: &mut Config, patch: ConfigPatch, is_macos: bool) {
     match patch {
+        ConfigPatch::Language(pref) => cfg.language = pref,
         ConfigPatch::Theme(t) => cfg.theme = t,
         ConfigPatch::FontFamily(f) => cfg.font_family = f,
         ConfigPatch::FontSize(sz) => cfg.font_size = sz.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
@@ -2823,6 +2824,7 @@ fn apply_config_patch_in_memory(cfg: &mut Config, patch: ConfigPatch, is_macos: 
         ConfigPatch::RemoteEnabled(en) => cfg.remote.enabled = en,
         ConfigPatch::RemotePassword(pw) => cfg.remote.password = pw,
         ConfigPatch::RemotePort(port) => cfg.remote.port = port.max(1),
+        ConfigPatch::RemoteLocalEcho(en) => cfg.remote.local_echo = en,
         ConfigPatch::Keybinding(action, binding) => cfg.keybindings.set(action, binding),
         ConfigPatch::ResetAllKeybindings => cfg.keybindings.reset_all(is_macos),
     }

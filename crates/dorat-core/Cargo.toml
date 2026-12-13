@@ -11,6 +11,7 @@ toml.workspace = true
 toml_edit.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 subtle.workspace = true
 sha2.workspace = true
 base64.workspace = true
@@ -18,3 +19,12 @@ getrandom.workspace = true
 ipnet.workspace = true
 flate2.workspace = true
 tokio = { workspace = true }
+
+[target.'cfg(not(windows))'.dependencies]
+ring.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

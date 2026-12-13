@@ -11,9 +11,11 @@ use dorat_core::config::{
 };
 use dorat_core::protocol::{
     ClientControl, ClientKind, DEFAULT_REMOTE_PORT, MAX_FRAME_LEN, MAX_TUNNEL_LOG_ENTRIES,
-    PROTOCOL_VERSION, ProtocolError, RemoteTunnelState, ResizeReason, ServerControl,
-    SnapshotPhase, TabGridSize, TunnelLogEntry, TunnelLogLevel, TunnelStage, WireFrame,
-    decode_frame, encode_frame, read_ipc_frame, write_ipc_frame,
+    MAX_WIRE_BATCH_FRAMES, PROTOCOL_VERSION, ProtocolError, RemoteTunnelState, ResizeReason,
+    ServerControl, SnapshotPhase, TAG_COMPRESSED_DEFLATE, TAG_FRAME_BATCH, TabGridSize,
+    TunnelLogEntry, TunnelLogLevel, TunnelStage, WIRE_COMPRESS_THRESHOLD_BYTES, WireFrame,
+    decode_frame, decode_wire_packet, encode_frame, encode_wire_packet, read_ipc_frame,
+    write_ipc_frame,
 };
 use dorat_core::ring::{RingOverflow, SeqEventRing, SeqPayload};
 use dorat_core::security::{
@@ -848,6 +850,13 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
             vt_build_id: Some("vt-1.1.0-aarch64-apple-darwin-nokitty".to_string()),
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: true,
+            initial_attach_size: Some(TabGridSize {
+                cols: 120,
+                rows: 40,
+                cell_w_px: 16,
+                cell_h_px: 32,
+            }),
         },
         ClientControl::ListState,
         ClientControl::CreateWorkspace {
@@ -961,6 +970,7 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
             conpty_fallback: false,
             client_id: 1,
             search_url_template: Some("https://www.google.com/search?q={query}".to_string()),
+            auto_attached_tab_id: Some("tab-1".to_string()),
         },
         ServerControl::StateSnapshot {
             workspaces: vec![Workspace {
@@ -1092,6 +1102,7 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
             conpty_fallback: false,
             client_id: 7,
             search_url_template: None,
+            auto_attached_tab_id: None,
         }
     );
 
@@ -1694,6 +1705,188 @@ fn test_remote_tunnel_protocol_roundtrip_and_backcompat() {
             uptime_secs: 42,
             remote_tunnel: RemoteTunnelState::Disabled,
             remote_tunnel_logs: Vec::new(),
+        }
+    );
+}
+
+#[test]
+fn test_wire_packet_compression_batching_zip_bomb_and_server_shutting_down() {
+    use flate2::Compression;
+    use flate2::write::DeflateEncoder;
+    use std::io::Write;
+
+    assert_eq!(PROTOCOL_VERSION, 1);
+    assert_eq!(TAG_COMPRESSED_DEFLATE, 0x80);
+    assert_eq!(TAG_FRAME_BATCH, 0x81);
+    assert_eq!(WIRE_COMPRESS_THRESHOLD_BYTES, 256);
+    assert_eq!(MAX_WIRE_BATCH_FRAMES, 128);
+
+    // 1. Small single frame (< 256 B) bypasses compression completely.
+    let small = WireFrame::PtyOutput {
+        tab_id: "tab-1".to_string(),
+        seq: 1,
+        data: Bytes::from_static(b"hello"),
+    };
+    let pkt_small = encode_wire_packet(std::slice::from_ref(&small), true).unwrap();
+    assert_ne!(pkt_small[0], TAG_COMPRESSED_DEFLATE);
+    assert_ne!(pkt_small[0], TAG_FRAME_BATCH);
+    assert_eq!(decode_wire_packet(&pkt_small).unwrap(), vec![small.clone()]);
+
+    // 2. Large compressible single frame compresses with 0x80 and round-trips.
+    let big = WireFrame::PtyOutput {
+        tab_id: "tab-1".to_string(),
+        seq: 2,
+        data: Bytes::from(vec![b'A'; 4096]),
+    };
+    let pkt_big_raw = encode_wire_packet(std::slice::from_ref(&big), false).unwrap();
+    assert_ne!(pkt_big_raw[0], TAG_COMPRESSED_DEFLATE);
+    let pkt_big_cmp = encode_wire_packet(std::slice::from_ref(&big), true).unwrap();
+    assert_eq!(pkt_big_cmp[0], TAG_COMPRESSED_DEFLATE);
+    assert!(pkt_big_cmp.len() < pkt_big_raw.len() / 4);
+    assert_eq!(decode_wire_packet(&pkt_big_cmp).unwrap(), vec![big.clone()]);
+
+    // 3. Multi-frame batch preserves exact seq ordering (uncompressed and compressed 0x80 -> 0x81).
+    let batch: Vec<WireFrame> = (10..20)
+        .map(|seq| WireFrame::PtyOutput {
+            tab_id: "tab-1".to_string(),
+            seq,
+            data: Bytes::from(format!("line-{seq:04}-repeat-repeat-repeat-repeat\r\n")),
+        })
+        .collect();
+    let pkt_batch_raw = encode_wire_packet(&batch, false).unwrap();
+    assert_eq!(pkt_batch_raw[0], TAG_FRAME_BATCH);
+    assert_eq!(decode_wire_packet(&pkt_batch_raw).unwrap(), batch);
+
+    let pkt_batch_cmp = encode_wire_packet(&batch, true).unwrap();
+    assert_eq!(pkt_batch_cmp[0], TAG_COMPRESSED_DEFLATE);
+    assert!(pkt_batch_cmp.len() < pkt_batch_raw.len());
+    assert_eq!(decode_wire_packet(&pkt_batch_cmp).unwrap(), batch);
+
+    // 4. Reject empty frame slice and > MAX_WIRE_BATCH_FRAMES on encode.
+    assert!(encode_wire_packet(&[], true).is_err());
+    let too_many: Vec<WireFrame> = (0..=MAX_WIRE_BATCH_FRAMES)
+        .map(|i| WireFrame::PtyInput {
+            tab_id: "t".to_string(),
+            data: Bytes::from(vec![b'a'; (i % 2) + 1]),
+        })
+        .collect();
+    assert!(encode_wire_packet(&too_many, false).is_err());
+
+    // 5. Zip-bomb / malformed 0x80 guards:
+    // 5a. uncompressed_len == 0
+    let mut bad_zero = vec![TAG_COMPRESSED_DEFLATE];
+    bad_zero.extend_from_slice(&0u32.to_le_bytes());
+    assert!(decode_wire_packet(&bad_zero).is_err());
+
+    // 5b. uncompressed_len > MAX_FRAME_LEN
+    let mut bad_huge = vec![TAG_COMPRESSED_DEFLATE];
+    bad_huge.extend_from_slice(&((MAX_FRAME_LEN as u32) + 1).to_le_bytes());
+    bad_huge.extend_from_slice(&[0x03, 0x00]);
+    assert!(matches!(
+        decode_wire_packet(&bad_huge),
+        Err(ProtocolError::FrameTooLarge { .. })
+    ));
+
+    // 5c. Inflated output exceeds claimed uncompressed_len (zip-bomb lie)
+    let actual_payload = encode_frame(&big);
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(&actual_payload).unwrap();
+    let deflated = enc.finish().unwrap();
+    let mut bad_underclaim = vec![TAG_COMPRESSED_DEFLATE];
+    bad_underclaim.extend_from_slice(&16u32.to_le_bytes());
+    bad_underclaim.extend_from_slice(&deflated);
+    assert!(decode_wire_packet(&bad_underclaim).is_err());
+
+    // 5d. Inflated output shorter than claimed uncompressed_len
+    let mut bad_overclaim = vec![TAG_COMPRESSED_DEFLATE];
+    bad_overclaim.extend_from_slice(&((actual_payload.len() as u32) + 10).to_le_bytes());
+    bad_overclaim.extend_from_slice(&deflated);
+    assert!(decode_wire_packet(&bad_overclaim).is_err());
+
+    // 5e. Trailing garbage bytes after valid deflate stream
+    let mut bad_trailing_deflate = pkt_big_cmp.to_vec();
+    bad_trailing_deflate.extend_from_slice(&[0xDE, 0xAD]);
+    assert!(decode_wire_packet(&bad_trailing_deflate).is_err());
+
+    // 5f. Nested 0x80 inside 0x80
+    let mut enc_nested = DeflateEncoder::new(Vec::new(), Compression::fast());
+    enc_nested.write_all(&pkt_big_cmp).unwrap();
+    let deflated_nested = enc_nested.finish().unwrap();
+    let mut nested_0x80 = vec![TAG_COMPRESSED_DEFLATE];
+    nested_0x80.extend_from_slice(&(pkt_big_cmp.len() as u32).to_le_bytes());
+    nested_0x80.extend_from_slice(&deflated_nested);
+    assert!(decode_wire_packet(&nested_0x80).is_err());
+
+    // 6. Malformed 0x81 batch guards:
+    // 6a. count == 0
+    let mut batch_zero = vec![TAG_FRAME_BATCH];
+    batch_zero.extend_from_slice(&0u16.to_le_bytes());
+    assert!(decode_wire_packet(&batch_zero).is_err());
+
+    // 6b. count > MAX_WIRE_BATCH_FRAMES
+    let mut batch_too_many = vec![TAG_FRAME_BATCH];
+    batch_too_many.extend_from_slice(&((MAX_WIRE_BATCH_FRAMES as u16) + 1).to_le_bytes());
+    assert!(decode_wire_packet(&batch_too_many).is_err());
+
+    // 6c. Nested 0x81 inside 0x81
+    let mut nested_batch = vec![TAG_FRAME_BATCH];
+    nested_batch.extend_from_slice(&1u16.to_le_bytes());
+    nested_batch.extend_from_slice(&(pkt_batch_raw.len() as u32).to_le_bytes());
+    nested_batch.extend_from_slice(&pkt_batch_raw);
+    assert!(decode_wire_packet(&nested_batch).is_err());
+
+    // 6d. Nested 0x80 inside 0x81
+    let mut compressed_in_batch = vec![TAG_FRAME_BATCH];
+    compressed_in_batch.extend_from_slice(&1u16.to_le_bytes());
+    compressed_in_batch.extend_from_slice(&(pkt_big_cmp.len() as u32).to_le_bytes());
+    compressed_in_batch.extend_from_slice(&pkt_big_cmp);
+    assert!(decode_wire_packet(&compressed_in_batch).is_err());
+
+    // 6e. Trailing garbage bytes in 0x81 batch
+    let mut batch_trailing = pkt_batch_raw.to_vec();
+    batch_trailing.push(0x42);
+    assert!(matches!(
+        decode_wire_packet(&batch_trailing),
+        Err(ProtocolError::TrailingBytes(1))
+    ));
+
+    // 7. Backwards-compatible Hello & Welcome JSON + ServerShuttingDown round-trip
+    let legacy_hello: ClientControl = serde_json::from_str(
+        r#"{"type":"hello","protocol_version":1,"client_kind":"remote_desktop"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        legacy_hello,
+        ClientControl::Hello {
+            protocol_version: 1,
+            client_kind: ClientKind::RemoteDesktop,
+            vt_build_id: None,
+            supports_snapshot: false,
+            dark: None,
+            supports_compression: false,
+            initial_attach_size: None,
+        }
+    );
+
+    let shutting_down = ServerControl::ServerShuttingDown {
+        reason: "host_stopped".to_string(),
+    };
+    let sd_json = serde_json::to_string(&shutting_down).unwrap();
+    let sd_val: serde_json::Value = serde_json::from_str(&sd_json).unwrap();
+    assert_eq!(sd_val["type"], "server_shutting_down");
+    assert_eq!(sd_val["reason"], "host_stopped");
+    assert_eq!(
+        serde_json::from_str::<ServerControl>(&sd_json).unwrap(),
+        shutting_down
+    );
+
+    // Omitted reason defaults to empty string
+    let sd_default: ServerControl =
+        serde_json::from_str(r#"{"type":"server_shutting_down"}"#).unwrap();
+    assert_eq!(
+        sd_default,
+        ServerControl::ServerShuttingDown {
+            reason: String::new(),
         }
     );
 }

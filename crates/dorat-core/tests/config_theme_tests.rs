@@ -657,3 +657,81 @@ fn test_chrome_palette_wcag_exhaustive_grays_and_color_parser() {
     assert_eq!(resolved.name, "Dracula");
     assert_eq!(resolved.background, Rgb::new(0x28, 0x2a, 0x36));
 }
+
+#[test]
+fn test_config_language_and_remote_local_echo_toml_roundtrip() {
+    use dorat_core::config::{parse_config_lenient, update_config_in_place_batch};
+    use dorat_core::i18n::{Language, LanguagePreference};
+
+    let tmp = TempDir::new("lang-echo");
+    let cfg_path = tmp.path().join("config.toml");
+
+    // Defaults: language = Auto, remote.local_echo = true
+    let def = Config::default();
+    assert_eq!(def.language, LanguagePreference::Auto);
+    assert!(def.remote.local_echo);
+    assert!(Language::ALL.contains(&def.resolved_language()));
+
+    // Materialize defaults and verify flat string `language = "auto"` and `local_echo = true`
+    update_config_in_place_batch(&cfg_path, &def, &[]).expect("materialize");
+    let raw = fs::read_to_string(&cfg_path).expect("read config.toml");
+    assert!(
+        raw.contains("language = \"auto\""),
+        "expected flat language = \"auto\" in:\n{raw}"
+    );
+    assert!(
+        raw.contains("local_echo = true"),
+        "expected local_echo = true in:\n{raw}"
+    );
+    assert!(
+        !raw.contains("Fixed"),
+        "language must NEVER serialize as nested {{ Fixed = ... }}:\n{raw}"
+    );
+
+    // Patch all 9 languages + Auto and local_echo = false
+    for lang in Language::ALL {
+        update_config_in_place(
+            &cfg_path,
+            ConfigPatch::Language(LanguagePreference::Fixed(lang)),
+        )
+        .expect("patch language");
+        let text = fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            text.contains(&format!("language = \"{}\"", lang.code())),
+            "missing flat language code {} in:\n{text}",
+            lang.code()
+        );
+        let (loaded, warns) = load_config_lenient(&cfg_path);
+        assert!(warns.is_empty(), "unexpected warns: {warns:?}");
+        assert_eq!(loaded.language, LanguagePreference::Fixed(lang));
+        assert_eq!(loaded.resolved_language(), lang);
+    }
+
+    update_config_in_place(&cfg_path, ConfigPatch::RemoteLocalEcho(false))
+        .expect("patch local_echo");
+    let (loaded, warns) = load_config_lenient(&cfg_path);
+    assert!(warns.is_empty(), "unexpected warns: {warns:?}");
+    assert!(!loaded.remote.local_echo);
+
+    // Direct serde TOML serialization uses flat strings; unknown falls back to Auto
+    let serialized = toml::to_string(&loaded).expect("serde toml serialize");
+    assert!(serialized.contains("language = \"ru\""));
+    assert!(!serialized.contains("Fixed"));
+    let deserialized: Config = toml::from_str(&serialized).expect("serde toml deserialize");
+    assert_eq!(deserialized.language, LanguagePreference::Fixed(Language::Ru));
+    assert!(!deserialized.remote.local_echo);
+
+    let unknown_serde: Config =
+        toml::from_str("language = \"tlh-Klingon\"\n").expect("unknown language falls back");
+    assert_eq!(unknown_serde.language, LanguagePreference::Auto);
+    assert!(unknown_serde.remote.local_echo);
+
+    // Lenient parser warns on invalid language or local_echo and falls back to defaults
+    let (lenient_cfg, lenient_warns) = parse_config_lenient(
+        "language = \"pt-BR\"\n[remote]\nlocal_echo = \"nope\"\n",
+    );
+    assert_eq!(lenient_cfg.language, LanguagePreference::Auto);
+    assert!(lenient_cfg.remote.local_echo);
+    assert!(lenient_warns.iter().any(|w| w.key == "language"));
+    assert!(lenient_warns.iter().any(|w| w.key == "remote.local_echo"));
+}

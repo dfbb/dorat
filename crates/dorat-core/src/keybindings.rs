@@ -164,6 +164,37 @@ impl KeyActionId {
         }
     }
 
+    /// Localization key for this shortcut action's human-readable label.
+    pub const fn str_key(self) -> crate::i18n::StrKey {
+        use crate::i18n::StrKey;
+        match self {
+            Self::QuitGui => StrKey::KeyActionQuitGui,
+            Self::QuitStopServer => StrKey::KeyActionQuitStopServer,
+            Self::NewWindow => StrKey::KeyActionNewWindow,
+            Self::MinimizeWindow => StrKey::KeyActionMinimizeWindow,
+            Self::NewTab => StrKey::KeyActionNewTab,
+            Self::CloseTab => StrKey::KeyActionCloseTab,
+            Self::OpenSettings => StrKey::KeyActionOpenSettings,
+            Self::ToggleWorkspace => StrKey::KeyActionToggleWorkspace,
+            Self::Copy => StrKey::KeyActionCopy,
+            Self::Paste => StrKey::KeyActionPaste,
+            Self::FontSizeIncrease => StrKey::KeyActionFontSizeIncrease,
+            Self::FontSizeDecrease => StrKey::KeyActionFontSizeDecrease,
+            Self::FontSizeReset => StrKey::KeyActionFontSizeReset,
+            Self::ScrollPageUp => StrKey::KeyActionScrollPageUp,
+            Self::ScrollPageDown => StrKey::KeyActionScrollPageDown,
+            Self::SelectTab1 => StrKey::KeyActionSelectTab1,
+            Self::SelectTab2 => StrKey::KeyActionSelectTab2,
+            Self::SelectTab3 => StrKey::KeyActionSelectTab3,
+            Self::SelectTab4 => StrKey::KeyActionSelectTab4,
+            Self::SelectTab5 => StrKey::KeyActionSelectTab5,
+            Self::SelectTab6 => StrKey::KeyActionSelectTab6,
+            Self::SelectTab7 => StrKey::KeyActionSelectTab7,
+            Self::SelectTab8 => StrKey::KeyActionSelectTab8,
+            Self::SelectTab9 => StrKey::KeyActionSelectTab9,
+        }
+    }
+
     /// Returns 0-based tab index (`0..=8`) if this is `SelectTab1..=SelectTab9`.
     pub const fn tab_index(self) -> Option<usize> {
         match self {

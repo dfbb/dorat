@@ -127,6 +127,7 @@ fn remote_cfg(password: &str) -> RemoteConfig {
         enabled: true,
         password: password.to_string(),
         port: 0,
+        ..RemoteConfig::default()
     }
 }
 
@@ -395,6 +396,8 @@ async fn test_http_dual_path_rate_limit_and_origin_enforcement() {
         vt_build_id: Some("web-xterm".to_string()),
         supports_snapshot: false,
         dark: Some(true),
+        supports_compression: false,
+        initial_attach_size: None,
     })
     .unwrap();
     ws_stream
@@ -694,6 +697,8 @@ async fn test_ws_lazy_snapshot_history_and_config_password_rotation_kick() {
         vt_build_id: Some(dorat_vt::vt_build_id().to_string()),
         supports_snapshot: true,
         dark: Some(true),
+        supports_compression: false,
+        initial_attach_size: None,
     })
     .unwrap();
     ws_stream
@@ -862,6 +867,8 @@ async fn test_remote_desktop_password_ws_connect_and_kick() {
         vt_build_id: Some(dorat_vt::vt_build_id().to_string()),
         supports_snapshot: true,
         dark: Some(true),
+        supports_compression: false,
+        initial_attach_size: None,
     })
     .unwrap();
     ws_stream
@@ -1228,6 +1235,8 @@ async fn test_http_listener_rebind_sends_close_code_away_and_logout_sends_policy
         vt_build_id: Some("web-xterm".to_string()),
         supports_snapshot: false,
         dark: Some(true),
+        supports_compression: false,
+        initial_attach_size: None,
     })
     .unwrap();
     ws1.send(Message::Binary(try_encode_frame(&hello).unwrap()))

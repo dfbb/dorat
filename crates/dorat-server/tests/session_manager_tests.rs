@@ -125,6 +125,8 @@ async fn test_mobile_reconnect_does_not_hijack_focused_desktop() {
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -184,6 +186,8 @@ async fn test_mobile_reconnect_does_not_hijack_focused_desktop() {
             vt_build_id: Some("web-xterm".to_string()),
             supports_snapshot: false,
             dark: None,
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -331,6 +335,8 @@ async fn test_live_seq_preempts_lazy_snapshot_history_and_evicts_slow_client() {
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -371,6 +377,8 @@ async fn test_live_seq_preempts_lazy_snapshot_history_and_evicts_slow_client() {
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -529,6 +537,8 @@ async fn test_live_seq_preempts_lazy_snapshot_history_and_evicts_slow_client() {
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -623,6 +633,8 @@ async fn test_live_seq_preempts_lazy_snapshot_history_and_evicts_slow_client() {
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: None,
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -646,6 +658,8 @@ async fn test_live_seq_preempts_lazy_snapshot_history_and_evicts_slow_client() {
             vt_build_id: Some("vt-older-skew-id".to_string()),
             supports_snapshot: true,
             dark: None,
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -694,6 +708,8 @@ async fn test_focus_or_aggregation_gated_by_mode_1004() {
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -732,6 +748,8 @@ async fn test_focus_or_aggregation_gated_by_mode_1004() {
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: None,
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -948,6 +966,8 @@ async fn test_remote_client_cannot_shutdown_or_spoof_desktop_focus() {
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -982,6 +1002,8 @@ async fn test_remote_client_cannot_shutdown_or_spoof_desktop_focus() {
             vt_build_id: Some("web-xterm".to_string()),
             supports_snapshot: false,
             dark: None,
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -1044,6 +1066,8 @@ async fn test_remote_client_cannot_shutdown_or_spoof_desktop_focus() {
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: None,
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -1134,6 +1158,8 @@ async fn test_named_workspace_restart_recovery_and_tab_restart_keeps_buffer() {
                 vt_build_id: Some(vt_build_id().to_string()),
                 supports_snapshot: true,
                 dark: Some(true),
+                supports_compression: false,
+                initial_attach_size: None,
             },
         )
         .await
@@ -1251,6 +1277,8 @@ async fn test_named_workspace_restart_recovery_and_tab_restart_keeps_buffer() {
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -1485,6 +1513,8 @@ async fn test_local_ipc_security_admin_cmds_and_config_hot_reload() {
             vt_build_id: Some("web-xterm".to_string()),
             supports_snapshot: false,
             dark: None,
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -1556,6 +1586,8 @@ async fn test_continuation_overflow_retry_write_pty_and_clean_exit_zero() {
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -1731,6 +1763,8 @@ async fn test_admin_cmd_immune_to_concurrent_broadcasts_and_requires_hello_for_s
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -1813,6 +1847,8 @@ async fn test_admin_cmd_immune_to_concurrent_broadcasts_and_requires_hello_for_s
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -1958,6 +1994,8 @@ async fn test_external_theme_file_hot_reload_updates_terminal_colors() {
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -2322,6 +2360,8 @@ async fn test_client_outbound_fairly_interleaves_history_under_continuous_output
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -2483,6 +2523,8 @@ async fn test_welcome_server_instance_id_unique_per_manager() {
                 vt_build_id: Some(vt_build_id().to_string()),
                 supports_snapshot: true,
                 dark: Some(true),
+                supports_compression: false,
+                initial_attach_size: None,
             },
         )
         .await
@@ -2531,6 +2573,8 @@ async fn test_attach_tab_ordering_and_local_ipc_disconnect_eof() {
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -2625,6 +2669,8 @@ async fn test_attach_tab_ordering_and_local_ipc_disconnect_eof() {
         vt_build_id: Some(vt_build_id().to_string()),
         supports_snapshot: true,
         dark: Some(true),
+        supports_compression: false,
+        initial_attach_size: None,
     })
     .unwrap();
     write_ipc_frame(&mut cli_writer, &hello).await.unwrap();
@@ -2688,6 +2734,8 @@ async fn test_cold_start_restart_restores_all_workspaces_screen_history_alt_curs
                 vt_build_id: Some(vt_build_id().to_string()),
                 supports_snapshot: true,
                 dark: Some(true),
+                supports_compression: false,
+                initial_attach_size: None,
             },
         )
         .await
@@ -2899,6 +2947,8 @@ async fn test_cold_start_restart_restores_all_workspaces_screen_history_alt_curs
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -3030,6 +3080,8 @@ async fn test_double_crash_seq_continuity_and_write_pty_responsiveness_after_wak
                 vt_build_id: Some(vt_build_id().to_string()),
                 supports_snapshot: true,
                 dark: Some(true),
+                supports_compression: false,
+                initial_attach_size: None,
             },
         )
         .await
@@ -3122,6 +3174,8 @@ async fn test_dormant_background_tab_stays_unspawned_until_attach_and_resizes_be
                 vt_build_id: Some(vt_build_id().to_string()),
                 supports_snapshot: true,
                 dark: Some(true),
+                supports_compression: false,
+                initial_attach_size: None,
             },
         )
         .await
@@ -3182,6 +3236,8 @@ async fn test_dormant_background_tab_stays_unspawned_until_attach_and_resizes_be
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -3489,6 +3545,8 @@ async fn test_delete_workspace_guard_and_last_empty_workspace_replacement() {
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -3589,6 +3647,8 @@ async fn test_clear_history_cache_close_tab_dir_cleanup_welcome_fields_and_legac
                 vt_build_id: Some(vt_build_id().to_string()),
                 supports_snapshot: true,
                 dark: Some(true),
+                supports_compression: false,
+                initial_attach_size: None,
             },
         )
         .await
@@ -3682,6 +3742,8 @@ async fn test_clear_history_cache_close_tab_dir_cleanup_welcome_fields_and_legac
                 vt_build_id: Some("web".to_string()),
                 supports_snapshot: false,
                 dark: None,
+                supports_compression: false,
+                initial_attach_size: None,
             },
         )
         .await
@@ -3920,6 +3982,8 @@ async fn test_checkpoint_rebaseline_after_history_reenable_and_clear_history_cac
                     vt_build_id: Some(vt_build_id().to_string()),
                     supports_snapshot: true,
                     dark: Some(true),
+                    supports_compression: false,
+                    initial_attach_size: None,
                 },
             )
             .await
@@ -3999,6 +4063,8 @@ async fn test_create_workspace_with_empty_icon_assigns_random_unused_preset() {
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -4072,6 +4138,8 @@ async fn test_osc_empty_title_after_coding_agent_exit_never_leaves_blank_tab_tit
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -4135,6 +4203,8 @@ async fn test_osc7501_live_tab_emits_tab_status_and_state_snapshot() {
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await
@@ -4235,6 +4305,8 @@ async fn test_abnormal_tab_exit_sets_error_status_and_restart_clears_it() {
             vt_build_id: Some(vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
         },
     )
     .await

@@ -1,6 +1,10 @@
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 
 use bytes::{BufMut, Bytes, BytesMut};
+use flate2::Compression;
+use flate2::bufread::DeflateDecoder;
+use flate2::write::DeflateEncoder;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -10,6 +14,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 pub const DEFAULT_REMOTE_PORT: u16 = 31577;
 pub const MAX_TUNNEL_LOG_ENTRIES: usize = 40;
+pub const WIRE_COMPRESS_THRESHOLD_BYTES: usize = 256;
+pub const MAX_WIRE_BATCH_FRAMES: usize = 128;
 
 pub const TAG_CONTROL_JSON: u8 = 0x01;
 pub const TAG_PTY_INPUT: u8 = 0x02;
@@ -17,6 +23,8 @@ pub const TAG_PTY_OUTPUT: u8 = 0x03;
 pub const TAG_PTY_RESIZE_EVENT: u8 = 0x04;
 pub const TAG_SNAPSHOT_CHUNK: u8 = 0x05;
 pub const TAG_FORMATTER_SYNC: u8 = 0x06;
+pub const TAG_COMPRESSED_DEFLATE: u8 = 0x80;
+pub const TAG_FRAME_BATCH: u8 = 0x81;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
@@ -40,6 +48,16 @@ pub enum ProtocolError {
     Json(#[from] serde_json::Error),
     #[error("unexpected EOF while reading IPC frame")]
     UnexpectedEof,
+    #[error("invalid wire batch frame count: {0} (expected 1..={MAX_WIRE_BATCH_FRAMES})")]
+    InvalidBatchCount(usize),
+    #[error("nested wire envelope tag 0x{0:02x} is not permitted")]
+    NestedEnvelope(u8),
+    #[error("invalid compressed frame uncompressed length: {0}")]
+    InvalidCompressedLength(usize),
+    #[error("decompressed length mismatch: expected {expected} bytes, got {actual}")]
+    DecompressedLengthMismatch { expected: usize, actual: usize },
+    #[error("wire packet compression/decompression failed: {0}")]
+    DecompressionFailed(String),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -477,6 +495,179 @@ pub fn decode_frame(input: &[u8]) -> Result<WireFrame, ProtocolError> {
     }
 }
 
+/// Encodes one or more `WireFrame`s into a single WebSocket binary packet:
+/// - Single frame: raw encoded frame (`0x01..=0x06`)
+/// - Multiple frames (`2..=MAX_WIRE_BATCH_FRAMES`): `TAG_FRAME_BATCH` (`0x81`) envelope
+///   `[0x81][u16_le count]([u32_le frame_len][encoded_inner_frame]) * count`
+/// - When `allow_compression` is true and raw payload is `>= WIRE_COMPRESS_THRESHOLD_BYTES`
+///   bytes, wraps in `TAG_COMPRESSED_DEFLATE` (`0x80`) `[0x80][u32_le uncompressed_len][raw deflate]`
+///   only if `compressed.len() + 5 + 16 < raw.len()`.
+pub fn encode_wire_packet(
+    frames: &[WireFrame],
+    allow_compression: bool,
+) -> Result<Bytes, ProtocolError> {
+    if frames.is_empty() {
+        return Err(ProtocolError::EmptyFrame);
+    }
+    if frames.len() > MAX_WIRE_BATCH_FRAMES {
+        return Err(ProtocolError::InvalidBatchCount(frames.len()));
+    }
+
+    let raw: Bytes = if frames.len() == 1 {
+        try_encode_frame(&frames[0])?
+    } else {
+        let mut encoded_frames = Vec::with_capacity(frames.len());
+        let mut total_len: usize = 1 + 2;
+        for frame in frames {
+            let encoded = try_encode_frame(frame)?;
+            total_len = total_len
+                .checked_add(4)
+                .and_then(|n| n.checked_add(encoded.len()))
+                .ok_or(ProtocolError::FrameTooLarge {
+                    len: MAX_FRAME_LEN + 1,
+                })?;
+            if total_len > MAX_FRAME_LEN {
+                return Err(ProtocolError::FrameTooLarge { len: total_len });
+            }
+            encoded_frames.push(encoded);
+        }
+
+        let mut buf = BytesMut::with_capacity(total_len);
+        buf.put_u8(TAG_FRAME_BATCH);
+        buf.put_u16_le(encoded_frames.len() as u16);
+        for encoded in encoded_frames {
+            buf.put_u32_le(encoded.len() as u32);
+            buf.put_slice(&encoded);
+        }
+        buf.freeze()
+    };
+
+    if allow_compression && raw.len() >= WIRE_COMPRESS_THRESHOLD_BYTES {
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+        encoder
+            .write_all(&raw)
+            .map_err(|e| ProtocolError::DecompressionFailed(e.to_string()))?;
+        let compressed = encoder
+            .finish()
+            .map_err(|e| ProtocolError::DecompressionFailed(e.to_string()))?;
+        if compressed.len().saturating_add(5 + 16) < raw.len() {
+            let mut out = BytesMut::with_capacity(5 + compressed.len());
+            out.put_u8(TAG_COMPRESSED_DEFLATE);
+            out.put_u32_le(raw.len() as u32);
+            out.put_slice(&compressed);
+            return Ok(out.freeze());
+        }
+    }
+
+    Ok(raw)
+}
+
+fn decode_batch_payload(input: &[u8]) -> Result<Vec<WireFrame>, ProtocolError> {
+    if input.is_empty() {
+        return Err(ProtocolError::EmptyFrame);
+    }
+    if input.len() > MAX_FRAME_LEN {
+        return Err(ProtocolError::FrameTooLarge { len: input.len() });
+    }
+    let mut cur = Cursor::new(input);
+    let tag = cur.read_u8()?;
+    debug_assert_eq!(tag, TAG_FRAME_BATCH);
+    let count = cur.read_u16_le()? as usize;
+    if count == 0 || count > MAX_WIRE_BATCH_FRAMES {
+        return Err(ProtocolError::InvalidBatchCount(count));
+    }
+
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let frame_len = cur.read_u32_le()? as usize;
+        if frame_len == 0 {
+            return Err(ProtocolError::EmptyFrame);
+        }
+        if frame_len > MAX_FRAME_LEN {
+            return Err(ProtocolError::FrameTooLarge { len: frame_len });
+        }
+        let inner = cur.take(frame_len)?;
+        if matches!(inner[0], TAG_COMPRESSED_DEFLATE | TAG_FRAME_BATCH) {
+            return Err(ProtocolError::NestedEnvelope(inner[0]));
+        }
+        out.push(decode_frame(inner)?);
+    }
+
+    let trailing = cur.rest();
+    if !trailing.is_empty() {
+        return Err(ProtocolError::TrailingBytes(trailing.len()));
+    }
+    Ok(out)
+}
+
+/// Decodes a wire packet that may be a single raw `WireFrame`, a `TAG_FRAME_BATCH` (`0x81`),
+/// or a `TAG_COMPRESSED_DEFLATE` (`0x80`) wrapping either a single frame or a batch.
+///
+/// Strictly enforces zip-bomb bounds (`1..=MAX_FRAME_LEN`, exact inflated byte count via
+/// `.take(uncompressed_len + 1)`), rejects nested `0x80`/`0x81`, rejects invalid batch counts,
+/// and rejects trailing garbage bytes.
+pub fn decode_wire_packet(bytes: &[u8]) -> Result<Vec<WireFrame>, ProtocolError> {
+    if bytes.is_empty() {
+        return Err(ProtocolError::EmptyFrame);
+    }
+    if bytes.len() > MAX_FRAME_LEN {
+        return Err(ProtocolError::FrameTooLarge { len: bytes.len() });
+    }
+
+    match bytes[0] {
+        TAG_COMPRESSED_DEFLATE => {
+            let mut cur = Cursor::new(bytes);
+            let _tag = cur.read_u8()?;
+            let uncompressed_len = cur.read_u32_le()? as usize;
+            if uncompressed_len == 0 {
+                return Err(ProtocolError::InvalidCompressedLength(0));
+            }
+            if uncompressed_len > MAX_FRAME_LEN {
+                return Err(ProtocolError::FrameTooLarge {
+                    len: uncompressed_len,
+                });
+            }
+            let compressed = cur.rest();
+            if compressed.is_empty() {
+                return Err(ProtocolError::Truncated {
+                    expected: 1,
+                    remaining: 0,
+                });
+            }
+
+            let mut decoder = DeflateDecoder::new(compressed);
+            let mut inflated = Vec::with_capacity(uncompressed_len.min(64 * 1024));
+            {
+                let mut limited = (&mut decoder).take((uncompressed_len as u64) + 1);
+                limited
+                    .read_to_end(&mut inflated)
+                    .map_err(|e| ProtocolError::DecompressionFailed(e.to_string()))?;
+            }
+            if inflated.len() != uncompressed_len {
+                return Err(ProtocolError::DecompressedLengthMismatch {
+                    expected: uncompressed_len,
+                    actual: inflated.len(),
+                });
+            }
+            let consumed = decoder.total_in() as usize;
+            if consumed < compressed.len() {
+                return Err(ProtocolError::TrailingBytes(compressed.len() - consumed));
+            }
+
+            if inflated[0] == TAG_COMPRESSED_DEFLATE {
+                return Err(ProtocolError::NestedEnvelope(TAG_COMPRESSED_DEFLATE));
+            }
+            if inflated[0] == TAG_FRAME_BATCH {
+                decode_batch_payload(&inflated)
+            } else {
+                Ok(vec![decode_frame(&inflated)?])
+            }
+        }
+        TAG_FRAME_BATCH => decode_batch_payload(bytes),
+        _ => Ok(vec![decode_frame(bytes)?]),
+    }
+}
+
 /// Writes an already-encoded `WireFrame` payload with a `u32 LE` length prefix onto an async IPC stream.
 pub async fn write_ipc_bytes<W>(writer: &mut W, payload: &[u8]) -> Result<(), ProtocolError>
 where
@@ -581,6 +772,10 @@ pub enum ClientControl {
         supports_snapshot: bool,
         #[serde(default)]
         dark: Option<bool>,
+        #[serde(default)]
+        supports_compression: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_attach_size: Option<TabGridSize>,
     },
     ListState,
     CreateWorkspace {
@@ -712,6 +907,8 @@ pub enum ServerControl {
         client_id: u64,
         #[serde(default)]
         search_url_template: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_attached_tab_id: Option<TabId>,
     },
     StateSnapshot {
         workspaces: Vec<Workspace>,
@@ -793,5 +990,11 @@ pub enum ServerControl {
     Pong {
         #[serde(default)]
         nonce: u64,
+    },
+    /// Broadcast to connected remote clients immediately before the host daemon stops
+    /// or disables Remote Access.
+    ServerShuttingDown {
+        #[serde(default)]
+        reason: String,
     },
 }
