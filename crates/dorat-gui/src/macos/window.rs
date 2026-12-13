@@ -366,7 +366,7 @@ fn rebuild_native_menus(
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_bound_menu_item(
         &app_menu,
-        "Quit dorat (Keep Background Sessions)",
+        "Quit dorat…",
         sel!(quitGuiOnly:),
         KeyActionId::QuitGui,
         keybindings,
@@ -767,6 +767,21 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
 
     let (local_config, _warnings) = load_config_lenient(&config_path);
 
+    // Start connecting to the server and syncing StateSnapshot in parallel with Metal
+    // shader compilation & font/icon atlas construction so Frame 1 already has all tabs loaded.
+    let wake_pending = Arc::new(AtomicBool::new(false));
+    let waker = make_window_waker(window_id, Arc::clone(&wake_pending));
+    let runtime = Arc::new(
+        ClientRuntime::spawn(
+            endpoint,
+            client_kind,
+            config_path,
+            local_config.clone(),
+            waker,
+        )
+        .map_err(|e| GuiError::Client(e.to_string()))?,
+    );
+
     let frame = NSRect::new(
         NSPoint::new(0.0, 0.0),
         NSSize::new(DEFAULT_WINDOW_W, DEFAULT_WINDOW_H),
@@ -877,20 +892,6 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
     let delegate = DoratWindowDelegate::new(mtm, window_id);
     window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     window.makeFirstResponder(Some(&view));
-
-    let wake_pending = Arc::new(AtomicBool::new(false));
-    let waker = make_window_waker(window_id, Arc::clone(&wake_pending));
-
-    let runtime = Arc::new(
-        ClientRuntime::spawn(
-            endpoint,
-            client_kind,
-            config_path,
-            local_config.clone(),
-            waker,
-        )
-        .map_err(|e| GuiError::Client(e.to_string()))?,
-    );
 
     let is_dark = detect_dark_appearance(&view);
     runtime.set_appearance(is_dark);
@@ -1026,15 +1027,11 @@ fn schedule_sync_hold_wake(entry: &mut WindowEntry, deadline: Instant) {
     }
 }
 
-/// Schedules a coalesced one-shot main-queue wakeup for animated tab status icons.
-/// Zero timers run when the window is hidden/occluded or no visible tab is animating.
-/// If a background tab upgrades from slow-tier (`250ms`) to fast-tier (`125ms`), the
-/// earlier deadline immediately supersedes the slower pending wake.
+/// Schedules a coalesced one-shot main-queue wakeup for animated tab status icons or active
+/// modal countdowns (`ConfirmQuit`). Zero timers run when idle; when a window is hidden/occluded,
+/// tab animations pause while modal countdown timers still advance cleanly.
 fn schedule_status_anim_wake(entry: &mut WindowEntry, now: Instant, delay_ms: u64) {
-    if !entry.is_visible {
-        return;
-    }
-    let clamped_ms = delay_ms.clamp(1, 250);
+    let clamped_ms = delay_ms.clamp(1, 1000);
     let target_deadline = now + Duration::from_millis(clamped_ms);
     if let Some(existing) = entry.status_anim_deadline
         && existing <= target_deadline
@@ -1057,7 +1054,11 @@ fn schedule_status_anim_wake(entry: &mut WindowEntry, now: Instant, delay_ms: u6
                     return false;
                 }
                 e.status_anim_deadline = None;
-                e.is_visible && e.runtime.next_animation_delay_ms().is_some()
+                if e.is_visible {
+                    e.runtime.next_animation_delay_ms().is_some()
+                } else {
+                    e.runtime.next_modal_timer_delay_ms().is_some()
+                }
             })
             .unwrap_or(false);
             if should_wake && !wake_pending.swap(true, Ordering::SeqCst) {
@@ -1071,9 +1072,12 @@ fn schedule_status_anim_wake(entry: &mut WindowEntry, now: Instant, delay_ms: u6
 }
 
 fn reconcile_status_anim_wake(entry: &mut WindowEntry, now: Instant) {
-    if entry.is_visible
-        && let Some(delay_ms) = entry.runtime.next_animation_delay_ms_at(now)
-    {
+    let delay_ms = if entry.is_visible {
+        entry.runtime.next_animation_delay_ms_at(now)
+    } else {
+        entry.runtime.next_modal_timer_delay_ms_at(now)
+    };
+    if let Some(delay_ms) = delay_ms {
         schedule_status_anim_wake(entry, now, delay_ms);
     }
 }
@@ -1401,7 +1405,7 @@ fn process_window_wake(window_id: u64) {
         save_window_geometry_now(window_id);
         let win = with_app_state(|s| s.windows.get(&window_id).map(|e| e.window.clone())).flatten();
         if let Some(w) = win {
-            w.close();
+            w.performClose(None);
         }
         return;
     }
@@ -1631,6 +1635,11 @@ fn render_window(window_id: u64, force: bool) {
             entry.needs_surface_repaint = true;
         }
         if !entry.is_visible {
+            let now = Instant::now();
+            if entry.runtime.next_modal_timer_delay_ms_at(now).is_some() {
+                entry.runtime.tick_modal_timers_at(now);
+                reconcile_status_anim_wake(entry, now);
+            }
             return None;
         }
 
@@ -1876,6 +1885,20 @@ define_class!(
                 });
                 let app = NSApplication::sharedApplication(mtm);
                 app.stop(None);
+                // `-[NSApplication stop:]` only takes effect after the next event is dequeued.
+                if let Some(wake_event) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+                    NSEventType::ApplicationDefined,
+                    NSPoint::new(0.0, 0.0),
+                    NSEventModifierFlags::empty(),
+                    0.0,
+                    0,
+                    None,
+                    0,
+                    0,
+                    0,
+                ) {
+                    app.postEvent_atStart(&wake_event, true);
+                }
                 return;
             }
             // Defer activation onto the running main queue (matches Ghostty AppDelegate)
@@ -1915,6 +1938,9 @@ define_class!(
             .flatten();
 
             if let Some((window, rt)) = prompt_target {
+                if window.isMiniaturized() {
+                    window.deminiaturize(None);
+                }
                 window.makeKeyAndOrderFront(None);
                 if let Some(mtm) = MainThreadMarker::new() {
                     let app = NSApplication::sharedApplication(mtm);
@@ -2559,13 +2585,25 @@ define_class!(
                 return false;
             }
 
+            let has_marked = with_app_state(|s| {
+                s.windows
+                    .get(&wid)
+                    .is_some_and(|e| !e.preedit.is_empty())
+            })
+            .unwrap_or(false);
+
             // 2. Focused text field (Settings / masked password / InlineTabRename / Search)
             //    intercepts Cmd+V/C/X/A/Arrows before NSMenu and prevents PTY/menu leakage.
+            //    When CJK IME has active marked text, let non-Cmd Ctrl/Alt chords flow to
+            //    `keyDown:` -> `interpretKeyEvents:` instead of prematurely wiping preedit.
             if rt.is_capturing_text_input() {
-                discard_ime_marked_text(wid, self);
+                if has_marked && !key_mods.super_key {
+                    return false;
+                }
                 let is_paste = (key_mods == KeyMods::SUPER && key_code == KeyCode::Char('v'))
                     || rt.match_keybinding(key_mods, key_code) == Some(KeyActionId::Paste);
                 if is_paste {
+                    discard_ime_marked_text(wid, self);
                     if let Some(text) = read_clipboard() {
                         let _ = rt.handle_paste_text(&text);
                     }
@@ -2574,18 +2612,29 @@ define_class!(
                 let is_copy = (key_mods == KeyMods::SUPER && key_code == KeyCode::Char('c'))
                     || rt.match_keybinding(key_mods, key_code) == Some(KeyActionId::Copy);
                 if is_copy {
+                    discard_ime_marked_text(wid, self);
                     if let Some(text) = rt.handle_copy_request() {
                         write_clipboard(&text);
                     }
                     return true;
                 }
-                return rt.handle_key_event(key_mods, key_code, true);
+                let handled = rt.handle_key_event(key_mods, key_code, true);
+                if handled {
+                    discard_ime_marked_text(wid, self);
+                }
+                return handled;
             }
 
             // 3. Any open foreground modal or context menu captures chords before NSMenu.
             if rt.has_open_modal() {
-                discard_ime_marked_text(wid, self);
-                return rt.handle_key_event(key_mods, key_code, true);
+                if has_marked && !key_mods.super_key {
+                    return false;
+                }
+                let handled = rt.handle_key_event(key_mods, key_code, true);
+                if handled {
+                    discard_ime_marked_text(wid, self);
+                }
+                return handled;
             }
 
             // 4. Normal terminal mode: dispatch configured 24 keybindings uniformly through

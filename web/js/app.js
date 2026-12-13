@@ -182,10 +182,10 @@ export function formatWorkspaceLabel(ws, index = 0) {
     return `Workspace ${index + 1}`;
 }
 
-const LEADING_STATUS_GLYPH_RE =
-    /^(?:[\u2800-\u28FF\u25D0-\u25D3✳✻✦✧✴✸✺✽✶✢✣✤✥●○◉◎◌◍✓✔✗✘⚠⏳⌛⚡][\uFE0E\uFE0F]?)\s+/u;
-const LEADING_EMOJI_PREFIX_RE =
-    /^(?:[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}][\uFE0E\uFE0F]?)\s+/u;
+const LEADING_SPINNER_GLYPH_RE =
+    /^(?:[\u2800-\u28FF\u25D0-\u25D3✳✻✦✧✴✸✺✽✶✢✣✤✥][\uFE0E\uFE0F]?)\s+/u;
+const LEADING_STATUS_OR_EMOJI_PREFIX_RE =
+    /^(?:[●○◉◎◌◍✓✔✗✘⚠⏳⌛⚡\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}][\uFE0E\uFE0F]?)\s+/u;
 
 export function sanitizeTabDisplayTitle(raw, stripLeadingEmoji = false) {
     let cur = typeof raw === "string" ? raw.trim() : "";
@@ -193,9 +193,9 @@ export function sanitizeTabDisplayTitle(raw, stripLeadingEmoji = false) {
         return "";
     }
     for (let i = 0; i < 4; i += 1) {
-        let next = cur.replace(LEADING_STATUS_GLYPH_RE, "");
+        let next = cur.replace(LEADING_SPINNER_GLYPH_RE, "");
         if (next === cur && stripLeadingEmoji) {
-            next = cur.replace(LEADING_EMOJI_PREFIX_RE, "");
+            next = cur.replace(LEADING_STATUS_OR_EMOJI_PREFIX_RE, "");
         }
         next = next.trimStart();
         if (!next || next === cur) {
@@ -1833,9 +1833,9 @@ function initApp() {
     function renderEmptyState() {
         const ws = getViewedWorkspace();
         const hasTab = Boolean(state.viewedTabId && state.tabsById.has(state.viewedTabId));
-        dom.emptyState.hidden = hasTab;
+        dom.emptyState.hidden = !state.firstSnapshotApplied || hasTab;
         dom.terminalMount.hidden = !hasTab;
-        if (hasTab) {
+        if (!state.firstSnapshotApplied || hasTab) {
             return;
         }
 

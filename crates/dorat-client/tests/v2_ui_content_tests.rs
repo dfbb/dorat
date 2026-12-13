@@ -2666,4 +2666,80 @@ fn settings_modal_stays_in_front_on_terminal_backdrop_click_and_quit_keys_work()
         actions.contains(&ClientAction::QuitGuiOnly),
         "Enter on ConfirmQuit must execute default Keep Server & Quit; got {actions:?}"
     );
+
+    // 3. Pressing QuitGui (Cmd+Q) while Settings is open switches cleanly to ConfirmQuit.
+    h.runtime.open_settings();
+    assert!(h.runtime.has_open_modal());
+    assert!(h.runtime.handle_key_event(KeyMods::SUPER, KeyCode::Char('q'), true));
+    assert!(
+        h.runtime.next_modal_timer_delay_ms().is_some(),
+        "Cmd+Q while Settings is open must transition to ConfirmQuit with active countdown timer"
+    );
+    assert!(h.runtime.handle_key_event(KeyMods::default(), KeyCode::Escape, true));
+    assert!(!h.runtime.has_open_modal());
+
+    // 4. On Windows layout, clicking window caption [×] while Settings is open still hits CaptionClose.
+    h.runtime.open_settings();
+    let win_prep = h
+        .runtime
+        .prepare_scene(
+            PlatformChrome::Windows,
+            1024.0,
+            680.0,
+            1.0,
+            8.0,
+            16.0,
+            None,
+            0,
+            None,
+            true,
+        )
+        .unwrap();
+    let cap_close = win_prep
+        .scene
+        .chrome
+        .caption_close
+        .as_ref()
+        .expect("Windows layout must have caption_close button");
+    assert_eq!(
+        win_prep
+            .scene
+            .chrome
+            .hit_test(cap_close.rect.x + cap_close.rect.w * 0.5, cap_close.rect.y + cap_close.rect.h * 0.5),
+        HitTarget::CaptionClose,
+        "Windows caption [×] button must remain clickable while Settings modal is open"
+    );
+    assert!(h.runtime.handle_key_event(KeyMods::default(), KeyCode::Escape, true));
+}
+
+#[test]
+fn test_initial_startup_suppresses_empty_new_tab_flash_before_first_snapshot() {
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    let scene_before = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+        .unwrap();
+    assert!(
+        scene_before.chrome.empty_state.is_none(),
+        "before first StateSnapshot arrives, must not flash No open tabs / New Tab splash"
+    );
+
+    // Once an empty workspace StateSnapshot actually arrives, empty_state appears normally.
+    let _ = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws-empty", Some("Empty"), &[])],
+                tabs: vec![],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws-empty".to_string()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let scene_after = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+        .unwrap();
+    assert!(
+        scene_after.chrome.empty_state.is_some(),
+        "after initial StateSnapshot confirms 0 tabs, empty_state must render"
+    );
 }

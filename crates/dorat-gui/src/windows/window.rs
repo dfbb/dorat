@@ -733,18 +733,8 @@ impl WindowState {
         extend_dwm_frame_top_1px(hwnd);
         self.apply_dwm_dark_mode();
 
-        let renderer = D3d11Renderer::new(
-            hwnd,
-            self.phys_w,
-            self.phys_h,
-            self.dpi_scale,
-            &self.config.font_family,
-            self.config.font_size,
-        )?;
-        let initial_metrics = renderer.font_metrics();
-        self.committed_cell_dip = (initial_metrics.cell_w_dip, initial_metrics.cell_h_dip);
-        self.renderer = Some(renderer);
-
+        // Start IPC connection & StateSnapshot sync in parallel with D3D11/DirectWrite init so
+        // the very first rendered frame already has workspaces and tabs loaded.
         let (endpoint, client_kind) = build_client_endpoint(&self.opts.endpoint);
         let wake_hwnd_raw = hwnd.0 as isize;
         let wake_pending = Arc::clone(&self.wake_pending);
@@ -777,6 +767,18 @@ impl WindowState {
             waker,
         )
         .map_err(|e| GuiError::Client(e.to_string()))?;
+
+        let renderer = D3d11Renderer::new(
+            hwnd,
+            self.phys_w,
+            self.phys_h,
+            self.dpi_scale,
+            &self.config.font_family,
+            self.config.font_size,
+        )?;
+        let initial_metrics = renderer.font_metrics();
+        self.committed_cell_dip = (initial_metrics.cell_w_dip, initial_metrics.cell_h_dip);
+        self.renderer = Some(renderer);
 
         let (view_px, cell_px) = self.terminal_metrics_px();
         runtime.on_window_resize(view_px, cell_px);
@@ -932,7 +934,7 @@ impl WindowState {
     }
 
     fn arm_status_anim_timer(&mut self, interval_ms: u32) {
-        let clamped = interval_ms.clamp(1, 250);
+        let clamped = interval_ms.clamp(1, 1000);
         if self.status_anim_timer_ms == Some(clamped) {
             return;
         }
@@ -951,15 +953,17 @@ impl WindowState {
     }
 
     fn sync_status_anim_timer(&mut self) {
-        if self.minimized || self.occlusion_timer_armed {
-            self.disarm_status_anim_timer();
-            return;
-        }
-        let desired_ms = self
-            .runtime
-            .as_ref()
-            .and_then(|rt| rt.next_animation_delay_ms())
-            .map(|ms| ms.clamp(1, 250) as u32);
+        let desired_ms = if self.minimized || self.occlusion_timer_armed {
+            self.runtime
+                .as_ref()
+                .and_then(|rt| rt.next_modal_timer_delay_ms())
+                .map(|ms| ms.clamp(1, 1000) as u32)
+        } else {
+            self.runtime
+                .as_ref()
+                .and_then(|rt| rt.next_animation_delay_ms())
+                .map(|ms| ms.clamp(1, 1000) as u32)
+        };
         match desired_ms {
             Some(ms) => self.arm_status_anim_timer(ms),
             None => self.disarm_status_anim_timer(),
@@ -1012,7 +1016,7 @@ impl WindowState {
             if force {
                 self.needs_surface_repaint = true;
             }
-            self.disarm_status_anim_timer();
+            self.sync_status_anim_timer();
             return false;
         }
 
@@ -1132,7 +1136,7 @@ impl WindowState {
             Ok(PresentOutcome::Occluded) => {
                 self.needs_surface_repaint = true;
                 self.arm_occlusion_timer();
-                self.disarm_status_anim_timer();
+                self.sync_status_anim_timer();
             }
             Ok(PresentOutcome::DeviceLost) | Err(_) => {
                 if let Err(err) = outcome {
@@ -1515,7 +1519,7 @@ impl WindowState {
         if wparam.0 == SIZE_MINIMIZED as usize {
             self.minimized = true;
             self.needs_surface_repaint = true;
-            self.disarm_status_anim_timer();
+            self.sync_status_anim_timer();
             return false;
         }
         let new_w = (lparam.0 & 0xFFFF) as u32;
@@ -2400,7 +2404,10 @@ fn dispatch_timer(hwnd: HWND, timer_id: usize) {
             let banner_appeared = unsafe {
                 with_state_mut(hwnd, |state| {
                     if state.minimized || state.occlusion_timer_armed {
-                        state.disarm_status_anim_timer();
+                        if let Some(rt) = &state.runtime {
+                            rt.tick_modal_timers_at(Instant::now());
+                        }
+                        state.sync_status_anim_timer();
                         return false;
                     }
                     state.render_if_needed(false)

@@ -28,13 +28,8 @@ pub fn config_dir() -> PathBuf {
     }
 }
 
-/// Returns state/runtime directory, honoring `DORAT_STATE_DIR` override.
-pub fn state_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("DORAT_STATE_DIR")
-        && !dir.trim().is_empty()
-    {
-        return PathBuf::from(dir);
-    }
+/// Returns the platform default state/runtime directory ignoring `DORAT_STATE_DIR`.
+pub fn default_state_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -57,6 +52,16 @@ pub fn state_dir() -> PathBuf {
         }
         PathBuf::from(".dorat-state")
     }
+}
+
+/// Returns state/runtime directory, honoring `DORAT_STATE_DIR` override.
+pub fn state_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("DORAT_STATE_DIR")
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    default_state_dir()
 }
 
 /// Returns persistent history & session state directory:

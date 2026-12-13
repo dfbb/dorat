@@ -13,34 +13,126 @@ use tokio::task::JoinSet;
 use crate::ServerError;
 use crate::manager::{ServerManager, ServerOpts};
 
-const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const REPLACE_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const ADMIN_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const REPLACE_GRACEFUL_TIMEOUT: Duration = Duration::from_millis(2500);
 const REPLACE_FORCE_TIMEOUT: Duration = Duration::from_millis(2500);
-const PORT_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Returns `true` when a process command line represents a `dorat server` daemon process
-/// (and NOT a GUI instance, `dorat server status`, or an unrelated command).
 #[cfg(any(unix, test))]
-pub(crate) fn is_dorat_server_cmdline(cmdline: &str) -> bool {
-    let trimmed = cmdline.trim();
-    let Some(exe_part) = trimmed.strip_suffix(" server") else {
-        return false;
-    };
-    let exe_clean = exe_part.trim().trim_matches('"').trim_matches('\'');
-    if exe_clean.is_empty() {
+fn is_dorat_exe_basename(path: &str) -> bool {
+    let clean = path.trim().trim_matches('"').trim_matches('\'');
+    if clean.is_empty() {
         return false;
     }
-    let basename = exe_clean
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(exe_clean);
+    let basename = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
     basename == "dorat" || basename.eq_ignore_ascii_case("dorat.exe")
 }
 
-async fn wait_for_remote_port_released(config_path: &Path, timeout: Duration) {
+/// Strictly verifies a parsed null-separated `(exec_path, argv)` belongs to a `dorat server`
+/// daemon process (exactly 2 args: `<.../>dorat` and `server`), preventing false positives from
+/// commands like `ssh host /path/to/dorat server` or `grep /path/to/dorat server`.
+#[cfg(any(unix, test))]
+pub(crate) fn is_dorat_server_argv(exec_path: Option<&str>, argv: &[&str]) -> bool {
+    if argv.len() != 2 || argv[1] != "server" {
+        return false;
+    }
+    if !is_dorat_exe_basename(argv[0]) {
+        return false;
+    }
+    if let Some(exec) = exec_path
+        && !exec.trim().is_empty()
+        && !is_dorat_exe_basename(exec)
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(any(unix, test))]
+fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Returns `true` iff a candidate server process's environment targets the same `state_dir`
+/// as the newly launching server (so default servers NEVER terminate isolated `DORAT_STATE_DIR`
+/// test/profile instances).
+#[cfg(any(unix, test))]
+pub(crate) fn env_matches_target_state_dir(
+    envp: &[&str],
+    target_state_dir: &Path,
+    target_is_default: bool,
+) -> bool {
+    let mut found_state_dir: Option<&str> = None;
+    for entry in envp {
+        if let Some(val) = entry.strip_prefix("DORAT_STATE_DIR=") {
+            found_state_dir = Some(val.trim());
+        }
+    }
+    match found_state_dir {
+        Some(val) if !val.is_empty() => paths_refer_to_same_dir(Path::new(val), target_state_dir),
+        _ => target_is_default,
+    }
+}
+
+/// Parses Darwin `KERN_PROCARGS2` buffer into `(exec_path, argv, envp)`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_macos_procargs2(buf: &[u8]) -> Option<(String, Vec<String>, Vec<String>)> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if !(1..=1024).contains(&argc) {
+        return None;
+    }
+    let mut pos = 4usize;
+
+    // 1. NUL-terminated exec_path
+    let exec_end = pos + buf[pos..].iter().position(|&b| b == 0)?;
+    let exec_path = String::from_utf8_lossy(&buf[pos..exec_end]).into_owned();
+    pos = exec_end + 1;
+
+    // 2. Skip NUL padding bytes between exec_path and argv[0]
+    while pos < buf.len() && buf[pos] == 0 {
+        pos += 1;
+    }
+
+    // 3. Read `argc` NUL-terminated argv strings
+    let mut argv = Vec::with_capacity(argc as usize);
+    for _ in 0..argc {
+        if pos >= buf.len() {
+            return None;
+        }
+        let end = pos + buf[pos..].iter().position(|&b| b == 0)?;
+        argv.push(String::from_utf8_lossy(&buf[pos..end]).into_owned());
+        pos = end + 1;
+    }
+
+    // 4. Read remaining NUL-terminated envp strings (`KEY=VALUE`)
+    let mut envp = Vec::new();
+    while pos < buf.len() {
+        let Some(rel_end) = buf[pos..].iter().position(|&b| b == 0) else {
+            break;
+        };
+        if rel_end == 0 {
+            break;
+        }
+        envp.push(String::from_utf8_lossy(&buf[pos..pos + rel_end]).into_owned());
+        pos += rel_end + 1;
+    }
+
+    Some((exec_path, argv, envp))
+}
+
+pub(crate) async fn wait_for_remote_port_released(config_path: &Path, timeout: Duration) {
     let (cfg, _) = dorat_core::config::load_config_lenient(config_path);
     if !cfg.remote.enabled || cfg.remote.port == 0 {
         return;
@@ -54,7 +146,7 @@ async fn wait_for_remote_port_released(config_path: &Path, timeout: Duration) {
                 return;
             }
             Err(_) if Instant::now() < deadline => {
-                tokio::time::sleep(STARTUP_POLL_INTERVAL).await;
+                tokio::time::sleep(REPLACE_POLL_INTERVAL).await;
             }
             Err(e) => {
                 tracing::warn!(
@@ -72,37 +164,52 @@ async fn wait_for_remote_port_released(config_path: &Path, timeout: Duration) {
 /// config hot-reload watcher, and optional remote HTTP/WS listener) and runs until shutdown.
 ///
 /// When `opts.replace_existing` is `true`, terminates any previously running `dorat server`
-/// and waits until its IPC endpoint and configured remote HTTP port are fully released
-/// BEFORE initializing `ServerManager` (so the new server reads the freshly persisted
-/// `state.json` and binds all ports cleanly without collisions).
+/// targeting the same `state_dir` BEFORE acquiring the lock and constructing `ServerManager`
+/// (so the new server reads the freshly persisted `state.json`). Local IPC binds only after
+/// `ServerManager::new()` succeeds and immediately enters `accept()`, while background remote
+/// HTTP/tunnel/config-watcher services initialize asynchronously without blocking local clients.
 pub async fn run_server(opts: ServerOpts) -> Result<(), ServerError> {
     #[cfg(unix)]
     {
-        if opts.replace_existing {
-            unix_impl::terminate_previous_servers(&opts).await;
-        }
-        let (listener, ipc_guard) =
-            unix_impl::acquire_unix_lock_and_bind_with_retry(&opts.state_dir, opts.replace_existing)
+        let replaced_previous = if opts.replace_existing {
+            unix_impl::terminate_previous_servers(&opts).await
+        } else {
+            false
+        };
+        let lock_guard =
+            unix_impl::acquire_unix_lock_with_retry(&opts.state_dir, opts.replace_existing)
                 .await?;
-        if opts.replace_existing && opts.enable_remote_http {
-            wait_for_remote_port_released(&opts.config_path, PORT_RELEASE_TIMEOUT).await;
-        }
         let manager = ServerManager::new(opts.clone())?;
-        unix_impl::run_unix_server_with_listener(manager, opts, listener, ipc_guard).await
+        let (listener, ipc_guard) = unix_impl::bind_unix_listener(lock_guard)?;
+        unix_impl::run_unix_server_with_listener(
+            manager,
+            opts,
+            listener,
+            ipc_guard,
+            replaced_previous,
+        )
+        .await
     }
     #[cfg(windows)]
     {
-        if opts.replace_existing {
-            windows_impl::terminate_previous_servers(&opts).await;
-        }
+        let replaced_previous = if opts.replace_existing {
+            windows_impl::terminate_previous_servers(&opts).await
+        } else {
+            false
+        };
         let (server, sd, pid_guard) =
             windows_impl::acquire_windows_pipe_with_retry(&opts.state_dir, opts.replace_existing)
                 .await?;
-        if opts.replace_existing && opts.enable_remote_http {
-            wait_for_remote_port_released(&opts.config_path, PORT_RELEASE_TIMEOUT).await;
-        }
         let manager = ServerManager::new(opts.clone())?;
-        windows_impl::run_windows_server_with_pipe(manager, opts, server, sd, pid_guard).await
+        windows_impl::run_windows_server_with_pipe(
+            manager,
+            opts,
+            server,
+            sd,
+            pid_guard,
+            replaced_previous,
+        )
+        .await
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -337,6 +444,11 @@ mod unix_impl {
 
     use super::*;
 
+    pub(super) struct UnixLockGuard {
+        sock_path: PathBuf,
+        lock_file: File,
+    }
+
     pub(super) struct UnixIpcGuard {
         sock_path: PathBuf,
         _lock_file: File,
@@ -407,7 +519,7 @@ mod unix_impl {
         Ok(())
     }
 
-    fn acquire_unix_lock_and_bind(state_dir: &Path) -> Result<(UnixListener, UnixIpcGuard), ServerError> {
+    fn acquire_unix_lock(state_dir: &Path) -> Result<UnixLockGuard, ServerError> {
         let sock_path = local_ipc_endpoint(state_dir);
         let parent = sock_path.parent().ok_or_else(|| {
             ServerError::Io(io::Error::new(
@@ -447,14 +559,22 @@ mod unix_impl {
             let _ = fs::remove_file(&sock_path);
         }
 
-        let listener = UnixListener::bind(&sock_path)?;
-        fs::set_permissions(&sock_path, Permissions::from_mode(0o600))?;
+        Ok(UnixLockGuard {
+            sock_path,
+            lock_file,
+        })
+    }
 
+    pub(super) fn bind_unix_listener(
+        lock: UnixLockGuard,
+    ) -> Result<(UnixListener, UnixIpcGuard), ServerError> {
+        let listener = UnixListener::bind(&lock.sock_path)?;
+        fs::set_permissions(&lock.sock_path, Permissions::from_mode(0o600))?;
         Ok((
             listener,
             UnixIpcGuard {
-                sock_path,
-                _lock_file: lock_file,
+                sock_path: lock.sock_path,
+                _lock_file: lock.lock_file,
             },
         ))
     }
@@ -509,29 +629,119 @@ mod unix_impl {
         }
     }
 
-    fn is_pid_dorat_server(pid: u32) -> bool {
-        if pid == 0 || pid == std::process::id() {
-            return false;
+    #[cfg(target_os = "macos")]
+    fn inspect_pid_argv_env(pid: u32) -> Option<(Option<String>, Vec<String>, Vec<String>)> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+        let mut size: libc::size_t = 0;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                std::ptr::null_mut(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || !(4..=4 * 1024 * 1024).contains(&size) {
+            return None;
         }
-        let Ok(output) = Command::new("/bin/ps")
-            .args(["-p", &pid.to_string(), "-o", "args="])
+        let mut buf = vec![0u8; size];
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || size < 4 {
+            return None;
+        }
+        buf.truncate(size);
+        let (exec_path, argv, envp) = parse_macos_procargs2(&buf)?;
+        Some((Some(exec_path), argv, envp))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn inspect_pid_argv_env(pid: u32) -> Option<(Option<String>, Vec<String>, Vec<String>)> {
+        let raw_cmd = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let argv: Vec<String> = raw_cmd
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        if argv.is_empty() {
+            return None;
+        }
+        let exec_path = fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+        let envp = fs::read(format!("/proc/{pid}/environ"))
+            .map(|raw| {
+                raw.split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some((exec_path, argv, envp))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn inspect_pid_argv_env(pid: u32) -> Option<(Option<String>, Vec<String>, Vec<String>)> {
+        let output = Command::new("/bin/ps")
+            .args(["-ww", "-p", &pid.to_string(), "-o", "args="])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
-        else {
-            return false;
-        };
+            .ok()?;
         if !output.status.success() {
-            return false;
+            return None;
         }
-        let cmdline = String::from_utf8_lossy(&output.stdout);
-        is_dorat_server_cmdline(&cmdline)
+        let argv: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .map(|s| s.to_string())
+            .collect();
+        if argv.is_empty() {
+            None
+        } else {
+            Some((None, argv, Vec::new()))
+        }
     }
 
-    fn find_other_user_dorat_server_pids() -> Vec<u32> {
+    fn is_pid_dorat_server_for_state(
+        pid: u32,
+        target_state_dir: &Path,
+        target_is_default: bool,
+        require_env_match: bool,
+    ) -> bool {
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        let Some((exec_path, argv, envp)) = inspect_pid_argv_env(pid) else {
+            return false;
+        };
+        let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        if !is_dorat_server_argv(exec_path.as_deref(), &argv_refs) {
+            return false;
+        }
+        if !require_env_match {
+            return true;
+        }
+        let env_refs: Vec<&str> = envp.iter().map(String::as_str).collect();
+        env_matches_target_state_dir(&env_refs, target_state_dir, target_is_default)
+    }
+
+    fn find_other_user_dorat_server_pids(
+        target_state_dir: &Path,
+        target_is_default: bool,
+    ) -> Vec<u32> {
         let euid = unsafe { libc::geteuid() };
         let Ok(output) = Command::new("/bin/ps")
-            .args(["-u", &euid.to_string(), "-o", "pid=,args="])
+            .args(["-u", &euid.to_string(), "-o", "pid="])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -544,36 +754,37 @@ mod unix_impl {
         let self_pid = std::process::id();
         let mut pids = Vec::new();
         for line in String::from_utf8_lossy(&output.stdout).lines() {
-            let trimmed = line.trim_start();
-            let Some((pid_tok, rest)) = trimmed.split_once(char::is_whitespace) else {
+            let Ok(pid) = line.trim().parse::<u32>() else {
                 continue;
             };
-            let Ok(pid) = pid_tok.trim().parse::<u32>() else {
-                continue;
-            };
-            if pid != 0 && pid != self_pid && is_dorat_server_cmdline(rest) {
+            if pid != 0
+                && pid != self_pid
+                && is_pid_dorat_server_for_state(pid, target_state_dir, target_is_default, true)
+            {
                 pids.push(pid);
             }
         }
         pids
     }
 
-    pub(super) async fn terminate_previous_servers(opts: &ServerOpts) {
+    pub(super) async fn terminate_previous_servers(opts: &ServerOpts) -> bool {
+        let default_state = dorat_core::ipc_path::default_state_dir();
+        let target_is_default = paths_refer_to_same_dir(&opts.state_dir, &default_state);
         let mut target_pids: BTreeSet<u32> = BTreeSet::new();
         if let Some(pid) = read_lock_pid(&opts.state_dir)
-            && is_pid_dorat_server(pid)
+            && is_pid_dorat_server_for_state(pid, &opts.state_dir, target_is_default, false)
         {
             target_pids.insert(pid);
         }
         if opts.replace_all_user_servers {
-            for pid in find_other_user_dorat_server_pids() {
+            for pid in find_other_user_dorat_server_pids(&opts.state_dir, target_is_default) {
                 target_pids.insert(pid);
             }
         }
 
         let ipc_was_running = is_running(&opts.state_dir);
         if target_pids.is_empty() && !ipc_was_running && !is_lock_held(&opts.state_dir) {
-            return;
+            return false;
         }
 
         tracing::info!(
@@ -593,7 +804,9 @@ mod unix_impl {
 
         // 2. Send SIGTERM to any verified previous `dorat server` PID still alive.
         for &pid in &target_pids {
-            if is_pid_alive(pid) && is_pid_dorat_server(pid) {
+            if is_pid_alive(pid)
+                && is_pid_dorat_server_for_state(pid, &opts.state_dir, target_is_default, false)
+            {
                 unsafe {
                     let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
                 }
@@ -604,14 +817,16 @@ mod unix_impl {
         while Instant::now() < graceful_deadline {
             let any_alive = target_pids.iter().any(|&p| is_pid_alive(p));
             if !any_alive && !is_lock_held(&opts.state_dir) {
-                return;
+                return true;
             }
-            tokio::time::sleep(STARTUP_POLL_INTERVAL).await;
+            tokio::time::sleep(REPLACE_POLL_INTERVAL).await;
         }
 
         // 3. Force-kill any stubborn previous `dorat server` PIDs via SIGKILL.
         for &pid in &target_pids {
-            if is_pid_alive(pid) && is_pid_dorat_server(pid) {
+            if is_pid_alive(pid)
+                && is_pid_dorat_server_for_state(pid, &opts.state_dir, target_is_default, false)
+            {
                 tracing::warn!(pid, "previous dorat server did not exit on SIGTERM; sending SIGKILL");
                 unsafe {
                     let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
@@ -623,25 +838,26 @@ mod unix_impl {
         while Instant::now() < force_deadline {
             let any_alive = target_pids.iter().any(|&p| is_pid_alive(p));
             if !any_alive && !is_lock_held(&opts.state_dir) {
-                return;
+                return true;
             }
-            tokio::time::sleep(STARTUP_POLL_INTERVAL).await;
+            tokio::time::sleep(REPLACE_POLL_INTERVAL).await;
         }
+        true
     }
 
-    pub(super) async fn acquire_unix_lock_and_bind_with_retry(
+    pub(super) async fn acquire_unix_lock_with_retry(
         state_dir: &Path,
         retry_on_busy: bool,
-    ) -> Result<(UnixListener, UnixIpcGuard), ServerError> {
+    ) -> Result<UnixLockGuard, ServerError> {
         if !retry_on_busy {
-            return acquire_unix_lock_and_bind(state_dir);
+            return acquire_unix_lock(state_dir);
         }
         let deadline = Instant::now() + REPLACE_FORCE_TIMEOUT;
         loop {
-            match acquire_unix_lock_and_bind(state_dir) {
-                Ok(bound) => return Ok(bound),
+            match acquire_unix_lock(state_dir) {
+                Ok(guard) => return Ok(guard),
                 Err(ServerError::AlreadyRunning) if Instant::now() < deadline => {
-                    tokio::time::sleep(STARTUP_POLL_INTERVAL).await;
+                    tokio::time::sleep(REPLACE_POLL_INTERVAL).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -652,8 +868,9 @@ mod unix_impl {
         manager: Arc<ServerManager>,
         opts: ServerOpts,
     ) -> Result<(), ServerError> {
-        let (listener, ipc_guard) = acquire_unix_lock_and_bind(&opts.state_dir)?;
-        run_unix_server_with_listener(manager, opts, listener, ipc_guard).await
+        let lock_guard = acquire_unix_lock(&opts.state_dir)?;
+        let (listener, ipc_guard) = bind_unix_listener(lock_guard)?;
+        run_unix_server_with_listener(manager, opts, listener, ipc_guard, false).await
     }
 
     pub(super) async fn run_unix_server_with_listener(
@@ -661,8 +878,14 @@ mod unix_impl {
         opts: ServerOpts,
         listener: UnixListener,
         _ipc_guard: UnixIpcGuard,
+        replaced_previous: bool,
     ) -> Result<(), ServerError> {
-        manager.start_background_services().await;
+        let bg_mgr = Arc::clone(&manager);
+        let bg_task = tokio::spawn(async move {
+            bg_mgr
+                .start_background_services_with_port_wait(replaced_previous)
+                .await;
+        });
 
         let mut sigterm = if opts.install_signal_handlers {
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok()
@@ -721,6 +944,8 @@ mod unix_impl {
             while conn_tasks.try_join_next().is_some() {}
         }
 
+        bg_task.abort();
+        let _ = bg_task.await;
         manager.shutdown_async().await;
         drain_connection_tasks(&mut conn_tasks).await;
         drop(listener);
@@ -785,7 +1010,7 @@ mod windows_impl {
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT, FALSE,
-        GetLastError, HANDLE, HLOCAL, LocalFree,
+        GetLastError, HANDLE, HLOCAL, LocalFree, WAIT_OBJECT_0,
     };
     use windows::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -815,18 +1040,24 @@ mod windows_impl {
         }
     }
 
-    fn pid_file_path(state_dir: &Path) -> PathBuf {
-        state_dir.join("server.pid")
+    struct OwnedProcessHandle(HANDLE);
+
+    // SAFETY: Win32 process HANDLEs are kernel-object handles safe to move/wait across threads;
+    // ownership is exclusive and closed exactly once on Drop.
+    unsafe impl Send for OwnedProcessHandle {}
+
+    impl Drop for OwnedProcessHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
     }
 
-    fn read_windows_pid(state_dir: &Path) -> Option<u32> {
-        let text = fs::read_to_string(pid_file_path(state_dir)).ok()?;
-        let pid = text.trim().parse::<u32>().ok()?;
-        if pid == 0 || pid == std::process::id() {
-            None
-        } else {
-            Some(pid)
-        }
+    fn pid_file_path(state_dir: &Path) -> PathBuf {
+        state_dir.join("server.pid")
     }
 
     fn write_windows_pid(state_dir: &Path) -> WindowsPidGuard {
@@ -836,73 +1067,103 @@ mod windows_impl {
         WindowsPidGuard { pid_path }
     }
 
-    fn force_terminate_windows_dorat_pid(pid: u32) {
-        if pid == 0 || pid == std::process::id() {
-            return;
+    /// Queries the live Named Pipe server process via `GetNamedPipeServerProcessId` and opens a
+    /// verified `dorat.exe` process handle BEFORE sending shutdown, preventing PID-reuse races
+    /// and guaranteeing we never kill a `dorat.exe` GUI window process.
+    fn query_live_pipe_server_process(state_dir: &Path) -> Option<(u32, OwnedProcessHandle)> {
+        let pipe_name = local_ipc_endpoint(state_dir);
+        let client = ClientOptions::new().open(&pipe_name).ok()?;
+        let raw_pipe = client.as_raw_handle();
+        if verify_named_pipe_server_same_user(raw_pipe).is_err() {
+            return None;
         }
-        unsafe {
-            let Ok(proc_handle) = OpenProcess(
+        let mut pid: u32 = 0;
+        let ok = unsafe { GetNamedPipeServerProcessId(HANDLE(raw_pipe), &mut pid).is_ok() };
+        drop(client);
+        if !ok || pid == 0 || pid == std::process::id() {
+            return None;
+        }
+        let proc_handle = unsafe {
+            OpenProcess(
                 PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
                 false,
                 pid,
-            ) else {
-                return;
-            };
-            let mut buf = vec![0u16; 1024];
-            let mut len = buf.len() as u32;
-            let is_dorat = QueryFullProcessImageNameW(
-                proc_handle,
+            )
+            .ok()?
+        };
+        let owned = OwnedProcessHandle(proc_handle);
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let is_dorat = unsafe {
+            QueryFullProcessImageNameW(
+                owned.0,
                 PROCESS_NAME_WIN32,
                 PWSTR(buf.as_mut_ptr()),
                 &mut len,
             )
             .is_ok()
-                && {
-                    let path = String::from_utf16_lossy(&buf[..len as usize]);
-                    path.rsplit(['\\', '/'])
-                        .next()
-                        .is_some_and(|name| name.eq_ignore_ascii_case("dorat.exe"))
-                };
-            if is_dorat {
-                let _ = TerminateProcess(proc_handle, 1);
-                let _ = WaitForSingleObject(proc_handle, 2500);
-            }
-            let _ = CloseHandle(proc_handle);
+        } && {
+            let path = String::from_utf16_lossy(&buf[..len as usize]);
+            path.rsplit(['\\', '/'])
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("dorat.exe"))
+        };
+        if !is_dorat {
+            return None;
         }
+        Some((pid, owned))
     }
 
-    pub(super) async fn terminate_previous_servers(opts: &ServerOpts) {
-        let old_pid = read_windows_pid(&opts.state_dir);
-        let ipc_was_running = is_running(&opts.state_dir);
-        if old_pid.is_none() && !ipc_was_running {
-            return;
+    fn process_has_exited(handle: &OwnedProcessHandle) -> bool {
+        unsafe { WaitForSingleObject(handle.0, 0) == WAIT_OBJECT_0 }
+    }
+
+    pub(super) async fn terminate_previous_servers(opts: &ServerOpts) -> bool {
+        let live_pipe_proc = query_live_pipe_server_process(&opts.state_dir);
+        let ipc_was_running = live_pipe_proc.is_some() || is_running(&opts.state_dir);
+        if !ipc_was_running {
+            return false;
         }
 
         tracing::info!(
-            old_pid,
-            ipc_was_running,
+            old_pid = live_pipe_proc.as_ref().map(|(p, _)| *p),
             "replacing previously running dorat server instance on Windows"
         );
 
-        if ipc_was_running {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(1500),
-                send_admin_cmd(&opts.state_dir, ClientControl::ShutdownServer),
-            )
-            .await;
-        }
+        let _ = tokio::time::timeout(
+            Duration::from_millis(1500),
+            send_admin_cmd(&opts.state_dir, ClientControl::ShutdownServer),
+        )
+        .await;
 
         let graceful_deadline = Instant::now() + REPLACE_GRACEFUL_TIMEOUT;
+        let mut exited_gracefully = false;
         while Instant::now() < graceful_deadline {
-            if !is_running(&opts.state_dir) {
+            let proc_done = live_pipe_proc
+                .as_ref()
+                .is_none_or(|(_, h)| process_has_exited(h));
+            if proc_done && !is_running(&opts.state_dir) {
+                exited_gracefully = true;
                 break;
             }
-            tokio::time::sleep(STARTUP_POLL_INTERVAL).await;
+            tokio::time::sleep(REPLACE_POLL_INTERVAL).await;
         }
 
-        if let Some(pid) = old_pid {
-            force_terminate_windows_dorat_pid(pid);
+        // Only force-terminate if the verified pipe server process failed to exit gracefully.
+        if !exited_gracefully
+            && let Some((pid, handle)) = live_pipe_proc
+            && !process_has_exited(&handle)
+        {
+            tracing::warn!(
+                pid,
+                "previous Windows dorat server did not exit gracefully; calling TerminateProcess"
+            );
+            unsafe {
+                let _ = TerminateProcess(handle.0, 1);
+                let _ = WaitForSingleObject(handle.0, 2500);
+            }
         }
+        true
     }
 
     pub(super) async fn acquire_windows_pipe_with_retry(
@@ -924,7 +1185,7 @@ mod windows_impl {
                     return Ok((server, sd, pid_guard));
                 }
                 Err(ServerError::AlreadyRunning) if Instant::now() < deadline => {
-                    tokio::time::sleep(STARTUP_POLL_INTERVAL).await;
+                    tokio::time::sleep(REPLACE_POLL_INTERVAL).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -1062,7 +1323,7 @@ mod windows_impl {
         // First listener instance MUST specify FILE_FLAG_FIRST_PIPE_INSTANCE to prevent squatting.
         let server = create_pipe_instance(&pipe_name, &sd, true)?;
         let pid_guard = write_windows_pid(&opts.state_dir);
-        run_windows_server_with_pipe(manager, opts, server, sd, pid_guard).await
+        run_windows_server_with_pipe(manager, opts, server, sd, pid_guard, false).await
     }
 
     pub(super) async fn run_windows_server_with_pipe(
@@ -1071,9 +1332,15 @@ mod windows_impl {
         mut server: NamedPipeServer,
         sd: OwnedSecurityDescriptor,
         _pid_guard: WindowsPidGuard,
+        replaced_previous: bool,
     ) -> Result<(), ServerError> {
         let pipe_name = local_ipc_endpoint(&opts.state_dir);
-        manager.start_background_services().await;
+        let bg_mgr = Arc::clone(&manager);
+        let bg_task = tokio::spawn(async move {
+            bg_mgr
+                .start_background_services_with_port_wait(replaced_previous)
+                .await;
+        });
         let mut conn_tasks: JoinSet<()> = JoinSet::new();
 
         loop {
@@ -1114,6 +1381,8 @@ mod windows_impl {
             while conn_tasks.try_join_next().is_some() {}
         }
 
+        bg_task.abort();
+        let _ = bg_task.await;
         manager.shutdown_async().await;
         drain_connection_tasks(&mut conn_tasks).await;
         Ok(())
@@ -1305,25 +1574,120 @@ mod tests {
     }
 
     #[test]
-    fn dorat_server_cmdline_matcher_strictly_matches_daemon_only() {
-        assert!(is_dorat_server_cmdline(
-            "/Users/dfbb/Sites/apps/dorat/dist/macos/dorat.app/Contents/MacOS/dorat server"
+    fn dorat_server_argv_matcher_strictly_rejects_unrelated_commands() {
+        assert!(is_dorat_server_argv(
+            Some("/Users/dfbb/Sites/apps/dorat/dist/macos/dorat.app/Contents/MacOS/dorat"),
+            &[
+                "/Users/dfbb/Sites/apps/dorat/dist/macos/dorat.app/Contents/MacOS/dorat",
+                "server"
+            ]
         ));
-        assert!(is_dorat_server_cmdline(
-            "/Applications/My Apps/dorat.app/Contents/MacOS/dorat server"
+        assert!(is_dorat_server_argv(
+            Some("/Applications/My Apps/dorat.app/Contents/MacOS/dorat"),
+            &[
+                "/Applications/My Apps/dorat.app/Contents/MacOS/dorat",
+                "server"
+            ]
         ));
-        assert!(is_dorat_server_cmdline("./target-macos/debug/dorat server"));
-        assert!(is_dorat_server_cmdline("dorat server"));
-        assert!(is_dorat_server_cmdline(r"C:\Program Files\dorat\dorat.exe server"));
+        assert!(is_dorat_server_argv(
+            None,
+            &["./target-macos/debug/dorat", "server"]
+        ));
+        assert!(is_dorat_server_argv(None, &["dorat", "server"]));
+        assert!(is_dorat_server_argv(
+            None,
+            &[r"C:\Program Files\dorat\dorat.exe", "server"]
+        ));
 
-        assert!(!is_dorat_server_cmdline(
-            "/Users/dfbb/Sites/apps/dorat/dist/macos/dorat.app/Contents/MacOS/dorat"
+        // GUI invocation, subcommands, and unrelated commands passing a dorat path must be rejected!
+        assert!(!is_dorat_server_argv(
+            Some("/Users/dfbb/dorat"),
+            &["/Users/dfbb/dorat"]
         ));
-        assert!(!is_dorat_server_cmdline("dorat server status"));
-        assert!(!is_dorat_server_cmdline("dorat server stop"));
-        assert!(!is_dorat_server_cmdline("grep dorat server"));
-        assert!(!is_dorat_server_cmdline(
-            "/usr/bin/ssh host -- cd /Users/dfbb/Sites/apps/dorat ; exec /bin/bash -l"
+        assert!(!is_dorat_server_argv(
+            Some("/Users/dfbb/dorat"),
+            &["dorat", "server", "status"]
         ));
+        assert!(!is_dorat_server_argv(
+            Some("/Users/dfbb/dorat"),
+            &["dorat", "server", "stop"]
+        ));
+        assert!(!is_dorat_server_argv(
+            Some("/usr/bin/ssh"),
+            &["ssh", "box", "/usr/local/bin/dorat", "server"]
+        ));
+        assert!(!is_dorat_server_argv(
+            Some("/usr/bin/grep"),
+            &["grep", "/path/to/dorat", "server"]
+        ));
+        assert!(!is_dorat_server_argv(
+            Some("/usr/bin/lldb"),
+            &["/usr/local/bin/dorat", "server"]
+        ));
+    }
+
+    #[test]
+    fn env_state_dir_matcher_protects_isolated_instances() {
+        let default_dir = Path::new("/Users/dfbb/.local/state/dorat");
+        let isolated_dir = Path::new("/tmp/dorat-test-isolated/state");
+
+        // Default server matches process without DORAT_STATE_DIR or with identical default path.
+        assert!(env_matches_target_state_dir(
+            &["HOME=/Users/dfbb"],
+            default_dir,
+            true
+        ));
+        assert!(env_matches_target_state_dir(
+            &["DORAT_STATE_DIR=/Users/dfbb/.local/state/dorat"],
+            default_dir,
+            true
+        ));
+        // Default server MUST NOT match an isolated DORAT_STATE_DIR server.
+        assert!(!env_matches_target_state_dir(
+            &["DORAT_STATE_DIR=/tmp/dorat-test-isolated/state"],
+            default_dir,
+            true
+        ));
+        // Isolated server MUST NOT match default server without DORAT_STATE_DIR.
+        assert!(!env_matches_target_state_dir(
+            &["HOME=/Users/dfbb"],
+            isolated_dir,
+            false
+        ));
+        assert!(env_matches_target_state_dir(
+            &["DORAT_STATE_DIR=/tmp/dorat-test-isolated/state"],
+            isolated_dir,
+            false
+        ));
+    }
+
+    #[test]
+    fn parse_macos_procargs2_handles_long_paths_and_env() {
+        let long_path = format!(
+            "/Users/dfbb/{}/dorat.app/Contents/MacOS/dorat",
+            "nested-folder-".repeat(8)
+        );
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2i32.to_ne_bytes());
+        buf.extend_from_slice(long_path.as_bytes());
+        buf.extend_from_slice(b"\0\0\0");
+        buf.extend_from_slice(long_path.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(b"server\0");
+        buf.extend_from_slice(b"HOME=/Users/dfbb\0");
+        buf.extend_from_slice(b"DORAT_STATE_DIR=/tmp/isolated\0\0");
+
+        let (exec, argv, envp) = parse_macos_procargs2(&buf).expect("parse procargs2");
+        assert_eq!(exec, long_path);
+        assert_eq!(argv, vec![long_path.clone(), "server".to_string()]);
+        assert_eq!(
+            envp,
+            vec![
+                "HOME=/Users/dfbb".to_string(),
+                "DORAT_STATE_DIR=/tmp/isolated".to_string()
+            ]
+        );
+        let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        assert!(is_dorat_server_argv(Some(&exec), &argv_refs));
     }
 }

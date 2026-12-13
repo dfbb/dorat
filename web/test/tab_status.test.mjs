@@ -19,6 +19,8 @@ import {
     applyTabStatusMessage,
     computeActiveStatusAnimIntervalMs,
     createTabStripController,
+    sanitizeTabDisplayTitle,
+    formatTabTitle,
 } from "../js/app.js";
 
 function createFakeTimerHarness(startMs = 1000) {
@@ -786,4 +788,22 @@ test("web/js/app.js and web/style.css wire tab_status, sprite preload, and .tab-
     assert.match(appSrc, /visibilitychange/);
     assert.match(cssSrc, /\.tab-status-icon\s*\{/);
     assert.match(cssSrc, /pointer-events:\s*none/);
+});
+
+test("sanitizeTabDisplayTitle and formatTabTitle match Rust spinner/emoji stripping rules", () => {
+    assert.equal(sanitizeTabDisplayTitle("◐ Claude Code", false), "Claude Code");
+    assert.equal(sanitizeTabDisplayTitle("✳ Claude Code", true), "Claude Code");
+    assert.equal(sanitizeTabDisplayTitle("⠐ 🐋 Greeting", true), "Greeting");
+    assert.equal(sanitizeTabDisplayTitle("✦ 🐋 Greeting", false), "🐋 Greeting");
+    assert.equal(sanitizeTabDisplayTitle("✓ Build passed", false), "✓ Build passed");
+    assert.equal(sanitizeTabDisplayTitle("✓ Build passed", true), "Build passed");
+    assert.equal(sanitizeTabDisplayTitle("✳", true), "✳");
+    assert.equal(
+        formatTabTitle({ title: "⠐ 🐋 Greeting", agent_status: "working" }),
+        "Greeting",
+    );
+    assert.equal(
+        formatTabTitle({ title: "⠐ 🐋 Greeting", custom_title: "🐋 Custom", agent_status: "working" }),
+        "🐋 Custom",
+    );
 });

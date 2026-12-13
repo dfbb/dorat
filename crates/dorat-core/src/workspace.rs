@@ -102,7 +102,7 @@ pub fn sanitize_tab_display_title(raw: &str, strip_leading_emoji: bool) -> &str 
     }
     let mut cur = trimmed;
     while let Some(first) = cur.chars().next() {
-        let is_spinner_or_status_glyph = matches!(
+        let is_spinner_glyph = matches!(
             first,
             '\u{2800}'..='\u{28FF}'
                 | '\u{25D0}'..='\u{25D3}'
@@ -119,31 +119,32 @@ pub fn sanitize_tab_display_title(raw: &str, strip_leading_emoji: bool) -> &str 
                 | '✣'
                 | '✤'
                 | '✥'
-                | '●'
-                | '○'
-                | '◉'
-                | '◎'
-                | '◌'
-                | '◍'
-                | '✓'
-                | '✔'
-                | '✗'
-                | '✘'
-                | '⚠'
-                | '⏳'
-                | '⌛'
-                | '⚡'
         );
-        let is_leading_emoji = strip_leading_emoji
+        let is_status_or_emoji_prefix = strip_leading_emoji
             && matches!(
                 first,
-                '\u{1F300}'..='\u{1FAFF}' | '\u{2600}'..='\u{27BF}'
+                '●'
+                    | '○'
+                    | '◉'
+                    | '◎'
+                    | '◌'
+                    | '◍'
+                    | '✓'
+                    | '✔'
+                    | '✗'
+                    | '✘'
+                    | '⚠'
+                    | '⏳'
+                    | '⌛'
+                    | '⚡'
+                    | '\u{1F300}'..='\u{1FAFF}'
+                    | '\u{2600}'..='\u{27BF}'
             );
-        if !is_spinner_or_status_glyph && !is_leading_emoji {
+        if !is_spinner_glyph && !is_status_or_emoji_prefix {
             break;
         }
         let mut rest = &cur[first.len_utf8()..];
-        // Consume optional Unicode variation selector / ZWJ suffix on the symbol token.
+        // Consume optional Unicode variation selector suffix on the symbol token.
         while let Some(next) = rest.chars().next() {
             if matches!(next, '\u{FE0E}' | '\u{FE0F}') {
                 rest = &rest[next.len_utf8()..];

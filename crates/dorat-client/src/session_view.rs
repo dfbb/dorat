@@ -474,16 +474,11 @@ impl WindowSessionView {
         min_step
     }
 
-    /// Returns milliseconds remaining until the next animation frame boundary or active
-    /// modal countdown tick (+1ms guard so sub-millisecond early wakeups never miss a tick),
-    /// or `None` when neither tab status animations nor countdown modals are active.
-    pub fn next_animation_delay_ms_at(&self, now: Instant) -> Option<u64> {
-        let tab_delay = self.active_animation_interval_ms().map(|step_ms| {
-            let elapsed_ms = self.status_anim_elapsed_ms_at(now);
-            let remaining = step_ms - (elapsed_ms % step_ms);
-            remaining.saturating_add(1).clamp(1, step_ms)
-        });
-        let modal_delay = match self.active_modal {
+    /// Returns milliseconds remaining until the next active modal countdown tick at `now`,
+    /// independent of tab animations (used even when a window is minimized/occluded so a
+    /// `ConfirmQuit` countdown never stalls).
+    pub fn next_modal_timer_delay_ms_at(&self, now: Instant) -> Option<u64> {
+        match self.active_modal {
             ActiveModal::ConfirmQuit { deadline, .. } => {
                 let rem_ms = deadline.saturating_duration_since(now).as_millis() as u64;
                 if rem_ms == 0 {
@@ -494,7 +489,19 @@ impl WindowSessionView {
                 }
             }
             _ => None,
-        };
+        }
+    }
+
+    /// Returns milliseconds remaining until the next animation frame boundary or active
+    /// modal countdown tick (+1ms guard so sub-millisecond early wakeups never miss a tick),
+    /// or `None` when neither tab status animations nor countdown modals are active.
+    pub fn next_animation_delay_ms_at(&self, now: Instant) -> Option<u64> {
+        let tab_delay = self.active_animation_interval_ms().map(|step_ms| {
+            let elapsed_ms = self.status_anim_elapsed_ms_at(now);
+            let remaining = step_ms - (elapsed_ms % step_ms);
+            remaining.saturating_add(1).clamp(1, step_ms)
+        });
+        let modal_delay = self.next_modal_timer_delay_ms_at(now);
         match (tab_delay, modal_delay) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
@@ -3009,6 +3016,7 @@ impl WindowSessionView {
             status_message: self.status_message.clone(),
             hovered_target: self.hovered_target.clone(),
             metrics: self.metrics,
+            initial_sync_complete: self.first_snapshot_applied,
         }
     }
 

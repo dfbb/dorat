@@ -9,7 +9,7 @@ use dorat_core::config::DEFAULT_HISTORY_SCREEN_MAX_LINES;
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
 use dorat_core::history_format::{
     WalFrameKind, decode_pty_output_wal_payload, decode_resize_wal_payload, read_checkpoint_file,
-    read_wal_frames_and_repair,
+    read_wal_frames_and_repair, validate_checkpoint_file,
 };
 use dorat_core::protocol::{
     MAX_FRAME_LEN, ProtocolError, ServerControl, SnapshotPhase, TabGridSize, WireFrame,
@@ -857,6 +857,7 @@ struct TabInner {
     subscribers: HashMap<u64, SubscriberEntry>,
     focused_clients: HashSet<u64>,
     conpty_fallback: bool,
+    pending_history_dir: Option<PathBuf>,
 }
 
 /// Authoritative server-side terminal session owning a `libghostty-vt` `Terminal`,
@@ -990,6 +991,7 @@ impl TabSession {
                 subscribers: HashMap::new(),
                 focused_clients: HashSet::new(),
                 conpty_fallback: false,
+                pending_history_dir: None,
             }),
             pending_events,
             ground_notify: Arc::new(Notify::new()),
@@ -1005,14 +1007,9 @@ impl TabSession {
 
     /// Creates a restored `Dormant` `TabSession` (no OS PTY spawned yet).
     ///
-    /// When `tab_history_dir` is `Some(dir)`:
-    /// - Replays `screen.ckpt.zlib` (deleting/ignoring cleanly if corrupt) and valid `screen.wal`
-    ///   frames strictly after `ckpt.last_seq` in silent mode (`enable_write_pty = false`).
-    /// - Resumes `SeqEventRing` from `max(ckpt.last_seq, last_valid_wal_seq)` so subsequent live
-    ///   PTY output strictly exceeds prior checkpoint/WAL sequence numbers.
-    /// - Exits alt-screen FIRST before reading primary-screen `(cx, cy)`, resets all TUI modes
-    ///   (`DECSTBM` + mouse/paste/focus/Kitty-kbd/SGR), restores cursor via `CUP`, drains any
-    ///   pending events, and re-enables `set_write_pty_enabled(true)` before waking.
+    /// When `tab_history_dir` is `Some(dir)`, disk history replay (`screen.ckpt.zlib` +
+    /// `screen.wal`) is deferred lazily until first attach/inspection/wake so server startup
+    /// stays O(1) regardless of tab count or scrollback size.
     pub fn new_dormant(
         id: TabId,
         size: TabGridSize,
@@ -1034,6 +1031,54 @@ impl TabSession {
 
         let cb_write_tx = pty_write_tx.clone();
         let cb_events = Arc::clone(&pending_events);
+
+        // Fast O(header+CRC) self-heal & seq seeding on cold start (zero zlib decompression / VT replay):
+        // - validates & removes corrupt `screen.ckpt.zlib` immediately, capturing `ckpt_last_seq`
+        // - repairs any crash-corrupted trailing `screen.wal` frame immediately, capturing max WAL seq
+        let mut ckpt_last_seq: u64 = 0;
+        let mut max_replayed_seq: u64 = 0;
+        if let Some(dir) = tab_history_dir {
+            let ckpt_path = dir.join("screen.ckpt.zlib");
+            if ckpt_path.exists() {
+                match validate_checkpoint_file(&ckpt_path) {
+                    Ok(hdr) => {
+                        ckpt_last_seq = hdr.last_seq;
+                        max_replayed_seq = max_replayed_seq.max(hdr.last_seq);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            tab_id = %id,
+                            path = %ckpt_path.display(),
+                            error = %e,
+                            "corrupt screen.ckpt.zlib on cold start; removing cleanly"
+                        );
+                        let _ = std::fs::remove_file(&ckpt_path);
+                    }
+                }
+            }
+            let wal_path = dir.join("screen.wal");
+            if std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0)
+                && let Ok((frames, repaired)) = read_wal_frames_and_repair(&wal_path)
+            {
+                if repaired {
+                    tracing::warn!(
+                        tab_id = %id,
+                        path = %wal_path.display(),
+                        "repaired truncated or corrupt trailing WAL frame on cold start"
+                    );
+                }
+                for frame in frames {
+                    max_replayed_seq = max_replayed_seq.max(frame.seq);
+                }
+            }
+        }
+        if let Some(ref hw) = history_writer
+            && ckpt_last_seq > 0
+        {
+            hw.init_tab_ckpt_seq(&id, ckpt_last_seq);
+        }
+
+        let pending_history_dir = tab_history_dir.map(Path::to_path_buf);
         let term_cfg = TerminalConfig {
             cols: clamped_size.cols,
             rows: clamped_size.rows,
@@ -1042,8 +1087,8 @@ impl TabSession {
             scrollback_max_bytes,
             continuation_max_bytes: CONTINUATION_MAX_BYTES,
             resize_pull_scrollback: !cfg!(target_os = "windows"),
-            // Silent replay mode: suppress WritePty, Bell, OSC 9, OSC 52, Title/Pwd callbacks!
-            enable_write_pty: false,
+            // Silent replay mode while deferred history awaits lazy hydration.
+            enable_write_pty: pending_history_dir.is_none(),
             is_dark: theme.is_dark,
         };
 
@@ -1063,153 +1108,6 @@ impl TabSession {
         )?;
         terminal.apply_default_theme(theme)?;
 
-        let mut ckpt_last_seq: u64 = 0;
-        let mut max_replayed_seq: u64 = 0;
-        let mut current_size = clamped_size;
-
-        if let Some(dir) = tab_history_dir {
-            let ckpt_path = dir.join("screen.ckpt.zlib");
-            if ckpt_path.exists() {
-                match read_checkpoint_file(&ckpt_path) {
-                    Ok((hdr, raw_replay)) => {
-                        if hdr.cols > 0 && hdr.rows > 0 {
-                            let nc = hdr.cols.max(MIN_COLS);
-                            let nr = hdr.rows.max(MIN_ROWS);
-                            if (nc, nr) != (current_size.cols, current_size.rows)
-                                && terminal
-                                    .resize(nc, nr, current_size.cell_w_px, current_size.cell_h_px)
-                                    .is_ok()
-                            {
-                                current_size.cols = nc;
-                                current_size.rows = nr;
-                            }
-                        }
-                        terminal.vt_write(&raw_replay);
-                        ckpt_last_seq = hdr.last_seq;
-                        max_replayed_seq = max_replayed_seq.max(hdr.last_seq);
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            tab_id = %id,
-                            path = %ckpt_path.display(),
-                            error = %e,
-                            "corrupt screen.ckpt.zlib; removing and continuing cleanly"
-                        );
-                        let _ = std::fs::remove_file(&ckpt_path);
-                    }
-                }
-            }
-
-            let wal_path = dir.join("screen.wal");
-            match read_wal_frames_and_repair(&wal_path) {
-                Ok((frames, repaired)) => {
-                    if repaired {
-                        tracing::warn!(
-                            tab_id = %id,
-                            path = %wal_path.display(),
-                            "repaired truncated or corrupt trailing WAL frame"
-                        );
-                    }
-                    for frame in frames {
-                        max_replayed_seq = max_replayed_seq.max(frame.seq);
-                        if frame.seq <= ckpt_last_seq {
-                            continue;
-                        }
-                        match frame.kind {
-                            WalFrameKind::PtyOutputZlib => {
-                                match decode_pty_output_wal_payload(&frame.payload) {
-                                    Ok(raw) => terminal.vt_write(&raw),
-                                    Err(e) => {
-                                        tracing::warn!(
-                                            tab_id = %id,
-                                            seq = frame.seq,
-                                            error = %e,
-                                            "corrupt WAL zlib payload; stopping WAL replay"
-                                        );
-                                        break;
-                                    }
-                                }
-                            }
-                            WalFrameKind::Resize => match decode_resize_wal_payload(&frame.payload) {
-                                Ok((c, r)) => {
-                                    let nc = c.max(MIN_COLS);
-                                    let nr = r.max(MIN_ROWS);
-                                    if terminal
-                                        .resize(
-                                            nc,
-                                            nr,
-                                            current_size.cell_w_px,
-                                            current_size.cell_h_px,
-                                        )
-                                        .is_ok()
-                                    {
-                                        current_size.cols = nc;
-                                        current_size.rows = nr;
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        tab_id = %id,
-                                        seq = frame.seq,
-                                        error = %e,
-                                        "corrupt WAL resize payload; ignoring frame"
-                                    );
-                                }
-                            },
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        tab_id = %id,
-                        path = %wal_path.display(),
-                        error = %e,
-                        "failed to read screen.wal; ignoring cleanly"
-                    );
-                }
-            }
-        }
-
-        // Abort any incomplete escape/CSI/OSC sequence left by a mid-sequence crash.
-        if !terminal.is_vt_ground() {
-            terminal.vt_write(b"\x18");
-        }
-
-        // CRITICAL alt-screen cursor order:
-        // 1. Exit alternate screen FIRST so the primary screen & its cursor are active.
-        //    In Ghostty, `?1049l` unconditionally calls `restoreCursor()`, so only emit
-        //    `?1049l` when currently in alt-screen with mode 1049 active; otherwise exit
-        //    `?1047`/`?47` without clobbering the primary cursor with an uninitialized DECSC.
-        if terminal.is_alt_screen() {
-            if terminal.is_mode_enabled(1049, false) {
-                terminal.vt_write(b"\x1b[?1049l\x1b[?1047l\x1b[?47l");
-            } else {
-                terminal.vt_write(b"\x1b[?1047l\x1b[?47l");
-            }
-        }
-        // 2. Read primary-screen cursor position (0-indexed) BEFORE DECSTBM (\x1b[r) homes it.
-        let (cx, cy) = terminal.cursor_position();
-        // 3. Feed full TUI mode reset sequence.
-        terminal.vt_write(
-            b"\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[?2026l\x1b[<u\x1b(B\x0f\x1b[r\x1b[?25h\x1b[0m",
-        );
-        // 4. Restore primary-screen cursor via 1-indexed CUP so new shell prompts do not overwrite row 0.
-        let cup = format!("\x1b[{};{}H", usize::from(cy) + 1, usize::from(cx) + 1);
-        terminal.vt_write(cup.as_bytes());
-        // 5. Drain any pending events collected during silent replay.
-        pending_events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        // 6. Re-enable WritePty & notification callbacks so live shell queries receive responses on wake.
-        terminal.set_write_pty_enabled(true)?;
-
-        if let Some(ref hw) = history_writer
-            && ckpt_last_seq > 0
-        {
-            hw.init_tab_ckpt_seq(&id, ckpt_last_seq);
-        }
-
         Ok(Arc::new(Self {
             id,
             pty_write_tx,
@@ -1221,11 +1119,12 @@ impl TabSession {
             inner: Mutex::new(TabInner {
                 terminal,
                 ring: SeqEventRing::new_with_start_seq(DEFAULT_EVENT_RING_BYTES, max_replayed_seq),
-                size: current_size,
+                size: clamped_size,
                 screen_max_lines,
                 subscribers: HashMap::new(),
                 focused_clients: HashSet::new(),
                 conpty_fallback: false,
+                pending_history_dir,
             }),
             pending_events,
             ground_notify: Arc::new(Notify::new()),
@@ -1237,6 +1136,165 @@ impl TabSession {
             dormant: AtomicBool::new(true),
             closed: AtomicBool::new(false),
         }))
+    }
+
+    /// Lazily replays persisted `screen.ckpt.zlib` + `screen.wal` on first attach/inspection/wake.
+    fn ensure_history_hydrated_locked(&self, inner: &mut TabInner) {
+        let Some(dir) = inner.pending_history_dir.take() else {
+            return;
+        };
+
+        let _ = inner.terminal.set_write_pty_enabled(false);
+        let mut ckpt_last_seq: u64 = 0;
+        let mut max_replayed_seq: u64 = 0;
+        let mut current_size = inner.size;
+
+        let ckpt_path = dir.join("screen.ckpt.zlib");
+        if ckpt_path.exists() {
+            match read_checkpoint_file(&ckpt_path) {
+                Ok((hdr, raw_replay)) => {
+                    if hdr.cols > 0 && hdr.rows > 0 {
+                        let nc = hdr.cols.max(MIN_COLS);
+                        let nr = hdr.rows.max(MIN_ROWS);
+                        if (nc, nr) != (current_size.cols, current_size.rows)
+                            && inner
+                                .terminal
+                                .resize(nc, nr, current_size.cell_w_px, current_size.cell_h_px)
+                                .is_ok()
+                        {
+                            current_size.cols = nc;
+                            current_size.rows = nr;
+                        }
+                    }
+                    inner.terminal.vt_write(&raw_replay);
+                    ckpt_last_seq = hdr.last_seq;
+                    max_replayed_seq = max_replayed_seq.max(hdr.last_seq);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        tab_id = %self.id,
+                        path = %ckpt_path.display(),
+                        error = %e,
+                        "corrupt screen.ckpt.zlib; removing and continuing cleanly"
+                    );
+                    let _ = std::fs::remove_file(&ckpt_path);
+                }
+            }
+        }
+
+        let wal_path = dir.join("screen.wal");
+        match read_wal_frames_and_repair(&wal_path) {
+            Ok((frames, repaired)) => {
+                if repaired {
+                    tracing::warn!(
+                        tab_id = %self.id,
+                        path = %wal_path.display(),
+                        "repaired truncated or corrupt trailing WAL frame"
+                    );
+                }
+                for frame in frames {
+                    max_replayed_seq = max_replayed_seq.max(frame.seq);
+                    if frame.seq <= ckpt_last_seq {
+                        continue;
+                    }
+                    match frame.kind {
+                        WalFrameKind::PtyOutputZlib => {
+                            match decode_pty_output_wal_payload(&frame.payload) {
+                                Ok(raw) => inner.terminal.vt_write(&raw),
+                                Err(e) => {
+                                    tracing::warn!(
+                                        tab_id = %self.id,
+                                        seq = frame.seq,
+                                        error = %e,
+                                        "corrupt WAL zlib payload; stopping WAL replay"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                        WalFrameKind::Resize => match decode_resize_wal_payload(&frame.payload) {
+                            Ok((c, r)) => {
+                                let nc = c.max(MIN_COLS);
+                                let nr = r.max(MIN_ROWS);
+                                if inner
+                                    .terminal
+                                    .resize(nc, nr, current_size.cell_w_px, current_size.cell_h_px)
+                                    .is_ok()
+                                {
+                                    current_size.cols = nc;
+                                    current_size.rows = nr;
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    tab_id = %self.id,
+                                    seq = frame.seq,
+                                    error = %e,
+                                    "corrupt WAL resize payload; ignoring frame"
+                                );
+                            }
+                        },
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    tab_id = %self.id,
+                    path = %wal_path.display(),
+                    error = %e,
+                    "failed to read screen.wal; ignoring cleanly"
+                );
+            }
+        }
+
+        // Abort any incomplete escape/CSI/OSC sequence left by a mid-sequence crash.
+        if !inner.terminal.is_vt_ground() {
+            inner.terminal.vt_write(b"\x18");
+        }
+
+        // CRITICAL alt-screen cursor order:
+        // 1. Exit alternate screen FIRST so the primary screen & its cursor are active.
+        if inner.terminal.is_alt_screen() {
+            if inner.terminal.is_mode_enabled(1049, false) {
+                inner.terminal.vt_write(b"\x1b[?1049l\x1b[?1047l\x1b[?47l");
+            } else {
+                inner.terminal.vt_write(b"\x1b[?1047l\x1b[?47l");
+            }
+        }
+        // 2. Read primary-screen cursor position (0-indexed) BEFORE DECSTBM (\x1b[r) homes it.
+        let (cx, cy) = inner.terminal.cursor_position();
+        // 3. Feed full TUI mode reset sequence.
+        inner.terminal.vt_write(
+            b"\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[?2026l\x1b[<u\x1b(B\x0f\x1b[r\x1b[?25h\x1b[0m",
+        );
+        // 4. Restore primary-screen cursor via 1-indexed CUP so new shell prompts do not overwrite row 0.
+        let cup = format!("\x1b[{};{}H", usize::from(cy) + 1, usize::from(cx) + 1);
+        inner.terminal.vt_write(cup.as_bytes());
+        // 5. Drain any pending events collected during silent replay.
+        self.pending_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        // 6. Re-enable WritePty & notification callbacks so live shell queries receive responses on wake.
+        let _ = inner.terminal.set_write_pty_enabled(true);
+
+        inner.size = current_size;
+        if max_replayed_seq > inner.ring.current_seq() {
+            inner.ring = SeqEventRing::new_with_start_seq(DEFAULT_EVENT_RING_BYTES, max_replayed_seq);
+        }
+        if let Some(ref hw) = self.history_writer
+            && ckpt_last_seq > 0
+        {
+            hw.init_tab_ckpt_seq(&self.id, ckpt_last_seq);
+        }
+    }
+
+    /// Discards any deferred disk history path (called when history cache is cleared or disabled).
+    pub fn discard_pending_history(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.pending_history_dir.take().is_some() {
+            let _ = inner.terminal.set_write_pty_enabled(true);
+        }
     }
 
     pub fn is_dormant(&self) -> bool {
@@ -1261,27 +1319,21 @@ impl TabSession {
     }
 
     pub fn cursor_position(&self) -> (u16, u16) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .terminal
-            .cursor_position()
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_history_hydrated_locked(&mut inner);
+        inner.terminal.cursor_position()
     }
 
     pub fn is_alt_screen(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .terminal
-            .is_alt_screen()
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_history_hydrated_locked(&mut inner);
+        inner.terminal.is_alt_screen()
     }
 
     pub fn is_mouse_tracking_enabled(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .terminal
-            .is_mouse_tracking_enabled()
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_history_hydrated_locked(&mut inner);
+        inner.terminal.is_mouse_tracking_enabled()
     }
 
     /// Samples the foreground process CWD from the live PTY handle off-lock (macOS `proc_pidinfo`).
@@ -1401,6 +1453,10 @@ impl TabSession {
             return CaptureOutcome::MissingOrClosed;
         }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_dormant() && inner.pending_history_dir.is_some() {
+            // Untouched dormant tab: keep existing on-disk checkpoint/WAL intact without wasting CPU/IO.
+            return CaptureOutcome::PreserveExisting;
+        }
         if !allow_alt_screen {
             if inner.terminal.is_alt_screen() {
                 return CaptureOutcome::AltScreen;
@@ -1561,7 +1617,8 @@ impl TabSession {
     /// Extracts plain text across the live active screen (`GHOSTTY_POINT_TAG_ACTIVE`,
     /// never scrolled-back viewport history).
     pub fn viewport_plain_text(&self) -> Result<String, VtError> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_history_hydrated_locked(&mut inner);
         inner.terminal.viewport_plain_text()
     }
 
@@ -1586,7 +1643,7 @@ impl TabSession {
             return false;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.focused_clients.is_empty() {
+        if inner.pending_history_dir.is_some() || !inner.focused_clients.is_empty() {
             return false;
         }
         inner.terminal.compress_incremental()
@@ -1604,6 +1661,7 @@ impl TabSession {
         let is_ground;
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            self.ensure_history_hydrated_locked(&mut inner);
             inner.terminal.vt_write(&bytes);
             is_ground = inner.terminal.is_vt_ground();
             let is_alt_screen = inner.terminal.is_alt_screen();
@@ -1673,6 +1731,7 @@ impl TabSession {
 
         let seq = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            self.ensure_history_hydrated_locked(&mut inner);
             if inner.size == new_size {
                 return Ok(None);
             }
@@ -1794,6 +1853,7 @@ impl TabSession {
             if self.is_closed() {
                 return Ok(());
             }
+            self.ensure_history_hydrated_locked(&mut inner);
 
             // 1. Try incremental catch-up if caller supplied `last_seq` and remaining
             //    `high_prio` headroom can hold all catch-up frames atomically.

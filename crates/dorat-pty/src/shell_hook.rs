@@ -628,6 +628,8 @@ if [[ -o interactive && -n "${DORAT_ZDOTDIR:-}" ]]; then
     DORAT_HAD_ZDOTDIR=0
   fi
   ZDOTDIR="$DORAT_ZDOTDIR"
+else
+  unset DORAT_ZDOTDIR DORAT_ORIG_ZDOTDIR DORAT_HAD_ZDOTDIR
 fi
 "#;
 
@@ -649,6 +651,8 @@ if [[ -o interactive && -n "${DORAT_ZDOTDIR:-}" ]]; then
     DORAT_HAD_ZDOTDIR=0
   fi
   ZDOTDIR="$DORAT_ZDOTDIR"
+else
+  unset DORAT_ZDOTDIR DORAT_ORIG_ZDOTDIR DORAT_HAD_ZDOTDIR
 fi
 "#;
 
@@ -657,6 +661,11 @@ if [[ "${DORAT_HAD_ZDOTDIR:-0}" == "1" ]]; then
   export ZDOTDIR="$DORAT_ORIG_ZDOTDIR"
 else
   unset ZDOTDIR
+fi
+if [[ -n "${DORAT_HISTFILE:-}" && -d "${DORAT_HISTFILE:h}" ]]; then
+  HISTFILE="$DORAT_HISTFILE"
+  HISTSIZE="${DORAT_HISTSIZE:-2000}"
+  SAVEHIST="${DORAT_HISTSIZE:-2000}"
 fi
 if [[ -r "${ZDOTDIR:-$HOME}/.zshrc" ]]; then
   source "${ZDOTDIR:-$HOME}/.zshrc"
@@ -723,12 +732,19 @@ pub fn zsh_has_explicit_command_or_no_rcs(args: &[String]) -> bool {
 }
 
 fn write_shim_file_if_changed(path: &Path, content: &str) -> io::Result<()> {
-    if let Ok(existing) = fs::read_to_string(path)
-        && existing == content
-    {
-        return Ok(());
+    let needs_write = match fs::read_to_string(path) {
+        Ok(existing) => existing != content,
+        Err(_) => true,
+    };
+    if needs_write {
+        fs::write(path, content)?;
     }
-    fs::write(path, content)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 /// Writes the per-tab Zsh `ZDOTDIR` bootstrap shim next to `history_file` so that
@@ -744,6 +760,11 @@ pub fn write_zsh_zdotdir_shim(history_file: &Path) -> io::Result<PathBuf> {
     })?;
     let zdotdir = tab_dir.join(".zdotdir");
     fs::create_dir_all(&zdotdir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&zdotdir, fs::Permissions::from_mode(0o700));
+    }
     write_shim_file_if_changed(&zdotdir.join(".zshenv"), ZSH_SHIM_ZSHENV)?;
     write_shim_file_if_changed(&zdotdir.join(".zprofile"), ZSH_SHIM_ZPROFILE)?;
     write_shim_file_if_changed(&zdotdir.join(".zshrc"), ZSH_SHIM_ZSHRC)?;

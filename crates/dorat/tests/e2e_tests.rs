@@ -1583,3 +1583,68 @@ async fn e2e_second_dorat_server_replaces_first_and_rebinds_remote_port() {
     let _ = srv2.kill();
     let _ = srv2.wait();
 }
+
+#[tokio::test]
+async fn test_cold_server_start_not_blocked_by_occupied_remote_port() {
+    use dorat_server::send_server_admin_cmd;
+    let env = IsolatedEnv::new("cold-start-busy-port");
+
+    // Hold a loopback port open as an unrelated process (like Dora.app on 31577).
+    let occupier = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind busy port");
+    let busy_port = occupier.local_addr().unwrap().port();
+
+    std::fs::write(
+        env.config_dir.join("config.toml"),
+        format!(
+            "[remote]\nenabled = true\nport = {busy_port}\npassword = \"e2e-busy-port-pass-12345\"\n"
+        ),
+    )
+    .unwrap();
+
+    let t0 = Instant::now();
+    let mut srv = Command::new(IsolatedEnv::bin())
+        .arg("server")
+        .env("DORAT_CONFIG_DIR", &env.config_dir)
+        .env("DORAT_STATE_DIR", &env.state_dir)
+        .env("DORAT_HISTORY_DIR", &env.history_dir)
+        .env("HOME", &env.home_dir)
+        .env("DORAT_DISABLE_CLOUDFLARE_TUNNEL", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn dorat server");
+
+    let mut ready_elapsed = None;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if let Ok(ServerControl::ServerStatusReport { pid, .. }) =
+            send_server_admin_cmd(&env.state_dir, ClientControl::QueryServerStatus).await
+            && pid == srv.id()
+        {
+            ready_elapsed = Some(t0.elapsed());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let _ = send_server_admin_cmd(&env.state_dir, ClientControl::ShutdownServer).await;
+    let stop_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < stop_deadline {
+        if srv.try_wait().unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    if srv.try_wait().unwrap().is_none() {
+        let _ = srv.kill();
+    }
+    let _ = srv.wait();
+    drop(occupier);
+
+    let elapsed = ready_elapsed.expect("server must become ready over local IPC");
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "cold server start must not block for 5s on an unrelated occupied remote port; took {elapsed:?}"
+    );
+}

@@ -346,6 +346,17 @@ impl ClientRuntime {
         self.next_animation_delay_ms_at(Instant::now())
     }
 
+    /// Returns milliseconds remaining until the next modal countdown tick (e.g. `ConfirmQuit`),
+    /// independent of tab status animations so occluded/minimized windows still advance quit timers.
+    pub fn next_modal_timer_delay_ms_at(&self, now: Instant) -> Option<u64> {
+        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.next_modal_timer_delay_ms_at(now)
+    }
+
+    pub fn next_modal_timer_delay_ms(&self) -> Option<u64> {
+        self.next_modal_timer_delay_ms_at(Instant::now())
+    }
+
     /// Builds a `RenderKey` capturing the current `config_gen` and visible status animation
     /// signature alongside viewport/font/IME inputs.
     #[allow(clippy::too_many_arguments)]
@@ -2009,8 +2020,34 @@ impl ClientRuntime {
                 return (true, view.dirty_gen() != before);
             }
 
-            // 3. Open foreground modal captures ALL keystrokes (never leaks to PTY).
+            // 3. Open foreground modal captures ALL keystrokes (never leaks to PTY), while
+            //    still allowing configured QuitGui / QuitStopServer chords (e.g. Cmd+Q) when
+            //    not recording a shortcut or already inside a quit confirmation modal.
             if view.active_modal.is_open() {
+                if !matches!(
+                    view.active_modal,
+                    ActiveModal::Settings {
+                        recording_action: Some(_),
+                        ..
+                    } | ActiveModal::ConfirmQuit { .. }
+                        | ActiveModal::ConfirmQuitStopServer
+                ) {
+                    match view.local_config.keybindings.match_binding(mods, key) {
+                        Some(KeyActionId::QuitGui) => {
+                            new_actions.extend(view.open_quit_confirm_at(Instant::now()).actions);
+                            return (true, view.dirty_gen() != before);
+                        }
+                        Some(KeyActionId::QuitStopServer) => {
+                            if view.is_remote {
+                                new_actions.push(ClientAction::QuitGuiOnly);
+                            } else {
+                                new_actions.extend(view.open_quit_stop_server_confirm().actions);
+                            }
+                            return (true, view.dirty_gen() != before);
+                        }
+                        _ => {}
+                    }
+                }
                 self.handle_modal_key(
                     view,
                     mods,
@@ -2858,7 +2895,15 @@ async fn run_transport_loop(
     mut outbound_rx: mpsc::UnboundedReceiver<WireFrame>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let policy = ReconnectPolicy::default();
+    let policy = if endpoint.is_remote() {
+        ReconnectPolicy::default()
+    } else {
+        ReconnectPolicy {
+            initial_delay: Duration::from_millis(25),
+            max_delay: Duration::from_secs(2),
+            max_attempts: None,
+        }
+    };
     let mut attempt: u32 = 0;
     let mut ping_nonce: u64 = 0;
 

@@ -307,16 +307,19 @@ fn main() -> ExitCode {
             };
             let enable_cloudflare_tunnel =
                 std::env::var("DORAT_DISABLE_CLOUDFLARE_TUNNEL").ok().as_deref() != Some("1");
-            let has_custom_state_dir = std::env::var("DORAT_STATE_DIR")
-                .ok()
-                .is_some_and(|v| !v.trim().is_empty());
+            let default_state = dorat_core::ipc_path::default_state_dir();
+            let is_default_state_dir = state_dir == default_state
+                || std::fs::canonicalize(&state_dir)
+                    .ok()
+                    .zip(std::fs::canonicalize(&default_state).ok())
+                    .is_some_and(|(a, b)| a == b);
             let opts = ServerOpts {
                 config_path,
                 state_dir,
                 history_dir: hist_dir,
                 enable_cloudflare_tunnel,
                 replace_existing: true,
-                replace_all_user_servers: !has_custom_state_dir,
+                replace_all_user_servers: is_default_state_dir,
                 ..ServerOpts::default()
             };
             match rt.block_on(run_server(opts)) {

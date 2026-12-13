@@ -274,6 +274,9 @@ impl TabAgentStatusTracker {
     /// identity or an active OSC 7501 `app=codex` report) so Codex's session-summary OSC 0
     /// title updates do not overwrite the user's clean directory/shell tab title.
     pub fn suppresses_osc_tab_title(&self) -> bool {
+        if self.program_exited_to_shell {
+            return false;
+        }
         if self.agent == Some(AgentApp::Codex) {
             return true;
         }

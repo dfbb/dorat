@@ -60,14 +60,17 @@ if [[ ! -f "${APP_ICO}" ]]; then
 fi
 
 find_xwin_dir() {
+  local REQ_ARCH="${1:-}"
   for cand in \
     "${DORAT_XWIN_DIR:-}" \
     "${XWIN_CACHE_DIR:-}" \
     "$HOME/Library/Caches/cargo-xwin/xwin" \
     "$HOME/.cache/cargo-xwin/xwin"; do
     if [[ -n "${cand}" && -d "${cand}/crt/include" && -d "${cand}/sdk/include/ucrt" ]]; then
-      echo "${cand}"
-      return 0
+      if [[ -z "${REQ_ARCH}" || -d "${cand}/sdk/lib/ucrt/${REQ_ARCH}" ]]; then
+        echo "${cand}"
+        return 0
+      fi
     fi
   done
   return 1
@@ -75,18 +78,20 @@ find_xwin_dir() {
 
 package_one_arch() {
   local ARCH="$1"
-  local RUST_TRIPLE ZIG_TARGET CROSS_COMPILER
+  local RUST_TRIPLE ZIG_TARGET CROSS_COMPILER XWIN_REQ_ARCH
   case "${ARCH}" in
     x64)
       RUST_TRIPLE="x86_64-pc-windows-msvc"
       ZIG_TARGET="x86_64-windows-msvc"
       CROSS_COMPILER="clang-cl"
+      XWIN_REQ_ARCH="x86_64"
       ;;
     arm64)
       RUST_TRIPLE="aarch64-pc-windows-msvc"
       ZIG_TARGET="aarch64-windows-msvc"
       # ring 0.17 invokes `clang` directly on aarch64-pc-windows-msvc; clang-cl's /imsvc breaks it.
       CROSS_COMPILER="clang"
+      XWIN_REQ_ARCH="aarch64"
       ;;
   esac
 
@@ -103,16 +108,16 @@ package_one_arch() {
     exit 1
   fi
 
-  # Ensure cargo-xwin CRT/SDK cache is populated before building libghostty-vt for Windows MSVC.
+  # Ensure cargo-xwin CRT/SDK cache is populated for the requested arch before building libghostty-vt.
   local XWIN_DIR=""
-  if ! XWIN_DIR="$(find_xwin_dir)"; then
+  if ! XWIN_DIR="$(find_xwin_dir "${XWIN_REQ_ARCH}")"; then
     echo "Populating cargo-xwin MSVC CRT & Windows SDK cache (${XWIN_ARCHES})..."
     (
       cd "${ROOT_DIR}"
       CARGO_TARGET_DIR="${TARGET_DIR}" \
         cargo-xwin check --target "${RUST_TRIPLE}" -p dorat-core --xwin-arch "${XWIN_ARCHES}"
     )
-    XWIN_DIR="$(find_xwin_dir)"
+    XWIN_DIR="$(find_xwin_dir "${XWIN_REQ_ARCH}")"
   fi
 
   DORAT_XWIN_DIR="${XWIN_DIR}" \

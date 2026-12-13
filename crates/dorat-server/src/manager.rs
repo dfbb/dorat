@@ -520,6 +520,19 @@ impl ServerManager {
     /// Starts background daemon tasks: 30s idle scrollback compression, `notify` config watcher,
     /// and optional remote HTTP/WS listener.
     pub async fn start_background_services(self: &Arc<Self>) {
+        self.start_background_services_with_port_wait(false).await;
+    }
+
+    /// Starts background daemon tasks; when `wait_for_replaced_port` is `true` (only when a
+    /// previous `dorat server` was actually replaced), briefly awaits release of the configured
+    /// loopback remote HTTP port asynchronously without ever blocking local IPC startup.
+    pub(crate) async fn start_background_services_with_port_wait(
+        self: &Arc<Self>,
+        wait_for_replaced_port: bool,
+    ) {
+        if self.is_shutting_down() {
+            return;
+        }
         // 1. Periodic idle scrollback compression loop.
         let mgr_compress = Arc::clone(self);
         tokio::spawn(async move {
@@ -542,7 +555,17 @@ impl ServerManager {
             tracing::warn!(error = %e, "failed to start config.toml hot-reload watcher");
         }
 
-        // 3. Remote HTTP/WS server binding and/or persistent Cloudflare Quick Tunnel.
+        // 3. If we replaced a previous `dorat server`, wait briefly for its loopback remote port
+        //    to finish releasing in the background BEFORE binding remote HTTP.
+        if wait_for_replaced_port && self.opts.enable_remote_http && !self.is_shutting_down() {
+            crate::ipc::wait_for_remote_port_released(
+                &self.opts.config_path,
+                Duration::from_secs(2),
+            )
+            .await;
+        }
+
+        // 4. Remote HTTP/WS server binding and/or persistent Cloudflare Quick Tunnel.
         self.start_remote_services().await;
     }
 
@@ -866,7 +889,10 @@ impl ServerManager {
             .cloned()
             .collect();
         let live_tab_ids: Vec<TabId> = tabs.iter().map(|t| t.id().to_string()).collect();
-        for tab in tabs {
+        for tab in &tabs {
+            if old_cfg.history.enabled && !new_cfg.history.enabled {
+                tab.discard_pending_history();
+            }
             if let Err(e) =
                 tab.apply_config_update(&vt_theme, effective_sb, new_cfg.history.screen_max_lines)
             {
@@ -2534,6 +2560,16 @@ impl ServerManager {
             );
             return;
         }
+        let tabs: Vec<Arc<TabSession>> = self
+            .tabs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for tab in tabs {
+            tab.discard_pending_history();
+        }
         let valid_tab_ids: HashSet<String> = {
             let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
             store.tabs().into_iter().map(|t| t.id).collect()
@@ -3608,7 +3644,9 @@ fn teardown_ptys_async(ptys: Vec<Arc<PtyHandle>>) {
     }
     let cleanup = move || {
         for pty in ptys {
-            let _ = pty.kill();
+            if Arc::strong_count(&pty) > 1 {
+                let _ = pty.kill();
+            }
             drop(pty);
         }
     };

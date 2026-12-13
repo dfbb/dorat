@@ -238,6 +238,81 @@ pub fn write_checkpoint_atomic(
     atomic_write_bytes(path, &encoded)
 }
 
+/// Validates a checkpoint file's header, length, and CRC32 without decompressing its zlib payload.
+pub fn validate_checkpoint_file(path: &Path) -> io::Result<CheckpointHeader> {
+    let bytes = fs::read(path)?;
+    if bytes.len() < DCKP_HEADER_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "truncated checkpoint header: got {} bytes, expected at least {}",
+                bytes.len(),
+                DCKP_HEADER_LEN
+            ),
+        ));
+    }
+    if bytes[0..4] != DCKP_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid checkpoint magic",
+        ));
+    }
+    if bytes[4] != HISTORY_FORMAT_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported checkpoint version: {}", bytes[4]),
+        ));
+    }
+    if bytes[5] != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported checkpoint flags: {}", bytes[5]),
+        ));
+    }
+    let cols = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let rows = u16::from_le_bytes([bytes[8], bytes[9]]);
+    let max_lines = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]);
+    let last_seq = u64::from_le_bytes([
+        bytes[14], bytes[15], bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21],
+    ]);
+    let payload_len = u32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]) as usize;
+    let stored_crc = u32::from_le_bytes([bytes[26], bytes[27], bytes[28], bytes[29]]);
+    if payload_len > MAX_CHECKPOINT_PAYLOAD_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("checkpoint payload length {payload_len} exceeds limit"),
+        ));
+    }
+    let expected_total = DCKP_HEADER_LEN
+        .checked_add(payload_len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "checkpoint length overflow"))?;
+    if bytes.len() != expected_total {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "checkpoint length mismatch: expected {expected_total} bytes, got {}",
+                bytes.len()
+            ),
+        ));
+    }
+    let payload = &bytes[DCKP_HEADER_LEN..];
+    let computed_crc = ieee_crc32_parts(&bytes[0..26], payload);
+    if computed_crc != stored_crc {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "checkpoint CRC32 mismatch: expected 0x{stored_crc:08x}, got 0x{computed_crc:08x}"
+            ),
+        ));
+    }
+    Ok(CheckpointHeader {
+        cols,
+        rows,
+        max_lines,
+        last_seq,
+    })
+}
+
 /// Reads and decodes a checkpoint file from `path`.
 pub fn read_checkpoint_file(path: &Path) -> io::Result<(CheckpointHeader, Vec<u8>)> {
     let bytes = fs::read(path)?;

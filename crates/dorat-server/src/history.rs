@@ -66,6 +66,8 @@ pub struct CapturedCheckpoint {
 #[derive(Debug)]
 pub enum CaptureOutcome {
     Captured(CapturedCheckpoint),
+    /// Tab is still dormant and unhydrated; its existing on-disk checkpoint/WAL must be preserved untouched.
+    PreserveExisting,
     AltScreen,
     NotGround,
     MissingOrClosed,
@@ -1272,6 +1274,7 @@ impl HistoryWorker {
                 st.needs_baseline_on_write = false;
                 true
             }
+            CaptureOutcome::PreserveExisting => false,
             CaptureOutcome::AltScreen => {
                 let st = self.tabs.entry(tab_id.to_string()).or_default();
                 st.in_alt_screen = true;

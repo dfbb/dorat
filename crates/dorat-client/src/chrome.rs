@@ -222,6 +222,9 @@ pub struct ChromeViewState {
     pub status_message: Option<String>,
     pub hovered_target: Option<HitTarget>,
     pub metrics: TopBarMetrics,
+    /// `true` once the first `StateSnapshot` from the server has been applied (defaults to `true`
+    /// for standalone layout tests; `false` during initial connect to suppress `"New Tab"` flash).
+    pub initial_sync_complete: bool,
 }
 
 impl Default for ChromeViewState {
@@ -260,6 +263,7 @@ impl Default for ChromeViewState {
             status_message: None,
             hovered_target: None,
             metrics: TopBarMetrics::default(),
+            initial_sync_complete: true,
         }
     }
 }
@@ -597,8 +601,10 @@ impl ChromeLayout {
         let term_w = (win_w - term_side_pad * 2.0).max(0.0);
         let terminal_viewport = RectF::new(term_x, term_y, term_w, term_h);
 
-        // Empty state for 0-tab workspaces (named or unnamed)
-        let empty_state = if state.tabs.is_empty() && active_tab.is_none() {
+        // Empty state for 0-tab workspaces (named or unnamed) — suppressed before initial
+        // `StateSnapshot` arrives so startup never flashes a misleading "No open tabs / New Tab".
+        let empty_state =
+            if state.initial_sync_complete && state.tabs.is_empty() && active_tab.is_none() {
             let msg = match active_ws.and_then(|w| w.name.as_deref()) {
                 Some(name) if !name.trim().is_empty() => format!("Workspace \"{name}\" has no tabs"),
                 _ => "No open tabs".to_string(),
@@ -714,6 +720,23 @@ impl ChromeLayout {
 
         // 1. Open foreground modal captures all clicks before popovers/topbar/terminal.
         if let Some(modal) = &self.modal {
+            // Keep Windows native-style caption controls usable even while a non-dismissible
+            // modal (such as Settings) is open, matching macOS native traffic-light behavior.
+            if let Some(btn) = &self.caption_close
+                && btn.rect.contains(x, y)
+            {
+                return HitTarget::CaptionClose;
+            }
+            if let Some(btn) = &self.caption_max
+                && btn.rect.contains(x, y)
+            {
+                return HitTarget::CaptionMax;
+            }
+            if let Some(btn) = &self.caption_min
+                && btn.rect.contains(x, y)
+            {
+                return HitTarget::CaptionMin;
+            }
             // Allow clicking the top-bar Settings button again to toggle Settings closed
             // while clicks anywhere on the terminal area stay captured (never hiding Settings).
             if self.settings_button.active && self.settings_button.rect.contains(x, y) {

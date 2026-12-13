@@ -583,6 +583,30 @@ fn macos_pid_cwd(pid: libc::c_int) -> Option<PathBuf> {
 
 impl Drop for PosixPty {
     fn drop(&mut self) {
+        // 1. Stop the reader thread first so no thread touches `master_fd` after we close it.
+        self.shutdown();
+
+        if let Some(handle) = self
+            .read_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            && handle.thread().id() != thread::current().id()
+        {
+            let _ = handle.join();
+        }
+
+        // 2. Close `master_fd` BEFORE killing/waiting on the child: on macOS XNU, closing
+        //    the master side immediately unblocks any slave `tty_close`/`ttydrain` flush so
+        //    the child can never deadlock in `?Es` (`P_WEXIT`) while `waitpid` waits for it.
+        if self.master_fd >= 0 {
+            unsafe {
+                libc::close(self.master_fd);
+            }
+            self.master_fd = -1;
+        }
+
+        // 3. Ensure child process group terminates and reap via `wait_thread`.
         if !self.shared.child_exited.load(Ordering::Acquire) {
             let _ = self.kill();
         }
@@ -597,20 +621,7 @@ impl Drop for PosixPty {
             let _ = handle.join();
         }
 
-        self.shutdown();
-
-        if let Some(handle) = self
-            .read_thread
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            && handle.thread().id() != thread::current().id()
-        {
-            let _ = handle.join();
-        }
-
         unsafe {
-            libc::close(self.master_fd);
             libc::close(self.exit_pipe_rd);
             libc::close(self.exit_pipe_wr);
             libc::close(self.shutdown_pipe_rd);

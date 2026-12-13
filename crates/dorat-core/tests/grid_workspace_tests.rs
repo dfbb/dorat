@@ -836,4 +836,14 @@ fn test_display_title_strips_duplicate_agent_spinner_and_emoji_prefixes() {
     // Manual custom_title is never altered.
     tab.custom_title = Some("🐋 My Tab".into());
     assert_eq!(tab.display_title(), "🐋 My Tab");
+
+    // Non-agent tabs keep ordinary status glyphs like ✓, while active agent tabs strip them.
+    assert_eq!(
+        sanitize_tab_display_title("✓ Build passed", false),
+        "✓ Build passed"
+    );
+    assert_eq!(
+        sanitize_tab_display_title("✓ Build passed", true),
+        "Build passed"
+    );
 }
