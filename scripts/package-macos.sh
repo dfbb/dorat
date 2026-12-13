@@ -74,4 +74,10 @@ EOF
 
 SIGN_IDENTITY="${DORAT_CODESIGN_IDENTITY:--}"
 codesign --force --deep --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"
-echo "Packaged ${APP_BUNDLE} successfully (signed with: ${SIGN_IDENTITY})."
+
+ZIP_PATH="${DIST_DIR}/dorat-macos-${ARCH}.zip"
+rm -f "${ZIP_PATH}"
+ditto -c -k --norsrc --keepParent "${APP_BUNDLE}" "${ZIP_PATH}"
+ZIP_SIZE_BYTES="$(stat -f%z "${ZIP_PATH}")"
+ZIP_SIZE_MB="$(awk "BEGIN {printf \"%.2f\", ${ZIP_SIZE_BYTES} / 1048576}")"
+echo "Packaged ${APP_BUNDLE} and ${ZIP_PATH} (${ZIP_SIZE_MB} MB, signed with: ${SIGN_IDENTITY})."
