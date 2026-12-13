@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="$PATH:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"
 TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target-macos}"
 DIST_DIR="${ROOT_DIR}/dist/macos"
 APP_BUNDLE="${DIST_DIR}/dorat.app"
@@ -15,7 +15,8 @@ fi
 RUST_TRIPLE="${ARCH}-apple-darwin"
 ZIG_TARGET="${ARCH}-macos"
 
-"${ROOT_DIR}/scripts/build-libghostty-vt.sh" "${ZIG_TARGET}" "${RUST_TRIPLE}"
+DORAT_VT_CACHE_ROOT="${TARGET_DIR}/ghostty-vt" \
+  "${ROOT_DIR}/scripts/build-libghostty-vt.sh" "${ZIG_TARGET}" "${RUST_TRIPLE}"
 
 echo "Building dorat release binary (${RUST_TRIPLE})..."
 (

@@ -17,6 +17,7 @@ jobs:
 
   macos:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - runner: macos-15
@@ -28,8 +29,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -43,12 +42,13 @@ jobs:
           DORAT_GHOSTTY_VT_LIB_DIR: ${{ github.workspace }}/target-macos/ghostty-vt/${{ matrix.rust_triple }}
         run: |
           cargo clippy --workspace --tests -- -D warnings
-          cargo test --workspace
+          cargo test --workspace -- --test-threads=4
       - name: Package macOS App Bundle
         run: ./scripts/package-macos.sh
 
   windows:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - runner: windows-2022
@@ -60,8 +60,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.rust_triple }}
@@ -75,4 +73,8 @@ jobs:
           ./scripts/package-windows.ps1 -Arch ${{ matrix.arch }}
           $env:DORAT_GHOSTTY_VT_LIB_DIR = "${{ github.workspace }}\target\ghostty-vt\${{ matrix.rust_triple }}"
           cargo clippy --workspace --tests -- -D warnings
-          cargo test --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p dorat-core -p dorat-vt -p dorat-tunnel -p dorat-client -p dorat-gui -p dorat-pty
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p dorat-server --lib --test agent_status_tests --test tunnel_manager_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

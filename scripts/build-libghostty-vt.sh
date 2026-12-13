@@ -2,7 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-GHOSTTY_DIR="${ROOT_DIR}/3rd/ghostty"
+GHOSTTY_DIR="${DORAT_GHOSTTY_DIR:-${ROOT_DIR}/3rd/ghostty}"
+GHOSTTY_REPO="${DORAT_GHOSTTY_REPO:-https://github.com/ghostty-org/ghostty.git}"
 TAG="vt-1.1.0"
 EXPECTED_COMMIT="58deb5fb92503433c9da25047f9e7932b0ef1a2c"
 
@@ -32,11 +33,20 @@ OUT_ROOT="${DORAT_VT_CACHE_ROOT:-${ROOT_DIR}/target-macos/ghostty-vt}"
 OUT_PREFIX="${OUT_ROOT}/${RUST_TRIPLE}"
 DEPS_CACHE="${OUT_ROOT}/zig-deps-cache"
 
-export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/usr/local/opt/llvm/bin:/usr/local/opt/lld/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="$PATH:$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/usr/local/opt/llvm/bin:/usr/local/opt/lld/bin:/opt/homebrew/bin:/usr/local/bin"
 ZIG_BIN="${ZIG:-$(command -v zig || true)}"
 if [[ -z "${ZIG_BIN}" ]]; then
   echo "zig 0.17.x not found in PATH" >&2
   exit 1
+fi
+
+if [[ ! -d "${GHOSTTY_DIR}/.git" ]]; then
+  echo "Cloning upstream ghostty ${TAG} into ${GHOSTTY_DIR}..."
+  mkdir -p "$(dirname "${GHOSTTY_DIR}")"
+  git clone --depth 1 --branch "${TAG}" "${GHOSTTY_REPO}" "${GHOSTTY_DIR}"
+elif ! git -C "${GHOSTTY_DIR}" rev-parse --verify "${TAG}^{commit}" >/dev/null 2>&1; then
+  echo "Fetching ghostty tag ${TAG} in ${GHOSTTY_DIR}..."
+  git -C "${GHOSTTY_DIR}" fetch --depth 1 origin "refs/tags/${TAG}:refs/tags/${TAG}"
 fi
 
 ACTUAL_COMMIT="$(git -C "${GHOSTTY_DIR}" rev-parse "${TAG}^{commit}")"
