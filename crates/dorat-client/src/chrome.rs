@@ -7,6 +7,7 @@
 use dorat_core::Rgb;
 use dorat_core::config::Config;
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
+use dorat_core::i18n::{Language, StrKey, t, tf};
 use dorat_core::icons::{UiIconId, resolve_workspace_icon, workspace_icon_index};
 use dorat_core::protocol::{RemoteTunnelState, TunnelLogEntry};
 use dorat_core::workspace::{TabAgentStatus, TabExitState, TabId, TabMeta, Workspace, WorkspaceId};
@@ -15,7 +16,7 @@ use crate::content_processor::CellSpan;
 use crate::modals::{
     ActiveModal, ContextMenuAction, ContextMenuLayout, ContextMenuState, InlineTabRename,
     ModalAction, ModalLayout, ModalLayoutInput, compute_context_menu_layout, compute_modal_layout,
-    tunnel_stage_label,
+    measure_button_width, tunnel_stage_label,
 };
 use crate::render_scene::IconAtlasKind;
 
@@ -358,6 +359,7 @@ impl ChromeLayout {
     ) -> Self {
         let win_w = if win_w.is_finite() { win_w.max(0.0) } else { 0.0 };
         let win_h = if win_h.is_finite() { win_h.max(0.0) } else { 0.0 };
+        let lang = state.config.resolved_language();
         let bar_h = state.metrics.height_pt.max(24.0);
         let topbar_rect = RectF::new(0.0, 0.0, win_w, bar_h);
         let btn_y = ((bar_h - BTN_H) * 0.5).max(0.0);
@@ -407,7 +409,7 @@ impl ChromeLayout {
         let settings_button = ChromeButton {
             rect: RectF::new(cursor_x, btn_y, SETTINGS_BTN_W, BTN_H),
             label: String::new(),
-            sublabel: Some("Settings".to_string()),
+            sublabel: Some(t(lang, StrKey::ChromeSettings).to_string()),
             target: HitTarget::SettingsButton,
             enabled: true,
             active: settings_active,
@@ -473,7 +475,7 @@ impl ChromeLayout {
         let new_tab_button = ChromeButton {
             rect: RectF::new(new_tab_x, btn_y, NEW_TAB_BTN_W, BTN_H),
             label: String::new(),
-            sublabel: Some("New Tab".to_string()),
+            sublabel: Some(t(lang, StrKey::ChromeNewTab).to_string()),
             target: HitTarget::NewTabButton,
             enabled: true,
             active: false,
@@ -556,11 +558,25 @@ impl ChromeLayout {
             TabExitState::ExitedAbnormal { code, signal } => {
                 let banner_rect = RectF::new(0.0, content_y, win_w, EXIT_BANNER_HEIGHT);
                 content_y += EXIT_BANNER_HEIGHT;
+                let code_str = code.to_string();
                 let message = match signal {
-                    Some(sig) => format!("Process terminated by signal {sig} (exit code {code})"),
-                    None => format!("Process exited with code {code}"),
+                    Some(sig) => {
+                        let sig_str = sig.to_string();
+                        tf(
+                            lang,
+                            StrKey::ChromeExitBannerSignal,
+                            &[("signal", sig_str.as_str()), ("code", code_str.as_str())],
+                        )
+                    }
+                    None => tf(
+                        lang,
+                        StrKey::ChromeExitBannerCode,
+                        &[("code", code_str.as_str())],
+                    ),
                 };
-                let restart_w = 84.0_f32;
+                let restart_label = t(lang, StrKey::ChromeRestart);
+                let restart_w =
+                    measure_button_width(restart_label, false, 84.0, (win_w * 0.35).max(84.0));
                 let restart_h = 24.0_f32;
                 let restart_rect = RectF::new(
                     (win_w - restart_w - 12.0).max(8.0),
@@ -575,7 +591,7 @@ impl ChromeLayout {
                     message,
                     restart_button: ChromeButton {
                         rect: restart_rect,
-                        label: "Restart".to_string(),
+                        label: restart_label.to_string(),
                         sublabel: None,
                         target: restart_target.clone(),
                         enabled: true,
@@ -602,14 +618,30 @@ impl ChromeLayout {
         let terminal_viewport = RectF::new(term_x, term_y, term_w, term_h);
 
         // Empty state for 0-tab workspaces (named or unnamed) — suppressed before initial
-        // `StateSnapshot` arrives so startup never flashes a misleading "No open tabs / New Tab".
-        let empty_state =
-            if state.initial_sync_complete && state.tabs.is_empty() && active_tab.is_none() {
+        // `StateSnapshot` arrives or while a blocking remote lifecycle modal is shown so startup
+        // and disconnect overlays never flash a misleading "No open tabs / New Tab".
+        let empty_state = if state.initial_sync_complete
+            && state.tabs.is_empty()
+            && active_tab.is_none()
+            && !matches!(
+                state.active_modal,
+                ActiveModal::RemoteConnecting { .. }
+                    | ActiveModal::RemoteConnectFailed { .. }
+                    | ActiveModal::RemoteServerStopped { .. }
+            ) {
             let msg = match active_ws.and_then(|w| w.name.as_deref()) {
-                Some(name) if !name.trim().is_empty() => format!("Workspace \"{name}\" has no tabs"),
-                _ => "No open tabs".to_string(),
+                Some(name) if !name.trim().is_empty() => {
+                    tf(lang, StrKey::ChromeWorkspaceHasNoTabs, &[("name", name)])
+                }
+                _ => t(lang, StrKey::ChromeNoOpenTabs).to_string(),
             };
-            let btn_w = 128.0_f32;
+            let new_tab_label = t(lang, StrKey::ChromeNewTab);
+            let btn_w = measure_button_width(
+                new_tab_label,
+                true,
+                128.0,
+                (terminal_viewport.w - 16.0).max(128.0),
+            );
             let btn_h = 32.0_f32;
             let cx = terminal_viewport.x + (terminal_viewport.w - btn_w) * 0.5;
             let cy = terminal_viewport.y + (terminal_viewport.h - btn_h) * 0.5 + 16.0;
@@ -617,7 +649,7 @@ impl ChromeLayout {
                 message: msg,
                 new_tab_button: ChromeButton {
                     rect: RectF::new(cx.max(8.0), cy.max(term_y + 24.0), btn_w, btn_h),
-                    label: "New Tab".to_string(),
+                    label: new_tab_label.to_string(),
                     sublabel: None,
                     target: HitTarget::EmptyStateNewTab,
                     enabled: true,
@@ -642,6 +674,7 @@ impl ChromeLayout {
                 win_w,
                 win_h,
                 state,
+                lang,
             )),
             PopoverKind::Settings => Some(build_settings_popover(
                 settings_button.rect.x,
@@ -649,6 +682,7 @@ impl ChromeLayout {
                 win_w,
                 win_h,
                 state,
+                lang,
             )),
         };
 
@@ -674,7 +708,7 @@ impl ChromeLayout {
 
         // Selection context menu layout
         let context_menu = state.context_menu.as_ref().map(|menu| {
-            compute_context_menu_layout(menu, win_w, win_h, state.hovered_target.as_ref())
+            compute_context_menu_layout(menu, win_w, win_h, state.hovered_target.as_ref(), lang)
         });
 
         Self {
@@ -840,6 +874,7 @@ fn build_workspace_popover(
     win_w: f32,
     win_h: f32,
     state: &ChromeViewState,
+    lang: Language,
 ) -> PopoverLayout {
     let pop_w = 316.0_f32.min((win_w - 16.0).max(200.0));
     let pop_x = anchor_x.clamp(8.0, (win_w - pop_w - 8.0).max(8.0));
@@ -862,8 +897,13 @@ fn build_workspace_popover(
             .name
             .as_deref()
             .filter(|n| !n.trim().is_empty())
-            .unwrap_or("(Unnamed)");
-        let label = format!("{name} ({})", ws.tab_ids.len());
+            .unwrap_or_else(|| t(lang, StrKey::CommonUnnamed));
+        let count_str = ws.tab_ids.len().to_string();
+        let label = tf(
+            lang,
+            StrKey::ChromeWorkspaceTabCount,
+            &[("name", name), ("count", count_str.as_str())],
+        );
         let ws_icon_meta = resolve_workspace_icon(&ws.icon);
 
         // Workspace preset icon button (clicking opens the foreground icon picker modal)
@@ -872,7 +912,7 @@ fn build_workspace_popover(
         items.push(ChromeButton {
             rect: RectF::new(pop_x + pad, y, icon_btn_w, row_h),
             label: String::new(),
-            sublabel: Some("Change Icon".to_string()),
+            sublabel: Some(t(lang, StrKey::ChromeChangeIcon).to_string()),
             target: icon_toggle_target.clone(),
             enabled: true,
             active: false,
@@ -904,7 +944,7 @@ fn build_workspace_popover(
         items.push(ChromeButton {
             rect: RectF::new(select_x + select_w + gap, y, small_w, row_h),
             label: String::new(),
-            sublabel: Some("Rename".to_string()),
+            sublabel: Some(t(lang, StrKey::CommonRename).to_string()),
             target: rename_target.clone(),
             enabled: true,
             active: false,
@@ -920,7 +960,7 @@ fn build_workspace_popover(
         items.push(ChromeButton {
             rect: RectF::new(select_x + select_w + small_w + gap * 2.0, y, small_w, row_h),
             label: String::new(),
-            sublabel: Some("Delete".to_string()),
+            sublabel: Some(t(lang, StrKey::CommonDelete).to_string()),
             target: delete_target.clone(),
             enabled: true,
             active: false,
@@ -938,7 +978,7 @@ fn build_workspace_popover(
     let create_target = HitTarget::PopoverItem(PopoverAction::CreateWorkspace);
     items.push(ChromeButton {
         rect: RectF::new(pop_x + pad, y, inner_w, row_h),
-        label: "New Workspace".to_string(),
+        label: t(lang, StrKey::ChromeNewWorkspace).to_string(),
         sublabel: None,
         target: create_target.clone(),
         enabled: true,
@@ -957,7 +997,7 @@ fn build_workspace_popover(
     PopoverLayout {
         kind: PopoverKind::Workspace,
         rect: RectF::new(pop_x, anchor_y, pop_w, pop_h),
-        title: "Workspaces".to_string(),
+        title: t(lang, StrKey::ChromeWorkspaces).to_string(),
         notices,
         items,
     }
@@ -969,6 +1009,7 @@ fn build_settings_popover(
     win_w: f32,
     win_h: f32,
     state: &ChromeViewState,
+    lang: Language,
 ) -> PopoverLayout {
     let pop_w = 296.0_f32.min((win_w - 16.0).max(180.0));
     let pop_x = anchor_x.clamp(8.0, (win_w - pop_w - 8.0).max(8.0));
@@ -978,44 +1019,79 @@ fn build_settings_popover(
     let gap = 5.0_f32;
 
     let mut notices = Vec::new();
+    let clients_str = state.connected_clients.to_string();
     if state.is_remote {
         let host = state
             .remote_host_label
             .as_deref()
-            .unwrap_or("remote server");
-        notices.push(format!("Connected to {host} (local appearance)"));
+            .unwrap_or_else(|| t(lang, StrKey::CommonRemoteServer));
+        notices.push(tf(
+            lang,
+            StrKey::ChromeConnectedToRemoteAppearance,
+            &[("host", host)],
+        ));
     } else if let Some(addr) = &state.remote_listening {
-        notices.push(format!(
-            "Remote: {addr} ({} client(s))",
-            state.connected_clients
+        notices.push(tf(
+            lang,
+            StrKey::ChromeRemoteListeningClients,
+            &[("addr", addr.as_str()), ("count", clients_str.as_str())],
         ));
     } else {
-        notices.push(format!("Local server ({} client(s))", state.connected_clients));
+        notices.push(tf(
+            lang,
+            StrKey::ChromeLocalServerClients,
+            &[("count", clients_str.as_str())],
+        ));
     }
-    if !state.is_remote && (state.remote_enabled || !matches!(state.remote_tunnel, RemoteTunnelState::Disabled)) {
+    if !state.is_remote
+        && (state.remote_enabled || !matches!(state.remote_tunnel, RemoteTunnelState::Disabled))
+    {
         let tunnel_line = match &state.remote_tunnel {
             RemoteTunnelState::Disabled => None,
             RemoteTunnelState::Connecting {
                 stage,
                 progress_pct,
                 ..
-            } => Some(format!(
-                "Tunnel: {} ({progress_pct}%)",
-                tunnel_stage_label(*stage)
-            )),
+            } => {
+                let pct_str = progress_pct.to_string();
+                Some(tf(
+                    lang,
+                    StrKey::ChromeTunnelProgress,
+                    &[
+                        ("stage", tunnel_stage_label(*stage, lang)),
+                        ("pct", pct_str.as_str()),
+                    ],
+                ))
+            }
             RemoteTunnelState::Connected {
                 public_url,
                 rtt_ms,
                 ..
             } => match rtt_ms {
-                Some(ms) => Some(format!("Public: {public_url} ({ms} ms)")),
-                None => Some(format!("Public: {public_url}")),
+                Some(ms) => {
+                    let ms_str = ms.to_string();
+                    Some(tf(
+                        lang,
+                        StrKey::ChromeTunnelPublicWithRtt,
+                        &[("url", public_url.as_str()), ("ms", ms_str.as_str())],
+                    ))
+                }
+                None => Some(tf(
+                    lang,
+                    StrKey::ChromeTunnelPublic,
+                    &[("url", public_url.as_str())],
+                )),
             },
             RemoteTunnelState::Reconnecting { attempt, .. } => {
-                Some(format!("Tunnel: Reconnecting (#{attempt})"))
+                let attempt_str = attempt.to_string();
+                Some(tf(
+                    lang,
+                    StrKey::ChromeTunnelReconnecting,
+                    &[("attempt", attempt_str.as_str())],
+                ))
             }
             RemoteTunnelState::Error { .. } => {
-                Some("Tunnel: Error (see Settings -> Remote)".to_string())
+                Some(t(lang, StrKey::ChromeTunnelErrorSeeSettings).to_string())
             }
         };
         if let Some(line) = tunnel_line {
@@ -1023,10 +1099,10 @@ fn build_settings_popover(
         }
     }
     if state.conpty_fallback {
-        notices.push("Using system kernel32 ConPTY fallback".to_string());
+        notices.push(t(lang, StrKey::ChromeConptyFallback).to_string());
     }
     if state.version_skew_notice {
-        notices.push("Newer dorat available — restart server when idle".to_string());
+        notices.push(t(lang, StrKey::ChromeNewerVersionAvailable).to_string());
     }
     if let Some(msg) = &state.status_message {
         notices.push(msg.clone());
@@ -1053,7 +1129,11 @@ fn build_settings_popover(
     });
     items.push(ChromeButton {
         rect: RectF::new(pop_x + pad + step_w + gap, y, mid_w, row_h),
-        label: format!("Theme: {}", state.theme_name),
+        label: tf(
+            lang,
+            StrKey::ChromeThemeLabel,
+            &[("name", state.theme_name.as_str())],
+        ),
         sublabel: None,
         target: HitTarget::PopoverItem(PopoverAction::NextTheme),
         enabled: true,
@@ -1121,6 +1201,7 @@ fn build_settings_popover(
     y += row_h + gap;
 
     let opacity_pct = (state.opacity * 100.0).round() as u32;
+    let opacity_pct_str = opacity_pct.to_string();
     items.push(ChromeButton {
         rect: RectF::new(pop_x + pad, y, step_w, row_h),
         label: "-".to_string(),
@@ -1136,7 +1217,11 @@ fn build_settings_popover(
     });
     items.push(ChromeButton {
         rect: RectF::new(pop_x + pad + step_w + gap, y, mid_w, row_h),
-        label: format!("Opacity: {opacity_pct}%"),
+        label: tf(
+            lang,
+            StrKey::ChromeOpacityLabel,
+            &[("pct", opacity_pct_str.as_str())],
+        ),
         sublabel: None,
         target: HitTarget::PopoverBackground,
         enabled: false,
@@ -1165,8 +1250,8 @@ fn build_settings_popover(
     if state.is_remote {
         items.push(ChromeButton {
             rect: RectF::new(pop_x + pad, y, inner_w, row_h),
-            label: "Fit Remote PTY".to_string(),
-            sublabel: Some("Resize remote PTY to this window".to_string()),
+            label: t(lang, StrKey::ChromeFitRemotePty).to_string(),
+            sublabel: Some(t(lang, StrKey::ChromeFitRemotePtySub).to_string()),
             target: HitTarget::PopoverItem(PopoverAction::FitRemotePty),
             enabled: true,
             active: true,
@@ -1179,15 +1264,15 @@ fn build_settings_popover(
         y += row_h + gap;
     } else {
         let toggle_label = if state.remote_enabled {
-            "Remote Access: On (Click to disable)".to_string()
+            t(lang, StrKey::ChromeRemoteAccessOnToggle).to_string()
         } else {
-            "Remote Access: Off (Click to enable)".to_string()
+            t(lang, StrKey::ChromeRemoteAccessOffToggle).to_string()
         };
         items.push(ChromeButton {
             rect: RectF::new(pop_x + pad, y, inner_w, row_h),
             label: toggle_label,
             sublabel: if !state.remote_enabled && !state.remote_password_configured {
-                Some("Auto-generates 32-char password on enable".to_string())
+                Some(t(lang, StrKey::ChromeRemoteAutoPasswordSub).to_string())
             } else {
                 None
             },
@@ -1205,7 +1290,7 @@ fn build_settings_popover(
 
     items.push(ChromeButton {
         rect: RectF::new(pop_x + pad, y, inner_w, row_h),
-        label: "Open config.toml".to_string(),
+        label: t(lang, StrKey::ChromeOpenConfigToml).to_string(),
         sublabel: None,
         target: HitTarget::PopoverItem(PopoverAction::OpenConfigFile),
         enabled: true,
@@ -1223,7 +1308,7 @@ fn build_settings_popover(
             let half_w = (inner_w - gap) * 0.5;
             items.push(ChromeButton {
                 rect: RectF::new(pop_x + pad, y, half_w, row_h),
-                label: "Confirm Stop All".to_string(),
+                label: t(lang, StrKey::ChromeConfirmStopAll).to_string(),
                 sublabel: None,
                 target: HitTarget::PopoverItem(PopoverAction::StopServerConfirm),
                 enabled: true,
@@ -1236,7 +1321,7 @@ fn build_settings_popover(
             });
             items.push(ChromeButton {
                 rect: RectF::new(pop_x + pad + half_w + gap, y, half_w, row_h),
-                label: "Cancel".to_string(),
+                label: t(lang, StrKey::CommonCancel).to_string(),
                 sublabel: None,
                 target: HitTarget::PopoverItem(PopoverAction::StopServerCancel),
                 enabled: true,
@@ -1250,7 +1335,7 @@ fn build_settings_popover(
         } else {
             items.push(ChromeButton {
                 rect: RectF::new(pop_x + pad, y, inner_w, row_h),
-                label: "Stop Background Server & Quit".to_string(),
+                label: t(lang, StrKey::ChromeStopBackgroundServerQuit).to_string(),
                 sublabel: None,
                 target: HitTarget::PopoverItem(PopoverAction::StopServerRequest),
                 enabled: true,
@@ -1273,9 +1358,9 @@ fn build_settings_popover(
         kind: PopoverKind::Settings,
         rect: RectF::new(pop_x, anchor_y, pop_w, pop_h),
         title: if state.is_remote {
-            "Settings (Remote)".to_string()
+            t(lang, StrKey::ChromeSettingsRemote).to_string()
         } else {
-            "Settings".to_string()
+            t(lang, StrKey::ChromeSettings).to_string()
         },
         notices,
         items,

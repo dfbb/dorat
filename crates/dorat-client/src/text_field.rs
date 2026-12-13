@@ -37,7 +37,10 @@ pub struct TextFieldState {
     pub preedit: String,
     /// When `true`, displays `'•'` characters unless `reveal_password == true`.
     pub password: bool,
-    /// Allows toggling plaintext display for a password field.
+    /// Optional substring marker (e.g. `"#token="`) after which characters are masked with
+    /// `'•'` unless `reveal_password == true`.
+    pub mask_after_marker: Option<&'static str>,
+    /// Allows toggling plaintext display for a password or partially masked field.
     pub reveal_password: bool,
     /// Faint placeholder displayed when `text` and `preedit` are both empty.
     pub placeholder: String,
@@ -50,7 +53,7 @@ pub struct TextFieldState {
 impl fmt::Debug for TextFieldState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut ds = f.debug_struct("TextFieldState");
-        if self.password {
+        if self.password || self.mask_after_marker.is_some() {
             ds.field("text", &"[REDACTED]");
             ds.field(
                 "preedit",
@@ -68,6 +71,7 @@ impl fmt::Debug for TextFieldState {
             .field("selection_anchor", &self.selection_anchor)
             .field("scroll_x", &self.scroll_x)
             .field("password", &self.password)
+            .field("mask_after_marker", &self.mask_after_marker)
             .field("reveal_password", &self.reveal_password)
             .field("placeholder", &self.placeholder)
             .field("error", &self.error)
@@ -92,6 +96,7 @@ impl TextFieldState {
             scroll_x: 0.0,
             preedit: String::new(),
             password: false,
+            mask_after_marker: None,
             reveal_password: false,
             placeholder: String::new(),
             error: None,
@@ -108,16 +113,30 @@ impl TextFieldState {
         self
     }
 
+    pub fn with_mask_after_marker(mut self, marker: &'static str) -> Self {
+        self.mask_after_marker = Some(marker);
+        self
+    }
+
     pub fn char_len(&self) -> usize {
         self.text.chars().count()
     }
 
     pub fn is_masked(&self) -> bool {
-        self.password && !self.reveal_password
+        if self.reveal_password {
+            return false;
+        }
+        if self.password {
+            return true;
+        }
+        if let Some(marker) = self.mask_after_marker {
+            return self.text.contains(marker);
+        }
+        false
     }
 
     pub fn toggle_reveal(&mut self) {
-        if self.password {
+        if self.password || self.mask_after_marker.is_some() {
             self.reveal_password = !self.reveal_password;
         }
     }
@@ -174,13 +193,31 @@ impl TextFieldState {
         Some(self.text[start_byte..end_byte].to_string())
     }
 
-    /// Returns the string shown on screen (masked with `'•'` when `is_masked()`).
+    /// Returns the string shown on screen (masked with `'•'` when `password` or after
+    /// `mask_after_marker` unless `reveal_password == true`).
     pub fn display_text(&self) -> String {
-        if self.is_masked() {
-            "\u{2022}".repeat(self.char_len())
-        } else {
-            self.text.clone()
+        if self.reveal_password {
+            return self.text.clone();
         }
+        if self.password {
+            return "\u{2022}".repeat(self.char_len());
+        }
+        if let Some(marker) = self.mask_after_marker
+            && let Some(pos) = self.text.find(marker)
+        {
+            let prefix_end = pos + marker.len();
+            let prefix = &self.text[..prefix_end];
+            let suffix = &self.text[prefix_end..];
+            let masked_chars = suffix.chars().count();
+            let mut out =
+                String::with_capacity(prefix.len() + masked_chars * '\u{2022}'.len_utf8());
+            out.push_str(prefix);
+            for _ in 0..masked_chars {
+                out.push('\u{2022}');
+            }
+            return out;
+        }
+        self.text.clone()
     }
 
     /// Returns `(display_string_with_preedit, preedit_start_char, preedit_end_char)`.
@@ -192,7 +229,19 @@ impl TextFieldState {
         }
         let byte_pos = char_to_byte_idx(&base, cursor);
         let preedit_chars = self.preedit.chars().count();
-        let preedit_display: std::borrow::Cow<'_, str> = if self.is_masked() {
+        let mask_preedit = if self.reveal_password {
+            false
+        } else if self.password {
+            true
+        } else if let Some(marker) = self.mask_after_marker
+            && let Some(pos) = self.text.find(marker)
+        {
+            let marker_end_chars = self.text[..pos + marker.len()].chars().count();
+            cursor >= marker_end_chars
+        } else {
+            false
+        };
+        let preedit_display: std::borrow::Cow<'_, str> = if mask_preedit {
             std::borrow::Cow::Owned("\u{2022}".repeat(preedit_chars))
         } else {
             std::borrow::Cow::Borrowed(self.preedit.as_str())

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use dorat_core::config::{
     Config, ConfigPatch, ConfigWriteError, DEFAULT_FONT_SIZE, MAX_FONT_SIZE,
     MAX_HISTORY_SCREEN_MAX_LINES, MAX_HISTORY_SHELL_MAX_ENTRIES, MAX_OPACITY,
@@ -16,13 +17,15 @@ use dorat_core::config::{
     update_config_in_place_batch,
 };
 use dorat_core::grid::compute_desktop_target_grid;
+use dorat_core::i18n::{Language, StrKey, t, tf};
 use dorat_core::icons::pick_random_workspace_icon_id;
 use dorat_core::keybindings::{KeyActionId, KeyBinding, KeyCode, KeyMods, KeybindingsConfig};
 use dorat_core::protocol::{
-    ClientControl, ClientKind, ProtocolError, RemoteTunnelState, WireFrame,
+    ClientControl, ClientKind, MAX_WIRE_BATCH_FRAMES, ProtocolError, RemoteTunnelState, WireFrame,
 };
 use dorat_core::security::{
-    MIN_REMOTE_PASSWORD_LEN, format_remote_url_with_token, generate_remote_password,
+    MIN_REMOTE_PASSWORD_LEN, NormalizedRemoteUrl, SecurityError, format_remote_url_with_token,
+    generate_remote_password, parse_remote_host_with_token,
 };
 use dorat_core::workspace::{TabId, WorkspaceId};
 use dorat_vt::{KeyInput, MouseInput, VtError};
@@ -33,8 +36,8 @@ use tokio::sync::{Notify, mpsc, watch};
 use crate::chrome::{HitTarget, PlatformChrome, PopoverAction, PopoverKind};
 use crate::content_processor::build_search_url;
 use crate::modals::{
-    ActiveModal, ContextMenuAction, ModalAction, SettingsCategory, compose_theme_spec,
-    format_tunnel_log_entry,
+    ActiveModal, ContextMenuAction, ModalAction, RemoteLoginReturn, RemoteStopReason,
+    SettingsCategory, compose_theme_spec, format_tunnel_log_entry,
 };
 use crate::render_scene::SceneFrame;
 use crate::session_view::{ClientViewError, ViewEffects, WindowSessionView};
@@ -49,6 +52,9 @@ const WORKSPACE_COLOR_CYCLE: &[&str] = &[
 const CONFIG_RELOAD_DEBOUNCE: Duration = Duration::from_millis(200);
 const MAX_DIRECT_THEME_FILE_WATCHES: usize = 64;
 const REMOTE_RTT_POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// Maximum wall-clock time allowed for initial remote connection (dial + handshake + first snapshot).
+pub const REMOTE_INITIAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const OUTBOUND_COALESCE_MAX_BYTES: usize = 16 * 1024;
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, PartialEq)]
@@ -68,10 +74,17 @@ pub enum ClientAction {
     SetFontPreview(Option<String>),
     SetCursorHand(bool),
     MinimizeWindow,
+    SwitchToLocalMode,
+    SwitchToRemoteMode {
+        url: NormalizedRemoteUrl,
+        password: String,
+    },
+    ParkRemoteTransport,
+    RebuildNativeMenus,
 }
 
-/// Custom `Debug` redacts `CopyClipboard` payloads so copied remote tokens or
-/// `#token=` URLs never leak into logs or panic traces.
+/// Custom `Debug` redacts `CopyClipboard` payloads and `SwitchToRemoteMode.password` so copied
+/// remote tokens or `#token=` URLs never leak into logs or panic traces.
 impl fmt::Debug for ClientAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -97,6 +110,14 @@ impl fmt::Debug for ClientAction {
             Self::SetFontPreview(opt) => f.debug_tuple("SetFontPreview").field(opt).finish(),
             Self::SetCursorHand(hand) => f.debug_tuple("SetCursorHand").field(hand).finish(),
             Self::MinimizeWindow => f.write_str("MinimizeWindow"),
+            Self::SwitchToLocalMode => f.write_str("SwitchToLocalMode"),
+            Self::SwitchToRemoteMode { url, .. } => f
+                .debug_struct("SwitchToRemoteMode")
+                .field("url", url)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::ParkRemoteTransport => f.write_str("ParkRemoteTransport"),
+            Self::RebuildNativeMenus => f.write_str("RebuildNativeMenus"),
         }
     }
 }
@@ -173,9 +194,18 @@ pub struct PreparedScene {
     pub scene: SceneFrame,
 }
 
+enum TransportCommand {
+    CancelRemote,
+    SwitchToLocal { endpoint: Endpoint },
+    SwitchToRemote { endpoint: Endpoint },
+    ParkRemote,
+    RetryRemote,
+}
+
 struct RuntimeShared {
     view: Mutex<WindowSessionView>,
     dirty_gen: AtomicU64,
+    is_remote: AtomicBool,
     actions: Mutex<Vec<ClientAction>>,
     shutting_down_server: AtomicBool,
     rtt_poll_notify: Notify,
@@ -186,9 +216,12 @@ impl RuntimeShared {
     fn with_view_mut<R>(&self, f: impl FnOnce(&mut WindowSessionView) -> R) -> R {
         let mut view = self.view.lock().unwrap_or_else(|e| e.into_inner());
         let poll_before = view.needs_remote_rtt_poll();
+        let echo_before = view.local_echo_expiry_deadline().is_some();
         let res = f(&mut view);
         self.dirty_gen.store(view.dirty_gen(), Ordering::SeqCst);
-        if view.needs_remote_rtt_poll() != poll_before {
+        if view.needs_remote_rtt_poll() != poll_before
+            || view.local_echo_expiry_deadline().is_some() != echo_before
+        {
             self.rtt_poll_notify.notify_one();
         }
         res
@@ -223,8 +256,8 @@ impl RuntimeShared {
 pub struct ClientRuntime {
     shared: Arc<RuntimeShared>,
     config_path: PathBuf,
-    is_remote: bool,
     outbound_tx: mpsc::UnboundedSender<WireFrame>,
+    cmd_tx: mpsc::UnboundedSender<TransportCommand>,
     shutdown_tx: watch::Sender<bool>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -240,19 +273,46 @@ impl ClientRuntime {
         local_config: Config,
         waker: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, ClientError> {
-        let is_remote = endpoint.is_remote() || !client_kind.is_local();
-        let remote_label = if is_remote {
+        let state_dir = match &endpoint {
+            Endpoint::Local { state_dir } => state_dir.clone(),
+            Endpoint::Remote { .. } => dorat_core::state_dir(),
+        };
+        Self::spawn_with_state_dir(
+            endpoint,
+            client_kind,
+            config_path,
+            state_dir,
+            local_config,
+            waker,
+        )
+    }
+
+    /// Spawns a `ClientRuntime` with an explicit `state_dir` for encrypted remembered remote
+    /// login storage (`remote_login.enc`).
+    pub fn spawn_with_state_dir(
+        endpoint: Endpoint,
+        client_kind: ClientKind,
+        config_path: PathBuf,
+        state_dir: PathBuf,
+        local_config: Config,
+        waker: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self, ClientError> {
+        let is_remote = !client_kind.is_local();
+        let initial_remote_login_mode = client_kind == ClientKind::RemoteDesktop;
+        let remote_label = if endpoint.is_remote() || is_remote {
             Some(endpoint.display_label())
         } else {
             None
         };
         let initial_theme_spec = local_config.theme.clone();
         let view = WindowSessionView::new(client_kind, local_config, true, remote_label)
-            .with_config_path(&config_path);
+            .with_config_path(&config_path)
+            .with_state_dir(state_dir);
         let initial_dirty_gen = view.dirty_gen();
         let shared = Arc::new(RuntimeShared {
             view: Mutex::new(view),
             dirty_gen: AtomicU64::new(initial_dirty_gen),
+            is_remote: AtomicBool::new(is_remote),
             actions: Mutex::new(Vec::new()),
             shutting_down_server: AtomicBool::new(false),
             rtt_poll_notify: Notify::new(),
@@ -260,6 +320,7 @@ impl ClientRuntime {
         });
 
         let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         // Register filesystem watches synchronously before returning so external edits
@@ -293,9 +354,11 @@ impl ClientRuntime {
                     });
                     run_transport_loop(
                         endpoint,
+                        initial_remote_login_mode,
                         bg_shared,
                         bg_outbound_tx,
                         outbound_rx,
+                        cmd_rx,
                         shutdown_rx,
                     )
                     .await;
@@ -310,8 +373,8 @@ impl ClientRuntime {
         Ok(Self {
             shared,
             config_path,
-            is_remote,
             outbound_tx,
+            cmd_tx,
             shutdown_tx,
             thread: Mutex::new(Some(handle)),
         })
@@ -598,11 +661,14 @@ impl ClientRuntime {
                                 ) {
                                     new_actions.push(ClientAction::OpenExternalUrl(url));
                                 } else {
+                                    let lang = view.resolved_language();
                                     let mut eff = ViewEffects::default();
                                     view.replace_active_modal(
                                         ActiveModal::Notice {
-                                            title: "Invalid Search URL Template".to_string(),
-                                            message: "Check content.search_url_template in Settings (must be http(s):// containing {query}).".to_string(),
+                                            title: t(lang, StrKey::RuntimeInvalidSearchUrlTitle)
+                                                .to_string(),
+                                            message: t(lang, StrKey::RuntimeInvalidSearchUrlBody)
+                                                .to_string(),
                                         },
                                         &mut eff,
                                     );
@@ -743,6 +809,10 @@ impl ClientRuntime {
     ) {
         match &view.active_modal {
             ActiveModal::None => return,
+            ActiveModal::RemoteConnecting { .. }
+            | ActiveModal::RemoteConnectFailed { .. }
+            | ActiveModal::RemoteServerStopped { .. }
+            | ActiveModal::RemoteLogin { .. } => return,
             ActiveModal::Settings { .. }
             | ActiveModal::ThemeBrowser { .. }
             | ActiveModal::FontBrowser { .. }
@@ -812,6 +882,15 @@ impl ClientRuntime {
                 actions.extend(view.open_font_browser().actions);
                 actions.push(ClientAction::RequestFontList);
             }
+            ModalAction::SetLanguage(pref) => {
+                if self.persist_and_apply_config_patch(view, ConfigPatch::Language(pref), actions) {
+                    let new_lang = view.resolved_language();
+                    if let ActiveModal::Settings { fields, .. } = &mut view.active_modal {
+                        fields.refresh_placeholders(new_lang);
+                    }
+                    actions.push(ClientAction::RebuildNativeMenus);
+                }
+            }
             ModalAction::FontSizeDecrease => {
                 let next = (view.local_config.font_size - 1.0).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
                 self.persist_and_apply_config_patch(view, ConfigPatch::FontSize(next), actions);
@@ -872,6 +951,7 @@ impl ClientRuntime {
             }
             ModalAction::ConfirmClearHistoryCache => {
                 if !view.is_remote {
+                    let lang = view.resolved_language();
                     if let ActiveModal::Settings {
                         confirm_clear_history,
                         save_feedback,
@@ -879,7 +959,8 @@ impl ClientRuntime {
                     } = &mut view.active_modal
                     {
                         *confirm_clear_history = false;
-                        *save_feedback = Some("History cache clear requested".to_string());
+                        *save_feedback =
+                            Some(t(lang, StrKey::RuntimeHistoryClearRequested).to_string());
                     }
                     if let Ok(f) = WireFrame::client_control(&ClientControl::ClearHistoryCache) {
                         outbound.push(f);
@@ -976,6 +1057,7 @@ impl ClientRuntime {
             }
             ModalAction::ToggleRemoteEnabled => {
                 if !view.is_remote {
+                    let lang = view.resolved_language();
                     if view.local_config.remote.enabled {
                         self.persist_and_apply_config_patch(
                             view,
@@ -1006,27 +1088,37 @@ impl ClientRuntime {
                                         }
                                         set_settings_notice(
                                             view,
-                                            "Remote Access enabled (generated 32-char password)",
+                                            t(lang, StrKey::RuntimeRemoteEnabledGeneratedPw),
                                         );
                                     }
                                 }
                                 Err(e) => {
+                                    let err_str = e.to_string();
                                     set_settings_notice(
                                         view,
-                                        format!("Error: failed to generate remote password: {e}"),
+                                        tf(
+                                            lang,
+                                            StrKey::RuntimeFailedGeneratePassword,
+                                            &[("detail", err_str.as_str())],
+                                        ),
                                     );
                                 }
                             }
                         } else if pending_pw.chars().count() < MIN_REMOTE_PASSWORD_LEN {
+                            let min_str = MIN_REMOTE_PASSWORD_LEN.to_string();
                             if let ActiveModal::Settings { fields, .. } = &mut view.active_modal {
-                                fields.remote_password.set_error(Some(format!(
-                                    "Password must be >= {MIN_REMOTE_PASSWORD_LEN} chars"
+                                fields.remote_password.set_error(Some(tf(
+                                    lang,
+                                    StrKey::ValidationPasswordMinOnly,
+                                    &[("min", min_str.as_str())],
                                 )));
                             }
                             set_settings_notice(
                                 view,
-                                format!(
-                                    "Error: remote password must be at least {MIN_REMOTE_PASSWORD_LEN} characters"
+                                tf(
+                                    lang,
+                                    StrKey::RuntimeRemotePasswordTooShort,
+                                    &[("min", min_str.as_str())],
                                 ),
                             );
                         } else {
@@ -1040,8 +1132,144 @@ impl ClientRuntime {
                     }
                 }
             }
+            ModalAction::ToggleRemoteLocalEcho => {
+                let next = !view.local_config.remote.local_echo;
+                self.persist_and_apply_config_patch(
+                    view,
+                    ConfigPatch::RemoteLocalEcho(next),
+                    actions,
+                );
+            }
+            ModalAction::OpenRemoteLoginFromSettings => {
+                actions.extend(
+                    view.open_remote_login(RemoteLoginReturn::SettingsRemote, false)
+                        .actions,
+                );
+            }
+            ModalAction::LogoutFromRemoteHost | ModalAction::SwitchToLocal => {
+                let _ = self.cmd_tx.send(TransportCommand::CancelRemote);
+                actions.extend(view.begin_switch_to_local().actions);
+                actions.push(ClientAction::SwitchToLocalMode);
+            }
+            ModalAction::QuitFromRemoteModal => {
+                let mut eff = ViewEffects::default();
+                view.replace_active_modal(ActiveModal::None, &mut eff);
+                actions.extend(eff.actions);
+                actions.push(ClientAction::QuitGuiOnly);
+            }
+            ModalAction::RetryRemoteConnect => {
+                actions.extend(view.begin_remote_retry().actions);
+                let _ = self.cmd_tx.send(TransportCommand::RetryRemote);
+            }
+            ModalAction::EditRemoteLoginUrl => {
+                let return_to = match &view.active_modal {
+                    ActiveModal::RemoteConnectFailed {
+                        return_to: Some(ret),
+                        ..
+                    } => *ret,
+                    _ => RemoteLoginReturn::SettingsRemote,
+                };
+                actions.extend(view.open_remote_login(return_to, true).actions);
+            }
+            ModalAction::OpenRemoteLoginFromStopped => {
+                actions.extend(
+                    view.open_remote_login(RemoteLoginReturn::RemoteServerStopped, false)
+                        .actions,
+                );
+            }
+            ModalAction::RemoteLoginFocusUrl => {
+                view.mark_dirty();
+            }
+            ModalAction::ToggleRemoteLoginReveal => {
+                if let ActiveModal::RemoteLogin { url_field, .. } = &mut view.active_modal {
+                    url_field.toggle_reveal();
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::ToggleRememberRemoteLogin => {
+                if let ActiveModal::RemoteLogin { remember, .. } = &mut view.active_modal {
+                    *remember = !*remember;
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::CancelRemoteLogin => {
+                let return_to = match &view.active_modal {
+                    ActiveModal::RemoteLogin { return_to, .. } => Some(*return_to),
+                    _ => None,
+                };
+                match return_to {
+                    Some(RemoteLoginReturn::SettingsRemote) => {
+                        actions.extend(
+                            view.open_settings_category(SettingsCategory::Remote)
+                                .actions,
+                        );
+                    }
+                    Some(RemoteLoginReturn::RemoteServerStopped) => {
+                        actions.extend(view.restore_remote_server_stopped().actions);
+                    }
+                    None => {}
+                }
+            }
+            ModalAction::SubmitRemoteLogin => {
+                let lang = view.resolved_language();
+                let submitted = if let ActiveModal::RemoteLogin {
+                    url_field,
+                    remember,
+                    error_message,
+                    return_to,
+                } = &mut view.active_modal
+                {
+                    let raw = url_field.text.trim().to_string();
+                    if raw.is_empty() {
+                        *error_message = Some(t(lang, StrKey::RemoteLoginErrEmpty).to_string());
+                        view.mark_dirty();
+                        None
+                    } else {
+                        match parse_remote_host_with_token(&raw, false) {
+                            Ok((url, Some(password))) if !password.is_empty() => {
+                                *error_message = None;
+                                Some((raw, url, password, *remember, *return_to))
+                            }
+                            Ok((_, _)) => {
+                                *error_message =
+                                    Some(t(lang, StrKey::RemoteLoginErrMissingToken).to_string());
+                                view.mark_dirty();
+                                None
+                            }
+                            Err(SecurityError::InsecureNonLoopbackHttp { .. }) => {
+                                *error_message =
+                                    Some(t(lang, StrKey::RemoteLoginErrInsecureHttp).to_string());
+                                view.mark_dirty();
+                                None
+                            }
+                            Err(err) => {
+                                let detail = err.to_string();
+                                *error_message = Some(tf(
+                                    lang,
+                                    StrKey::RemoteLoginErrInvalidUrl,
+                                    &[("detail", detail.as_str())],
+                                ));
+                                view.mark_dirty();
+                                None
+                            }
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                if let Some((raw_url, url, password, remember, return_to)) = submitted {
+                    let host_display = url.display_host();
+                    actions.extend(
+                        view.set_pending_remote_login(raw_url, remember, return_to, host_display)
+                            .actions,
+                    );
+                    actions.push(ClientAction::SwitchToRemoteMode { url, password });
+                }
+            }
             ModalAction::CopyPublicUrl => {
                 if !view.is_remote {
+                    let lang = view.resolved_language();
                     let public_url = match &view.remote_tunnel {
                         RemoteTunnelState::Connected { public_url, .. }
                             if !public_url.is_empty() =>
@@ -1055,15 +1283,12 @@ impl ClientRuntime {
                         _ => None,
                     };
                     let Some(public_url) = public_url else {
-                        set_settings_notice(view, "Public tunnel URL is not ready yet");
+                        set_settings_notice(view, t(lang, StrKey::RuntimeTunnelUrlNotReady));
                         return;
                     };
                     let active_pw = view.local_config.remote.password.clone();
                     if active_pw.is_empty() {
-                        set_settings_notice(
-                            view,
-                            "Error: remote password is empty; save or regenerate first",
-                        );
+                        set_settings_notice(view, t(lang, StrKey::RuntimeRemotePasswordEmpty));
                         return;
                     }
                     let has_unsaved_draft = matches!(
@@ -1076,21 +1301,19 @@ impl ClientRuntime {
                     if has_unsaved_draft {
                         set_settings_notice(
                             view,
-                            "Copied public URL with active saved password (unsaved password edits not applied — click Apply / Save first)",
+                            t(lang, StrKey::RuntimeCopiedPublicUrlUnsaved),
                         );
                     } else {
-                        set_settings_notice(view, "Copied public URL (with token)");
+                        set_settings_notice(view, t(lang, StrKey::RuntimeCopiedPublicUrl));
                     }
                 }
             }
             ModalAction::CopyRemoteToken => {
                 if !view.is_remote {
+                    let lang = view.resolved_language();
                     let active_pw = view.local_config.remote.password.clone();
                     if active_pw.is_empty() {
-                        set_settings_notice(
-                            view,
-                            "Error: remote password is empty; save or regenerate first",
-                        );
+                        set_settings_notice(view, t(lang, StrKey::RuntimeRemotePasswordEmpty));
                         return;
                     }
                     let has_unsaved_draft = matches!(
@@ -1102,15 +1325,16 @@ impl ClientRuntime {
                     if has_unsaved_draft {
                         set_settings_notice(
                             view,
-                            "Copied active saved password (unsaved password edits not applied — click Apply / Save first)",
+                            t(lang, StrKey::RuntimeCopiedTokenUnsaved),
                         );
                     } else {
-                        set_settings_notice(view, "Copied remote token");
+                        set_settings_notice(view, t(lang, StrKey::RuntimeCopiedToken));
                     }
                 }
             }
             ModalAction::RegenerateRemotePassword => {
                 if !view.is_remote {
+                    let lang = view.resolved_language();
                     match generate_remote_password() {
                         Ok(new_pw) => {
                             let patches = [ConfigPatch::RemotePassword(new_pw.clone())];
@@ -1121,14 +1345,19 @@ impl ClientRuntime {
                                 }
                                 set_settings_notice(
                                     view,
-                                    "Regenerated remote password (existing remote sessions revoked)",
+                                    t(lang, StrKey::RuntimeRegeneratedPassword),
                                 );
                             }
                         }
                         Err(e) => {
+                            let err_str = e.to_string();
                             set_settings_notice(
                                 view,
-                                format!("Error: failed to generate remote password: {e}"),
+                                tf(
+                                    lang,
+                                    StrKey::RuntimeFailedGeneratePassword,
+                                    &[("detail", err_str.as_str())],
+                                ),
                             );
                         }
                     }
@@ -1136,16 +1365,18 @@ impl ClientRuntime {
             }
             ModalAction::RetryRemoteTunnel => {
                 if !view.is_remote {
+                    let lang = view.resolved_language();
                     if let Ok(f) = WireFrame::client_control(&ClientControl::RetryRemoteTunnel) {
                         outbound.push(f);
                     }
-                    set_settings_notice(view, "Retrying Cloudflare tunnel...");
+                    set_settings_notice(view, t(lang, StrKey::RuntimeRetryingTunnel));
                 }
             }
             ModalAction::CopyTunnelLog => {
                 if !view.is_remote {
+                    let lang = view.resolved_language();
                     if view.remote_tunnel_logs.is_empty() {
-                        set_settings_notice(view, "No tunnel logs to copy");
+                        set_settings_notice(view, t(lang, StrKey::RuntimeNoTunnelLogs));
                     } else {
                         let formatted = view
                             .remote_tunnel_logs
@@ -1153,9 +1384,16 @@ impl ClientRuntime {
                             .map(format_tunnel_log_entry)
                             .collect::<Vec<_>>()
                             .join("\n");
-                        let count = view.remote_tunnel_logs.len();
+                        let count_str = view.remote_tunnel_logs.len().to_string();
                         actions.push(ClientAction::CopyClipboard(formatted));
-                        set_settings_notice(view, format!("Copied {count} tunnel log line(s)"));
+                        set_settings_notice(
+                            view,
+                            tf(
+                                lang,
+                                StrKey::RuntimeCopiedTunnelLogs,
+                                &[("count", count_str.as_str())],
+                            ),
+                        );
                     }
                 }
             }
@@ -1412,6 +1650,7 @@ impl ClientRuntime {
         actions: &mut Vec<ClientAction>,
     ) {
         let is_remote = view.is_remote;
+        let lang = view.resolved_language();
         let current_cfg = view.local_config.clone();
         let validation = if let ActiveModal::Settings {
             fields,
@@ -1430,8 +1669,12 @@ impl ClientRuntime {
                         auto_pw_notice = true;
                     }
                     Err(err) => {
-                        let msg = format!("Failed to generate remote password: {err}");
-                        *save_feedback = Some(format!("Error: {msg}"));
+                        let detail = err.to_string();
+                        *save_feedback = Some(tf(
+                            lang,
+                            StrKey::RuntimeFailedGeneratePassword,
+                            &[("detail", detail.as_str())],
+                        ));
                         view.mark_dirty();
                         return;
                     }
@@ -1440,14 +1683,18 @@ impl ClientRuntime {
             match fields.validate_and_collect_patches(&current_cfg, is_remote) {
                 Ok(patches) => {
                     *save_feedback = Some(if auto_pw_notice {
-                        "Saved (generated new remote password)".to_string()
+                        t(lang, StrKey::RuntimeSavedGeneratedPw).to_string()
                     } else {
-                        "Saved".to_string()
+                        t(lang, StrKey::CommonSaved).to_string()
                     });
                     Ok(patches)
                 }
                 Err(err) => {
-                    *save_feedback = Some(format!("Error: {err}"));
+                    *save_feedback = Some(tf(
+                        lang,
+                        StrKey::CommonErrorWithDetail,
+                        &[("detail", err.as_str())],
+                    ));
                     Err(err)
                 }
             }
@@ -1606,6 +1853,7 @@ impl ClientRuntime {
             }
             PopoverAction::ToggleRemoteServer => {
                 if !view.is_remote {
+                    let lang = view.resolved_language();
                     if view.local_config.remote.enabled {
                         self.persist_and_apply_config_patch(
                             view,
@@ -1631,22 +1879,30 @@ impl ClientRuntime {
                                         }
                                         set_settings_notice(
                                             view,
-                                            "Remote Access enabled (generated 32-char password)",
+                                            t(lang, StrKey::RuntimeRemoteEnabledGeneratedPw),
                                         );
                                     }
                                 }
                                 Err(e) => {
+                                    let err_str = e.to_string();
                                     set_settings_notice(
                                         view,
-                                        format!("Error: failed to generate remote password: {e}"),
+                                        tf(
+                                            lang,
+                                            StrKey::RuntimeFailedGeneratePassword,
+                                            &[("detail", err_str.as_str())],
+                                        ),
                                     );
                                 }
                             }
                         } else if current_pw.chars().count() < MIN_REMOTE_PASSWORD_LEN {
+                            let min_str = MIN_REMOTE_PASSWORD_LEN.to_string();
                             set_settings_notice(
                                 view,
-                                format!(
-                                    "Error: remote password must be at least {MIN_REMOTE_PASSWORD_LEN} characters"
+                                tf(
+                                    lang,
+                                    StrKey::RuntimeRemotePasswordTooShort,
+                                    &[("min", min_str.as_str())],
                                 ),
                             );
                         } else {
@@ -1706,9 +1962,16 @@ impl ClientRuntime {
     ) -> bool {
         if let Err(e) = update_config_in_place_batch(&self.config_path, &view.local_config, patches)
         {
-            view.status_message = Some(format!("Config save failed: {e}"));
+            let lang = view.resolved_language();
+            let err_str = e.to_string();
+            let msg = tf(
+                lang,
+                StrKey::RuntimeConfigSaveFailed,
+                &[("detail", err_str.as_str())],
+            );
+            view.status_message = Some(msg.clone());
             if let ActiveModal::Settings { save_feedback, .. } = &mut view.active_modal {
-                *save_feedback = Some(format!("Config save failed: {e}"));
+                *save_feedback = Some(msg);
             }
             view.mark_dirty();
             return false;
@@ -1806,7 +2069,8 @@ impl ClientRuntime {
             if view.active_modal.is_open() || view.context_menu.is_some() {
                 return (true, false);
             }
-            (false, false)
+            view.set_terminal_ime_active(!preedit.is_empty());
+            (false, view.dirty_gen() != before)
         });
         if dirtied {
             self.shared.push_action(ClientAction::Redraw);
@@ -1835,7 +2099,8 @@ impl ClientRuntime {
             if view.active_modal.is_open() || view.context_menu.is_some() {
                 return (true, false);
             }
-            (false, false)
+            view.set_terminal_ime_active(false);
+            (false, view.dirty_gen() != before)
         });
         if dirtied {
             self.shared.push_action(ClientAction::Redraw);
@@ -2087,11 +2352,14 @@ impl ClientRuntime {
                         ) {
                             new_actions.push(ClientAction::OpenExternalUrl(url));
                         } else {
+                            let lang = view.resolved_language();
                             let mut eff = ViewEffects::default();
                             view.replace_active_modal(
                                 ActiveModal::Notice {
-                                    title: "Invalid Search URL Template".to_string(),
-                                    message: "Check content.search_url_template in Settings.".to_string(),
+                                    title: t(lang, StrKey::RuntimeInvalidSearchUrlTitle)
+                                        .to_string(),
+                                    message: t(lang, StrKey::RuntimeInvalidSearchUrlShortBody)
+                                        .to_string(),
                                 },
                                 &mut eff,
                             );
@@ -2182,7 +2450,20 @@ impl ClientRuntime {
                     return;
                 }
                 TextFieldKeyResult::Cancel => {
-                    self.dismiss_modal_if_allowed(view, true, actions);
+                    if matches!(view.active_modal, ActiveModal::RemoteLogin { .. }) {
+                        let (view_px, cell_px) = view.last_viewport_metrics();
+                        self.apply_modal_action(
+                            view,
+                            ModalAction::CancelRemoteLogin,
+                            view_px,
+                            cell_px,
+                            outbound,
+                            actions,
+                            trigger_shutdown,
+                        );
+                    } else {
+                        self.dismiss_modal_if_allowed(view, true, actions);
+                    }
                     return;
                 }
                 TextFieldKeyResult::Submit => {
@@ -2226,6 +2507,18 @@ impl ClientRuntime {
                                 trigger_shutdown,
                             );
                         }
+                        ActiveModal::RemoteLogin { .. } => {
+                            let (view_px, cell_px) = view.last_viewport_metrics();
+                            self.apply_modal_action(
+                                view,
+                                ModalAction::SubmitRemoteLogin,
+                                view_px,
+                                cell_px,
+                                outbound,
+                                actions,
+                                trigger_shutdown,
+                            );
+                        }
                         _ => {}
                     }
                     return;
@@ -2238,7 +2531,36 @@ impl ClientRuntime {
 
         match key {
             KeyCode::Escape => {
-                self.dismiss_modal_if_allowed(view, true, actions);
+                let (view_px, cell_px) = view.last_viewport_metrics();
+                match &view.active_modal {
+                    ActiveModal::RemoteLogin { .. } => {
+                        self.apply_modal_action(
+                            view,
+                            ModalAction::CancelRemoteLogin,
+                            view_px,
+                            cell_px,
+                            outbound,
+                            actions,
+                            trigger_shutdown,
+                        );
+                    }
+                    ActiveModal::RemoteConnectFailed { .. } => {
+                        self.apply_modal_action(
+                            view,
+                            ModalAction::QuitFromRemoteModal,
+                            view_px,
+                            cell_px,
+                            outbound,
+                            actions,
+                            trigger_shutdown,
+                        );
+                    }
+                    ActiveModal::RemoteConnecting { .. }
+                    | ActiveModal::RemoteServerStopped { .. } => {}
+                    _ => {
+                        self.dismiss_modal_if_allowed(view, true, actions);
+                    }
+                }
             }
             KeyCode::Enter => {
                 let (view_px, cell_px) = view.last_viewport_metrics();
@@ -2251,6 +2573,9 @@ impl ClientRuntime {
                     ActiveModal::ConfirmQuitStopServer => Some(ModalAction::QuitStopServerConfirm),
                     ActiveModal::ThemeBrowser { .. } => Some(ModalAction::ThemeBrowserConfirm),
                     ActiveModal::FontBrowser { .. } => Some(ModalAction::FontBrowserConfirm),
+                    ActiveModal::RemoteConnectFailed { .. }
+                    | ActiveModal::RemoteServerStopped { .. } => Some(ModalAction::SwitchToLocal),
+                    ActiveModal::RemoteLogin { .. } => Some(ModalAction::SubmitRemoteLogin),
                     _ => None,
                 };
                 if let Some(a) = act {
@@ -2754,7 +3079,7 @@ impl ClientRuntime {
     /// Requests a graceful shutdown of the local background `dorat server`.
     /// No-op for remote clients.
     pub fn request_shutdown_server(&self) {
-        if self.is_remote {
+        if self.is_remote() {
             return;
         }
         self.shared
@@ -2771,7 +3096,56 @@ impl ClientRuntime {
     }
 
     pub fn is_remote(&self) -> bool {
-        self.is_remote
+        self.shared.is_remote.load(Ordering::SeqCst)
+    }
+
+    /// Returns the currently resolved UI display language (`LanguagePreference` -> `Language`).
+    pub fn resolved_language(&self) -> Language {
+        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.resolved_language()
+    }
+
+    /// Switches an existing window runtime to the local IPC server endpoint.
+    pub fn switch_to_local(&self, ipc_endpoint: Endpoint) {
+        self.shared.is_remote.store(false, Ordering::SeqCst);
+        self.shared.with_view_mut(|view| {
+            view.reset_for_local_fallback();
+        });
+        let _ = self.cmd_tx.send(TransportCommand::SwitchToLocal {
+            endpoint: ipc_endpoint,
+        });
+        self.shared.push_action(ClientAction::Redraw);
+        self.shared.wake();
+    }
+
+    /// Switches an existing window runtime to a remote host WebSocket endpoint.
+    pub fn switch_to_remote(&self, url: NormalizedRemoteUrl, password: String) {
+        let host_display = url.display_host();
+        self.shared.is_remote.store(true, Ordering::SeqCst);
+        self.shared.with_view_mut(|view| {
+            view.reset_for_remote_switch(host_display);
+        });
+        let _ = self.cmd_tx.send(TransportCommand::SwitchToRemote {
+            endpoint: Endpoint::Remote { url, password },
+        });
+        self.shared.push_action(ClientAction::Redraw);
+        self.shared.wake();
+    }
+
+    /// Parks the background transport loop so it stops reconnecting until the user chooses
+    /// `[Switch to Local]` or `[Login to Remote]`.
+    pub fn park_remote(&self) {
+        let _ = self.cmd_tx.send(TransportCommand::ParkRemote);
+    }
+
+    /// Surfaces a connection/startup error directly in the foreground `RemoteConnectFailed`
+    /// modal (e.g., when booting the local server fails after clicking `[Switch to Local]`).
+    pub fn set_remote_connect_error(&self, summary: String, detail: String, retryable: bool) {
+        self.shared.with_view_mut(|view| {
+            view.set_explicit_connect_failed(summary, detail, retryable);
+        });
+        self.shared.push_action(ClientAction::Redraw);
+        self.shared.wake();
     }
 
     pub fn is_connected(&self) -> bool {
@@ -2883,28 +3257,192 @@ fn set_settings_notice(view: &mut WindowSessionView, msg: impl Into<String>) {
     view.mark_dirty();
 }
 
-async fn recv_next_frame(
+/// Coalesces consecutive queued `WireFrame::PtyInput` frames for the same `tab_id` up to
+/// 16 KiB per frame while preserving strict FIFO ordering relative to control frames and
+/// respecting `MAX_WIRE_BATCH_FRAMES`.
+pub fn coalesce_outbound_frames(
+    first: WireFrame,
+    rx: &mut mpsc::UnboundedReceiver<WireFrame>,
+) -> Vec<WireFrame> {
+    let mut frames = Vec::with_capacity(8);
+    let mut pending_input: Option<(TabId, Vec<u8>)> = None;
+
+    let push_frame = |frame: WireFrame,
+                      frames: &mut Vec<WireFrame>,
+                      pending_input: &mut Option<(TabId, Vec<u8>)>| {
+        match frame {
+            WireFrame::PtyInput { tab_id, data } => {
+                if let Some((cur_id, cur_buf)) = pending_input.as_mut()
+                    && *cur_id == tab_id
+                    && cur_buf.len().saturating_add(data.len()) <= OUTBOUND_COALESCE_MAX_BYTES
+                {
+                    cur_buf.extend_from_slice(&data);
+                    return;
+                }
+                if let Some((prev_id, prev_buf)) = pending_input.take() {
+                    frames.push(WireFrame::PtyInput {
+                        tab_id: prev_id,
+                        data: Bytes::from(prev_buf),
+                    });
+                }
+                if data.len() >= OUTBOUND_COALESCE_MAX_BYTES {
+                    frames.push(WireFrame::PtyInput { tab_id, data });
+                } else {
+                    *pending_input = Some((tab_id, data.to_vec()));
+                }
+            }
+            other => {
+                if let Some((prev_id, prev_buf)) = pending_input.take() {
+                    frames.push(WireFrame::PtyInput {
+                        tab_id: prev_id,
+                        data: Bytes::from(prev_buf),
+                    });
+                }
+                frames.push(other);
+            }
+        }
+    };
+
+    push_frame(first, &mut frames, &mut pending_input);
+    while frames.len() + usize::from(pending_input.is_some()) < MAX_WIRE_BATCH_FRAMES {
+        match rx.try_recv() {
+            Ok(next) => push_frame(next, &mut frames, &mut pending_input),
+            Err(_) => break,
+        }
+    }
+    if let Some((prev_id, prev_buf)) = pending_input.take() {
+        frames.push(WireFrame::PtyInput {
+            tab_id: prev_id,
+            data: Bytes::from(prev_buf),
+        });
+    }
+    frames
+}
+
+async fn recv_next_batch(
     mut rx: TransportReceiver,
-) -> (TransportReceiver, Result<Option<WireFrame>, TransportError>) {
-    let res = rx.recv().await;
+) -> (TransportReceiver, Result<Vec<WireFrame>, TransportError>) {
+    let res = rx.recv_batch().await;
     (rx, res)
 }
 
+fn classify_remote_connect_error(err: &TransportError, lang: Language) -> (String, String, bool) {
+    match err {
+        TransportError::HttpStatus { status, detail } => match *status {
+            401 => (
+                t(lang, StrKey::RemoteErrAuth401).to_string(),
+                detail.clone(),
+                false,
+            ),
+            403 => (
+                t(lang, StrKey::RemoteErrForbidden403).to_string(),
+                detail.clone(),
+                false,
+            ),
+            404 => (
+                t(lang, StrKey::RemoteErrNotFound404).to_string(),
+                detail.clone(),
+                false,
+            ),
+            429 => (
+                t(lang, StrKey::RemoteErrRateLimited429).to_string(),
+                detail.clone(),
+                false,
+            ),
+            code => {
+                let code_str = code.to_string();
+                (
+                    tf(
+                        lang,
+                        StrKey::RemoteErrHttpStatus,
+                        &[("status", code_str.as_str())],
+                    ),
+                    detail.clone(),
+                    code >= 500,
+                )
+            }
+        },
+        other => {
+            let detail = other.to_string();
+            (
+                tf(
+                    lang,
+                    StrKey::RemoteErrConnectionFailed,
+                    &[("detail", detail.as_str())],
+                ),
+                String::new(),
+                true,
+            )
+        }
+    }
+}
+
+fn fail_remote_timeout(shared: &Arc<RuntimeShared>) {
+    let secs_str = REMOTE_INITIAL_CONNECT_TIMEOUT.as_secs().to_string();
+    shared.with_view_mut(|view| {
+        let lang = view.resolved_language();
+        let summary = tf(
+            lang,
+            StrKey::RemoteErrTimeout,
+            &[("secs", secs_str.as_str())],
+        );
+        view.set_remote_connect_failed(summary, String::new(), true);
+    });
+    shared.push_action(ClientAction::Redraw);
+    shared.wake();
+}
+
+fn apply_transport_cmd(
+    cmd: TransportCommand,
+    endpoint: &mut Endpoint,
+    parked: &mut bool,
+    remote_login_mode: &mut bool,
+    initial_deadline: &mut Option<tokio::time::Instant>,
+    attempt: &mut u32,
+) {
+    match cmd {
+        TransportCommand::CancelRemote | TransportCommand::ParkRemote => {
+            *parked = true;
+            *initial_deadline = None;
+        }
+        TransportCommand::SwitchToLocal { endpoint: new_ep } => {
+            *endpoint = new_ep;
+            *parked = false;
+            *remote_login_mode = false;
+            *initial_deadline = None;
+            *attempt = 0;
+        }
+        TransportCommand::SwitchToRemote { endpoint: new_ep } => {
+            *endpoint = new_ep;
+            *parked = false;
+            *remote_login_mode = true;
+            *initial_deadline = Some(tokio::time::Instant::now() + REMOTE_INITIAL_CONNECT_TIMEOUT);
+            *attempt = 0;
+        }
+        TransportCommand::RetryRemote => {
+            *parked = false;
+            *remote_login_mode = true;
+            *initial_deadline = Some(tokio::time::Instant::now() + REMOTE_INITIAL_CONNECT_TIMEOUT);
+            *attempt = 0;
+        }
+    }
+}
+
 async fn run_transport_loop(
-    endpoint: Endpoint,
+    mut endpoint: Endpoint,
+    initial_remote_login_mode: bool,
     shared: Arc<RuntimeShared>,
     outbound_tx: mpsc::UnboundedSender<WireFrame>,
     mut outbound_rx: mpsc::UnboundedReceiver<WireFrame>,
+    mut cmd_rx: mpsc::UnboundedReceiver<TransportCommand>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let policy = if endpoint.is_remote() {
-        ReconnectPolicy::default()
+    let mut parked = false;
+    let mut remote_login_mode = initial_remote_login_mode;
+    let mut initial_deadline: Option<tokio::time::Instant> = if remote_login_mode {
+        Some(tokio::time::Instant::now() + REMOTE_INITIAL_CONNECT_TIMEOUT)
     } else {
-        ReconnectPolicy {
-            initial_delay: Duration::from_millis(25),
-            max_delay: Duration::from_secs(2),
-            max_attempts: None,
-        }
+        None
     };
     let mut attempt: u32 = 0;
     let mut ping_nonce: u64 = 0;
@@ -2914,25 +3452,177 @@ async fn run_transport_loop(
             break;
         }
 
-        let transport = tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            apply_transport_cmd(
+                cmd,
+                &mut endpoint,
+                &mut parked,
+                &mut remote_login_mode,
+                &mut initial_deadline,
+                &mut attempt,
+            );
+        }
+
+        if parked {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
                 }
-                continue;
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(cmd) => {
+                            apply_transport_cmd(
+                                cmd,
+                                &mut endpoint,
+                                &mut parked,
+                                &mut remote_login_mode,
+                                &mut initial_deadline,
+                                &mut attempt,
+                            );
+                        }
+                        None => break,
+                    }
+                }
             }
-            res = ClientTransport::connect(&endpoint) => res,
+            continue;
+        }
+
+        let policy = if endpoint.is_remote() {
+            ReconnectPolicy::default()
+        } else {
+            ReconnectPolicy {
+                initial_delay: Duration::from_millis(25),
+                max_delay: Duration::from_secs(2),
+                max_attempts: None,
+            }
         };
 
-        let transport = match transport {
-            Ok(t) => t,
-            Err(e) => {
+        let initial_phase = remote_login_mode && {
+            let view = shared.view.lock().unwrap_or_else(|e| e.into_inner());
+            !view.initial_remote_login_completed()
+        };
+        if initial_phase && initial_deadline.is_none() {
+            initial_deadline = Some(tokio::time::Instant::now() + REMOTE_INITIAL_CONNECT_TIMEOUT);
+        }
+
+        enum DialOutcome {
+            Connected(ClientTransport),
+            Failed(TransportError),
+            TimedOut,
+            Cmd(Option<TransportCommand>),
+            Shutdown,
+            ShutdownSpurious,
+        }
+
+        let stage_shared = Arc::clone(&shared);
+        let dial_outcome = {
+            let dial_fut = ClientTransport::connect_with_stage(&endpoint, move |stage| {
+                if initial_phase {
+                    let dirtied = stage_shared.with_view_mut(|view| {
+                        let before = view.dirty_gen();
+                        view.set_remote_connect_stage(stage);
+                        view.dirty_gen() != before
+                    });
+                    if dirtied {
+                        stage_shared.push_action(ClientAction::Redraw);
+                        stage_shared.wake();
+                    }
+                }
+            });
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        DialOutcome::Shutdown
+                    } else {
+                        DialOutcome::ShutdownSpurious
+                    }
+                }
+                cmd = cmd_rx.recv() => DialOutcome::Cmd(cmd),
+                _ = async {
+                    match initial_deadline.filter(|_| initial_phase) {
+                        Some(dl) => tokio::time::sleep_until(dl).await,
+                        None => std::future::pending().await,
+                    }
+                } => DialOutcome::TimedOut,
+                res = dial_fut => match res {
+                    Ok(t) => DialOutcome::Connected(t),
+                    Err(e) => DialOutcome::Failed(e),
+                },
+            }
+        };
+
+        let transport = match dial_outcome {
+            DialOutcome::Shutdown => break,
+            DialOutcome::ShutdownSpurious => continue,
+            DialOutcome::Cmd(Some(cmd)) => {
+                apply_transport_cmd(
+                    cmd,
+                    &mut endpoint,
+                    &mut parked,
+                    &mut remote_login_mode,
+                    &mut initial_deadline,
+                    &mut attempt,
+                );
+                continue;
+            }
+            DialOutcome::Cmd(None) => break,
+            DialOutcome::TimedOut => {
+                fail_remote_timeout(&shared);
+                parked = true;
+                initial_deadline = None;
+                continue;
+            }
+            DialOutcome::Connected(t) => t,
+            DialOutcome::Failed(e) => {
                 tracing::debug!(endpoint = ?endpoint, error = %e, attempt, "client transport connect failed");
                 if shared.shutting_down_server.load(Ordering::SeqCst) {
                     shared.push_action(ClientAction::QuitAllDone);
                     shared.wake();
                     break;
                 }
+
+                if remote_login_mode && initial_phase {
+                    let lang = {
+                        let view = shared.view.lock().unwrap_or_else(|e| e.into_inner());
+                        view.resolved_language()
+                    };
+                    let (summary, detail, retryable) = classify_remote_connect_error(&e, lang);
+                    if !retryable {
+                        shared.with_view_mut(|view| {
+                            view.set_remote_connect_failed(summary, detail, false);
+                        });
+                        shared.push_action(ClientAction::Redraw);
+                        shared.wake();
+                        parked = true;
+                        initial_deadline = None;
+                        continue;
+                    }
+                    if initial_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+                        fail_remote_timeout(&shared);
+                        parked = true;
+                        initial_deadline = None;
+                        continue;
+                    }
+                } else if remote_login_mode
+                    && matches!(e, TransportError::HttpStatus { status: 401 | 403, .. })
+                {
+                    // Mid-session reconnect rejected because host password was revoked/changed.
+                    let eff = shared.with_view_mut(|view| {
+                        let mut eff = ViewEffects::default();
+                        view.handle_remote_stopped(RemoteStopReason::CredentialsRevoked, &mut eff);
+                        eff
+                    });
+                    if !eff.actions.is_empty() {
+                        shared.push_actions(eff.actions);
+                    }
+                    shared.wake();
+                    parked = true;
+                    initial_deadline = None;
+                    continue;
+                }
+
                 let delay = policy.delay_for_attempt(attempt);
                 attempt = attempt.saturating_add(1);
                 tokio::select! {
@@ -2940,6 +3630,31 @@ async fn run_transport_loop(
                         if *shutdown_rx.borrow() {
                             break;
                         }
+                    }
+                    cmd = cmd_rx.recv() => {
+                        match cmd {
+                            Some(cmd) => {
+                                apply_transport_cmd(
+                                    cmd,
+                                    &mut endpoint,
+                                    &mut parked,
+                                    &mut remote_login_mode,
+                                    &mut initial_deadline,
+                                    &mut attempt,
+                                );
+                            }
+                            None => break,
+                        }
+                    }
+                    _ = async {
+                        match initial_deadline.filter(|_| initial_phase) {
+                            Some(dl) => tokio::time::sleep_until(dl).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        fail_remote_timeout(&shared);
+                        parked = true;
+                        initial_deadline = None;
                     }
                     _ = tokio::time::sleep(delay) => {}
                 }
@@ -2967,6 +3682,31 @@ async fn run_transport_loop(
                         break;
                     }
                 }
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(cmd) => {
+                            apply_transport_cmd(
+                                cmd,
+                                &mut endpoint,
+                                &mut parked,
+                                &mut remote_login_mode,
+                                &mut initial_deadline,
+                                &mut attempt,
+                            );
+                        }
+                        None => break,
+                    }
+                }
+                _ = async {
+                    match initial_deadline.filter(|_| initial_phase) {
+                        Some(dl) => tokio::time::sleep_until(dl).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    fail_remote_timeout(&shared);
+                    parked = true;
+                    initial_deadline = None;
+                }
                 _ = tokio::time::sleep(delay) => {}
             }
             continue;
@@ -2976,19 +3716,22 @@ async fn run_transport_loop(
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let _ = heartbeat.tick().await; // consume immediate first tick
 
-        // Pin a single `recv_next_frame` future across `tokio::select!` iterations because
-        // `TransportReceiver::recv()` calls `read_ipc_frame` (`read_exact`), which is NOT
+        // Pin a single `recv_next_batch` future across `tokio::select!` iterations because
+        // `TransportReceiver::recv_batch()` calls `read_ipc_frame` (`read_exact`), which is NOT
         // cancel-safe: other arms waking must never drop an in-progress frame read.
-        let mut recv_fut = Box::pin(recv_next_frame(rx));
+        let mut recv_fut = Box::pin(recv_next_batch(rx));
         let mut rtt_poll_deadline: Option<tokio::time::Instant> = None;
-        let mut fatal_protocol_mismatch = false;
+        let mut skip_disconnect_backoff = false;
 
         loop {
-            let (sync_deadline, needs_rtt_poll) = {
+            let (sync_deadline, echo_deadline, needs_rtt_poll, still_initial_sync, allow_compression) = {
                 let mut view = shared.view.lock().unwrap_or_else(|e| e.into_inner());
                 (
                     view.sync_hold_deadline_at(Instant::now()),
+                    view.local_echo_expiry_deadline(),
                     view.needs_remote_rtt_poll(),
+                    !view.initial_remote_login_completed(),
+                    view.is_remote,
                 )
             };
             if needs_rtt_poll {
@@ -2999,6 +3742,12 @@ async fn run_transport_loop(
             } else {
                 rtt_poll_deadline = None;
             }
+            let sync_timeout = if remote_login_mode && still_initial_sync {
+                initial_deadline
+            } else {
+                initial_deadline = None;
+                None
+            };
 
             tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -3007,9 +3756,39 @@ async fn run_transport_loop(
                         return;
                     }
                 }
+                cmd = cmd_rx.recv() => {
+                    let _ = tx.close().await;
+                    match cmd {
+                        Some(cmd) => {
+                            apply_transport_cmd(
+                                cmd,
+                                &mut endpoint,
+                                &mut parked,
+                                &mut remote_login_mode,
+                                &mut initial_deadline,
+                                &mut attempt,
+                            );
+                            skip_disconnect_backoff = true;
+                            break;
+                        }
+                        None => return,
+                    }
+                }
                 _ = shared.rtt_poll_notify.notified() => {
-                    // Re-evaluate `needs_remote_rtt_poll()` at the top of the next iteration
-                    // to immediately arm or disarm `rtt_poll_deadline` without dropping `recv_fut`.
+                    // Re-evaluate deadlines at the top of the next iteration without dropping `recv_fut`.
+                }
+                _ = async {
+                    match sync_timeout {
+                        Some(dl) => tokio::time::sleep_until(dl).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    fail_remote_timeout(&shared);
+                    parked = true;
+                    initial_deadline = None;
+                    skip_disconnect_backoff = true;
+                    let _ = tx.close().await;
+                    break;
                 }
                 _ = async {
                     match rtt_poll_deadline {
@@ -3049,50 +3828,156 @@ async fn run_transport_loop(
                         shared.wake();
                     }
                 }
+                _ = async {
+                    match echo_deadline {
+                        Some(deadline) => {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                        }
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let expired = shared.with_view_mut(|view| {
+                        view.expire_local_echo_if_due(Instant::now())
+                    });
+                    if expired {
+                        shared.push_action(ClientAction::Redraw);
+                        shared.wake();
+                    }
+                }
                 (rx, inbound) = &mut recv_fut => {
                     match inbound {
-                        Ok(Some(frame)) => {
-                            recv_fut = Box::pin(recv_next_frame(rx));
+                        Ok(frames) if !frames.is_empty() => {
+                            recv_fut = Box::pin(recv_next_batch(rx));
                             attempt = 0;
-                            let (res, dirtied) = shared.with_view_mut(|view| {
-                                let before = view.dirty_gen();
-                                let res = view.handle_server_frame(frame);
-                                let dirtied = view.dirty_gen() != before;
-                                (res, dirtied)
-                            });
-                            match res {
-                                Ok(effects) => {
-                                    for out in effects.outbound {
-                                        let _ = outbound_tx.send(out);
+                            let (combined_outbound, combined_actions, dirtied, proto_mismatch) =
+                                shared.with_view_mut(|view| {
+                                    let before = view.dirty_gen();
+                                    let mut out = Vec::new();
+                                    let mut acts = Vec::new();
+                                    let mut mismatch = None;
+                                    for frame in frames {
+                                        match view.handle_server_frame(frame) {
+                                            Ok(effects) => {
+                                                out.extend(effects.outbound);
+                                                acts.extend(effects.actions);
+                                            }
+                                            Err(ClientViewError::ProtocolVersionMismatch {
+                                                expected,
+                                                actual,
+                                            }) => {
+                                                mismatch = Some((expected, actual));
+                                                break;
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!(
+                                                    error = %e,
+                                                    "failed to handle server frame"
+                                                );
+                                            }
+                                        }
                                     }
-                                    let had_actions = !effects.actions.is_empty();
-                                    if had_actions {
-                                        shared.push_actions(effects.actions);
+                                    shared.is_remote.store(view.is_remote, Ordering::SeqCst);
+                                    (out, acts, view.dirty_gen() != before, mismatch)
+                                });
+
+                            if let Some((expected, actual)) = proto_mismatch {
+                                tracing::error!(
+                                    expected,
+                                    actual,
+                                    "server protocol version mismatch; disconnecting"
+                                );
+                                let exp_s = expected.to_string();
+                                let act_s = actual.to_string();
+                                shared.with_view_mut(|view| {
+                                    let lang = view.resolved_language();
+                                    view.status_message = Some(tf(
+                                        lang,
+                                        StrKey::RuntimeProtocolMismatchShort,
+                                        &[("client", exp_s.as_str()), ("server", act_s.as_str())],
+                                    ));
+                                    view.on_disconnected();
+                                    if remote_login_mode {
+                                        let summary = tf(
+                                            lang,
+                                            StrKey::RemoteErrProtocolMismatch,
+                                            &[
+                                                ("client", exp_s.as_str()),
+                                                ("server", act_s.as_str()),
+                                            ],
+                                        );
+                                        view.set_remote_connect_failed(
+                                            summary,
+                                            String::new(),
+                                            false,
+                                        );
                                     }
-                                    if dirtied || had_actions {
-                                        shared.wake();
-                                    }
-                                }
-                                Err(ClientViewError::ProtocolVersionMismatch { expected, actual }) => {
-                                    tracing::error!(expected, actual, "server protocol version mismatch; disconnecting");
-                                    shared.with_view_mut(|view| {
-                                        view.status_message = Some(format!(
-                                            "Protocol mismatch (client v{expected}, server v{actual})"
-                                        ));
-                                        view.on_disconnected();
-                                    });
-                                    shared.push_action(ClientAction::Redraw);
-                                    shared.wake();
-                                    fatal_protocol_mismatch = true;
-                                    let _ = tx.close().await;
-                                    break;
-                                }
-                                Err(e) => {
-                                    tracing::warn!(error = %e, "failed to handle server frame");
-                                }
+                                });
+                                shared.push_action(ClientAction::Redraw);
+                                shared.wake();
+                                parked = true;
+                                initial_deadline = None;
+                                skip_disconnect_backoff = true;
+                                let _ = tx.close().await;
+                                break;
+                            }
+
+                            let park_requested = combined_actions
+                                .iter()
+                                .any(|a| matches!(a, ClientAction::ParkRemoteTransport));
+                            for out in combined_outbound {
+                                let _ = outbound_tx.send(out);
+                            }
+                            let had_actions = !combined_actions.is_empty();
+                            if had_actions {
+                                shared.push_actions(combined_actions);
+                            }
+                            if dirtied || had_actions {
+                                shared.wake();
+                            }
+                            if park_requested {
+                                parked = true;
+                                initial_deadline = None;
+                                skip_disconnect_backoff = true;
+                                let _ = tx.close().await;
+                                break;
                             }
                         }
-                        Ok(None) => {
+                        Ok(_) => {
+                            // Clean EOF / WS Close(None)
+                            break;
+                        }
+                        Err(TransportError::RemoteClosed { code: Some(1008), reason })
+                            if remote_login_mode =>
+                        {
+                            if still_initial_sync {
+                                shared.with_view_mut(|view| {
+                                    let lang = view.resolved_language();
+                                    view.set_remote_connect_failed(
+                                        t(lang, StrKey::RemoteErrAuth401).to_string(),
+                                        reason,
+                                        false,
+                                    );
+                                });
+                                shared.push_action(ClientAction::Redraw);
+                                shared.wake();
+                            } else {
+                                let eff = shared.with_view_mut(|view| {
+                                    let mut eff = ViewEffects::default();
+                                    view.handle_remote_stopped(
+                                        RemoteStopReason::CredentialsRevoked,
+                                        &mut eff,
+                                    );
+                                    eff
+                                });
+                                if !eff.actions.is_empty() {
+                                    shared.push_actions(eff.actions);
+                                }
+                                shared.wake();
+                            }
+                            parked = true;
+                            initial_deadline = None;
+                            skip_disconnect_backoff = true;
+                            let _ = tx.close().await;
                             break;
                         }
                         Err(e) => {
@@ -3103,8 +3988,9 @@ async fn run_transport_loop(
                 }
                 outbound = outbound_rx.recv() => {
                     match outbound {
-                        Some(frame) => {
-                            if let Err(e) = tx.send(&frame).await {
+                        Some(first) => {
+                            let batch = coalesce_outbound_frames(first, &mut outbound_rx);
+                            if let Err(e) = tx.send_batch(&batch, allow_compression).await {
                                 tracing::debug!(error = %e, "transport send error");
                                 break;
                             }
@@ -3126,16 +4012,18 @@ async fn run_transport_loop(
             }
         }
 
-        shared.with_view_mut(|view| view.on_disconnected());
-
-        if fatal_protocol_mismatch {
-            break;
+        if !parked && !skip_disconnect_backoff {
+            shared.with_view_mut(|view| view.on_disconnected());
         }
 
         if shared.shutting_down_server.load(Ordering::SeqCst) {
             shared.push_action(ClientAction::QuitAllDone);
             shared.wake();
             break;
+        }
+
+        if parked || skip_disconnect_backoff {
+            continue;
         }
 
         shared.push_action(ClientAction::Redraw);
@@ -3148,6 +4036,31 @@ async fn run_transport_loop(
                 if *shutdown_rx.borrow() {
                     break;
                 }
+            }
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(cmd) => {
+                        apply_transport_cmd(
+                            cmd,
+                            &mut endpoint,
+                            &mut parked,
+                            &mut remote_login_mode,
+                            &mut initial_deadline,
+                            &mut attempt,
+                        );
+                    }
+                    None => break,
+                }
+            }
+            _ = async {
+                match initial_deadline.filter(|_| initial_phase) {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                fail_remote_timeout(&shared);
+                parked = true;
+                initial_deadline = None;
             }
             _ = tokio::time::sleep(delay) => {}
         }
@@ -3363,21 +4276,30 @@ fn reload_client_config_and_themes(
     }
 
     let theme_spec = new_cfg.theme.clone();
-    let changed = shared.with_view_mut(|view| {
+    let (changed, rebuild_menus) = shared.with_view_mut(|view| {
+        let old_lang = view.local_config.language;
+        let old_kb = view.local_config.keybindings.clone();
         let did_change = view.reload_local_config(new_cfg.clone());
-        if did_change
-            && view
-                .status_message
-                .as_deref()
-                .is_some_and(|m| m.starts_with("Config save failed:"))
-        {
-            view.status_message = None;
+        if did_change {
+            let save_fail_prefix = t(view.resolved_language(), StrKey::RuntimeConfigSaveFailed)
+                .split('{')
+                .next()
+                .unwrap_or("Config save failed:");
+            if view.status_message.as_deref().is_some_and(|m| {
+                m.starts_with(save_fail_prefix) || m.starts_with("Config save failed:")
+            }) {
+                view.status_message = None;
+            }
         }
-        did_change
+        let need_menus = did_change && (new_cfg.language != old_lang || new_cfg.keybindings != old_kb);
+        (did_change, need_menus)
     });
 
     if changed {
         shared.push_action(ClientAction::ConfigChanged(new_cfg));
+        if rebuild_menus {
+            shared.push_action(ClientAction::RebuildNativeMenus);
+        }
         shared.push_action(ClientAction::Redraw);
         shared.wake();
     }

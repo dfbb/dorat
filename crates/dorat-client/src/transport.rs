@@ -2,24 +2,26 @@
 //! Named Pipe with server-SID verification on Windows) and remote WebSocket over
 //! platform-native TLS (`tokio-tungstenite` + `native-tls` -> `Security.framework`/`SChannel`).
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use dorat_core::local_ipc_endpoint;
 use dorat_core::protocol::{
-    MAX_FRAME_LEN, ProtocolError, WireFrame, decode_frame, read_ipc_frame, try_encode_frame,
-    write_ipc_frame,
+    MAX_FRAME_LEN, MAX_WIRE_BATCH_FRAMES, ProtocolError, WireFrame, decode_wire_packet,
+    encode_wire_packet, read_ipc_frame, try_encode_frame, write_ipc_frame,
 };
 use dorat_core::security::{NormalizedRemoteUrl, REMOTE_PASSWORD_HEADER};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use thiserror::Error;
 use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue, ORIGIN};
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
-use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config};
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config};
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Endpoint {
@@ -62,6 +64,30 @@ impl fmt::Debug for Endpoint {
     }
 }
 
+/// Observable connection stage for remote login and local fallback progress modals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteConnectStage {
+    /// DNS lookup + TCP connect.
+    Dialing,
+    /// TLS handshake + HTTP WebSocket upgrade & password verification.
+    Authenticating,
+    /// `Hello` -> `Welcome` -> first `StateSnapshot`.
+    Syncing,
+    /// Spawning or connecting to the local `dorat server` during fallback/logout.
+    StartingLocal,
+}
+
+impl RemoteConnectStage {
+    pub const fn default_progress_pct(self) -> u8 {
+        match self {
+            Self::Dialing => 20,
+            Self::Authenticating => 55,
+            Self::Syncing => 85,
+            Self::StartingLocal => 60,
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum TransportError {
     #[error("i/o error: {0}")]
@@ -72,6 +98,10 @@ pub enum TransportError {
     InvalidRequest(String),
     #[error("native TLS error: {0}")]
     Tls(String),
+    #[error("remote HTTP error (status {status}): {detail}")]
+    HttpStatus { status: u16, detail: String },
+    #[error("remote closed connection (code {code:?}): {reason}")]
+    RemoteClosed { code: Option<u16>, reason: String },
     #[error("websocket error: {0}")]
     WebSocket(String),
     #[error("local IPC server identity check failed: {0}")]
@@ -126,9 +156,23 @@ pub struct ClientTransport {
 impl ClientTransport {
     /// Connects to either a local IPC daemon or a remote WebSocket server using `native-tls`.
     pub async fn connect(endpoint: &Endpoint) -> Result<Self, TransportError> {
+        Self::connect_with_stage(endpoint, |_| {}).await
+    }
+
+    /// Connects while reporting observable remote handshake stages (`Dialing`,
+    /// `Authenticating`, `Syncing`) and enabling `TCP_NODELAY` on remote sockets.
+    pub async fn connect_with_stage<F>(
+        endpoint: &Endpoint,
+        mut on_stage: F,
+    ) -> Result<Self, TransportError>
+    where
+        F: FnMut(RemoteConnectStage),
+    {
         match endpoint {
             Endpoint::Local { state_dir } => connect_local(state_dir).await,
-            Endpoint::Remote { url, password } => connect_remote(url, password).await,
+            Endpoint::Remote { url, password } => {
+                connect_remote_with_stage(url, password, &mut on_stage).await
+            }
         }
     }
 
@@ -177,6 +221,7 @@ impl ClientTransport {
                     },
                     TransportReceiver {
                         inner: ReceiverInner::Unix(read),
+                        pending: VecDeque::new(),
                     },
                 )
             }
@@ -189,6 +234,7 @@ impl ClientTransport {
                     },
                     TransportReceiver {
                         inner: ReceiverInner::NamedPipe(read),
+                        pending: VecDeque::new(),
                     },
                 )
             }
@@ -200,6 +246,7 @@ impl ClientTransport {
                     },
                     TransportReceiver {
                         inner: ReceiverInner::WebSocket(Box::new(stream)),
+                        pending: VecDeque::new(),
                     },
                 )
             }
@@ -242,6 +289,64 @@ impl TransportSender {
         }
     }
 
+    /// Sends one or more `WireFrame`s, coalescing into compressed/batched wire packets
+    /// (`encode_wire_packet`) when `allow_compression` is enabled on a WebSocket transport,
+    /// or feeding and flushing in a single flush otherwise.
+    pub async fn send_batch(
+        &mut self,
+        frames: &[WireFrame],
+        allow_compression: bool,
+    ) -> Result<(), TransportError> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        match &mut self.inner {
+            #[cfg(unix)]
+            SenderInner::Unix(writer) => {
+                for frame in frames {
+                    write_ipc_frame(writer, frame).await?;
+                }
+                Ok(())
+            }
+            #[cfg(windows)]
+            SenderInner::NamedPipe(writer) => {
+                for frame in frames {
+                    write_ipc_frame(writer, frame).await?;
+                }
+                Ok(())
+            }
+            SenderInner::WebSocket(sink) => {
+                if allow_compression {
+                    for chunk in frames.chunks(MAX_WIRE_BATCH_FRAMES) {
+                        let payload = encode_wire_packet(chunk, true)?;
+                        sink.feed(Message::Binary(payload))
+                            .await
+                            .map_err(|e| TransportError::WebSocket(e.to_string()))?;
+                    }
+                    sink.flush()
+                        .await
+                        .map_err(|e| TransportError::WebSocket(e.to_string()))?;
+                } else if frames.len() == 1 {
+                    let payload = try_encode_frame(&frames[0])?;
+                    sink.send(Message::Binary(payload))
+                        .await
+                        .map_err(|e| TransportError::WebSocket(e.to_string()))?;
+                } else {
+                    for frame in frames {
+                        let payload = try_encode_frame(frame)?;
+                        sink.feed(Message::Binary(payload))
+                            .await
+                            .map_err(|e| TransportError::WebSocket(e.to_string()))?;
+                    }
+                    sink.flush()
+                        .await
+                        .map_err(|e| TransportError::WebSocket(e.to_string()))?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub async fn close(&mut self) -> Result<(), TransportError> {
         match &mut self.inner {
             #[cfg(unix)]
@@ -275,24 +380,53 @@ enum ReceiverInner {
 
 pub struct TransportReceiver {
     inner: ReceiverInner,
+    pending: VecDeque<WireFrame>,
 }
 
 impl TransportReceiver {
     /// Reads the next decoded `WireFrame`, returning `Ok(None)` on clean EOF / close.
     pub async fn recv(&mut self) -> Result<Option<WireFrame>, TransportError> {
+        if let Some(frame) = self.pending.pop_front() {
+            return Ok(Some(frame));
+        }
+        let mut batch = self.recv_batch().await?;
+        if batch.is_empty() {
+            return Ok(None);
+        }
+        let first = batch.remove(0);
+        self.pending.extend(batch);
+        Ok(Some(first))
+    }
+
+    /// Reads the next packet (decoding `0x80` Deflate and `0x81` frame batches on WebSocket).
+    ///
+    /// Returns `Ok(Vec::new())` on clean EOF / untagged Close, or
+    /// `Err(TransportError::RemoteClosed { code, reason })` when the peer sends a WebSocket
+    /// `CloseFrame` with an explicit status code (such as `1008 Policy` revocation or `1001 Away`).
+    pub async fn recv_batch(&mut self) -> Result<Vec<WireFrame>, TransportError> {
+        if !self.pending.is_empty() {
+            return Ok(self.pending.drain(..).collect());
+        }
         match &mut self.inner {
             #[cfg(unix)]
-            ReceiverInner::Unix(reader) => Ok(read_ipc_frame(reader).await?),
+            ReceiverInner::Unix(reader) => Ok(read_ipc_frame(reader).await?.into_iter().collect()),
             #[cfg(windows)]
-            ReceiverInner::NamedPipe(reader) => Ok(read_ipc_frame(reader).await?),
+            ReceiverInner::NamedPipe(reader) => {
+                Ok(read_ipc_frame(reader).await?.into_iter().collect())
+            }
             ReceiverInner::WebSocket(stream) => loop {
                 match stream.next().await {
-                    None => return Ok(None),
+                    None => return Ok(Vec::new()),
                     Some(Ok(Message::Binary(data))) => {
-                        let frame = decode_frame(&data)?;
-                        return Ok(Some(frame));
+                        return Ok(decode_wire_packet(&data)?);
                     }
-                    Some(Ok(Message::Close(_))) => return Ok(None),
+                    Some(Ok(Message::Close(Some(cf)))) => {
+                        return Err(TransportError::RemoteClosed {
+                            code: Some(u16::from(cf.code)),
+                            reason: cf.reason.to_string(),
+                        });
+                    }
+                    Some(Ok(Message::Close(None))) => return Ok(Vec::new()),
                     Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
                     Some(Ok(Message::Text(_))) => {
                         return Err(TransportError::WebSocket(
@@ -336,8 +470,9 @@ fn build_remote_ws_request(
 
     let header_name = HeaderName::from_bytes(REMOTE_PASSWORD_HEADER.as_bytes())
         .map_err(|e| TransportError::InvalidRequest(e.to_string()))?;
-    let header_value = HeaderValue::from_str(password)
-        .map_err(|e| TransportError::InvalidRequest(e.to_string()))?;
+    let header_value = HeaderValue::from_str(password).map_err(|_| {
+        TransportError::InvalidRequest("invalid characters in remote password header".to_string())
+    })?;
     req.headers_mut().insert(header_name, header_value);
 
     if let Some(origin) = remote_ws_origin_header(url) {
@@ -349,29 +484,74 @@ fn build_remote_ws_request(
     Ok(req)
 }
 
-async fn connect_remote(
+fn sanitize_error_detail(raw: &str, secret: &str) -> String {
+    let mut cleaned = dorat_core::security::strip_url_fragment(raw).to_string();
+    if !secret.is_empty() && cleaned.contains(secret) {
+        cleaned = cleaned.replace(secret, "[REDACTED]");
+    }
+    cleaned
+}
+
+fn map_ws_handshake_error(err: WsError, password: &str) -> TransportError {
+    match err {
+        WsError::Http(resp) => {
+            let status = resp.status().as_u16();
+            let detail = resp
+                .status()
+                .canonical_reason()
+                .unwrap_or("HTTP error")
+                .to_string();
+            TransportError::HttpStatus { status, detail }
+        }
+        WsError::Tls(tls) => TransportError::Tls(sanitize_error_detail(&tls.to_string(), password)),
+        WsError::Io(io) => TransportError::Io(io),
+        other => TransportError::WebSocket(sanitize_error_detail(&other.to_string(), password)),
+    }
+}
+
+async fn connect_remote_with_stage<F>(
     url: &NormalizedRemoteUrl,
     password: &str,
-) -> Result<ClientTransport, TransportError> {
+    on_stage: &mut F,
+) -> Result<ClientTransport, TransportError>
+where
+    F: FnMut(RemoteConnectStage),
+{
     let req = build_remote_ws_request(url, password)?;
+    let host = req
+        .uri()
+        .host()
+        .ok_or_else(|| TransportError::InvalidRequest("missing remote host".to_string()))?
+        .to_string();
+    let port = req
+        .uri()
+        .port_u16()
+        .unwrap_or(if url.is_tls { 443 } else { 80 });
+    let addr = format!("{host}:{port}");
 
+    on_stage(RemoteConnectStage::Dialing);
+    let socket = TcpStream::connect(&addr).await?;
+    let _ = socket.set_nodelay(true);
+
+    on_stage(RemoteConnectStage::Authenticating);
     let connector = if url.is_tls {
         let tls =
             native_tls::TlsConnector::new().map_err(|e| TransportError::Tls(e.to_string()))?;
         Some(Connector::NativeTls(tls))
     } else {
-        None
+        Some(Connector::Plain)
     };
 
-    let mut ws_cfg = WebSocketConfig::default();
-    ws_cfg.max_message_size = Some(MAX_FRAME_LEN);
-    ws_cfg.max_frame_size = Some(MAX_FRAME_LEN);
+    let ws_cfg = WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME_LEN))
+        .max_frame_size(Some(MAX_FRAME_LEN));
 
     let (ws_stream, _response) =
-        connect_async_tls_with_config(req, Some(ws_cfg), true, connector)
+        client_async_tls_with_config(req, socket, Some(ws_cfg), connector)
             .await
-            .map_err(|e| TransportError::WebSocket(e.to_string()))?;
+            .map_err(|e| map_ws_handshake_error(e, password))?;
 
+    on_stage(RemoteConnectStage::Syncing);
     Ok(ClientTransport {
         inner: InnerTransport::WebSocket(Box::new(ws_stream)),
     })

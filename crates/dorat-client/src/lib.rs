@@ -7,6 +7,7 @@
 pub mod box_drawing;
 pub mod chrome;
 pub mod content_processor;
+pub mod local_echo;
 pub mod modals;
 pub mod render_scene;
 pub mod runtime;
@@ -28,25 +29,34 @@ pub use content_processor::{
     CellSpan, ContentAction, ContentMatch, LogicalLineCache, MAX_SEARCH_QUERY_BYTES,
     MAX_SOFT_WRAP_ROWS, build_search_url, is_safe_external_url, match_at, percent_encode_rfc3986,
 };
+pub use local_echo::{
+    ACTIVE_IDLE_TTL, EchoMode, LocalEchoState, STALE_PREDICTION_TIMEOUT, SUPPRESS_COOLDOWN,
+    classify_printable_grapheme,
+};
 pub use modals::{
     ActiveModal, ContextMenuAction, ContextMenuItemLayout, ContextMenuLayout, ContextMenuState,
     InlineTabRename, ModalAction, ModalButtonVisual, ModalFontRowVisual, ModalIconTileVisual,
     ModalLabelVisual, ModalLayout, ModalLayoutInput, ModalProgressBarVisual, ModalSectionCard,
-    ModalSwatchCardVisual, ModalTextFieldVisual, SettingsCategory, SettingsFieldId, SettingsFields,
-    ThemeFilter, ThemeSwatchPreview, ThemeTargetMode, build_theme_swatches, clamp_modal_rect,
-    compose_theme_spec, compute_context_menu_layout, compute_modal_layout,
+    ModalSwatchCardVisual, ModalTextFieldVisual, RemoteLoginReturn, RemoteStopReason,
+    SettingsCategory, SettingsFieldId, SettingsFields, ThemeFilter, ThemeSwatchPreview,
+    ThemeTargetMode, build_theme_swatches, clamp_modal_rect, compose_theme_spec,
+    compute_context_menu_layout, compute_modal_layout,
 };
 pub use render_scene::{
     GlyphRequest, IconAtlasKind, IconInstance, OverlayLayer, QuadInstance,
     STATUS_ANIM_FAST_STEP_MS, STATUS_ANIM_IDLE_STEP_MS, SceneFrame, build_scene,
     build_scene_with_status_anim, status_anim_frame_at_elapsed, status_anim_step_ms,
 };
-pub use runtime::{ClientAction, ClientError, ClientRuntime, PreparedScene, RenderKey};
+pub use runtime::{
+    ClientAction, ClientError, ClientRuntime, PreparedScene, REMOTE_INITIAL_CONNECT_TIMEOUT,
+    RenderKey, coalesce_outbound_frames,
+};
 pub use session_view::{
     ClientViewError, MAX_BACKGROUND_LRU_REPLICAS, MAX_LIVE_REPLICAS, SYNC_OUTPUT_MAX_HOLD,
     ViewEffects, WindowSessionView,
 };
 pub use text_field::{TextFieldKeyResult, TextFieldState};
 pub use transport::{
-    ClientTransport, Endpoint, ReconnectPolicy, TransportError, TransportReceiver, TransportSender,
+    ClientTransport, Endpoint, ReconnectPolicy, RemoteConnectStage, TransportError,
+    TransportReceiver, TransportSender,
 };

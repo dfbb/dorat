@@ -5,16 +5,18 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use dorat_client::{
-    ActiveModal, ChromeLayout, ChromeViewState, ClientAction, ClientRuntime, ClientViewError,
-    EXIT_BANNER_HEIGHT, Endpoint, HitTarget, IconAtlasKind, IconInstance,
-    MAX_BACKGROUND_LRU_REPLICAS, MAX_LIVE_REPLICAS, ModalAction, PlatformChrome, PopoverAction,
-    PopoverKind, PreparedScene, RenderKey, SettingsCategory, SettingsFieldId,
-    TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TextFieldState,
-    TopBarMetrics, WindowSessionView, box_drawing_rects, build_scene, is_box_drawing_or_block,
-    is_powerline, min_desktop_window_size,
+    ACTIVE_IDLE_TTL, ActiveModal, ChromeLayout, ChromeViewState, ClientAction, ClientRuntime,
+    ClientViewError, EXIT_BANNER_HEIGHT, EchoMode, Endpoint, HitTarget, IconAtlasKind,
+    IconInstance, MAX_BACKGROUND_LRU_REPLICAS, MAX_LIVE_REPLICAS, ModalAction, PlatformChrome,
+    PopoverAction, PopoverKind, PreparedScene, RemoteConnectStage, RemoteLoginReturn,
+    RemoteStopReason, RenderKey, STALE_PREDICTION_TIMEOUT, SUPPRESS_COOLDOWN, SettingsCategory,
+    SettingsFieldId, TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT,
+    TextFieldState, TopBarMetrics, WindowSessionView, box_drawing_rects, build_scene,
+    coalesce_outbound_frames, is_box_drawing_or_block, is_powerline, min_desktop_window_size,
 };
 use dorat_core::Rgb;
 use dorat_core::config::Config;
+use dorat_core::i18n::{Language, LanguagePreference, StrKey, t};
 use dorat_core::icons::{WORKSPACE_ICON_COUNT, WORKSPACE_ICONS, workspace_icon_index};
 use dorat_core::protocol::{
     ClientControl, ClientKind, PROTOCOL_VERSION, RemoteTunnelState, ResizeReason, ServerControl,
@@ -29,6 +31,13 @@ use dorat_vt::{
     KeyAction, KeyInput, Mods, MouseAction, MouseButton, MouseInput, Terminal, TerminalConfig,
     ThemeColors, default_palette_256, vt_build_id,
 };
+
+fn english_config() -> Config {
+    Config {
+        language: LanguagePreference::Fixed(Language::En),
+        ..Config::default()
+    }
+}
 
 fn make_tab(id: &str, ws_id: &str, title: &str) -> TabMeta {
     TabMeta {
@@ -302,6 +311,7 @@ fn test_topbar_exact_control_order_and_hit_testing() {
         ],
         active_tab_id: Some("t1".to_string()),
         popover: PopoverKind::None,
+        config: english_config(),
         is_remote: false,
         remote_password_configured: false,
         ..ChromeViewState::default()
@@ -1365,7 +1375,7 @@ fn test_client_runtime_hot_reloads_config_and_unlocks_remote_toggle() {
     .unwrap();
 
     let config_path = tmp_dir.join("config.toml");
-    std::fs::write(&config_path, "font_size = 13\n").unwrap();
+    std::fs::write(&config_path, "language = \"en\"\nfont_size = 13\n").unwrap();
 
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_clone = Arc::clone(&wakes);
@@ -1733,7 +1743,7 @@ fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize()
     let sock_path = local_ipc_endpoint(&tmp_dir);
     std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
     let config_path = tmp_dir.join("config.toml");
-    std::fs::write(&config_path, "font_size = 13\n").unwrap();
+    std::fs::write(&config_path, "language = \"en\"\nfont_size = 13\n").unwrap();
 
     let server_rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1840,7 +1850,7 @@ fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize()
         },
         ClientKind::LocalDesktop,
         config_path,
-        Config::default(),
+        english_config(),
         Arc::new(|| {}),
     )
     .expect("spawn runtime");
@@ -2025,7 +2035,7 @@ fn test_prepare_scene_two_phase_monotonic_contract_and_deferred_present() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let config_path = tmp_dir.join("config.toml");
-    std::fs::write(&config_path, "font_size = 13\n").unwrap();
+    std::fs::write(&config_path, "language = \"en\"\nfont_size = 13\n").unwrap();
 
     let server_rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -3086,7 +3096,7 @@ fn test_remote_tunnel_status_redraws_and_enables_rtt_poll_when_settings_remote_o
 
 #[test]
 fn test_settings_remote_modal_renders_progress_status_latency_error_and_logs() {
-    let mut cfg = Config::default();
+    let mut cfg = english_config();
     cfg.remote.password.clear();
     let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
     let _ = view.open_settings();
@@ -3352,7 +3362,7 @@ fn test_modal_actions_copy_url_copy_token_regenerate_retry_copy_log() {
     let custom_pw = "my+pass&100%#ok";
     std::fs::write(
         &config_path,
-        format!("[remote]\nenabled = true\npassword = \"{custom_pw}\"\n"),
+        format!("language = \"en\"\n\n[remote]\nenabled = true\npassword = \"{custom_pw}\"\n"),
     )
     .unwrap();
 
@@ -3429,7 +3439,7 @@ fn test_modal_actions_copy_url_copy_token_regenerate_retry_copy_log() {
         });
     });
 
-    let mut initial_cfg = Config::default();
+    let mut initial_cfg = english_config();
     initial_cfg.remote.enabled = true;
     initial_cfg.remote.password = custom_pw.to_string();
 
@@ -3756,4 +3766,1143 @@ fn test_redacted_debug_and_remote_origin_header() {
     );
     let plain_url = normalize_remote_host("http://127.0.0.1:7681", false).unwrap();
     assert_eq!(dorat_client::transport::remote_ws_origin_header(&plain_url), None);
+}
+
+#[test]
+fn test_local_echo_all_seven_scenarios() {
+    use dorat_vt::UnderlineStyle;
+    use std::time::Instant;
+
+    const GHOSTTY_KEY_UNIDENTIFIED: i32 = 0;
+    const GHOSTTY_KEY_A: i32 = 20;
+    const GHOSTTY_KEY_BACKSPACE: i32 = 53;
+    const GHOSTTY_KEY_ENTER: i32 = 58;
+
+    let make_char_key = |ch: &str, key: i32| KeyInput {
+        action: KeyAction::Press,
+        key,
+        mods: Mods::default(),
+        consumed_mods: Mods::default(),
+        composing: false,
+        utf8: ch.to_string(),
+        unshifted_codepoint: ch.chars().next().map(|c| c as u32).unwrap_or(0),
+    };
+    let make_enter_key = || KeyInput {
+        action: KeyAction::Press,
+        key: GHOSTTY_KEY_ENTER,
+        mods: Mods::default(),
+        consumed_mods: Mods::default(),
+        composing: false,
+        utf8: String::new(),
+        unshifted_codepoint: 0,
+    };
+    let make_bs_key = || KeyInput {
+        action: KeyAction::Press,
+        key: GHOSTTY_KEY_BACKSPACE,
+        mods: Mods::default(),
+        consumed_mods: Mods::default(),
+        composing: false,
+        utf8: String::new(),
+        unshifted_codepoint: 0,
+    };
+
+    let setup_remote_view = |cols: u16, rows: u16, initial_prompt: &[u8]| {
+        let mut view = WindowSessionView::new(
+            ClientKind::RemoteDesktop,
+            english_config(),
+            true,
+            Some("https://echo.example.com".to_string()),
+        );
+        let welcome = WireFrame::server_control(&ServerControl::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            vt_build_id: vt_build_id().to_string(),
+            server_version: dorat_core::DORAT_BUILD_VERSION.to_string(),
+            server_pid: 1001,
+            server_instance_id: "inst-echo".to_string(),
+            resize_pull_scrollback: true,
+            scrollback_max_bytes: 1024 * 1024,
+            continuation_max_bytes: 65536,
+            is_local: false,
+            conpty_fallback: false,
+            client_id: 1,
+            search_url_template: None,
+            auto_attached_tab_id: None,
+        })
+        .unwrap();
+        let _ = view.handle_server_frame(welcome).unwrap();
+        let snap = WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws-1", Some("Echo"), &["t1"])],
+            tabs: vec![make_tab("t1", "ws-1", "Shell")],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws-1".to_string()),
+        })
+        .unwrap();
+        let _ = view.handle_server_frame(snap).unwrap();
+        let sync = WireFrame::FormatterSync {
+            tab_id: "t1".to_string(),
+            sync_id: 1,
+            seq: 1,
+            cols,
+            rows,
+            data: Bytes::copy_from_slice(initial_prompt),
+        };
+        let _ = view.handle_server_frame(sync).unwrap();
+        view
+    };
+
+    let t0 = Instant::now();
+
+    // ── Scenario 1: Confirm-first password safety after Enter ──
+    let mut view = setup_remote_view(40, 10, b"$ ");
+    assert_eq!(view.active_local_echo_mode(), Some(EchoMode::Probing));
+
+    // First char 'a' probes silently (NOT rendered locally yet).
+    let _ = view.encode_key_at(make_char_key("a", GHOSTTY_KEY_A), t0).unwrap();
+    assert_eq!(view.active_local_echo_mode(), Some(EchoMode::Probing));
+    let frame_probing = view.active_render_frame().unwrap().unwrap();
+    assert_ne!(frame_probing.rows_data[0].cells[2].grapheme.as_slice(), &['a']);
+    assert_eq!(frame_probing.rows_data[0].cells[2].flags.underline, UnderlineStyle::None);
+
+    // Remote echoes 'a' -> transitions Probing -> Active!
+    let _ = view
+        .handle_server_frame_at(
+            WireFrame::PtyOutput {
+                tab_id: "t1".to_string(),
+                seq: 2,
+                data: Bytes::from_static(b"a"),
+            },
+            t0 + Duration::from_millis(40),
+        )
+        .unwrap();
+    assert_eq!(view.active_local_echo_mode(), Some(EchoMode::Active));
+
+    // Pressing Enter ALWAYS resets back to Probing (zero password echo on next prompt!).
+    let _ = view.encode_key_at(make_enter_key(), t0 + Duration::from_millis(80)).unwrap();
+    assert_eq!(view.active_local_echo_mode(), Some(EchoMode::Probing));
+    let _ = view
+        .handle_server_frame_at(
+            WireFrame::PtyOutput {
+                tab_id: "t1".to_string(),
+                seq: 3,
+                data: Bytes::from_static(b"\r\nPassword: "),
+            },
+            t0 + Duration::from_millis(120),
+        )
+        .unwrap();
+    // Typing secret password 's','e','c' where remote does NOT echo -> NEVER appears locally!
+    let _ = view.encode_key_at(make_char_key("s", GHOSTTY_KEY_UNIDENTIFIED), t0 + Duration::from_millis(140));
+    let _ = view.encode_key_at(make_char_key("e", GHOSTTY_KEY_UNIDENTIFIED), t0 + Duration::from_millis(160));
+    let _ = view.encode_key_at(make_char_key("c", GHOSTTY_KEY_UNIDENTIFIED), t0 + Duration::from_millis(180));
+    assert_eq!(view.active_local_echo_mode(), Some(EchoMode::Probing));
+    let pw_frame = view.active_render_frame().unwrap().unwrap();
+    for cell in &pw_frame.rows_data[1].cells[10..] {
+        assert_eq!(cell.flags.underline, UnderlineStyle::None);
+        assert_ne!(cell.grapheme.as_slice(), &['s']);
+        assert_ne!(cell.grapheme.as_slice(), &['e']);
+    }
+
+    // ── Scenario 2: ASCII + wide CJK dotted underline in active_render_frame & build_scene_at + reconciliation ──
+    let mut view2 = setup_remote_view(40, 10, b"$ ");
+    let _ = view2.encode_key_at(make_char_key("a", GHOSTTY_KEY_A), t0).unwrap();
+    let _ = view2
+        .handle_server_frame_at(
+            WireFrame::PtyOutput {
+                tab_id: "t1".to_string(),
+                seq: 2,
+                data: Bytes::from_static(b"a"),
+            },
+            t0 + Duration::from_millis(20),
+        )
+        .unwrap();
+    assert_eq!(view2.active_local_echo_mode(), Some(EchoMode::Active));
+
+    let scene_before = view2
+        .build_scene_at(PlatformChrome::MacOs, 640.0, 400.0, 8.0, 16.0, None, t0 + Duration::from_millis(30))
+        .unwrap();
+    let bg_quads_before = scene_before.bg_quads.len();
+
+    // Predict narrow 'b' at col 3 and wide CJK '中' at col 4..6!
+    let _ = view2.encode_key_at(make_char_key("b", GHOSTTY_KEY_UNIDENTIFIED), t0 + Duration::from_millis(40)).unwrap();
+    let _ = view2.encode_key_at(make_char_key("中", GHOSTTY_KEY_UNIDENTIFIED), t0 + Duration::from_millis(50)).unwrap();
+
+    let pred_frame = view2.active_render_frame().unwrap().unwrap();
+    assert_eq!(pred_frame.rows_data[0].cells[3].grapheme.as_slice(), &['b']);
+    assert_eq!(pred_frame.rows_data[0].cells[3].flags.underline, UnderlineStyle::Dotted);
+    assert_eq!(pred_frame.rows_data[0].cells[4].grapheme.as_slice(), &['中']);
+    assert_eq!(pred_frame.rows_data[0].cells[4].cell_span, 2);
+    assert_eq!(pred_frame.rows_data[0].cells[4].flags.underline, UnderlineStyle::Dotted);
+    assert_eq!(pred_frame.rows_data[0].cells[5].cell_span, 0);
+    assert_eq!(pred_frame.cursor.col, 6);
+
+    let scene_pred = view2
+        .build_scene_at(PlatformChrome::MacOs, 640.0, 400.0, 8.0, 16.0, None, t0 + Duration::from_millis(55))
+        .unwrap();
+    let scene_text: String = scene_pred
+        .glyphs
+        .iter()
+        .flat_map(|g| g.grapheme.iter().copied())
+        .collect();
+    assert!(scene_text.contains('b') && scene_text.contains('中'));
+    assert!(
+        scene_pred.bg_quads.len() > bg_quads_before,
+        "predicted cells must emit dotted underline quads in build_scene_at"
+    );
+
+    // Authoritative PtyOutput arrives -> reconciles predictions & strips dotted underline!
+    let _ = view2
+        .handle_server_frame_at(
+            WireFrame::PtyOutput {
+                tab_id: "t1".to_string(),
+                seq: 3,
+                data: Bytes::from("b中"),
+            },
+            t0 + Duration::from_millis(100),
+        )
+        .unwrap();
+    assert_eq!(view2.active_local_echo_mode(), Some(EchoMode::Active));
+    let confirmed_frame = view2.active_render_frame().unwrap().unwrap();
+    assert_eq!(confirmed_frame.rows_data[0].cells[3].grapheme.as_slice(), &['b']);
+    assert_eq!(confirmed_frame.rows_data[0].cells[3].flags.underline, UnderlineStyle::None);
+    assert_eq!(confirmed_frame.rows_data[0].cells[4].grapheme.as_slice(), &['中']);
+    assert_eq!(confirmed_frame.rows_data[0].cells[4].flags.underline, UnderlineStyle::None);
+
+    // ── Scenario 3: Wide CJK right-margin guard (col + span >= cols) ──
+    let mut view3 = setup_remote_view(10, 5, b"1234567");
+    let _ = view3.encode_key_at(make_char_key("a", GHOSTTY_KEY_A), t0).unwrap();
+    let _ = view3
+        .handle_server_frame_at(
+            WireFrame::PtyOutput {
+                tab_id: "t1".to_string(),
+                seq: 2,
+                data: Bytes::from_static(b"a"),
+            },
+            t0 + Duration::from_millis(10),
+        )
+        .unwrap();
+    // Cursor is now at col 8 on a 10-col grid: CJK span=2 => 8 + 2 = 10 >= 10 -> MUST NOT predict!
+    assert_eq!(view3.active_local_echo_mode(), Some(EchoMode::Active));
+    let _ = view3.encode_key_at(make_char_key("中", GHOSTTY_KEY_UNIDENTIFIED), t0 + Duration::from_millis(20)).unwrap();
+    assert_eq!(view3.active_local_echo_mode(), Some(EchoMode::Probing));
+    let guard_frame = view3.active_render_frame().unwrap().unwrap();
+    assert_ne!(guard_frame.rows_data[0].cells[8].grapheme.as_slice(), &['中']);
+
+    // ── Scenario 4: Backspace pops only predicted cells; Enter resets to Probing ──
+    let _ = view2.encode_key_at(make_char_key("x", GHOSTTY_KEY_UNIDENTIFIED), t0 + Duration::from_millis(120)).unwrap();
+    let _ = view2.encode_key_at(make_char_key("y", GHOSTTY_KEY_UNIDENTIFIED), t0 + Duration::from_millis(130)).unwrap();
+    let _ = view2.encode_key_at(make_bs_key(), t0 + Duration::from_millis(140)).unwrap();
+    let bs_frame = view2.active_render_frame().unwrap().unwrap();
+    assert_eq!(bs_frame.rows_data[0].cells[6].grapheme.as_slice(), &['x']);
+    assert_eq!(bs_frame.rows_data[0].cells[6].flags.underline, UnderlineStyle::Dotted);
+    assert_ne!(bs_frame.rows_data[0].cells[7].grapheme.as_slice(), &['y']);
+    // Popping remaining 'x' and one extra Backspace must NOT erase server-owned '中' at col 4!
+    let _ = view2.encode_key_at(make_bs_key(), t0 + Duration::from_millis(150)).unwrap();
+    let _ = view2.encode_key_at(make_bs_key(), t0 + Duration::from_millis(160)).unwrap();
+    let bs_frame2 = view2.active_render_frame().unwrap().unwrap();
+    assert_eq!(bs_frame2.rows_data[0].cells[4].grapheme.as_slice(), &['中']);
+
+    // ── Scenario 5: 2-mispredict backoff -> Suppressed (2s) + 1500ms stale prediction expiry ──
+    let mut view5 = setup_remote_view(40, 10, b"$ ");
+    // Confirm Active
+    let _ = view5.encode_key_at(make_char_key("a", GHOSTTY_KEY_A), t0).unwrap();
+    let _ = view5
+        .handle_server_frame_at(
+            WireFrame::PtyOutput {
+                tab_id: "t1".to_string(),
+                seq: 2,
+                data: Bytes::from_static(b"a"),
+            },
+            t0 + Duration::from_millis(10),
+        )
+        .unwrap();
+    // Mispredict #1: predict 'x', remote echoes 'Z' instead!
+    let _ = view5.encode_key_at(make_char_key("x", GHOSTTY_KEY_UNIDENTIFIED), t0 + Duration::from_millis(20)).unwrap();
+    let _ = view5
+        .handle_server_frame_at(
+            WireFrame::PtyOutput {
+                tab_id: "t1".to_string(),
+                seq: 3,
+                data: Bytes::from_static(b"Z"),
+            },
+            t0 + Duration::from_millis(30),
+        )
+        .unwrap();
+    assert_eq!(view5.active_local_echo_mode(), Some(EchoMode::Probing));
+    // Re-probe & confirm 'b' -> Active (streak preserved until an Active prediction confirms)
+    let _ = view5.encode_key_at(make_char_key("b", GHOSTTY_KEY_UNIDENTIFIED), t0 + Duration::from_millis(40)).unwrap();
+    let _ = view5
+        .handle_server_frame_at(
+            WireFrame::PtyOutput {
+                tab_id: "t1".to_string(),
+                seq: 4,
+                data: Bytes::from_static(b"b"),
+            },
+            t0 + Duration::from_millis(50),
+        )
+        .unwrap();
+    assert_eq!(view5.active_local_echo_mode(), Some(EchoMode::Active));
+    // Mispredict #2 via 1500ms stale prediction expiry!
+    let t_pred = t0 + Duration::from_millis(60);
+    let _ = view5.encode_key_at(make_char_key("q", GHOSTTY_KEY_UNIDENTIFIED), t_pred).unwrap();
+    assert!(view5.local_echo_expiry_deadline().is_some());
+    assert!(!view5.expire_local_echo_if_due(t_pred + Duration::from_millis(500)));
+    assert!(view5.expire_local_echo_if_due(t_pred + STALE_PREDICTION_TIMEOUT));
+    assert!(matches!(
+        view5.active_local_echo_mode(),
+        Some(EchoMode::Suppressed { .. })
+    ));
+    // During 2s cooldown, typing does not enter Probing or render predictions.
+    let _ = view5.encode_key_at(make_char_key("k", GHOSTTY_KEY_UNIDENTIFIED), t_pred + STALE_PREDICTION_TIMEOUT + Duration::from_millis(500));
+    assert!(matches!(
+        view5.active_local_echo_mode(),
+        Some(EchoMode::Suppressed { .. })
+    ));
+    // After 2s cooldown expires, typing resumes Probing cleanly.
+    let t_after = t_pred + STALE_PREDICTION_TIMEOUT + SUPPRESS_COOLDOWN + Duration::from_millis(10);
+    let _ = view5.encode_key_at(make_char_key("k", GHOSTTY_KEY_UNIDENTIFIED), t_after);
+    assert_eq!(view5.active_local_echo_mode(), Some(EchoMode::Probing));
+    let _ = ACTIVE_IDLE_TTL;
+
+    // ── Scenario 6: Restoring (SnapshotPhase::Ready + HistoryRecord) anchor stability ──
+    let (_srv, snap_data) = make_server_snapshot_terminal("restore-echo");
+    let mut view6 = WindowSessionView::new(
+        ClientKind::RemoteDesktop,
+        english_config(),
+        true,
+        Some("https://restore.example.com".to_string()),
+    );
+    let _ = view6
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                vt_build_id: vt_build_id().to_string(),
+                server_version: dorat_core::DORAT_BUILD_VERSION.to_string(),
+                server_pid: 2002,
+                server_instance_id: "inst-rest".to_string(),
+                resize_pull_scrollback: true,
+                scrollback_max_bytes: 1024 * 1024,
+                continuation_max_bytes: 65536,
+                is_local: false,
+                conpty_fallback: false,
+                client_id: 2,
+                search_url_template: None,
+                auto_attached_tab_id: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let _ = view6
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws-1", Some("R"), &["t1"])],
+                tabs: vec![make_tab("t1", "ws-1", "Shell")],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws-1".to_string()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let _ = view6
+        .handle_server_frame(WireFrame::SnapshotChunk {
+            tab_id: "t1".to_string(),
+            sync_id: 10,
+            snapshot_seq: 1,
+            phase: SnapshotPhase::Ready,
+            data: Bytes::copy_from_slice(snap_data.ready_bytes()),
+        })
+        .unwrap();
+    // Finish make_server_snapshot_terminal's intentional mid-CSI sequence (`\x1b[38;2;40;50`)
+    // before probing echo while still in Restoring mode (before HistoryRecord chunks arrive).
+    let _ = view6
+        .handle_server_frame_at(
+            WireFrame::PtyOutput {
+                tab_id: "t1".to_string(),
+                seq: 2,
+                data: Bytes::from_static(b"m"),
+            },
+            t0,
+        )
+        .unwrap();
+    // Confirm Active while still in Restoring mode (before HistoryRecord chunks arrive!)
+    let _ = view6.encode_key_at(make_char_key("a", GHOSTTY_KEY_A), t0).unwrap();
+    let _ = view6
+        .handle_server_frame_at(
+            WireFrame::PtyOutput {
+                tab_id: "t1".to_string(),
+                seq: 3,
+                data: Bytes::from_static(b"a"),
+            },
+            t0 + Duration::from_millis(10),
+        )
+        .unwrap();
+    assert_eq!(view6.active_local_echo_mode(), Some(EchoMode::Active));
+    let _ = view6.encode_key_at(make_char_key("z", GHOSTTY_KEY_UNIDENTIFIED), t0 + Duration::from_millis(20)).unwrap();
+    // Deliver a HistoryRecord chunk while prediction 'z' is pending -> must preserve Active & prediction!
+    if let Some(hist_chunk) = snap_data.history_chunk(0) {
+        let _ = view6
+            .handle_server_frame_at(
+                WireFrame::SnapshotChunk {
+                    tab_id: "t1".to_string(),
+                    sync_id: 10,
+                    snapshot_seq: 1,
+                    phase: SnapshotPhase::HistoryRecord,
+                    data: Bytes::copy_from_slice(hist_chunk),
+                },
+                t0 + Duration::from_millis(25),
+            )
+            .unwrap();
+    }
+    assert_eq!(view6.active_local_echo_mode(), Some(EchoMode::Active));
+    let restoring_frame = view6.active_render_frame().unwrap().unwrap();
+    let has_dotted_z = restoring_frame.rows_data.iter().any(|r| {
+        r.cells
+            .iter()
+            .any(|c| c.grapheme.as_slice() == ['z'] && c.flags.underline == UnderlineStyle::Dotted)
+    });
+    assert!(has_dotted_z, "prediction must remain anchored across HistoryRecord in Restoring");
+
+    // ── Scenario 7: Disabled on local IPC, alt-screen, IME, and Settings -> Remote toggle ──
+    let mut local_view = WindowSessionView::new(ClientKind::LocalDesktop, english_config(), true, None);
+    let _ = local_view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws-l", Some("L"), &["t1"])],
+                tabs: vec![make_tab("t1", "ws-l", "Shell")],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws-l".to_string()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let _ = local_view
+        .handle_server_frame(WireFrame::FormatterSync {
+            tab_id: "t1".to_string(),
+            sync_id: 1,
+            seq: 1,
+            cols: 40,
+            rows: 10,
+            data: Bytes::from_static(b"$ "),
+        })
+        .unwrap();
+    let _ = local_view.encode_key_at(make_char_key("a", GHOSTTY_KEY_A), t0).unwrap();
+    let _ = local_view
+        .handle_server_frame_at(
+            WireFrame::PtyOutput {
+                tab_id: "t1".to_string(),
+                seq: 2,
+                data: Bytes::from_static(b"a"),
+            },
+            t0 + Duration::from_millis(10),
+        )
+        .unwrap();
+    assert_eq!(local_view.active_local_echo_mode(), Some(EchoMode::Probing));
+
+    // Alt-screen disables local echo on remote tab.
+    let _ = view2
+        .handle_server_frame_at(
+            WireFrame::PtyOutput {
+                tab_id: "t1".to_string(),
+                seq: 4,
+                data: Bytes::from_static(b"\x1b[?1049h"),
+            },
+            t0 + Duration::from_millis(200),
+        )
+        .unwrap();
+    assert_eq!(view2.active_local_echo_mode(), Some(EchoMode::Probing));
+
+    // IME preedit disables local echo and clears active predictions.
+    let mut view_ime = setup_remote_view(40, 10, b"$ ");
+    let _ = view_ime.encode_key_at(make_char_key("a", GHOSTTY_KEY_A), t0).unwrap();
+    let _ = view_ime
+        .handle_server_frame_at(
+            WireFrame::PtyOutput {
+                tab_id: "t1".to_string(),
+                seq: 2,
+                data: Bytes::from_static(b"a"),
+            },
+            t0 + Duration::from_millis(10),
+        )
+        .unwrap();
+    assert_eq!(view_ime.active_local_echo_mode(), Some(EchoMode::Active));
+    view_ime.set_terminal_ime_active(true);
+    assert_eq!(view_ime.active_local_echo_mode(), Some(EchoMode::Probing));
+    // Composing key must not probe or predict.
+    view_ime.set_terminal_ime_active(false);
+    let mut comp_key = make_char_key("n", GHOSTTY_KEY_UNIDENTIFIED);
+    comp_key.composing = true;
+    let _ = view_ime.encode_key_at(comp_key, t0 + Duration::from_millis(20));
+    assert_eq!(view_ime.active_local_echo_mode(), Some(EchoMode::Probing));
+
+    // Settings -> Remote renders ToggleRemoteLocalEcho button in BOTH local and remote modes.
+    let _ = view_ime.open_settings_category(SettingsCategory::Remote);
+    let remote_settings_scene = view_ime
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .unwrap();
+    let remote_modal = remote_settings_scene.chrome.modal.as_ref().unwrap();
+    assert!(
+        remote_modal
+            .scroll_buttons
+            .iter()
+            .any(|b| b.target == ModalAction::ToggleRemoteLocalEcho && b.active)
+    );
+    let mut disabled_cfg = english_config();
+    disabled_cfg.remote.local_echo = false;
+    view_ime.update_local_config(disabled_cfg);
+    assert!(!view_ime.local_config.remote.local_echo);
+}
+
+#[test]
+fn test_zero_rtt_auto_attach_match_and_mismatch_and_hello_flags() {
+    // 1. Before set_viewport_metrics: Hello omits initial_attach_size; remote sets supports_compression = true.
+    let mut view = WindowSessionView::new(
+        ClientKind::RemoteDesktop,
+        english_config(),
+        true,
+        Some("https://zero-rtt.example.com".to_string()),
+    );
+    assert!(matches!(
+        view.active_modal,
+        ActiveModal::RemoteConnecting {
+            stage: RemoteConnectStage::Dialing,
+            progress_pct: 20,
+            ..
+        }
+    ));
+    view.set_remote_connect_stage(RemoteConnectStage::Authenticating);
+    assert!(matches!(
+        view.active_modal,
+        ActiveModal::RemoteConnecting {
+            stage: RemoteConnectStage::Authenticating,
+            progress_pct: 55,
+            ..
+        }
+    ));
+    view.set_remote_connect_stage(RemoteConnectStage::Syncing);
+    assert!(matches!(
+        view.active_modal,
+        ActiveModal::RemoteConnecting {
+            stage: RemoteConnectStage::Syncing,
+            progress_pct: 85,
+            ..
+        }
+    ));
+    let hello_before = view.hello_frame().parse_client_control().unwrap().unwrap();
+    assert!(matches!(
+        hello_before,
+        ClientControl::Hello {
+            supports_compression: true,
+            initial_attach_size: None,
+            ..
+        }
+    ));
+
+    // 2. After set_viewport_metrics: Hello includes initial_attach_size.
+    view.set_viewport_metrics((960.0, 640.0), (8.0, 16.0));
+    let hello_after = view.hello_frame().parse_client_control().unwrap().unwrap();
+    assert!(matches!(
+        hello_after,
+        ClientControl::Hello {
+            supports_compression: true,
+            initial_attach_size: Some(TabGridSize { cols: 120, rows: 40, .. }),
+            ..
+        }
+    ));
+
+    // 3. Matching auto_attached_tab_id: skips redundant AttachTab while STILL emitting SetFocus!
+    let _ = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                vt_build_id: vt_build_id().to_string(),
+                server_version: dorat_core::DORAT_BUILD_VERSION.to_string(),
+                server_pid: 3001,
+                server_instance_id: "inst-0rtt".to_string(),
+                resize_pull_scrollback: true,
+                scrollback_max_bytes: 1024 * 1024,
+                continuation_max_bytes: 65536,
+                is_local: false,
+                conpty_fallback: false,
+                client_id: 1,
+                search_url_template: None,
+                auto_attached_tab_id: Some("t1".to_string()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let eff_match = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws-1", Some("Main"), &["t1", "t2"])],
+                tabs: vec![make_tab("t1", "ws-1", "One"), make_tab("t2", "ws-1", "Two")],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws-1".to_string()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(
+        !eff_match.outbound.iter().any(|f| matches!(
+            f.parse_client_control().ok().flatten(),
+            Some(ClientControl::AttachTab { .. })
+        )),
+        "matching auto_attached_tab_id must skip redundant AttachTab"
+    );
+    assert!(
+        eff_match.outbound.iter().any(|f| matches!(
+            f.parse_client_control().ok().flatten(),
+            Some(ClientControl::SetFocus { tab_id: Some(ref id), focused: true }) if id == "t1"
+        )),
+        "matching auto_attached_tab_id must preserve SetFocus"
+    );
+    // RemoteConnecting modal was auto-dismissed on first StateSnapshot!
+    assert!(matches!(view.active_modal, ActiveModal::None));
+
+    // 4. Mismatched auto_attached_tab_id: emits DetachTab for wrong tab AND AttachTab for viewed tab!
+    let mut view_mis = WindowSessionView::new(
+        ClientKind::RemoteDesktop,
+        english_config(),
+        true,
+        Some("https://zero-rtt.example.com".to_string()),
+    );
+    let _ = view_mis
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                vt_build_id: vt_build_id().to_string(),
+                server_version: dorat_core::DORAT_BUILD_VERSION.to_string(),
+                server_pid: 3002,
+                server_instance_id: "inst-0rtt-mis".to_string(),
+                resize_pull_scrollback: true,
+                scrollback_max_bytes: 1024 * 1024,
+                continuation_max_bytes: 65536,
+                is_local: false,
+                conpty_fallback: false,
+                client_id: 2,
+                search_url_template: None,
+                auto_attached_tab_id: Some("t-wrong".to_string()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let eff_mis = view_mis
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws-1", Some("Main"), &["t1"])],
+                tabs: vec![make_tab("t1", "ws-1", "One")],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws-1".to_string()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(eff_mis.outbound.iter().any(|f| matches!(
+        f.parse_client_control().ok().flatten(),
+        Some(ClientControl::DetachTab { ref tab_id }) if tab_id == "t-wrong"
+    )));
+    assert!(eff_mis.outbound.iter().any(|f| matches!(
+        f.parse_client_control().ok().flatten(),
+        Some(ClientControl::AttachTab { ref tab_id, .. }) if tab_id == "t1"
+    )));
+}
+
+#[test]
+fn test_text_field_mask_after_marker_utf8_cursor_toggle_and_redacted_debug() {
+    let secret_suffix = "秘🔒a"; // 3 chars, 8 UTF-8 bytes!
+    let full_url = format!("https://demo.trycloudflare.com/#token={secret_suffix}");
+    let mut field = TextFieldState::new(&full_url).with_mask_after_marker("#token=");
+    assert!(!field.password);
+
+    // Masked display keeps prefix visible and replaces suffix by EXACTLY char count (3 bullets, NOT 8!).
+    let expected_masked = "https://demo.trycloudflare.com/#token=\u{2022}\u{2022}\u{2022}";
+    assert_eq!(field.display_text(), expected_masked);
+    assert_eq!(field.display_text().chars().count(), full_url.chars().count());
+    assert_eq!(field.cursor, full_url.chars().count());
+
+    // Carbon Fix #6: Debug redacts mask_after_marker fields BOTH masked AND revealed!
+    let dbg_masked = format!("{field:?}");
+    assert!(dbg_masked.contains("[REDACTED]"));
+    assert!(!dbg_masked.contains(secret_suffix));
+
+    // Carbon Fix #6: toggle_reveal works when mask_after_marker.is_some() even with password == false!
+    field.toggle_reveal();
+    assert!(field.reveal_password);
+    assert_eq!(field.display_text(), full_url);
+    let dbg_revealed = format!("{field:?}");
+    assert!(dbg_revealed.contains("[REDACTED]"));
+    assert!(!dbg_revealed.contains(secret_suffix));
+
+    field.toggle_reveal();
+    assert!(!field.reveal_password);
+    assert_eq!(field.display_text(), expected_masked);
+}
+
+#[test]
+fn test_outbound_pty_input_coalescing_and_compressed_batch_recv() {
+    use dorat_client::ClientTransport;
+    use dorat_core::protocol::encode_wire_packet;
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::protocol::Message;
+
+    // 1. Outbound PtyInput coalescing preserves FIFO around controls and merges up to 16 KiB per tab.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(WireFrame::PtyInput {
+        tab_id: "t1".to_string(),
+        data: Bytes::from_static(b"hel"),
+    })
+    .unwrap();
+    tx.send(WireFrame::PtyInput {
+        tab_id: "t1".to_string(),
+        data: Bytes::from_static(b"lo"),
+    })
+    .unwrap();
+    tx.send(WireFrame::PtyInput {
+        tab_id: "t2".to_string(),
+        data: Bytes::from_static(b"X"),
+    })
+    .unwrap();
+    tx.send(WireFrame::client_control(&ClientControl::Ping { nonce: 7 }).unwrap())
+        .unwrap();
+    tx.send(WireFrame::PtyInput {
+        tab_id: "t2".to_string(),
+        data: Bytes::from_static(b"Y"),
+    })
+    .unwrap();
+    let first = rx.try_recv().unwrap();
+    let coalesced = coalesce_outbound_frames(first, &mut rx);
+    assert_eq!(coalesced.len(), 4);
+    assert_eq!(
+        coalesced[0],
+        WireFrame::PtyInput {
+            tab_id: "t1".to_string(),
+            data: Bytes::from_static(b"hello"),
+        }
+    );
+    assert_eq!(
+        coalesced[1],
+        WireFrame::PtyInput {
+            tab_id: "t2".to_string(),
+            data: Bytes::from_static(b"X"),
+        }
+    );
+    assert!(matches!(
+        coalesced[2].parse_client_control().unwrap(),
+        Some(ClientControl::Ping { nonce: 7 })
+    ));
+    assert_eq!(
+        coalesced[3],
+        WireFrame::PtyInput {
+            tab_id: "t2".to_string(),
+            data: Bytes::from_static(b"Y"),
+        }
+    );
+
+    // 2. Real WS compressed multi-frame batch decoded cleanly by TransportReceiver::recv_batch!
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let big = "dorat-compressed-line-payload-".repeat(40);
+            let f1 = WireFrame::PtyOutput {
+                tab_id: "t1".to_string(),
+                seq: 1,
+                data: Bytes::from(big.clone()),
+            };
+            let f2 = WireFrame::PtyOutput {
+                tab_id: "t1".to_string(),
+                seq: 2,
+                data: Bytes::from_static(b"END"),
+            };
+            let pkt = encode_wire_packet(&[f1, f2], true).unwrap();
+            assert_eq!(pkt[0], 0x80, "expected compressed wire packet header 0x80");
+            ws.send(Message::Binary(pkt)).await.unwrap();
+            let _ = ws.send(Message::Close(None)).await;
+        });
+
+        let url = normalize_remote_host(&format!("127.0.0.1:{}", addr.port()), false).unwrap();
+        let ep = Endpoint::Remote {
+            url,
+            password: "batch-test-password-1234".to_string(),
+        };
+        let transport = ClientTransport::connect(&ep).await.expect("connect ws");
+        let (_tx, mut rx) = transport.split();
+        let batch = rx.recv_batch().await.expect("recv compressed batch");
+        assert_eq!(batch.len(), 2);
+        assert!(matches!(&batch[0], WireFrame::PtyOutput { seq: 1, .. }));
+        assert!(matches!(&batch[1], WireFrame::PtyOutput { seq: 2, data, .. } if data.as_ref() == b"END"));
+        server_task.await.unwrap();
+    });
+}
+
+#[test]
+fn test_remote_connecting_fast_fail_401_and_cancel_dialing() {
+    use tokio::io::AsyncWriteExt;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "dorat-remote-401-cancel-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cfg_path = tmp_dir.join("config.toml");
+    std::fs::write(&cfg_path, "language = \"en\"\n").unwrap();
+
+    let secret_pw = "ultra-secret-wrong-password-9999";
+
+    // 1. Mock TCP server immediately answering HTTP 401 Unauthorized on WebSocket upgrade.
+    let srv_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener_401 = srv_rt
+        .block_on(async { tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap() });
+    let addr_401 = listener_401.local_addr().unwrap();
+    let srv_401 = std::thread::spawn(move || {
+        srv_rt.block_on(async move {
+            if let Ok((mut sock, _)) = listener_401.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+    });
+
+    let url_401 = normalize_remote_host(&format!("127.0.0.1:{}", addr_401.port()), false).unwrap();
+    let rt_401 = ClientRuntime::spawn_with_state_dir(
+        Endpoint::Remote {
+            url: url_401,
+            password: secret_pw.to_string(),
+        },
+        ClientKind::RemoteDesktop,
+        cfg_path.clone(),
+        tmp_dir.clone(),
+        english_config(),
+        Arc::new(|| {}),
+    )
+    .expect("spawn remote runtime");
+
+    // Wait for fast-fail RemoteConnectFailed modal (< 3s).
+    let mut failed_modal = None;
+    for _ in 0..150 {
+        if let Some(prep) = rt_401.prepare_scene(
+            PlatformChrome::MacOs,
+            1024.0,
+            680.0,
+            2.0,
+            8.0,
+            16.0,
+            None,
+            0,
+            None,
+            true,
+        ) && let Some(modal) = prep.scene.chrome.modal
+            && modal.title == t(Language::En, StrKey::RemoteConnectFailedTitle)
+        {
+            failed_modal = Some(modal);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let modal = failed_modal.expect("HTTP 401 must fast-fail into RemoteConnectFailed modal");
+    // 401 is NEVER retryable: no [Retry] button, yes [Switch to Local] + [Quit], and secret NEVER leaked!
+    assert!(
+        !modal
+            .static_buttons
+            .iter()
+            .any(|b| b.target == ModalAction::RetryRemoteConnect),
+        "HTTP 401 must NOT display [Retry]"
+    );
+    assert!(modal
+        .static_buttons
+        .iter()
+        .any(|b| b.target == ModalAction::SwitchToLocal));
+    assert!(modal
+        .static_buttons
+        .iter()
+        .any(|b| b.target == ModalAction::QuitFromRemoteModal));
+    for lbl in &modal.static_labels {
+        assert!(!lbl.text.contains(secret_pw), "secret password must never leak into modal");
+    }
+    rt_401.close();
+    let _ = srv_401.join();
+
+    // 2. Cancel during hung dialing: clicking [Switch to Local] transitions immediately to StartingLocal,
+    //    emits SwitchToLocalMode, and set_remote_connect_error surfaces local startup failure!
+    let hung_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let hung_listener = hung_rt
+        .block_on(async { tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap() });
+    let hung_addr = hung_listener.local_addr().unwrap();
+    let (drop_tx, mut drop_rx) = tokio::sync::oneshot::channel::<()>();
+    let hung_srv = std::thread::spawn(move || {
+        hung_rt.block_on(async move {
+            tokio::select! {
+                _accepted = hung_listener.accept() => {
+                    let _ = drop_rx.await;
+                }
+                _ = &mut drop_rx => {}
+            }
+        });
+    });
+
+    let url_hung = normalize_remote_host(&format!("127.0.0.1:{}", hung_addr.port()), false).unwrap();
+    let rt_hung = ClientRuntime::spawn_with_state_dir(
+        Endpoint::Remote {
+            url: url_hung,
+            password: "hung-password-123456".to_string(),
+        },
+        ClientKind::RemoteDesktop,
+        cfg_path,
+        tmp_dir.clone(),
+        english_config(),
+        Arc::new(|| {}),
+    )
+    .expect("spawn hung runtime");
+    let _ = rt_hung.poll_actions();
+
+    rt_hung.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SwitchToLocal),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    let actions = rt_hung.poll_actions();
+    assert!(
+        actions.contains(&ClientAction::SwitchToLocalMode),
+        "SwitchToLocal click during dialing must emit ClientAction::SwitchToLocalMode"
+    );
+    let prep_starting = rt_hung
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap();
+    let starting_modal = prep_starting.scene.chrome.modal.expect("StartingLocal modal");
+    assert!(starting_modal
+        .static_labels
+        .iter()
+        .any(|l| l.text.contains("Starting local dorat server")));
+
+    // If local server startup fails, set_remote_connect_error surfaces error modal cleanly.
+    rt_hung.set_remote_connect_error(
+        "Failed to start local dorat server: spawn failed".to_string(),
+        String::new(),
+        false,
+    );
+    let prep_err = rt_hung
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap();
+    let err_modal = prep_err.scene.chrome.modal.expect("local start failure modal");
+    assert_eq!(err_modal.title, t(Language::En, StrKey::RemoteConnectFailedTitle));
+
+    let _ = drop_tx.send(());
+    rt_hung.close();
+    let _ = hung_srv.join();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_remote_server_stopped_host_disabled_and_ws_1008_revocation_recovery() {
+    use dorat_core::protocol::encode_frame;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::protocol::Message;
+    use tokio_tungstenite::tungstenite::protocol::frame::{CloseFrame, coding::CloseCode};
+
+    // 1. Synchronous ServerShuttingDown (host_stopped & remote_disabled) wipes tabs/workspaces/replicas,
+    //    reverts active_workspace_icon_index to None, emits ParkRemoteTransport, and opens RemoteServerStopped.
+    for (wire_reason, expected_reason, expected_title_key) in [
+        (
+            "host_stopped",
+            RemoteStopReason::HostStopped,
+            StrKey::RemoteStoppedHostTitle,
+        ),
+        (
+            "remote_disabled",
+            RemoteStopReason::RemoteDisabled,
+            StrKey::RemoteStoppedDisabledTitle,
+        ),
+    ] {
+        let mut view = WindowSessionView::new(
+            ClientKind::RemoteDesktop,
+            english_config(),
+            true,
+            Some("https://host.example.com".to_string()),
+        );
+        let _ = view
+            .handle_server_frame(
+                WireFrame::server_control(&ServerControl::StateSnapshot {
+                    workspaces: vec![make_workspace("ws-1", Some("Remote"), &["t1"])],
+                    tabs: vec![make_tab("t1", "ws-1", "Shell")],
+                    tab_sizes: BTreeMap::new(),
+                    active_workspace_id: Some("ws-1".to_string()),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(view.active_workspace_icon_index().is_some());
+
+        let eff = view
+            .handle_server_frame(
+                WireFrame::server_control(&ServerControl::ServerShuttingDown {
+                    reason: wire_reason.to_string(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(view.workspaces.is_empty());
+        assert!(view.tabs.is_empty());
+        assert_eq!(view.live_replica_count(), 0);
+        assert_eq!(view.active_workspace_icon_index(), None);
+        assert!(eff.actions.contains(&ClientAction::ParkRemoteTransport));
+        assert!(matches!(
+            view.active_modal,
+            ActiveModal::RemoteServerStopped { reason, .. } if reason == expected_reason
+        ));
+        let scene = view
+            .build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+            .unwrap();
+        let modal = scene.chrome.modal.expect("RemoteServerStopped modal");
+        assert_eq!(modal.title, t(Language::En, expected_title_key));
+        assert!(modal
+            .static_buttons
+            .iter()
+            .any(|b| b.target == ModalAction::SwitchToLocal));
+        assert!(modal
+            .static_buttons
+            .iter()
+            .any(|b| b.target == ModalAction::OpenRemoteLoginFromStopped));
+    }
+
+    // 2. Real WS mid-session Close 1008 (Policy Violation) triggers CredentialsRevoked, wipes tabs,
+    //    and [Login to Remote] -> [Cancel] returns cleanly back to RemoteServerStopped!
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "dorat-ws-1008-revoked-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cfg_path = tmp_dir.join("config.toml");
+    std::fs::write(&cfg_path, "language = \"en\"\n").unwrap();
+
+    let srv_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = srv_rt
+        .block_on(async { tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap() });
+    let addr = listener.local_addr().unwrap();
+    let srv_thread = std::thread::spawn(move || {
+        srv_rt.block_on(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _hello = ws.next().await;
+            let welcome = WireFrame::server_control(&ServerControl::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                vt_build_id: vt_build_id().to_string(),
+                server_version: dorat_core::DORAT_BUILD_VERSION.to_string(),
+                server_pid: 4001,
+                server_instance_id: "inst-1008".to_string(),
+                resize_pull_scrollback: true,
+                scrollback_max_bytes: 1024 * 1024,
+                continuation_max_bytes: 65536,
+                is_local: false,
+                conpty_fallback: false,
+                client_id: 1,
+                search_url_template: None,
+                auto_attached_tab_id: None,
+            })
+            .unwrap();
+            let snap = WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws-r", Some("Prod"), &["t1"])],
+                tabs: vec![make_tab("t1", "ws-r", "Shell")],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws-r".to_string()),
+            })
+            .unwrap();
+            ws.send(Message::Binary(encode_frame(&welcome))).await.unwrap();
+            ws.send(Message::Binary(encode_frame(&snap))).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            ws.send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Policy,
+                reason: "password changed".into(),
+            })))
+            .await
+            .unwrap();
+        });
+    });
+
+    let url = normalize_remote_host(&format!("127.0.0.1:{}", addr.port()), false).unwrap();
+    let rt = ClientRuntime::spawn_with_state_dir(
+        Endpoint::Remote {
+            url,
+            password: "revoked-password-1234".to_string(),
+        },
+        ClientKind::RemoteDesktop,
+        cfg_path,
+        tmp_dir.clone(),
+        english_config(),
+        Arc::new(|| {}),
+    )
+    .expect("spawn runtime");
+
+    let mut stopped_modal = None;
+    for _ in 0..150 {
+        if let Some(prep) = rt.prepare_scene(
+            PlatformChrome::MacOs,
+            1024.0,
+            680.0,
+            2.0,
+            8.0,
+            16.0,
+            None,
+            0,
+            None,
+            true,
+        ) && let Some(modal) = prep.scene.chrome.modal
+            && modal.title == t(Language::En, StrKey::RemoteStoppedRevokedTitle)
+        {
+            stopped_modal = Some(modal);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _modal = stopped_modal.expect("WS Close 1008 must open CredentialsRevoked modal");
+    assert_eq!(rt.active_workspace_icon_index(), None);
+
+    // Click [Login to Remote] -> opens RemoteLogin; click [Cancel] -> returns to RemoteServerStopped!
+    rt.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::OpenRemoteLoginFromStopped),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    let prep_login = rt
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap();
+    assert_eq!(
+        prep_login.scene.chrome.modal.as_ref().unwrap().title,
+        t(Language::En, StrKey::RemoteLoginTitle)
+    );
+    let _ = RemoteLoginReturn::RemoteServerStopped;
+    rt.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::CancelRemoteLogin),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    let prep_back = rt
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap();
+    assert_eq!(
+        prep_back.scene.chrome.modal.as_ref().unwrap().title,
+        t(Language::En, StrKey::RemoteStoppedRevokedTitle)
+    );
+
+    rt.close();
+    let _ = srv_thread.join();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

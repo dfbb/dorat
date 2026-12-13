@@ -12,12 +12,14 @@ use dorat_client::{
     match_at,
 };
 use dorat_core::config::{Config, ConfigPatch, UrlClickMode, effective_scrollback_max_bytes};
-use dorat_core::icons::{UiIconId, status_icon_frame_index};
+use dorat_core::i18n::{Language, LanguagePreference, StrKey, t};
+use dorat_core::icons::{UiIconId, WORKSPACE_ICONS, status_icon_frame_index};
 use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods};
 use dorat_core::protocol::{
     ClientControl, ClientKind, PROTOCOL_VERSION, ServerControl, WireFrame, decode_frame,
     encode_frame,
 };
+use dorat_core::remote_store::load_remembered_remote_url;
 use dorat_core::security::normalize_remote_host;
 use dorat_core::workspace::{TabAgentStatus, TabExitState, TabMeta, Workspace};
 use dorat_vt::{
@@ -66,11 +68,16 @@ struct MockWsHarness {
 impl MockWsHarness {
     fn spawn(
         tag: &str,
-        initial_config: Config,
+        mut initial_config: Config,
         workspaces: Vec<Workspace>,
         tabs: Vec<TabMeta>,
         initial_screen: &'static [u8],
     ) -> Self {
+        // Carbon Fix #7: pin English deterministically unless the caller explicitly picked a language
+        // so existing English UI assertions pass reliably on non-English host locales (e.g. zh-CN macOS).
+        if initial_config.language == LanguagePreference::Auto {
+            initial_config.language = LanguagePreference::Fixed(Language::En);
+        }
         let tmp_dir = std::env::temp_dir().join(format!(
             "dorat-v2-client-{tag}-{}",
             std::process::id()
@@ -78,7 +85,14 @@ impl MockWsHarness {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let config_path = tmp_dir.join("config.toml");
-        std::fs::write(&config_path, "# user header comment\nfont_size = 13\n").unwrap();
+        std::fs::write(
+            &config_path,
+            format!(
+                "# user header comment\nlanguage = \"{}\"\nfont_size = 13\n",
+                initial_config.language.as_config_str()
+            ),
+        )
+        .unwrap();
 
         let server_rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1214,7 +1228,21 @@ fn test_content_processor_osc8_wrapped_urls_cache_cap_and_tui_paired_release() {
         .iter()
         .any(|a| matches!(a, ClientAction::OpenExternalUrl(_))));
     std::thread::sleep(Duration::from_millis(40));
-    assert_eq!(h.received_pty_inputs.lock().unwrap().len(), 2);
+    {
+        let flat: Vec<u8> = h
+            .received_pty_inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        let text = String::from_utf8_lossy(&flat);
+        assert!(
+            text.contains("\x1b[<0;") && text.contains('M') && text.contains('m'),
+            "expected SGR press + release mouse events (possibly coalesced), got: {text:?}"
+        );
+    }
     h.received_pty_inputs.lock().unwrap().clear();
 
     // Primary modifier (Cmd on macOS, Ctrl on non-macOS) hover + Press -> Release with modifier ALREADY released!
@@ -2512,7 +2540,11 @@ fn confirm_quit_5s_countdown_local_default_keep_server_and_remote_no_prompt() {
 
     // 1. Local session: opens 5s countdown modal, defaults to Keep Server & Quit,
     //    ticks every second even with zero animating tabs, and auto-quits at 5s.
-    let mut local_view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    let en_cfg = Config {
+        language: LanguagePreference::Fixed(Language::En),
+        ..Config::default()
+    };
+    let mut local_view = WindowSessionView::new(ClientKind::LocalDesktop, en_cfg, true, None);
     let open_eff = local_view.open_quit_confirm_at(t0);
     assert!(open_eff.actions.is_empty());
     assert!(matches!(
@@ -2743,4 +2775,514 @@ fn test_initial_startup_suppresses_empty_new_tab_flash_before_first_snapshot() {
         scene_after.chrome.empty_state.is_some(),
         "after initial StateSnapshot confirms 0 tabs, empty_state must render"
     );
+}
+
+#[test]
+fn test_settings_remote_login_logout_flip_and_save_on_success_remembered_url() {
+    use tokio::io::AsyncWriteExt;
+
+    let en_cfg = Config {
+        language: LanguagePreference::Fixed(Language::En),
+        ..Config::default()
+    };
+
+    // 1. Settings -> Remote top edge-to-edge full-width button flips Login <-> Logout!
+    let mut local_view = WindowSessionView::new(ClientKind::LocalDesktop, en_cfg.clone(), true, None);
+    let _ = local_view.open_settings_category(SettingsCategory::Remote);
+    let local_scene = local_view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+        .unwrap();
+    let local_modal = local_scene.chrome.modal.expect("local settings modal");
+    let login_btn = local_modal
+        .scroll_buttons
+        .iter()
+        .find(|b| b.target == ModalAction::OpenRemoteLoginFromSettings)
+        .expect("Settings -> Remote (local) must show Login to Remote Host button");
+    assert_eq!(login_btn.label, t(Language::En, StrKey::SettingsRemoteLoginButton));
+    let min_btn_y = local_modal
+        .scroll_buttons
+        .iter()
+        .map(|b| b.rect.y)
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        (login_btn.rect.y - min_btn_y).abs() < 0.01,
+        "Login to Remote Host button must be at the very top of Remote settings"
+    );
+    let remote_card = local_modal
+        .scroll_cards
+        .iter()
+        .find(|c| c.title.as_deref() == Some(t(Language::En, StrKey::SettingsRemoteAccessCardTitle)))
+        .expect("Remote Access card");
+    assert!(
+        login_btn.rect.w >= remote_card.rect.w - 30.0,
+        "Login button must be edge-to-edge full width (btn={}, card={})",
+        login_btn.rect.w,
+        remote_card.rect.w
+    );
+
+    let mut remote_view = WindowSessionView::new(
+        ClientKind::RemoteDesktop,
+        en_cfg.clone(),
+        true,
+        Some("https://demo.trycloudflare.com".to_string()),
+    );
+    let _ = remote_view.open_settings_category(SettingsCategory::Remote);
+    let remote_scene = remote_view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+        .unwrap();
+    let remote_modal = remote_scene.chrome.modal.expect("remote settings modal");
+    let logout_btn = remote_modal
+        .scroll_buttons
+        .iter()
+        .find(|b| b.target == ModalAction::LogoutFromRemoteHost)
+        .expect("Settings -> Remote (remote) must flip to Logout from Remote Host button");
+    assert_eq!(logout_btn.label, t(Language::En, StrKey::SettingsRemoteLogoutButton));
+    assert!(logout_btn.danger);
+
+    // 2. End-to-end RemoteLogin validation, #token= masking, and save-on-success (`Detail B`)
+    //    with isolated temp state_dir!
+    let state_dir = std::env::temp_dir().join(format!(
+        "dorat-v2-remote-store-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&state_dir);
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let cfg_path = state_dir.join("config.toml");
+    std::fs::write(&cfg_path, "language = \"en\"\n").unwrap();
+
+    // Mock 401 server (always rejects) + mock OK WS server (accepts & delivers StateSnapshot twice).
+    let srv_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (bad_listener, ok_listener) = srv_rt.block_on(async {
+        (
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        )
+    });
+    let bad_port = bad_listener.local_addr().unwrap().port();
+    let ok_port = ok_listener.local_addr().unwrap().port();
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let srv_thread = std::thread::spawn(move || {
+        srv_rt.block_on(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    Ok((mut sock, _)) = bad_listener.accept() => {
+                        let mut buf = [0u8; 1024];
+                        let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                        let _ = sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    }
+                    Ok((tcp, _)) = ok_listener.accept() => {
+                        if let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await {
+                            let _ = ws.next().await;
+                            let welcome = WireFrame::server_control(&ServerControl::Welcome {
+                                protocol_version: PROTOCOL_VERSION,
+                                vt_build_id: vt_build_id().to_string(),
+                                server_version: dorat_core::DORAT_BUILD_VERSION.to_string(),
+                                server_pid: 5501,
+                                server_instance_id: "inst-ok-login".to_string(),
+                                resize_pull_scrollback: true,
+                                scrollback_max_bytes: 1024 * 1024,
+                                continuation_max_bytes: 65536,
+                                is_local: false,
+                                conpty_fallback: false,
+                                client_id: 1,
+                                search_url_template: None,
+                                auto_attached_tab_id: None,
+                            }).unwrap();
+                            let snap = WireFrame::server_control(&ServerControl::StateSnapshot {
+                                workspaces: vec![make_workspace("ws-ok", Some("RemoteOk"), &["t1"])],
+                                tabs: vec![make_tab("t1", "ws-ok", "Shell")],
+                                tab_sizes: BTreeMap::new(),
+                                active_workspace_id: Some("ws-ok".to_string()),
+                            }).unwrap();
+                            let _ = ws.send(Message::Binary(encode_frame(&welcome))).await;
+                            let _ = ws.send(Message::Binary(encode_frame(&snap))).await;
+                            tokio::spawn(async move {
+                                while let Some(Ok(m)) = ws.next().await {
+                                    if matches!(m, Message::Close(_)) {
+                                        break;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        });
+    });
+
+    // Spawn runtime initially in local mode (parked/non-connecting local state_dir) with explicit state_dir.
+    let runtime = ClientRuntime::spawn_with_state_dir(
+        Endpoint::Local {
+            state_dir: state_dir.clone(),
+        },
+        ClientKind::LocalDesktop,
+        cfg_path,
+        state_dir.clone(),
+        en_cfg,
+        Arc::new(|| {}),
+    )
+    .expect("spawn runtime with state_dir");
+
+    // Open Settings -> Remote -> Login to Remote Host.
+    runtime.open_settings();
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::OpenRemoteLoginFromSettings),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    let prep_login = runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap();
+    let login_modal = prep_login.scene.chrome.modal.expect("RemoteLogin modal");
+    assert_eq!(login_modal.title, t(Language::En, StrKey::RemoteLoginTitle));
+    assert!(login_modal
+        .static_buttons
+        .iter()
+        .any(|b| b.target == ModalAction::ToggleRememberRemoteLogin && b.checkbox == Some(true)));
+
+    // Missing #token= shows inline error and does NOT emit SwitchToRemoteMode.
+    assert!(runtime.handle_text_commit("https://example.trycloudflare.com"));
+    let _ = runtime.poll_actions();
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SubmitRemoteLogin),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    assert!(
+        !runtime
+            .poll_actions()
+            .iter()
+            .any(|a| matches!(a, ClientAction::SwitchToRemoteMode { .. }))
+    );
+    let prep_err = runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap();
+    assert!(prep_err
+        .scene
+        .chrome
+        .modal
+        .unwrap()
+        .static_labels
+        .iter()
+        .any(|l| l.danger && l.text.contains("#token=")));
+
+    // Replace URL with failing 401 host URL + remember=true -> must NOT write remote_login.enc!
+    let bad_url = format!("http://127.0.0.1:{bad_port}/#token=bad-secret-12345");
+    assert!(runtime.handle_key_event(KeyMods::SUPER, KeyCode::Char('a'), true));
+    assert!(runtime.handle_paste_text(&bad_url));
+    // Verify #token= masking & Show/Hide toggle on RemoteLogin url field.
+    let prep_masked = runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap();
+    let masked_disp = prep_masked.scene.chrome.modal.unwrap().static_fields[0]
+        .field
+        .display_text();
+    assert!(!masked_disp.contains("bad-secret-12345"));
+    assert!(masked_disp.contains("#token=\u{2022}"));
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::ToggleRemoteLoginReveal),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    let prep_rev = runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap();
+    assert_eq!(
+        prep_rev.scene.chrome.modal.unwrap().static_fields[0]
+            .field
+            .display_text(),
+        bad_url
+    );
+
+    let _ = runtime.poll_actions();
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SubmitRemoteLogin),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    let switch_bad = runtime
+        .poll_actions()
+        .into_iter()
+        .find_map(|a| match a {
+            ClientAction::SwitchToRemoteMode { url, password } => Some((url, password)),
+            _ => None,
+        })
+        .expect("valid remote URL must emit SwitchToRemoteMode");
+    runtime.switch_to_remote(switch_bad.0, switch_bad.1);
+
+    let mut saw_fail = false;
+    for _ in 0..150 {
+        if let Some(prep) = runtime.prepare_scene(
+            PlatformChrome::MacOs,
+            1024.0,
+            680.0,
+            2.0,
+            8.0,
+            16.0,
+            None,
+            0,
+            None,
+            true,
+        ) && let Some(m) = prep.scene.chrome.modal
+            && m.title == t(Language::En, StrKey::RemoteConnectFailedTitle)
+        {
+            assert!(
+                m.static_buttons
+                    .iter()
+                    .any(|b| b.target == ModalAction::EditRemoteLoginUrl),
+                "in-app login failure must show [Edit URL]"
+            );
+            saw_fail = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw_fail, "expected RemoteConnectFailed on 401 host");
+    assert_eq!(
+        load_remembered_remote_url(&state_dir).unwrap(),
+        None,
+        "Detail B: failed login MUST NOT create or mutate remote_login.enc"
+    );
+
+    // Click [Edit URL] -> restores draft; replace with succeeding host URL + remember=true -> saves on first StateSnapshot!
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::EditRemoteLoginUrl),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    let prep_edit = runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap();
+    assert_eq!(
+        prep_edit.scene.chrome.modal.unwrap().static_fields[0].field.text,
+        bad_url,
+        "[Edit URL] must restore the previous draft URL"
+    );
+
+    let ok_url = format!("http://127.0.0.1:{ok_port}/#token=good-secret-98765");
+    assert!(runtime.handle_key_event(KeyMods::SUPER, KeyCode::Char('a'), true));
+    assert!(runtime.handle_paste_text(&ok_url));
+    let _ = runtime.poll_actions();
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SubmitRemoteLogin),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    let switch_ok = runtime
+        .poll_actions()
+        .into_iter()
+        .find_map(|a| match a {
+            ClientAction::SwitchToRemoteMode { url, password } => Some((url, password)),
+            _ => None,
+        })
+        .expect("SwitchToRemoteMode for ok host");
+    runtime.switch_to_remote(switch_ok.0, switch_ok.1);
+
+    let mut connected_ok = false;
+    for _ in 0..150 {
+        if runtime.active_workspace_id().as_deref() == Some("ws-ok") && !runtime.has_open_modal() {
+            connected_ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(connected_ok, "must connect and auto-dismiss connecting modal on StateSnapshot");
+    assert_eq!(
+        load_remembered_remote_url(&state_dir).unwrap().as_deref(),
+        Some(ok_url.as_str()),
+        "Detail B: confirmed first StateSnapshot with remember=true must persist remote_login.enc"
+    );
+
+    // Re-login with remember=false -> upon confirmed StateSnapshot, clears remote_login.enc!
+    runtime.open_settings();
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    let _ = runtime.poll_actions();
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::LogoutFromRemoteHost),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    assert!(runtime.poll_actions().contains(&ClientAction::SwitchToLocalMode));
+    runtime.switch_to_local(Endpoint::Local {
+        state_dir: state_dir.clone(),
+    });
+    runtime.open_settings();
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::OpenRemoteLoginFromSettings),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    // Pre-filled from remote_login.enc with remember=true!
+    let prep_prefill = runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap();
+    assert_eq!(
+        prep_prefill.scene.chrome.modal.unwrap().static_fields[0].field.text,
+        ok_url
+    );
+    // Uncheck Remember last login and submit -> clears remote_login.enc upon StateSnapshot!
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::ToggleRememberRemoteLogin),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    let _ = runtime.poll_actions();
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SubmitRemoteLogin),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    let switch_clear = runtime
+        .poll_actions()
+        .into_iter()
+        .find_map(|a| match a {
+            ClientAction::SwitchToRemoteMode { url, password } => Some((url, password)),
+            _ => None,
+        })
+        .expect("SwitchToRemoteMode with remember=false");
+    runtime.switch_to_remote(switch_clear.0, switch_clear.1);
+
+    let mut cleared_ok = false;
+    for _ in 0..150 {
+        if runtime.active_workspace_id().as_deref() == Some("ws-ok")
+            && !runtime.has_open_modal()
+            && load_remembered_remote_url(&state_dir).unwrap().is_none()
+        {
+            cleared_ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        cleared_ok,
+        "Detail B: confirmed first StateSnapshot with remember=false must clear remote_login.enc"
+    );
+
+    let _ = stop_tx.send(true);
+    runtime.close();
+    let _ = srv_thread.join();
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[test]
+fn test_settings_appearance_language_selector_9_languages_and_english_icon_names() {
+    let h = MockWsHarness::spawn(
+        "i18n-9-langs",
+        Config::default(),
+        vec![make_workspace("ws-1", Some("Main"), &["tab-1"])],
+        vec![make_tab("tab-1", "ws-1", "Shell")],
+        b"PROMPT> ",
+    );
+
+    // 1. Open Settings -> Appearance and verify Auto + all 9 native autonym buttons exist.
+    h.runtime.open_settings();
+    let prep_en = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap();
+    let modal_en = prep_en.scene.chrome.modal.expect("Settings modal");
+    assert!(modal_en
+        .scroll_buttons
+        .iter()
+        .any(|b| b.target == ModalAction::SetLanguage(LanguagePreference::Auto)));
+    for &lang in &Language::ALL {
+        assert!(
+            modal_en.scroll_buttons.iter().any(|b| {
+                b.target == ModalAction::SetLanguage(LanguagePreference::Fixed(lang))
+                    && b.label == lang.native_name()
+            }),
+            "Language selector missing native autonym button for {:?}",
+            lang
+        );
+    }
+
+    // 2. Switch across ZhCn, Ja, De, Ru -> persists config.toml, emits RebuildNativeMenus,
+    //    updates resolved_language & rendered UI strings with zero horizontal button clipping!
+    for &lang in &[Language::ZhCn, Language::Ja, Language::De, Language::Ru] {
+        let _ = h.runtime.poll_actions();
+        h.runtime.handle_hit_target(
+            HitTarget::ModalItem(ModalAction::SetLanguage(LanguagePreference::Fixed(lang))),
+            (1024.0, 680.0),
+            (8.0, 16.0),
+        );
+        let actions = h.runtime.poll_actions();
+        assert!(
+            actions.contains(&ClientAction::RebuildNativeMenus),
+            "switching language to {:?} must emit ClientAction::RebuildNativeMenus",
+            lang
+        );
+        assert_eq!(h.runtime.resolved_language(), lang);
+        let disk = std::fs::read_to_string(&h.config_path).unwrap();
+        assert!(
+            disk.contains(&format!("language = \"{}\"", lang.code())),
+            "config.toml must persist language = {:?}",
+            lang.code()
+        );
+
+        let prep = h
+            .runtime
+            .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
+            .unwrap();
+        let modal = prep.scene.chrome.modal.expect("localized Settings modal");
+        assert_eq!(modal.title, t(lang, StrKey::ChromeSettings));
+        for btn in &modal.static_buttons {
+            assert!(
+                btn.rect.right() <= modal.modal_rect.right() + 0.5,
+                "static button '{}' clipped past modal right edge for {:?}",
+                btn.label,
+                lang
+            );
+        }
+    }
+
+    // 3. Decision 3B: WorkspaceIconPicker keeps ALL 64 preset icon names & 8 category labels English
+    //    even while UI language is Russian (or Chinese)!
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::Close),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    h.runtime.handle_hit_target(
+        HitTarget::PopoverItem(PopoverAction::ToggleWorkspaceIconPicker("ws-1".to_string())),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    let prep_icons = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap();
+    let icon_modal = prep_icons
+        .scene
+        .chrome
+        .modal
+        .expect("WorkspaceIconPicker modal");
+    assert_eq!(icon_modal.scroll_icon_tiles.len(), WORKSPACE_ICONS.len());
+    for (tile, meta) in icon_modal.scroll_icon_tiles.iter().zip(WORKSPACE_ICONS.iter()) {
+        assert_eq!(
+            tile.label, meta.label,
+            "Decision 3B: preset workspace icon name must remain untranslated English"
+        );
+        assert_eq!(
+            tile.category, meta.category,
+            "Decision 3B: preset workspace icon category must remain untranslated English"
+        );
+    }
 }

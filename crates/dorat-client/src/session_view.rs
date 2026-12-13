@@ -16,11 +16,15 @@ use dorat_core::grid::{
     MIN_COLS, MIN_ROWS, ViewportTransform, compute_desktop_target_grid, compute_viewport_transform,
     inverse_map_point,
 };
+use dorat_core::i18n::{Language, StrKey, t, tf};
 use dorat_core::icons::{normalize_workspace_icon_id, workspace_icon_index};
 use dorat_core::keybindings::KeyMods;
 use dorat_core::protocol::{
     ClientControl, ClientKind, PROTOCOL_VERSION, ProtocolError, RemoteTunnelState, ResizeReason,
     ServerControl, SnapshotPhase, TabGridSize, TunnelLogEntry, WireFrame,
+};
+use dorat_core::remote_store::{
+    clear_remembered_remote_url, load_remembered_remote_url, save_remembered_remote_url,
 };
 use dorat_core::security::MIN_REMOTE_PASSWORD_LEN;
 use dorat_core::theme::{
@@ -28,8 +32,9 @@ use dorat_core::theme::{
 };
 use dorat_core::workspace::{TabExitState, TabId, TabMeta, Workspace, WorkspaceId};
 use dorat_vt::{
-    KeyEncoder, KeyInput, Mods, MouseAction, MouseButton, MouseEncoder, MouseInput, RenderFrame,
-    RenderState, SnapshotRestore, Terminal, TerminalConfig, ThemeColors, VtError, encode_paste,
+    KeyAction, KeyEncoder, KeyInput, Mods, MouseAction, MouseButton, MouseEncoder, MouseInput,
+    RenderFrame, RenderState, SnapshotRestore, Terminal, TerminalConfig, ThemeColors, VtError,
+    encode_paste,
 };
 use thiserror::Error;
 
@@ -40,10 +45,11 @@ use crate::chrome::{
 use crate::content_processor::{
     ContentAction, ContentMatch, LogicalLineCache, is_safe_external_url, match_at,
 };
+use crate::local_echo::{EchoMode, LocalEchoState, classify_printable_grapheme};
 use crate::modals::{
-    ActiveModal, ContextMenuState, InlineTabRename, ModalLayoutInput, SettingsCategory,
-    SettingsFields, ThemeFilter, ThemeTargetMode, build_theme_swatches, compute_modal_layout,
-    confirm_quit_remaining_secs,
+    ActiveModal, ContextMenuState, InlineTabRename, ModalLayoutInput, RemoteLoginReturn,
+    RemoteStopReason, SettingsCategory, SettingsFields, ThemeFilter, ThemeTargetMode,
+    build_theme_swatches, compute_modal_layout, confirm_quit_remaining_secs,
 };
 use crate::render_scene::{
     STATUS_ANIM_FAST_STEP_MS, SceneFrame, build_scene_with_status_anim,
@@ -51,6 +57,7 @@ use crate::render_scene::{
 };
 use crate::runtime::ClientAction;
 use crate::text_field::TextFieldState;
+use crate::transport::RemoteConnectStage;
 
 /// Maximum number of background (non-visible) tab VT replicas kept warm in LRU.
 pub const MAX_BACKGROUND_LRU_REPLICAS: usize = 2;
@@ -126,6 +133,7 @@ struct TabReplica {
     viewport_gen: u64,
     last_frame: Option<RenderFrame>,
     render_dirty: bool,
+    local_echo: LocalEchoState,
 }
 
 impl TabReplica {
@@ -159,6 +167,7 @@ impl TabReplica {
             viewport_gen: 1,
             last_frame: None,
             render_dirty: true,
+            local_echo: LocalEchoState::new(),
         })
     }
 
@@ -192,6 +201,7 @@ impl TabReplica {
             viewport_gen: 1,
             last_frame: None,
             render_dirty: true,
+            local_echo: LocalEchoState::new(),
         })
     }
 
@@ -205,12 +215,17 @@ impl TabReplica {
         }
     }
 
-    fn render_frame(&mut self) -> Result<&RenderFrame, VtError> {
+    fn ensure_frame_fresh(&mut self) -> Result<(), VtError> {
         if self.render_dirty || self.last_frame.is_none() {
             let frame = self.render_state.update(self.vt.terminal())?;
             self.last_frame = Some(frame);
             self.render_dirty = false;
         }
+        Ok(())
+    }
+
+    fn render_frame(&mut self) -> Result<&RenderFrame, VtError> {
+        self.ensure_frame_fresh()?;
         Ok(self.last_frame.as_ref().expect("last_frame populated"))
     }
 }
@@ -271,6 +286,17 @@ pub struct WindowSessionView {
 
     hovered_target: Option<HitTarget>,
     extra_theme_dirs: Vec<PathBuf>,
+    state_dir: PathBuf,
+    has_viewport_metrics: bool,
+    pending_auto_attached_tab_id: Option<TabId>,
+    terminal_ime_active: bool,
+    initial_remote_login_completed: bool,
+    switching_to_local: bool,
+    allow_edit_url_on_fail: bool,
+    remote_login_return_on_fail: Option<RemoteLoginReturn>,
+    last_remote_stop: Option<(String, RemoteStopReason)>,
+    last_remote_login_draft: Option<(String, bool)>,
+    pending_remember_choice: Option<(Option<String>, bool)>,
     last_view_px: (f32, f32),
     last_cell_px: (f32, f32),
     last_win_size: (f32, f32),
@@ -311,6 +337,20 @@ impl WindowSessionView {
         let history_dir_display = dorat_core::ipc_path::history_dir(None)
             .to_string_lossy()
             .into_owned();
+        let initial_remote_connecting = client_kind == ClientKind::RemoteDesktop;
+        let active_modal = if initial_remote_connecting {
+            let lang = local_config.resolved_language();
+            let host_display = remote_host_label
+                .clone()
+                .unwrap_or_else(|| t(lang, StrKey::CommonRemoteServer).to_string());
+            ActiveModal::RemoteConnecting {
+                host_display,
+                stage: RemoteConnectStage::Dialing,
+                progress_pct: RemoteConnectStage::Dialing.default_progress_pct(),
+            }
+        } else {
+            ActiveModal::None
+        };
 
         Self {
             viewed_workspace_id: None,
@@ -344,7 +384,7 @@ impl WindowSessionView {
             available_fonts,
             font_preview: None,
             active_popover: PopoverKind::None,
-            active_modal: ActiveModal::None,
+            active_modal,
             inline_tab_rename: None,
             context_menu: None,
             pending_delete_workspace: None,
@@ -356,6 +396,17 @@ impl WindowSessionView {
             metrics: TopBarMetrics::default(),
             hovered_target: None,
             extra_theme_dirs: Vec::new(),
+            state_dir: dorat_core::state_dir(),
+            has_viewport_metrics: false,
+            pending_auto_attached_tab_id: None,
+            terminal_ime_active: false,
+            initial_remote_login_completed: !initial_remote_connecting,
+            switching_to_local: false,
+            allow_edit_url_on_fail: false,
+            remote_login_return_on_fail: None,
+            last_remote_stop: None,
+            last_remote_login_draft: None,
+            pending_remember_choice: None,
             last_view_px: (1024.0, 720.0),
             last_cell_px: (8.0, 16.0),
             last_win_size: (1040.0, 680.0),
@@ -408,15 +459,54 @@ impl WindowSessionView {
         &self.extra_theme_dirs
     }
 
+    /// Overrides the state directory used for encrypted remembered remote login storage
+    /// (`remote_login.enc`). Defaults to `dorat_core::state_dir()`.
+    pub fn with_state_dir(mut self, state_dir: PathBuf) -> Self {
+        self.state_dir = state_dir;
+        self
+    }
+
+    pub fn set_state_dir(&mut self, state_dir: PathBuf) {
+        self.state_dir = state_dir;
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    pub fn resolved_language(&self) -> Language {
+        self.local_config.resolved_language()
+    }
+
+    pub fn initial_remote_login_completed(&self) -> bool {
+        self.initial_remote_login_completed
+    }
+
+    pub fn is_switching_to_local(&self) -> bool {
+        self.switching_to_local
+    }
+
     pub fn hello_frame(&self) -> WireFrame {
+        let initial_attach_size = if self.has_viewport_metrics && self.client_kind.is_desktop() {
+            let (cols, rows, cell_w_px, cell_h_px) =
+                self.compute_desktop_resize(self.last_view_px, self.last_cell_px);
+            Some(TabGridSize {
+                cols,
+                rows,
+                cell_w_px,
+                cell_h_px,
+            })
+        } else {
+            None
+        };
         WireFrame::client_control(&ClientControl::Hello {
             protocol_version: PROTOCOL_VERSION,
             client_kind: self.client_kind,
             vt_build_id: Some(dorat_vt::vt_build_id().to_string()),
             supports_snapshot: true,
             dark: Some(self.dark_appearance),
-            supports_compression: false,
-            initial_attach_size: None,
+            supports_compression: self.is_remote,
+            initial_attach_size,
         })
         .expect("Hello serializes cleanly")
     }
@@ -725,6 +815,56 @@ impl WindowSessionView {
     pub fn set_viewport_metrics(&mut self, view_px: (f32, f32), cell_px: (f32, f32)) {
         self.last_view_px = view_px;
         self.last_cell_px = cell_px;
+        self.has_viewport_metrics = true;
+    }
+
+    /// Synchronizes whether an OS IME composition preedit is active for the terminal viewport.
+    /// Activating IME immediately resets the active tab's local echo predictor back to `Probing`.
+    pub fn set_terminal_ime_active(&mut self, active: bool) {
+        if self.terminal_ime_active == active {
+            return;
+        }
+        self.terminal_ime_active = active;
+        if active
+            && let Some(tab_id) = self.viewed_tab_id.as_deref()
+            && let Some(replica) = self.replicas.get_mut(tab_id)
+            && replica.local_echo.reset_to_probing()
+        {
+            self.mark_dirty();
+        }
+    }
+
+    /// Returns the earliest deadline at which an active tab's unconfirmed local-echo
+    /// prediction or probe expires, or `None` when local echo is idle/disabled.
+    pub fn local_echo_expiry_deadline(&self) -> Option<Instant> {
+        if !self.is_remote || !self.local_config.remote.local_echo {
+            return None;
+        }
+        let tab_id = self.viewed_tab_id.as_deref()?;
+        let replica = self.replicas.get(tab_id)?;
+        replica.local_echo.expiry_deadline()
+    }
+
+    /// Expires stale unconfirmed local-echo predictions/probes at `now`.
+    /// Returns `true` when visible predicted cells were cleared and a redraw is needed.
+    pub fn expire_local_echo_if_due(&mut self, now: Instant) -> bool {
+        let Some(tab_id) = self.viewed_tab_id.as_deref() else {
+            return false;
+        };
+        let Some(replica) = self.replicas.get_mut(tab_id) else {
+            return false;
+        };
+        let changed = replica.local_echo.expire_if_due(now);
+        if changed {
+            self.mark_dirty();
+        }
+        changed
+    }
+
+    /// Returns the active tab's current Confirm-First local echo mode (if a replica exists).
+    pub fn active_local_echo_mode(&self) -> Option<EchoMode> {
+        let tab_id = self.viewed_tab_id.as_deref()?;
+        self.replicas.get(tab_id).map(|r| r.local_echo.mode())
     }
 
     /// Returns the total number of live `dorat_vt::Terminal` replicas held by this window
@@ -783,8 +923,12 @@ impl WindowSessionView {
     pub fn on_disconnected(&mut self) {
         self.connected = false;
         self.attached_tab_id = None;
+        self.pending_auto_attached_tab_id = None;
         self.last_sent_resize = None;
         self.sync_hold = SyncOutputHold::None;
+        for replica in self.replicas.values_mut() {
+            replica.local_echo.reset_to_probing();
+        }
         self.mark_dirty();
     }
 
@@ -820,6 +964,16 @@ impl WindowSessionView {
 
     /// Processes a single `WireFrame` received from `dorat server`.
     pub fn handle_server_frame(&mut self, frame: WireFrame) -> Result<ViewEffects, ClientViewError> {
+        self.handle_server_frame_at(frame, Instant::now())
+    }
+
+    /// Deterministic-clock variant of [`Self::handle_server_frame`] for local echo
+    /// reconciliation and DEC Mode 2026 hold timing.
+    pub fn handle_server_frame_at(
+        &mut self,
+        frame: WireFrame,
+        now: Instant,
+    ) -> Result<ViewEffects, ClientViewError> {
         let mut effects = ViewEffects::default();
 
         match frame {
@@ -866,9 +1020,21 @@ impl WindowSessionView {
                     replica.last_seq = seq;
                     replica.viewport_gen = replica.viewport_gen.saturating_add(1);
                     replica.render_dirty = true;
-                    if self.viewed_tab_id.as_deref() == Some(tab_id.as_str()) {
+                    let is_viewed = self.viewed_tab_id.as_deref() == Some(tab_id.as_str());
+                    if is_viewed && self.is_remote && self.local_config.remote.local_echo {
+                        let is_alt = replica.vt.terminal().is_alt_screen();
+                        if is_alt {
+                            replica.local_echo.reset_to_probing();
+                        } else if replica.local_echo.needs_reconciliation()
+                            && replica.ensure_frame_fresh().is_ok()
+                            && let Some(frame) = replica.last_frame.as_ref()
+                        {
+                            replica.local_echo.reconcile_with_frame(frame, false, now);
+                        }
+                    }
+                    if is_viewed {
                         self.clear_active_url_hover_on_content_change(&mut effects.actions);
-                        self.refresh_active_sync_hold(Instant::now());
+                        self.refresh_active_sync_hold(now);
                         self.mark_dirty();
                         effects.actions.push(ClientAction::Redraw);
                     }
@@ -938,6 +1104,7 @@ impl WindowSessionView {
                     }
                     replica.viewport_gen = replica.viewport_gen.saturating_add(1);
                     replica.render_dirty = true;
+                    replica.local_echo.reset_to_probing();
                     if self.viewed_tab_id.as_deref() == Some(tab_id.as_str()) {
                         self.clear_active_url_hover_on_content_change(&mut effects.actions);
                         self.mark_dirty();
@@ -989,7 +1156,7 @@ impl WindowSessionView {
                 conpty_fallback,
                 client_id,
                 search_url_template: _,
-                auto_attached_tab_id: _,
+                auto_attached_tab_id,
             } => {
                 if protocol_version != PROTOCOL_VERSION {
                     return Err(ClientViewError::ProtocolVersionMismatch {
@@ -1043,6 +1210,7 @@ impl WindowSessionView {
                     );
                 }
                 self.attached_tab_id = None;
+                self.pending_auto_attached_tab_id = auto_attached_tab_id;
                 self.last_sent_resize = None;
 
                 if server_restarted {
@@ -1055,8 +1223,12 @@ impl WindowSessionView {
                     self.background_lru.clear();
                     self.sync_hold = SyncOutputHold::None;
                     if let Some(tab_id) = self.viewed_tab_id.clone() {
-                        self.emit_attach_for_tab(&tab_id, None, &mut effects.outbound);
-                        self.attached_tab_id = Some(tab_id);
+                        if self.pending_auto_attached_tab_id.as_deref() == Some(tab_id.as_str()) {
+                            self.attached_tab_id = Some(tab_id);
+                        } else {
+                            self.emit_attach_for_tab(&tab_id, None, &mut effects.outbound);
+                            self.attached_tab_id = Some(tab_id);
+                        }
                     }
                 } else {
                     // Re-apply authoritative Welcome options onto any warm replicas.
@@ -1107,6 +1279,35 @@ impl WindowSessionView {
                 self.replicas.retain(|tid, _| self.tabs.contains_key(tid));
                 self.background_lru.retain(|tid| self.tabs.contains_key(tid));
 
+                // First confirmed remote StateSnapshot completes login, dismisses the
+                // connecting modal, and commits any pending save/clear remember preference.
+                if self.is_remote && !self.initial_remote_login_completed {
+                    self.initial_remote_login_completed = true;
+                    self.switching_to_local = false;
+                    self.allow_edit_url_on_fail = false;
+                    self.remote_login_return_on_fail = None;
+                    self.last_remote_stop = None;
+                    self.clear_remote_login_draft();
+                    if matches!(self.active_modal, ActiveModal::RemoteConnecting { .. }) {
+                        self.replace_active_modal(ActiveModal::None, effects);
+                    }
+                    self.commit_pending_remember_choice();
+                } else if !self.is_remote
+                    && matches!(
+                        self.active_modal,
+                        ActiveModal::RemoteConnecting {
+                            stage: RemoteConnectStage::StartingLocal,
+                            ..
+                        }
+                    )
+                {
+                    self.switching_to_local = false;
+                    self.replace_active_modal(ActiveModal::None, effects);
+                }
+
+                // Consume one-shot 0-RTT auto-attached tab id from Welcome.
+                let auto_attached = self.pending_auto_attached_tab_id.take();
+
                 // Honor persisted `StateSnapshot.active_workspace_id` ONLY on the very first
                 // snapshot; subsequent snapshots strictly preserve independent per-window focus.
                 let is_first_snapshot = !self.first_snapshot_applied;
@@ -1129,6 +1330,9 @@ impl WindowSessionView {
                 }
 
                 if self.workspaces.is_empty() {
+                    if let Some(wrong_tab) = auto_attached {
+                        effects.push_control(&ClientControl::DetachTab { tab_id: wrong_tab });
+                    }
                     self.viewed_workspace_id = None;
                     self.viewed_tab_id = None;
                     self.attached_tab_id = None;
@@ -1165,7 +1369,8 @@ impl WindowSessionView {
                     self.last_sent_resize = None;
                     self.sync_hold = SyncOutputHold::None;
                     if let Some(old_id) = prev_tab {
-                        if self.replicas.contains_key(&old_id) {
+                        if let Some(old_replica) = self.replicas.get_mut(&old_id) {
+                            old_replica.local_echo.reset_to_probing();
                             self.push_background_lru(old_id, &mut effects.outbound);
                         } else if self.attached_tab_id.as_deref() == Some(old_id.as_str()) {
                             effects.push_control(&ClientControl::DetachTab { tab_id: old_id });
@@ -1173,24 +1378,46 @@ impl WindowSessionView {
                     }
                     if let Some(new_id) = desired_tab.as_deref() {
                         self.remove_from_lru(new_id);
+                        if let Some(new_replica) = self.replicas.get_mut(new_id) {
+                            new_replica.local_echo.reset_to_probing();
+                        }
                     }
                     self.refresh_active_sync_hold(Instant::now());
                 }
 
                 if let Some(tab_id) = self.viewed_tab_id.clone() {
-                    let needs_attach = self.attached_tab_id.as_deref() != Some(tab_id.as_str())
-                        || !self.replicas.contains_key(&tab_id);
-                    if needs_attach {
-                        self.emit_attach_for_tab(&tab_id, None, &mut effects.outbound);
+                    if auto_attached.as_deref() == Some(tab_id.as_str()) {
+                        // Server already auto-attached this tab on Hello (0-RTT); skip redundant
+                        // AttachTab while still emitting SetFocus when this window is focused.
+                        self.attached_tab_id = Some(tab_id.clone());
                         if self.focused {
                             effects.push_control(&ClientControl::SetFocus {
-                                tab_id: Some(tab_id.clone()),
+                                tab_id: Some(tab_id),
                                 focused: true,
                             });
                         }
-                        self.attached_tab_id = Some(tab_id);
+                    } else {
+                        if let Some(wrong_tab) = auto_attached {
+                            effects.push_control(&ClientControl::DetachTab { tab_id: wrong_tab });
+                        }
+                        let needs_attach = self.attached_tab_id.as_deref()
+                            != Some(tab_id.as_str())
+                            || !self.replicas.contains_key(&tab_id);
+                        if needs_attach {
+                            self.emit_attach_for_tab(&tab_id, None, &mut effects.outbound);
+                            if self.focused {
+                                effects.push_control(&ClientControl::SetFocus {
+                                    tab_id: Some(tab_id.clone()),
+                                    focused: true,
+                                });
+                            }
+                            self.attached_tab_id = Some(tab_id);
+                        }
                     }
                 } else {
+                    if let Some(wrong_tab) = auto_attached {
+                        effects.push_control(&ClientControl::DetachTab { tab_id: wrong_tab });
+                    }
                     self.attached_tab_id = None;
                 }
 
@@ -1363,10 +1590,11 @@ impl WindowSessionView {
             }
             ServerControl::Error { code, message } => {
                 if code == "workspace_not_empty" {
+                    let lang = self.resolved_language();
                     self.active_popover = PopoverKind::None;
                     self.replace_active_modal(
                         ActiveModal::Notice {
-                            title: "Cannot Delete Workspace".to_string(),
+                            title: t(lang, StrKey::ModalCannotDeleteWorkspaceTitle).to_string(),
                             message: message.clone(),
                         },
                         effects,
@@ -1377,7 +1605,18 @@ impl WindowSessionView {
                 effects.actions.push(ClientAction::Redraw);
             }
             ServerControl::Pong { .. } => {}
-            ServerControl::ServerShuttingDown { .. } => {}
+            ServerControl::ServerShuttingDown { reason } => {
+                if self.is_remote {
+                    let stop_reason = match reason.as_str() {
+                        "remote_disabled" => RemoteStopReason::RemoteDisabled,
+                        "password_changed" | "credentials_revoked" => {
+                            RemoteStopReason::CredentialsRevoked
+                        }
+                        _ => RemoteStopReason::HostStopped,
+                    };
+                    self.handle_remote_stopped(stop_reason, effects);
+                }
+            }
         }
         Ok(())
     }
@@ -1717,6 +1956,7 @@ impl WindowSessionView {
         if self.font_preview.is_none() {
             self.last_view_px = view_px;
             self.last_cell_px = cell_px;
+            self.has_viewport_metrics = true;
             self.last_sent_resize = None;
         }
         self.mark_dirty();
@@ -1761,6 +2001,7 @@ impl WindowSessionView {
     ) -> Vec<WireFrame> {
         self.last_view_px = view_px;
         self.last_cell_px = cell_px;
+        self.has_viewport_metrics = true;
         self.last_sent_resize = None;
         self.sync_hold = SyncOutputHold::None;
         self.hovered_url = None;
@@ -1779,7 +2020,8 @@ impl WindowSessionView {
         if let Some(old_id) = prev
             && old_id != tab_id
         {
-            if self.replicas.contains_key(&old_id) {
+            if let Some(old_replica) = self.replicas.get_mut(&old_id) {
+                old_replica.local_echo.reset_to_probing();
                 self.push_background_lru(old_id, &mut outbound);
             } else if self.attached_tab_id.as_deref() == Some(old_id.as_str())
                 && let Ok(frame) =
@@ -1787,6 +2029,9 @@ impl WindowSessionView {
             {
                 outbound.push(frame);
             }
+        }
+        if let Some(new_replica) = self.replicas.get_mut(&tab_id) {
+            new_replica.local_echo.reset_to_probing();
         }
         self.remove_from_lru(&tab_id);
         self.enforce_replica_cap(&mut outbound);
@@ -1821,6 +2066,7 @@ impl WindowSessionView {
     ) -> Vec<WireFrame> {
         self.last_view_px = view_px;
         self.last_cell_px = cell_px;
+        self.has_viewport_metrics = true;
         self.active_popover = PopoverKind::None;
         self.context_menu = None;
         self.hovered_url = None;
@@ -1852,7 +2098,8 @@ impl WindowSessionView {
         // Empty named workspace: keep old tab warm in LRU (subject to cap), detach focus from any tab.
         let mut outbound = Vec::new();
         if let Some(old_id) = self.viewed_tab_id.take() {
-            if self.replicas.contains_key(&old_id) {
+            if let Some(old_replica) = self.replicas.get_mut(&old_id) {
+                old_replica.local_echo.reset_to_probing();
                 self.push_background_lru(old_id, &mut outbound);
             } else if self.attached_tab_id.as_deref() == Some(old_id.as_str())
                 && let Ok(frame) =
@@ -1887,6 +2134,7 @@ impl WindowSessionView {
         }
         self.last_view_px = view_px;
         self.last_cell_px = cell_px;
+        self.has_viewport_metrics = true;
         self.mark_dirty();
 
         let mut outbound = Vec::new();
@@ -1918,6 +2166,7 @@ impl WindowSessionView {
     pub fn manual_fit(&mut self, view_px: (f32, f32), cell_px: (f32, f32)) -> Vec<WireFrame> {
         self.last_view_px = view_px;
         self.last_cell_px = cell_px;
+        self.has_viewport_metrics = true;
         self.last_sent_resize = None;
         self.mark_dirty();
 
@@ -1940,20 +2189,66 @@ impl WindowSessionView {
 
     /// Encodes a key event using the active tab's `KeyEncoder` (always forcing `WIN32_INPUT=false`).
     /// If the active viewport was scrolled up in scrollback, snaps to bottom and bumps `dirty_gen`.
+    /// When connected to a remote host with `remote.local_echo = true`, also feeds the
+    /// Confirm-First local echo predictor strictly from encoded `KeyEncoder` output bytes.
     pub fn encode_key(&mut self, input: KeyInput) -> Option<WireFrame> {
+        self.encode_key_at(input, Instant::now())
+    }
+
+    /// Deterministic-clock variant of [`Self::encode_key`] for Confirm-First local echo tests.
+    pub fn encode_key_at(&mut self, input: KeyInput, now: Instant) -> Option<WireFrame> {
         let tab_id = self.viewed_tab_id.clone()?;
-        let replica = self.replicas.get_mut(&tab_id)?;
-        replica.key_encoder.sync_from_terminal(replica.vt.terminal());
-        let bytes = replica.key_encoder.encode(&input);
-        if bytes.is_empty() {
-            return None;
-        }
-        let scrolled_back = replica.viewport_scroll_offset > 0;
-        let _ = replica.vt.terminal_mut().scroll_viewport_bottom();
-        replica.viewport_scroll_offset = 0;
-        if scrolled_back {
-            replica.viewport_gen = replica.viewport_gen.saturating_add(1);
-            replica.render_dirty = true;
+        let allow_local_echo = self.is_remote
+            && self.local_config.remote.local_echo
+            && !self.terminal_ime_active;
+        let mut echo_dirty = false;
+        let mut snap_dirty = false;
+        let bytes = {
+            let replica = self.replicas.get_mut(&tab_id)?;
+            replica.key_encoder.sync_from_terminal(replica.vt.terminal());
+            let bytes = replica.key_encoder.encode(&input);
+            if bytes.is_empty() {
+                return None;
+            }
+            let scrolled_back = replica.viewport_scroll_offset > 0;
+            let _ = replica.vt.terminal_mut().scroll_viewport_bottom();
+            replica.viewport_scroll_offset = 0;
+            if scrolled_back {
+                replica.viewport_gen = replica.viewport_gen.saturating_add(1);
+                replica.render_dirty = true;
+                snap_dirty = true;
+            }
+
+            if allow_local_echo {
+                let is_alt = replica.vt.terminal().is_alt_screen();
+                if is_alt || input.composing || scrolled_back {
+                    echo_dirty = replica.local_echo.reset_to_probing();
+                } else if input.action != KeyAction::Release {
+                    let has_ctrl_alt_super =
+                        (input.mods.0 & (Mods::CTRL | Mods::ALT | Mods::SUPER)) != 0;
+                    if bytes == b"\x7f" || bytes == b"\x08" {
+                        echo_dirty = replica.local_echo.on_backspace();
+                    } else if !has_ctrl_alt_super
+                        && !input.utf8.is_empty()
+                        && bytes == input.utf8.as_bytes()
+                        && let Some((grapheme, span)) = classify_printable_grapheme(&input.utf8)
+                    {
+                        if replica.ensure_frame_fresh().is_ok()
+                            && let Some(frame) = replica.last_frame.as_ref()
+                        {
+                            echo_dirty =
+                                replica.local_echo.on_printable(grapheme, span, frame, now);
+                        }
+                    } else {
+                        echo_dirty = replica.local_echo.reset_to_probing();
+                    }
+                }
+            } else if replica.local_echo.has_pending() || replica.local_echo.has_probe() {
+                echo_dirty = replica.local_echo.reset_to_probing();
+            }
+            bytes
+        };
+        if snap_dirty || echo_dirty {
             self.mark_dirty();
         }
         Some(WireFrame::PtyInput {
@@ -1988,6 +2283,7 @@ impl WindowSessionView {
         let mut effects = ViewEffects::default();
         self.last_view_px = view_px;
         self.last_cell_px = cell_px;
+        self.has_viewport_metrics = true;
 
         // While a foreground modal or context menu is open, never forward mouse to terminal.
         if self.active_modal.is_open() || self.context_menu.is_some() {
@@ -2385,9 +2681,12 @@ impl WindowSessionView {
         let scrolled_back = replica.viewport_scroll_offset > 0;
         let _ = replica.vt.terminal_mut().scroll_viewport_bottom();
         replica.viewport_scroll_offset = 0;
+        let echo_cleared = replica.local_echo.reset_to_probing();
         if scrolled_back {
             replica.viewport_gen = replica.viewport_gen.saturating_add(1);
             replica.render_dirty = true;
+            self.mark_dirty();
+        } else if echo_cleared {
             self.mark_dirty();
         }
         Some(WireFrame::PtyInput {
@@ -2462,6 +2761,7 @@ impl WindowSessionView {
         let _ = replica.vt.terminal_mut().scroll_viewport_delta(delta_lines);
         replica.viewport_gen = replica.viewport_gen.saturating_add(1);
         replica.render_dirty = true;
+        replica.local_echo.reset_to_probing();
         self.hovered_url = None;
         self.mark_dirty();
         true
@@ -2497,6 +2797,11 @@ impl WindowSessionView {
                     .set_scrollback_max_bytes(self.scrollback_max_bytes);
             }
         }
+        if !self.local_config.remote.local_echo {
+            for replica in self.replicas.values_mut() {
+                replica.local_echo.reset_to_probing();
+            }
+        }
         self.reapply_local_theme();
     }
 
@@ -2508,6 +2813,7 @@ impl WindowSessionView {
         let old_eff_sb = effective_scrollback_max_bytes(&old_cfg);
         let old_theme = self.resolved_theme.clone();
         let old_available = self.available_themes.clone();
+        let old_lang = old_cfg.resolved_language();
         self.local_config = config;
         let new_eff_sb = effective_scrollback_max_bytes(&self.local_config);
         let new_theme = resolve_theme_spec(
@@ -2527,16 +2833,23 @@ impl WindowSessionView {
             self.chrome_palette = derive_chrome_palette(&self.resolved_theme);
             self.available_themes = new_available;
             let vt_colors = self.vt_theme_colors();
+            let local_echo_enabled = self.local_config.remote.local_echo;
             for replica in self.replicas.values_mut() {
                 let term = replica.vt.terminal_mut();
                 let _ = term.set_scrollback_max_bytes(self.scrollback_max_bytes);
                 let _ = term.apply_default_theme(&vt_colors);
+                if !local_echo_enabled {
+                    replica.local_echo.reset_to_probing();
+                }
                 replica.render_dirty = true;
             }
-            if let ActiveModal::Settings { fields, .. } = &mut self.active_modal
-                && fields.focused.is_none()
-            {
-                **fields = SettingsFields::from_config(&self.local_config);
+            let new_lang = self.local_config.resolved_language();
+            if let ActiveModal::Settings { fields, .. } = &mut self.active_modal {
+                if fields.focused.is_none() {
+                    **fields = SettingsFields::from_config_localized(&self.local_config, new_lang);
+                } else if new_lang != old_lang {
+                    fields.refresh_placeholders(new_lang);
+                }
             }
             self.mark_config_dirty();
         }
@@ -2622,7 +2935,12 @@ impl WindowSessionView {
     }
 
     pub fn open_settings(&mut self) -> ViewEffects {
+        self.open_settings_category(SettingsCategory::Appearance)
+    }
+
+    pub fn open_settings_category(&mut self, category: SettingsCategory) -> ViewEffects {
         let mut eff = ViewEffects::default();
+        let lang = self.resolved_language();
         self.active_popover = PopoverKind::None;
         self.context_menu = None;
         self.inline_tab_rename = None;
@@ -2631,11 +2949,14 @@ impl WindowSessionView {
         self.pending_stop_server_confirm = false;
         self.replace_active_modal(
             ActiveModal::Settings {
-                category: SettingsCategory::Appearance,
+                category,
                 scroll_y: 0.0,
                 recording_action: None,
                 pending_conflict: None,
-                fields: Box::new(SettingsFields::from_config(&self.local_config)),
+                fields: Box::new(SettingsFields::from_config_localized(
+                    &self.local_config,
+                    lang,
+                )),
                 confirm_clear_history: false,
                 confirm_stop_server: false,
                 save_feedback: None,
@@ -2647,6 +2968,7 @@ impl WindowSessionView {
 
     pub fn open_theme_browser(&mut self) -> ViewEffects {
         let mut eff = ViewEffects::default();
+        let lang = self.resolved_language();
         self.active_popover = PopoverKind::None;
         self.context_menu = None;
         self.inline_tab_rename = None;
@@ -2654,7 +2976,8 @@ impl WindowSessionView {
         let original = self.local_config.theme.clone();
         self.replace_active_modal(
             ActiveModal::ThemeBrowser {
-                search: TextFieldState::new("").with_placeholder("Search themes..."),
+                search: TextFieldState::new("")
+                    .with_placeholder(t(lang, StrKey::ModalThemesSearchPlaceholder)),
                 search_focused: false,
                 filter: ThemeFilter::All,
                 target_mode: ThemeTargetMode::Single,
@@ -2670,6 +2993,7 @@ impl WindowSessionView {
 
     pub fn open_font_browser(&mut self) -> ViewEffects {
         let mut eff = ViewEffects::default();
+        let lang = self.resolved_language();
         self.active_popover = PopoverKind::None;
         self.context_menu = None;
         self.inline_tab_rename = None;
@@ -2685,7 +3009,8 @@ impl WindowSessionView {
         let original = self.local_config.font_family.clone();
         self.replace_active_modal(
             ActiveModal::FontBrowser {
-                search: TextFieldState::new("").with_placeholder("Search monospace fonts..."),
+                search: TextFieldState::new("")
+                    .with_placeholder(t(lang, StrKey::ModalFontsSearchPlaceholder)),
                 search_focused: false,
                 scroll_y: 0.0,
                 available_fonts: self.available_fonts.clone(),
@@ -2719,6 +3044,7 @@ impl WindowSessionView {
 
     pub fn open_workspace_rename(&mut self, workspace_id: WorkspaceId) -> ViewEffects {
         let mut eff = ViewEffects::default();
+        let lang = self.resolved_language();
         let current_name = self
             .workspaces
             .iter()
@@ -2727,7 +3053,8 @@ impl WindowSessionView {
             .map(str::trim)
             .unwrap_or("")
             .to_string();
-        let mut field = TextFieldState::new(current_name).with_placeholder("Workspace name");
+        let mut field = TextFieldState::new(current_name)
+            .with_placeholder(t(lang, StrKey::ModalRenameWorkspacePlaceholder));
         field.select_all();
         self.active_popover = PopoverKind::None;
         self.context_menu = None;
@@ -2747,6 +3074,7 @@ impl WindowSessionView {
     /// Checks `ws.tab_ids.is_empty()`: non-empty opens `Notice`; empty opens `ConfirmDeleteWorkspace`.
     pub fn open_delete_workspace_prompt(&mut self, workspace_id: WorkspaceId) -> ViewEffects {
         let mut eff = ViewEffects::default();
+        let lang = self.resolved_language();
         let Some(ws) = self.workspaces.iter().find(|w| w.id == workspace_id).cloned() else {
             return eff;
         };
@@ -2755,7 +3083,7 @@ impl WindowSessionView {
             .as_deref()
             .map(str::trim)
             .filter(|n| !n.is_empty())
-            .unwrap_or("(Unnamed)")
+            .unwrap_or_else(|| t(lang, StrKey::CommonUnnamed))
             .to_string();
         self.active_popover = PopoverKind::None;
         self.context_menu = None;
@@ -2764,11 +3092,13 @@ impl WindowSessionView {
         self.pending_delete_workspace = None;
 
         let next = if !ws.tab_ids.is_empty() {
+            let count_str = ws.tab_ids.len().to_string();
             ActiveModal::Notice {
-                title: "Cannot Delete Workspace".to_string(),
-                message: format!(
-                    "Workspace \"{ws_name}\" still has {} active tab(s). Close all tabs first.",
-                    ws.tab_ids.len()
+                title: t(lang, StrKey::ModalCannotDeleteWorkspaceTitle).to_string(),
+                message: tf(
+                    lang,
+                    StrKey::ModalCannotDeleteWorkspaceBody,
+                    &[("name", ws_name.as_str()), ("count", count_str.as_str())],
                 ),
             }
         } else {
@@ -2787,6 +3117,17 @@ impl WindowSessionView {
     pub fn open_quit_confirm_at(&mut self, now: Instant) -> ViewEffects {
         let mut eff = ViewEffects::default();
         if self.is_remote {
+            if matches!(
+                self.active_modal,
+                ActiveModal::RemoteConnecting { .. }
+                    | ActiveModal::RemoteConnectFailed { .. }
+                    | ActiveModal::RemoteServerStopped { .. }
+                    | ActiveModal::RemoteLogin { .. }
+            ) {
+                self.replace_active_modal(ActiveModal::None, &mut eff);
+            }
+            self.clear_pending_remember_choice();
+            self.clear_remote_login_draft();
             eff.actions.push(ClientAction::QuitGuiOnly);
             return eff;
         }
@@ -2841,8 +3182,10 @@ impl WindowSessionView {
         let Some(tab) = self.tabs.get(tab_id) else {
             return false;
         };
+        let lang = self.resolved_language();
         let initial = tab.display_title().to_string();
-        let mut field = TextFieldState::new(initial).with_placeholder("Tab title");
+        let mut field = TextFieldState::new(initial)
+            .with_placeholder(t(lang, StrKey::ModalTabTitlePlaceholder));
         field.select_all();
         self.active_popover = PopoverKind::None;
         self.context_menu = None;
@@ -2852,6 +3195,422 @@ impl WindowSessionView {
         });
         self.mark_dirty();
         true
+    }
+
+    /// Wipes all remote workspaces, tabs, VT replicas, and local-echo state, parks the remote
+    /// transport, and opens [`ActiveModal::RemoteServerStopped`].
+    pub fn handle_remote_stopped(
+        &mut self,
+        reason: RemoteStopReason,
+        effects: &mut ViewEffects,
+    ) {
+        if self.switching_to_local {
+            return;
+        }
+        self.connected = false;
+        self.client_id = None;
+        self.attached_tab_id = None;
+        self.pending_auto_attached_tab_id = None;
+        self.last_sent_resize = None;
+        self.sync_hold = SyncOutputHold::None;
+        self.workspaces.clear();
+        self.tabs.clear();
+        self.tab_sizes.clear();
+        self.viewed_workspace_id = None;
+        self.viewed_tab_id = None;
+        self.replicas.clear();
+        self.background_lru.clear();
+        self.active_popover = PopoverKind::None;
+        self.context_menu = None;
+        self.inline_tab_rename = None;
+        self.pending_delete_workspace = None;
+        self.icon_picker_workspace = None;
+        self.pending_stop_server_confirm = false;
+        self.clear_url_hover_into(&mut effects.actions);
+        self.clear_pending_remember_choice();
+        self.allow_edit_url_on_fail = false;
+        self.remote_login_return_on_fail = None;
+
+        let lang = self.resolved_language();
+        let host_display = self
+            .remote_host_label
+            .clone()
+            .unwrap_or_else(|| t(lang, StrKey::CommonRemoteServer).to_string());
+        self.last_remote_stop = Some((host_display.clone(), reason));
+        self.replace_active_modal(
+            ActiveModal::RemoteServerStopped {
+                host_display,
+                reason,
+            },
+            effects,
+        );
+        effects.actions.push(ClientAction::ParkRemoteTransport);
+        effects.actions.push(ClientAction::Redraw);
+    }
+
+    /// Updates the in-flight remote connection stage (`Dialing`, `Authenticating`, `Syncing`,
+    /// `StartingLocal`). Stale remote updates are ignored once `[Switch to Local]` starts.
+    pub fn set_remote_connect_stage(&mut self, stage: RemoteConnectStage) {
+        if self.switching_to_local && stage != RemoteConnectStage::StartingLocal {
+            return;
+        }
+        let pct = stage.default_progress_pct();
+        match &mut self.active_modal {
+            ActiveModal::RemoteConnecting {
+                stage: cur_stage,
+                progress_pct,
+                ..
+            } => {
+                if *cur_stage != stage || *progress_pct != pct {
+                    *cur_stage = stage;
+                    *progress_pct = pct;
+                    self.mark_dirty();
+                }
+            }
+            ActiveModal::None
+                if (self.is_remote && !self.initial_remote_login_completed)
+                    || stage == RemoteConnectStage::StartingLocal =>
+            {
+                let lang = self.resolved_language();
+                let host_display = if stage == RemoteConnectStage::StartingLocal {
+                    t(lang, StrKey::CommonLocalServer).to_string()
+                } else {
+                    self.remote_host_label
+                        .clone()
+                        .unwrap_or_else(|| t(lang, StrKey::CommonRemoteServer).to_string())
+                };
+                self.active_modal = ActiveModal::RemoteConnecting {
+                    host_display,
+                    stage,
+                    progress_pct: pct,
+                };
+                self.mark_dirty();
+            }
+            _ => {}
+        }
+    }
+
+    /// Transitions an initial remote connect failure into [`ActiveModal::RemoteConnectFailed`],
+    /// leaving `remote_login.enc` untouched. Ignored if `[Switch to Local]` is already underway.
+    pub fn set_remote_connect_failed(
+        &mut self,
+        summary: String,
+        detail: String,
+        retryable: bool,
+    ) {
+        if self.switching_to_local {
+            return;
+        }
+        self.apply_remote_connect_failed(summary, detail, retryable);
+    }
+
+    /// Displays an explicit connection/startup failure (e.g., when local server startup fails
+    /// after clicking `[Switch to Local]`), clearing `switching_to_local`.
+    pub fn set_explicit_connect_failed(
+        &mut self,
+        summary: String,
+        detail: String,
+        retryable: bool,
+    ) {
+        self.switching_to_local = false;
+        self.apply_remote_connect_failed(summary, detail, retryable);
+    }
+
+    fn apply_remote_connect_failed(
+        &mut self,
+        summary: String,
+        detail: String,
+        retryable: bool,
+    ) {
+        self.clear_pending_remember_choice();
+        let lang = self.resolved_language();
+        let host_display = self
+            .remote_host_label
+            .clone()
+            .unwrap_or_else(|| t(lang, StrKey::CommonRemoteServer).to_string());
+        let mut eff = ViewEffects::default();
+        self.replace_active_modal(
+            ActiveModal::RemoteConnectFailed {
+                host_display,
+                summary,
+                detail,
+                retryable,
+                can_edit_url: self.allow_edit_url_on_fail,
+                return_to: self.remote_login_return_on_fail,
+            },
+            &mut eff,
+        );
+    }
+
+    /// Begins switching from remote mode (or a failed remote login) to the local server.
+    /// Guards against racing stale remote errors while the GUI boots the local server.
+    pub fn begin_switch_to_local(&mut self) -> ViewEffects {
+        let mut eff = ViewEffects::default();
+        self.switching_to_local = true;
+        self.allow_edit_url_on_fail = false;
+        self.remote_login_return_on_fail = None;
+        self.last_remote_stop = None;
+        self.clear_pending_remember_choice();
+        self.clear_remote_login_draft();
+        self.active_popover = PopoverKind::None;
+        self.context_menu = None;
+        self.inline_tab_rename = None;
+        self.pending_delete_workspace = None;
+        self.icon_picker_workspace = None;
+        let lang = self.resolved_language();
+        self.replace_active_modal(
+            ActiveModal::RemoteConnecting {
+                host_display: t(lang, StrKey::CommonLocalServer).to_string(),
+                stage: RemoteConnectStage::StartingLocal,
+                progress_pct: RemoteConnectStage::StartingLocal.default_progress_pct(),
+            },
+            &mut eff,
+        );
+        eff.actions.push(ClientAction::Redraw);
+        eff
+    }
+
+    /// Resets session state for connecting to the local server after `[Switch to Local]` or
+    /// `[Logout from Remote Host]`.
+    pub fn reset_for_local_fallback(&mut self) {
+        self.client_kind = ClientKind::LocalDesktop;
+        self.is_remote = false;
+        self.remote_host_label = None;
+        self.initial_remote_login_completed = true;
+        self.switching_to_local = false;
+        self.allow_edit_url_on_fail = false;
+        self.remote_login_return_on_fail = None;
+        self.last_remote_stop = None;
+        self.clear_pending_remember_choice();
+        self.clear_remote_login_draft();
+        self.clear_session_transport_state();
+        let lang = self.resolved_language();
+        if !matches!(
+            self.active_modal,
+            ActiveModal::RemoteConnecting {
+                stage: RemoteConnectStage::StartingLocal,
+                ..
+            }
+        ) {
+            let mut eff = ViewEffects::default();
+            self.replace_active_modal(
+                ActiveModal::RemoteConnecting {
+                    host_display: t(lang, StrKey::CommonLocalServer).to_string(),
+                    stage: RemoteConnectStage::StartingLocal,
+                    progress_pct: RemoteConnectStage::StartingLocal.default_progress_pct(),
+                },
+                &mut eff,
+            );
+        }
+        self.mark_dirty();
+    }
+
+    /// Resets session state for connecting to a remote host from local mode or after a stop.
+    pub fn reset_for_remote_switch(&mut self, host_display: String) {
+        self.client_kind = ClientKind::RemoteDesktop;
+        self.is_remote = true;
+        self.remote_host_label = Some(host_display.clone());
+        self.initial_remote_login_completed = false;
+        self.switching_to_local = false;
+        self.clear_session_transport_state();
+        let mut eff = ViewEffects::default();
+        self.replace_active_modal(
+            ActiveModal::RemoteConnecting {
+                host_display,
+                stage: RemoteConnectStage::Dialing,
+                progress_pct: RemoteConnectStage::Dialing.default_progress_pct(),
+            },
+            &mut eff,
+        );
+        self.mark_dirty();
+    }
+
+    fn clear_session_transport_state(&mut self) {
+        self.connected = false;
+        self.client_id = None;
+        self.server_version = None;
+        self.server_pid = None;
+        self.last_server_pid = None;
+        self.last_server_instance_id = None;
+        self.first_snapshot_applied = false;
+        self.attached_tab_id = None;
+        self.pending_auto_attached_tab_id = None;
+        self.last_sent_resize = None;
+        self.sync_hold = SyncOutputHold::None;
+        self.workspaces.clear();
+        self.tabs.clear();
+        self.tab_sizes.clear();
+        self.viewed_workspace_id = None;
+        self.viewed_tab_id = None;
+        self.replicas.clear();
+        self.background_lru.clear();
+        self.remote_listening = None;
+        self.remote_tunnel = RemoteTunnelState::Disabled;
+        self.remote_tunnel_logs.clear();
+        self.connected_clients = 0;
+        self.version_skew_notice = false;
+        self.vt_build_mismatch = false;
+        self.conpty_fallback = false;
+        self.status_message = None;
+        self.active_popover = PopoverKind::None;
+        self.context_menu = None;
+        self.inline_tab_rename = None;
+        self.pending_delete_workspace = None;
+        self.icon_picker_workspace = None;
+        self.pending_stop_server_confirm = false;
+        self.hovered_url = None;
+        self.url_mouse_down = None;
+        self.suppressed_url_mouse_down = false;
+    }
+
+    /// Opens [`ActiveModal::RemoteLogin`], pre-filling either the active failed-login draft
+    /// (when `prefill_draft == true`) or the encrypted remembered URL from `remote_login.enc`.
+    pub fn open_remote_login(
+        &mut self,
+        return_to: RemoteLoginReturn,
+        prefill_draft: bool,
+    ) -> ViewEffects {
+        let mut eff = ViewEffects::default();
+        let lang = self.resolved_language();
+        self.active_popover = PopoverKind::None;
+        self.context_menu = None;
+        self.inline_tab_rename = None;
+        self.pending_delete_workspace = None;
+        self.icon_picker_workspace = None;
+
+        let (initial_text, remember) = if prefill_draft
+            && let Some((draft, rem)) = self.last_remote_login_draft.clone()
+        {
+            (draft, rem)
+        } else {
+            let saved = load_remembered_remote_url(&self.state_dir)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            (saved, true)
+        };
+
+        let url_field = TextFieldState::new(initial_text)
+            .with_mask_after_marker("#token=")
+            .with_placeholder(t(lang, StrKey::RemoteLoginUrlPlaceholder));
+        self.replace_active_modal(
+            ActiveModal::RemoteLogin {
+                url_field,
+                remember,
+                error_message: None,
+                return_to,
+            },
+            &mut eff,
+        );
+        eff
+    }
+
+    /// Records the user's in-app remote login submission and opens [`ActiveModal::RemoteConnecting`].
+    /// `remote_login.enc` is NOT mutated until the first remote `StateSnapshot` succeeds.
+    pub fn set_pending_remote_login(
+        &mut self,
+        raw_url: String,
+        remember: bool,
+        return_to: RemoteLoginReturn,
+        host_display: String,
+    ) -> ViewEffects {
+        let mut eff = ViewEffects::default();
+        self.clear_remote_login_draft();
+        self.clear_pending_remember_choice();
+        self.last_remote_login_draft = Some((raw_url.clone(), remember));
+        self.pending_remember_choice = Some((remember.then_some(raw_url), remember));
+        self.allow_edit_url_on_fail = true;
+        self.remote_login_return_on_fail = Some(return_to);
+        self.switching_to_local = false;
+        self.replace_active_modal(
+            ActiveModal::RemoteConnecting {
+                host_display,
+                stage: RemoteConnectStage::Dialing,
+                progress_pct: RemoteConnectStage::Dialing.default_progress_pct(),
+            },
+            &mut eff,
+        );
+        eff
+    }
+
+    /// Restores [`ActiveModal::RemoteServerStopped`] when cancelling `RemoteLogin` entered from it.
+    pub fn restore_remote_server_stopped(&mut self) -> ViewEffects {
+        let mut eff = ViewEffects::default();
+        let lang = self.resolved_language();
+        let (host_display, reason) = self.last_remote_stop.clone().unwrap_or_else(|| {
+            (
+                self.remote_host_label
+                    .clone()
+                    .unwrap_or_else(|| t(lang, StrKey::CommonRemoteServer).to_string()),
+                RemoteStopReason::HostStopped,
+            )
+        });
+        self.replace_active_modal(
+            ActiveModal::RemoteServerStopped {
+                host_display,
+                reason,
+            },
+            &mut eff,
+        );
+        eff
+    }
+
+    /// Resets the modal back to `RemoteConnecting` when clicking `[Retry]` on a retryable failure.
+    pub fn begin_remote_retry(&mut self) -> ViewEffects {
+        let mut eff = ViewEffects::default();
+        self.switching_to_local = false;
+        if self.pending_remember_choice.is_none()
+            && let Some((draft, remember)) = self.last_remote_login_draft.clone()
+        {
+            self.pending_remember_choice = Some((remember.then_some(draft), remember));
+        }
+        let lang = self.resolved_language();
+        let host_display = self
+            .remote_host_label
+            .clone()
+            .unwrap_or_else(|| t(lang, StrKey::CommonRemoteServer).to_string());
+        self.replace_active_modal(
+            ActiveModal::RemoteConnecting {
+                host_display,
+                stage: RemoteConnectStage::Dialing,
+                progress_pct: RemoteConnectStage::Dialing.default_progress_pct(),
+            },
+            &mut eff,
+        );
+        eff
+    }
+
+    fn commit_pending_remember_choice(&mut self) {
+        let Some((raw_url_opt, remember)) = self.pending_remember_choice.take() else {
+            return;
+        };
+        if remember {
+            if let Some(raw_url) = raw_url_opt {
+                if let Err(err) = save_remembered_remote_url(&self.state_dir, &raw_url) {
+                    tracing::warn!(error = %err, "failed to save remembered remote login");
+                }
+                zeroize_string(raw_url);
+            }
+        } else {
+            if let Some(raw_url) = raw_url_opt {
+                zeroize_string(raw_url);
+            }
+            if let Err(err) = clear_remembered_remote_url(&self.state_dir) {
+                tracing::warn!(error = %err, "failed to clear remembered remote login");
+            }
+        }
+    }
+
+    fn clear_pending_remember_choice(&mut self) {
+        if let Some((Some(raw_url), _)) = self.pending_remember_choice.take() {
+            zeroize_string(raw_url);
+        }
+    }
+
+    fn clear_remote_login_draft(&mut self) {
+        if let Some((draft, _)) = self.last_remote_login_draft.take() {
+            zeroize_string(draft);
+        }
     }
 
     /// Scrolls the active modal's `ScrollPanel` when a modal is open (`delta_y_pt > 0` scrolls down),
@@ -3053,15 +3812,27 @@ impl WindowSessionView {
         now: Instant,
     ) -> Result<SceneFrame, ClientViewError> {
         self.last_win_size = (win_w, win_h);
+        let preedit_for_terminal =
+            preedit.is_some_and(|p| !p.is_empty()) && !self.is_capturing_input_modal();
+        self.set_terminal_ime_active(preedit_for_terminal);
         let mut chrome_state = self.chrome_view_state();
         chrome_state.is_macos = platform == PlatformChrome::MacOs;
         let chrome = ChromeLayout::compute(platform, win_w, win_h, &chrome_state);
         self.last_terminal_viewport_origin = (chrome.terminal_viewport.x, chrome.terminal_viewport.y);
 
+        let allow_echo =
+            self.is_remote && self.local_config.remote.local_echo && !self.terminal_ime_active;
         let active_frame = if let Some(tid) = self.viewed_tab_id.clone()
             && let Some(replica) = self.replicas.get_mut(&tid)
         {
-            Some(replica.render_frame()?.clone())
+            let mut frame = replica.render_frame()?.clone();
+            if allow_echo
+                && replica.viewport_scroll_offset == 0
+                && !replica.vt.terminal().is_alt_screen()
+            {
+                replica.local_echo.apply_to_render_frame(&mut frame);
+            }
+            Some(frame)
         } else {
             None
         };
@@ -3082,16 +3853,37 @@ impl WindowSessionView {
         Ok(scene)
     }
 
-    /// Returns a cloned `RenderFrame` for the active tab (useful in unit tests).
+    /// Returns a cloned `RenderFrame` for the active tab (useful in unit tests), including any
+    /// active Confirm-First local echo overlay when enabled for a remote session.
     pub fn active_render_frame(&mut self) -> Result<Option<RenderFrame>, ClientViewError> {
         let Some(tid) = self.viewed_tab_id.clone() else {
             return Ok(None);
         };
+        let allow_echo =
+            self.is_remote && self.local_config.remote.local_echo && !self.terminal_ime_active;
         let Some(replica) = self.replicas.get_mut(&tid) else {
             return Ok(None);
         };
-        Ok(Some(replica.render_frame()?.clone()))
+        let mut frame = replica.render_frame()?.clone();
+        if allow_echo
+            && replica.viewport_scroll_offset == 0
+            && !replica.vt.terminal().is_alt_screen()
+        {
+            replica.local_echo.apply_to_render_frame(&mut frame);
+        }
+        Ok(Some(frame))
     }
+}
+
+fn zeroize_string(mut s: String) {
+    // SAFETY: `s` is owned exclusively and immediately dropped after overwriting its buffer.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    drop(s);
 }
 
 fn url_click_allowed(mode: UrlClickMode, is_explicit_underline: bool, mod_held: bool) -> bool {

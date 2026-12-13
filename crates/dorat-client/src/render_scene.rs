@@ -1200,6 +1200,9 @@ fn emit_modal(
     for card in &modal.static_cards {
         emit_section_card(card, palette, ui_scale, &mut base.quads, &mut base.glyphs);
     }
+    for bar in &modal.static_progress_bars {
+        emit_modal_progress_bar(bar, palette, &mut base.quads);
+    }
     for lbl in &modal.static_labels {
         emit_modal_label(lbl, palette, ui_scale, &mut base.glyphs);
     }
@@ -1601,6 +1604,88 @@ fn emit_modal_button(
     glyphs: &mut Vec<GlyphRequest>,
     icons: &mut Vec<IconInstance>,
 ) {
+    if let Some(checked) = btn.checkbox {
+        if btn.hovered && btn.enabled {
+            quads.push(QuadInstance {
+                x: btn.rect.x,
+                y: btn.rect.y,
+                w: btn.rect.w,
+                h: btn.rect.h,
+                color: palette.tab_hover_bg.to_f32_rgba(0.32),
+                radius: 5.0,
+            });
+        }
+        let box_sz = 14.0_f32.min(btn.rect.h.max(0.0));
+        let box_x = btn.rect.x + 2.0;
+        let box_y = btn.rect.y + (btn.rect.h - box_sz) * 0.5;
+        let border_color = if !btn.enabled {
+            palette.border.to_f32_rgba(0.45)
+        } else if checked {
+            palette.accent.to_f32_rgba(1.0)
+        } else {
+            palette.border.to_f32_rgba(0.85)
+        };
+        quads.push(QuadInstance {
+            x: box_x,
+            y: box_y,
+            w: box_sz,
+            h: box_sz,
+            color: border_color,
+            radius: 3.5,
+        });
+        let inner_color = if checked {
+            palette.accent.to_f32_rgba(if btn.enabled { 0.95 } else { 0.5 })
+        } else {
+            palette.tab_active_bg.to_f32_rgba(1.0)
+        };
+        quads.push(QuadInstance {
+            x: box_x + 1.0,
+            y: box_y + 1.0,
+            w: (box_sz - 2.0).max(0.0),
+            h: (box_sz - 2.0).max(0.0),
+            color: inner_color,
+            radius: 2.5,
+        });
+        if checked && box_sz >= 10.0 {
+            let ac = palette.accent.to_f32_rgba(1.0);
+            let luma = 0.299 * ac[0] + 0.587 * ac[1] + 0.114 * ac[2];
+            let check_fg = if luma > 0.55 {
+                [0.08, 0.08, 0.10, 1.0]
+            } else {
+                [1.0, 1.0, 1.0, 1.0]
+            };
+            emit_ui_text(
+                "\u{2713}",
+                box_x + 2.5,
+                box_y + ((box_sz - 12.0) * 0.5).max(0.0),
+                box_sz,
+                check_fg,
+                true,
+                0.82,
+                ui_scale,
+                glyphs,
+            );
+        }
+        let fg = if !btn.enabled {
+            palette.fg_muted.to_f32_rgba(0.65)
+        } else {
+            palette.fg.to_f32_rgba(1.0)
+        };
+        let text_x = box_x + box_sz + 7.0;
+        emit_ui_text(
+            &btn.label,
+            text_x,
+            btn.rect.y + ((btn.rect.h - 14.0) * 0.5).max(2.0),
+            (btn.rect.right() - text_x - 4.0).max(0.0),
+            fg,
+            false,
+            0.85,
+            ui_scale,
+            glyphs,
+        );
+        return;
+    }
+
     let bg = if !btn.enabled {
         palette.tab_hover_bg.to_f32_rgba(0.20)
     } else if btn.danger {
@@ -1859,12 +1944,14 @@ fn emit_swatch_card(
         radius: 6.0,
     });
 
-    let badge = if sw.swatch.is_dark { "Dark" } else { "Light" };
+    let badge = sw.mode_badge.as_str();
+    let badge_w = crate::text_field::measure_str_width(badge, 7.5 * 0.78)
+        .clamp(32.0, (sw.rect.w * 0.42).max(32.0));
     emit_ui_text(
         &sw.swatch.name,
         sw.rect.x + 8.0,
         sw.rect.y + 6.0,
-        (sw.rect.w - 52.0).max(0.0),
+        (sw.rect.w - badge_w - 20.0).max(0.0),
         sw.swatch.fg.to_f32_rgba(1.0),
         sw.selected,
         0.86,
@@ -1873,9 +1960,9 @@ fn emit_swatch_card(
     );
     emit_ui_text(
         badge,
-        (sw.rect.right() - 40.0).max(sw.rect.x + 8.0),
+        (sw.rect.right() - badge_w - 8.0).max(sw.rect.x + 8.0),
         sw.rect.y + 6.0,
-        36.0,
+        badge_w + 4.0,
         sw.swatch.cursor.to_f32_rgba(0.9),
         false,
         0.78,
