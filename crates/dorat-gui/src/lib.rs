@@ -1,16 +1,28 @@
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use thiserror::Error;
 
+pub use dorat_client::Endpoint;
+
 pub mod icons_atlas;
+pub mod single_instance;
 pub mod win_chrome;
 pub mod window_state;
+
+pub use single_instance::{
+    SingleInstanceBindError, SingleInstanceCmd, SingleInstanceServer, try_notify_existing_gui,
+};
 
 #[cfg(target_os = "macos")]
 pub mod macos;
 
 #[cfg(target_os = "windows")]
 pub mod windows;
+
+/// Callback invoked off the GUI main thread when switching from remote mode back to local mode,
+/// starting or connecting to the local `dorat server` and returning its `Endpoint`.
+pub type LocalServerStarter = Arc<dyn Fn() -> Result<Endpoint, String> + Send + Sync>;
 
 #[derive(Clone)]
 pub enum GuiEndpoint {
@@ -39,7 +51,7 @@ impl fmt::Debug for GuiEndpoint {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GuiLaunchOpts {
     pub endpoint: GuiEndpoint,
     pub config_path: PathBuf,
@@ -47,6 +59,20 @@ pub struct GuiLaunchOpts {
     /// Directory storing `window.json` and per-tab history (`~/.dorat/history/` by default).
     /// Populated by `crates/dorat/src/main.rs` via `dorat_core::ipc_path::history_dir(None)`.
     pub history_dir: PathBuf,
+    /// Optional local daemon bootstrapper used when switching from remote mode to local mode.
+    pub ensure_local_server: Option<LocalServerStarter>,
+}
+
+impl fmt::Debug for GuiLaunchOpts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuiLaunchOpts")
+            .field("endpoint", &self.endpoint)
+            .field("config_path", &self.config_path)
+            .field("state_dir", &self.state_dir)
+            .field("history_dir", &self.history_dir)
+            .field("ensure_local_server", &self.ensure_local_server.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, Error)]
@@ -113,5 +139,30 @@ mod tests {
         let local_rendered = format!("{local:?}");
         assert!(local_rendered.contains("Local"));
         assert!(local_rendered.contains("/tmp/dorat-state"));
+
+        let opts = GuiLaunchOpts {
+            endpoint: ep,
+            config_path: PathBuf::from("/tmp/config.toml"),
+            state_dir: PathBuf::from("/tmp/dorat-state"),
+            history_dir: PathBuf::from("/tmp/dorat-history"),
+            ensure_local_server: Some(Arc::new(|| {
+                Ok(Endpoint::Local {
+                    state_dir: PathBuf::from("/tmp/dorat-state"),
+                })
+            })),
+        };
+        let opts_rendered = format!("{opts:?}");
+        assert!(
+            opts_rendered.contains("[REDACTED]"),
+            "GuiLaunchOpts Debug must redact remote password: {opts_rendered}"
+        );
+        assert!(
+            !opts_rendered.contains(secret),
+            "GuiLaunchOpts Debug must never leak remote password: {opts_rendered}"
+        );
+        assert!(
+            opts_rendered.contains("ensure_local_server: true"),
+            "GuiLaunchOpts Debug must report ensure_local_server flag: {opts_rendered}"
+        );
     }
 }

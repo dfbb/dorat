@@ -7,6 +7,9 @@ pub mod d3d11;
 pub mod font;
 pub mod window;
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
@@ -18,6 +21,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, TranslateMessage,
 };
 
+use crate::single_instance::{
+    SingleInstanceBindError, SingleInstanceCmd, SingleInstanceServer, try_notify_existing_gui,
+};
 use crate::{GuiError, GuiLaunchOpts};
 
 /// Attaches to the parent console process when `dorat.exe` runs under the Windows GUI subsystem,
@@ -44,6 +50,36 @@ impl Drop for ComGuard {
 
 /// Runs the native Windows Win32 + DirectComposition + Direct3D 11 GUI event loop.
 pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
+    // Strict single-instance foreground GUI: bind Named Pipe BEFORE creating any HWND.
+    let on_cmd: Arc<dyn Fn(SingleInstanceCmd) + Send + Sync> = Arc::new(|cmd| {
+        window::enqueue_single_instance_cmd(cmd);
+    });
+    let _single_instance = match SingleInstanceServer::bind(&opts.state_dir, on_cmd) {
+        Ok(server) => server,
+        Err(SingleInstanceBindError::AlreadyRunning) => {
+            let cmd = window::single_instance_cmd_for_endpoint(&opts.endpoint);
+            match try_notify_existing_gui(&opts.state_dir, &cmd) {
+                Ok(true) => {}
+                Ok(false) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    let _ = try_notify_existing_gui(&opts.state_dir, &cmd);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "failed to notify existing Windows GUI instance"
+                    );
+                }
+            }
+            return Ok(());
+        }
+        Err(SingleInstanceBindError::Io(e)) => {
+            return Err(GuiError::Platform(format!(
+                "failed to bind single-instance pipe: {e}"
+            )));
+        }
+    };
+
     // Enable Per-Monitor V2 DPI awareness before creating any HWND.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

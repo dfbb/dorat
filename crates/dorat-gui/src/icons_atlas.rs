@@ -183,17 +183,25 @@ pub fn status_icon_uv_px(frame_index: u8) -> (f32, f32) {
     )
 }
 
+/// Normalizes an optional active workspace icon index to a valid preset index (`0..64`),
+/// returning `0` (the default `dorat` application icon) for `None` or out-of-range values.
+#[inline]
+pub fn resolve_workspace_app_icon_index(active_icon: Option<u8>) -> u8 {
+    match active_icon {
+        Some(idx) if (idx as usize) < WORKSPACE_ICON_COUNT => idx,
+        _ => 0,
+    }
+}
+
 /// Returns PNG bytes for the macOS/runtime application icon representing `icon_index`.
 ///
 /// Uses the high-detail default `APP_ICON_PNG_128` for `None`, index `0` (`"terminal"`), or any
 /// out-of-range index, and renders a crisp `128 x 128` straight-RGBA PNG from the embedded
 /// premultiplied BGRA8 workspace icon atlas for indices `1..WORKSPACE_ICON_COUNT`.
 pub fn app_icon_png_for_workspace(icon_index: Option<u8>) -> Cow<'static, [u8]> {
-    match icon_index {
-        Some(idx) if idx > 0 && (idx as usize) < WORKSPACE_ICON_COUNT => {
-            Cow::Owned(workspace_icon_png_128(idx))
-        }
-        _ => Cow::Borrowed(APP_ICON_PNG_128),
+    match resolve_workspace_app_icon_index(icon_index) {
+        0 => Cow::Borrowed(APP_ICON_PNG_128),
+        idx => Cow::Owned(workspace_icon_png_128(idx)),
     }
 }
 

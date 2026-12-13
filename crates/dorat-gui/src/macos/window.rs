@@ -18,9 +18,10 @@ use dorat_client::{
 };
 use dorat_core::config::{Config, load_config_lenient};
 use dorat_core::history_format::{WindowGeometry, load_window_geometry, save_window_geometry};
-use dorat_core::icons::WORKSPACE_ICON_COUNT;
+use dorat_core::i18n::{Language, StrKey, t, tf};
 use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods, KeybindingsConfig};
 use dorat_core::protocol::ClientKind;
+use dorat_core::security::NormalizedRemoteUrl;
 use dorat_core::workspace::{TabId, WorkspaceId};
 use dorat_vt::{KeyAction, KeyInput, Mods, MouseAction, MouseButton, MouseInput};
 use objc2::rc::Retained;
@@ -41,8 +42,11 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::CALayer;
 
-use crate::icons_atlas::app_icon_png_for_workspace;
+use crate::icons_atlas::{app_icon_png_for_workspace, resolve_workspace_app_icon_index};
 use crate::macos::metal::MetalRenderer;
+use crate::single_instance::{
+    SingleInstanceBindError, SingleInstanceCmd, SingleInstanceServer, try_notify_existing_gui,
+};
 use crate::window_state::{MonitorWorkArea, clamp_geometry_to_monitors, open_external_url};
 use crate::{GuiEndpoint, GuiError, GuiLaunchOpts};
 
@@ -137,6 +141,7 @@ struct AppState {
     launch_error: Option<GuiError>,
     menu_handler: Option<Retained<DoratMenuHandler>>,
     _app_delegate: Option<Retained<DoratAppDelegate>>,
+    _single_instance: Option<SingleInstanceServer>,
 }
 
 thread_local! {
@@ -154,10 +159,54 @@ fn with_app_state<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
 // Entry Point
 // ---------------------------------------------------------------------------
 
+fn single_instance_cmd_for_endpoint(ep: &GuiEndpoint) -> SingleInstanceCmd {
+    match ep {
+        GuiEndpoint::Local { .. } => SingleInstanceCmd::Activate,
+        GuiEndpoint::Remote { url, password } => SingleInstanceCmd::ConnectRemote {
+            url: url.clone(),
+            password: password.clone(),
+        },
+    }
+}
+
 pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
     let mtm = MainThreadMarker::new().ok_or_else(|| {
         GuiError::Platform("macOS AppKit GUI must run on the main thread".to_string())
     })?;
+
+    // Strict single-instance foreground GUI: bind `<state_dir>/gui.sock` BEFORE opening a window.
+    let on_cmd: Arc<dyn Fn(SingleInstanceCmd) + Send + Sync> = Arc::new(|cmd| {
+        DispatchQueue::main().exec_async(move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                handle_single_instance_cmd(cmd, mtm);
+            }
+        });
+    });
+    let single_instance = match SingleInstanceServer::bind(&opts.state_dir, on_cmd) {
+        Ok(server) => server,
+        Err(SingleInstanceBindError::AlreadyRunning) => {
+            let cmd = single_instance_cmd_for_endpoint(&opts.endpoint);
+            match try_notify_existing_gui(&opts.state_dir, &cmd) {
+                Ok(true) => {}
+                Ok(false) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    let _ = try_notify_existing_gui(&opts.state_dir, &cmd);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "failed to notify existing macOS GUI instance"
+                    );
+                }
+            }
+            return Ok(());
+        }
+        Err(SingleInstanceBindError::Io(e)) => {
+            return Err(GuiError::Platform(format!(
+                "failed to bind single-instance socket: {e}"
+            )));
+        }
+    };
 
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
@@ -183,6 +232,7 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
         &menu_handler,
         &initial_config.keybindings,
         !is_remote,
+        initial_config.resolved_language(),
         mtm,
     );
 
@@ -203,6 +253,7 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
             launch_error: None,
             menu_handler: Some(menu_handler),
             _app_delegate: Some(app_delegate),
+            _single_instance: Some(single_instance),
         });
     });
 
@@ -212,9 +263,10 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
     // InputMethodKit (`IMKCFRunLoopWakeUpReliable`) Mach port races.
     app.run();
 
-    // Cleanly tear down remaining window runtimes if AppKit returns from run().
+    // Cleanly tear down remaining window runtimes and single-instance socket if AppKit returns.
     let launch_error = APP_STATE.with(|cell| {
         if let Some(mut state) = cell.borrow_mut().take() {
+            state._single_instance.take();
             for (_, entry) in state.windows.drain() {
                 entry.runtime.close();
             }
@@ -262,12 +314,7 @@ pub fn resolve_active_macos_app_icon_index(
     active_window_icon: Option<u8>,
     fallback_window_icon: Option<u8>,
 ) -> u8 {
-    let raw = active_window_icon.or(fallback_window_icon).unwrap_or(0);
-    if (raw as usize) < WORKSPACE_ICON_COUNT {
-        raw
-    } else {
-        0
-    }
+    resolve_workspace_app_icon_index(active_window_icon.or(fallback_window_icon))
 }
 
 /// Decodes the macOS `NSImage` for workspace icon index `icon_index` (`0` = default `dorat` icon,
@@ -344,6 +391,7 @@ fn rebuild_native_menus(
     handler: &DoratMenuHandler,
     keybindings: &KeybindingsConfig,
     allow_stop_server: bool,
+    lang: Language,
     mtm: MainThreadMarker,
 ) {
     let main_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("MainMenu"));
@@ -354,7 +402,7 @@ fn rebuild_native_menus(
     let app_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("dorat"));
     add_bound_menu_item(
         &app_menu,
-        "Settings…",
+        t(lang, StrKey::MenuSettings),
         sel!(openSettings:),
         KeyActionId::OpenSettings,
         keybindings,
@@ -366,7 +414,7 @@ fn rebuild_native_menus(
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_bound_menu_item(
         &app_menu,
-        "Quit dorat…",
+        t(lang, StrKey::MenuQuitDorat),
         sel!(quitGuiOnly:),
         KeyActionId::QuitGui,
         keybindings,
@@ -378,7 +426,7 @@ fn rebuild_native_menus(
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_bound_menu_item(
         &app_menu,
-        "退出并结束全部后台会话 (Quit & Stop Server)",
+        t(lang, StrKey::MenuQuitStopServer),
         sel!(quitAndStopServer:),
         KeyActionId::QuitStopServer,
         keybindings,
@@ -390,23 +438,13 @@ fn rebuild_native_menus(
     app_item.setSubmenu(Some(&app_menu));
     main_menu.addItem(&app_item);
 
-    // 2. Shell / Tab menu
+    // 2. Shell / Tab menu (strict single-window: no `New Window` item)
     let shell_item = NSMenuItem::new(mtm);
-    let shell_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Shell"));
+    let shell_menu =
+        NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(t(lang, StrKey::MenuShell)));
     add_bound_menu_item(
         &shell_menu,
-        "New Window",
-        sel!(newWindow:),
-        KeyActionId::NewWindow,
-        keybindings,
-        Some(target),
-        0,
-        true,
-        mtm,
-    );
-    add_bound_menu_item(
-        &shell_menu,
-        "New Tab",
+        t(lang, KeyActionId::NewTab.str_key()),
         sel!(newTab:),
         KeyActionId::NewTab,
         keybindings,
@@ -417,7 +455,7 @@ fn rebuild_native_menus(
     );
     add_bound_menu_item(
         &shell_menu,
-        "Close Tab",
+        t(lang, KeyActionId::CloseTab.str_key()),
         sel!(closeActiveTab:),
         KeyActionId::CloseTab,
         keybindings,
@@ -429,7 +467,7 @@ fn rebuild_native_menus(
     shell_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_bound_menu_item(
         &shell_menu,
-        "Toggle Workspaces",
+        t(lang, KeyActionId::ToggleWorkspace.str_key()),
         sel!(toggleWorkspace:),
         KeyActionId::ToggleWorkspace,
         keybindings,
@@ -442,7 +480,7 @@ fn rebuild_native_menus(
     for (idx, action_id) in SELECT_TAB_ACTIONS.iter().copied().enumerate() {
         add_bound_menu_item(
             &shell_menu,
-            &format!("Select Tab {}", idx + 1),
+            t(lang, action_id.str_key()),
             sel!(selectTabByTag:),
             action_id,
             keybindings,
@@ -457,10 +495,11 @@ fn rebuild_native_menus(
 
     // 3. Edit menu
     let edit_item = NSMenuItem::new(mtm);
-    let edit_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Edit"));
+    let edit_menu =
+        NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(t(lang, StrKey::MenuEdit)));
     add_bound_menu_item(
         &edit_menu,
-        "Copy",
+        t(lang, KeyActionId::Copy.str_key()),
         sel!(copySelection:),
         KeyActionId::Copy,
         keybindings,
@@ -471,7 +510,7 @@ fn rebuild_native_menus(
     );
     add_bound_menu_item(
         &edit_menu,
-        "Paste",
+        t(lang, KeyActionId::Paste.str_key()),
         sel!(pasteClipboard:),
         KeyActionId::Paste,
         keybindings,
@@ -485,10 +524,11 @@ fn rebuild_native_menus(
 
     // 4. View menu (Font Size & Scrollback)
     let view_item = NSMenuItem::new(mtm);
-    let view_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("View"));
+    let view_menu =
+        NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(t(lang, StrKey::MenuView)));
     add_bound_menu_item(
         &view_menu,
-        "Increase Font Size",
+        t(lang, KeyActionId::FontSizeIncrease.str_key()),
         sel!(increaseFontSize:),
         KeyActionId::FontSizeIncrease,
         keybindings,
@@ -499,7 +539,7 @@ fn rebuild_native_menus(
     );
     add_bound_menu_item(
         &view_menu,
-        "Decrease Font Size",
+        t(lang, KeyActionId::FontSizeDecrease.str_key()),
         sel!(decreaseFontSize:),
         KeyActionId::FontSizeDecrease,
         keybindings,
@@ -510,7 +550,7 @@ fn rebuild_native_menus(
     );
     add_bound_menu_item(
         &view_menu,
-        "Reset Font Size",
+        t(lang, KeyActionId::FontSizeReset.str_key()),
         sel!(resetFontSize:),
         KeyActionId::FontSizeReset,
         keybindings,
@@ -522,7 +562,7 @@ fn rebuild_native_menus(
     view_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_bound_menu_item(
         &view_menu,
-        "Scroll Page Up",
+        t(lang, KeyActionId::ScrollPageUp.str_key()),
         sel!(scrollPageUp:),
         KeyActionId::ScrollPageUp,
         keybindings,
@@ -533,7 +573,7 @@ fn rebuild_native_menus(
     );
     add_bound_menu_item(
         &view_menu,
-        "Scroll Page Down",
+        t(lang, KeyActionId::ScrollPageDown.str_key()),
         sel!(scrollPageDown:),
         KeyActionId::ScrollPageDown,
         keybindings,
@@ -547,10 +587,13 @@ fn rebuild_native_menus(
 
     // 5. Window menu
     let window_item = NSMenuItem::new(mtm);
-    let window_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Window"));
+    let window_menu = NSMenu::initWithTitle(
+        mtm.alloc(),
+        &NSString::from_str(t(lang, StrKey::MenuWindow)),
+    );
     add_bound_menu_item(
         &window_menu,
-        "Minimize",
+        t(lang, StrKey::MenuMinimize),
         sel!(minimizeWindow:),
         KeyActionId::MinimizeWindow,
         keybindings,
@@ -561,7 +604,7 @@ fn rebuild_native_menus(
     );
     add_menu_item(
         &window_menu,
-        "Zoom",
+        t(lang, StrKey::MenuZoom),
         sel!(performZoom:),
         "",
         NSEventModifierFlags::empty(),
@@ -575,6 +618,22 @@ fn rebuild_native_menus(
 
     app.setMainMenu(Some(&main_menu));
     app.setWindowsMenu(Some(&window_menu));
+}
+
+fn rebuild_menus_for_window(window_id: u64, mtm: MainThreadMarker) {
+    let rebuild_args = with_app_state(|state| {
+        let handler = state.menu_handler.clone()?;
+        let entry = state.windows.get(&window_id)?;
+        let allow_stop_server = !entry.runtime.is_remote();
+        let lang = entry.runtime.resolved_language();
+        let keybindings = entry.config.keybindings.clone();
+        Some((handler, keybindings, allow_stop_server, lang))
+    })
+    .flatten();
+    if let Some((handler, keybindings, allow_stop_server, lang)) = rebuild_args {
+        let app = NSApplication::sharedApplication(mtm);
+        rebuild_native_menus(&app, &handler, &keybindings, allow_stop_server, lang, mtm);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -748,22 +807,197 @@ fn apply_window_cursor(hand: bool) {
 // Window Creation, Wake & Rendering
 // ---------------------------------------------------------------------------
 
+fn focus_existing_window(mtm: MainThreadMarker) -> Option<u64> {
+    let existing = with_app_state(|state| {
+        if state.windows.is_empty() {
+            return None;
+        }
+        let id = state
+            .active_window_id
+            .filter(|wid| state.windows.contains_key(wid))
+            .or_else(|| state.windows.keys().next().copied())?;
+        let entry = state.windows.get_mut(&id)?;
+        entry.is_visible = true;
+        state.active_window_id = Some(id);
+        Some((id, entry.window.clone()))
+    })
+    .flatten();
+
+    if let Some((wid, win)) = existing {
+        if win.isMiniaturized() {
+            win.deminiaturize(None);
+        }
+        win.makeKeyAndOrderFront(None);
+        let app = NSApplication::sharedApplication(mtm);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+        sync_application_icon_for_active_window(mtm);
+        render_window(wid, true);
+        return Some(wid);
+    }
+    None
+}
+
+fn handle_single_instance_cmd(cmd: SingleInstanceCmd, mtm: MainThreadMarker) {
+    match cmd {
+        SingleInstanceCmd::Activate => {
+            let _ = focus_existing_window(mtm);
+        }
+        SingleInstanceCmd::ConnectRemote { url, password } => {
+            if let Some(wid) = focus_existing_window(mtm) {
+                apply_switch_to_remote(wid, url, password, mtm);
+            } else {
+                // Arrived during cold launch before `applicationDidFinishLaunching:` created the
+                // single window: switch initial launch target directly to remote mode.
+                let menu_rebuild = with_app_state(|state| {
+                    state.endpoint = Endpoint::Remote {
+                        url: url.clone(),
+                        password: password.clone(),
+                    };
+                    state.client_kind = ClientKind::RemoteDesktop;
+                    state.opts.endpoint = GuiEndpoint::Remote { url, password };
+                    let (cfg, _) = load_config_lenient(&state.opts.config_path);
+                    let lang = cfg.resolved_language();
+                    state
+                        .menu_handler
+                        .clone()
+                        .map(|h| (h, cfg.keybindings, lang))
+                })
+                .flatten();
+                if let Some((handler, keybindings, lang)) = menu_rebuild {
+                    let app = NSApplication::sharedApplication(mtm);
+                    rebuild_native_menus(&app, &handler, &keybindings, false, lang, mtm);
+                }
+            }
+        }
+    }
+}
+
+fn apply_switch_to_remote(
+    window_id: u64,
+    url: NormalizedRemoteUrl,
+    password: String,
+    mtm: MainThreadMarker,
+) {
+    let runtime = with_app_state(|state| {
+        state.endpoint = Endpoint::Remote {
+            url: url.clone(),
+            password: password.clone(),
+        };
+        state.client_kind = ClientKind::RemoteDesktop;
+        state.opts.endpoint = GuiEndpoint::Remote {
+            url: url.clone(),
+            password: password.clone(),
+        };
+        state
+            .windows
+            .get(&window_id)
+            .map(|e| Arc::clone(&e.runtime))
+    })
+    .flatten();
+
+    if let Some(rt) = runtime {
+        rt.switch_to_remote(url, password);
+        rebuild_menus_for_window(window_id, mtm);
+        sync_application_icon_for_active_window(mtm);
+        render_window(window_id, true);
+    }
+}
+
+fn apply_switch_to_local(window_id: u64) {
+    let info = with_app_state(|state| {
+        let entry = state.windows.get(&window_id)?;
+        Some((
+            Arc::clone(&entry.runtime),
+            state.opts.ensure_local_server.clone(),
+            state.opts.state_dir.clone(),
+        ))
+    })
+    .flatten();
+    let Some((runtime, starter, state_dir)) = info else {
+        return;
+    };
+
+    let rt_bg = Arc::clone(&runtime);
+    let spawn_res = std::thread::Builder::new()
+        .name("dorat-local-start".to_string())
+        .spawn(move || {
+            let result = match starter {
+                Some(start_fn) => start_fn(),
+                None => Ok(Endpoint::Local { state_dir }),
+            };
+            match result {
+                Ok(ep) => {
+                    rt_bg.switch_to_local(ep.clone());
+                    DispatchQueue::main().exec_async(move || {
+                        if let Some(mtm) = MainThreadMarker::new() {
+                            with_app_state(|state| {
+                                if let Endpoint::Local { state_dir: ref sd } = ep {
+                                    state.opts.endpoint = GuiEndpoint::Local {
+                                        state_dir: sd.clone(),
+                                    };
+                                }
+                                state.endpoint = ep;
+                                state.client_kind = ClientKind::LocalDesktop;
+                            });
+                            rebuild_menus_for_window(window_id, mtm);
+                            sync_application_icon_for_active_window(mtm);
+                            render_window(window_id, true);
+                        }
+                    });
+                }
+                Err(msg) => {
+                    let lang = rt_bg.resolved_language();
+                    let summary = tf(lang, StrKey::RemoteErrStartLocalFailed, &[("detail", &msg)]);
+                    rt_bg.set_remote_connect_error(summary, String::new(), false);
+                }
+            }
+        });
+
+    if let Err(e) = spawn_res {
+        let lang = runtime.resolved_language();
+        let detail = e.to_string();
+        let summary = tf(
+            lang,
+            StrKey::RemoteErrStartLocalFailed,
+            &[("detail", &detail)],
+        );
+        runtime.set_remote_connect_error(summary, String::new(), false);
+    }
+}
+
 fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
-    let (window_id, endpoint, client_kind, config_path, history_dir, cascade_pt, cascade_index) =
-        with_app_state(|state| {
-            let id = state.next_window_id;
-            state.next_window_id += 1;
-            (
-                id,
-                state.endpoint.clone(),
-                state.client_kind,
-                state.opts.config_path.clone(),
-                state.opts.history_dir.clone(),
-                state.cascade_point,
-                state.windows.len(),
-            )
-        })
-        .ok_or_else(|| GuiError::Platform("AppState not initialized".to_string()))?;
+    // Strict single-window foreground GUI: never open a 2nd window if one already exists;
+    // deminiaturize and focus the existing window instead (handles OpenNewWindow, Dock reopen,
+    // and single-instance Activate uniformly).
+    if let Some(existing_id) = focus_existing_window(mtm) {
+        return Ok(existing_id);
+    }
+
+    let (
+        window_id,
+        endpoint,
+        client_kind,
+        config_path,
+        state_dir,
+        history_dir,
+        cascade_pt,
+        cascade_index,
+    ) = with_app_state(|state| {
+        let id = state.next_window_id;
+        state.next_window_id += 1;
+        (
+            id,
+            state.endpoint.clone(),
+            state.client_kind,
+            state.opts.config_path.clone(),
+            state.opts.state_dir.clone(),
+            state.opts.history_dir.clone(),
+            state.cascade_point,
+            state.windows.len(),
+        )
+    })
+    .ok_or_else(|| GuiError::Platform("AppState not initialized".to_string()))?;
 
     let (local_config, _warnings) = load_config_lenient(&config_path);
 
@@ -772,10 +1006,11 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
     let wake_pending = Arc::new(AtomicBool::new(false));
     let waker = make_window_waker(window_id, Arc::clone(&wake_pending));
     let runtime = Arc::new(
-        ClientRuntime::spawn(
+        ClientRuntime::spawn_with_state_dir(
             endpoint,
             client_kind,
             config_path,
+            state_dir,
             local_config.clone(),
             waker,
         )
@@ -1305,6 +1540,10 @@ fn process_window_wake(window_id: u64) {
     let mut cursor_hand_update: Option<bool> = None;
     let mut ring_bell = false;
     let mut new_config: Option<Config> = None;
+    let mut switch_to_local = false;
+    let mut switch_to_remote: Option<(NormalizedRemoteUrl, String)> = None;
+    let mut park_remote = false;
+    let mut rebuild_menus = false;
 
     for action in actions {
         match action {
@@ -1328,6 +1567,12 @@ fn process_window_wake(window_id: u64) {
             ClientAction::ConfigChanged(cfg) => {
                 new_config = Some(cfg);
             }
+            ClientAction::SwitchToLocalMode => switch_to_local = true,
+            ClientAction::SwitchToRemoteMode { url, password } => {
+                switch_to_remote = Some((url, password));
+            }
+            ClientAction::ParkRemoteTransport => park_remote = true,
+            ClientAction::RebuildNativeMenus => rebuild_menus = true,
         }
     }
 
@@ -1390,6 +1635,21 @@ fn process_window_wake(window_id: u64) {
     }
     if let Some(preview_opt) = font_preview_update {
         apply_font_preview_local(window_id, preview_opt);
+    }
+    if park_remote
+        && let Some(rt) =
+            with_app_state(|s| s.windows.get(&window_id).map(|e| Arc::clone(&e.runtime))).flatten()
+    {
+        rt.park_remote();
+    }
+    if let Some((url, password)) = switch_to_remote {
+        apply_switch_to_remote(window_id, url, password, mtm);
+    }
+    if switch_to_local {
+        apply_switch_to_local(window_id);
+    }
+    if rebuild_menus {
+        rebuild_menus_for_window(window_id, mtm);
     }
     for _ in 0..open_windows {
         if let Err(e) = open_new_window(mtm) {
@@ -1537,9 +1797,9 @@ fn apply_config_change(
     mtm: MainThreadMarker,
 ) {
     let outcome = with_app_state(|state| {
-        let allow_stop_server = state.client_kind == ClientKind::LocalDesktop;
         let menu_handler = state.menu_handler.clone();
         let entry = state.windows.get_mut(&window_id)?;
+        let allow_stop_server = !entry.runtime.is_remote();
 
         let family_changed = entry.config.font_family != cfg.font_family;
         let size_changed = (entry.config.font_size - cfg.font_size).abs() > 0.01;
@@ -1552,6 +1812,7 @@ fn apply_config_change(
         }
         let font_changed = was_previewing || family_changed || size_changed;
         let keybindings_changed = entry.config.keybindings != cfg.keybindings;
+        let language_changed = entry.config.language != cfg.language;
 
         apply_window_opacity(&entry.window, cfg.opacity);
         entry.layer.setOpaque(cfg.opacity >= 0.999);
@@ -1598,8 +1859,9 @@ fn apply_config_change(
             None
         };
 
-        let menu_rebuild = if keybindings_changed {
-            menu_handler.map(|h| (h, cfg.keybindings.clone(), allow_stop_server))
+        let menu_rebuild = if keybindings_changed || language_changed {
+            let lang = cfg.resolved_language();
+            menu_handler.map(|h| (h, cfg.keybindings.clone(), allow_stop_server, lang))
         } else {
             None
         };
@@ -1612,9 +1874,9 @@ fn apply_config_change(
         return;
     };
 
-    if let Some((handler, keybindings, allow_stop_server)) = menu_rebuild {
+    if let Some((handler, keybindings, allow_stop_server, lang)) = menu_rebuild {
         let app = NSApplication::sharedApplication(mtm);
-        rebuild_native_menus(&app, &handler, &keybindings, allow_stop_server, mtm);
+        rebuild_native_menus(&app, &handler, &keybindings, allow_stop_server, lang, mtm);
     }
 
     if let Some((window, cell_w_pt, cell_h_pt, has_exit_banner)) = font_resize_info {
@@ -1971,6 +2233,7 @@ define_class!(
         fn will_terminate(&self, _notification: &NSNotification) {
             save_all_window_geometries();
             with_app_state(|state| {
+                state._single_instance.take();
                 for (_, entry) in state.windows.drain() {
                     entry.runtime.close();
                 }

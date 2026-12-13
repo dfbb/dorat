@@ -4,10 +4,11 @@
 //! keyboard/mouse forwarding to `ClientRuntime`, clipboard & config-file shell integration.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use dorat_client::{
@@ -17,8 +18,10 @@ use dorat_client::{
 };
 use dorat_core::config::{Config, load_config_lenient};
 use dorat_core::history_format::{WindowGeometry, load_window_geometry, save_window_geometry};
+use dorat_core::i18n::{StrKey, tf};
 use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods};
 use dorat_core::protocol::ClientKind;
+use dorat_core::security::NormalizedRemoteUrl;
 use dorat_core::theme::resolve_theme_spec;
 use dorat_vt::{KeyAction, KeyInput, Mods, MouseAction, MouseButton, MouseInput};
 use windows::Win32::Foundation::{
@@ -46,27 +49,32 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT, CreateIconFromResourceEx, CreateWindowExW,
-    DefWindowProcW, DestroyWindow, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx,
-    GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowRect, HICON, IDC_ARROW, IDC_HAND, IMAGE_ICON, IsZoomed, KillTimer, LR_DEFAULTCOLOR,
-    LoadCursorW, LoadImageW, MB_OK, MINMAXINFO, MONITORINFOF_PRIMARY, NCCALCSIZE_PARAMS,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE,
-    SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SM_CXICON,
-    SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXSMICON, SM_CYICON, SM_CYSIZEFRAME, SM_CYSMICON,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY,
-    WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
-    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    DefWindowProcW, DestroyIcon, DestroyWindow, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO,
+    FlashWindowEx, GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IMAGE_ICON,
+    IsIconic, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MB_OK, MINMAXINFO,
+    MONITORINFOF_PRIMARY, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED,
+    SIZE_MINIMIZED, SIZE_RESTORED, SM_CXICON, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXSMICON,
+    SM_CYICON, SM_CYSIZEFRAME, SM_CYSMICON, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SYSTEM_METRICS_INDEX, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
+    WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+    WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETICON, WM_SIZE,
+    WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, HRESULT, PCSTR, PCWSTR, s, w};
 
-use crate::icons_atlas::APP_ICON_ICO;
+use crate::icons_atlas::{
+    APP_ICON_ICO, APP_ICON_PNG_128, app_icon_png_for_workspace, resolve_workspace_app_icon_index,
+};
+use crate::single_instance::SingleInstanceCmd;
 use crate::win_chrome::{
     HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, WinRect, classify_nc_hit_test,
     compute_maximize_client_rect, vk_to_ghostty_key, win32_vk_to_key_code,
@@ -78,6 +86,7 @@ use crate::{GuiEndpoint, GuiError, GuiLaunchOpts};
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("DoratMainWindowClass");
 const WM_WAKE: u32 = WM_APP + 1;
+const WM_SINGLE_INSTANCE: u32 = WM_APP + 2;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const TIMER_WAKE_RETRY: usize = 1;
 const TIMER_SYNC_HOLD: usize = 2;
@@ -92,10 +101,49 @@ const WHEEL_DELTA_I32: i32 = 120;
 const DEFAULT_WIN_W_DIP: f32 = 1040.0;
 const DEFAULT_WIN_H_DIP: f32 = 680.0;
 
+static SINGLE_INSTANCE_QUEUE: OnceLock<Mutex<VecDeque<SingleInstanceCmd>>> = OnceLock::new();
+static PRIMARY_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
+
 thread_local! {
     static CLASS_REGISTERED: RefCell<bool> = const { RefCell::new(false) };
     static LAUNCH_OPTS: RefCell<Option<GuiLaunchOpts>> = const { RefCell::new(None) };
     static ACTIVE_WINDOWS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn single_instance_cmd_for_endpoint(ep: &GuiEndpoint) -> SingleInstanceCmd {
+    match ep {
+        GuiEndpoint::Local { .. } => SingleInstanceCmd::Activate,
+        GuiEndpoint::Remote { url, password } => SingleInstanceCmd::ConnectRemote {
+            url: url.clone(),
+            password: password.clone(),
+        },
+    }
+}
+
+pub(crate) fn enqueue_single_instance_cmd(cmd: SingleInstanceCmd) {
+    let queue = SINGLE_INSTANCE_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()));
+    queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(cmd);
+    let raw = PRIMARY_WINDOW_HWND.load(Ordering::SeqCst);
+    if raw != 0 {
+        let target = HWND(raw as *mut c_void);
+        unsafe {
+            let _ = PostMessageW(Some(target), WM_SINGLE_INSTANCE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn focus_window(hwnd: HWND) {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
 }
 
 pub fn set_launch_opts(opts: GuiLaunchOpts) {
@@ -212,6 +260,222 @@ fn load_icon_from_ico_bytes(ico: &[u8], target_w: i32, target_h: i32) -> Option<
     }
 }
 
+fn create_hicon_from_png(png: &[u8], target_w: i32, target_h: i32) -> Option<HICON> {
+    let icon = unsafe {
+        CreateIconFromResourceEx(png, true, 0x0003_0000, target_w, target_h, LR_DEFAULTCOLOR)
+            .ok()?
+    };
+    if icon.is_invalid() { None } else { Some(icon) }
+}
+
+fn icon_metric_for_dpi(metric: SYSTEM_METRICS_INDEX, dpi: u32, fallback: i32) -> i32 {
+    let eff_dpi = if dpi > 0 { dpi } else { 96 };
+    let dpi_val = unsafe { GetSystemMetricsForDpi(metric, eff_dpi) };
+    if dpi_val > 0 {
+        return dpi_val;
+    }
+    let sys_val = unsafe { GetSystemMetrics(metric) };
+    if sys_val > 0 { sys_val } else { fallback }
+}
+
+fn create_dpi_workspace_hicons(icon_idx: u8, dpi: u32) -> (Option<HICON>, Option<HICON>) {
+    let big_w = icon_metric_for_dpi(SM_CXICON, dpi, 32);
+    let big_h = icon_metric_for_dpi(SM_CYICON, dpi, 32);
+    let sm_w = icon_metric_for_dpi(SM_CXSMICON, dpi, 16);
+    let sm_h = icon_metric_for_dpi(SM_CYSMICON, dpi, 16);
+
+    if icon_idx == 0 {
+        let big = load_icon_from_ico_bytes(APP_ICON_ICO, big_w, big_h)
+            .or_else(|| create_hicon_from_png(APP_ICON_PNG_128, big_w, big_h));
+        let small = load_icon_from_ico_bytes(APP_ICON_ICO, sm_w, sm_h)
+            .or_else(|| create_hicon_from_png(APP_ICON_PNG_128, sm_w, sm_h));
+        (big, small)
+    } else {
+        let png = app_icon_png_for_workspace(Some(icon_idx));
+        let big = create_hicon_from_png(png.as_ref(), big_w, big_h);
+        let small = create_hicon_from_png(png.as_ref(), sm_w, sm_h);
+        (big, small)
+    }
+}
+
+/// Synchronizes the Win32 window & taskbar icons (`ICON_BIG` / `ICON_SMALL`) with the active
+/// workspace preset icon at the window's current DPI.
+///
+/// MUST be called strictly OUTSIDE any `RefCell<WindowState>` borrow so reentrant Win32
+/// `SendMessageW(WM_SETICON)` dispatch can never trip a borrow conflict, and previous `HICON`
+/// handles are destroyed only AFTER `WM_SETICON` replaces them.
+fn sync_window_taskbar_icon(hwnd: HWND) {
+    let desired = unsafe {
+        with_state_ref(hwnd, |state| {
+            let active_icon = state
+                .runtime
+                .as_ref()
+                .and_then(|rt| rt.active_workspace_icon_index());
+            let target_idx = resolve_workspace_app_icon_index(active_icon);
+            let dpi = if state.dpi > 0 { state.dpi } else { 96 };
+            if state.current_app_icon_idx == Some(target_idx) && state.current_dpi == dpi {
+                None
+            } else {
+                Some((target_idx, dpi))
+            }
+        })
+        .flatten()
+    };
+    let Some((target_idx, dpi)) = desired else {
+        return;
+    };
+
+    let (new_big, new_small) = create_dpi_workspace_hicons(target_idx, dpi);
+    if new_big.is_none() && new_small.is_none() {
+        return;
+    }
+
+    if let Some(hbig) = new_big {
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(hbig.0 as isize)),
+            );
+        }
+    }
+    if let Some(hsm) = new_small {
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(hsm.0 as isize)),
+            );
+        }
+    }
+
+    let replaced = unsafe {
+        with_state_mut(hwnd, |state| {
+            let prev_big = new_big.and_then(|h| state.icon_big.replace(h));
+            let prev_small = new_small.and_then(|h| state.icon_small.replace(h));
+            state.current_app_icon_idx = Some(target_idx);
+            state.current_dpi = dpi;
+            (prev_big, prev_small)
+        })
+    };
+
+    match replaced {
+        Some((prev_big, prev_small)) => {
+            if let Some(old) = prev_big {
+                unsafe {
+                    let _ = DestroyIcon(old);
+                }
+            }
+            if let Some(old) = prev_small {
+                unsafe {
+                    let _ = DestroyIcon(old);
+                }
+            }
+        }
+        None => {
+            // Window was destroyed while constructing icons; free newly created handles.
+            if let Some(h) = new_big {
+                unsafe {
+                    let _ = DestroyIcon(h);
+                }
+            }
+            if let Some(h) = new_small {
+                unsafe {
+                    let _ = DestroyIcon(h);
+                }
+            }
+        }
+    }
+}
+
+fn apply_switch_to_remote(hwnd: HWND, url: NormalizedRemoteUrl, password: String) {
+    let runtime = unsafe {
+        with_state_mut(hwnd, |state| {
+            state.opts.endpoint = GuiEndpoint::Remote {
+                url: url.clone(),
+                password: password.clone(),
+            };
+            state.runtime.clone()
+        })
+        .flatten()
+    };
+    if let Some(rt) = runtime {
+        rt.switch_to_remote(url, password);
+    }
+    sync_window_taskbar_icon(hwnd);
+}
+
+fn apply_switch_to_local(hwnd: HWND) {
+    let info = unsafe {
+        with_state_ref(hwnd, |state| {
+            Some((
+                state.runtime.clone()?,
+                state.opts.ensure_local_server.clone(),
+                state.opts.state_dir.clone(),
+            ))
+        })
+        .flatten()
+    };
+    let Some((runtime, starter, state_dir)) = info else {
+        return;
+    };
+
+    let rt_bg = Arc::clone(&runtime);
+    let spawn_res = std::thread::Builder::new()
+        .name("dorat-local-start".to_string())
+        .spawn(move || {
+            let result = match starter {
+                Some(start_fn) => start_fn(),
+                None => Ok(Endpoint::Local { state_dir }),
+            };
+            match result {
+                Ok(ep) => {
+                    rt_bg.switch_to_local(ep);
+                }
+                Err(msg) => {
+                    let lang = rt_bg.resolved_language();
+                    let summary = tf(lang, StrKey::RemoteErrStartLocalFailed, &[("detail", &msg)]);
+                    rt_bg.set_remote_connect_error(summary, String::new(), false);
+                }
+            }
+        });
+    if let Err(e) = spawn_res {
+        let lang = runtime.resolved_language();
+        let detail = e.to_string();
+        let summary = tf(
+            lang,
+            StrKey::RemoteErrStartLocalFailed,
+            &[("detail", &detail)],
+        );
+        runtime.set_remote_connect_error(summary, String::new(), false);
+    }
+}
+
+fn dispatch_single_instance_cmds(hwnd: HWND) {
+    let cmds: Vec<SingleInstanceCmd> = SINGLE_INSTANCE_QUEUE
+        .get()
+        .map(|q| {
+            q.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..)
+                .collect()
+        })
+        .unwrap_or_default();
+    for cmd in cmds {
+        match cmd {
+            SingleInstanceCmd::Activate => {
+                focus_window(hwnd);
+            }
+            SingleInstanceCmd::ConnectRemote { url, password } => {
+                focus_window(hwnd);
+                apply_switch_to_remote(hwnd, url, password);
+            }
+        }
+    }
+}
+
 pub fn register_window_class() -> Result<(), GuiError> {
     let already = CLASS_REGISTERED.with(|flag| *flag.borrow());
     if already {
@@ -251,6 +515,14 @@ struct CreateInit {
 }
 
 pub fn spawn_window(opts: GuiLaunchOpts) -> Result<HWND, GuiError> {
+    // Strict single-window foreground GUI: never create a 2nd window when one already exists.
+    let existing = ACTIVE_WINDOWS.with(|list| list.borrow().first().copied());
+    if let Some(raw) = existing {
+        let hwnd = HWND(raw as *mut c_void);
+        focus_window(hwnd);
+        return Ok(hwnd);
+    }
+
     let hinstance = current_hinstance()?;
     let (config, _warnings) = load_config_lenient(&opts.config_path);
     let geom_path = opts.history_dir.join("window.json");
@@ -322,6 +594,7 @@ pub fn spawn_window(opts: GuiLaunchOpts) -> Result<HWND, GuiError> {
     }
 
     ACTIVE_WINDOWS.with(|list| list.borrow_mut().push(hwnd.0 as isize));
+    PRIMARY_WINDOW_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
 
     let mut show_cmd = SW_SHOW;
     if let Some(saved) = saved_geom {
@@ -378,6 +651,9 @@ pub fn spawn_window(opts: GuiLaunchOpts) -> Result<HWND, GuiError> {
             let _ = state.capture_current_geometry();
         });
     }
+
+    sync_window_taskbar_icon(hwnd);
+    dispatch_single_instance_cmds(hwnd);
 
     Ok(hwnd)
 }
@@ -530,6 +806,9 @@ struct WakeDeferred {
     clipboard_texts: Vec<String>,
     open_paths: Vec<PathBuf>,
     external_urls: Vec<String>,
+    switch_to_local: bool,
+    switch_to_remote: Option<(NormalizedRemoteUrl, String)>,
+    park_remote: bool,
 }
 
 enum KeyDeferred {
@@ -563,9 +842,13 @@ struct WindowState {
     phys_w: u32,
     phys_h: u32,
     renderer: Option<D3d11Renderer>,
-    runtime: Option<ClientRuntime>,
+    runtime: Option<Arc<ClientRuntime>>,
     wake_pending: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    current_app_icon_idx: Option<u8>,
+    icon_big: Option<HICON>,
+    icon_small: Option<HICON>,
+    current_dpi: u32,
 
     submitted_gen: u64,
     submitted_key: Option<RenderKey>,
@@ -624,6 +907,10 @@ impl WindowState {
             runtime: None,
             wake_pending: Arc::new(AtomicBool::new(false)),
             alive: Arc::new(AtomicBool::new(true)),
+            current_app_icon_idx: None,
+            icon_big: None,
+            icon_small: None,
+            current_dpi: 96,
             submitted_gen: 0,
             submitted_key: None,
             needs_surface_repaint: true,
@@ -759,14 +1046,17 @@ impl WindowState {
             }
         });
 
-        let runtime = ClientRuntime::spawn(
-            endpoint,
-            client_kind,
-            self.opts.config_path.clone(),
-            self.config.clone(),
-            waker,
-        )
-        .map_err(|e| GuiError::Client(e.to_string()))?;
+        let runtime = Arc::new(
+            ClientRuntime::spawn_with_state_dir(
+                endpoint,
+                client_kind,
+                self.opts.config_path.clone(),
+                self.opts.state_dir.clone(),
+                self.config.clone(),
+                waker,
+            )
+            .map_err(|e| GuiError::Client(e.to_string()))?,
+        );
 
         let renderer = D3d11Renderer::new(
             hwnd,
@@ -1323,6 +1613,18 @@ impl WindowState {
                 ClientAction::QuitGuiOnly | ClientAction::QuitAllDone => {
                     deferred.quit_all = true;
                 }
+                ClientAction::SwitchToLocalMode => {
+                    deferred.switch_to_local = true;
+                }
+                ClientAction::SwitchToRemoteMode { url, password } => {
+                    deferred.switch_to_remote = Some((url, password));
+                }
+                ClientAction::ParkRemoteTransport => {
+                    deferred.park_remote = true;
+                }
+                ClientAction::RebuildNativeMenus => {
+                    // Windows has no native OS menu bar; no-op.
+                }
             }
         }
 
@@ -1717,15 +2019,15 @@ impl WindowState {
 
         let recording = self
             .runtime
-            .as_ref()
+            .as_deref()
             .is_some_and(ClientRuntime::is_recording_shortcut);
         let capturing_text = self
             .runtime
-            .as_ref()
+            .as_deref()
             .is_some_and(ClientRuntime::is_capturing_text_input);
         let modal_open = self
             .runtime
-            .as_ref()
+            .as_deref()
             .is_some_and(ClientRuntime::has_open_modal);
 
         // Preserve Windows native Alt+F4 single-window close via OS WM_CLOSE (except while recording).
@@ -1782,7 +2084,7 @@ impl WindowState {
             if is_copy {
                 let copied = self
                     .runtime
-                    .as_ref()
+                    .as_deref()
                     .and_then(ClientRuntime::handle_copy_request);
                 self.suppress_next_char = !is_non_char_terminal_vk(vk);
                 return (
@@ -2310,8 +2612,21 @@ fn dispatch_wake(hwnd: HWND) {
     if deferred.flash_if_unfocused {
         flash_window_if_unfocused(hwnd);
     }
+    if deferred.park_remote {
+        let rt = unsafe { with_state_ref(hwnd, |state| state.runtime.clone()).flatten() };
+        if let Some(rt) = rt {
+            rt.park_remote();
+        }
+    }
+    if let Some((url, password)) = deferred.switch_to_remote {
+        apply_switch_to_remote(hwnd, url, password);
+    }
+    if deferred.switch_to_local {
+        apply_switch_to_local(hwnd);
+    }
     if deferred.open_new_window {
-        spawn_sibling_window();
+        // Strict single-window foreground GUI: raise/focus existing window instead of spawning a 2nd.
+        focus_window(hwnd);
     }
     if deferred.minimize_self {
         unsafe {
@@ -2331,6 +2646,7 @@ fn dispatch_wake(hwnd: HWND) {
     if deferred.enforce_min_size {
         enforce_min_window_size_if_needed(hwnd);
     }
+    sync_window_taskbar_icon(hwnd);
 }
 
 fn dispatch_timer(hwnd: HWND, timer_id: usize) {
@@ -2602,6 +2918,7 @@ unsafe extern "system" fn wnd_proc(
             if banner_appeared {
                 enforce_min_window_size_if_needed(hwnd);
             }
+            sync_window_taskbar_icon(hwnd);
             LRESULT(0)
         }
         WM_ENTERSIZEMOVE => {
@@ -2659,6 +2976,10 @@ unsafe extern "system" fn wnd_proc(
             dispatch_wake(hwnd);
             LRESULT(0)
         }
+        WM_SINGLE_INSTANCE => {
+            dispatch_single_instance_cmds(hwnd);
+            LRESULT(0)
+        }
         WM_TIMER => {
             dispatch_timer(hwnd, wparam.0);
             LRESULT(0)
@@ -2689,6 +3010,7 @@ unsafe extern "system" fn wnd_proc(
             if banner_appeared {
                 enforce_min_window_size_if_needed(hwnd);
             }
+            sync_window_taskbar_icon(hwnd);
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
@@ -2804,6 +3126,7 @@ unsafe extern "system" fn wnd_proc(
                 .unwrap_or(MouseDeferred::None)
             };
             apply_mouse_deferred(hwnd, def);
+            sync_window_taskbar_icon(hwnd);
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
@@ -2909,8 +3232,15 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => {
             kill_window_timers(hwnd);
+            let _ = PRIMARY_WINDOW_HWND.compare_exchange(
+                hwnd.0 as isize,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
 
-            let mut runtime_to_close: Option<ClientRuntime> = None;
+            let mut runtime_to_close: Option<Arc<ClientRuntime>> = None;
+            let mut icons_to_destroy: (Option<HICON>, Option<HICON>) = (None, None);
             let can_drop = {
                 let cell = unsafe { &*state_ptr };
                 match cell.try_borrow_mut() {
@@ -2924,6 +3254,7 @@ unsafe extern "system" fn wnd_proc(
                         state.sync_hold_timer_armed = false;
                         state.status_anim_timer_ms = None;
                         runtime_to_close = state.runtime.take();
+                        icons_to_destroy = (state.icon_big.take(), state.icon_small.take());
                         true
                     }
                     Err(_) => {
@@ -2937,6 +3268,29 @@ unsafe extern "system" fn wnd_proc(
 
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+
+            // Unbind BOTH ICON_BIG and ICON_SMALL via WM_SETICON(..., None) OUTSIDE any
+            // RefCell<WindowState> borrow BEFORE destroying the owned HICON handles.
+            if icons_to_destroy.0.is_some() {
+                unsafe {
+                    let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), None);
+                }
+            }
+            if icons_to_destroy.1.is_some() {
+                unsafe {
+                    let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), None);
+                }
+            }
+            if let Some(hbig) = icons_to_destroy.0 {
+                unsafe {
+                    let _ = DestroyIcon(hbig);
+                }
+            }
+            if let Some(hsm) = icons_to_destroy.1 {
+                unsafe {
+                    let _ = DestroyIcon(hsm);
+                }
             }
 
             // Drop `Box<RefCell<WindowState>>` ONLY when no borrow is active, releasing
@@ -2962,15 +3316,6 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-}
-
-fn spawn_sibling_window() {
-    let opts = LAUNCH_OPTS.with(|slot| slot.borrow().clone());
-    if let Some(opts) = opts
-        && let Err(e) = spawn_window(opts)
-    {
-        tracing::warn!(error = %e, "failed to open sibling dorat window");
     }
 }
 

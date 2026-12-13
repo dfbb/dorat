@@ -18,8 +18,9 @@ use dorat_core::workspace::{TabAgentStatus, TabExitState, TabMeta, Workspace};
 use dorat_gui::icons_atlas::{
     APP_ICON_ICO, ICON_ATLAS_BYTE_LEN, ICON_ATLAS_DIM, ICON_TILE_PX, STATUS_ICON_ATLAS_BYTE_LEN,
     STATUS_ICON_ATLAS_DIM, STATUS_ICON_TILE_PX, UI_ICON_ATLAS_BYTE_LEN, UI_ICON_ATLAS_DIM,
-    UI_ICON_TILE_PX, status_icon_atlas_bgra, status_icon_uv_px, ui_icon_atlas_bgra, ui_icon_uv_px,
-    workspace_icon_atlas_bgra, workspace_icon_uv_px,
+    UI_ICON_TILE_PX, app_icon_png_for_workspace, resolve_workspace_app_icon_index,
+    status_icon_atlas_bgra, status_icon_uv_px, ui_icon_atlas_bgra, ui_icon_uv_px,
+    workspace_icon_atlas_bgra, workspace_icon_png_128, workspace_icon_uv_px,
 };
 use dorat_gui::win_chrome::{
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON,
@@ -908,6 +909,14 @@ fn test_windows_shell_has_zero_native_dialogs_and_wires_v2_hooks() {
         "disarm_status_anim_timer",
         "make_render_key_at",
         "prepare_scene_at",
+        "WM_SETICON",
+        "DestroyIcon",
+        "resolve_workspace_app_icon_index",
+        "spawn_with_state_dir",
+        "SwitchToLocalMode",
+        "SwitchToRemoteMode",
+        "ParkRemoteTransport",
+        "WM_SINGLE_INSTANCE",
     ] {
         assert!(
             window_src.contains(required),
@@ -1006,4 +1015,32 @@ fn test_win32_vk_to_key_code_mapping_and_numpad_equivalents() {
         Some(KeyActionId::QuitStopServer)
     );
     assert_eq!(win_defaults.get(KeyActionId::MinimizeWindow), None);
+}
+
+#[test]
+fn test_windows_taskbar_icon_index_resolution_and_png_generation() {
+    assert_eq!(resolve_workspace_app_icon_index(None), 0);
+    assert_eq!(resolve_workspace_app_icon_index(Some(0)), 0);
+    assert_eq!(resolve_workspace_app_icon_index(Some(7)), 7);
+    assert_eq!(resolve_workspace_app_icon_index(Some(63)), 63);
+    assert_eq!(resolve_workspace_app_icon_index(Some(64)), 0);
+    assert_eq!(resolve_workspace_app_icon_index(Some(99)), 0);
+
+    const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    for idx in 0..WORKSPACE_ICON_COUNT as u8 {
+        let app_png = app_icon_png_for_workspace(Some(idx));
+        assert!(
+            app_png.len() > 64 && app_png.starts_with(&PNG_SIG),
+            "app_icon_png_for_workspace({idx}) must be a valid PNG"
+        );
+        let tile_png = workspace_icon_png_128(idx);
+        assert!(
+            tile_png.len() > 64 && tile_png.starts_with(&PNG_SIG),
+            "workspace_icon_png_128({idx}) must be a valid PNG"
+        );
+        // Verify IHDR declares 128x128 dimensions for Windows CreateIconFromResourceEx.
+        let w = u32::from_be_bytes([tile_png[16], tile_png[17], tile_png[18], tile_png[19]]);
+        let h = u32::from_be_bytes([tile_png[20], tile_png[21], tile_png[22], tile_png[23]]);
+        assert_eq!((w, h), (128, 128), "icon {idx} PNG must be 128x128");
+    }
 }

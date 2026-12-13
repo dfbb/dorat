@@ -1,8 +1,9 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dorat_core::config::{
@@ -13,7 +14,10 @@ use dorat_core::protocol::{ClientControl, RemoteTunnelState, ServerControl};
 use dorat_core::security::{
     SecurityError, generate_remote_password, parse_remote_host_with_token, strip_url_fragment,
 };
-use dorat_gui::{GuiEndpoint, GuiLaunchOpts};
+use dorat_gui::{
+    Endpoint, GuiEndpoint, GuiLaunchOpts, LocalServerStarter, SingleInstanceCmd,
+    try_notify_existing_gui,
+};
 use dorat_server::{
     ServerOpts, ensure_local_server_running_with_history_dir, is_local_server_running, run_server,
     send_server_admin_cmd,
@@ -420,34 +424,40 @@ fn main() -> ExitCode {
         CliCommand::LocalGui => {
             init_tracing();
             let state_dir = dorat_core::state_dir();
+
+            // Strict single-instance foreground GUI: activate the running foreground GUI
+            // (even if currently in remote mode) before starting any local server or window.
+            match try_notify_existing_gui(&state_dir, &SingleInstanceCmd::Activate) {
+                Ok(true) => return ExitCode::SUCCESS,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "single-instance activation check failed");
+                }
+            }
+
             let hist_dir = history_dir(None);
             let config_path = default_config_path();
             ensure_initial_config_materialized(&config_path);
             let exe = match std::env::current_exe() {
                 Ok(p) => p,
                 Err(e) => {
+                    dorat_gui::attach_parent_console_if_cli();
                     eprintln!("failed to locate dorat executable: {e}");
                     return ExitCode::FAILURE;
                 }
             };
 
-            // Single-process multi-window: if a local GUI is already connected, ask it to open a new window and exit.
-            if is_local_server_running(&state_dir) {
-                if let Ok(rt) = tokio::runtime::Runtime::new()
-                    && let Ok(ServerControl::OpenNewWindow) = rt.block_on(send_server_admin_cmd(
-                        &state_dir,
-                        ClientControl::RequestNewLocalWindow,
-                    ))
-                {
-                    return ExitCode::SUCCESS;
-                }
-            } else if let Err(e) =
-                ensure_local_server_running_with_history_dir(&state_dir, &hist_dir, &exe)
+            if !is_local_server_running(&state_dir)
+                && let Err(e) =
+                    ensure_local_server_running_with_history_dir(&state_dir, &hist_dir, &exe)
             {
+                dorat_gui::attach_parent_console_if_cli();
                 eprintln!("failed to start local dorat server: {e}");
                 return ExitCode::FAILURE;
             }
 
+            let ensure_local_server =
+                make_local_server_starter(state_dir.clone(), hist_dir.clone(), exe);
             let opts = GuiLaunchOpts {
                 endpoint: GuiEndpoint::Local {
                     state_dir: state_dir.clone(),
@@ -455,10 +465,12 @@ fn main() -> ExitCode {
                 config_path,
                 state_dir,
                 history_dir: hist_dir,
+                ensure_local_server: Some(ensure_local_server),
             };
             match dorat_gui::run_gui(opts) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
+                    dorat_gui::attach_parent_console_if_cli();
                     eprintln!("dorat GUI error: {e}");
                     ExitCode::FAILURE
                 }
@@ -473,6 +485,7 @@ fn main() -> ExitCode {
                 match parse_remote_host_with_token(&host, allow_insecure_http) {
                     Ok(parsed) => parsed,
                     Err(SecurityError::InsecureNonLoopbackHttp { host: bad_host }) => {
+                        dorat_gui::attach_parent_console_if_cli();
                         eprintln!(
                             "SECURITY ERROR: refusing to send remote password over plaintext HTTP/WS \
                              to non-loopback host `{bad_host}`.\n\
@@ -481,6 +494,7 @@ fn main() -> ExitCode {
                         return ExitCode::from(2);
                     }
                     Err(e) => {
+                        dorat_gui::attach_parent_console_if_cli();
                         eprintln!(
                             "invalid --remote-host `{}`: {e}",
                             strip_url_fragment(&host)
@@ -507,6 +521,7 @@ fn main() -> ExitCode {
             ) {
                 Some(pw) => pw,
                 None => {
+                    dorat_gui::attach_parent_console_if_cli();
                     if normalized.is_loopback {
                         eprintln!(
                             "error: no remote password configured. Pass `https://<host>/#token=<secret>`, \
@@ -525,24 +540,60 @@ fn main() -> ExitCode {
                 }
             };
 
+            let state_dir = dorat_core::state_dir();
+            let hist_dir = history_dir(None);
+
+            // Strict single-instance foreground GUI: hand off validated remote target to the
+            // already-running foreground GUI instance if present and exit 0.
+            let handoff_cmd = SingleInstanceCmd::ConnectRemote {
+                url: normalized.clone(),
+                password: password.clone(),
+            };
+            match try_notify_existing_gui(&state_dir, &handoff_cmd) {
+                Ok(true) => return ExitCode::SUCCESS,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "single-instance remote handoff check failed");
+                }
+            }
+
+            let ensure_local_server = std::env::current_exe()
+                .ok()
+                .map(|exe| make_local_server_starter(state_dir.clone(), hist_dir.clone(), exe));
             let opts = GuiLaunchOpts {
                 endpoint: GuiEndpoint::Remote {
                     url: normalized,
                     password,
                 },
                 config_path,
-                state_dir: dorat_core::state_dir(),
-                history_dir: history_dir(None),
+                state_dir,
+                history_dir: hist_dir,
+                ensure_local_server,
             };
             match dorat_gui::run_gui(opts) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
+                    dorat_gui::attach_parent_console_if_cli();
                     eprintln!("dorat remote GUI error: {e}");
                     ExitCode::FAILURE
                 }
             }
         }
     }
+}
+
+fn make_local_server_starter(
+    state_dir: PathBuf,
+    history_dir: PathBuf,
+    exe: PathBuf,
+) -> LocalServerStarter {
+    Arc::new(move || {
+        ensure_local_server_running_with_history_dir(&state_dir, &history_dir, &exe)
+            .map_err(|e| e.to_string())?;
+        Ok(Endpoint::Local {
+            state_dir: state_dir.clone(),
+        })
+    })
 }
 
 fn wait_until_stopped(state_dir: &Path, timeout: Duration) -> bool {

@@ -1662,3 +1662,211 @@ async fn test_cold_server_start_not_blocked_by_occupied_remote_port() {
         "cold server start must not block for 5s on an unrelated occupied remote port; took {elapsed:?}"
     );
 }
+
+#[tokio::test]
+async fn test_e2e_remote_auto_attach_compressed_and_shutdown_broadcast() {
+    use dorat_core::protocol::{
+        TAG_COMPRESSED_DEFLATE, TabGridSize, decode_wire_packet, encode_wire_packet,
+    };
+    use dorat_core::security::REMOTE_PASSWORD_HEADER;
+    use dorat_server::send_server_admin_cmd;
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::http::header::HeaderName;
+
+    let mut env = IsolatedEnv::new("remote-auto-shut");
+    let port = free_loopback_port();
+    let pw = "e2e-auto-attach-compress-pass-99";
+
+    #[cfg(unix)]
+    let shell_line = "shell = \"/bin/sh\"\n";
+    #[cfg(not(unix))]
+    let shell_line = "";
+
+    env.write_config(&format!(
+        "{shell_line}[remote]\n\
+         enabled = true\n\
+         password = \"{pw}\"\n\
+         bind_addr = \"127.0.0.1\"\n\
+         port = {port}\n\
+         trusted_proxy = \"none\"\n"
+    ));
+    env.spawn_server();
+
+    let addr = format!("127.0.0.1:{port}");
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < wait_deadline {
+        if TcpStream::connect(&addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let mut ws_req = format!("ws://{addr}/ws").into_client_request().unwrap();
+    ws_req.headers_mut().insert(
+        HeaderName::from_bytes(REMOTE_PASSWORD_HEADER.as_bytes()).unwrap(),
+        HeaderValue::from_str(pw).unwrap(),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("connect remote WS");
+
+    // 1. Send Hello with supports_compression = true + initial_attach_size for zero-RTT auto-attach.
+    let hello = WireFrame::client_control(&ClientControl::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        vt_build_id: Some(dorat_vt::vt_build_id().to_string()),
+        client_kind: ClientKind::RemoteDesktop,
+        supports_snapshot: true,
+        dark: Some(true),
+        supports_compression: true,
+        initial_attach_size: Some(TabGridSize {
+            cols: 80,
+            rows: 25,
+            cell_w_px: 8,
+            cell_h_px: 16,
+        }),
+    })
+    .expect("encode Hello");
+    ws.send(Message::Binary(
+        encode_wire_packet(&[hello], true).expect("encode Hello packet"),
+    ))
+    .await
+    .expect("send Hello");
+
+    // Expect Welcome { auto_attached_tab_id: Some(tab_id) } + SnapshotChunk(Ready) WITHOUT AttachTab!
+    let mut auto_tab_id: Option<String> = None;
+    let mut saw_ready_snapshot = false;
+    let init_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while !(auto_tab_id.is_some() && saw_ready_snapshot)
+        && tokio::time::Instant::now() < init_deadline
+    {
+        let item = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("auto-attach WS timeout")
+            .expect("WS stream active")
+            .expect("WS message ok");
+        if let Message::Binary(bytes) = item {
+            for frame in decode_wire_packet(&bytes).expect("decode init wire packet") {
+                match frame {
+                    WireFrame::SnapshotChunk {
+                        tab_id,
+                        phase: SnapshotPhase::Ready,
+                        ..
+                    } if auto_tab_id.as_deref() == Some(tab_id.as_str()) => {
+                        saw_ready_snapshot = true;
+                    }
+                    other => {
+                        if let Ok(Some(ServerControl::Welcome {
+                            auto_attached_tab_id,
+                            ..
+                        })) = other.parse_server_control()
+                        {
+                            auto_tab_id = auto_attached_tab_id;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let tab_id = auto_tab_id.expect("Welcome must include auto_attached_tab_id");
+    assert!(
+        saw_ready_snapshot,
+        "Hello with initial_attach_size must auto-deliver SnapshotChunk(Ready) without AttachTab"
+    );
+
+    // 2. Drive a compressible PtyOutput burst (> 2 KiB in a single printf write so even fast
+    //    loopback PTY reads exceed WIRE_COMPRESS_THRESHOLD_BYTES = 256 and emit 0x80 Deflate).
+    //    Split the sentinel across two args so PTY command echo never matches before printf runs!
+    #[cfg(unix)]
+    let burst_cmd = Bytes::from_static(
+        b"printf 'DORAT_COMP_BURST_%02048d\\n%s%s\\n' 0 DORAT_COMP_ DONE_99\n",
+    );
+    #[cfg(not(unix))]
+    let burst_cmd = Bytes::from_static(
+        b"powershell -NoProfile -Command \"Write-Output ('DORAT_COMP_BURST_' + ('A' * 2048)); Write-Output ('DORAT_COMP_' + 'DONE_99')\"\r\n",
+    );
+    let pty_in = WireFrame::PtyInput {
+        tab_id: tab_id.clone(),
+        data: burst_cmd,
+    };
+    ws.send(Message::Binary(
+        encode_wire_packet(&[pty_in], true).expect("encode PtyInput packet"),
+    ))
+    .await
+    .expect("send PtyInput burst");
+
+    let mut saw_compressed = false;
+    let mut collected = String::new();
+    let burst_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < burst_deadline {
+        let item = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("burst WS timeout")
+            .expect("WS stream active during burst")
+            .expect("WS burst message ok");
+        if let Message::Binary(bytes) = item {
+            if bytes.first() == Some(&TAG_COMPRESSED_DEFLATE) {
+                saw_compressed = true;
+            }
+            for frame in decode_wire_packet(&bytes).expect("decode burst wire packet") {
+                if let WireFrame::PtyOutput {
+                    tab_id: out_tab,
+                    data,
+                    ..
+                } = frame
+                    && out_tab == tab_id
+                {
+                    collected.push_str(&String::from_utf8_lossy(&data));
+                }
+            }
+            if collected.contains("DORAT_COMP_DONE_99") {
+                break;
+            }
+        }
+    }
+    assert!(
+        collected.contains("DORAT_COMP_DONE_99"),
+        "expected burst end marker in decoded PtyOutput"
+    );
+    assert!(
+        saw_compressed,
+        "expected at least one Deflate-compressed (0x80) WS packet during compressible PtyOutput burst"
+    );
+
+    // 3. Trigger graceful ShutdownServer over local IPC and verify remote WS receives
+    //    `ServerControl::ServerShuttingDown { reason: "host_stopped" }` before WS close!
+    let _ = send_server_admin_cmd(&env.state_dir, ClientControl::ShutdownServer).await;
+
+    let mut shutdown_reason: Option<String> = None;
+    let mut saw_close = false;
+    let shut_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < shut_deadline {
+        match tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
+            Ok(Some(Ok(Message::Binary(bytes)))) => {
+                for frame in decode_wire_packet(&bytes).expect("decode shutdown wire packet") {
+                    if let Ok(Some(ServerControl::ServerShuttingDown { reason })) =
+                        frame.parse_server_control()
+                    {
+                        shutdown_reason = Some(reason);
+                    }
+                }
+            }
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => {
+                saw_close = true;
+                break;
+            }
+            Ok(Some(Ok(_))) => continue,
+            Err(_) => break,
+        }
+    }
+
+    assert_eq!(
+        shutdown_reason.as_deref(),
+        Some("host_stopped"),
+        "remote WS client must receive ServerShuttingDown {{ reason: \"host_stopped\" }} before close"
+    );
+    assert!(
+        saw_close,
+        "remote WS stream must close cleanly after ServerShuttingDown broadcast"
+    );
+}
