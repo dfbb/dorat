@@ -11,12 +11,21 @@ use crate::i18n::{Language, LanguagePreference};
 use crate::keybindings::{KeyActionId, KeyBinding, KeybindingsConfig};
 
 pub const DEFAULT_THEME: &str = "light:Catppuccin Latte,dark:Catppuccin Mocha";
+/// Bundled JetBrains Mono Regular display name (pinned first in Font Browser and default font).
+pub const BUNDLED_FONT_REGULAR: &str = "JetBrains Mono Regular";
+/// Bundled JetBrains Mono Bold display name (pinned second in Font Browser).
+pub const BUNDLED_FONT_BOLD: &str = "JetBrains Mono Bold";
+/// Ordered list of bundled fonts pinned at the top of the Font Browser above system fonts.
+pub const BUNDLED_FONT_NAMES: &[&str] = &[BUNDLED_FONT_REGULAR, BUNDLED_FONT_BOLD];
 pub const DEFAULT_FONT_SIZE: f32 = 13.0;
 pub const MIN_FONT_SIZE: f32 = 6.0;
 pub const MAX_FONT_SIZE: f32 = 96.0;
 pub const DEFAULT_OPACITY: f32 = 1.0;
 pub const MIN_OPACITY: f32 = 0.1;
 pub const MAX_OPACITY: f32 = 1.0;
+pub const DEFAULT_MINIMUM_CONTRAST: f32 = 1.0;
+pub const MIN_MINIMUM_CONTRAST: f32 = 1.0;
+pub const MAX_MINIMUM_CONTRAST: f32 = 21.0;
 pub const DEFAULT_SCROLLBACK_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_SCROLLBACK_MAX_BYTES: usize = 1024 * 1024 * 1024;
 pub const DEFAULT_REMOTE_BIND_ADDR: &str = "127.0.0.1";
@@ -106,6 +115,10 @@ pub fn is_valid_search_url_template(template: &str) -> bool {
     !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+fn default_minimum_contrast() -> f32 {
+    DEFAULT_MINIMUM_CONTRAST
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -115,6 +128,8 @@ pub struct Config {
     pub font_family: String,
     pub font_size: f32,
     pub opacity: f32,
+    #[serde(default = "default_minimum_contrast")]
+    pub minimum_contrast: f32,
     pub scrollback_max_bytes: usize,
     pub shell: Option<String>,
     pub history: HistoryConfig,
@@ -138,6 +153,7 @@ impl Default for Config {
             font_family: default_font_family().to_string(),
             font_size: DEFAULT_FONT_SIZE,
             opacity: DEFAULT_OPACITY,
+            minimum_contrast: DEFAULT_MINIMUM_CONTRAST,
             scrollback_max_bytes: DEFAULT_SCROLLBACK_MAX_BYTES,
             shell: None,
             history: HistoryConfig::default(),
@@ -149,11 +165,58 @@ impl Default for Config {
 }
 
 pub fn default_font_family() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "Cascadia Mono"
-    } else {
-        "Menlo"
+    BUNDLED_FONT_REGULAR
+}
+
+/// Returns `true` when `name` matches one of the bundled fonts pinned at the top of Font Browser.
+pub fn is_bundled_font_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    BUNDLED_FONT_NAMES
+        .iter()
+        .any(|&bundled| bundled.eq_ignore_ascii_case(trimmed))
+}
+
+/// Orders fonts with the bundled fonts pinned first (`JetBrains Mono Regular`,
+/// `JetBrains Mono Bold`) followed by sorted, deduplicated system fonts.
+pub fn order_available_fonts(
+    system_fonts: impl IntoIterator<Item = String>,
+    current_font: &str,
+) -> Vec<String> {
+    let mut system: Vec<String> = system_fonts
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !is_bundled_font_name(s))
+        .collect();
+
+    let cur = current_font.trim();
+    if !cur.is_empty()
+        && !is_bundled_font_name(cur)
+        && !system.iter().any(|s| s.eq_ignore_ascii_case(cur))
+    {
+        system.push(cur.to_string());
     }
+
+    system.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    let mut deduped_system: Vec<String> = Vec::with_capacity(system.len());
+    for font in system {
+        if !deduped_system
+            .last()
+            .is_some_and(|prev| prev.eq_ignore_ascii_case(&font))
+        {
+            deduped_system.push(font);
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(BUNDLED_FONT_NAMES.len() + deduped_system.len());
+    for &bundled in BUNDLED_FONT_NAMES {
+        ordered.push(bundled.to_string());
+    }
+    ordered.extend(deduped_system);
+    ordered
 }
 
 /// Computes the effective VT scrollback byte budget across server & client replicas so
@@ -223,6 +286,7 @@ pub enum ConfigPatch {
     FontFamily(String),
     FontSize(f32),
     Opacity(f32),
+    MinimumContrast(f32),
     ScrollbackMaxBytes(usize),
     Shell(Option<String>),
     HistoryEnabled(bool),
@@ -246,6 +310,7 @@ impl fmt::Debug for ConfigPatch {
             Self::FontFamily(v) => f.debug_tuple("FontFamily").field(v).finish(),
             Self::FontSize(v) => f.debug_tuple("FontSize").field(v).finish(),
             Self::Opacity(v) => f.debug_tuple("Opacity").field(v).finish(),
+            Self::MinimumContrast(v) => f.debug_tuple("MinimumContrast").field(v).finish(),
             Self::ScrollbackMaxBytes(v) => f.debug_tuple("ScrollbackMaxBytes").field(v).finish(),
             Self::Shell(v) => f.debug_tuple("Shell").field(v).finish(),
             Self::HistoryEnabled(v) => f.debug_tuple("HistoryEnabled").field(v).finish(),
@@ -376,6 +441,21 @@ pub fn parse_config_lenient(text: &str) -> (Config, Vec<ConfigWarning>) {
                     format!("must be between {MIN_OPACITY} and {MAX_OPACITY}"),
                 ),
                 None => push_warn(&mut warnings, "opacity", "expected a number"),
+            },
+            "minimum_contrast" => match as_f64(val) {
+                Some(v)
+                    if v.is_finite()
+                        && (f64::from(MIN_MINIMUM_CONTRAST)..=f64::from(MAX_MINIMUM_CONTRAST))
+                            .contains(&v) =>
+                {
+                    cfg.minimum_contrast = v as f32;
+                }
+                Some(_) => push_warn(
+                    &mut warnings,
+                    "minimum_contrast",
+                    format!("must be between {MIN_MINIMUM_CONTRAST} and {MAX_MINIMUM_CONTRAST}"),
+                ),
+                None => push_warn(&mut warnings, "minimum_contrast", "expected a number"),
             },
             "scrollback_max_bytes" => match val.as_integer() {
                 Some(n) if n >= 0 && (n as u64) <= MAX_SCROLLBACK_MAX_BYTES as u64 => {
@@ -786,6 +866,11 @@ fn materialize_missing_defaults(doc: &mut DocumentMut, defaults: &Config) {
     );
     insert_root_if_missing(
         root,
+        "minimum_contrast",
+        EditValue::from(clean_f32_to_f64(defaults.minimum_contrast)),
+    );
+    insert_root_if_missing(
+        root,
         "scrollback_max_bytes",
         EditValue::from(defaults.scrollback_max_bytes.min(MAX_SCROLLBACK_MAX_BYTES) as i64),
     );
@@ -977,6 +1062,19 @@ fn apply_patch(doc: &mut DocumentMut, patch: ConfigPatch) {
             };
             let num = clean_f32_to_f64(clamped);
             set_table_value_preserving_decor(doc.as_table_mut(), "opacity", EditValue::from(num));
+        }
+        ConfigPatch::MinimumContrast(val) => {
+            let clamped = if val.is_finite() {
+                val.clamp(MIN_MINIMUM_CONTRAST, MAX_MINIMUM_CONTRAST)
+            } else {
+                DEFAULT_MINIMUM_CONTRAST
+            };
+            let num = clean_f32_to_f64(clamped);
+            set_table_value_preserving_decor(
+                doc.as_table_mut(),
+                "minimum_contrast",
+                EditValue::from(num),
+            );
         }
         ConfigPatch::ScrollbackMaxBytes(val) => {
             let clamped = val.min(MAX_SCROLLBACK_MAX_BYTES) as i64;

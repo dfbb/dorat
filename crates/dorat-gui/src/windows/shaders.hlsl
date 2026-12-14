@@ -149,3 +149,11 @@ float4 ps_glyph_color(GlyphVSOut i) : SV_Target0 {
     float4 sample_premul = atlas_tex.Sample(atlas_sampler, i.uv);
     return sample_premul * saturate(i.fg_color.a);
 }
+
+// Monochrome anti-aliased procedural mask pixel shader (Powerline, rounded corners, diagonals).
+// Samples `.r` coverage from the text atlas and outputs premultiplied RGBA for ONE / INV_SRC_ALPHA.
+float4 ps_glyph_alpha(GlyphVSOut i) : SV_Target0 {
+    float cov = atlas_tex.Sample(atlas_sampler, i.uv).r;
+    float a = saturate(cov * i.fg_color.a);
+    return float4(i.fg_color.rgb * a, a);
+}

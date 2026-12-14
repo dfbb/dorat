@@ -84,6 +84,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsFontSummary => "フォント: {family} ({size}pt)",
         StrKey::SettingsBrowseFonts => "フォントを参照...",
         StrKey::SettingsFontSizeReset => "サイズ: {size}pt（リセット）",
+        StrKey::SettingsMinimumContrastLabel => "最小コントラスト: {value}",
 
         // Settings -> Terminal
         StrKey::SettingsShellBufferCardTitle => "シェルとバッファ",
@@ -175,8 +176,11 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::ModalThemesFilterDark => "ダーク",
         StrKey::ModalThemesFilterLight => "ライト",
         StrKey::ModalThemesTargetSingle => "単一",
+        StrKey::ModalThemesMore => "さらに表示 (+{count})",
         StrKey::ModalFontsTitle => "フォント",
         StrKey::ModalFontsSearchPlaceholder => "等幅フォントを検索...",
+        StrKey::ModalFontsSectionBuiltIn => "内蔵",
+        StrKey::ModalFontsSectionSystem => "システム",
         StrKey::ModalRenameWorkspaceTitle => "ワークスペース名を変更",
         StrKey::ModalRenameWorkspacePrompt => "名称未設定にする場合は空欄にしてください:",
         StrKey::ModalRenameWorkspacePlaceholder => "ワークスペース名",
@@ -288,7 +292,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::MenuSettings => "設定\u{2026}",
         StrKey::MenuQuitDorat => "dorat を終了\u{2026}",
         StrKey::MenuQuitStopServer => "終了してサーバーを停止",
-        StrKey::MenuShell => "シェル",
+        StrKey::MenuWorkspace => "ワークスペース",
         StrKey::MenuEdit => "編集",
         StrKey::MenuView => "表示",
         StrKey::MenuWindow => "ウインドウ",

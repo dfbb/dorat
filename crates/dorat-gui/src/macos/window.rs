@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 use dispatch2::{DispatchQueue, DispatchTime};
 use dorat_client::{
     ChromeLayout, ClientAction, ClientRuntime, EXIT_BANNER_HEIGHT, Endpoint, HitTarget,
-    PlatformChrome, PopoverAction, RectF, RenderKey, TERMINAL_BOTTOM_PADDING_PT,
-    TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics, min_desktop_window_size,
+    PlatformChrome, PopoverAction, RectF, RenderKey, SnappedGrid, TERMINAL_BOTTOM_PADDING_PT,
+    TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics, WorkspaceMenuEntry,
+    min_desktop_window_size,
 };
 use dorat_core::config::{Config, load_config_lenient};
 use dorat_core::history_format::{WindowGeometry, load_window_geometry, save_window_geometry};
@@ -55,17 +56,14 @@ const DEFAULT_WINDOW_H: f64 = 680.0;
 const DEFERRED_RETRY_NS: i64 = 8_000_000; // 8ms (~1 frame at 120Hz) one-shot vsync retry when all IOSurfaces are in use
 const GEOMETRY_SAVE_DEBOUNCE_NS: i64 = 300_000_000; // 300ms debounce for window.json persistence
 
-const SELECT_TAB_ACTIONS: [KeyActionId; 9] = [
-    KeyActionId::SelectTab1,
-    KeyActionId::SelectTab2,
-    KeyActionId::SelectTab3,
-    KeyActionId::SelectTab4,
-    KeyActionId::SelectTab5,
-    KeyActionId::SelectTab6,
-    KeyActionId::SelectTab7,
-    KeyActionId::SelectTab8,
-    KeyActionId::SelectTab9,
-];
+/// Snapshot signature used to rebuild the native macOS menu bar only when inputs change.
+#[derive(Clone, PartialEq, Eq)]
+struct MenuSignature {
+    allow_stop_server: bool,
+    lang: Language,
+    keybindings: KeybindingsConfig,
+    workspaces: Vec<WorkspaceMenuEntry>,
+}
 
 // ---------------------------------------------------------------------------
 // Global Main-Thread Application & Window State
@@ -98,6 +96,7 @@ struct WindowEntry {
     ime_handled_keydown: bool,
     key_text_accumulator: Option<Vec<String>>,
     last_chrome: Option<ChromeLayout>,
+    last_snapped_grid: Option<SnappedGrid>,
     last_ime_cursor_rect: Option<RectF>,
     hand_cursor_active: bool,
     scroll_accum_px: f64,
@@ -123,6 +122,13 @@ impl WindowEntry {
             (m.cell_w_pt(), m.cell_h_pt())
         }
     }
+
+    fn terminal_origin_pt(&self, vp: RectF) -> (f32, f32) {
+        self.last_snapped_grid
+            .filter(|g| g.scale > 0.0)
+            .map(|g| g.origin_pt())
+            .unwrap_or((vp.x, vp.y))
+    }
 }
 
 struct AppState {
@@ -135,6 +141,9 @@ struct AppState {
     active_window_id: Option<u64>,
     applied_app_icon: Option<u8>,
     app_icon_cache: HashMap<u8, Retained<NSImage>>,
+    menu_icon_cache: HashMap<u8, Retained<NSImage>>,
+    menu_workspace_ids: Vec<WorkspaceId>,
+    applied_menu_signature: Option<MenuSignature>,
     cached_monospace_fonts: Option<Vec<String>>,
     geometry_save_seq: u64,
     app_quitting_confirmed: bool,
@@ -227,12 +236,21 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
     app.setDelegate(Some(ProtocolObject::from_ref(&*app_delegate)));
 
     let menu_handler = DoratMenuHandler::new(mtm);
+    let initial_menu_sig = MenuSignature {
+        allow_stop_server: !is_remote,
+        lang: initial_config.resolved_language(),
+        keybindings: initial_config.keybindings.clone(),
+        workspaces: Vec::new(),
+    };
+    let empty_menu_icons: HashMap<u8, Retained<NSImage>> = HashMap::new();
     rebuild_native_menus(
         &app,
         &menu_handler,
-        &initial_config.keybindings,
-        !is_remote,
-        initial_config.resolved_language(),
+        &initial_menu_sig.keybindings,
+        initial_menu_sig.allow_stop_server,
+        initial_menu_sig.lang,
+        &initial_menu_sig.workspaces,
+        &empty_menu_icons,
         mtm,
     );
 
@@ -247,6 +265,9 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
             active_window_id: None,
             applied_app_icon,
             app_icon_cache,
+            menu_icon_cache: HashMap::new(),
+            menu_workspace_ids: Vec::new(),
+            applied_menu_signature: Some(initial_menu_sig),
             cached_monospace_fonts: None,
             geometry_save_seq: 0,
             app_quitting_confirmed: false,
@@ -325,6 +346,13 @@ pub fn decode_workspace_app_icon_image(icon_index: u8) -> Option<Retained<NSImag
     NSImage::initWithData(NSImage::alloc(), &data)
 }
 
+/// Decodes a crisp `16x16 pt` macOS menu icon `NSImage` backed by the `128x128` workspace PNG.
+pub fn decode_workspace_menu_icon_image(icon_index: u8) -> Option<Retained<NSImage>> {
+    let img = decode_workspace_app_icon_image(icon_index)?;
+    img.setSize(NSSize::new(16.0, 16.0));
+    Some(img)
+}
+
 fn sync_application_icon_for_active_window(mtm: MainThreadMarker) {
     let next_image: Option<Retained<NSImage>> = with_app_state(|state| {
         let active_icon = state
@@ -362,6 +390,8 @@ fn sync_application_icon_for_active_window(mtm: MainThreadMarker) {
             app.setApplicationIconImage(Some(&image));
         }
     }
+
+    sync_native_menus_for_active_window(mtm, false);
 }
 
 fn convert_endpoint(ep: &GuiEndpoint) -> (Endpoint, ClientKind) {
@@ -386,12 +416,15 @@ fn convert_endpoint(ep: &GuiEndpoint) -> (Endpoint, ClientKind) {
 // Dynamic NSMenu Setup (Driven by All 24 Configurable Keybindings)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn rebuild_native_menus(
     app: &NSApplication,
     handler: &DoratMenuHandler,
     keybindings: &KeybindingsConfig,
     allow_stop_server: bool,
     lang: Language,
+    workspaces: &[WorkspaceMenuEntry],
+    menu_icons: &HashMap<u8, Retained<NSImage>>,
     mtm: MainThreadMarker,
 ) {
     let main_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("MainMenu"));
@@ -438,12 +471,15 @@ fn rebuild_native_menus(
     app_item.setSubmenu(Some(&app_menu));
     main_menu.addItem(&app_item);
 
-    // 2. Shell / Tab menu (strict single-window: no `New Window` item)
-    let shell_item = NSMenuItem::new(mtm);
-    let shell_menu =
-        NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(t(lang, StrKey::MenuShell)));
+    // 2. Workspace menu: New Tab, Close Tab, dynamic icon-equipped workspace list, and New Workspace.
+    //    (SelectTab1..9 and ToggleWorkspace keyboard shortcuts continue to work via `performKeyEquivalent:`.)
+    let workspace_item = NSMenuItem::new(mtm);
+    let workspace_menu = NSMenu::initWithTitle(
+        mtm.alloc(),
+        &NSString::from_str(t(lang, StrKey::MenuWorkspace)),
+    );
     add_bound_menu_item(
-        &shell_menu,
+        &workspace_menu,
         t(lang, KeyActionId::NewTab.str_key()),
         sel!(newTab:),
         KeyActionId::NewTab,
@@ -454,7 +490,7 @@ fn rebuild_native_menus(
         mtm,
     );
     add_bound_menu_item(
-        &shell_menu,
+        &workspace_menu,
         t(lang, KeyActionId::CloseTab.str_key()),
         sel!(closeActiveTab:),
         KeyActionId::CloseTab,
@@ -464,34 +500,43 @@ fn rebuild_native_menus(
         true,
         mtm,
     );
-    shell_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add_bound_menu_item(
-        &shell_menu,
-        t(lang, KeyActionId::ToggleWorkspace.str_key()),
-        sel!(toggleWorkspace:),
-        KeyActionId::ToggleWorkspace,
-        keybindings,
+    if !workspaces.is_empty() {
+        workspace_menu.addItem(&NSMenuItem::separatorItem(mtm));
+        for (idx, ws) in workspaces.iter().enumerate() {
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    mtm.alloc(),
+                    &NSString::from_str(&ws.title),
+                    Some(sel!(selectWorkspaceByTag:)),
+                    &NSString::from_str(""),
+                )
+            };
+            unsafe {
+                item.setTarget(Some(target));
+            }
+            item.setTag(idx as NSInteger);
+            item.setEnabled(true);
+            item.setState(if ws.is_active { 1 } else { 0 });
+            if let Some(icon_img) = menu_icons.get(&ws.icon_index) {
+                item.setImage(Some(icon_img));
+            }
+            workspace_menu.addItem(&item);
+        }
+    }
+    workspace_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_menu_item(
+        &workspace_menu,
+        t(lang, StrKey::ChromeNewWorkspace),
+        sel!(createWorkspace:),
+        "",
+        NSEventModifierFlags::empty(),
         Some(target),
         0,
         true,
         mtm,
     );
-    shell_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    for (idx, action_id) in SELECT_TAB_ACTIONS.iter().copied().enumerate() {
-        add_bound_menu_item(
-            &shell_menu,
-            t(lang, action_id.str_key()),
-            sel!(selectTabByTag:),
-            action_id,
-            keybindings,
-            Some(target),
-            idx as NSInteger,
-            true,
-            mtm,
-        );
-    }
-    shell_item.setSubmenu(Some(&shell_menu));
-    main_menu.addItem(&shell_item);
+    workspace_item.setSubmenu(Some(&workspace_menu));
+    main_menu.addItem(&workspace_item);
 
     // 3. Edit menu
     let edit_item = NSMenuItem::new(mtm);
@@ -620,20 +665,63 @@ fn rebuild_native_menus(
     app.setWindowsMenu(Some(&window_menu));
 }
 
-fn rebuild_menus_for_window(window_id: u64, mtm: MainThreadMarker) {
+fn sync_native_menus_for_window_opt(
+    target_window_id: Option<u64>,
+    force: bool,
+    mtm: MainThreadMarker,
+) {
     let rebuild_args = with_app_state(|state| {
         let handler = state.menu_handler.clone()?;
-        let entry = state.windows.get(&window_id)?;
-        let allow_stop_server = !entry.runtime.is_remote();
-        let lang = entry.runtime.resolved_language();
-        let keybindings = entry.config.keybindings.clone();
-        Some((handler, keybindings, allow_stop_server, lang))
+        let wid = target_window_id
+            .or(state.active_window_id)
+            .or_else(|| state.windows.keys().next().copied())?;
+        let entry = state.windows.get(&wid)?;
+        let sig = MenuSignature {
+            allow_stop_server: !entry.runtime.is_remote(),
+            lang: entry.runtime.resolved_language(),
+            keybindings: entry.config.keybindings.clone(),
+            workspaces: entry.runtime.workspace_menu_entries(),
+        };
+        if !force && state.applied_menu_signature.as_ref() == Some(&sig) {
+            return None;
+        }
+        let mut menu_icons: HashMap<u8, Retained<NSImage>> = HashMap::new();
+        for ws in &sig.workspaces {
+            let idx = ws.icon_index;
+            if let Some(cached) = state.menu_icon_cache.get(&idx) {
+                menu_icons.insert(idx, cached.clone());
+            } else if let Some(img) = decode_workspace_menu_icon_image(idx) {
+                state.menu_icon_cache.insert(idx, img.clone());
+                menu_icons.insert(idx, img);
+            }
+        }
+        state.menu_workspace_ids = sig.workspaces.iter().map(|w| w.id.clone()).collect();
+        state.applied_menu_signature = Some(sig.clone());
+        Some((handler, sig, menu_icons))
     })
     .flatten();
-    if let Some((handler, keybindings, allow_stop_server, lang)) = rebuild_args {
+
+    if let Some((handler, sig, menu_icons)) = rebuild_args {
         let app = NSApplication::sharedApplication(mtm);
-        rebuild_native_menus(&app, &handler, &keybindings, allow_stop_server, lang, mtm);
+        rebuild_native_menus(
+            &app,
+            &handler,
+            &sig.keybindings,
+            sig.allow_stop_server,
+            sig.lang,
+            &sig.workspaces,
+            &menu_icons,
+            mtm,
+        );
     }
+}
+
+fn sync_native_menus_for_active_window(mtm: MainThreadMarker, force: bool) {
+    sync_native_menus_for_window_opt(None, force, mtm);
+}
+
+fn rebuild_menus_for_window(window_id: u64, mtm: MainThreadMarker) {
+    sync_native_menus_for_window_opt(Some(window_id), true, mtm);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -858,6 +946,13 @@ fn handle_single_instance_cmd(cmd: SingleInstanceCmd, mtm: MainThreadMarker) {
                     state.opts.endpoint = GuiEndpoint::Remote { url, password };
                     let (cfg, _) = load_config_lenient(&state.opts.config_path);
                     let lang = cfg.resolved_language();
+                    state.menu_workspace_ids.clear();
+                    state.applied_menu_signature = Some(MenuSignature {
+                        allow_stop_server: false,
+                        lang,
+                        keybindings: cfg.keybindings.clone(),
+                        workspaces: Vec::new(),
+                    });
                     state
                         .menu_handler
                         .clone()
@@ -866,7 +961,17 @@ fn handle_single_instance_cmd(cmd: SingleInstanceCmd, mtm: MainThreadMarker) {
                 .flatten();
                 if let Some((handler, keybindings, lang)) = menu_rebuild {
                     let app = NSApplication::sharedApplication(mtm);
-                    rebuild_native_menus(&app, &handler, &keybindings, false, lang, mtm);
+                    let empty_icons: HashMap<u8, Retained<NSImage>> = HashMap::new();
+                    rebuild_native_menus(
+                        &app,
+                        &handler,
+                        &keybindings,
+                        false,
+                        lang,
+                        &[],
+                        &empty_icons,
+                        mtm,
+                    );
                 }
             }
         }
@@ -1167,6 +1272,7 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
         ime_handled_keydown: false,
         key_text_accumulator: None,
         last_chrome: None,
+        last_snapped_grid: None,
         last_ime_cursor_rect: None,
         hand_cursor_active: false,
         scroll_accum_px: 0.0,
@@ -1859,24 +1965,19 @@ fn apply_config_change(
             None
         };
 
-        let menu_rebuild = if keybindings_changed || language_changed {
-            let lang = cfg.resolved_language();
-            menu_handler.map(|h| (h, cfg.keybindings.clone(), allow_stop_server, lang))
-        } else {
-            None
-        };
+        let should_rebuild_menu = keybindings_changed || language_changed;
+        let _ = (menu_handler, allow_stop_server);
 
-        Some((font_resize_info, menu_rebuild))
+        Some((font_resize_info, should_rebuild_menu))
     })
     .flatten();
 
-    let Some((font_resize_info, menu_rebuild)) = outcome else {
+    let Some((font_resize_info, should_rebuild_menu)) = outcome else {
         return;
     };
 
-    if let Some((handler, keybindings, allow_stop_server, lang)) = menu_rebuild {
-        let app = NSApplication::sharedApplication(mtm);
-        rebuild_native_menus(&app, &handler, &keybindings, allow_stop_server, lang, mtm);
+    if should_rebuild_menu {
+        rebuild_menus_for_window(window_id, mtm);
     }
 
     if let Some((window, cell_w_pt, cell_h_pt, has_exit_banner)) = font_resize_info {
@@ -2001,6 +2102,7 @@ fn render_window(window_id: u64, force: bool) {
         // (covers topbar InlineTabRename, modal fields, and terminal cursor).
         entry.last_ime_cursor_rect = scene.ime_cursor_rect;
         entry.last_chrome = Some(scene.chrome.clone());
+        entry.last_snapped_grid = Some(scene.terminal_snapped_grid);
 
         let opaque = entry.config.opacity >= 0.999;
         let deferred_wake = make_window_waker(entry.id, Arc::clone(&entry.wake_pending));
@@ -2339,36 +2441,57 @@ define_class!(
             }
         }
 
-        #[unsafe(method(toggleWorkspace:))]
-        fn toggle_workspace(&self, _sender: Option<&AnyObject>) {
-            with_app_state(|state| {
+        #[unsafe(method(selectWorkspaceByTag:))]
+        fn select_workspace_by_tag(&self, sender: Option<&NSMenuItem>) {
+            let Some(item) = sender else {
+                return;
+            };
+            let idx = item.tag();
+            if idx < 0 {
+                return;
+            }
+            let target = with_app_state(|state| {
+                let ws_id = state.menu_workspace_ids.get(idx as usize)?.clone();
                 let id = state
                     .active_window_id
                     .or_else(|| state.windows.keys().next().copied())?;
                 let entry = state.windows.get(&id)?;
                 if entry.runtime.is_recording_shortcut() || entry.runtime.has_open_modal() {
-                    return Some(());
+                    return None;
                 }
                 let (vp, cell) = entry_viewport_and_cell(entry);
-                entry
-                    .runtime
-                    .handle_hit_target(HitTarget::WorkspaceButton, vp, cell);
-                Some(())
-            });
+                Some((Arc::clone(&entry.runtime), ws_id, vp, cell))
+            })
+            .flatten();
+            if let Some((rt, ws_id, vp, cell)) = target {
+                rt.handle_hit_target(
+                    HitTarget::PopoverItem(PopoverAction::SelectWorkspace(ws_id)),
+                    vp,
+                    cell,
+                );
+            }
         }
 
-        #[unsafe(method(selectTabByTag:))]
-        fn select_tab_by_tag(&self, sender: Option<&NSMenuItem>) {
-            let Some(item) = sender else {
-                return;
-            };
-            let idx = item.tag();
-            if idx >= 0
-                && let Some(rt) = active_runtime()
-                && !rt.is_recording_shortcut()
-                && !rt.has_open_modal()
-            {
-                rt.select_tab_index(idx as usize);
+        #[unsafe(method(createWorkspace:))]
+        fn create_workspace(&self, _sender: Option<&AnyObject>) {
+            let target = with_app_state(|state| {
+                let id = state
+                    .active_window_id
+                    .or_else(|| state.windows.keys().next().copied())?;
+                let entry = state.windows.get(&id)?;
+                if entry.runtime.is_recording_shortcut() || entry.runtime.has_open_modal() {
+                    return None;
+                }
+                let (vp, cell) = entry_viewport_and_cell(entry);
+                Some((Arc::clone(&entry.runtime), vp, cell))
+            })
+            .flatten();
+            if let Some((rt, vp, cell)) = target {
+                rt.handle_hit_target(
+                    HitTarget::PopoverItem(PopoverAction::CreateWorkspace),
+                    vp,
+                    cell,
+                );
             }
         }
 
@@ -3209,12 +3332,13 @@ define_class!(
                                 .handle_hit_target(HitTarget::Terminal, vp_size, cell_pt);
                         }
                         let vp = chrome.terminal_viewport;
+                        let (ox, oy) = entry.terminal_origin_pt(vp);
                         let input = make_mouse_input(
                             MouseAction::Press,
                             Some(MouseButton::Left),
                             mods,
-                            x - vp.x,
-                            y - vp.y,
+                            x - ox,
+                            y - oy,
                             vp,
                             cell_pt,
                             true,
@@ -3308,12 +3432,13 @@ define_class!(
                     let (_, cell_pt) = entry_viewport_and_cell(entry);
                     if let Some(chrome) = &entry.last_chrome {
                         let vp = chrome.terminal_viewport;
+                        let (ox, oy) = entry.terminal_origin_pt(vp);
                         let input = make_mouse_input(
                             MouseAction::Motion,
                             Some(MouseButton::Left),
                             mods,
-                            x - vp.x,
-                            y - vp.y,
+                            x - ox,
+                            y - oy,
                             vp,
                             cell_pt,
                             true,
@@ -3391,12 +3516,13 @@ define_class!(
 
                 if hit == HitTarget::Terminal {
                     let vp = chrome.terminal_viewport;
+                    let (ox, oy) = entry.terminal_origin_pt(vp);
                     let input = make_mouse_input(
                         MouseAction::Motion,
                         None,
                         mods,
-                        x - vp.x,
-                        y - vp.y,
+                        x - ox,
+                        y - oy,
                         vp,
                         cell_pt,
                         entry.any_mouse_button_down,
@@ -3486,6 +3612,7 @@ define_class!(
                 }
 
                 let vp = chrome.terminal_viewport;
+                let (ox, oy) = entry.terminal_origin_pt(vp);
                 let btn = if lines > 0 {
                     MouseButton::WheelUp
                 } else {
@@ -3497,8 +3624,8 @@ define_class!(
                         MouseAction::Press,
                         Some(btn),
                         mods,
-                        x - vp.x,
-                        y - vp.y,
+                        x - ox,
+                        y - oy,
                         vp,
                         cell_pt,
                         entry.any_mouse_button_down,
@@ -3897,12 +4024,13 @@ impl DoratView {
                     }
                 }
             }
+            let (ox, oy) = entry.terminal_origin_pt(vp);
             let input = make_mouse_input(
                 action,
                 button,
                 mods,
-                x - vp.x,
-                y - vp.y,
+                x - ox,
+                y - oy,
                 vp,
                 cell_pt,
                 entry.any_mouse_button_down,

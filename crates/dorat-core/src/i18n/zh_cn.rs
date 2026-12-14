@@ -84,6 +84,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsFontSummary => "字体：{family} ({size}pt)",
         StrKey::SettingsBrowseFonts => "浏览字体...",
         StrKey::SettingsFontSizeReset => "字号：{size}pt（重置）",
+        StrKey::SettingsMinimumContrastLabel => "最小对比度：{value}",
 
         // Settings -> Terminal
         StrKey::SettingsShellBufferCardTitle => "Shell 与缓冲区",
@@ -175,8 +176,11 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::ModalThemesFilterDark => "深色",
         StrKey::ModalThemesFilterLight => "浅色",
         StrKey::ModalThemesTargetSingle => "单个",
+        StrKey::ModalThemesMore => "更多 (+{count})",
         StrKey::ModalFontsTitle => "字体",
         StrKey::ModalFontsSearchPlaceholder => "搜索等宽字体...",
+        StrKey::ModalFontsSectionBuiltIn => "内置",
+        StrKey::ModalFontsSectionSystem => "系统",
         StrKey::ModalRenameWorkspaceTitle => "重命名工作区",
         StrKey::ModalRenameWorkspacePrompt => "留空表示未命名工作区：",
         StrKey::ModalRenameWorkspacePlaceholder => "工作区名称",
@@ -288,7 +292,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::MenuSettings => "设置\u{2026}",
         StrKey::MenuQuitDorat => "退出 dorat\u{2026}",
         StrKey::MenuQuitStopServer => "退出并停止服务器",
-        StrKey::MenuShell => "Shell",
+        StrKey::MenuWorkspace => "工作区",
         StrKey::MenuEdit => "编辑",
         StrKey::MenuView => "显示",
         StrKey::MenuWindow => "窗口",

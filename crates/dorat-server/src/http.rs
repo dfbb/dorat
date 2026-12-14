@@ -1243,6 +1243,7 @@ async fn drive_websocket_session_with_timeouts<S>(
     tokio::pin!(liveness_sleep);
 
     let mut writer_finished = false;
+    let mut peer_closed = false;
     loop {
         tokio::select! {
             _ = &mut writer_task => {
@@ -1296,6 +1297,7 @@ async fn drive_websocket_session_with_timeouts<S>(
                         liveness_sleep.as_mut().reset(last_rx + liveness_timeout);
                     }
                     Some(Ok(Message::Close(_))) | None => {
+                        peer_closed = true;
                         break;
                     }
                     Some(Ok(Message::Text(_))) => {
@@ -1304,6 +1306,7 @@ async fn drive_websocket_session_with_timeouts<S>(
                     }
                     Some(Ok(Message::Frame(_))) => {}
                     Some(Err(e)) => {
+                        peer_closed = true;
                         tracing::debug!(client_id, error = %e, "WS read error");
                         break;
                     }
@@ -1322,6 +1325,18 @@ async fn drive_websocket_session_with_timeouts<S>(
         writer_task.abort();
     }
     manager.disconnect_client(client_id);
+    if !peer_closed {
+        // Briefly drain the peer's RFC 6455 Close reply so Windows Winsock does not emit
+        // a TCP RST while unread client bytes or the server's Close(1008/1001) are in flight.
+        let _ = tokio::time::timeout(Duration::from_millis(200), async {
+            while let Some(item) = ws_rx.next().await {
+                if matches!(item, Ok(Message::Close(_)) | Err(_)) {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
 }
 
 /// Selects the RFC 6455 close code sent when the server terminates a WebSocket session:

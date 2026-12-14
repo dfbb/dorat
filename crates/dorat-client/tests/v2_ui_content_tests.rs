@@ -6,12 +6,14 @@ use std::time::Duration;
 use bytes::Bytes;
 use dorat_client::{
     ActiveModal, ClientAction, ClientRuntime, ContentAction, ContextMenuAction, ContextMenuState,
-    Endpoint, HitTarget, IconAtlasKind, LogicalLineCache, ModalAction, PlatformChrome,
-    PopoverAction, PopoverKind, SettingsCategory, SettingsFieldId, SettingsFields,
+    Endpoint, HitTarget, IconAtlasKind, LogicalLineCache, MinimumContrastPreset, ModalAction,
+    PlatformChrome, PopoverAction, PopoverKind, SettingsCategory, SettingsFieldId, SettingsFields,
     TextFieldKeyResult, TextFieldState, ThemeTargetMode, WindowSessionView, build_search_url,
     match_at,
 };
-use dorat_core::config::{Config, ConfigPatch, UrlClickMode, effective_scrollback_max_bytes};
+use dorat_core::config::{
+    Config, ConfigPatch, UrlClickMode, effective_scrollback_max_bytes, load_config_lenient,
+};
 use dorat_core::i18n::{Language, LanguagePreference, StrKey, t};
 use dorat_core::icons::{UiIconId, WORKSPACE_ICONS, status_icon_frame_index};
 use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods};
@@ -2873,6 +2875,7 @@ fn test_settings_remote_login_logout_flip_and_save_on_success_remembered_url() {
                         let mut buf = [0u8; 1024];
                         let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
                         let _ = sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        let _ = sock.shutdown().await;
                     }
                     Ok((tcp, _)) = ok_listener.accept() => {
                         if let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await {
@@ -3285,4 +3288,319 @@ fn test_settings_appearance_language_selector_9_languages_and_english_icon_names
             "Decision 3B: preset workspace icon category must remain untranslated English"
         );
     }
+}
+
+#[test]
+fn test_theme_browser_more_button_and_dark_light_classification() {
+    let cfg = Config {
+        language: LanguagePreference::Fixed(Language::En),
+        ..Config::default()
+    };
+    let h = MockWsHarness::spawn(
+        "theme-more",
+        cfg,
+        vec![make_workspace("ws-1", Some("Work"), &["t1"])],
+        vec![make_tab("t1", "ws-1", "Shell")],
+        b"READY",
+    );
+
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::OpenThemeBrowser),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    let prep_initial = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap();
+    let modal_initial = prep_initial.scene.chrome.modal.expect("ThemeBrowser modal");
+    assert_eq!(
+        modal_initial.scroll_swatches.len(),
+        14,
+        "ThemeBrowser must show only the 14 curated themes before clicking More"
+    );
+    let more_btn = modal_initial
+        .static_buttons
+        .iter()
+        .find(|b| b.target == ModalAction::ThemeBrowserShowMore)
+        .expect("ThemeBrowser must display More (+N) button before expansion");
+    assert!(
+        more_btn.label.contains("+12"),
+        "More button should report remaining merged Ghostty theme count, got '{}'",
+        more_btn.label
+    );
+
+    // Filter Dark before More: shows curated Dark themes + hidden dark count in More button.
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::ThemeBrowserSetFilter(
+            dorat_client::ThemeFilter::Dark,
+        )),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    let prep_dark_pre = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap();
+    let modal_dark_pre = prep_dark_pre.scene.chrome.modal.unwrap();
+    assert!(modal_dark_pre.scroll_swatches.iter().all(|sw| sw.swatch.is_dark));
+    assert!(modal_dark_pre.scroll_swatches.len() < 14);
+    assert!(
+        modal_dark_pre
+            .static_buttons
+            .iter()
+            .any(|b| b.target == ModalAction::ThemeBrowserShowMore)
+    );
+
+    // Click More -> reveals ALL dark themes under Dark filter, removes More button, and viewport-culls quads.
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::ThemeBrowserShowMore),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    let prep_dark_all = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap();
+    let modal_dark_all = prep_dark_all.scene.chrome.modal.as_ref().unwrap();
+    assert!(
+        modal_dark_all.scroll_swatches.len() > 800,
+        "Dark filter after More must include >800 dark themes, got {}",
+        modal_dark_all.scroll_swatches.len()
+    );
+    assert!(modal_dark_all.scroll_swatches.iter().all(|sw| sw.swatch.is_dark));
+    assert!(
+        !modal_dark_all
+            .static_buttons
+            .iter()
+            .any(|b| b.target == ModalAction::ThemeBrowserShowMore),
+        "More button must disappear once expanded"
+    );
+    let scroll_quad_count: usize = prep_dark_all
+        .scene
+        .overlay_layers
+        .iter()
+        .map(|l| l.quads.len())
+        .sum();
+    assert!(
+        scroll_quad_count < 600,
+        "viewport culling must keep emitted quads bounded even with 900+ swatches (got {scroll_quad_count})"
+    );
+
+    // Filter Light after More -> shows >300 light themes, all classified !is_dark.
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::ThemeBrowserSetFilter(
+            dorat_client::ThemeFilter::Light,
+        )),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    let prep_light_all = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap();
+    let modal_light_all = prep_light_all.scene.chrome.modal.unwrap();
+    assert!(
+        modal_light_all.scroll_swatches.len() > 300,
+        "Light filter after More must include >300 light themes, got {}",
+        modal_light_all.scroll_swatches.len()
+    );
+    assert!(modal_light_all.scroll_swatches.iter().all(|sw| !sw.swatch.is_dark));
+}
+
+#[test]
+fn test_font_browser_pins_bundled_fonts_above_system_fonts_and_workspace_menu_entries() {
+    let cfg = Config {
+        language: LanguagePreference::Fixed(Language::En),
+        ..Config::default()
+    };
+    assert_eq!(cfg.font_family, "JetBrains Mono Regular");
+    let h = MockWsHarness::spawn(
+        "font-pin-ws-menu",
+        cfg,
+        vec![
+            make_workspace("ws-1", Some("Code"), &["t1"]),
+            make_workspace("ws-2", None, &[]),
+        ],
+        vec![make_tab("t1", "ws-1", "Shell")],
+        b"READY",
+    );
+
+    h.runtime.set_available_fonts(vec![
+        "Zed Mono".to_string(),
+        "Alacritty Mono".to_string(),
+        "Menlo".to_string(),
+        "SF Mono".to_string(),
+    ]);
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::OpenFontBrowser),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    let prep = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap();
+    let modal = prep.scene.chrome.modal.expect("FontBrowser modal");
+    let names: Vec<&str> = modal
+        .scroll_font_rows
+        .iter()
+        .map(|r| r.font_name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "JetBrains Mono Regular",
+            "JetBrains Mono Bold",
+            "Alacritty Mono",
+            "Menlo",
+            "SF Mono",
+            "Zed Mono",
+        ]
+    );
+    let headers: Vec<&str> = modal.scroll_labels.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(headers, vec!["Built-in", "System"]);
+
+    // Verify workspace_menu_entries snapshot exposes title, icon_index, and active flag.
+    let entries = h.runtime.workspace_menu_entries();
+    assert!(!entries.is_empty());
+    assert!(entries.iter().any(|e| e.is_active));
+}
+
+#[test]
+fn test_settings_appearance_minimum_contrast_presets() {
+    let h = MockWsHarness::spawn(
+        "min-contrast-presets",
+        Config::default(),
+        vec![make_workspace("ws-1", Some("Main"), &["t1"])],
+        vec![make_tab("t1", "ws-1", "Shell")],
+        b"READY",
+    );
+
+    h.runtime.open_settings();
+    let prep_initial = h
+        .runtime
+        .prepare_scene(
+            PlatformChrome::Windows,
+            1024.0,
+            680.0,
+            1.5,
+            8.0,
+            16.0,
+            None,
+            0,
+            None,
+            true,
+        )
+        .expect("initial Settings scene");
+    assert!((prep_initial.scene.terminal_snapped_grid.scale - 1.5).abs() < 1e-6);
+
+    let modal_initial = prep_initial
+        .scene
+        .chrome
+        .modal
+        .as_ref()
+        .expect("Settings modal");
+    assert!(
+        modal_initial
+            .scroll_labels
+            .iter()
+            .any(|l| l.text == "Minimum Contrast: 1.0"),
+        "expected default minimum contrast label, got {:?}",
+        modal_initial
+            .scroll_labels
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+    );
+    let btn_def = modal_initial
+        .scroll_buttons
+        .iter()
+        .find(|b| b.target == ModalAction::SetMinimumContrast(MinimumContrastPreset::Default))
+        .expect("1.0 preset button");
+    let btn_sub = modal_initial
+        .scroll_buttons
+        .iter()
+        .find(|b| b.target == ModalAction::SetMinimumContrast(MinimumContrastPreset::Subtle))
+        .expect("1.1 preset button");
+    let btn_read = modal_initial
+        .scroll_buttons
+        .iter()
+        .find(|b| b.target == ModalAction::SetMinimumContrast(MinimumContrastPreset::Readable))
+        .expect("3.0 preset button");
+    assert_eq!(btn_def.label, "1.0");
+    assert_eq!(btn_sub.label, "1.1");
+    assert_eq!(btn_read.label, "3.0");
+    assert!(btn_def.active && !btn_sub.active && !btn_read.active);
+    assert!((btn_def.rect.w - btn_sub.rect.w).abs() < 0.01);
+    assert!((btn_sub.rect.w - btn_read.rect.w).abs() < 0.01);
+
+    let _ = h.runtime.poll_actions();
+
+    // Clicking Readable (3.0) persists minimum_contrast = 3.0 and updates live local_config.
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SetMinimumContrast(
+            MinimumContrastPreset::Readable,
+        )),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    let actions = h.runtime.poll_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        ClientAction::ConfigChanged(cfg) if (cfg.minimum_contrast - 3.0).abs() < 1e-5
+    )));
+    assert!((h.runtime.current_config().minimum_contrast - 3.0).abs() < 1e-5);
+    let (disk_cfg, warnings) = load_config_lenient(&h.config_path);
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+    assert!((disk_cfg.minimum_contrast - 3.0).abs() < 1e-5);
+
+    let prep_readable = h
+        .runtime
+        .prepare_scene(
+            PlatformChrome::Windows,
+            1024.0,
+            680.0,
+            1.5,
+            8.0,
+            16.0,
+            None,
+            0,
+            None,
+            true,
+        )
+        .expect("updated Settings scene");
+    let modal_readable = prep_readable
+        .scene
+        .chrome
+        .modal
+        .as_ref()
+        .expect("Settings modal");
+    assert!(
+        modal_readable
+            .scroll_labels
+            .iter()
+            .any(|l| l.text == "Minimum Contrast: 3.0")
+    );
+    let btn_read_after = modal_readable
+        .scroll_buttons
+        .iter()
+        .find(|b| b.target == ModalAction::SetMinimumContrast(MinimumContrastPreset::Readable))
+        .expect("3.0 preset button");
+    let btn_def_after = modal_readable
+        .scroll_buttons
+        .iter()
+        .find(|b| b.target == ModalAction::SetMinimumContrast(MinimumContrastPreset::Default))
+        .expect("1.0 preset button");
+    assert!(btn_read_after.active && !btn_def_after.active);
+
+    // Clicking Subtle (1.1) updates config & highlight cleanly.
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SetMinimumContrast(
+            MinimumContrastPreset::Subtle,
+        )),
+        (1024.0, 680.0),
+        (8.0, 16.0),
+    );
+    assert!((h.runtime.current_config().minimum_contrast - 1.1).abs() < 1e-5);
 }

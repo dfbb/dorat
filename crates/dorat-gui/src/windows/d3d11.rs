@@ -5,7 +5,9 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 
-use dorat_client::{GlyphRequest, IconAtlasKind, IconInstance, QuadInstance, RectF, SceneFrame};
+use dorat_client::{
+    GlyphKind, GlyphRequest, IconAtlasKind, IconInstance, QuadInstance, RectF, SceneFrame,
+};
 use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HMODULE, HWND, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
@@ -50,7 +52,7 @@ use crate::icons_atlas::{
     workspace_icon_atlas_bgra, workspace_icon_uv_px,
 };
 use crate::win_chrome::SHADERS_HLSL;
-use crate::windows::font::{DWriteFontContext, FontMetrics, GlyphAtlas};
+use crate::windows::font::{AtlasEntry, DWriteFontContext, FontMetrics, GlyphAtlas};
 
 const INITIAL_INSTANCE_CAPACITY: usize = 4096;
 
@@ -118,6 +120,7 @@ pub struct D3d11Renderer {
 
     vs_glyph: ID3D11VertexShader,
     ps_glyph_cleartype: ID3D11PixelShader,
+    ps_glyph_alpha: ID3D11PixelShader,
     ps_glyph_color: ID3D11PixelShader,
     glyph_layout: ID3D11InputLayout,
 
@@ -143,6 +146,8 @@ pub struct D3d11Renderer {
     // Reusable per-frame CPU staging buffers (avoid per-frame heap churn).
     quad_scratch: Vec<QuadGpuInstance>,
     ct_glyph_scratch: Vec<GlyphGpuInstance>,
+    ct_linear_glyph_scratch: Vec<GlyphGpuInstance>,
+    mask_glyph_scratch: Vec<GlyphGpuInstance>,
     color_glyph_scratch: Vec<GlyphGpuInstance>,
 }
 
@@ -237,12 +242,14 @@ impl D3d11Renderer {
         let ps_quad_blob = compile_shader(SHADERS_HLSL, s!("ps_quad"), s!("ps_4_0"))?;
         let vs_glyph_blob = compile_shader(SHADERS_HLSL, s!("vs_glyph"), s!("vs_4_0"))?;
         let ps_ct_blob = compile_shader(SHADERS_HLSL, s!("ps_glyph_cleartype"), s!("ps_4_0"))?;
+        let ps_alpha_blob = compile_shader(SHADERS_HLSL, s!("ps_glyph_alpha"), s!("ps_4_0"))?;
         let ps_color_blob = compile_shader(SHADERS_HLSL, s!("ps_glyph_color"), s!("ps_4_0"))?;
 
         let vs_quad = create_vertex_shader(&device, &vs_quad_blob)?;
         let ps_quad = create_pixel_shader(&device, &ps_quad_blob)?;
         let vs_glyph = create_vertex_shader(&device, &vs_glyph_blob)?;
         let ps_glyph_cleartype = create_pixel_shader(&device, &ps_ct_blob)?;
+        let ps_glyph_alpha = create_pixel_shader(&device, &ps_alpha_blob)?;
         let ps_glyph_color = create_pixel_shader(&device, &ps_color_blob)?;
 
         let quad_elements = [
@@ -407,6 +414,7 @@ impl D3d11Renderer {
             quad_layout,
             vs_glyph,
             ps_glyph_cleartype,
+            ps_glyph_alpha,
             ps_glyph_color,
             glyph_layout,
             premul_blend,
@@ -426,6 +434,8 @@ impl D3d11Renderer {
             dpi_scale,
             quad_scratch: Vec::with_capacity(512),
             ct_glyph_scratch: Vec::with_capacity(1024),
+            ct_linear_glyph_scratch: Vec::with_capacity(64),
+            mask_glyph_scratch: Vec::with_capacity(128),
             color_glyph_scratch: Vec::with_capacity(64),
         })
     }
@@ -445,7 +455,7 @@ impl D3d11Renderer {
         dpi_scale: f32,
     ) -> Result<(), GuiError> {
         let new_font = DWriteFontContext::new(font_family, font_size_pt, dpi_scale)?;
-        self.atlas.clear(&new_font)?;
+        self.atlas.clear_all(&new_font)?;
         self.dpi_scale = new_font.metrics().dpi_scale;
         self.font = new_font;
         Ok(())
@@ -506,6 +516,7 @@ impl D3d11Renderer {
     /// Direct2D `BeginDraw`/`EndDraw` (color Emoji) and 4096 atlas resets never clobber the
     /// active `ID3D11DeviceContext` state.
     fn prerasterize_scene_glyphs(&mut self, scene: &SceneFrame) {
+        let metrics = self.font.metrics();
         for _round in 0..3 {
             let start_gen = self.atlas.generation();
             let mut reset_mid_frame = false;
@@ -520,12 +531,51 @@ impl D3d11Renderer {
                 if req.grapheme.is_empty() {
                     continue;
                 }
-                let _ = self.atlas.get_or_rasterize(
-                    &self.font,
-                    &req.grapheme,
-                    req.bold,
-                    req.italic,
-                );
+                match req.kind {
+                    GlyphKind::ProceduralMask => {
+                        let (w_px, h_px) = procedural_mask_dims_px(&metrics, req);
+                        let _ = self
+                            .atlas
+                            .get_or_rasterize_procedural_mask(req.grapheme[0], w_px, h_px);
+                    }
+                    GlyphKind::Ligature => {
+                        let entry = self.atlas.get_or_rasterize_ligature(
+                            &self.font,
+                            &req.grapheme,
+                            req.bold,
+                            req.italic,
+                        );
+                        if self.atlas.generation() != start_gen {
+                            reset_mid_frame = true;
+                            break;
+                        }
+                        if entry.is_none_or(|e| e.fallback_per_cell) {
+                            for &ch in &req.grapheme {
+                                let _ = self.atlas.get_or_rasterize(
+                                    &self.font,
+                                    &[ch],
+                                    req.bold,
+                                    req.italic,
+                                );
+                                if self.atlas.generation() != start_gen {
+                                    reset_mid_frame = true;
+                                    break;
+                                }
+                            }
+                            if reset_mid_frame {
+                                break;
+                            }
+                        }
+                    }
+                    GlyphKind::Text | GlyphKind::NerdSymbol => {
+                        let _ = self.atlas.get_or_rasterize(
+                            &self.font,
+                            &req.grapheme,
+                            req.bold,
+                            req.italic,
+                        );
+                    }
+                }
                 if self.atlas.generation() != start_gen {
                     reset_mid_frame = true;
                     break;
@@ -618,18 +668,18 @@ impl D3d11Renderer {
 
         let term_scale = scene.terminal_viewport_transform.scale;
         let term_pixel_aligned = (term_scale - 1.0).abs() < 0.001;
-        let glyph_atlas_dim = self.atlas.size() as f32;
+        let glyph_atlas_dim = self.atlas.text_size() as f32;
 
-        // Pass 1: Terminal background / decoration / procedural box-drawing quads.
+        // Pass 1: Terminal background / decoration / procedural box-drawing quads (edge-snapped).
         self.upload_constants(term_scale, glyph_atlas_dim)?;
-        self.draw_quads(&scene.bg_quads)?;
+        self.draw_quads(&scene.bg_quads, true)?;
 
         // Pass 2: Terminal glyphs (1:1 point-sampled when unscaled, linear-filtered if scaled).
         self.draw_glyphs(&scene.glyphs, term_pixel_aligned, term_scale)?;
 
         // Pass 3: Chrome / top bar / exit banner / popovers / hollow cursor quads.
         self.upload_constants(1.0, glyph_atlas_dim)?;
-        self.draw_quads(&scene.overlay_quads)?;
+        self.draw_quads(&scene.overlay_quads, false)?;
 
         // Pass 4: Chrome / top bar / popover / IME preedit glyphs.
         self.draw_glyphs(&scene.overlay_glyphs, false, 1.0)?;
@@ -655,7 +705,7 @@ impl D3d11Renderer {
             }
             if !layer.quads.is_empty() {
                 self.upload_constants(1.0, glyph_atlas_dim)?;
-                self.draw_quads(&layer.quads)?;
+                self.draw_quads(&layer.quads, false)?;
             }
             if !layer.glyphs.is_empty() {
                 self.draw_glyphs(&layer.glyphs, false, 1.0)?;
@@ -720,7 +770,11 @@ impl D3d11Renderer {
         Ok(())
     }
 
-    fn draw_quads(&mut self, quads: &[QuadInstance]) -> Result<(), GuiError> {
+    fn draw_quads(
+        &mut self,
+        quads: &[QuadInstance],
+        snap_sharp_edges: bool,
+    ) -> Result<(), GuiError> {
         if quads.is_empty() {
             return Ok(());
         }
@@ -732,9 +786,18 @@ impl D3d11Renderer {
             if q.w <= 0.0 || q.h <= 0.0 {
                 continue;
             }
+            let (pos, size) = if snap_sharp_edges && q.radius <= 0.001 {
+                let (p, s) = snap_quad_edges_px(q.x, q.y, q.w, q.h, scale);
+                if s[0] <= 0.0 || s[1] <= 0.0 {
+                    continue;
+                }
+                (p, s)
+            } else {
+                ([q.x * scale, q.y * scale], [q.w * scale, q.h * scale])
+            };
             self.quad_scratch.push(QuadGpuInstance {
-                pos: [q.x * scale, q.y * scale],
-                size: [q.w * scale, q.h * scale],
+                pos,
+                size,
                 color: q.color,
                 radius: q.radius * scale,
             });
@@ -799,9 +862,12 @@ impl D3d11Renderer {
         }
 
         let dpi = self.dpi_scale;
-        let ascent_px = self.font.metrics().ascent_px;
+        let metrics = self.font.metrics();
+        let ascent_px = metrics.ascent_px;
 
         self.ct_glyph_scratch.clear();
+        self.ct_linear_glyph_scratch.clear();
+        self.mask_glyph_scratch.clear();
         self.color_glyph_scratch.clear();
 
         // All glyphs were pre-rasterized before OMSetRenderTargets; read-only cache lookups
@@ -810,92 +876,262 @@ impl D3d11Renderer {
             if req.grapheme.is_empty() {
                 continue;
             }
-            let Some(entry) = self
-                .atlas
-                .get_cached(&req.grapheme, req.bold, req.italic)
-            else {
-                continue;
-            };
-            if entry.w == 0 || entry.h == 0 {
-                continue;
-            }
+            let req_scale = sanitize_req_scale(req.scale);
 
-            let req_scale = if req.scale.is_finite() && req.scale > 0.05 {
-                req.scale
-            } else {
-                1.0
-            };
-            let is_1to1 = pixel_aligned_1to1 && (req_scale - 1.0).abs() < 0.001;
-
-            let (dst_x, dst_y, dst_w, dst_h) = if is_1to1 {
-                (
-                    (req.x * dpi).round() + entry.bearing_x as f32,
-                    (req.y * dpi).round() + ascent_px + entry.bearing_y as f32,
-                    entry.w as f32,
-                    entry.h as f32,
-                )
-            } else {
-                (
-                    req.x * dpi + entry.bearing_x as f32 * req_scale,
-                    req.y * dpi + (ascent_px + entry.bearing_y as f32) * req_scale,
-                    entry.w as f32 * req_scale,
-                    entry.h as f32 * req_scale,
-                )
-            };
-
-            let inst = GlyphGpuInstance {
-                pos: [dst_x, dst_y],
-                size: [dst_w, dst_h],
-                uv_pos: [entry.x as f32, entry.y as f32],
-                uv_size: [entry.w as f32, entry.h as f32],
-                fg_color: req.color,
-            };
-
-            if entry.is_color {
-                self.color_glyph_scratch.push(inst);
-            } else {
-                self.ct_glyph_scratch.push(inst);
+            match req.kind {
+                GlyphKind::ProceduralMask => {
+                    let (w_px, h_px) = procedural_mask_dims_px(&metrics, req);
+                    let Some(entry) = self
+                        .atlas
+                        .get_cached_procedural_mask(req.grapheme[0], w_px, h_px)
+                    else {
+                        continue;
+                    };
+                    if entry.w == 0 || entry.h == 0 {
+                        continue;
+                    }
+                    let dst_x = (req.x * dpi).round();
+                    let dst_y = (req.y * dpi).round();
+                    self.mask_glyph_scratch.push(GlyphGpuInstance {
+                        pos: [dst_x, dst_y],
+                        size: [entry.w as f32, entry.h as f32],
+                        uv_pos: [entry.x as f32, entry.y as f32],
+                        uv_size: [entry.w as f32, entry.h as f32],
+                        fg_color: req.color,
+                    });
+                }
+                GlyphKind::Ligature => {
+                    // Check `fallback_per_cell` BEFORE `entry.w == 0 || entry.h == 0` so
+                    // negative-cached ligatures emit individual single-cell glyphs cleanly.
+                    match self
+                        .atlas
+                        .get_cached_ligature(&req.grapheme, req.bold, req.italic)
+                    {
+                        Some(entry) if !entry.fallback_per_cell => {
+                            if entry.w == 0 || entry.h == 0 {
+                                continue;
+                            }
+                            let is_1to1 = pixel_aligned_1to1 && (req_scale - 1.0).abs() < 0.001;
+                            let span_cells = f32::from(req.cell_span.max(1));
+                            let (dst_x, dst_y, dst_w, dst_h) = if is_1to1 {
+                                let run_w_px = metrics.cell_w_px * span_cells;
+                                let dst_w = entry.w as f32;
+                                let dst_h = entry.h as f32;
+                                let dst_x =
+                                    (req.x * dpi).round() + ((run_w_px - dst_w) * 0.5).round();
+                                let dst_y =
+                                    (req.y * dpi).round() + ascent_px + entry.bearing_y as f32;
+                                (dst_x, dst_y, dst_w, dst_h)
+                            } else {
+                                let run_w_px = metrics.cell_w_px * span_cells * req_scale;
+                                let dst_w = entry.w as f32 * req_scale;
+                                let dst_h = entry.h as f32 * req_scale;
+                                let dst_x = req.x * dpi + (run_w_px - dst_w) * 0.5;
+                                let dst_y =
+                                    req.y * dpi + (ascent_px + entry.bearing_y as f32) * req_scale;
+                                (dst_x, dst_y, dst_w, dst_h)
+                            };
+                            self.ct_glyph_scratch.push(GlyphGpuInstance {
+                                pos: [dst_x, dst_y],
+                                size: [dst_w, dst_h],
+                                uv_pos: [entry.x as f32, entry.y as f32],
+                                uv_size: [entry.w as f32, entry.h as f32],
+                                fg_color: req.color,
+                            });
+                        }
+                        _ => {
+                            for (i, &ch) in req.grapheme.iter().enumerate() {
+                                let Some(single) =
+                                    self.atlas.get_cached(&[ch], req.bold, req.italic)
+                                else {
+                                    continue;
+                                };
+                                if single.w == 0 || single.h == 0 {
+                                    continue;
+                                }
+                                let cell_x_dip =
+                                    req.x + (i as f32) * metrics.cell_w_dip * req_scale;
+                                let inst = make_text_glyph_instance(
+                                    req,
+                                    cell_x_dip,
+                                    req_scale,
+                                    single,
+                                    dpi,
+                                    ascent_px,
+                                    pixel_aligned_1to1,
+                                );
+                                if single.is_color {
+                                    self.color_glyph_scratch.push(inst);
+                                } else {
+                                    self.ct_glyph_scratch.push(inst);
+                                }
+                            }
+                        }
+                    }
+                }
+                GlyphKind::NerdSymbol => {
+                    let Some(entry) = self
+                        .atlas
+                        .get_cached(&req.grapheme, req.bold, req.italic)
+                    else {
+                        continue;
+                    };
+                    if entry.w == 0 || entry.h == 0 {
+                        continue;
+                    }
+                    let max_w = (metrics.cell_w_px
+                        * f32::from(req.draw_constraint_cells.max(1))
+                        * req_scale)
+                        .max(1.0);
+                    let max_h = (metrics.cell_h_px * req_scale).max(1.0);
+                    let raw_w = entry.w as f32 * req_scale;
+                    let raw_h = entry.h as f32 * req_scale;
+                    let fit = (max_w / raw_w).min(max_h / raw_h).min(1.0);
+                    let needs_linear = (fit - 1.0).abs() > 0.001;
+                    let dst_w = raw_w * fit;
+                    let dst_h = raw_h * fit;
+                    let is_1to1 = pixel_aligned_1to1 && (req_scale - 1.0).abs() < 0.001 && !needs_linear;
+                    let (dst_x, dst_y) = if is_1to1 {
+                        (
+                            (req.x * dpi).round() + ((max_w - dst_w) * 0.5).round(),
+                            (req.y * dpi).round() + ((max_h - dst_h) * 0.5).round(),
+                        )
+                    } else {
+                        (
+                            (req.x * dpi).round() + (max_w - dst_w) * 0.5,
+                            (req.y * dpi).round() + (max_h - dst_h) * 0.5,
+                        )
+                    };
+                    let inst = GlyphGpuInstance {
+                        pos: [dst_x, dst_y],
+                        size: [dst_w, dst_h],
+                        uv_pos: [entry.x as f32, entry.y as f32],
+                        uv_size: [entry.w as f32, entry.h as f32],
+                        fg_color: req.color,
+                    };
+                    if entry.is_color {
+                        self.color_glyph_scratch.push(inst);
+                    } else if needs_linear {
+                        self.ct_linear_glyph_scratch.push(inst);
+                    } else {
+                        self.ct_glyph_scratch.push(inst);
+                    }
+                }
+                GlyphKind::Text => {
+                    let Some(entry) = self
+                        .atlas
+                        .get_cached(&req.grapheme, req.bold, req.italic)
+                    else {
+                        continue;
+                    };
+                    if entry.w == 0 || entry.h == 0 {
+                        continue;
+                    }
+                    let inst = make_text_glyph_instance(
+                        req,
+                        req.x,
+                        req_scale,
+                        entry,
+                        dpi,
+                        ascent_px,
+                        pixel_aligned_1to1,
+                    );
+                    if entry.is_color {
+                        self.color_glyph_scratch.push(inst);
+                    } else {
+                        self.ct_glyph_scratch.push(inst);
+                    }
+                }
             }
         }
 
-        if self.ct_glyph_scratch.is_empty() && self.color_glyph_scratch.is_empty() {
+        if self.ct_glyph_scratch.is_empty()
+            && self.ct_linear_glyph_scratch.is_empty()
+            && self.mask_glyph_scratch.is_empty()
+            && self.color_glyph_scratch.is_empty()
+        {
             return Ok(());
         }
 
-        self.upload_constants(viewport_scale, self.atlas.size() as f32)?;
-
-        let sampler = if pixel_aligned_1to1 {
-            self.point_sampler.clone()
-        } else {
-            self.linear_sampler.clone()
-        };
-        let srvs = [Some(self.atlas.srv().clone())];
-        let samplers = [Some(sampler)];
-
         unsafe {
-            self.ctx.PSSetShaderResources(0, Some(&srvs));
-            self.ctx.PSSetSamplers(0, Some(&samplers));
             self.ctx.IASetInputLayout(&self.glyph_layout);
             self.ctx.VSSetShader(&self.vs_glyph, None);
         }
 
-        // Draw ClearType subpixel text batch (dual-source SRC1_COLOR / INV_SRC1_COLOR).
-        if !self.ct_glyph_scratch.is_empty() {
-            let count = self.ct_glyph_scratch.len();
-            self.upload_glyph_instances_from_ct()?;
+        // Batches 1, 1b & 2: ClearType subpixel text (1:1 + scaled symbols) + procedural AA masks from text_atlas.
+        if !self.ct_glyph_scratch.is_empty()
+            || !self.ct_linear_glyph_scratch.is_empty()
+            || !self.mask_glyph_scratch.is_empty()
+        {
+            self.upload_constants(viewport_scale, self.atlas.text_size() as f32)?;
+            let text_srvs = [Some(self.atlas.text_srv().clone())];
             unsafe {
-                self.ctx.PSSetShader(&self.ps_glyph_cleartype, None);
-                self.ctx
-                    .OMSetBlendState(&self.cleartype_blend, None, 0xFFFF_FFFF);
-                self.ctx.DrawInstanced(4, count as u32, 0, 0);
+                self.ctx.PSSetShaderResources(0, Some(&text_srvs));
+            }
+
+            // Batch 1: Dual-source ClearType subpixel text (SRC1_COLOR / INV_SRC1_COLOR).
+            if !self.ct_glyph_scratch.is_empty() {
+                let count = self.ct_glyph_scratch.len();
+                self.upload_glyph_instances_from_ct()?;
+                let ct_sampler = if pixel_aligned_1to1 {
+                    self.point_sampler.clone()
+                } else {
+                    self.linear_sampler.clone()
+                };
+                let samplers = [Some(ct_sampler)];
+                unsafe {
+                    self.ctx.PSSetSamplers(0, Some(&samplers));
+                    self.ctx.PSSetShader(&self.ps_glyph_cleartype, None);
+                    self.ctx
+                        .OMSetBlendState(&self.cleartype_blend, None, 0xFFFF_FFFF);
+                    self.ctx.DrawInstanced(4, count as u32, 0, 0);
+                }
+            }
+
+            // Batch 1b: Scaled non-color Nerd Font symbols using linear filtering to avoid
+            // nearest-neighbor stroke dropouts when downscaled inside a single cell.
+            if !self.ct_linear_glyph_scratch.is_empty() {
+                let count = self.ct_linear_glyph_scratch.len();
+                self.upload_glyph_instances_from_ct_linear()?;
+                let samplers = [Some(self.linear_sampler.clone())];
+                unsafe {
+                    self.ctx.PSSetSamplers(0, Some(&samplers));
+                    self.ctx.PSSetShader(&self.ps_glyph_cleartype, None);
+                    self.ctx
+                        .OMSetBlendState(&self.cleartype_blend, None, 0xFFFF_FFFF);
+                    self.ctx.DrawInstanced(4, count as u32, 0, 0);
+                }
+            }
+
+            // Batch 2: Procedural AA monochrome masks (1:1 point-sampled + premultiplied alpha).
+            if !self.mask_glyph_scratch.is_empty() {
+                let count = self.mask_glyph_scratch.len();
+                self.upload_glyph_instances_from_mask()?;
+                let samplers = [Some(self.point_sampler.clone())];
+                unsafe {
+                    self.ctx.PSSetSamplers(0, Some(&samplers));
+                    self.ctx.PSSetShader(&self.ps_glyph_alpha, None);
+                    self.ctx
+                        .OMSetBlendState(&self.premul_blend, None, 0xFFFF_FFFF);
+                    self.ctx.DrawInstanced(4, count as u32, 0, 0);
+                }
             }
         }
 
-        // Draw Direct2D color Emoji batch (premultiplied alpha ONE / INV_SRC_ALPHA).
-        if !self.color_glyph_scratch.is_empty() {
+        // Batch 3: Direct2D premultiplied RGBA color Emoji from lazy color_atlas.
+        if !self.color_glyph_scratch.is_empty()
+            && let Some(color_srv) = self.atlas.color_srv().cloned()
+        {
             let count = self.color_glyph_scratch.len();
+            self.upload_constants(viewport_scale, self.atlas.color_size() as f32)?;
             self.upload_glyph_instances_from_color()?;
+            let color_srvs = [Some(color_srv)];
+            // Explicitly re-bind linear_sampler so scaled Emoji never inherit point_sampler
+            // from the procedural mask batch.
+            let samplers = [Some(self.linear_sampler.clone())];
             unsafe {
+                self.ctx.PSSetShaderResources(0, Some(&color_srvs));
+                self.ctx.PSSetSamplers(0, Some(&samplers));
                 self.ctx.PSSetShader(&self.ps_glyph_color, None);
                 self.ctx
                     .OMSetBlendState(&self.premul_blend, None, 0xFFFF_FFFF);
@@ -903,7 +1139,7 @@ impl D3d11Renderer {
             }
         }
 
-        // Unbind SRV cleanly so Direct2D can write to the atlas RT on future frames without hazard.
+        // Unbind SRV cleanly so Direct2D can write to color_atlas on future frames without hazard.
         let null_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
         unsafe {
             self.ctx.PSSetShaderResources(0, Some(&null_srv));
@@ -1015,10 +1251,85 @@ impl D3d11Renderer {
         upload_glyph_slice(&self.ctx, &self.glyph_buf, &self.ct_glyph_scratch)
     }
 
+    fn upload_glyph_instances_from_ct_linear(&mut self) -> Result<(), GuiError> {
+        let len = self.ct_linear_glyph_scratch.len();
+        self.ensure_glyph_buf_capacity(len)?;
+        upload_glyph_slice(&self.ctx, &self.glyph_buf, &self.ct_linear_glyph_scratch)
+    }
+
+    fn upload_glyph_instances_from_mask(&mut self) -> Result<(), GuiError> {
+        let len = self.mask_glyph_scratch.len();
+        self.ensure_glyph_buf_capacity(len)?;
+        upload_glyph_slice(&self.ctx, &self.glyph_buf, &self.mask_glyph_scratch)
+    }
+
     fn upload_glyph_instances_from_color(&mut self) -> Result<(), GuiError> {
         let len = self.color_glyph_scratch.len();
         self.ensure_glyph_buf_capacity(len)?;
         upload_glyph_slice(&self.ctx, &self.glyph_buf, &self.color_glyph_scratch)
+    }
+}
+
+/// Quantizes logical quad edges independently in physical pixels so adjacent sharp rectangles
+/// (`bg_quads` with `radius <= 0.001`) share identical integer boundaries at fractional DPI.
+pub fn snap_quad_edges_px(x: f32, y: f32, w: f32, h: f32, scale: f32) -> ([f32; 2], [f32; 2]) {
+    let x0 = (x * scale).round();
+    let y0 = (y * scale).round();
+    let x1 = ((x + w) * scale).round();
+    let y1 = ((y + h) * scale).round();
+    ([x0, y0], [(x1 - x0).max(0.0), (y1 - y0).max(0.0)])
+}
+
+#[inline]
+fn sanitize_req_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.05 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+fn procedural_mask_dims_px(metrics: &FontMetrics, req: &GlyphRequest) -> (u32, u32) {
+    let scale = sanitize_req_scale(req.scale);
+    let w_px = (metrics.cell_w_px * f32::from(req.cell_span.max(1)) * scale)
+        .round()
+        .max(1.0) as u32;
+    let h_px = (metrics.cell_h_px * scale).round().max(1.0) as u32;
+    (w_px, h_px)
+}
+
+fn make_text_glyph_instance(
+    req: &GlyphRequest,
+    x_dip: f32,
+    req_scale: f32,
+    entry: AtlasEntry,
+    dpi: f32,
+    ascent_px: f32,
+    pixel_aligned_1to1: bool,
+) -> GlyphGpuInstance {
+    let is_1to1 = pixel_aligned_1to1 && (req_scale - 1.0).abs() < 0.001;
+    let (dst_x, dst_y, dst_w, dst_h) = if is_1to1 {
+        (
+            (x_dip * dpi).round() + entry.bearing_x as f32,
+            (req.y * dpi).round() + ascent_px + entry.bearing_y as f32,
+            entry.w as f32,
+            entry.h as f32,
+        )
+    } else {
+        (
+            x_dip * dpi + entry.bearing_x as f32 * req_scale,
+            req.y * dpi + (ascent_px + entry.bearing_y as f32) * req_scale,
+            entry.w as f32 * req_scale,
+            entry.h as f32 * req_scale,
+        )
+    };
+    GlyphGpuInstance {
+        pos: [dst_x, dst_y],
+        size: [dst_w, dst_h],
+        uv_pos: [entry.x as f32, entry.y as f32],
+        uv_size: [entry.w as f32, entry.h as f32],
+        fg_color: req.color,
     }
 }
 
@@ -1320,4 +1631,34 @@ fn create_dynamic_buffer(
             .map_err(|e| GuiError::Platform(format!("CreateBuffer failed: {e}")))?;
     }
     buf.ok_or_else(|| GuiError::Platform("CreateBuffer returned null".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::snap_quad_edges_px;
+
+    #[test]
+    fn test_snap_quad_edges_px_fractional_dpi() {
+        // 125% DPI: x0_px = 31, w_px = 13 -> logical 24.8 + 10.4 has 1-ULP f32 drift vs 35.2,
+        // yet independent edge snapping matches x1 == next_x0 == 44.0 identically.
+        let s = 1.25_f32;
+        let (p0, sz0) = snap_quad_edges_px(31.0 / s, 53.0 / s, 13.0 / s, 21.0 / s, s);
+        let (p1, sz1) = snap_quad_edges_px(44.0 / s, 53.0 / s, 13.0 / s, 21.0 / s, s);
+        assert_eq!(p0, [31.0, 53.0]);
+        assert_eq!(sz0, [13.0, 21.0]);
+        assert_eq!(p1, [44.0, 53.0]);
+        assert_eq!(sz1, [13.0, 21.0]);
+        assert_eq!(p0[0] + sz0[0], p1[0]);
+
+        // 175% DPI: 80 adjacent 19px columns stay completely seam-free.
+        let s175 = 1.75_f32;
+        for col in 0..80u32 {
+            let x0 = (7.0 + col as f32 * 19.0) / s175;
+            let x1 = (7.0 + (col + 1) as f32 * 19.0) / s175;
+            let (pa, sza) = snap_quad_edges_px(x0, 74.0 / s175, 19.0 / s175, 34.0 / s175, s175);
+            let (pb, _) = snap_quad_edges_px(x1, 74.0 / s175, 19.0 / s175, 34.0 / s175, s175);
+            assert_eq!(pa[0] + sza[0], pb[0]);
+            assert_eq!(sza, [19.0, 34.0]);
+        }
+    }
 }

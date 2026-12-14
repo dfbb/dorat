@@ -84,6 +84,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsFontSummary => "Fuente: {family} ({size}pt)",
         StrKey::SettingsBrowseFonts => "Explorar fuentes...",
         StrKey::SettingsFontSizeReset => "Tamaño: {size}pt (Restabl.)",
+        StrKey::SettingsMinimumContrastLabel => "Contraste mínimo: {value}",
 
         // Settings -> Terminal
         StrKey::SettingsShellBufferCardTitle => "Shell y búfer",
@@ -175,8 +176,11 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::ModalThemesFilterDark => "Oscuro",
         StrKey::ModalThemesFilterLight => "Claro",
         StrKey::ModalThemesTargetSingle => "Individual",
+        StrKey::ModalThemesMore => "Más (+{count})",
         StrKey::ModalFontsTitle => "Fuentes",
         StrKey::ModalFontsSearchPlaceholder => "Buscar fuentes monoespacio...",
+        StrKey::ModalFontsSectionBuiltIn => "Integradas",
+        StrKey::ModalFontsSectionSystem => "Sistema",
         StrKey::ModalRenameWorkspaceTitle => "Renombrar espacio",
         StrKey::ModalRenameWorkspacePrompt => "Deja vacío para un espacio sin nombre:",
         StrKey::ModalRenameWorkspacePlaceholder => "Nombre del espacio",
@@ -288,7 +292,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::MenuSettings => "Ajustes\u{2026}",
         StrKey::MenuQuitDorat => "Salir de dorat\u{2026}",
         StrKey::MenuQuitStopServer => "Salir y detener servidor",
-        StrKey::MenuShell => "Shell",
+        StrKey::MenuWorkspace => "Espacio",
         StrKey::MenuEdit => "Edición",
         StrKey::MenuView => "Visualización",
         StrKey::MenuWindow => "Ventana",

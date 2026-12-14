@@ -84,6 +84,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsFontSummary => "글꼴: {family} ({size}pt)",
         StrKey::SettingsBrowseFonts => "글꼴 찾아보기...",
         StrKey::SettingsFontSizeReset => "크기: {size}pt (재설정)",
+        StrKey::SettingsMinimumContrastLabel => "최소 대비: {value}",
 
         // Settings -> Terminal
         StrKey::SettingsShellBufferCardTitle => "셸 및 버퍼",
@@ -175,8 +176,11 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::ModalThemesFilterDark => "어둡게",
         StrKey::ModalThemesFilterLight => "밝게",
         StrKey::ModalThemesTargetSingle => "단일",
+        StrKey::ModalThemesMore => "더 보기 (+{count})",
         StrKey::ModalFontsTitle => "글꼴",
         StrKey::ModalFontsSearchPlaceholder => "고정폭 글꼴 검색...",
+        StrKey::ModalFontsSectionBuiltIn => "내장",
+        StrKey::ModalFontsSectionSystem => "시스템",
         StrKey::ModalRenameWorkspaceTitle => "작업 공간 이름 변경",
         StrKey::ModalRenameWorkspacePrompt => "이름 없는 작업 공간으로 두려면 비워 두세요:",
         StrKey::ModalRenameWorkspacePlaceholder => "작업 공간 이름",
@@ -288,7 +292,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::MenuSettings => "설정\u{2026}",
         StrKey::MenuQuitDorat => "dorat 종료\u{2026}",
         StrKey::MenuQuitStopServer => "종료 및 서버 중지",
-        StrKey::MenuShell => "셸",
+        StrKey::MenuWorkspace => "작업 공간",
         StrKey::MenuEdit => "편집",
         StrKey::MenuView => "보기",
         StrKey::MenuWindow => "윈도우",

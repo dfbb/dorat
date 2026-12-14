@@ -5,14 +5,16 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use dorat_client::{
-    ACTIVE_IDLE_TTL, ActiveModal, ChromeLayout, ChromeViewState, ClientAction, ClientRuntime,
-    ClientViewError, EXIT_BANNER_HEIGHT, EchoMode, Endpoint, HitTarget, IconAtlasKind,
-    IconInstance, MAX_BACKGROUND_LRU_REPLICAS, MAX_LIVE_REPLICAS, ModalAction, PlatformChrome,
-    PopoverAction, PopoverKind, PreparedScene, RemoteConnectStage, RemoteLoginReturn,
-    RemoteStopReason, RenderKey, STALE_PREDICTION_TIMEOUT, SUPPRESS_COOLDOWN, SettingsCategory,
-    SettingsFieldId, TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT,
-    TextFieldState, TopBarMetrics, WindowSessionView, box_drawing_rects, build_scene,
-    coalesce_outbound_frames, is_box_drawing_or_block, is_powerline, min_desktop_window_size,
+    ACTIVE_IDLE_TTL, ActiveModal, CellSpan, ChromeLayout, ChromeViewState, ClientAction,
+    ClientRuntime, ClientViewError, EXIT_BANNER_HEIGHT, EchoMode, Endpoint, GlyphKind, HitTarget,
+    IconAtlasKind, IconInstance, MAX_BACKGROUND_LRU_REPLICAS, MAX_LIVE_REPLICAS, ModalAction,
+    PlatformChrome, PopoverAction, PopoverKind, PreparedScene, RectF, RemoteConnectStage,
+    RemoteLoginReturn, RemoteStopReason, RenderKey, STALE_PREDICTION_TIMEOUT, SUPPRESS_COOLDOWN,
+    SceneRenderOpts, SettingsCategory, SettingsFieldId, TERMINAL_BOTTOM_PADDING_PT,
+    TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TextFieldState, TopBarMetrics,
+    WindowSessionView, box_drawing_rects, build_scene, build_scene_with_opts,
+    coalesce_outbound_frames, is_box_drawing_or_block, is_powerline, is_procedural_mask_glyph,
+    min_desktop_window_size, rasterize_procedural_mask, snap_terminal_grid,
 };
 use dorat_core::Rgb;
 use dorat_core::config::Config;
@@ -495,25 +497,40 @@ fn test_topbar_exact_control_order_and_hit_testing() {
 #[test]
 fn test_box_drawing_graphemes_and_version_skew_fallback() {
     // 1. Every single codepoint in U+2500..=U+259F (160 chars) + Powerline U+E0B0..=U+E0BF
-    // must produce non-empty procedural quads strictly bounded inside [0, cw] x [0, ch].
+    // must produce either non-empty snapped procedural quads (straight box drawing & blocks)
+    // or a non-empty anti-aliased procedural coverage mask (Powerline, rounded corners, diagonals).
     let cw = 10.0_f32;
     let ch = 20.0_f32;
     for cp in (0x2500u32..=0x259Fu32).chain(0xE0B0u32..=0xE0BFu32) {
         let c = char::from_u32(cp).unwrap();
         assert!(is_box_drawing_or_block(c) || is_powerline(c));
-        let rects = box_drawing_rects(c, cw, ch)
-            .unwrap_or_else(|| panic!("expected procedural rects for U+{cp:04X}"));
-        assert!(
-            !rects.is_empty(),
-            "expected at least one rect for U+{cp:04X}"
-        );
-        for r in &rects {
-            assert!(r.x >= 0.0 && r.y >= 0.0, "U+{cp:04X} negative coord");
+        if is_procedural_mask_glyph(c) {
             assert!(
-                r.x + r.w <= cw + 0.01 && r.y + r.h <= ch + 0.01,
-                "U+{cp:04X} overflowed cell bounds: {r:?}"
+                box_drawing_rects(c, cw, ch).is_none(),
+                "procedural mask glyph U+{cp:04X} must not emit legacy quads"
             );
-            assert!(r.alpha > 0.0 && r.alpha <= 1.0);
+            let mask = rasterize_procedural_mask(c, cw as u32, ch as u32)
+                .unwrap_or_else(|| panic!("expected procedural mask for U+{cp:04X}"));
+            assert_eq!(mask.len(), (cw as usize) * (ch as usize));
+            assert!(
+                mask.iter().any(|&a| a > 0),
+                "expected non-empty mask coverage for U+{cp:04X}"
+            );
+        } else {
+            let rects = box_drawing_rects(c, cw, ch)
+                .unwrap_or_else(|| panic!("expected procedural rects for U+{cp:04X}"));
+            assert!(
+                !rects.is_empty(),
+                "expected at least one rect for U+{cp:04X}"
+            );
+            for r in &rects {
+                assert!(r.x >= 0.0 && r.y >= 0.0, "U+{cp:04X} negative coord");
+                assert!(
+                    r.x + r.w <= cw + 0.01 && r.y + r.h <= ch + 0.01,
+                    "U+{cp:04X} overflowed cell bounds: {r:?}"
+                );
+                assert!(r.alpha > 0.0 && r.alpha <= 1.0);
+            }
         }
     }
     assert!(box_drawing_rects('A', cw, ch).is_none());
@@ -536,8 +553,10 @@ fn test_box_drawing_graphemes_and_version_skew_fallback() {
         None,
     )
     .unwrap();
-    // Write box-drawing "┌─█▒", ZWJ emoji "👨‍💻", and underlined/struck text "XY"
-    term.vt_write("┌─█▒\u{1f468}\u{200d}\u{1f4bb}\x1b[4;9;53mXY\x1b[0m".as_bytes());
+    // Write box-drawing "┌─█▒", ZWJ emoji "👨‍💻", underlined/struck text "XY", and mask glyphs "\u{e0b0}╭╱"
+    term.vt_write(
+        "┌─█▒\u{1f468}\u{200d}\u{1f4bb}\x1b[4;9;53mXY\x1b[0m\u{e0b0}\u{256d}\u{2571}".as_bytes(),
+    );
     term.set_selection_viewport((6, 0), (7, 0), false).unwrap();
 
     let mut rs = dorat_vt::RenderState::new().unwrap();
@@ -566,15 +585,30 @@ fn test_box_drawing_graphemes_and_version_skew_fallback() {
         Some("你好"),
     );
 
-    // Box drawing / block elements must NOT appear in text glyphs.
+    // Straight box drawing / block elements must NOT appear in text glyphs;
+    // procedural mask glyphs must emit GlyphKind::ProceduralMask.
     for g in &scene.glyphs {
         if g.grapheme.len() == 1 {
-            assert!(
-                !is_box_drawing_or_block(g.grapheme[0]),
-                "box drawing char {:?} should be rendered as quad, not font glyph",
-                g.grapheme[0]
-            );
+            let ch = g.grapheme[0];
+            if is_procedural_mask_glyph(ch) {
+                assert_eq!(g.kind, GlyphKind::ProceduralMask);
+                assert_eq!(g.draw_constraint_cells, 1);
+            } else {
+                assert!(
+                    !is_box_drawing_or_block(ch),
+                    "box drawing char {ch:?} should be rendered as quad, not font glyph"
+                );
+            }
         }
+    }
+    for expected_mask in ['\u{e0b0}', '\u{256d}', '\u{2571}'] {
+        let mask_glyph = scene
+            .glyphs
+            .iter()
+            .find(|g| g.grapheme.as_slice() == [expected_mask])
+            .unwrap_or_else(|| panic!("expected ProceduralMask glyph for {expected_mask:?}"));
+        assert_eq!(mask_glyph.kind, GlyphKind::ProceduralMask);
+        assert_eq!(mask_glyph.draw_constraint_cells, 1);
     }
     assert!(
         scene.bg_quads.len() >= 6,
@@ -4827,13 +4861,27 @@ fn test_remote_server_stopped_host_disabled_and_ws_1008_revocation_recovery() {
             .unwrap();
             ws.send(Message::Binary(encode_frame(&welcome))).await.unwrap();
             ws.send(Message::Binary(encode_frame(&snap))).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            // Wait for the client's post-snapshot frame (e.g. AttachTab) so we deterministically
+            // know initial sync completed AND drain unread client bytes from the TCP recv buffer
+            // before closing (on Windows Winsock, closing with unread recv data sends TCP RST and
+            // can discard the in-flight Close(1008) frame).
+            let _ = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
             ws.send(Message::Close(Some(CloseFrame {
                 code: CloseCode::Policy,
                 reason: "password changed".into(),
             })))
             .await
             .unwrap();
+            // Complete the RFC 6455 closing handshake before dropping the TCP stream so Winsock
+            // delivers Close(1008) cleanly instead of resetting the peer socket.
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(item) = ws.next().await {
+                    if matches!(item, Ok(Message::Close(_)) | Err(_)) {
+                        break;
+                    }
+                }
+            })
+            .await;
         });
     });
 
@@ -4987,4 +5035,696 @@ fn test_carbon_review_edit_url_cancel_open_settings_guard_and_local_host_label()
             ..
         } if host_display == t(Language::En, StrKey::CommonLocalServer)
     ));
+}
+
+fn make_synth_cell(
+    grapheme: &[char],
+    cell_span: u8,
+    fg: dorat_vt::Rgb,
+    bg: Option<dorat_vt::Rgb>,
+    flags: dorat_vt::CellFlags,
+) -> dorat_vt::RenderCell {
+    dorat_vt::RenderCell {
+        grapheme: smallvec::SmallVec::from_slice(grapheme),
+        cell_span,
+        fg,
+        bg,
+        underline_color: None,
+        flags,
+    }
+}
+
+fn make_synth_frame(
+    cols: u16,
+    rows_data: Vec<dorat_vt::RenderRow>,
+    cursor: dorat_vt::CursorRenderState,
+    default_fg: dorat_vt::Rgb,
+    default_bg: dorat_vt::Rgb,
+) -> dorat_vt::RenderFrame {
+    let rows = rows_data.len().max(1) as u16;
+    dorat_vt::RenderFrame {
+        cols,
+        rows,
+        dirty: dorat_vt::RenderDirty::Full,
+        cursor,
+        default_fg,
+        default_bg,
+        cursor_color: None,
+        rows_data,
+    }
+}
+
+fn hidden_cursor() -> dorat_vt::CursorRenderState {
+    dorat_vt::CursorRenderState {
+        visible: false,
+        viewport_visible: false,
+        col: 0,
+        row: 0,
+        wide_tail: false,
+        style: dorat_vt::CursorStyle::Block,
+        blinking: false,
+        password_input: false,
+    }
+}
+
+#[test]
+fn test_fractional_dpi_adjacent_bg_edges_match() {
+    let theme = resolve_theme_spec("Catppuccin Mocha", true, &[]);
+    let palette = derive_chrome_palette(&theme);
+    let default_fg = dorat_vt::Rgb::new(220, 220, 220);
+    let default_bg = dorat_vt::Rgb::new(24, 24, 32);
+    let cursor_rgb = dorat_vt::Rgb::new(12, 234, 56);
+
+    for (backing_scale, vp_x, vp_y, cell_w, cell_h) in [
+        (1.25_f32, 31.0 / 1.25, 42.0_f32, 13.0 / 1.25, 23.0 / 1.25),
+        (1.5_f32, 4.0_f32, 42.0_f32, 13.0 / 1.5, 25.0 / 1.5),
+    ] {
+        let cells = vec![
+            make_synth_cell(
+                &['a'],
+                1,
+                default_fg,
+                Some(dorat_vt::Rgb::new(40, 50, 60)),
+                dorat_vt::CellFlags::default(),
+            ),
+            make_synth_cell(
+                &['b'],
+                1,
+                default_fg,
+                Some(dorat_vt::Rgb::new(60, 70, 80)),
+                dorat_vt::CellFlags::default(),
+            ),
+            make_synth_cell(
+                &['c'],
+                1,
+                default_fg,
+                Some(dorat_vt::Rgb::new(80, 90, 100)),
+                dorat_vt::CellFlags::default(),
+            ),
+            make_synth_cell(
+                &['d'],
+                1,
+                default_fg,
+                Some(dorat_vt::Rgb::new(100, 110, 120)),
+                dorat_vt::CellFlags::default(),
+            ),
+            make_synth_cell(&[' '], 1, default_fg, None, dorat_vt::CellFlags::default()),
+            make_synth_cell(&[' '], 1, default_fg, None, dorat_vt::CellFlags::default()),
+        ];
+        let mut frame = make_synth_frame(
+            6,
+            vec![dorat_vt::RenderRow {
+                y: 0,
+                dirty: true,
+                cells,
+            }],
+            dorat_vt::CursorRenderState {
+                visible: true,
+                viewport_visible: true,
+                col: 2,
+                row: 0,
+                wide_tail: false,
+                style: dorat_vt::CursorStyle::Underline,
+                blinking: false,
+                password_input: false,
+            },
+            default_fg,
+            default_bg,
+        );
+        frame.cursor_color = Some(cursor_rgb);
+
+        let mut chrome = ChromeLayout::compute(
+            PlatformChrome::Windows,
+            1024.0,
+            720.0,
+            &ChromeViewState::default(),
+        );
+        chrome.terminal_viewport = RectF::new(vp_x, vp_y, 800.0, 600.0);
+        chrome.hovered_url_spans = vec![CellSpan {
+            row: 0,
+            col_start: 1,
+            col_end: 4,
+        }];
+
+        let scene = build_scene_with_opts(
+            Some(&frame),
+            chrome,
+            &theme,
+            &palette,
+            cell_w,
+            cell_h,
+            1.0,
+            true,
+            Some("ab"),
+            0,
+            SceneRenderOpts {
+                backing_scale,
+                minimum_contrast: 1.0,
+            },
+        );
+        let grid = scene.terminal_snapped_grid;
+        assert_eq!(grid.scale, backing_scale);
+        if (backing_scale - 1.25).abs() < 1e-6 {
+            assert_eq!(grid.origin_x_px, 31.0);
+            assert_eq!(grid.cell_w_px, 13.0);
+        }
+
+        // Adjacent cell bg quads must share exact integer physical-pixel edges.
+        assert_eq!(scene.bg_quads.len(), 4);
+        for pair in scene.bg_quads.windows(2) {
+            assert_eq!(
+                ((pair[0].x + pair[0].w) * backing_scale).round(),
+                (pair[1].x * backing_scale).round(),
+                "adjacent bg quads drifted at backing_scale={backing_scale}"
+            );
+        }
+
+        // URL hover underline shares snapped origin and cell width.
+        let ul_color = palette.accent.to_f32_rgba(0.95);
+        let ul_quad = scene
+            .overlay_quads
+            .iter()
+            .find(|q| q.color == ul_color && q.y >= vp_y - 1.0)
+            .expect("URL hover underline quad");
+        assert_eq!(
+            (ul_quad.x * backing_scale).round(),
+            grid.origin_x_px + grid.cell_w_px
+        );
+        assert_eq!(
+            ((ul_quad.x + ul_quad.w) * backing_scale).round(),
+            grid.origin_x_px + 4.0 * grid.cell_w_px
+        );
+
+        // Non-block cursor shares snapped origin and cell width.
+        let cur_color = Rgb::new(cursor_rgb.r, cursor_rgb.g, cursor_rgb.b).to_f32_rgba(1.0);
+        let cur_quad = scene
+            .overlay_quads
+            .iter()
+            .find(|q| q.color == cur_color)
+            .expect("underline cursor overlay quad");
+        assert_eq!(
+            (cur_quad.x * backing_scale).round(),
+            grid.origin_x_px + 2.0 * grid.cell_w_px
+        );
+        assert_eq!(
+            ((cur_quad.x + cur_quad.w) * backing_scale).round(),
+            grid.origin_x_px + 3.0 * grid.cell_w_px
+        );
+
+        // IME preedit rect aligns to the exact same snapped grid origin.
+        let ime = scene.ime_cursor_rect.expect("IME preedit rect");
+        assert_eq!(
+            (ime.x * backing_scale).round(),
+            grid.origin_x_px + 2.0 * grid.cell_w_px
+        );
+        assert_eq!((ime.y * backing_scale).round(), grid.origin_y_px);
+        assert_eq!(
+            ((ime.x + ime.w) * backing_scale).round(),
+            grid.origin_x_px + 4.0 * grid.cell_w_px
+        );
+    }
+}
+
+#[test]
+fn test_snapped_grid_hit_test_175_dpi() {
+    let vp = RectF::new(4.0, 42.0, 900.0, 600.0);
+    let tf = dorat_core::grid::ViewportTransform::unscaled(80, 25, 19.0 / 1.75, 34.0 / 1.75);
+    let grid = snap_terminal_grid(vp, &tf, 1.75);
+    assert_eq!(grid.origin_x_px, 7.0);
+    assert_eq!(grid.origin_y_px, 74.0);
+    assert_eq!(grid.cell_w_px, 19.0);
+    assert_eq!(grid.cell_h_px, 34.0);
+    assert_eq!(grid.scale, 1.75);
+
+    assert_eq!(grid.hit_test_cell_px(482.0, 74.0, 80, 25), Some((25, 0)));
+    assert_eq!(grid.hit_test_cell_px(481.9, 74.0, 80, 25), Some((24, 0)));
+    assert_eq!(grid.hit_test_cell_px(6.9, 74.0, 80, 25), None);
+    assert_eq!(grid.hit_test_cell_px(7.0, 73.9, 80, 25), None);
+    assert_eq!(
+        grid.hit_test_cell_px(7.0 + 80.0 * 19.0, 74.0, 80, 25),
+        None
+    );
+    assert_eq!(grid.hit_test_cell_px(482.0, 74.0, 0, 25), None);
+    let (ox, oy) = grid.origin_pt();
+    assert!((ox - 7.0 / 1.75).abs() < 1e-6);
+    assert!((oy - 74.0 / 1.75).abs() < 1e-6);
+}
+
+#[test]
+fn test_ligature_grouping_exclusions_and_cursor_split() {
+    let theme = resolve_theme_spec("Catppuccin Mocha", true, &[]);
+    let palette = derive_chrome_palette(&theme);
+    let fg = dorat_vt::Rgb::new(220, 220, 220);
+    let bg = dorat_vt::Rgb::new(24, 24, 32);
+
+    let build_line = |text: &str, cursor: dorat_vt::CursorRenderState| {
+        let cells: Vec<dorat_vt::RenderCell> = text
+            .chars()
+            .map(|c| make_synth_cell(&[c], 1, fg, None, dorat_vt::CellFlags::default()))
+            .collect();
+        let cols = cells.len().max(1) as u16;
+        let frame = make_synth_frame(
+            cols,
+            vec![dorat_vt::RenderRow {
+                y: 0,
+                dirty: true,
+                cells,
+            }],
+            cursor,
+            fg,
+            bg,
+        );
+        let chrome = ChromeLayout::compute(
+            PlatformChrome::MacOs,
+            1024.0,
+            720.0,
+            &ChromeViewState::default(),
+        );
+        build_scene_with_opts(
+            Some(&frame),
+            chrome,
+            &theme,
+            &palette,
+            10.0,
+            20.0,
+            1.0,
+            true,
+            None,
+            0,
+            SceneRenderOpts::default(),
+        )
+    };
+
+    // 1. Standard 2/3/4-char operator runs merge into single GlyphKind::Ligature requests.
+    let s_ops = build_line("-> === <!--", hidden_cursor());
+    assert_eq!(s_ops.glyphs.len(), 3);
+    assert_eq!(s_ops.glyphs[0].kind, GlyphKind::Ligature);
+    assert_eq!(s_ops.glyphs[0].grapheme.as_slice(), &['-', '>']);
+    assert_eq!(s_ops.glyphs[0].cell_span, 2);
+    assert_eq!(s_ops.glyphs[0].draw_constraint_cells, 2);
+    assert_eq!(s_ops.glyphs[1].kind, GlyphKind::Ligature);
+    assert_eq!(s_ops.glyphs[1].grapheme.as_slice(), &['=', '=', '=']);
+    assert_eq!(s_ops.glyphs[1].cell_span, 3);
+    assert_eq!(s_ops.glyphs[1].draw_constraint_cells, 3);
+    assert_eq!(s_ops.glyphs[2].kind, GlyphKind::Ligature);
+    assert_eq!(s_ops.glyphs[2].grapheme.as_slice(), &['<', '!', '-', '-']);
+    assert_eq!(s_ops.glyphs[2].cell_span, 4);
+    assert_eq!(s_ops.glyphs[2].draw_constraint_cells, 4);
+
+    // 2. Dividers > 4 chars ("========") emit 8 single-cell Text requests (never merging).
+    let s_div = build_line("========", hidden_cursor());
+    assert_eq!(s_div.glyphs.len(), 8);
+    assert!(s_div.glyphs.iter().all(|g| {
+        g.kind == GlyphKind::Text
+            && g.grapheme.as_slice() == ['=']
+            && g.cell_span == 1
+            && g.draw_constraint_cells == 1
+    }));
+
+    // 3. Brackets stay excluded: "foo(/*bar*/)" emits "/*" and "*/" ligatures while "(" & ")" stay Text.
+    let s_comment = build_line("foo(/*bar*/)", hidden_cursor());
+    let ligs: Vec<&[char]> = s_comment
+        .glyphs
+        .iter()
+        .filter(|g| g.kind == GlyphKind::Ligature)
+        .map(|g| g.grapheme.as_slice())
+        .collect();
+    assert_eq!(ligs, vec![&['/', '*'][..], &['*', '/'][..]]);
+    for ch in ['(', ')'] {
+        let g = s_comment
+            .glyphs
+            .iter()
+            .find(|g| g.grapheme.as_slice() == [ch])
+            .unwrap_or_else(|| panic!("expected bracket {ch:?}"));
+        assert_eq!(g.kind, GlyphKind::Text);
+        assert_eq!(g.cell_span, 1);
+    }
+
+    // 4. Block cursor on col 0 of "===" splits ALL 3 chars into Text (tail "==" must NOT merge!).
+    let s_split = build_line(
+        "===",
+        dorat_vt::CursorRenderState {
+            visible: true,
+            viewport_visible: true,
+            col: 0,
+            row: 0,
+            wide_tail: false,
+            style: dorat_vt::CursorStyle::Block,
+            blinking: false,
+            password_input: false,
+        },
+    );
+    assert_eq!(s_split.glyphs.len(), 3);
+    assert!(s_split.glyphs.iter().all(|g| {
+        g.kind == GlyphKind::Text && g.grapheme.as_slice() == ['='] && g.cell_span == 1
+    }));
+}
+
+#[test]
+fn test_minimum_contrast_wide_block_cursor_and_graphics_exemption() {
+    let mut theme = resolve_theme_spec("Catppuccin Mocha", true, &[]);
+    theme.cursor_color = Some(Rgb::new(40, 40, 45));
+    theme.cursor_text = Some(Rgb::new(50, 50, 55));
+    let palette = derive_chrome_palette(&theme);
+
+    let default_fg = dorat_vt::Rgb::new(220, 220, 220);
+    let default_bg = dorat_vt::Rgb::new(25, 25, 30);
+    let low_dark_fg = dorat_vt::Rgb::new(30, 30, 35);
+    let low_light_fg = dorat_vt::Rgb::new(235, 235, 235);
+    let light_bg = dorat_vt::Rgb::new(245, 245, 245);
+
+    // 1. Low-contrast text snaps at 3.0, stays original at 1.0; multi-codepoint graphics stay exempt.
+    let frame_contrast = make_synth_frame(
+        3,
+        vec![dorat_vt::RenderRow {
+            y: 0,
+            dirty: true,
+            cells: vec![
+                make_synth_cell(&['A'], 1, low_dark_fg, None, dorat_vt::CellFlags::default()),
+                make_synth_cell(
+                    &['B'],
+                    1,
+                    low_light_fg,
+                    Some(light_bg),
+                    dorat_vt::CellFlags::default(),
+                ),
+                make_synth_cell(
+                    &['\u{2588}', '\u{FE0E}'],
+                    1,
+                    low_dark_fg,
+                    None,
+                    dorat_vt::CellFlags::default(),
+                ),
+            ],
+        }],
+        hidden_cursor(),
+        default_fg,
+        default_bg,
+    );
+    let chrome = ChromeLayout::compute(
+        PlatformChrome::MacOs,
+        1024.0,
+        720.0,
+        &ChromeViewState::default(),
+    );
+    let scene_off = build_scene_with_opts(
+        Some(&frame_contrast),
+        chrome.clone(),
+        &theme,
+        &palette,
+        10.0,
+        20.0,
+        1.0,
+        true,
+        None,
+        0,
+        SceneRenderOpts {
+            backing_scale: 1.0,
+            minimum_contrast: 1.0,
+        },
+    );
+    let scene_on = build_scene_with_opts(
+        Some(&frame_contrast),
+        chrome.clone(),
+        &theme,
+        &palette,
+        10.0,
+        20.0,
+        1.0,
+        true,
+        None,
+        0,
+        SceneRenderOpts {
+            backing_scale: 1.0,
+            minimum_contrast: 3.0,
+        },
+    );
+
+    let orig_dark_rgba = Rgb::new(30, 30, 35).to_f32_rgba(1.0);
+    let orig_light_rgba = Rgb::new(235, 235, 235).to_f32_rgba(1.0);
+    let white_rgba = Rgb::new(255, 255, 255).to_f32_rgba(1.0);
+    let black_rgba = Rgb::new(0, 0, 0).to_f32_rgba(1.0);
+
+    fn find_glyph<'a>(
+        scene: &'a dorat_client::SceneFrame,
+        chars: &[char],
+    ) -> &'a dorat_client::GlyphRequest {
+        scene
+            .glyphs
+            .iter()
+            .find(|g| g.grapheme.as_slice() == chars)
+            .expect("expected glyph")
+    }
+    assert_eq!(find_glyph(&scene_off, &['A']).color, orig_dark_rgba);
+    assert_eq!(find_glyph(&scene_off, &['B']).color, orig_light_rgba);
+    assert_eq!(
+        find_glyph(&scene_off, &['\u{2588}', '\u{FE0E}']).color,
+        orig_dark_rgba
+    );
+
+    assert_eq!(find_glyph(&scene_on, &['A']).color, white_rgba);
+    assert_eq!(find_glyph(&scene_on, &['B']).color, black_rgba);
+    assert_eq!(
+        find_glyph(&scene_on, &['\u{2588}', '\u{FE0E}']).color,
+        orig_dark_rgba,
+        "multi-codepoint graphics cell must stay exempt from minimum_contrast"
+    );
+
+    // 2. Wide-char block cursor with wide_tail == true on col 1 of 2-cell CJK at col 0.
+    let frame_wide_cur = make_synth_frame(
+        2,
+        vec![dorat_vt::RenderRow {
+            y: 0,
+            dirty: true,
+            cells: vec![
+                make_synth_cell(
+                    &['中'],
+                    2,
+                    default_fg,
+                    Some(dorat_vt::Rgb::new(0, 0, 200)),
+                    dorat_vt::CellFlags::default(),
+                ),
+                make_synth_cell(
+                    &[],
+                    0,
+                    default_fg,
+                    Some(dorat_vt::Rgb::new(200, 0, 0)),
+                    dorat_vt::CellFlags::default(),
+                ),
+            ],
+        }],
+        dorat_vt::CursorRenderState {
+            visible: true,
+            viewport_visible: true,
+            col: 1,
+            row: 0,
+            wide_tail: true,
+            style: dorat_vt::CursorStyle::Block,
+            blinking: false,
+            password_input: false,
+        },
+        default_fg,
+        default_bg,
+    );
+    let scene_wide = build_scene_with_opts(
+        Some(&frame_wide_cur),
+        chrome,
+        &theme,
+        &palette,
+        10.0,
+        20.0,
+        1.0,
+        true,
+        None,
+        0,
+        SceneRenderOpts {
+            backing_scale: 1.0,
+            minimum_contrast: 3.0,
+        },
+    );
+
+    // Exactly ONE 2-cell cursor_rgb quad starting at col 0; tail spacer bg must NOT paint over it.
+    assert_eq!(scene_wide.bg_quads.len(), 1);
+    let cur_quad = scene_wide.bg_quads[0];
+    assert_eq!(cur_quad.color, Rgb::new(40, 40, 45).to_f32_rgba(1.0));
+    assert!((cur_quad.x - scene_wide.terminal_snapped_grid.origin_pt().0).abs() < 1e-4);
+    assert!((cur_quad.w - 20.0).abs() < 1e-4);
+
+    // Cursor text contrast evaluated against (cursor_text_rgb=(50,50,55), cursor_rgb=(40,40,45)) -> white.
+    let cjk_glyph = find_glyph(&scene_wide, &['中']);
+    assert_eq!(cjk_glyph.color, white_rgba);
+}
+
+#[test]
+fn test_nerd_symbol_borrowing_safety() {
+    let theme = resolve_theme_spec("Catppuccin Mocha", true, &[]);
+    let palette = derive_chrome_palette(&theme);
+    let fg = dorat_vt::Rgb::new(220, 220, 220);
+    let bg = dorat_vt::Rgb::new(24, 24, 32);
+    let sym = '\u{F012}';
+    let other_sym = '\u{F013}';
+
+    let eval_symbol = |cells: Vec<dorat_vt::RenderCell>,
+                       cursor_col: Option<u16>,
+                       target_ch: char|
+     -> (GlyphKind, u8) {
+        let cols = cells.len() as u16;
+        let cursor = match cursor_col {
+            Some(col) => dorat_vt::CursorRenderState {
+                visible: true,
+                viewport_visible: true,
+                col,
+                row: 0,
+                wide_tail: false,
+                style: dorat_vt::CursorStyle::Block,
+                blinking: false,
+                password_input: false,
+            },
+            None => hidden_cursor(),
+        };
+        let frame = make_synth_frame(
+            cols,
+            vec![dorat_vt::RenderRow {
+                y: 0,
+                dirty: true,
+                cells,
+            }],
+            cursor,
+            fg,
+            bg,
+        );
+        let chrome = ChromeLayout::compute(
+            PlatformChrome::MacOs,
+            1024.0,
+            720.0,
+            &ChromeViewState::default(),
+        );
+        let scene = build_scene_with_opts(
+            Some(&frame),
+            chrome,
+            &theme,
+            &palette,
+            10.0,
+            20.0,
+            1.0,
+            true,
+            None,
+            0,
+            SceneRenderOpts::default(),
+        );
+        let g = scene
+            .glyphs
+            .iter()
+            .find(|g| g.grapheme.as_slice() == [target_ch])
+            .expect("expected Nerd Font symbol glyph");
+        (g.kind, g.draw_constraint_cells)
+    };
+
+    let cell = |ch: &[char]| make_synth_cell(ch, 1, fg, None, dorat_vt::CellFlags::default());
+
+    // Allowed: followed by space / EN SPACE / NUL / empty with matching bg & selection, no cursor, non-symbol prev.
+    assert_eq!(
+        eval_symbol(vec![cell(&['A']), cell(&[sym]), cell(&[' '])], None, sym),
+        (GlyphKind::NerdSymbol, 2)
+    );
+    assert_eq!(
+        eval_symbol(vec![cell(&[sym]), cell(&['\u{2002}'])], None, sym),
+        (GlyphKind::NerdSymbol, 2)
+    );
+    assert_eq!(
+        eval_symbol(vec![cell(&[sym]), cell(&['\0'])], None, sym),
+        (GlyphKind::NerdSymbol, 2)
+    );
+    assert_eq!(
+        eval_symbol(vec![cell(&[sym]), cell(&[])], None, sym),
+        (GlyphKind::NerdSymbol, 2)
+    );
+    // Allowed: preceded by graphics Powerline cell.
+    assert_eq!(
+        eval_symbol(
+            vec![cell(&['\u{E0B0}']), cell(&[sym]), cell(&[' '])],
+            None,
+            sym
+        ),
+        (GlyphKind::NerdSymbol, 2)
+    );
+
+    // Blocked: next cell has different bg.
+    assert_eq!(
+        eval_symbol(
+            vec![
+                cell(&[sym]),
+                make_synth_cell(
+                    &[' '],
+                    1,
+                    fg,
+                    Some(dorat_vt::Rgb::new(80, 0, 0)),
+                    dorat_vt::CellFlags::default()
+                ),
+            ],
+            None,
+            sym
+        ),
+        (GlyphKind::NerdSymbol, 1)
+    );
+
+    // Blocked: next cell selected while symbol unselected.
+    let sel_flags = dorat_vt::CellFlags {
+        selected: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        eval_symbol(
+            vec![cell(&[sym]), make_synth_cell(&[' '], 1, fg, None, sel_flags)],
+            None,
+            sym
+        ),
+        (GlyphKind::NerdSymbol, 1)
+    );
+
+    // Blocked: cursor on symbol cell or on next blank cell.
+    assert_eq!(
+        eval_symbol(vec![cell(&[sym]), cell(&[' '])], Some(0), sym),
+        (GlyphKind::NerdSymbol, 1)
+    );
+    assert_eq!(
+        eval_symbol(vec![cell(&[sym]), cell(&[' '])], Some(1), sym),
+        (GlyphKind::NerdSymbol, 1)
+    );
+
+    // Blocked: next cell is non-space.
+    assert_eq!(
+        eval_symbol(vec![cell(&[sym]), cell(&['x'])], None, sym),
+        (GlyphKind::NerdSymbol, 1)
+    );
+
+    // Blocked: previous cell is a non-graphics Nerd Font symbol.
+    assert_eq!(
+        eval_symbol(
+            vec![cell(&[other_sym]), cell(&[sym]), cell(&[' '])],
+            None,
+            sym
+        ),
+        (GlyphKind::NerdSymbol, 1)
+    );
+
+    // Blocked: at end of row.
+    assert_eq!(
+        eval_symbol(vec![cell(&[sym])], None, sym),
+        (GlyphKind::NerdSymbol, 1)
+    );
+
+    // Native double-width Nerd Font symbol (cell_span == 2) always stays 2.
+    assert_eq!(
+        eval_symbol(
+            vec![
+                make_synth_cell(&[sym], 2, fg, None, dorat_vt::CellFlags::default()),
+                make_synth_cell(&[], 0, fg, None, dorat_vt::CellFlags::default()),
+                cell(&['x']),
+            ],
+            Some(0),
+            sym
+        ),
+        (GlyphKind::NerdSymbol, 2)
+    );
 }

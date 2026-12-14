@@ -17,7 +17,7 @@ pub mod transport;
 
 pub use box_drawing::{
     BoxRect, MAX_BOX_RECTS, box_drawing_rects, is_box_drawing_or_block, is_powerline,
-    is_procedural_glyph,
+    is_procedural_glyph, is_procedural_mask_glyph, rasterize_procedural_mask,
 };
 pub use chrome::{
     ChromeButton, ChromeLayout, ChromeViewState, EXIT_BANNER_HEIGHT, EmptyStateLayout,
@@ -35,21 +35,22 @@ pub use local_echo::{
 };
 pub use modals::{
     ActiveModal, ContextMenuAction, ContextMenuItemLayout, ContextMenuLayout, ContextMenuState,
-    InlineTabRename, ModalAction, ModalButtonVisual, ModalFontRowVisual, ModalIconTileVisual,
-    ModalLabelVisual, ModalLayout, ModalLayoutInput, ModalProgressBarVisual, ModalSectionCard,
-    ModalSwatchCardVisual, ModalTextFieldVisual, RemoteLoginReturn, RemoteStopReason,
-    SettingsCategory, SettingsFieldId, SettingsFields, ThemeFilter, ThemeSwatchPreview,
-    ThemeTargetMode, build_theme_swatches, clamp_modal_rect, compose_theme_spec,
-    compute_context_menu_layout, compute_modal_layout,
+    InlineTabRename, MinimumContrastPreset, ModalAction, ModalButtonVisual, ModalFontRowVisual,
+    ModalIconTileVisual, ModalLabelVisual, ModalLayout, ModalLayoutInput, ModalProgressBarVisual,
+    ModalSectionCard, ModalSwatchCardVisual, ModalTextFieldVisual, RemoteLoginReturn,
+    RemoteStopReason, SettingsCategory, SettingsFieldId, SettingsFields, ThemeFilter,
+    ThemeSwatchPreview, ThemeTargetMode, build_theme_swatches, clamp_modal_rect,
+    compose_theme_spec, compute_context_menu_layout, compute_modal_layout,
 };
 pub use render_scene::{
-    GlyphRequest, IconAtlasKind, IconInstance, OverlayLayer, QuadInstance,
-    STATUS_ANIM_FAST_STEP_MS, STATUS_ANIM_IDLE_STEP_MS, SceneFrame, build_scene,
-    build_scene_with_status_anim, status_anim_frame_at_elapsed, status_anim_step_ms,
+    GlyphKind, GlyphRequest, IconAtlasKind, IconInstance, OverlayLayer, QuadInstance,
+    STATUS_ANIM_FAST_STEP_MS, STATUS_ANIM_IDLE_STEP_MS, SceneFrame, SceneRenderOpts, SnappedGrid,
+    build_scene, build_scene_with_opts, build_scene_with_status_anim, snap_terminal_grid,
+    status_anim_frame_at_elapsed, status_anim_step_ms,
 };
 pub use runtime::{
     ClientAction, ClientError, ClientRuntime, PreparedScene, REMOTE_INITIAL_CONNECT_TIMEOUT,
-    RenderKey, coalesce_outbound_frames,
+    RenderKey, WorkspaceMenuEntry, coalesce_outbound_frames,
 };
 pub use session_view::{
     ClientViewError, MAX_BACKGROUND_LRU_REPLICAS, MAX_LIVE_REPLICAS, SYNC_OUTPUT_MAX_HOLD,

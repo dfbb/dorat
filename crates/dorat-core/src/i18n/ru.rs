@@ -84,6 +84,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsFontSummary => "Шрифт: {family} ({size}pt)",
         StrKey::SettingsBrowseFonts => "Выбрать шрифт...",
         StrKey::SettingsFontSizeReset => "Размер: {size}pt (Сброс)",
+        StrKey::SettingsMinimumContrastLabel => "Минимальный контраст: {value}",
 
         // Settings -> Terminal
         StrKey::SettingsShellBufferCardTitle => "Shell и буфер",
@@ -175,8 +176,11 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::ModalThemesFilterDark => "Тёмные",
         StrKey::ModalThemesFilterLight => "Светлые",
         StrKey::ModalThemesTargetSingle => "Одна",
+        StrKey::ModalThemesMore => "Ещё (+{count})",
         StrKey::ModalFontsTitle => "Шрифты",
         StrKey::ModalFontsSearchPlaceholder => "Поиск моноширинных шрифтов...",
+        StrKey::ModalFontsSectionBuiltIn => "Встроенные",
+        StrKey::ModalFontsSectionSystem => "Системные",
         StrKey::ModalRenameWorkspaceTitle => "Переименовать",
         StrKey::ModalRenameWorkspacePrompt => "Оставьте пустым для пространства без имени:",
         StrKey::ModalRenameWorkspacePlaceholder => "Имя пространства",
@@ -288,7 +292,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::MenuSettings => "Настройки\u{2026}",
         StrKey::MenuQuitDorat => "Выйти из dorat\u{2026}",
         StrKey::MenuQuitStopServer => "Выйти и остановить сервер",
-        StrKey::MenuShell => "Shell",
+        StrKey::MenuWorkspace => "Пространство",
         StrKey::MenuEdit => "Правка",
         StrKey::MenuView => "Вид",
         StrKey::MenuWindow => "Окно",

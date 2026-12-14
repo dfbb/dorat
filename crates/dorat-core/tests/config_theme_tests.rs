@@ -3,14 +3,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dorat_core::Rgb;
-use dorat_core::builtin_themes::BUILTIN_THEMES;
+use dorat_core::builtin_themes::{
+    CURATED_THEME_NAMES, builtin_theme_count, builtin_themes,
+};
 use dorat_core::config::{
-    Config, ConfigPatch, ConfigWriteError, RemoteConfig, default_config_path, load_config_lenient,
-    update_config_in_place,
+    BUNDLED_FONT_BOLD, BUNDLED_FONT_REGULAR, Config, ConfigPatch, ConfigWriteError,
+    DEFAULT_MINIMUM_CONTRAST, MAX_MINIMUM_CONTRAST, MIN_MINIMUM_CONTRAST, RemoteConfig,
+    default_config_path, load_config_lenient, order_available_fonts, parse_config_lenient,
+    update_config_in_place, update_config_in_place_batch,
 };
 use dorat_core::theme::{
-    SelectionColor, ThemeError, derive_chrome_palette, ghostty_default_palette_256,
-    list_available_themes, parse_ghostty_theme, resolve_theme_spec, wcag_contrast, wcag_luminance,
+    SelectionColor, ThemeError, derive_chrome_palette, ensure_minimum_contrast,
+    ghostty_default_palette_256, is_nerd_font_symbol, list_available_themes, no_min_contrast_char,
+    parse_ghostty_theme, resolve_theme_spec, wcag_contrast, wcag_luminance,
 };
 
 struct TempDir {
@@ -56,6 +61,7 @@ fn test_corrupt_config_loads_defaults_and_refuses_in_place_write() {
         "missing config should not emit warnings, got: {warnings:?}"
     );
     assert_eq!(cfg.theme, "light:Catppuccin Latte,dark:Catppuccin Mocha");
+    assert_eq!(cfg.font_family, BUNDLED_FONT_REGULAR);
     assert_eq!(cfg.font_size, 13.0);
     assert_eq!(cfg.opacity, 1.0);
     assert_eq!(cfg.scrollback_max_bytes, 8 * 1024 * 1024);
@@ -336,44 +342,74 @@ fn test_ghostty_theme_parser_and_light_dark_resolution() {
         Err(ThemeError::InvalidPalette { .. })
     ));
 
-    // 4. All 14 built-in themes parse cleanly and satisfy WCAG contrast >= 4.5 for derived chrome.
-    assert_eq!(BUILTIN_THEMES.len(), 14);
-    let expected_builtins = [
-        "Catppuccin Mocha",
-        "Catppuccin Latte",
-        "TokyoNight",
-        "TokyoNight Day",
-        "Dracula",
-        "Gruvbox Dark",
-        "Gruvbox Light",
-        "Nord",
-        "One Half Dark",
-        "Rose Pine",
-        "Rose Pine Dawn",
-        "Solarized Dark",
-        "Solarized Light",
-        "Kanagawa Wave",
-    ];
-    for name in expected_builtins {
-        let theme = resolve_theme_spec(name, true, &[]);
-        assert_eq!(theme.name, name, "built-in theme '{name}' failed to resolve");
+    // 4. All merged Ghostty built-in themes (1250 total, including all 14 curated themes)
+    //    parse cleanly, classify into Dark/Light, and satisfy WCAG contrast >= 4.5 for derived chrome.
+    assert_eq!(CURATED_THEME_NAMES.len(), 14);
+    assert!(
+        builtin_theme_count() >= 1248,
+        "expected >= 1248 merged Ghostty built-in themes, got {}",
+        builtin_theme_count()
+    );
+    let expected_builtins = CURATED_THEME_NAMES;
+    let mut dark_count = 0usize;
+    let mut light_count = 0usize;
+    for entry in builtin_themes() {
+        let theme = entry.to_ghostty_theme();
+        if theme.is_dark() {
+            dark_count += 1;
+        } else {
+            light_count += 1;
+        }
         let chrome = derive_chrome_palette(&theme);
         let cr_bar_fg = wcag_contrast(chrome.bar_bg, chrome.fg);
         let cr_pop_fg = wcag_contrast(chrome.popover_bg, chrome.fg);
         let cr_tab_fg = wcag_contrast(chrome.tab_active_bg, chrome.fg);
         assert!(
             cr_bar_fg >= 4.5,
-            "theme '{name}' bar_bg/fg contrast {cr_bar_fg:.2} < 4.5"
+            "theme '{}' bar_bg/fg contrast {cr_bar_fg:.2} < 4.5",
+            theme.name
         );
         assert!(
             cr_pop_fg >= 4.5,
-            "theme '{name}' popover_bg/fg contrast {cr_pop_fg:.2} < 4.5"
+            "theme '{}' popover_bg/fg contrast {cr_pop_fg:.2} < 4.5",
+            theme.name
         );
         assert!(
             cr_tab_fg >= 4.5,
-            "theme '{name}' tab_active_bg/fg contrast {cr_tab_fg:.2} < 4.5"
+            "theme '{}' tab_active_bg/fg contrast {cr_tab_fg:.2} < 4.5",
+            theme.name
         );
     }
+    assert!(dark_count > 800, "expected > 800 dark themes, got {dark_count}");
+    assert!(light_count > 300, "expected > 300 light themes, got {light_count}");
+    for name in expected_builtins {
+        let theme = resolve_theme_spec(name, true, &[]);
+        assert_eq!(theme.name, *name, "curated built-in theme '{name}' failed to resolve");
+    }
+
+    // Bundled font pinning: JetBrains Mono Regular & Bold always come first, then sorted system fonts.
+    let ordered_fonts = order_available_fonts(
+        vec![
+            "Zed Mono".to_string(),
+            "Alacritty".to_string(),
+            BUNDLED_FONT_BOLD.to_string(),
+            "Menlo".to_string(),
+            "menlo".to_string(),
+            BUNDLED_FONT_REGULAR.to_string(),
+        ],
+        "Fira Code",
+    );
+    assert_eq!(
+        ordered_fonts,
+        vec![
+            BUNDLED_FONT_REGULAR.to_string(),
+            BUNDLED_FONT_BOLD.to_string(),
+            "Alacritty".to_string(),
+            "Fira Code".to_string(),
+            "Menlo".to_string(),
+            "Zed Mono".to_string(),
+        ]
+    );
 
     // Extreme backgrounds (pure black, pure white, mid-grays) must also guarantee >= 4.5 contrast
     // across bar_bg, tab_active_bg, and popover_bg, with fg_muted matching fg's polarity!
@@ -479,8 +515,9 @@ fn test_ghostty_theme_parser_and_light_dark_resolution() {
         "Catppuccin Latte"
     );
 
-    // list_available_themes includes all 14 built-ins + custom dir entries, excludes dotfiles, deduplicated & sorted.
+    // list_available_themes includes all built-ins + custom dir entries, excludes dotfiles, deduplicated & sorted.
     let avail = list_available_themes(std::slice::from_ref(&custom_dir));
+    assert!(avail.len() >= 1249);
     for name in expected_builtins {
         assert!(
             avail.iter().any(|x| x == name),
@@ -660,7 +697,6 @@ fn test_chrome_palette_wcag_exhaustive_grays_and_color_parser() {
 
 #[test]
 fn test_config_language_and_remote_local_echo_toml_roundtrip() {
-    use dorat_core::config::{parse_config_lenient, update_config_in_place_batch};
     use dorat_core::i18n::{Language, LanguagePreference};
 
     let tmp = TempDir::new("lang-echo");
@@ -734,4 +770,286 @@ fn test_config_language_and_remote_local_echo_toml_roundtrip() {
     assert!(lenient_cfg.remote.local_echo);
     assert!(lenient_warns.iter().any(|w| w.key == "language"));
     assert!(lenient_warns.iter().any(|w| w.key == "remote.local_echo"));
+}
+
+#[test]
+fn test_config_minimum_contrast_default_roundtrip_and_bounds() {
+    let tmp = TempDir::new("min-contrast");
+    let cfg_path = tmp.path().join("config.toml");
+
+    // Defaults & crate-root re-exports
+    let def = Config::default();
+    assert_eq!(DEFAULT_MINIMUM_CONTRAST, 1.0);
+    assert_eq!(MIN_MINIMUM_CONTRAST, 1.0);
+    assert_eq!(MAX_MINIMUM_CONTRAST, 21.0);
+    assert_eq!(dorat_core::DEFAULT_MINIMUM_CONTRAST, 1.0);
+    assert_eq!(dorat_core::MIN_MINIMUM_CONTRAST, 1.0);
+    assert_eq!(dorat_core::MAX_MINIMUM_CONTRAST, 21.0);
+    assert_eq!(def.minimum_contrast, 1.0);
+
+    // Serde default when key is omitted
+    let from_empty: Config = toml::from_str("").expect("serde empty config");
+    assert_eq!(from_empty.minimum_contrast, 1.0);
+
+    // materialize_missing_defaults writes `minimum_contrast = 1.0`
+    update_config_in_place_batch(&cfg_path, &def, &[]).expect("materialize defaults");
+    let raw = fs::read_to_string(&cfg_path).expect("read materialized config");
+    assert!(
+        raw.contains("minimum_contrast = 1.0"),
+        "expected materialized `minimum_contrast = 1.0` in:\n{raw}"
+    );
+    let (loaded, warns) = load_config_lenient(&cfg_path);
+    assert!(warns.is_empty(), "unexpected warnings: {warns:?}");
+    assert_eq!(loaded.minimum_contrast, 1.0);
+
+    // apply_patch(ConfigPatch::MinimumContrast(3.0)) persists 3.0 + Debug formatting works
+    let patch = ConfigPatch::MinimumContrast(3.0);
+    let patch_dbg = format!("{patch:?}");
+    assert!(patch_dbg.contains("MinimumContrast") && patch_dbg.contains("3.0"));
+    update_config_in_place(&cfg_path, patch).expect("patch minimum_contrast");
+    let patched_raw = fs::read_to_string(&cfg_path).expect("read patched config");
+    assert!(
+        patched_raw.contains("minimum_contrast = 3.0"),
+        "expected `minimum_contrast = 3.0` in:\n{patched_raw}"
+    );
+    let (reloaded, reload_warns) = load_config_lenient(&cfg_path);
+    assert!(reload_warns.is_empty(), "unexpected warnings: {reload_warns:?}");
+    assert_eq!(reloaded.minimum_contrast, 3.0);
+
+    // apply_patch clamps out-of-range finite values and resets non-finite values to default 1.0
+    update_config_in_place(&cfg_path, ConfigPatch::MinimumContrast(0.5)).expect("clamp low");
+    assert_eq!(load_config_lenient(&cfg_path).0.minimum_contrast, 1.0);
+
+    update_config_in_place(&cfg_path, ConfigPatch::MinimumContrast(25.0)).expect("clamp high");
+    assert_eq!(load_config_lenient(&cfg_path).0.minimum_contrast, 21.0);
+
+    update_config_in_place(&cfg_path, ConfigPatch::MinimumContrast(f32::NAN)).expect("clamp nan");
+    assert_eq!(load_config_lenient(&cfg_path).0.minimum_contrast, 1.0);
+
+    update_config_in_place(&cfg_path, ConfigPatch::MinimumContrast(f32::INFINITY))
+        .expect("clamp inf");
+    assert_eq!(load_config_lenient(&cfg_path).0.minimum_contrast, 1.0);
+
+    // Valid parse edge cases (integer 1, fractional 1.1, upper bound 21.0)
+    let (valid_int, w1) = parse_config_lenient("minimum_contrast = 1\n");
+    assert!(w1.is_empty());
+    assert_eq!(valid_int.minimum_contrast, 1.0);
+
+    let (valid_subtle, w2) = parse_config_lenient("minimum_contrast = 1.1\n");
+    assert!(w2.is_empty());
+    assert!((valid_subtle.minimum_contrast - 1.1).abs() < 1e-6);
+
+    let (valid_max, w3) = parse_config_lenient("minimum_contrast = 21.0\n");
+    assert!(w3.is_empty());
+    assert_eq!(valid_max.minimum_contrast, 21.0);
+
+    // Out-of-range, non-finite, and wrong-type inputs emit warning and retain default 1.0
+    for invalid_toml in [
+        "minimum_contrast = 0.5\n",
+        "minimum_contrast = 25.0\n",
+        "minimum_contrast = \"abc\"\n",
+        "minimum_contrast = nan\n",
+        "minimum_contrast = inf\n",
+    ] {
+        let (cfg, warnings) = parse_config_lenient(invalid_toml);
+        assert_eq!(
+            cfg.minimum_contrast, 1.0,
+            "invalid TOML `{invalid_toml}` must retain default 1.0"
+        );
+        assert!(
+            warnings.iter().any(|w| w.key == "minimum_contrast"),
+            "invalid TOML `{invalid_toml}` must emit minimum_contrast warning, got: {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn test_wcag_lut_matches_exact_formula_within_1e12() {
+    for c in 0u8..=255 {
+        let normalized = f64::from(c) / 255.0;
+        let expected_linear = if normalized <= 0.03928 {
+            normalized / 12.92
+        } else {
+            ((normalized + 0.055) / 1.055).powf(2.4)
+        };
+        let actual = wcag_luminance(Rgb::new(c, c, c));
+        assert!(
+            (actual - expected_linear).abs() < 1e-12,
+            "channel {c}: expected {expected_linear}, got {actual}"
+        );
+    }
+
+    // Also verify mixed-channel luminance against exact reference formula
+    let sample = Rgb::new(10, 11, 200);
+    let ref_comp = |c: u8| {
+        let n = f64::from(c) / 255.0;
+        if n <= 0.03928 {
+            n / 12.92
+        } else {
+            ((n + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let expected_mixed =
+        0.2126 * ref_comp(sample.r) + 0.7152 * ref_comp(sample.g) + 0.0722 * ref_comp(sample.b);
+    assert!((wcag_luminance(sample) - expected_mixed).abs() < 1e-12);
+}
+
+#[test]
+fn test_ensure_minimum_contrast_behaviors() {
+    let white = Rgb::new(255, 255, 255);
+    let black = Rgb::new(0, 0, 0);
+    let dark_bg = Rgb::new(0x1E, 0x1E, 0x2E);
+    let dark_low_fg = Rgb::new(0x31, 0x32, 0x44);
+    let dark_high_fg = Rgb::new(0x89, 0xB4, 0xFA);
+    let light_bg = Rgb::new(0xEF, 0xF1, 0xF5);
+    let light_low_fg = Rgb::new(0xCC, 0xD0, 0xDA);
+    let light_high_fg = Rgb::new(0x1E, 0x66, 0xF5);
+
+    // 1.0 (and <= 1.0 / non-finite) returns fg unchanged even for identical fg/bg
+    assert_eq!(ensure_minimum_contrast(dark_bg, dark_bg, 1.0), dark_bg);
+    assert_eq!(ensure_minimum_contrast(light_bg, light_bg, 1.0), light_bg);
+    assert_eq!(ensure_minimum_contrast(dark_bg, dark_bg, 0.5), dark_bg);
+    assert_eq!(ensure_minimum_contrast(dark_bg, dark_bg, f32::NAN), dark_bg);
+    assert_eq!(
+        ensure_minimum_contrast(dark_bg, dark_bg, f32::INFINITY),
+        dark_bg
+    );
+
+    // 1.1 rescues same-color dark-on-dark to white and light-on-light to black
+    assert_eq!(ensure_minimum_contrast(dark_bg, dark_bg, 1.1), white);
+    assert_eq!(ensure_minimum_contrast(light_bg, light_bg, 1.1), black);
+
+    // 3.0 preserves already-high-contrast colors
+    assert!(wcag_contrast(dark_high_fg, dark_bg) >= 3.0);
+    assert_eq!(
+        ensure_minimum_contrast(dark_high_fg, dark_bg, 3.0),
+        dark_high_fg
+    );
+    assert!(wcag_contrast(light_high_fg, light_bg) >= 3.0);
+    assert_eq!(
+        ensure_minimum_contrast(light_high_fg, light_bg, 3.0),
+        light_high_fg
+    );
+
+    // 3.0 snaps low-contrast dark-on-dark to white and light-on-light to black
+    assert!(wcag_contrast(dark_low_fg, dark_bg) < 3.0);
+    assert_eq!(ensure_minimum_contrast(dark_low_fg, dark_bg, 3.0), white);
+    assert!(wcag_contrast(light_low_fg, light_bg) < 3.0);
+    assert_eq!(ensure_minimum_contrast(light_low_fg, light_bg, 3.0), black);
+
+    // White/black tie-break uses strictly `white_ratio > black_ratio` (crossover between 117 and 118)
+    let gray_117 = Rgb::new(117, 117, 117);
+    let gray_118 = Rgb::new(118, 118, 118);
+    assert!(wcag_contrast(white, gray_117) > wcag_contrast(black, gray_117));
+    assert!(wcag_contrast(white, gray_118) < wcag_contrast(black, gray_118));
+    assert_eq!(dorat_core::ensure_minimum_contrast(gray_117, gray_117, 3.0), white);
+    assert_eq!(dorat_core::ensure_minimum_contrast(gray_118, gray_118, 3.0), black);
+
+    for v in 0u8..=255 {
+        let bg = Rgb::new(v, v, v);
+        let expected = if wcag_contrast(white, bg) > wcag_contrast(black, bg) {
+            white
+        } else {
+            black
+        };
+        assert_eq!(ensure_minimum_contrast(bg, bg, 3.0), expected);
+    }
+}
+
+#[test]
+fn test_no_min_contrast_char_and_nerd_font_symbol_ranges() {
+    // All exempt graphics ranges return true for no_min_contrast_char
+    for range in [
+        0x2500u32..=0x257F,
+        0x2580u32..=0x259F,
+        0xE0B0u32..=0xE0D7,
+        0x1FB00u32..=0x1FBFF,
+        0x1CC00u32..=0x1CEBF,
+    ] {
+        for cp in range {
+            let ch = char::from_u32(cp).expect("valid unicode scalar");
+            assert!(
+                no_min_contrast_char(ch),
+                "expected U+{cp:04X} to be exempt from minimum_contrast"
+            );
+            assert!(dorat_core::no_min_contrast_char(ch));
+        }
+    }
+
+    // Non-graphics & adjacent out-of-range codepoints return false for no_min_contrast_char
+    for ch in [
+        'A',
+        ' ',
+        '中',
+        '\u{24FF}',
+        '\u{25A0}',
+        '\u{E0AF}',
+        '\u{E0D8}',
+        '\u{1FAFF}',
+        '\u{1FC00}',
+        '\u{1CBFF}',
+        '\u{1CEC0}',
+    ] {
+        assert!(
+            !no_min_contrast_char(ch),
+            "expected U+{:04X} NOT to be exempt from minimum_contrast",
+            u32::from(ch)
+        );
+    }
+
+    // Nerd Font symbol ranges (including astral PUA & IEC power symbols) return true
+    for ch in [
+        '\u{E000}',
+        '\u{E050}',
+        '\u{E0AF}',
+        '\u{E0C0}',
+        '\u{E0D7}',
+        '\u{F012}',
+        '\u{F8FF}',
+        '\u{F0000}',
+        '\u{F0001}',
+        '\u{FFFFD}',
+        '\u{23FB}',
+        '\u{23FC}',
+        '\u{23FD}',
+        '\u{23FE}',
+        '\u{2B58}',
+    ] {
+        assert!(
+            is_nerd_font_symbol(ch),
+            "expected U+{:04X} to be recognized as Nerd Font symbol",
+            u32::from(ch)
+        );
+        assert!(dorat_core::is_nerd_font_symbol(ch));
+    }
+
+    // Explicitly excludes procedural Powerline U+E0B0..=U+E0BF
+    for cp in 0xE0B0u32..=0xE0BF {
+        let ch = char::from_u32(cp).expect("valid powerline scalar");
+        assert!(
+            !is_nerd_font_symbol(ch),
+            "Powerline U+{cp:04X} must NOT be treated as Nerd Font symbol"
+        );
+    }
+
+    // Ordinary text and boundary neighbors outside Nerd Font ranges return false
+    for ch in [
+        'A',
+        '─',
+        '\u{2588}',
+        '\u{D7FF}',
+        '\u{F900}',
+        '\u{EFFFF}',
+        '\u{FFFFE}',
+        '\u{23FA}',
+        '\u{23FF}',
+        '\u{2B57}',
+        '\u{2B59}',
+    ] {
+        assert!(
+            !is_nerd_font_symbol(ch),
+            "expected U+{:04X} NOT to be recognized as Nerd Font symbol",
+            u32::from(ch)
+        );
+    }
 }

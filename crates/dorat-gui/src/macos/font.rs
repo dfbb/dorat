@@ -6,21 +6,27 @@ use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 
 use objc2_core_foundation::{
-    CFArray, CFAttributedString, CFDictionary, CFIndex, CFNumber, CFRange, CFRetained, CFString,
-    CFType, CGAffineTransform, CGPoint, CGRect, CGSize,
+    CFArray, CFAttributedString, CFData, CFDictionary, CFIndex, CFNumber, CFRange, CFRetained,
+    CFString, CFType, CGAffineTransform, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGGlyph, CGImageAlphaInfo, CGImageByteOrderInfo,
     CGTextDrawingMode,
 };
 use objc2_core_text::{
-    CTFont, CTFontCollection, CTFontDescriptor, CTFontOrientation, CTFontSymbolicTraits, CTLine,
-    CTLineBoundsOptions, CTRun, kCTFontAttributeName, kCTFontFamilyNameAttribute,
-    kCTFontSymbolicTrait, kCTFontTraitsAttribute,
+    CTFont, CTFontCollection, CTFontDescriptor, CTFontManagerCreateFontDescriptorsFromData,
+    CTFontOrientation, CTFontSymbolicTraits, CTLine, CTLineBoundsOptions, CTRun,
+    kCTFontAttributeName, kCTFontFamilyNameAttribute, kCTFontSymbolicTrait,
+    kCTFontTraitsAttribute,
 };
+use dorat_client::rasterize_procedural_mask;
+use dorat_core::is_nerd_font_symbol;
 use smallvec::SmallVec;
 
 use crate::GuiError;
+use crate::bundled_fonts::{
+    BundledFontVariant, JETBRAINS_MONO_BOLD_TTF, JETBRAINS_MONO_REGULAR_TTF, match_bundled_font,
+};
 
 pub const INITIAL_ATLAS_SIZE: u32 = 1024;
 pub const MAX_ATLAS_SIZE: u32 = 4096;
@@ -71,6 +77,8 @@ pub struct AtlasEntry {
     /// Typographic advance in physical pixels.
     pub advance_px: f32,
     pub is_color: bool,
+    pub is_mask: bool,
+    pub fallback_per_cell: bool,
 }
 
 impl AtlasEntry {
@@ -107,6 +115,7 @@ struct GlyphKey {
     grapheme: SmallVec<[char; 4]>,
     bold: bool,
     italic: bool,
+    ligature: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -207,8 +216,10 @@ pub struct CoreTextFontAtlas {
     bold: StyledFace,
     italic: StyledFace,
     bold_italic: StyledFace,
+    symbols_font: Option<CFRetained<CTFont>>,
     metrics: FontMetrics,
     cache: HashMap<GlyphKey, AtlasEntry>,
+    procedural_cache: HashMap<(char, u32, u32), AtlasEntry>,
     gray_packer: ShelfPacker,
     color_packer: ShelfPacker,
     pending_uploads: Vec<AtlasUpload>,
@@ -232,24 +243,38 @@ impl CoreTextFontAtlas {
             1.0
         };
 
-        let (resolved_name, regular_font) = resolve_primary_font(family, font_size_pt)?;
-        let metrics = measure_metrics(&regular_font, font_size_pt, scale_factor);
-
-        let bold = make_styled_face(&regular_font, font_size_pt, true, false);
-        let italic = make_styled_face(&regular_font, font_size_pt, false, true);
-        let bold_italic = make_styled_face(&regular_font, font_size_pt, true, true);
+        let (resolved_name, regular, bold, italic, bold_italic) =
+            if let Some(variant) = match_bundled_font(family) {
+                resolve_bundled_ct_faces(variant, font_size_pt)?
+            } else {
+                let (resolved_name, regular_font) = resolve_primary_font(family, font_size_pt)?;
+                let bold = make_styled_face(&regular_font, font_size_pt, true, false);
+                let italic = make_styled_face(&regular_font, font_size_pt, false, true);
+                let bold_italic = make_styled_face(&regular_font, font_size_pt, true, true);
+                (
+                    resolved_name,
+                    StyledFace {
+                        font: regular_font,
+                        synthetic_bold: false,
+                    },
+                    bold,
+                    italic,
+                    bold_italic,
+                )
+            };
+        let symbols_font = resolve_symbols_font(font_size_pt);
+        let metrics = measure_metrics(&regular.font, font_size_pt, scale_factor);
 
         Ok(Self {
             family: resolved_name,
-            regular: StyledFace {
-                font: regular_font,
-                synthetic_bold: false,
-            },
+            regular,
             bold,
             italic,
             bold_italic,
+            symbols_font,
             metrics,
             cache: HashMap::with_capacity(512),
+            procedural_cache: HashMap::new(),
             gray_packer: ShelfPacker::new(INITIAL_ATLAS_SIZE),
             color_packer: ShelfPacker::new(INITIAL_ATLAS_SIZE),
             pending_uploads: Vec::new(),
@@ -331,12 +356,24 @@ impl CoreTextFontAtlas {
             return None;
         }
         let face = self.face_for(bold, italic);
+        let (font_to_use, synth_bold, allow_fallback): (&CTFont, bool, bool) = if grapheme.len()
+            == 1
+            && is_nerd_font_symbol(grapheme[0])
+            && !font_has_char(&face.font, grapheme[0])
+            && let Some(sym) = self.symbols_font.as_deref()
+            && font_has_char(sym, grapheme[0])
+        {
+            (sym, false, false)
+        } else {
+            (&face.font, face.synthetic_bold, true)
+        };
         rasterize_grapheme_with_face(
-            &face.font,
-            face.synthetic_bold,
+            font_to_use,
+            synth_bold,
             grapheme,
             self.metrics.font_size_pt,
             self.metrics.scale_factor,
+            allow_fallback,
         )
     }
 
@@ -355,6 +392,7 @@ impl CoreTextFontAtlas {
             grapheme: SmallVec::from_slice(grapheme),
             bold,
             italic,
+            ligature: false,
         };
         if let Some(&entry) = self.cache.get(&key) {
             return Some(entry);
@@ -371,6 +409,8 @@ impl CoreTextFontAtlas {
                 bearing_y_px: raster.bearing_y_px,
                 advance_px: raster.advance_px,
                 is_color: raster.is_color,
+                is_mask: false,
+                fallback_per_cell: false,
             };
             self.cache.insert(key, empty);
             return Some(empty);
@@ -401,6 +441,141 @@ impl CoreTextFontAtlas {
             bearing_y_px: raster.bearing_y_px,
             advance_px: raster.advance_px,
             is_color: raster.is_color,
+            is_mask: false,
+            fallback_per_cell: false,
+        };
+        self.cache.insert(key, entry);
+        Some(entry)
+    }
+
+    /// Looks up or rasterizes an anti-aliased procedural coverage mask (Powerline, rounded box
+    /// corners, diagonals) at exact physical dimensions `(w_px, h_px)` and packs it into the
+    /// grayscale atlas.
+    pub fn get_or_insert_procedural_mask(
+        &mut self,
+        ch: char,
+        w_px: u32,
+        h_px: u32,
+    ) -> Option<AtlasEntry> {
+        if w_px == 0
+            || h_px == 0
+            || w_px.saturating_add(ATLAS_PADDING * 2) > MAX_ATLAS_SIZE
+            || h_px.saturating_add(ATLAS_PADDING * 2) > MAX_ATLAS_SIZE
+        {
+            return None;
+        }
+        let key = (ch, w_px, h_px);
+        if let Some(&entry) = self.procedural_cache.get(&key) {
+            return Some(entry);
+        }
+
+        let pixels = rasterize_procedural_mask(ch, w_px, h_px)?;
+        let (atlas_x, atlas_y) = self.pack_with_grow(AtlasKind::Gray, w_px, h_px)?;
+        self.pending_uploads.push(AtlasUpload {
+            kind: AtlasKind::Gray,
+            x: atlas_x,
+            y: atlas_y,
+            w: w_px,
+            h: h_px,
+            bytes: pixels,
+        });
+
+        let entry = AtlasEntry {
+            atlas_x,
+            atlas_y,
+            width_px: w_px,
+            height_px: h_px,
+            bearing_x_px: 0.0,
+            bearing_y_px: 0.0,
+            advance_px: w_px as f32,
+            is_color: false,
+            is_mask: true,
+            fallback_per_cell: false,
+        };
+        self.procedural_cache.insert(key, entry);
+        Some(entry)
+    }
+
+    /// Looks up or shapes a programming ligature run on the primary styled face without font
+    /// fallback. When no substitution occurs, a `CTRun` deviates from the primary face, or the
+    /// rasterized bitmap is empty/oversized, caches and returns a negative sentinel with
+    /// `fallback_per_cell: true` so the renderer draws each character individually.
+    pub fn get_or_insert_ligature(
+        &mut self,
+        grapheme: &[char],
+        bold: bool,
+        italic: bool,
+    ) -> Option<AtlasEntry> {
+        if grapheme.is_empty() {
+            return None;
+        }
+        let key = GlyphKey {
+            grapheme: SmallVec::from_slice(grapheme),
+            bold,
+            italic,
+            ligature: true,
+        };
+        if let Some(&entry) = self.cache.get(&key) {
+            return Some(entry);
+        }
+
+        let negative = AtlasEntry {
+            atlas_x: 0,
+            atlas_y: 0,
+            width_px: 0,
+            height_px: 0,
+            bearing_x_px: 0.0,
+            bearing_y_px: 0.0,
+            advance_px: 0.0,
+            is_color: false,
+            is_mask: false,
+            fallback_per_cell: true,
+        };
+
+        let face = self.face_for(bold, italic);
+        let Some(raster) = rasterize_ligature_with_face(
+            &face.font,
+            face.synthetic_bold,
+            grapheme,
+            self.metrics.font_size_pt,
+            self.metrics.scale_factor,
+        ) else {
+            self.cache.insert(key, negative);
+            return Some(negative);
+        };
+
+        if raster.width_px == 0 || raster.height_px == 0 || raster.is_color {
+            self.cache.insert(key, negative);
+            return Some(negative);
+        }
+
+        let Some((atlas_x, atlas_y)) =
+            self.pack_with_grow(AtlasKind::Gray, raster.width_px, raster.height_px)
+        else {
+            self.cache.insert(key, negative);
+            return Some(negative);
+        };
+
+        self.pending_uploads.push(AtlasUpload {
+            kind: AtlasKind::Gray,
+            x: atlas_x,
+            y: atlas_y,
+            w: raster.width_px,
+            h: raster.height_px,
+            bytes: raster.pixels,
+        });
+
+        let entry = AtlasEntry {
+            atlas_x,
+            atlas_y,
+            width_px: raster.width_px,
+            height_px: raster.height_px,
+            bearing_x_px: raster.bearing_x_px,
+            bearing_y_px: raster.bearing_y_px,
+            advance_px: raster.advance_px,
+            is_color: false,
+            is_mask: false,
+            fallback_per_cell: false,
         };
         self.cache.insert(key, entry);
         Some(entry)
@@ -425,6 +600,9 @@ impl CoreTextFontAtlas {
             // Reached MAX_ATLAS_SIZE (4096x4096): rewind only the saturated surface cleanly.
             let is_color = kind == AtlasKind::Color;
             self.cache.retain(|_, v| v.is_color != is_color);
+            if kind == AtlasKind::Gray {
+                self.procedural_cache.clear();
+            }
             self.pending_uploads.retain(|u| u.kind != kind);
             self.atlas_generation = self.atlas_generation.wrapping_add(1);
             match kind {
@@ -540,6 +718,151 @@ fn font_matches_request(font: &CTFont, requested: &str) -> bool {
     }
     let ps = unsafe { font.post_script_name() }.to_string();
     normalize_family_name(&ps) == want
+}
+
+fn resolve_symbols_font(size_pt: f32) -> Option<CFRetained<CTFont>> {
+    for name in ["Symbols Nerd Font Mono", "Symbols Nerd Font"] {
+        let cf_name = CFString::from_str(name);
+        let font = unsafe { CTFont::with_name(&cf_name, f64::from(size_pt), ptr::null()) };
+        if font_matches_request(&font, name) {
+            return Some(font);
+        }
+    }
+    None
+}
+
+/// Safe UTF-16 glyph probe supporting both BMP and astral-plane surrogate pairs (e.g. Nerd Font
+/// PUA `U+F0000..=U+FFFFD`) without risking stack buffer overflows.
+fn font_glyph_for_char(font: &CTFont, ch: char) -> Option<CGGlyph> {
+    let mut utf16 = [0u16; 2];
+    let encoded = ch.encode_utf16(&mut utf16);
+    let mut glyphs = [0 as CGGlyph; 2];
+    let found = unsafe {
+        font.glyphs_for_characters(
+            NonNull::new_unchecked(encoded.as_mut_ptr()),
+            NonNull::new_unchecked(glyphs.as_mut_ptr()),
+            encoded.len() as CFIndex,
+        )
+    };
+    (found && glyphs[0] != 0).then_some(glyphs[0])
+}
+
+fn font_has_char(font: &CTFont, ch: char) -> bool {
+    font_glyph_for_char(font, ch).is_some()
+}
+
+fn ct_fonts_same_face(a: &CTFont, b: &CTFont) -> bool {
+    if ptr::eq(a, b) {
+        return true;
+    }
+    let a_ps = unsafe { a.post_script_name() }.to_string();
+    let b_ps = unsafe { b.post_script_name() }.to_string();
+    if a_ps != b_ps {
+        return false;
+    }
+    let a_family = unsafe { a.family_name() }.to_string();
+    let b_family = unsafe { b.family_name() }.to_string();
+    a_family == b_family
+}
+
+fn load_ct_font_from_ttf(bytes: &[u8], size_pt: f32) -> Option<CFRetained<CTFont>> {
+    let cf_data = CFData::from_bytes(bytes);
+    let descs: CFRetained<CFArray> = unsafe { CTFontManagerCreateFontDescriptorsFromData(&cf_data) };
+    if descs.count() <= 0 {
+        return None;
+    }
+    let raw_ptr = unsafe { descs.value_at_index(0) };
+    if raw_ptr.is_null() {
+        return None;
+    }
+    let cf_ty: &CFType = unsafe { &*(raw_ptr.cast::<CFType>()) };
+    let desc = cf_ty.downcast_ref::<CTFontDescriptor>()?;
+    Some(unsafe { CTFont::with_font_descriptor(desc, f64::from(size_pt), ptr::null()) })
+}
+
+fn oblique_ct_font(base: &CTFont) -> CFRetained<CTFont> {
+    let shear = CGAffineTransform {
+        a: 1.0,
+        b: 0.0,
+        c: 0.2,
+        d: 1.0,
+        tx: 0.0,
+        ty: 0.0,
+    };
+    unsafe { base.copy_with_attributes(0.0, &shear, None) }
+}
+
+fn resolve_bundled_ct_faces(
+    variant: BundledFontVariant,
+    size_pt: f32,
+) -> Result<(String, StyledFace, StyledFace, StyledFace, StyledFace), GuiError> {
+    let regular_ct = load_ct_font_from_ttf(JETBRAINS_MONO_REGULAR_TTF, size_pt);
+    let bold_ct = load_ct_font_from_ttf(JETBRAINS_MONO_BOLD_TTF, size_pt);
+
+    match (variant, regular_ct, bold_ct) {
+        (BundledFontVariant::Regular, Some(reg), Some(bld)) => {
+            let italic_ct = oblique_ct_font(&reg);
+            let bold_italic_ct = oblique_ct_font(&bld);
+            Ok((
+                variant.canonical_name().to_string(),
+                StyledFace {
+                    font: reg,
+                    synthetic_bold: false,
+                },
+                StyledFace {
+                    font: bld,
+                    synthetic_bold: false,
+                },
+                StyledFace {
+                    font: italic_ct,
+                    synthetic_bold: false,
+                },
+                StyledFace {
+                    font: bold_italic_ct,
+                    synthetic_bold: false,
+                },
+            ))
+        }
+        (BundledFontVariant::Bold, _, Some(bld)) => {
+            let italic_ct = oblique_ct_font(&bld);
+            let bold_italic_ct = oblique_ct_font(&bld);
+            Ok((
+                variant.canonical_name().to_string(),
+                StyledFace {
+                    font: bld.clone(),
+                    synthetic_bold: false,
+                },
+                StyledFace {
+                    font: bld,
+                    synthetic_bold: true,
+                },
+                StyledFace {
+                    font: italic_ct,
+                    synthetic_bold: false,
+                },
+                StyledFace {
+                    font: bold_italic_ct,
+                    synthetic_bold: true,
+                },
+            ))
+        }
+        _ => {
+            let (resolved_name, regular_font) = resolve_primary_font("Menlo", size_pt)?;
+            let bold = make_styled_face(&regular_font, size_pt, true, false);
+            let italic = make_styled_face(&regular_font, size_pt, false, true);
+            let bold_italic = make_styled_face(&regular_font, size_pt, true, true);
+            Ok((
+                resolved_name,
+                StyledFace {
+                    font: regular_font,
+                    synthetic_bold: false,
+                },
+                bold,
+                italic,
+                bold_italic,
+            ))
+        }
+    }
 }
 
 fn resolve_primary_font(
@@ -696,6 +1019,7 @@ fn rasterize_grapheme_with_face(
     grapheme: &[char],
     font_size_pt: f32,
     scale_factor: f32,
+    allow_fallback: bool,
 ) -> Option<RasterizedGlyph> {
     let text: String = grapheme.iter().copied().collect();
     if text.is_empty() {
@@ -708,19 +1032,23 @@ fn rasterize_grapheme_with_face(
 
     let cf_str = CFString::from_str(&text);
     // Automatic font fallback via CTFontCreateForString (handles ASCII, CJK, and multi-codepoint Emoji).
-    let fallback_font = unsafe {
-        base_font.for_string(
-            &cf_str,
-            CFRange {
-                location: 0,
-                length: utf16_len,
-            },
-        )
+    let initial_font = if allow_fallback {
+        unsafe {
+            base_font.for_string(
+                &cf_str,
+                CFRange {
+                    location: 0,
+                    length: utf16_len,
+                },
+            )
+        }
+    } else {
+        CFRetained::from(base_font)
     };
 
     // Build CFAttributedString + CTLine so CoreText performs full GSUB/GPOS shaping (including ZWJ Emoji ligatures).
     let font_key: &CFString = unsafe { kCTFontAttributeName };
-    let font_val: &CFType = fallback_font.as_ref();
+    let font_val: &CFType = initial_font.as_ref();
     let attrs: CFRetained<CFDictionary<CFString, CFType>> =
         CFDictionary::from_slices(&[font_key], &[font_val]);
     let attr_str = unsafe {
@@ -765,9 +1093,9 @@ fn rasterize_grapheme_with_face(
                 cf_ty
                     .downcast_ref::<CTFont>()
                     .map(CFRetained::from)
-                    .unwrap_or_else(|| fallback_font.clone())
+                    .unwrap_or_else(|| initial_font.clone())
             } else {
-                fallback_font.clone()
+                initial_font.clone()
             }
         };
 
@@ -788,6 +1116,134 @@ fn rasterize_grapheme_with_face(
         return None;
     }
 
+    rasterize_shaped_runs(
+        &line,
+        &shaped_runs,
+        any_color,
+        synthetic_bold,
+        font_size_pt,
+        scale_factor,
+    )
+}
+
+fn rasterize_ligature_with_face(
+    base_font: &CTFont,
+    synthetic_bold: bool,
+    grapheme: &[char],
+    font_size_pt: f32,
+    scale_factor: f32,
+) -> Option<RasterizedGlyph> {
+    if grapheme.len() < 2 {
+        return None;
+    }
+
+    let mut single_gids: SmallVec<[CGGlyph; 4]> = SmallVec::with_capacity(grapheme.len());
+    for &ch in grapheme {
+        single_gids.push(font_glyph_for_char(base_font, ch)?);
+    }
+
+    let text: String = grapheme.iter().copied().collect();
+    if text.is_empty() {
+        return None;
+    }
+    let cf_str = CFString::from_str(&text);
+    let primary_font: CFRetained<CTFont> = CFRetained::from(base_font);
+
+    // Shape directly on the primary style face WITHOUT `CTFont::for_string` fallback.
+    let font_key: &CFString = unsafe { kCTFontAttributeName };
+    let font_val: &CFType = primary_font.as_ref();
+    let attrs: CFRetained<CFDictionary<CFString, CFType>> =
+        CFDictionary::from_slices(&[font_key], &[font_val]);
+    let attr_str = unsafe {
+        CFAttributedString::new(None, Some(&cf_str), Some(attrs.as_opaque()))
+    }?;
+    let line = unsafe { CTLine::with_attributed_string(&attr_str) };
+
+    let runs_array: CFRetained<CFArray> = unsafe { line.glyph_runs() };
+    let run_count = runs_array.count();
+    let mut shaped_runs: Vec<ShapedRun> = Vec::with_capacity(run_count.max(0) as usize);
+    let mut shaped_gids: Vec<CGGlyph> = Vec::with_capacity(grapheme.len());
+
+    for i in 0..run_count {
+        let raw_ptr = unsafe { runs_array.value_at_index(i) };
+        if raw_ptr.is_null() {
+            continue;
+        }
+        let run: &CTRun = unsafe { &*(raw_ptr.cast::<CTRun>()) };
+        let gcount = unsafe { run.glyph_count() };
+        if gcount <= 0 {
+            continue;
+        }
+
+        // Verify CoreText kept every run on the primary style face (reject any font fallback).
+        let run_font: CFRetained<CTFont> = unsafe {
+            let run_attrs = run.attributes();
+            let raw_font = run_attrs.value(ptr::from_ref(font_key).cast::<c_void>());
+            if raw_font.is_null() {
+                return None;
+            }
+            let cf_ty: &CFType = &*(raw_font.cast::<CFType>());
+            cf_ty.downcast_ref::<CTFont>().map(CFRetained::from)?
+        };
+        if !ct_fonts_same_face(&run_font, base_font) {
+            return None;
+        }
+        let traits = unsafe { run_font.symbolic_traits() };
+        if traits.contains(CTFontSymbolicTraits::TraitColorGlyphs) {
+            return None;
+        }
+
+        let count = gcount as usize;
+        let range = CFRange {
+            location: 0,
+            length: gcount,
+        };
+        let mut glyphs = vec![0 as CGGlyph; count];
+        let mut positions = vec![CGPoint::ZERO; count];
+        unsafe {
+            run.glyphs(range, NonNull::new_unchecked(glyphs.as_mut_ptr()));
+            run.positions(range, NonNull::new_unchecked(positions.as_mut_ptr()));
+        }
+        shaped_gids.extend_from_slice(&glyphs);
+        shaped_runs.push(ShapedRun {
+            font: run_font,
+            glyphs,
+            positions,
+        });
+    }
+
+    if shaped_runs.is_empty() || shaped_gids.is_empty() || shaped_gids.contains(&0) {
+        return None;
+    }
+
+    let substituted = shaped_gids.len() != grapheme.len()
+        || shaped_gids.as_slice() != single_gids.as_slice();
+    if !substituted {
+        return None;
+    }
+
+    let raster = rasterize_shaped_runs(
+        &line,
+        &shaped_runs,
+        false,
+        synthetic_bold,
+        font_size_pt,
+        scale_factor,
+    )?;
+    if raster.width_px == 0 || raster.height_px == 0 || raster.is_color {
+        return None;
+    }
+    Some(raster)
+}
+
+fn rasterize_shaped_runs(
+    line: &CTLine,
+    shaped_runs: &[ShapedRun],
+    any_color: bool,
+    synthetic_bold: bool,
+    font_size_pt: f32,
+    scale_factor: f32,
+) -> Option<RasterizedGlyph> {
     let line_advance_pt = unsafe {
         line.typographic_bounds(ptr::null_mut(), ptr::null_mut(), ptr::null_mut())
     } as f32;
@@ -805,7 +1261,7 @@ fn rasterize_grapheme_with_face(
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
 
-    for run in &shaped_runs {
+    for run in shaped_runs {
         let n = run.glyphs.len();
         let mut rects = vec![CGRect::ZERO; n];
         unsafe {
@@ -904,7 +1360,7 @@ fn rasterize_grapheme_with_face(
 
     let origin_x_pt = -x0 / s;
     let origin_y_pt = -y0 / s;
-    for run in &shaped_runs {
+    for run in shaped_runs {
         let draw_positions: Vec<CGPoint> = run
             .positions
             .iter()

@@ -6,15 +6,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use dorat_client::{
-    ChromeLayout, ChromeViewState, GlyphRequest, IconAtlasKind, IconInstance, OverlayLayer,
-    PlatformChrome, QuadInstance, RectF, SceneFrame, build_scene,
+    ChromeLayout, ChromeViewState, GlyphKind, GlyphRequest, IconAtlasKind, IconInstance,
+    OverlayLayer, PlatformChrome, QuadInstance, RectF, SceneFrame, SceneRenderOpts, SnappedGrid,
+    build_scene, build_scene_with_opts, rasterize_procedural_mask,
 };
-use dorat_core::Rgb;
+use dorat_core::{Rgb, is_nerd_font_symbol};
 use dorat_core::grid::ViewportTransform;
 use dorat_core::icons::{UiIconId, status_icon_frame_index, workspace_icon_index};
 use dorat_core::theme::{derive_chrome_palette, resolve_theme_spec};
 use dorat_core::workspace::{TabAgentStatus, TabExitState, TabMeta, Workspace};
-use dorat_gui::macos::font::{CoreTextFontAtlas, INITIAL_ATLAS_SIZE, enumerate_monospace_fonts};
+use dorat_gui::macos::font::{
+    AtlasKind, CoreTextFontAtlas, INITIAL_ATLAS_SIZE, enumerate_monospace_fonts,
+};
 use dorat_gui::macos::metal::{MAX_SURFACE_SLOTS, MetalRenderer};
 use dorat_gui::macos::window::{
     compute_window_drag_origin, decode_workspace_app_icon_image, macos_keycode_to_ghostty_key,
@@ -506,6 +509,7 @@ fn test_metal_renders_workspace_icons_from_atlas() {
         overlay_layers: Vec::new(),
         ime_cursor_rect: None,
         terminal_viewport_transform: ViewportTransform::unscaled(80, 25, 8.0, 16.0),
+        terminal_snapped_grid: SnappedGrid::default(),
         chrome,
     };
 
@@ -628,6 +632,8 @@ fn test_metal_overlay_layer_scissor_clipping_and_zero_area_skip() {
                         bold: false,
                         italic: false,
                         scale: 1.0,
+                        kind: GlyphKind::Text,
+                        draw_constraint_cells: 1,
                     },
                     GlyphRequest {
                         x: 150.0,
@@ -638,6 +644,8 @@ fn test_metal_overlay_layer_scissor_clipping_and_zero_area_skip() {
                         bold: false,
                         italic: false,
                         scale: 1.0,
+                        kind: GlyphKind::Text,
+                        draw_constraint_cells: 1,
                     },
                 ],
                 icons: Vec::new(),
@@ -687,6 +695,7 @@ fn test_metal_overlay_layer_scissor_clipping_and_zero_area_skip() {
         ],
         ime_cursor_rect: None,
         terminal_viewport_transform: ViewportTransform::unscaled(80, 25, 8.0, 16.0),
+        terminal_snapped_grid: SnappedGrid::default(),
         chrome,
     };
 
@@ -804,6 +813,7 @@ fn test_metal_renders_ui_icons_from_atlas() {
         }],
         ime_cursor_rect: None,
         terminal_viewport_transform: ViewportTransform::unscaled(80, 25, 8.0, 16.0),
+        terminal_snapped_grid: SnappedGrid::default(),
         chrome,
     };
 
@@ -930,6 +940,7 @@ fn test_metal_renders_status_icons_from_atlas() {
         }],
         ime_cursor_rect: None,
         terminal_viewport_transform: ViewportTransform::unscaled(80, 25, 8.0, 16.0),
+        terminal_snapped_grid: SnappedGrid::default(),
         chrome,
     };
 
@@ -1032,5 +1043,527 @@ fn test_macos_workspace_app_icon_resolution_and_nsimage_decode() {
             (128, 128),
             "workspace app icon {idx} must decode to 128x128 NSImage"
         );
+
+        let menu_img = dorat_gui::macos::window::decode_workspace_menu_icon_image(idx)
+            .unwrap_or_else(|| panic!("menu NSImage decode failed for icon index {idx}"));
+        let msz = menu_img.size();
+        assert_eq!(
+            (msz.width as u32, msz.height as u32),
+            (16, 16),
+            "workspace menu icon {idx} must decode to 16x16 pt NSImage"
+        );
     }
+
+    // Verify macOS Workspace menu structure in window.rs (renamed from Shell, workspace items + New Workspace, no tab/workspace switcher items).
+    let win_src = include_str!("../src/macos/window.rs");
+    assert!(win_src.contains("StrKey::MenuWorkspace"));
+    assert!(win_src.contains("sel!(selectWorkspaceByTag:)"));
+    assert!(win_src.contains("sel!(createWorkspace:)"));
+    assert!(win_src.contains("item.setImage(Some(icon_img))"));
+    assert!(!win_src.contains("StrKey::MenuShell"));
+    assert!(!win_src.contains("sel!(selectTabByTag:)"));
+    assert!(!win_src.contains("sel!(toggleWorkspace:)"));
+}
+
+/// Verifies bundled JetBrains Mono Regular & Bold load in-memory via CoreText without OS install,
+/// produce distinct Regular vs Bold glyphs, and fall back to macOS system default CJK/Emoji fonts.
+#[test]
+fn test_coretext_bundled_jetbrains_mono_and_system_cjk_fallback() {
+    let reg = CoreTextFontAtlas::new("JetBrains Mono Regular", 13.0, 2.0)
+        .expect("bundled JetBrains Mono Regular must load");
+    assert_eq!(reg.family(), "JetBrains Mono Regular");
+
+    let g_reg = reg
+        .rasterize_grapheme(&['M'], false, false)
+        .expect("ASCII 'M' regular must rasterize");
+    let g_bold = reg
+        .rasterize_grapheme(&['M'], true, false)
+        .expect("ASCII 'M' bold must rasterize");
+    assert!(g_reg.width_px > 0 && g_reg.height_px > 0);
+    assert!(g_bold.width_px > 0 && g_bold.height_px > 0);
+    let ink_reg: u64 = g_reg.pixels.iter().map(|&b| u64::from(b)).sum();
+    let ink_bold: u64 = g_bold.pixels.iter().map(|&b| u64::from(b)).sum();
+    assert!(
+        ink_bold > ink_reg,
+        "bundled JetBrains Mono Bold glyph ink ({ink_bold}) must be heavier than Regular ({ink_reg})"
+    );
+
+    // System default CJK & Emoji fallback must render non-empty bitmaps.
+    for ch in ['中', '日', '한', '🚀'] {
+        let g = reg
+            .rasterize_grapheme(&[ch], false, false)
+            .unwrap_or_else(|| panic!("system CJK/Emoji fallback failed for '{ch}'"));
+        assert!(
+            g.width_px > 0 && g.height_px > 0 && g.pixels.iter().any(|&p| p > 0),
+            "fallback glyph for '{ch}' must have visible ink"
+        );
+    }
+
+    let bld = CoreTextFontAtlas::new("JetBrains Mono Bold", 13.0, 2.0)
+        .expect("bundled JetBrains Mono Bold must load");
+    assert_eq!(bld.family(), "JetBrains Mono Bold");
+    let g_bld_base = bld
+        .rasterize_grapheme(&['M'], false, false)
+        .expect("JetBrains Mono Bold base 'M' must rasterize");
+    let ink_bld_base: u64 = g_bld_base.pixels.iter().map(|&b| u64::from(b)).sum();
+    assert!(
+        ink_bld_base > ink_reg,
+        "JetBrains Mono Bold base ink ({ink_bld_base}) must exceed Regular ink ({ink_reg})"
+    );
+    let g_bld_cjk = bld
+        .rasterize_grapheme(&['中'], false, false)
+        .expect("JetBrains Mono Bold CJK fallback must rasterize");
+    assert!(g_bld_cjk.width_px > 0 && g_bld_cjk.pixels.iter().any(|&p| p > 0));
+}
+
+/// Verifies bundled JetBrains Mono programming ligatures (`->`, `===`) cache positive non-stretching
+/// grayscale entries, non-ligature operator runs (`#$`) negative-cache with `fallback_per_cell = true`,
+/// and offscreen Metal rendering draws both the `"->"` ligature and the 2 fallback single-cell glyphs
+/// for `"#$"`.
+#[test]
+fn test_macos_jetbrains_mono_ligature_positive_and_negative_cache() {
+    let scale = 2.0_f32;
+    let mut renderer = MetalRenderer::new("JetBrains Mono Regular", 14.0, scale)
+        .expect("MetalRenderer::new with bundled JetBrains Mono Regular should succeed");
+    let metrics = renderer.font_metrics();
+
+    let arrow = renderer
+        .font_atlas_mut()
+        .get_or_insert_ligature(&['-', '>'], false, false)
+        .expect("-> ligature entry should exist");
+    assert!(
+        !arrow.fallback_per_cell,
+        "'->' in JetBrains Mono must resolve as a positive ligature"
+    );
+    assert!(!arrow.is_empty(), "'->' ligature bitmap must be non-empty");
+    assert!(!arrow.is_color && !arrow.is_mask);
+    assert!(
+        arrow.width_px <= metrics.cell_w_px * 2,
+        "'->' natural ink width ({}) must not exceed 2-cell width ({})",
+        arrow.width_px,
+        metrics.cell_w_px * 2
+    );
+
+    let uploads_after_arrow = renderer.font_atlas().pending_uploads().len();
+    let arrow_cached = renderer
+        .font_atlas_mut()
+        .get_or_insert_ligature(&['-', '>'], false, false)
+        .expect("cached -> ligature entry");
+    assert_eq!(arrow_cached, arrow);
+    assert_eq!(
+        renderer.font_atlas().pending_uploads().len(),
+        uploads_after_arrow,
+        "2nd '->' lookup must hit ligature cache without queueing another upload"
+    );
+
+    let eq3 = renderer
+        .font_atlas_mut()
+        .get_or_insert_ligature(&['=', '=', '='], false, false)
+        .expect("=== ligature entry should exist");
+    assert!(
+        !eq3.fallback_per_cell,
+        "'===' in JetBrains Mono must resolve as a positive ligature"
+    );
+    assert!(!eq3.is_empty(), "'===' ligature bitmap must be non-empty");
+    assert!(
+        eq3.width_px <= metrics.cell_w_px * 3,
+        "'===' natural ink width ({}) must not exceed 3-cell width ({})",
+        eq3.width_px,
+        metrics.cell_w_px * 3
+    );
+
+    let uploads_before_neg = renderer.font_atlas().pending_uploads().len();
+    let neg = renderer
+        .font_atlas_mut()
+        .get_or_insert_ligature(&['#', '$'], false, false)
+        .expect("#$ negative sentinel should exist");
+    assert!(
+        neg.fallback_per_cell,
+        "'#$' must negative-cache with fallback_per_cell = true"
+    );
+    assert!(neg.is_empty(), "negative ligature sentinel must be empty");
+    assert_eq!(
+        renderer.font_atlas().pending_uploads().len(),
+        uploads_before_neg,
+        "negative ligature must not queue an atlas upload"
+    );
+    let neg_cached = renderer
+        .font_atlas_mut()
+        .get_or_insert_ligature(&['#', '$'], false, false)
+        .expect("cached #$ negative sentinel");
+    assert_eq!(neg_cached, neg);
+
+    let win_w = 200.0_f32;
+    let win_h = 100.0_f32;
+    let chrome = ChromeLayout::compute(
+        PlatformChrome::MacOs,
+        win_w,
+        win_h,
+        &ChromeViewState::default(),
+    );
+    let scene = SceneFrame {
+        win_w,
+        win_h,
+        clear_color: [0.0, 0.0, 0.0, 1.0],
+        bg_quads: Vec::new(),
+        glyphs: vec![
+            GlyphRequest {
+                x: 10.0,
+                y: 10.0,
+                grapheme: smallvec!['-', '>'],
+                cell_span: 2,
+                color: [1.0, 1.0, 1.0, 1.0],
+                bold: false,
+                italic: false,
+                scale: 1.0,
+                kind: GlyphKind::Ligature,
+                draw_constraint_cells: 2,
+            },
+            GlyphRequest {
+                x: 10.0,
+                y: 45.0,
+                grapheme: smallvec!['#', '$'],
+                cell_span: 2,
+                color: [1.0, 1.0, 1.0, 1.0],
+                bold: false,
+                italic: false,
+                scale: 1.0,
+                kind: GlyphKind::Ligature,
+                draw_constraint_cells: 2,
+            },
+        ],
+        overlay_quads: Vec::new(),
+        overlay_glyphs: Vec::new(),
+        overlay_icons: Vec::new(),
+        overlay_layers: Vec::new(),
+        ime_cursor_rect: None,
+        terminal_viewport_transform: ViewportTransform::unscaled(
+            80,
+            25,
+            metrics.cell_w_pt(),
+            metrics.cell_h_pt(),
+        ),
+        terminal_snapped_grid: SnappedGrid::default(),
+        chrome,
+    };
+
+    let frame = renderer
+        .render_offscreen(&scene)
+        .expect("offscreen ligature render should succeed")
+        .expect("IOSurface slot should be available");
+    assert!(
+        frame.wait_completed(Duration::from_secs(5)),
+        "GPU completion semaphore must signal for ligature render"
+    );
+    assert!(
+        !renderer.take_gpu_error_repaint(),
+        "Metal command buffer must complete cleanly for ligature render"
+    );
+
+    let (w_px, h_px, bpr, pixels) = frame
+        .read_pixels_bgra()
+        .expect("IOSurface readback should succeed");
+    let count_lit = |x0: u32, x1: u32, y0: u32, y1: u32| -> usize {
+        let mut lit = 0usize;
+        for y in y0..y1.min(h_px) {
+            for x in x0..x1.min(w_px) {
+                let px = pixel_bgra(&pixels, bpr, x, y);
+                if px[0] > 20 || px[1] > 20 || px[2] > 20 {
+                    lit += 1;
+                }
+            }
+        }
+        lit
+    };
+
+    let x0 = (10.0 * scale).round() as u32;
+    let arrow_y0 = (10.0 * scale).round() as u32;
+    let arrow_lit = count_lit(
+        x0,
+        x0 + metrics.cell_w_px * 2,
+        arrow_y0.saturating_sub(2),
+        arrow_y0 + metrics.cell_h_px + 2,
+    );
+    assert!(
+        arrow_lit > 20,
+        "expected visible rendered pixels for '->' ligature, found {arrow_lit}"
+    );
+
+    let fallback_y0 = (45.0 * scale).round() as u32;
+    let hash_lit = count_lit(
+        x0,
+        x0 + metrics.cell_w_px,
+        fallback_y0.saturating_sub(2),
+        fallback_y0 + metrics.cell_h_px + 2,
+    );
+    let dollar_lit = count_lit(
+        x0 + metrics.cell_w_px,
+        x0 + metrics.cell_w_px * 2,
+        fallback_y0.saturating_sub(2),
+        fallback_y0 + metrics.cell_h_px + 2,
+    );
+    assert!(
+        hash_lit > 10 && dollar_lit > 10,
+        "'#$' fallback must render 2 visible single-cell glyphs (cell0={hash_lit}, cell1={dollar_lit})"
+    );
+}
+
+/// Verifies probing astral Nerd Font PUA symbols (`U+F0000..=U+FFFFD`, UTF-16 surrogate pairs)
+/// through `CoreTextFontAtlas::get_or_insert` completes safely with zero stack buffer overflow UB.
+#[test]
+fn test_macos_astral_nerd_symbol_safe_no_ub() {
+    let mut atlas = CoreTextFontAtlas::new("JetBrains Mono Regular", 14.0, 2.0)
+        .expect("CoreTextFontAtlas::new should succeed");
+
+    for ch in ['\u{F0001}', '\u{F0123}', '\u{F052B}'] {
+        assert!(
+            is_nerd_font_symbol(ch),
+            "U+{:X} must be classified as a Nerd Font symbol",
+            ch as u32
+        );
+        assert_eq!(ch.len_utf16(), 2, "astral PUA char must encode as UTF-16 surrogate pair");
+        let _ = atlas.rasterize_grapheme(&[ch], false, false);
+        let _ = atlas.get_or_insert(&[ch], false, false);
+    }
+
+    let entry_a = atlas
+        .get_or_insert(&['A'], false, false)
+        .expect("normal ASCII glyph must remain intact after astral PUA probes");
+    assert!(
+        !entry_a.is_empty() && entry_a.width_px > 0 && entry_a.height_px > 0,
+        "ASCII 'A' must still rasterize and pack cleanly"
+    );
+}
+
+/// Verifies `CoreTextFontAtlas::get_or_insert_procedural_mask` caches Powerline masks on repeat
+/// lookups and evicts cached procedural entries cleanly on gray-atlas wrap (`MAX_ATLAS_SIZE`)
+/// as well as full font rebuilds.
+#[test]
+fn test_macos_procedural_mask_cached_and_evicted_on_gray_wrap() {
+    let mut atlas = CoreTextFontAtlas::new("JetBrains Mono Regular", 14.0, 2.0)
+        .expect("CoreTextFontAtlas::new should succeed");
+    let m = atlas.metrics();
+
+    let e1 = atlas
+        .get_or_insert_procedural_mask('\u{E0B0}', m.cell_w_px, m.cell_h_px)
+        .expect("U+E0B0 procedural mask should rasterize and pack");
+    assert!(e1.is_mask && !e1.is_color && !e1.fallback_per_cell);
+    assert_eq!(e1.width_px, m.cell_w_px);
+    assert_eq!(e1.height_px, m.cell_h_px);
+    assert_eq!(atlas.pending_uploads().len(), 1);
+    assert_eq!(atlas.pending_uploads()[0].kind, AtlasKind::Gray);
+    assert!(atlas.pending_uploads()[0].bytes.iter().any(|&v| v > 0));
+
+    let e2 = atlas
+        .get_or_insert_procedural_mask('\u{E0B0}', m.cell_w_px, m.cell_h_px)
+        .expect("2nd U+E0B0 lookup should hit procedural_cache");
+    assert_eq!(e1, e2);
+    assert_eq!(
+        atlas.pending_uploads().len(),
+        1,
+        "2nd lookup must hit procedural_cache without queueing a duplicate upload"
+    );
+    assert!(
+        atlas
+            .get_or_insert_procedural_mask('A', m.cell_w_px, m.cell_h_px)
+            .is_none(),
+        "non-procedural characters must return None"
+    );
+
+    // Saturate the 4096x4096 gray atlas so `pack_with_grow` wraps and clears `procedural_cache`.
+    let gen_before = atlas.gray_generation();
+    for i in 0..32u32 {
+        let packed = atlas.get_or_insert_procedural_mask('\u{E0B0}', 1020, 1020 + i);
+        assert!(
+            packed.is_some(),
+            "large procedural mask (1020x{}) should pack cleanly",
+            1020 + i
+        );
+        if atlas.gray_generation() > gen_before {
+            break;
+        }
+    }
+    assert!(
+        atlas.gray_generation() > gen_before,
+        "gray atlas must wrap at MAX_ATLAS_SIZE and bump gray_generation"
+    );
+
+    atlas.clear_pending_uploads();
+    let e3 = atlas
+        .get_or_insert_procedural_mask('\u{E0B0}', m.cell_w_px, m.cell_h_px)
+        .expect("U+E0B0 procedural mask should re-insert after gray wrap");
+    assert!(e3.is_mask && e3.width_px == m.cell_w_px && e3.height_px == m.cell_h_px);
+    assert_eq!(
+        atlas.pending_uploads().len(),
+        1,
+        "procedural_cache must be evicted on gray-atlas wrap so U+E0B0 re-uploads"
+    );
+
+    // Rebuilding the font on MetalRenderer must also start with a clean procedural cache.
+    let mut renderer = MetalRenderer::new("JetBrains Mono Regular", 14.0, 2.0)
+        .expect("MetalRenderer::new should succeed headless");
+    let rm1 = renderer.font_metrics();
+    let _ = renderer
+        .font_atlas_mut()
+        .get_or_insert_procedural_mask('\u{E0B0}', rm1.cell_w_px, rm1.cell_h_px)
+        .expect("initial procedural mask");
+    renderer
+        .rebuild_font("JetBrains Mono Regular", 16.0, 2.0)
+        .expect("rebuild_font should succeed");
+    assert!(renderer.font_atlas().pending_uploads().is_empty());
+    let rm2 = renderer.font_metrics();
+    let rebuilt = renderer
+        .font_atlas_mut()
+        .get_or_insert_procedural_mask('\u{E0B0}', rm2.cell_w_px, rm2.cell_h_px)
+        .expect("rebuilt procedural mask");
+    assert!(rebuilt.is_mask && rebuilt.width_px == rm2.cell_w_px && rebuilt.height_px == rm2.cell_h_px);
+    assert_eq!(renderer.font_atlas().pending_uploads().len(), 1);
+}
+
+/// Verifies `build_scene_with_opts` at `backing_scale = 2.0` + Metal `bg_quads` edge snapping and
+/// direct cell-top-left `ProceduralMask` placement render adjacent colored cells and a `U+E0B0`
+/// Powerline arrow with zero seam pixels along their shared boundary columns.
+#[test]
+fn test_macos_bg_quads_and_powerline_seamless_offscreen() {
+    let scale = 2.0_f32;
+    let mut renderer = MetalRenderer::new("JetBrains Mono Regular", 14.0, scale)
+        .expect("MetalRenderer::new should succeed headless");
+    let metrics = renderer.font_metrics();
+
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 80,
+            rows: 25,
+            cell_w_px: metrics.cell_w_px,
+            cell_h_px: metrics.cell_h_px,
+            scrollback_max_bytes: 1024 * 1024,
+            continuation_max_bytes: 65536,
+            resize_pull_scrollback: true,
+            enable_write_pty: false,
+            is_dark: true,
+        },
+        None,
+    )
+    .expect("create VT terminal");
+    let accent = Rgb::new(40, 140, 220);
+    term.vt_write("\x1b[48;2;40;140;220m  \x1b[0;38;2;40;140;220m\u{E0B0}\x1b[0m\r\n".as_bytes());
+
+    let mut render_state = RenderState::new().expect("create RenderState");
+    let vt_frame = render_state
+        .update(&term)
+        .expect("extract RenderFrame from VT");
+
+    let theme = resolve_theme_spec("Catppuccin Mocha", true, &[]);
+    let palette = derive_chrome_palette(&theme);
+    let win_w = 400.0_f32;
+    let win_h = 200.0_f32;
+    let chrome = ChromeLayout::compute(
+        PlatformChrome::MacOs,
+        win_w,
+        win_h,
+        &ChromeViewState::default(),
+    );
+
+    let scene = build_scene_with_opts(
+        Some(&vt_frame),
+        chrome,
+        &theme,
+        &palette,
+        metrics.cell_w_pt(),
+        metrics.cell_h_pt(),
+        1.0,
+        true,
+        None,
+        0,
+        SceneRenderOpts {
+            backing_scale: scale,
+            minimum_contrast: 1.0,
+        },
+    );
+    assert!(
+        scene
+            .glyphs
+            .iter()
+            .any(|g| g.kind == GlyphKind::ProceduralMask && g.grapheme.as_slice() == ['\u{E0B0}']),
+        "SceneFrame must emit U+E0B0 as GlyphKind::ProceduralMask"
+    );
+
+    let frame = renderer
+        .render_offscreen(&scene)
+        .expect("offscreen Powerline render should succeed")
+        .expect("IOSurface slot should be available");
+    assert!(
+        frame.wait_completed(Duration::from_secs(5)),
+        "GPU completion semaphore must signal for Powerline render"
+    );
+    assert!(
+        !renderer.take_gpu_error_repaint(),
+        "Metal command buffer must complete cleanly for Powerline render"
+    );
+
+    let (_w_px, _h_px, bpr, pixels) = frame
+        .read_pixels_bgra()
+        .expect("IOSurface readback should succeed");
+    let grid = scene.terminal_snapped_grid;
+    let origin_x = grid.origin_x_px.round() as u32;
+    let origin_y = grid.origin_y_px.round() as u32;
+    let cw = grid.cell_w_px.round() as u32;
+    let ch = grid.cell_h_px.round() as u32;
+    assert_eq!(cw, metrics.cell_w_px);
+    assert_eq!(ch, metrics.cell_h_px);
+
+    // 1. Adjacent colored bg_quads (col 0 <-> col 1) must have zero seam across every row.
+    for dy in 0..ch {
+        let p_left = pixel_bgra(&pixels, bpr, origin_x + cw - 1, origin_y + dy);
+        let p_right = pixel_bgra(&pixels, bpr, origin_x + cw, origin_y + dy);
+        assert!(
+            rgb_close(p_left, accent, 2) && rgb_close(p_right, accent, 2),
+            "seam detected between col 0 and col 1 bg_quads at row {dy}: left={p_left:?}, right={p_right:?}"
+        );
+    }
+
+    // 2. Colored bg_quad (col 1) <-> U+E0B0 Powerline ProceduralMask (col 2) must be seamless
+    // along their shared boundary column for every flush-coverage row of the triangle anchor edge.
+    let mask = rasterize_procedural_mask('\u{E0B0}', cw, ch).expect("U+E0B0 procedural mask");
+    let col1_right_x = origin_x + cw * 2 - 1;
+    let col2_left_x = origin_x + cw * 2;
+    let mut checked_full_rows = 0u32;
+    for dy in 0..ch {
+        let p_bg = pixel_bgra(&pixels, bpr, col1_right_x, origin_y + dy);
+        assert!(
+            rgb_close(p_bg, accent, 2),
+            "col 1 bg_quad right edge mismatch at row {dy}: got {p_bg:?}"
+        );
+        if mask[(dy as usize) * (cw as usize)] == 255 {
+            let p_pl = pixel_bgra(&pixels, bpr, col2_left_x, origin_y + dy);
+            assert!(
+                rgb_close(p_pl, accent, 2),
+                "seam detected between col 1 bg_quad and U+E0B0 Powerline at row {dy}: bg={p_bg:?}, pl={p_pl:?}"
+            );
+            checked_full_rows += 1;
+        }
+    }
+    assert!(
+        checked_full_rows >= ch.saturating_sub(4),
+        "expected almost all rows along U+E0B0 left edge to have full coverage (checked={checked_full_rows}, ch={ch})"
+    );
+
+    let bg_rgb = Rgb::new(
+        vt_frame.default_bg.r,
+        vt_frame.default_bg.g,
+        vt_frame.default_bg.b,
+    );
+    assert_ne!(bg_rgb, accent, "accent color must differ from terminal default background");
+
+    // Verify Powerline triangle shape: mid-cell interior is accent, top-right corner is terminal bg.
+    let mid_px = pixel_bgra(&pixels, bpr, col2_left_x + cw / 2, origin_y + ch / 2);
+    assert!(
+        rgb_close(mid_px, accent, 2),
+        "expected U+E0B0 interior to match accent {accent:?}, got {mid_px:?}"
+    );
+    let corner_px = pixel_bgra(&pixels, bpr, col2_left_x + cw - 1, origin_y);
+    assert!(
+        rgb_close(corner_px, bg_rgb, 2),
+        "expected U+E0B0 top-right corner outside wedge to stay terminal bg {bg_rgb:?}, got {corner_px:?}"
+    );
 }

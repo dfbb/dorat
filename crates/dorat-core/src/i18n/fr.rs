@@ -84,6 +84,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsFontSummary => "Police : {family} ({size}pt)",
         StrKey::SettingsBrowseFonts => "Parcourir les polices...",
         StrKey::SettingsFontSizeReset => "Taille : {size}pt (Réinit.)",
+        StrKey::SettingsMinimumContrastLabel => "Contraste minimal : {value}",
 
         // Settings -> Terminal
         StrKey::SettingsShellBufferCardTitle => "Shell et tampon",
@@ -175,8 +176,11 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::ModalThemesFilterDark => "Sombre",
         StrKey::ModalThemesFilterLight => "Clair",
         StrKey::ModalThemesTargetSingle => "Unique",
+        StrKey::ModalThemesMore => "Plus (+{count})",
         StrKey::ModalFontsTitle => "Polices",
         StrKey::ModalFontsSearchPlaceholder => "Rechercher des polices...",
+        StrKey::ModalFontsSectionBuiltIn => "Intégrées",
+        StrKey::ModalFontsSectionSystem => "Système",
         StrKey::ModalRenameWorkspaceTitle => "Renommer l'espace",
         StrKey::ModalRenameWorkspacePrompt => "Laisser vide pour un espace sans nom :",
         StrKey::ModalRenameWorkspacePlaceholder => "Nom de l'espace",
@@ -288,7 +292,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::MenuSettings => "Réglages\u{2026}",
         StrKey::MenuQuitDorat => "Quitter dorat\u{2026}",
         StrKey::MenuQuitStopServer => "Quitter et arrêter le serveur",
-        StrKey::MenuShell => "Shell",
+        StrKey::MenuWorkspace => "Espace",
         StrKey::MenuEdit => "Édition",
         StrKey::MenuView => "Présentation",
         StrKey::MenuWindow => "Fenêtre",

@@ -1,5 +1,5 @@
 //! Procedural Box Drawing (`U+2500..=U+257F`), Block Elements (`U+2580..=U+259F`),
-//! and Powerline (`U+E0B0..=U+E0BF`) geometry generator.
+//! and Powerline (`U+E0B0..=U+E0BF`) geometry & mask generator.
 //!
 //! Ported from `3rd/tildaz/src/box_drawing.zig` and `3rd/tildaz/src/renderer/block_element.zig`,
 //! extended to cover all 10 Unicode Quadrant Block Elements (`U+2596..=U+259F`) so the entire
@@ -34,7 +34,6 @@ struct BoxDesc {
     left: Weight,
     right: Weight,
     dash: u8,
-    rounded: bool,
 }
 
 impl BoxDesc {
@@ -45,19 +44,11 @@ impl BoxDesc {
             left,
             right,
             dash: 0,
-            rounded: false,
         }
     }
 
     const fn dashed(self, dash: u8) -> Self {
         Self { dash, ..self }
-    }
-
-    const fn rounded(self) -> Self {
-        Self {
-            rounded: true,
-            ..self
-        }
     }
 }
 
@@ -71,17 +62,55 @@ pub fn is_powerline(ch: char) -> bool {
     matches!(ch as u32, 0xE0B0..=0xE0BF)
 }
 
-/// Returns `true` if `box_drawing_rects` procedurally renders `ch`.
+/// Returns `true` if `ch` is procedurally rendered (either via `box_drawing_rects`
+/// or `rasterize_procedural_mask`).
 pub fn is_procedural_glyph(ch: char) -> bool {
     is_box_drawing_or_block(ch) || is_powerline(ch)
 }
 
-/// Generates cell-local procedural rectangles for Box Drawing (`U+2500..=U+257F`),
-/// Block Elements (`U+2580..=U+259F`), and Powerline (`U+E0B0..=U+E0BF`).
+/// Returns `true` if `ch` is rendered via `rasterize_procedural_mask`
+/// (Powerline `U+E0B0..=U+E0BF`, rounded corners `U+256D..=U+2570`,
+/// and diagonals `U+2571..=U+2573`).
+pub fn is_procedural_mask_glyph(ch: char) -> bool {
+    matches!(ch as u32, 0xE0B0..=0xE0BF | 0x256D..=0x2573)
+}
+
+/// Rasterizes an anti-aliased procedural coverage mask (`0..=255`, row-major
+/// top-to-bottom) of length `(w_px as usize) * (h_px as usize)` for Powerline
+/// (`U+E0B0..=U+E0BF`), rounded corners (`U+256D..=U+2570`), and diagonals
+/// (`U+2571..=U+2573`).
 ///
-/// Returns `None` for characters that should go through the normal font glyph pipeline.
+/// Returns `None` if `!is_procedural_mask_glyph(ch)` or `w_px == 0 || h_px == 0`.
+pub fn rasterize_procedural_mask(ch: char, w_px: u32, h_px: u32) -> Option<Vec<u8>> {
+    if !is_procedural_mask_glyph(ch) || w_px == 0 || h_px == 0 {
+        return None;
+    }
+    let w = w_px as usize;
+    let h = h_px as usize;
+    let len = w.checked_mul(h)?;
+    let mut buf = vec![0u8; len];
+    let cp = ch as u32;
+    let cw = w_px as f32;
+    let ch_f = h_px as f32;
+
+    if (0xE0B0..=0xE0BF).contains(&cp) {
+        rasterize_powerline(cp, w, cw, ch_f, &mut buf);
+    } else if (0x2571..=0x2573).contains(&cp) {
+        rasterize_diagonals(cp, w, cw, ch_f, &mut buf);
+    } else {
+        rasterize_rounded_corner(cp, w, cw, ch_f, &mut buf);
+    }
+
+    Some(buf)
+}
+
+/// Generates cell-local procedural rectangles for straight Box Drawing
+/// (`U+2500..=U+256C`, `U+2574..=U+257F`) and Block Elements (`U+2580..=U+259F`).
+///
+/// Returns `None` for procedural mask glyphs (`is_procedural_mask_glyph(ch)`)
+/// and for characters that should go through the normal font glyph pipeline.
 pub fn box_drawing_rects(ch: char, cell_w: f32, cell_h: f32) -> Option<Vec<BoxRect>> {
-    if !is_procedural_glyph(ch) {
+    if !is_procedural_glyph(ch) || is_procedural_mask_glyph(ch) {
         return None;
     }
     if !cell_w.is_finite() || !cell_h.is_finite() || cell_w <= 0.0 || cell_h <= 0.0 {
@@ -96,19 +125,8 @@ pub fn box_drawing_rects(ch: char, cell_w: f32, cell_h: f32) -> Option<Vec<BoxRe
         return Some(out);
     }
 
-    if (0xE0B0..=0xE0BF).contains(&cp) {
-        emit_powerline(cp, cell_w, cell_h, &mut out);
-        return Some(out);
-    }
-
     let lt = light_px(cell_w);
     let ht = lt * 2.0;
-
-    // Diagonals: ╱ (U+2571), ╲ (U+2572), ╳ (U+2573)
-    if matches!(cp, 0x2571..=0x2573) {
-        emit_diagonals(cp, cell_w, cell_h, lt, &mut out);
-        return Some(out);
-    }
 
     let d = desc_for(cp)?;
 
@@ -149,12 +167,6 @@ pub fn box_drawing_rects(ch: char, cell_w: f32, cell_h: f32) -> Option<Vec<BoxRe
                 push_clamped(&mut out, x, y0, t, y1 - y0, 1.0, cell_w, cell_h);
             }
         }
-        return Some(out);
-    }
-
-    // Rounded corners: ╭ ╮ ╯ ╰ (U+256D..=U+2570)
-    if d.rounded {
-        emit_rounded_corner(d, cell_w, cell_h, cx, cy, lt, &mut out);
         return Some(out);
     }
 
@@ -293,11 +305,20 @@ fn emit_block_element(cp: u32, cw: f32, ch: f32, out: &mut Vec<BoxRect>) {
     };
 
     if let Some((fx0, fy0, fx1, fy1, alpha)) = single {
-        let x0 = (fx0 * cw).round();
-        let y0 = (fy0 * ch).round();
         let x1 = (fx1 * cw).round();
         let y1 = (fy1 * ch).round();
-        push_clamped(out, x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0), alpha, cw, ch);
+        let x0 = (fx0 * cw).round().min((x1 - 1.0).max(0.0));
+        let y0 = (fy0 * ch).round().min((y1 - 1.0).max(0.0));
+        push_clamped(
+            out,
+            x0,
+            y0,
+            (x1 - x0).max(1.0),
+            (y1 - y0).max(1.0),
+            alpha,
+            cw,
+            ch,
+        );
         return;
     }
 
@@ -355,27 +376,20 @@ fn seg_cov(qx: f32, qy: f32, ax: f32, ay: f32, bx: f32, by: f32, hw: f32) -> f32
     (hw + 0.5 - (nx * nx + ny * ny).sqrt()).clamp(0.0, 1.0)
 }
 
-fn emit_diagonals(cp: u32, cw: f32, ch: f32, lt: f32, out: &mut Vec<BoxRect>) {
-    let hw = lt * 0.5;
+#[inline]
+fn cov_to_u8(cov: f32) -> u8 {
+    (cov.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn rasterize_diagonals(cp: u32, w: usize, cw: f32, ch: f32, buf: &mut [u8]) {
+    let hw = light_px(cw) * 0.5;
     let bs = cp == 0x2572 || cp == 0x2573; // ╲: (0,0)->(cw,ch)
     let sl = cp == 0x2571 || cp == 0x2573; // ╱: (0,ch)->(cw,0)
 
-    // Adaptive pixel step keeps huge cells well within MAX_BOX_RECTS while preserving 1px AA normally.
-    let est_pixels = (cw + ch) * (lt + 2.0) * if cp == 0x2573 { 2.0 } else { 1.0 };
-    let step = if est_pixels > (MAX_BOX_RECTS as f32) * 0.8 {
-        ((est_pixels / ((MAX_BOX_RECTS as f32) * 0.8)).sqrt()).ceil().max(1.0)
-    } else {
-        1.0
-    };
-
-    let mut py = 0.0;
-    while py < ch {
-        let rh = step.min(ch - py);
-        let qy = py + rh * 0.5;
-        let mut px = 0.0;
-        while px < cw {
-            let rw = step.min(cw - px);
-            let qx = px + rw * 0.5;
+    for (py_u, row) in buf.chunks_exact_mut(w).enumerate() {
+        let qy = py_u as f32 + 0.5;
+        for (px_u, dst) in row.iter_mut().enumerate() {
+            let qx = px_u as f32 + 0.5;
             let mut cov = 0.0_f32;
             if bs {
                 cov = cov.max(line_cov(qx, qy, 0.0, 0.0, cw, ch, hw));
@@ -383,27 +397,24 @@ fn emit_diagonals(cp: u32, cw: f32, ch: f32, lt: f32, out: &mut Vec<BoxRect>) {
             if sl {
                 cov = cov.max(line_cov(qx, qy, 0.0, ch, cw, 0.0, hw));
             }
-            if cov > 0.02 {
-                push_clamped(out, px, py, rw, rh, cov, cw, ch);
-            }
-            px += step;
+            *dst = cov_to_u8(cov);
         }
-        py += step;
     }
 }
 
-fn emit_rounded_corner(
-    d: BoxDesc,
-    cw: f32,
-    ch: f32,
-    cx: f32,
-    cy: f32,
-    lt: f32,
-    out: &mut Vec<BoxRect>,
-) {
+fn rasterize_rounded_corner(cp: u32, w: usize, cw: f32, ch: f32, buf: &mut [u8]) {
+    let (hx, vy): (f32, f32) = match cp {
+        0x256D => (1.0, 1.0),   // ╭ down and right
+        0x256E => (-1.0, 1.0),  // ╮ down and left
+        0x256F => (-1.0, -1.0), // ╯ up and left
+        0x2570 => (1.0, -1.0),  // ╰ up and right
+        _ => return,
+    };
+
+    let lt = light_px(cw);
     let hw = lt * 0.5;
-    let hx: f32 = if d.right != Weight::None { 1.0 } else { -1.0 };
-    let vy: f32 = if d.down != Weight::None { 1.0 } else { -1.0 };
+    let cx = (cw * 0.5).round();
+    let cy = (ch * 0.5).round();
     let r = (lt * 5.0).min(cw.min(ch) * 0.5).max(1.0);
 
     let xc = (cx - lt * 0.5).round() + lt * 0.5;
@@ -421,45 +432,42 @@ fn emit_rounded_corner(
     } else {
         (0.0, xc - r)
     };
+    let v_min = v_lo.min(v_hi);
+    let v_max = v_lo.max(v_hi);
+    let h_min = h_lo.min(h_hi);
+    let h_max = h_lo.max(h_hi);
 
-    let est_pixels = (cw + ch) * (lt + 2.0);
-    let step = if est_pixels > (MAX_BOX_RECTS as f32) * 0.8 {
-        ((est_pixels / ((MAX_BOX_RECTS as f32) * 0.8)).sqrt()).ceil().max(1.0)
-    } else {
-        1.0
-    };
+    for (py_u, row) in buf.chunks_exact_mut(w).enumerate() {
+        let qy = py_u as f32 + 0.5;
+        let vyc = qy.clamp(v_min, v_max);
+        let dy_v = qy - vyc;
+        let dy_h = qy - yc;
+        let dy_a = qy - acy;
+        let dy_v2 = dy_v * dy_v;
+        let dy_h2 = dy_h * dy_h;
+        let dy_a2 = dy_a * dy_a;
+        let arc_y_ok = dy_a * vy <= 0.0;
 
-    let mut py = 0.0;
-    while py < ch {
-        let rh = step.min(ch - py);
-        let qy = py + rh * 0.5;
-        let mut px = 0.0;
-        while px < cw {
-            let rw = step.min(cw - px);
-            let qx = px + rw * 0.5;
+        for (px_u, dst) in row.iter_mut().enumerate() {
+            let qx = px_u as f32 + 0.5;
 
-            let vyc = qy.clamp(v_lo.min(v_hi), v_lo.max(v_hi));
-            let d_v = ((qx - xc).powi(2) + (qy - vyc).powi(2)).sqrt();
+            let dx_v = qx - xc;
+            let d_v = (dx_v * dx_v + dy_v2).sqrt();
 
-            let hxc = qx.clamp(h_lo.min(h_hi), h_lo.max(h_hi));
-            let d_h = ((qx - hxc).powi(2) + (qy - yc).powi(2)).sqrt();
+            let hxc = qx.clamp(h_min, h_max);
+            let dx_h = qx - hxc;
+            let d_h = (dx_h * dx_h + dy_h2).sqrt();
 
-            let dx = qx - acx;
-            let dy = qy - acy;
-            let d_a = if dx * hx <= 0.0 && dy * vy <= 0.0 {
-                ((dx * dx + dy * dy).sqrt() - r).abs()
+            let dx_a = qx - acx;
+            let d_a = if arc_y_ok && dx_a * hx <= 0.0 {
+                ((dx_a * dx_a + dy_a2).sqrt() - r).abs()
             } else {
                 1e9
             };
 
             let dist = d_v.min(d_h).min(d_a);
-            let cov = (hw + 0.5 - dist).clamp(0.0, 1.0);
-            if cov > 0.02 {
-                push_clamped(out, px, py, rw, rh, cov, cw, ch);
-            }
-            px += step;
+            *dst = cov_to_u8(hw + 0.5 - dist);
         }
-        py += step;
     }
 }
 
@@ -507,81 +515,37 @@ fn powerline_span(cp: u32, y: f32, cw: f32, ch: f32, t: f32) -> (f32, f32) {
     }
 }
 
-fn emit_powerline(cp: u32, cw: f32, ch: f32, out: &mut Vec<BoxRect>) {
+fn rasterize_powerline(cp: u32, w: usize, cw: f32, ch: f32, buf: &mut [u8]) {
     let t = light_px(cw);
     if is_powerline_line(cp) {
         let hw = t * 0.5;
-        let mut py = 0.0;
-        while py < ch {
-            let mut px = 0.0;
-            while px < cw {
-                let cov = powerline_line_cov(cp, px + 0.5, py + 0.5, cw, ch, hw);
-                if cov > 0.02 {
-                    push_clamped(out, px, py, 1.0, 1.0, cov, cw, ch);
-                }
-                px += 1.0;
+        for (py_u, row) in buf.chunks_exact_mut(w).enumerate() {
+            let qy = py_u as f32 + 0.5;
+            for (px_u, dst) in row.iter_mut().enumerate() {
+                let qx = px_u as f32 + 0.5;
+                *dst = cov_to_u8(powerline_line_cov(cp, qx, qy, cw, ch, hw));
             }
-            py += 1.0;
         }
         return;
     }
 
-    let sub = 4.0_f32;
-    let mut py = 0.0;
-    while py < ch {
-        let mut lmin = cw;
-        let mut lmax = 0.0_f32;
-        let mut rmin = cw;
-        let mut rmax = 0.0_f32;
-        let mut s = 0.0;
-        while s < sub {
-            let (sl_raw, sr_raw) = powerline_span(cp, py + (s + 0.5) / sub, cw, ch, t);
-            let l = sl_raw.clamp(0.0, cw);
-            let r = sr_raw.clamp(0.0, cw);
-            lmin = lmin.min(l);
-            lmax = lmax.max(l);
-            rmin = rmin.min(r);
-            rmax = rmax.max(r);
-            s += 1.0;
+    const SUB: usize = 4;
+    let sub_f = SUB as f32;
+    for (py_u, row) in buf.chunks_exact_mut(w).enumerate() {
+        let py = py_u as f32;
+        let mut spans = [(0.0_f32, 0.0_f32); SUB];
+        for (s, span) in spans.iter_mut().enumerate() {
+            let (sl_raw, sr_raw) = powerline_span(cp, py + (s as f32 + 0.5) / sub_f, cw, ch, t);
+            *span = (sl_raw.clamp(0.0, cw), sr_raw.clamp(0.0, cw));
         }
-        if rmax <= lmin {
-            py += 1.0;
-            continue;
-        }
-        let b0 = lmin.floor().max(0.0);
-        let b1 = rmax.ceil().min(cw);
-        let sl = lmax.ceil();
-        let sr = rmin.floor();
-        let mut ranges = [(0.0_f32, 0.0_f32); 2];
-        let range_n = if sr > sl {
-            push_clamped(out, sl, py, sr - sl, 1.0, 1.0, cw, ch);
-            ranges[0] = (b0, sl);
-            ranges[1] = (sr, b1);
-            2
-        } else {
-            ranges[0] = (b0, b1);
-            1
-        };
-        for &(r0, r1) in &ranges[..range_n] {
-            let mut c = r0;
-            while c < r1 {
-                let mut acc = 0.0_f32;
-                let mut s2 = 0.0;
-                while s2 < sub {
-                    let (sl_raw, sr_raw) = powerline_span(cp, py + (s2 + 0.5) / sub, cw, ch, t);
-                    let l = sl_raw.clamp(0.0, cw);
-                    let r = sr_raw.clamp(0.0, cw);
-                    acc += ((c + 1.0).min(r) - c.max(l)).max(0.0);
-                    s2 += 1.0;
-                }
-                let cov = acc / sub;
-                if cov > 0.02 {
-                    push_clamped(out, c, py, 1.0, 1.0, cov, cw, ch);
-                }
-                c += 1.0;
+        for (px_u, dst) in row.iter_mut().enumerate() {
+            let px = px_u as f32;
+            let mut acc = 0.0_f32;
+            for &(l, r) in &spans {
+                acc += ((px + 1.0).min(r) - px.max(l)).max(0.0);
             }
+            *dst = cov_to_u8(acc / sub_f);
         }
-        py += 1.0;
     }
 }
 
@@ -707,11 +671,8 @@ fn desc_for(cp: u32) -> Option<BoxDesc> {
         0x256A => BoxDesc::arms(L, L, D, D),
         0x256B => BoxDesc::arms(D, D, L, L),
         0x256C => BoxDesc::arms(D, D, D, D),
-        // Rounded corners
-        0x256D => BoxDesc::arms(N, L, N, L).rounded(),
-        0x256E => BoxDesc::arms(N, L, L, N).rounded(),
-        0x256F => BoxDesc::arms(L, N, L, N).rounded(),
-        0x2570 => BoxDesc::arms(L, N, N, L).rounded(),
+        // Rounded corners (U+256D..=U+2570) and diagonals (U+2571..=U+2573)
+        // are handled by `rasterize_procedural_mask`.
         // Half-stubs
         0x2574 => BoxDesc::arms(N, N, L, N),
         0x2575 => BoxDesc::arms(L, N, N, N),
@@ -729,4 +690,115 @@ fn desc_for(cp: u32) -> Option<BoxDesc> {
         _ => return None,
     };
     Some(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rasterize_procedural_mask_coverage_and_anchor_edges() {
+        let w = 10u32;
+        let h = 20u32;
+
+        // Non-mask glyphs and zero dimensions return None.
+        assert!(!is_procedural_mask_glyph('A'));
+        assert!(!is_procedural_mask_glyph('\u{2500}'));
+        assert!(rasterize_procedural_mask('A', w, h).is_none());
+        assert!(rasterize_procedural_mask('\u{2500}', w, h).is_none());
+        assert!(rasterize_procedural_mask('\u{E0B0}', 0, h).is_none());
+        assert!(rasterize_procedural_mask('\u{E0B0}', w, 0).is_none());
+
+        // Every Powerline, rounded corner, and diagonal glyph produces an exact
+        // w*h non-empty mask and returns None from box_drawing_rects.
+        for cp in (0xE0B0u32..=0xE0BF)
+            .chain(0x256D..=0x2570)
+            .chain(0x2571..=0x2573)
+        {
+            let ch = char::from_u32(cp).unwrap();
+            assert!(is_procedural_mask_glyph(ch), "expected mask for U+{cp:04X}");
+            assert!(is_procedural_glyph(ch), "expected procedural for U+{cp:04X}");
+            assert!(
+                box_drawing_rects(ch, w as f32, h as f32).is_none(),
+                "expected box_drawing_rects to return None for U+{cp:04X}"
+            );
+            let mask = rasterize_procedural_mask(ch, w, h)
+                .unwrap_or_else(|| panic!("expected mask for U+{cp:04X}"));
+            assert_eq!(mask.len(), (w as usize) * (h as usize));
+            assert!(
+                mask.iter().any(|&v| v > 0),
+                "expected non-empty mask for U+{cp:04X}"
+            );
+        }
+
+        // Flush 255 coverage on U+E0B0 left edge (col 0) and U+E0B2 right edge (col w - 1),
+        // plus smooth anti-aliased transition pixels along the slanted edges.
+        let e0b0 = rasterize_procedural_mask('\u{E0B0}', w, h).unwrap();
+        let e0b2 = rasterize_procedural_mask('\u{E0B2}', w, h).unwrap();
+        let w_usize = w as usize;
+        let h_usize = h as usize;
+        for py in 1..(h_usize - 1) {
+            assert_eq!(
+                e0b0[py * w_usize],
+                255,
+                "U+E0B0 left edge (col 0, row {py}) must be flush 255"
+            );
+            assert_eq!(
+                e0b2[py * w_usize + (w_usize - 1)],
+                255,
+                "U+E0B2 right edge (col {}, row {py}) must be flush 255",
+                w_usize - 1
+            );
+        }
+        assert!(e0b0.iter().any(|&v| (1..255).contains(&v)));
+        assert!(e0b2.iter().any(|&v| (1..255).contains(&v)));
+    }
+
+    #[test]
+    fn test_narrow_cell_fractional_blocks_and_straight_rects() {
+        // Right 1/8 block at narrow cell width cw = 4.0 must clamp x0 to 3.0 (w = 1.0).
+        let right_eighth = box_drawing_rects('\u{2595}', 4.0, 16.0).expect("U+2595 rects");
+        assert_eq!(right_eighth.len(), 1);
+        assert!((right_eighth[0].x - 3.0).abs() < f32::EPSILON);
+        assert!(right_eighth[0].y.abs() < f32::EPSILON);
+        assert!((right_eighth[0].w - 1.0).abs() < f32::EPSILON);
+        assert!((right_eighth[0].h - 16.0).abs() < f32::EPSILON);
+
+        // Lower 1/8 block at narrow cell height ch = 4.0 must clamp y0 to 3.0 (h = 1.0).
+        let lower_eighth = box_drawing_rects('\u{2581}', 8.0, 4.0).expect("U+2581 rects");
+        assert_eq!(lower_eighth.len(), 1);
+        assert!(lower_eighth[0].x.abs() < f32::EPSILON);
+        assert!((lower_eighth[0].y - 3.0).abs() < f32::EPSILON);
+        assert!((lower_eighth[0].w - 8.0).abs() < f32::EPSILON);
+        assert!((lower_eighth[0].h - 1.0).abs() < f32::EPSILON);
+
+        // Full block (U+2588) and left half (U+258C) stay untouched at cw = 4.0.
+        let full = box_drawing_rects('\u{2588}', 4.0, 16.0).expect("U+2588 rects");
+        assert_eq!(full.len(), 1);
+        assert!(full[0].x.abs() < f32::EPSILON);
+        assert!((full[0].w - 4.0).abs() < f32::EPSILON);
+
+        let left_half = box_drawing_rects('\u{258C}', 4.0, 16.0).expect("U+258C rects");
+        assert_eq!(left_half.len(), 1);
+        assert!(left_half[0].x.abs() < f32::EPSILON);
+        assert!((left_half[0].w - 2.0).abs() < f32::EPSILON);
+
+        // Straight box drawing and block elements remain exact rects.
+        for cp in (0x2500u32..=0x256C)
+            .chain(0x2574..=0x257F)
+            .chain(0x2580..=0x259F)
+        {
+            let ch = char::from_u32(cp).unwrap();
+            assert!(!is_procedural_mask_glyph(ch));
+            assert!(rasterize_procedural_mask(ch, 10, 20).is_none());
+            let rects = box_drawing_rects(ch, 10.0, 20.0)
+                .unwrap_or_else(|| panic!("expected rects for U+{cp:04X}"));
+            assert!(!rects.is_empty(), "empty rects for U+{cp:04X}");
+            for r in &rects {
+                assert!(r.x >= 0.0 && r.y >= 0.0);
+                assert!(r.x + r.w <= 10.0 + 0.01 && r.y + r.h <= 20.0 + 0.01);
+                assert!(r.alpha > 0.0 && r.alpha <= 1.0);
+            }
+        }
+    }
 }

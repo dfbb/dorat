@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use dorat_core::config::{Config, UrlClickMode, effective_scrollback_max_bytes};
+use dorat_core::config::{
+    Config, UrlClickMode, effective_scrollback_max_bytes, order_available_fonts,
+};
 use dorat_core::grid::{
     MIN_COLS, MIN_ROWS, ViewportTransform, compute_desktop_target_grid, compute_viewport_transform,
     inverse_map_point,
@@ -52,7 +54,7 @@ use crate::modals::{
     build_theme_swatches, compute_modal_layout, confirm_quit_remaining_secs,
 };
 use crate::render_scene::{
-    STATUS_ANIM_FAST_STEP_MS, SceneFrame, build_scene_with_status_anim,
+    STATUS_ANIM_FAST_STEP_MS, SceneFrame, SceneRenderOpts, build_scene_with_opts,
     status_anim_frame_at_elapsed, status_anim_step_ms,
 };
 use crate::runtime::ClientAction;
@@ -2993,6 +2995,7 @@ impl WindowSessionView {
                 search_focused: false,
                 filter: ThemeFilter::All,
                 target_mode: ThemeTargetMode::Single,
+                show_more: false,
                 scroll_y: 0.0,
                 original_theme: original.clone(),
                 preview_theme: original,
@@ -3009,15 +3012,8 @@ impl WindowSessionView {
         self.active_popover = PopoverKind::None;
         self.context_menu = None;
         self.inline_tab_rename = None;
-        if !self
-            .available_fonts
-            .iter()
-            .any(|f| f == &self.local_config.font_family)
-        {
-            self.available_fonts.push(self.local_config.font_family.clone());
-            self.available_fonts.sort();
-            self.available_fonts.dedup();
-        }
+        self.available_fonts =
+            order_available_fonts(std::mem::take(&mut self.available_fonts), &self.local_config.font_family);
         let original = self.local_config.font_family.clone();
         self.replace_active_modal(
             ActiveModal::FontBrowser {
@@ -3034,22 +3030,14 @@ impl WindowSessionView {
         eff
     }
 
-    pub fn set_available_fonts(&mut self, mut fonts: Vec<String>) {
-        if !fonts
-            .iter()
-            .any(|f| f == &self.local_config.font_family)
-        {
-            fonts.push(self.local_config.font_family.clone());
-        }
-        fonts.retain(|f| !f.trim().is_empty());
-        fonts.sort();
-        fonts.dedup();
-        self.available_fonts = fonts.clone();
+    pub fn set_available_fonts(&mut self, fonts: Vec<String>) {
+        let ordered = order_available_fonts(fonts, &self.local_config.font_family);
+        self.available_fonts = ordered.clone();
         if let ActiveModal::FontBrowser {
             available_fonts, ..
         } = &mut self.active_modal
         {
-            *available_fonts = fonts;
+            *available_fonts = ordered;
             self.mark_dirty();
         }
     }
@@ -3858,13 +3846,30 @@ impl WindowSessionView {
     }
 
     /// Deterministic-clock variant of [`Self::build_scene`] sampling tab agent status animation
-    /// frames at `now`.
+    /// frames at `now` with default `1.0` backing scale.
     #[allow(clippy::too_many_arguments)]
     pub fn build_scene_at(
         &mut self,
         platform: PlatformChrome,
         win_w: f32,
         win_h: f32,
+        cell_w: f32,
+        cell_h: f32,
+        preedit: Option<&str>,
+        now: Instant,
+    ) -> Result<SceneFrame, ClientViewError> {
+        self.build_scene_at_scaled(platform, win_w, win_h, 1.0, cell_w, cell_h, preedit, now)
+    }
+
+    /// Deterministic-clock, DPI-aware variant of [`Self::build_scene`] propagating `dpi_scale`
+    /// and `local_config.minimum_contrast` into [`build_scene_with_opts`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_scene_at_scaled(
+        &mut self,
+        platform: PlatformChrome,
+        win_w: f32,
+        win_h: f32,
+        dpi_scale: f32,
         cell_w: f32,
         cell_h: f32,
         preedit: Option<&str>,
@@ -3897,7 +3902,7 @@ impl WindowSessionView {
         };
 
         let elapsed_ms = self.status_anim_elapsed_ms_at(now);
-        let scene = build_scene_with_status_anim(
+        let scene = build_scene_with_opts(
             active_frame.as_ref(),
             chrome,
             &self.resolved_theme,
@@ -3908,6 +3913,10 @@ impl WindowSessionView {
             self.focused,
             preedit,
             elapsed_ms,
+            SceneRenderOpts {
+                backing_scale: dpi_scale,
+                minimum_contrast: self.local_config.minimum_contrast,
+            },
         );
         Ok(scene)
     }
@@ -3954,15 +3963,13 @@ fn url_click_allowed(mode: UrlClickMode, is_explicit_underline: bool, mod_held: 
 }
 
 fn default_font_list(current_font: &str) -> Vec<String> {
-    let mut list = vec![
-        current_font.to_string(),
-        "Cascadia Mono".to_string(),
-        "Consolas".to_string(),
-        "Menlo".to_string(),
-        "SF Mono".to_string(),
-    ];
-    list.retain(|s| !s.trim().is_empty());
-    list.sort();
-    list.dedup();
-    list
+    order_available_fonts(
+        [
+            "Cascadia Mono".to_string(),
+            "Consolas".to_string(),
+            "Menlo".to_string(),
+            "SF Mono".to_string(),
+        ],
+        current_font,
+    )
 }

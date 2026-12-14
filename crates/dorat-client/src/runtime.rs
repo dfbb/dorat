@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dorat_core::config::{
-    Config, ConfigPatch, ConfigWriteError, DEFAULT_FONT_SIZE, MAX_FONT_SIZE,
-    MAX_HISTORY_SCREEN_MAX_LINES, MAX_HISTORY_SHELL_MAX_ENTRIES, MAX_OPACITY,
-    MAX_SCROLLBACK_MAX_BYTES, MIN_FONT_SIZE, MIN_OPACITY, load_config_lenient,
-    update_config_in_place_batch,
+    Config, ConfigPatch, ConfigWriteError, DEFAULT_FONT_SIZE, DEFAULT_MINIMUM_CONTRAST,
+    MAX_FONT_SIZE, MAX_HISTORY_SCREEN_MAX_LINES, MAX_HISTORY_SHELL_MAX_ENTRIES,
+    MAX_MINIMUM_CONTRAST, MAX_OPACITY, MAX_SCROLLBACK_MAX_BYTES, MIN_FONT_SIZE,
+    MIN_MINIMUM_CONTRAST, MIN_OPACITY, load_config_lenient, update_config_in_place_batch,
 };
 use dorat_core::grid::compute_desktop_target_grid;
 use dorat_core::i18n::{Language, StrKey, t, tf};
@@ -55,6 +55,15 @@ const REMOTE_RTT_POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// Maximum wall-clock time allowed for initial remote connection (dial + handshake + first snapshot).
 pub const REMOTE_INITIAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const OUTBOUND_COALESCE_MAX_BYTES: usize = 16 * 1024;
+
+/// Snapshot of a workspace row rendered in native OS menus (e.g., macOS Workspace menu).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceMenuEntry {
+    pub id: WorkspaceId,
+    pub title: String,
+    pub icon_index: u8,
+    pub is_active: bool,
+}
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, PartialEq)]
@@ -570,7 +579,9 @@ impl ClientRuntime {
         if !force && current_dirty_gen == submitted_gen && submitted_key == Some(&key) {
             return None;
         }
-        match view.build_scene_at(platform, win_w, win_h, cell_w, cell_h, preedit, now) {
+        match view.build_scene_at_scaled(
+            platform, win_w, win_h, dpi_scale, cell_w, cell_h, preedit, now,
+        ) {
             Ok(scene) => Some(PreparedScene {
                 dirty_gen: current_dirty_gen,
                 key,
@@ -915,6 +926,13 @@ impl ClientRuntime {
                 let raw = (view.local_config.opacity + 0.05).clamp(MIN_OPACITY, MAX_OPACITY);
                 let next = (raw * 20.0).round() / 20.0;
                 self.persist_and_apply_config_patch(view, ConfigPatch::Opacity(next), actions);
+            }
+            ModalAction::SetMinimumContrast(preset) => {
+                self.persist_and_apply_config_patch(
+                    view,
+                    ConfigPatch::MinimumContrast(preset.value()),
+                    actions,
+                );
             }
             ModalAction::FocusSettingsField(id) => {
                 if let ActiveModal::Settings {
@@ -1465,6 +1483,12 @@ impl ClientRuntime {
             ModalAction::ThemeBrowserSetTargetMode(mode) => {
                 if let ActiveModal::ThemeBrowser { target_mode, .. } = &mut view.active_modal {
                     *target_mode = mode;
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::ThemeBrowserShowMore => {
+                if let ActiveModal::ThemeBrowser { show_more, .. } = &mut view.active_modal {
+                    *show_more = true;
                     view.mark_dirty();
                 }
             }
@@ -3005,6 +3029,31 @@ impl ClientRuntime {
         view.active_workspace_icon_index()
     }
 
+    /// Snapshot of all current workspaces (title, icon index, active flag) for native menus.
+    pub fn workspace_menu_entries(&self) -> Vec<WorkspaceMenuEntry> {
+        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        let lang = view.resolved_language();
+        let active_id = view.viewed_workspace_id.as_deref();
+        view.workspaces
+            .iter()
+            .map(|ws| {
+                let title = ws
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| t(lang, StrKey::CommonUnnamed))
+                    .to_string();
+                WorkspaceMenuEntry {
+                    id: ws.id.clone(),
+                    title,
+                    icon_index: dorat_core::icons::resolve_workspace_icon(&ws.icon).index,
+                    is_active: active_id == Some(ws.id.as_str()),
+                }
+            })
+            .collect()
+    }
+
     pub fn rename_tab(&self, tab_id: impl AsRef<str>, custom_title: Option<String>) {
         let normalized = custom_title.and_then(|s| {
             let t = s.trim();
@@ -3181,6 +3230,13 @@ fn apply_config_patch_in_memory(cfg: &mut Config, patch: ConfigPatch, is_macos: 
         ConfigPatch::FontFamily(f) => cfg.font_family = f,
         ConfigPatch::FontSize(sz) => cfg.font_size = sz.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
         ConfigPatch::Opacity(op) => cfg.opacity = op.clamp(MIN_OPACITY, MAX_OPACITY),
+        ConfigPatch::MinimumContrast(v) => {
+            cfg.minimum_contrast = if v.is_finite() {
+                v.clamp(MIN_MINIMUM_CONTRAST, MAX_MINIMUM_CONTRAST)
+            } else {
+                DEFAULT_MINIMUM_CONTRAST
+            };
+        }
         ConfigPatch::ScrollbackMaxBytes(b) => {
             cfg.scrollback_max_bytes = b.min(MAX_SCROLLBACK_MAX_BYTES);
         }

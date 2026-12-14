@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained, DispatchSemaphore, DispatchTime};
-use dorat_client::{GlyphRequest, IconAtlasKind, IconInstance, QuadInstance, RectF, SceneFrame};
+use dorat_client::{
+    GlyphKind, GlyphRequest, IconAtlasKind, IconInstance, QuadInstance, RectF, SceneFrame,
+};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{Message, msg_send};
@@ -586,7 +588,7 @@ impl MetalRenderer {
 
         let mut quads: Vec<GpuQuadInst> = Vec::with_capacity(total_quads);
         for q in &scene.bg_quads {
-            quads.push(quad_to_gpu(q));
+            quads.push(quad_to_gpu_snapped(q, scale));
         }
         for q in &scene.overlay_quads {
             quads.push(quad_to_gpu(q));
@@ -617,20 +619,14 @@ impl MetalRenderer {
             }
             let gen_before = self.font_atlas.atlas_generation();
             for g in &scene.glyphs {
-                if let Some(inst) = self.build_glyph_instance(g) {
-                    term_glyphs.push(inst);
-                }
+                self.append_glyph_instances(g, &mut term_glyphs);
             }
             for g in &scene.overlay_glyphs {
-                if let Some(inst) = self.build_glyph_instance(g) {
-                    overlay_glyphs.push(inst);
-                }
+                self.append_glyph_instances(g, &mut overlay_glyphs);
             }
             for (pos, &(layer_idx, _)) in active_layers.iter().enumerate() {
                 for g in &scene.overlay_layers[layer_idx].glyphs {
-                    if let Some(inst) = self.build_glyph_instance(g) {
-                        layer_glyphs[pos].push(inst);
-                    }
+                    self.append_glyph_instances(g, &mut layer_glyphs[pos]);
                 }
             }
             if self.font_atlas.atlas_generation() == gen_before {
@@ -1314,12 +1310,9 @@ impl MetalRenderer {
         })
     }
 
-    fn build_glyph_instance(&mut self, req: &GlyphRequest) -> Option<GpuTextInst> {
-        let entry = self
-            .font_atlas
-            .get_or_insert(&req.grapheme, req.bold, req.italic)?;
-        if entry.is_empty() {
-            return None;
+    fn append_glyph_instances(&mut self, req: &GlyphRequest, out: &mut Vec<GpuTextInst>) {
+        if req.grapheme.is_empty() {
+            return;
         }
 
         let metrics = self.font_atlas.metrics();
@@ -1329,48 +1322,214 @@ impl MetalRenderer {
         } else {
             1.0
         };
-        let mut use_linear = (gscale - 1.0).abs() > 0.001;
-
         let cell_x_px = req.x * backing_scale;
         let cell_y_px = req.y * backing_scale;
-        let span = f32::from(req.cell_span.max(1));
-        let box_w = metrics.cell_w_px as f32 * span * gscale;
-        let box_h = metrics.cell_h_px as f32 * gscale;
 
+        match req.kind {
+            GlyphKind::ProceduralMask => {
+                let span_cells = u32::from(req.cell_span.max(1));
+                let (w_px, h_px) = if (gscale - 1.0).abs() <= 0.001 {
+                    (
+                        metrics.cell_w_px.saturating_mul(span_cells).max(1),
+                        metrics.cell_h_px.max(1),
+                    )
+                } else {
+                    (
+                        ((metrics.cell_w_px as f32) * (span_cells as f32) * gscale)
+                            .round()
+                            .max(1.0) as u32,
+                        ((metrics.cell_h_px as f32) * gscale).round().max(1.0) as u32,
+                    )
+                };
+                let Some(entry) = self
+                    .font_atlas
+                    .get_or_insert_procedural_mask(req.grapheme[0], w_px, h_px)
+                else {
+                    return;
+                };
+                if entry.is_empty() {
+                    return;
+                }
+                let gw = entry.width_px as f32;
+                let gh = entry.height_px as f32;
+                out.push(GpuTextInst {
+                    pos_px: [cell_x_px.round(), cell_y_px.round()],
+                    size_px: [gw, gh],
+                    uv_px: [entry.atlas_x as f32, entry.atlas_y as f32],
+                    uv_size_px: [gw, gh],
+                    fg_color: req.color,
+                    color_flag: 0.0,
+                    linear_flag: 0.0,
+                    _pad: [0.0, 0.0],
+                });
+            }
+            GlyphKind::Ligature => {
+                let entry_opt = self
+                    .font_atlas
+                    .get_or_insert_ligature(&req.grapheme, req.bold, req.italic);
+                // Check `fallback_per_cell` BEFORE `is_empty()` because negative sentinels have 0x0 size.
+                let Some(entry) = entry_opt.filter(|e| !e.fallback_per_cell) else {
+                    let step_x_px = (metrics.cell_w_px as f32) * gscale;
+                    for (i, &ch) in req.grapheme.iter().enumerate() {
+                        let single_x_px = cell_x_px + (i as f32) * step_x_px;
+                        self.append_text_or_symbol_instance(
+                            &[ch],
+                            [single_x_px, cell_y_px],
+                            req,
+                            TextPlacement::Text { span_cells: 1 },
+                            out,
+                        );
+                    }
+                    return;
+                };
+                if entry.is_empty() {
+                    return;
+                }
+                let use_linear = (gscale - 1.0).abs() > 0.001;
+                let span = f32::from(req.cell_span.max(1));
+                let gw = entry.width_px as f32;
+                let gh = entry.height_px as f32;
+                let run_w_px = (metrics.cell_w_px as f32) * span * gscale;
+                let w = gw * gscale;
+                let h = gh * gscale;
+                let half_leading =
+                    ((metrics.cell_h_px as f32) - (metrics.ascent_px + metrics.descent_px))
+                        .max(0.0)
+                        * 0.5;
+                let baseline_y = cell_y_px + (metrics.ascent_px + half_leading) * gscale;
+                let mut x = cell_x_px + ((run_w_px - w) * 0.5).round();
+                let mut y = baseline_y - (entry.bearing_y_px + gh) * gscale;
+                if !use_linear {
+                    x = x.round();
+                    y = y.round();
+                }
+                out.push(GpuTextInst {
+                    pos_px: [x, y],
+                    size_px: [w, h],
+                    uv_px: [entry.atlas_x as f32, entry.atlas_y as f32],
+                    uv_size_px: [gw, gh],
+                    fg_color: req.color,
+                    color_flag: 0.0,
+                    linear_flag: if use_linear { 1.0 } else { 0.0 },
+                    _pad: [0.0, 0.0],
+                });
+            }
+            GlyphKind::NerdSymbol => {
+                self.append_text_or_symbol_instance(
+                    &req.grapheme,
+                    [cell_x_px, cell_y_px],
+                    req,
+                    TextPlacement::NerdSymbol {
+                        constraint_cells: req.draw_constraint_cells.max(1),
+                        span_cells: req.cell_span.max(1),
+                    },
+                    out,
+                );
+            }
+            GlyphKind::Text => {
+                self.append_text_or_symbol_instance(
+                    &req.grapheme,
+                    [cell_x_px, cell_y_px],
+                    req,
+                    TextPlacement::Text {
+                        span_cells: req.cell_span.max(1),
+                    },
+                    out,
+                );
+            }
+        }
+    }
+
+    fn append_text_or_symbol_instance(
+        &mut self,
+        grapheme: &[char],
+        pos_px: [f32; 2],
+        req: &GlyphRequest,
+        placement: TextPlacement,
+        out: &mut Vec<GpuTextInst>,
+    ) {
+        let Some(entry) = self.font_atlas.get_or_insert(grapheme, req.bold, req.italic) else {
+            return;
+        };
+        if entry.is_empty() {
+            return;
+        }
+
+        let metrics = self.font_atlas.metrics();
+        let gscale = if req.scale.is_finite() && req.scale > 0.0 {
+            req.scale
+        } else {
+            1.0
+        };
+        let mut use_linear = (gscale - 1.0).abs() > 0.001;
+        let [cell_x_px, cell_y_px] = pos_px;
         let gw = entry.width_px as f32;
         let gh = entry.height_px as f32;
 
-        let (draw_x, draw_y, draw_w, draw_h) = if entry.is_color {
-            // Color emoji: aspect-fit cleanly within the cell span box and center.
-            let max_w = box_w.max(1.0);
-            let max_h = box_h.max(1.0);
-            let fit = (max_w / gw).min(max_h / gh).min(gscale);
-            if (fit - 1.0).abs() > 0.001 {
-                use_linear = true;
+        let (draw_x, draw_y, draw_w, draw_h) = match (placement, entry.is_color) {
+            (TextPlacement::Text { span_cells }, true) => {
+                // Color emoji: aspect-fit cleanly within the cell span box and center.
+                let max_w =
+                    (metrics.cell_w_px as f32 * f32::from(span_cells.max(1)) * gscale).max(1.0);
+                let max_h = (metrics.cell_h_px as f32 * gscale).max(1.0);
+                let fit = (max_w / gw).min(max_h / gh).min(gscale);
+                if (fit - 1.0).abs() > 0.001 {
+                    use_linear = true;
+                }
+                let w = gw * fit;
+                let h = gh * fit;
+                let x = cell_x_px + (max_w - w) * 0.5;
+                let y = cell_y_px + (max_h - h) * 0.5;
+                (x, y, w, h)
             }
-            let w = gw * fit;
-            let h = gh * fit;
-            let x = cell_x_px + (max_w - w) * 0.5;
-            let y = cell_y_px + (max_h - h) * 0.5;
-            (x, y, w, h)
-        } else {
-            let half_leading =
-                ((metrics.cell_h_px as f32) - (metrics.ascent_px + metrics.descent_px)).max(0.0)
-                    * 0.5;
-            let baseline_y = cell_y_px + (metrics.ascent_px + half_leading) * gscale;
-            let mut x = cell_x_px + entry.bearing_x_px * gscale;
-            let mut y = baseline_y - (entry.bearing_y_px + gh) * gscale;
-            let w = gw * gscale;
-            let h = gh * gscale;
-            if !use_linear {
-                // >= 80x25 1:1 pixel-aligned snapping for razor-sharp text.
-                x = x.round();
-                y = y.round();
+            (
+                TextPlacement::NerdSymbol {
+                    constraint_cells,
+                    span_cells,
+                },
+                is_color,
+            ) => {
+                let fit_cells = if is_color {
+                    constraint_cells.max(span_cells.max(1))
+                } else {
+                    constraint_cells.max(1)
+                };
+                let max_w = (metrics.cell_w_px as f32 * f32::from(fit_cells) * gscale).max(1.0);
+                let max_h = (metrics.cell_h_px as f32 * gscale).max(1.0);
+                let fit = (max_w / gw).min(max_h / gh).min(gscale);
+                if (fit - 1.0).abs() > 0.001 {
+                    use_linear = true;
+                }
+                let w = gw * fit;
+                let h = gh * fit;
+                let mut x = cell_x_px + (max_w - w) * 0.5;
+                let mut y = cell_y_px + (max_h - h) * 0.5;
+                if !is_color && !use_linear {
+                    x = x.round();
+                    y = y.round();
+                }
+                (x, y, w, h)
             }
-            (x, y, w, h)
+            (TextPlacement::Text { .. }, false) => {
+                let half_leading =
+                    ((metrics.cell_h_px as f32) - (metrics.ascent_px + metrics.descent_px))
+                        .max(0.0)
+                        * 0.5;
+                let baseline_y = cell_y_px + (metrics.ascent_px + half_leading) * gscale;
+                let mut x = cell_x_px + entry.bearing_x_px * gscale;
+                let mut y = baseline_y - (entry.bearing_y_px + gh) * gscale;
+                let w = gw * gscale;
+                let h = gh * gscale;
+                if !use_linear {
+                    // >= 80x25 1:1 pixel-aligned snapping for razor-sharp text.
+                    x = x.round();
+                    y = y.round();
+                }
+                (x, y, w, h)
+            }
         };
 
-        Some(GpuTextInst {
+        out.push(GpuTextInst {
             pos_px: [draw_x, draw_y],
             size_px: [draw_w, draw_h],
             uv_px: [entry.atlas_x as f32, entry.atlas_y as f32],
@@ -1379,8 +1538,14 @@ impl MetalRenderer {
             color_flag: if entry.is_color { 1.0 } else { 0.0 },
             linear_flag: if use_linear { 1.0 } else { 0.0 },
             _pad: [0.0, 0.0],
-        })
+        });
     }
+}
+
+#[derive(Clone, Copy)]
+enum TextPlacement {
+    Text { span_cells: u8 },
+    NerdSymbol { constraint_cells: u8, span_cells: u8 },
 }
 
 /// Converts a logical-point `clip_rect` into a clamped physical-pixel `MTLScissorRect`
@@ -1544,6 +1709,27 @@ fn quad_to_gpu(q: &QuadInstance) -> GpuQuadInst {
         color: q.color,
         radius: q.radius,
         _pad: [0.0; 3],
+    }
+}
+
+/// Snaps sharp terminal `bg_quads` edges to exact integer physical pixels while preserving the
+/// logical-point contract expected by `shaders.metal::quad_vs` (which multiplies by `u.scale`).
+#[inline]
+fn quad_to_gpu_snapped(q: &QuadInstance, scale: f32) -> GpuQuadInst {
+    if q.radius <= 0.001 && scale.is_finite() && scale > 0.0 {
+        let x0 = (q.x * scale).round();
+        let y0 = (q.y * scale).round();
+        let x1 = ((q.x + q.w) * scale).round();
+        let y1 = ((q.y + q.h) * scale).round();
+        GpuQuadInst {
+            pos: [x0 / scale, y0 / scale],
+            size: [(x1 - x0).max(0.0) / scale, (y1 - y0).max(0.0) / scale],
+            color: q.color,
+            radius: q.radius,
+            _pad: [0.0; 3],
+        }
+    } else {
+        quad_to_gpu(q)
     }
 }
 

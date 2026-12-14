@@ -1,13 +1,16 @@
 //! DirectWrite font discovery, fallback chain, grapheme shaping, ClearType RGB subpixel
-//! rasterization, and Direct2D color Emoji rendering into a unified auto-growing RGBA8 GPU atlas.
+//! rasterization, procedural monochrome mask caching, and lazily-allocated Direct2D color
+//! Emoji rendering into split text and color RGBA8 GPU atlases.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use smallvec::SmallVec;
 use windows::Win32::Foundation::{E_NOINTERFACE, RECT, S_OK};
+use windows::Win32::Globalization::GetUserDefaultLocaleName;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
@@ -25,7 +28,10 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Texture2D,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FACE_TYPE_TRUETYPE, DWRITE_FONT_FEATURE,
+    DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES, DWRITE_FONT_FEATURE_TAG_STANDARD_LIGATURES,
+    DWRITE_FONT_METRICS, DWRITE_FONT_SIMULATIONS, DWRITE_FONT_SIMULATIONS_BOLD,
+    DWRITE_FONT_SIMULATIONS_NONE, DWRITE_FONT_SIMULATIONS_OBLIQUE, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_GLYPH_IMAGE_FORMATS_CFF, DWRITE_GLYPH_IMAGE_FORMATS_COLR,
     DWRITE_GLYPH_IMAGE_FORMATS_JPEG, DWRITE_GLYPH_IMAGE_FORMATS_PNG,
@@ -35,20 +41,27 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PIXEL_GEOMETRY_RGB, DWRITE_READING_DIRECTION, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
     DWRITE_RENDERING_MODE, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_SCRIPT_ANALYSIS,
     DWRITE_SHAPING_GLYPH_PROPERTIES, DWRITE_SHAPING_TEXT_PROPERTIES,
-    DWRITE_TEXTURE_CLEARTYPE_3x1, DWriteCreateFactory, IDWriteFactory, IDWriteFactory2,
-    IDWriteFactory4, IDWriteFont, IDWriteFont1, IDWriteFontCollection, IDWriteFontFace,
-    IDWriteFontFallback, IDWriteFontFamily, IDWriteLocalizedStrings, IDWriteRenderingParams,
-    IDWriteTextAnalysisSource, IDWriteTextAnalysisSource_Vtbl, IDWriteTextAnalyzer,
+    DWRITE_TEXTURE_CLEARTYPE_3x1, DWRITE_TYPOGRAPHIC_FEATURES, DWriteCreateFactory, IDWriteFactory,
+    IDWriteFactory2, IDWriteFactory4, IDWriteFactory5, IDWriteFont, IDWriteFont1,
+    IDWriteFontCollection, IDWriteFontFace, IDWriteFontFallback, IDWriteFontFamily,
+    IDWriteFontFile, IDWriteInMemoryFontFileLoader, IDWriteLocalizedStrings,
+    IDWriteRenderingParams, IDWriteTextAnalysisSource, IDWriteTextAnalysisSource_Vtbl,
+    IDWriteTextAnalyzer,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISurface;
 use windows::core::{BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR};
 
 use crate::GuiError;
+use crate::bundled_fonts::{
+    BundledFontVariant, JETBRAINS_MONO_BOLD_TTF, JETBRAINS_MONO_REGULAR_TTF, match_bundled_font,
+};
 use crate::win_chrome::compute_cleartype_gamma_ratios;
 
-/// Initial RGBA8 glyph atlas dimension (`1024×1024`).
+/// Initial RGBA8 text glyph atlas dimension (`1024×1024`).
 pub const INITIAL_ATLAS_SIZE: u32 = 1024;
+/// Initial RGBA8 color Emoji atlas dimension (`512×512`, lazily allocated on first color glyph).
+pub const INITIAL_COLOR_ATLAS_SIZE: u32 = 512;
 /// Maximum RGBA8 glyph atlas dimension (`4096×4096`) when auto-growing on demand.
 pub const MAX_ATLAS_SIZE: u32 = 4096;
 /// Maximum single rasterized glyph / cluster bitmap dimension.
@@ -59,8 +72,11 @@ const MAX_CLUSTER_GLYPHS: usize = 16;
 const ATLAS_PADDING: u32 = 1;
 /// Sentinel palette index indicating an uncolored COLR layer.
 const DWRITE_NO_PALETTE_INDEX: u16 = 0xFFFF;
+/// Preferred system Nerd Font Symbols Only families probed once at font context init.
+const SYMBOLS_NERD_FONT_FAMILIES: &[&str] = &["Symbols Nerd Font Mono", "Symbols Nerd Font"];
 
-/// Fallback font families searched after the user-configured primary family.
+/// Non-CJK fallback font families searched only after the primary font and Windows'
+/// locale-aware `IDWriteFontFallback::MapCharacters` (so CJK always follows OS defaults).
 const DEFAULT_FALLBACK_FAMILIES: &[&str] = &[
     "Cascadia Mono",
     "Cascadia Code",
@@ -68,9 +84,6 @@ const DEFAULT_FALLBACK_FAMILIES: &[&str] = &[
     "Courier New",
     "Segoe UI Emoji",
     "Segoe UI Symbol",
-    "Malgun Gothic",
-    "Microsoft YaHei",
-    "Yu Gothic UI",
     "Segoe UI",
 ];
 
@@ -102,13 +115,28 @@ pub struct AtlasEntry {
     pub bearing_x: i32,
     pub bearing_y: i32,
     pub is_color: bool,
+    pub is_mask: bool,
+    pub fallback_per_cell: bool,
 }
+
+const NEGATIVE_LIGATURE_ENTRY: AtlasEntry = AtlasEntry {
+    x: 0,
+    y: 0,
+    w: 0,
+    h: 0,
+    bearing_x: 0,
+    bearing_y: 0,
+    is_color: false,
+    is_mask: false,
+    fallback_per_cell: true,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct AtlasCacheKey {
     grapheme: SmallVec<[char; 4]>,
     bold: bool,
     italic: bool,
+    ligature: bool,
 }
 
 struct StyledChainFaces {
@@ -137,6 +165,23 @@ struct ShapedRun {
     has_placements: bool,
 }
 
+/// Cached OS user default locale (UTF-16 NUL-terminated) so DirectWrite CJK fallback
+/// follows the Windows system locale (e.g., zh-CN -> Microsoft YaHei, ja-JP -> Yu Gothic UI).
+fn system_locale_utf16() -> &'static [u16] {
+    static LOCALE: OnceLock<Vec<u16>> = OnceLock::new();
+    LOCALE
+        .get_or_init(|| {
+            let mut buf = [0u16; 85];
+            let len = unsafe { GetUserDefaultLocaleName(&mut buf) };
+            if len > 0 && (len as usize) <= buf.len() {
+                buf[..len as usize].to_vec()
+            } else {
+                vec![0]
+            }
+        })
+        .as_slice()
+}
+
 /// Manual COM implementation of `IDWriteTextAnalysisSource` backed by an owned UTF-16 buffer for
 /// `IDWriteFontFallback::MapCharacters` (avoids requiring a direct `windows-core` proc-macro dep).
 #[repr(C)]
@@ -144,7 +189,7 @@ struct BufferTextAnalysisSource {
     vtbl: *const IDWriteTextAnalysisSource_Vtbl,
     ref_count: AtomicU32,
     utf16: Vec<u16>,
-    locale_z: [u16; 1],
+    locale_z: Vec<u16>,
 }
 
 impl BufferTextAnalysisSource {
@@ -166,7 +211,7 @@ impl BufferTextAnalysisSource {
             vtbl: &VTBL,
             ref_count: AtomicU32::new(1),
             utf16,
-            locale_z: [0],
+            locale_z: system_locale_utf16().to_vec(),
         });
         unsafe { IDWriteTextAnalysisSource::from_raw(Box::into_raw(boxed) as *mut c_void) }
     }
@@ -502,6 +547,122 @@ fn load_styled_faces(family: &IDWriteFontFamily) -> Option<StyledChainFaces> {
     })
 }
 
+fn create_in_memory_face(
+    factory: &IDWriteFactory,
+    loader: &IDWriteInMemoryFontFileLoader,
+    ttf_bytes: &[u8],
+    simulations: DWRITE_FONT_SIMULATIONS,
+) -> Option<IDWriteFontFace> {
+    let font_file: IDWriteFontFile = unsafe {
+        loader
+            .CreateInMemoryFontFileReference(
+                factory,
+                ttf_bytes.as_ptr().cast::<c_void>(),
+                u32::try_from(ttf_bytes.len()).ok()?,
+                None,
+            )
+            .ok()?
+    };
+    let files = [Some(font_file)];
+    unsafe {
+        factory
+            .CreateFontFace(DWRITE_FONT_FACE_TYPE_TRUETYPE, &files, 0, simulations)
+            .ok()
+    }
+}
+
+fn load_bundled_dwrite_faces(
+    factory: &IDWriteFactory,
+    variant: BundledFontVariant,
+) -> Option<(StyledChainFaces, IDWriteInMemoryFontFileLoader)> {
+    let factory5 = factory.cast::<IDWriteFactory5>().ok()?;
+    let loader = unsafe { factory5.CreateInMemoryFontFileLoader().ok()? };
+    unsafe {
+        factory.RegisterFontFileLoader(&loader).ok()?;
+    }
+
+    let styled = match variant {
+        BundledFontVariant::Regular => {
+            let regular = create_in_memory_face(
+                factory,
+                &loader,
+                JETBRAINS_MONO_REGULAR_TTF,
+                DWRITE_FONT_SIMULATIONS_NONE,
+            );
+            let bold = create_in_memory_face(
+                factory,
+                &loader,
+                JETBRAINS_MONO_BOLD_TTF,
+                DWRITE_FONT_SIMULATIONS_NONE,
+            );
+            let italic = create_in_memory_face(
+                factory,
+                &loader,
+                JETBRAINS_MONO_REGULAR_TTF,
+                DWRITE_FONT_SIMULATIONS_OBLIQUE,
+            );
+            let bold_italic = create_in_memory_face(
+                factory,
+                &loader,
+                JETBRAINS_MONO_BOLD_TTF,
+                DWRITE_FONT_SIMULATIONS_OBLIQUE,
+            );
+            match (regular, bold, italic, bold_italic) {
+                (Some(regular), Some(bold), Some(italic), Some(bold_italic)) => Some(StyledChainFaces {
+                    regular,
+                    bold,
+                    italic,
+                    bold_italic,
+                }),
+                _ => None,
+            }
+        }
+        BundledFontVariant::Bold => {
+            let regular = create_in_memory_face(
+                factory,
+                &loader,
+                JETBRAINS_MONO_BOLD_TTF,
+                DWRITE_FONT_SIMULATIONS_NONE,
+            );
+            let bold = create_in_memory_face(
+                factory,
+                &loader,
+                JETBRAINS_MONO_BOLD_TTF,
+                DWRITE_FONT_SIMULATIONS_BOLD,
+            );
+            let italic = create_in_memory_face(
+                factory,
+                &loader,
+                JETBRAINS_MONO_BOLD_TTF,
+                DWRITE_FONT_SIMULATIONS_OBLIQUE,
+            );
+            let bold_italic = create_in_memory_face(
+                factory,
+                &loader,
+                JETBRAINS_MONO_BOLD_TTF,
+                DWRITE_FONT_SIMULATIONS_BOLD | DWRITE_FONT_SIMULATIONS_OBLIQUE,
+            );
+            match (regular, bold, italic, bold_italic) {
+                (Some(regular), Some(bold), Some(italic), Some(bold_italic)) => Some(StyledChainFaces {
+                    regular,
+                    bold,
+                    italic,
+                    bold_italic,
+                }),
+                _ => None,
+            }
+        }
+    };
+
+    match styled {
+        Some(faces) => Some((faces, loader)),
+        None => {
+            let _ = unsafe { factory.UnregisterFontFileLoader(&loader) };
+            None
+        }
+    }
+}
+
 /// DirectWrite font discovery, fallback, and grapheme-cluster shaping context.
 pub struct DWriteFontContext {
     factory: IDWriteFactory,
@@ -511,10 +672,23 @@ pub struct DWriteFontContext {
     font_fallback: Option<IDWriteFontFallback>,
     text_analyzer: Option<IDWriteTextAnalyzer>,
     chain: Vec<StyledChainFaces>,
+    symbols_face: Option<IDWriteFontFace>,
+    in_memory_loader: Option<IDWriteInMemoryFontFileLoader>,
+    primary_is_bundled: bool,
     primary_family_w: Vec<u16>,
     rendering_params: IDWriteRenderingParams,
     rendering_mode: DWRITE_RENDERING_MODE,
     metrics: FontMetrics,
+}
+
+impl Drop for DWriteFontContext {
+    fn drop(&mut self) {
+        // Release all IDWriteFontFace instances referencing the in-memory loader first.
+        self.chain.clear();
+        if let Some(loader) = self.in_memory_loader.take() {
+            let _ = unsafe { self.factory.UnregisterFontFileLoader(&loader) };
+        }
+    }
 }
 
 impl DWriteFontContext {
@@ -556,6 +730,18 @@ impl DWriteFontContext {
         let mut chain = Vec::new();
         let mut seen_norm = Vec::new();
         let mut primary_canonical = String::new();
+        let mut in_memory_loader: Option<IDWriteInMemoryFontFileLoader> = None;
+        let mut primary_is_bundled = false;
+
+        if let Some(variant) = match_bundled_font(primary_family)
+            && let Some((styled, loader)) = load_bundled_dwrite_faces(&factory, variant)
+        {
+            primary_canonical = variant.canonical_name().to_string();
+            seen_norm.push(normalize_family_name(&primary_canonical));
+            chain.push(styled);
+            in_memory_loader = Some(loader);
+            primary_is_bundled = true;
+        }
 
         let mut try_push = |name: &str| {
             if let Some((fam, canonical)) = find_font_family(&font_collection, name) {
@@ -572,7 +758,9 @@ impl DWriteFontContext {
             }
         };
 
-        try_push(primary_family);
+        if !primary_is_bundled {
+            try_push(primary_family);
+        }
         for &fallback in DEFAULT_FALLBACK_FAMILIES {
             try_push(fallback);
         }
@@ -640,6 +828,20 @@ impl DWriteFontContext {
                 })?
         };
 
+        let symbols_face = SYMBOLS_NERD_FONT_FAMILIES.iter().find_map(|&name| {
+            let (fam, _) = find_font_family(&font_collection, name)?;
+            unsafe {
+                let font = fam
+                    .GetFirstMatchingFont(
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL,
+                    )
+                    .ok()?;
+                font.CreateFontFace().ok()
+            }
+        });
+
         let metrics = compute_font_metrics(
             &chain[0].regular,
             em_size_dip,
@@ -656,6 +858,9 @@ impl DWriteFontContext {
             font_fallback,
             text_analyzer,
             chain,
+            symbols_face,
+            in_memory_loader,
+            primary_is_bundled,
             primary_family_w: to_wide_null(&primary_canonical),
             rendering_params,
             rendering_mode,
@@ -695,27 +900,47 @@ impl DWriteFontContext {
         }
 
         // Fast path: single non-emoji-selector codepoint.
+        // Order: primary font (`chain[0]`) -> Windows locale-aware `IDWriteFontFallback::MapCharacters`
+        // (so CJK & Emoji follow OS defaults) -> secondary non-CJK fallback fonts (`chain[1..]`).
         if grapheme.len() == 1 {
-            let cp = grapheme[0] as u32;
+            let ch = grapheme[0];
+            let cp = ch as u32;
             let prefer_emoji = is_default_emoji_presentation(cp);
-            if !prefer_emoji {
-                for entry in &self.chain {
-                    let face = entry.face(style);
-                    if let Some(glyph_idx) = lookup_single_glyph(face, cp) {
-                        let mut indices = SmallVec::new();
-                        indices.push(glyph_idx);
-                        return Some(ShapedRun {
-                            face: face.clone(),
-                            glyph_indices: indices,
-                            advances_dip: SmallVec::new(),
-                            offsets_dip: SmallVec::new(),
-                            has_placements: false,
-                        });
-                    }
+            if !prefer_emoji
+                && let Some(primary) = self.chain.first()
+            {
+                let face = primary.face(style);
+                if let Some(glyph_idx) = lookup_single_glyph(face, cp) {
+                    let mut indices = SmallVec::new();
+                    indices.push(glyph_idx);
+                    return Some(ShapedRun {
+                        face: face.clone(),
+                        glyph_indices: indices,
+                        advances_dip: SmallVec::new(),
+                        offsets_dip: SmallVec::new(),
+                        has_placements: false,
+                    });
                 }
             }
 
-            // System fallback via IDWriteFontFallback::MapCharacters (also handles emoji fonts).
+            // Prioritized system `Symbols Nerd Font Mono` / `Symbols Nerd Font` fallback for
+            // Nerd Font PUA & IEC power symbols BEFORE OS platform `IDWriteFontFallback`.
+            if dorat_core::is_nerd_font_symbol(ch)
+                && let Some(sym_face) = &self.symbols_face
+                && let Some(glyph_idx) = lookup_single_glyph(sym_face, cp)
+            {
+                let mut indices = SmallVec::new();
+                indices.push(glyph_idx);
+                return Some(ShapedRun {
+                    face: sym_face.clone(),
+                    glyph_indices: indices,
+                    advances_dip: SmallVec::new(),
+                    offsets_dip: SmallVec::new(),
+                    has_placements: false,
+                });
+            }
+
+            // System fallback via IDWriteFontFallback::MapCharacters (handles OS-default CJK & Emoji).
             if let Some(face) = self.map_fallback_face(grapheme, style)
                 && let Some(glyph_idx) = lookup_single_glyph(&face, cp)
             {
@@ -730,21 +955,24 @@ impl DWriteFontContext {
                 });
             }
 
-            // If emoji preference failed fallback, still try configured chain.
-            if prefer_emoji {
-                for entry in &self.chain {
-                    let face = entry.face(style);
-                    if let Some(glyph_idx) = lookup_single_glyph(face, cp) {
-                        let mut indices = SmallVec::new();
-                        indices.push(glyph_idx);
-                        return Some(ShapedRun {
-                            face: face.clone(),
-                            glyph_indices: indices,
-                            advances_dip: SmallVec::new(),
-                            offsets_dip: SmallVec::new(),
-                            has_placements: false,
-                        });
-                    }
+            // Secondary fallback across remaining chain entries (or full chain if emoji preference missed).
+            let rest = if prefer_emoji {
+                &self.chain[..]
+            } else {
+                self.chain.get(1..).unwrap_or(&[])
+            };
+            for entry in rest {
+                let face = entry.face(style);
+                if let Some(glyph_idx) = lookup_single_glyph(face, cp) {
+                    let mut indices = SmallVec::new();
+                    indices.push(glyph_idx);
+                    return Some(ShapedRun {
+                        face: face.clone(),
+                        glyph_indices: indices,
+                        advances_dip: SmallVec::new(),
+                        offsets_dip: SmallVec::new(),
+                        has_placements: false,
+                    });
                 }
             }
 
@@ -752,7 +980,7 @@ impl DWriteFontContext {
         }
 
         // Multi-codepoint grapheme cluster (combining marks, VS16/VS15, ZWJ Emoji):
-        // Try system fallback first when VS16 or ZWJ/emoji is present, else try chain first.
+        // Try system fallback first when VS16 or ZWJ/emoji is present, else primary -> system fallback -> secondary.
         let has_emoji_hint = grapheme.iter().any(|&c| {
             let cp = c as u32;
             cp == 0xFE0F || cp == 0x200D || is_default_emoji_presentation(cp)
@@ -766,23 +994,30 @@ impl DWriteFontContext {
 
         if has_emoji_hint
             && let Some(face) = self.map_fallback_face(grapheme, style)
-            && let Some(shaped) = self.shape_cluster_on_face(&face, &utf16)
+            && let Some(shaped) = self.shape_cluster_on_face(&face, &utf16, false)
         {
             return Some(shaped);
         }
 
-        for entry in &self.chain {
-            let face = entry.face(style);
-            if let Some(shaped) = self.shape_cluster_on_face(face, &utf16) {
+        if let Some(primary) = self.chain.first() {
+            let face = primary.face(style);
+            if let Some(shaped) = self.shape_cluster_on_face(face, &utf16, false) {
                 return Some(shaped);
             }
         }
 
         if !has_emoji_hint
             && let Some(face) = self.map_fallback_face(grapheme, style)
-            && let Some(shaped) = self.shape_cluster_on_face(&face, &utf16)
+            && let Some(shaped) = self.shape_cluster_on_face(&face, &utf16, false)
         {
             return Some(shaped);
+        }
+
+        for entry in self.chain.get(1..).unwrap_or(&[]) {
+            let face = entry.face(style);
+            if let Some(shaped) = self.shape_cluster_on_face(face, &utf16, false) {
+                return Some(shaped);
+            }
         }
 
         // Graceful degradation: render base character if full cluster shaping fails.
@@ -822,6 +1057,12 @@ impl DWriteFontContext {
         let mut mapped_font: Option<IDWriteFont> = None;
         let mut scale: f32 = 1.0;
 
+        let base_family = if self.primary_is_bundled {
+            PCWSTR::null()
+        } else {
+            PCWSTR(self.primary_family_w.as_ptr())
+        };
+
         unsafe {
             fallback
                 .MapCharacters(
@@ -829,7 +1070,7 @@ impl DWriteFontContext {
                     0,
                     text_len,
                     &self.font_collection,
-                    PCWSTR(self.primary_family_w.as_ptr()),
+                    base_family,
                     weight,
                     dw_style,
                     DWRITE_FONT_STRETCH_NORMAL,
@@ -842,7 +1083,12 @@ impl DWriteFontContext {
         }
     }
 
-    fn shape_cluster_on_face(&self, face: &IDWriteFontFace, utf16: &[u16]) -> Option<ShapedRun> {
+    fn shape_cluster_on_face(
+        &self,
+        face: &IDWriteFontFace,
+        utf16: &[u16],
+        enable_ligatures: bool,
+    ) -> Option<ShapedRun> {
         let analyzer = self.text_analyzer.as_ref()?;
         if utf16.is_empty() || utf16.len() > MAX_CLUSTER_GLYPHS * 2 {
             return None;
@@ -855,6 +1101,27 @@ impl DWriteFontContext {
         let text_len = utf16.len() as u32;
         let max_glyphs = MAX_CLUSTER_GLYPHS as u32;
         let script = DWRITE_SCRIPT_ANALYSIS::default();
+        let mut lig_features = [
+            DWRITE_FONT_FEATURE {
+                nameTag: DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES,
+                parameter: 1,
+            },
+            DWRITE_FONT_FEATURE {
+                nameTag: DWRITE_FONT_FEATURE_TAG_STANDARD_LIGATURES,
+                parameter: 1,
+            },
+        ];
+        let typo_features = DWRITE_TYPOGRAPHIC_FEATURES {
+            features: lig_features.as_mut_ptr(),
+            featureCount: lig_features.len() as u32,
+        };
+        let feature_ptrs = [&raw const typo_features];
+        let feature_lens = [text_len];
+        let (features_arg, feature_lens_arg, feature_ranges) = if enable_ligatures {
+            (Some(feature_ptrs.as_ptr()), Some(feature_lens.as_ptr()), 1)
+        } else {
+            (None, None, 0)
+        };
         let mut cluster_map = vec![0u16; utf16.len()];
         let mut text_props = vec![DWRITE_SHAPING_TEXT_PROPERTIES::default(); utf16.len()];
         let mut glyph_indices = vec![0u16; MAX_CLUSTER_GLYPHS];
@@ -872,9 +1139,9 @@ impl DWriteFontContext {
                     &script,
                     PCWSTR::null(),
                     None,
-                    None,
-                    None,
-                    0,
+                    features_arg,
+                    feature_lens_arg,
+                    feature_ranges,
                     max_glyphs,
                     cluster_map.as_mut_ptr(),
                     text_props.as_mut_ptr(),
@@ -912,9 +1179,9 @@ impl DWriteFontContext {
                     false,
                     &script,
                     PCWSTR::null(),
-                    None,
-                    None,
-                    0,
+                    features_arg,
+                    feature_lens_arg,
+                    feature_ranges,
                     advances.as_mut_ptr(),
                     offsets.as_mut_ptr(),
                 )
@@ -936,6 +1203,49 @@ impl DWriteFontContext {
             },
             has_placements,
         })
+    }
+
+    /// Shapes a `2..=4`-char programming operator run strictly on the primary style face,
+    /// requiring valid glyph placements AND an actual OpenType substitution compared to
+    /// individual single-character glyph IDs.
+    fn shape_ligature_on_primary(
+        &self,
+        grapheme: &[char],
+        style: FontStyleKey,
+    ) -> Option<ShapedRun> {
+        if grapheme.len() < 2 {
+            return None;
+        }
+        let face = self.chain.first()?.face(style);
+        let mut utf16 = SmallVec::<[u16; 16]>::new();
+        for &ch in grapheme {
+            let mut tmp = [0u16; 2];
+            utf16.extend_from_slice(ch.encode_utf16(&mut tmp));
+        }
+
+        let shaped = self.shape_cluster_on_face(face, &utf16, true)?;
+        if !shaped.has_placements {
+            return None;
+        }
+
+        let substituted = if shaped.glyph_indices.len() != grapheme.len() {
+            true
+        } else {
+            let mut changed = false;
+            for (&ch, &shaped_gid) in grapheme.iter().zip(shaped.glyph_indices.iter()) {
+                let single_gid = lookup_single_glyph(face, ch as u32)?;
+                if shaped_gid != single_gid {
+                    changed = true;
+                    break;
+                }
+            }
+            changed
+        };
+
+        if !substituted {
+            return None;
+        }
+        Some(shaped)
     }
 }
 
@@ -1135,82 +1445,101 @@ impl AtlasPacker {
     }
 }
 
-struct AtlasGpuResources {
+struct TextAtlasGpu {
     texture: ID3D11Texture2D,
     srv: ID3D11ShaderResourceView,
-    d2d_rt: Option<ID2D1RenderTarget>,
-    d2d_dc: Option<ID2D1DeviceContext>,
-    d2d_dc4: Option<ID2D1DeviceContext4>,
-    d2d_brush: Option<ID2D1SolidColorBrush>,
 }
 
-/// Unified GPU RGBA8 glyph atlas holding both DirectWrite ClearType RGB subpixel masks and
-/// Direct2D premultiplied RGBA color Emoji bitmaps (`1024×1024` -> auto-grow up to `4096×4096`).
+struct ColorAtlasGpu {
+    texture: ID3D11Texture2D,
+    srv: ID3D11ShaderResourceView,
+    d2d_rt: ID2D1RenderTarget,
+    d2d_dc: ID2D1DeviceContext,
+    d2d_dc4: Option<ID2D1DeviceContext4>,
+    d2d_brush: ID2D1SolidColorBrush,
+}
+
+/// Split GPU RGBA8 glyph atlas:
+/// - `text_gpu`: `D3D11_BIND_SHADER_RESOURCE`-only atlas (`1024→4096`) storing DirectWrite
+///   ClearType 3×1 RGB subpixel masks and anti-aliased procedural masks (`ps_glyph_alpha`).
+/// - `color_gpu`: lazily-allocated `SHADER_RESOURCE | RENDER_TARGET` + Direct2D atlas (`512→4096`)
+///   created ONLY on the first real color Emoji glyph.
 pub struct GlyphAtlas {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     d2d_factory: Option<ID2D1Factory>,
-    gpu: AtlasGpuResources,
-    packer: AtlasPacker,
+    text_gpu: TextAtlasGpu,
+    text_packer: AtlasPacker,
+    text_generation: u64,
+    color_gpu: Option<ColorAtlasGpu>,
+    color_packer: AtlasPacker,
+    color_generation: u64,
     cache: HashMap<AtlasCacheKey, AtlasEntry>,
+    procedural_cache: HashMap<(char, u32, u32), AtlasEntry>,
     ct_buf: Vec<u8>,
     rgba_buf: Vec<u8>,
-    generation: u64,
 }
 
 impl GlyphAtlas {
     pub fn new(
         device: ID3D11Device,
         ctx: ID3D11DeviceContext,
-        font: &DWriteFontContext,
+        _font: &DWriteFontContext,
     ) -> Result<Self, GuiError> {
         let d2d_factory: Option<ID2D1Factory> =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok() };
-        let gpu = create_atlas_gpu(
-            &device,
-            INITIAL_ATLAS_SIZE,
-            d2d_factory.as_ref(),
-            font.rendering_params(),
-            font.metrics().dpi_scale,
-        )?;
+        let text_gpu = create_text_atlas_gpu(&device, INITIAL_ATLAS_SIZE)?;
 
         Ok(Self {
             device,
             ctx,
             d2d_factory,
-            gpu,
-            packer: AtlasPacker::new(INITIAL_ATLAS_SIZE),
+            text_gpu,
+            text_packer: AtlasPacker::new(INITIAL_ATLAS_SIZE),
+            text_generation: 0,
+            color_gpu: None,
+            color_packer: AtlasPacker::new(INITIAL_COLOR_ATLAS_SIZE),
+            color_generation: 0,
             cache: HashMap::with_capacity(512),
+            procedural_cache: HashMap::with_capacity(64),
             ct_buf: vec![0u8; (MAX_GLYPH_DIM * MAX_GLYPH_DIM * 3) as usize],
             rgba_buf: vec![0u8; (MAX_GLYPH_DIM * MAX_GLYPH_DIM * 4) as usize],
-            generation: 0,
         })
     }
 
-    pub fn generation(&self) -> u64 {
-        self.generation
+    pub fn generation(&self) -> (u64, u64) {
+        (self.text_generation, self.color_generation)
     }
 
-    pub fn size(&self) -> u32 {
-        self.packer.size
+    pub fn text_size(&self) -> u32 {
+        self.text_packer.size
     }
 
-    pub fn srv(&self) -> &ID3D11ShaderResourceView {
-        &self.gpu.srv
+    pub fn text_srv(&self) -> &ID3D11ShaderResourceView {
+        &self.text_gpu.srv
     }
 
-    pub fn clear(&mut self, font: &DWriteFontContext) -> Result<(), GuiError> {
-        let gpu = create_atlas_gpu(
-            &self.device,
-            self.packer.size,
-            self.d2d_factory.as_ref(),
-            font.rendering_params(),
-            font.metrics().dpi_scale,
-        )?;
-        self.gpu = gpu;
+    pub fn color_size(&self) -> u32 {
+        self.color_packer.size
+    }
+
+    pub fn color_srv(&self) -> Option<&ID3D11ShaderResourceView> {
+        self.color_gpu.as_ref().map(|g| &g.srv)
+    }
+
+    /// Full invalidation used on font or DPI rebuilds: recreates a fresh `1024×1024` text atlas,
+    /// drops `color_gpu = None` & resets `color_packer` to `512`, clears all caches (including
+    /// negative ligatures and procedural masks), and bumps both generations.
+    pub fn clear_all(&mut self, _font: &DWriteFontContext) -> Result<(), GuiError> {
+        let text_gpu = create_text_atlas_gpu(&self.device, INITIAL_ATLAS_SIZE)?;
+        self.text_gpu = text_gpu;
+        self.text_packer = AtlasPacker::new(INITIAL_ATLAS_SIZE);
+        self.color_gpu = None;
+        self.color_packer = AtlasPacker::new(INITIAL_COLOR_ATLAS_SIZE);
         self.cache.clear();
-        self.packer.reset();
-        self.generation = self.generation.wrapping_add(1);
+        self.procedural_cache.clear();
+        self.text_generation = self.text_generation.wrapping_add(1);
+        self.color_generation = self.color_generation.wrapping_add(1);
         Ok(())
     }
 
@@ -1229,6 +1558,7 @@ impl GlyphAtlas {
             grapheme: SmallVec::from_slice(grapheme),
             bold,
             italic,
+            ligature: false,
         };
         self.cache.get(&key).copied()
     }
@@ -1247,6 +1577,7 @@ impl GlyphAtlas {
             grapheme: SmallVec::from_slice(grapheme),
             bold,
             italic,
+            ligature: false,
         };
         if let Some(&entry) = self.cache.get(&key) {
             return Some(entry);
@@ -1263,44 +1594,307 @@ impl GlyphAtlas {
         Some(entry)
     }
 
-    fn prepare_allocation_space(&mut self, w: u32, h: u32, font: &DWriteFontContext) -> bool {
-        if self.packer.can_alloc(w, h) {
+    /// Read-only lookup of an already-cached programming ligature entry (positive or negative).
+    pub fn get_cached_ligature(
+        &self,
+        grapheme: &[char],
+        bold: bool,
+        italic: bool,
+    ) -> Option<AtlasEntry> {
+        if grapheme.is_empty() {
+            return None;
+        }
+        let key = AtlasCacheKey {
+            grapheme: SmallVec::from_slice(grapheme),
+            bold,
+            italic,
+            ligature: true,
+        };
+        self.cache.get(&key).copied()
+    }
+
+    /// Shapes and rasterizes a programming operator ligature strictly on the primary style face.
+    /// Caches a negative `fallback_per_cell: true` sentinel if shaping fails, placements are
+    /// absent, no OpenType substitution occurred, or the rasterized ink exceeds `MAX_GLYPH_DIM`.
+    pub fn get_or_rasterize_ligature(
+        &mut self,
+        font: &DWriteFontContext,
+        grapheme: &[char],
+        bold: bool,
+        italic: bool,
+    ) -> Option<AtlasEntry> {
+        if grapheme.is_empty() {
+            return None;
+        }
+        let key = AtlasCacheKey {
+            grapheme: SmallVec::from_slice(grapheme),
+            bold,
+            italic,
+            ligature: true,
+        };
+        if let Some(&entry) = self.cache.get(&key) {
+            return Some(entry);
+        }
+
+        let style = FontStyleKey { bold, italic };
+        if let Some(shaped) = font.shape_ligature_on_primary(grapheme, style)
+            && let Some(entry) = self.rasterize_cleartype(font, &shaped)
+            && entry.w > 0
+            && entry.h > 0
+        {
+            self.cache.insert(key, entry);
+            return Some(entry);
+        }
+
+        self.cache.insert(key, NEGATIVE_LIGATURE_ENTRY);
+        Some(NEGATIVE_LIGATURE_ENTRY)
+    }
+
+    /// Read-only lookup of an already-cached procedural anti-aliased monochrome mask.
+    pub fn get_cached_procedural_mask(&self, ch: char, w_px: u32, h_px: u32) -> Option<AtlasEntry> {
+        self.procedural_cache.get(&(ch, w_px, h_px)).copied()
+    }
+
+    /// Rasterizes a procedural anti-aliased glyph (Powerline, rounded corners, diagonals) once at
+    /// exact physical dimensions `(w_px, h_px)` and uploads it into `text_gpu`.
+    pub fn get_or_rasterize_procedural_mask(
+        &mut self,
+        ch: char,
+        w_px: u32,
+        h_px: u32,
+    ) -> Option<AtlasEntry> {
+        if w_px == 0
+            || h_px == 0
+            || w_px > MAX_ATLAS_SIZE - ATLAS_PADDING * 2
+            || h_px > MAX_ATLAS_SIZE - ATLAS_PADDING * 2
+        {
+            return None;
+        }
+        let key = (ch, w_px, h_px);
+        if let Some(&entry) = self.procedural_cache.get(&key) {
+            return Some(entry);
+        }
+
+        let mask = dorat_client::rasterize_procedural_mask(ch, w_px, h_px)?;
+        let pixel_count = (w_px as usize).checked_mul(h_px as usize)?;
+        if mask.len() != pixel_count {
+            return None;
+        }
+
+        let need = pixel_count.checked_mul(4)?;
+        if need > self.rgba_buf.len() {
+            self.rgba_buf.resize(need, 0);
+        }
+        for (i, &cov) in mask.iter().enumerate() {
+            let dst = i * 4;
+            self.rgba_buf[dst] = cov;
+            self.rgba_buf[dst + 1] = cov;
+            self.rgba_buf[dst + 2] = cov;
+            self.rgba_buf[dst + 3] = 0xFF;
+        }
+
+        let (ax, ay) = self.allocate_text_region(w_px, h_px)?;
+        let dst_box = D3D11_BOX {
+            left: ax,
+            top: ay,
+            front: 0,
+            right: ax + w_px,
+            bottom: ay + h_px,
+            back: 1,
+        };
+        let rgba_pitch = w_px * 4;
+        unsafe {
+            self.ctx.UpdateSubresource(
+                &self.text_gpu.texture,
+                0,
+                Some(&dst_box),
+                self.rgba_buf.as_ptr() as *const c_void,
+                rgba_pitch,
+                0,
+            );
+        }
+
+        let entry = AtlasEntry {
+            x: ax,
+            y: ay,
+            w: w_px,
+            h: h_px,
+            bearing_x: 0,
+            bearing_y: 0,
+            is_color: false,
+            is_mask: true,
+            fallback_per_cell: false,
+        };
+        self.procedural_cache.insert(key, entry);
+        Some(entry)
+    }
+
+    fn reset_text_atlas(&mut self) -> Result<(), GuiError> {
+        let text_gpu = create_text_atlas_gpu(&self.device, self.text_packer.size)?;
+        self.text_gpu = text_gpu;
+        self.text_packer.reset();
+        self.cache.retain(|_, v| v.is_color);
+        self.procedural_cache.clear();
+        self.text_generation = self.text_generation.wrapping_add(1);
+        Ok(())
+    }
+
+    fn prepare_text_allocation_space(&mut self, w: u32, h: u32) -> bool {
+        if self.text_packer.can_alloc(w, h) {
             return true;
         }
 
-        // Grow texture up to MAX_ATLAS_SIZE (1024 -> 2048 -> 4096), preserving existing glyphs.
-        while self.packer.size < MAX_ATLAS_SIZE {
-            let old_size = self.packer.size;
+        // Grow text texture up to MAX_ATLAS_SIZE (1024 -> 2048 -> 4096), preserving text glyphs.
+        while self.text_packer.size < MAX_ATLAS_SIZE {
+            let old_size = self.text_packer.size;
             let new_size = (old_size * 2).min(MAX_ATLAS_SIZE);
-            if !self.grow_texture(old_size, new_size, font) {
+            if !self.grow_text_texture(old_size, new_size) {
                 break;
             }
-            if self.packer.can_alloc(w, h) {
+            if self.text_packer.can_alloc(w, h) {
                 return true;
             }
         }
 
-        // Atlas reached 4096×4096 and filled up: bump generation and allocate a fresh texture so
-        // callers rebuild the current frame's glyph UV instances cleanly.
-        if let Err(err) = self.clear(font) {
-            tracing::warn!(error = %err, "failed to recreate full D3D11 glyph atlas");
+        // Text atlas reached 4096×4096 and filled up: evict ONLY text & procedural entries,
+        // leaving color_atlas intact.
+        if let Err(err) = self.reset_text_atlas() {
+            tracing::warn!(error = %err, "failed to recreate full D3D11 text glyph atlas");
             return false;
         }
-        self.packer.can_alloc(w, h)
+        self.text_packer.can_alloc(w, h)
     }
 
-    fn allocate_region(&mut self, w: u32, h: u32, font: &DWriteFontContext) -> Option<(u32, u32)> {
-        if !self.prepare_allocation_space(w, h, font) {
+    fn allocate_text_region(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+        if !self.prepare_text_allocation_space(w, h) {
             return None;
         }
-        self.packer.alloc(w, h)
+        self.text_packer.alloc(w, h)
     }
 
-    fn grow_texture(&mut self, old_size: u32, new_size: u32, font: &DWriteFontContext) -> bool {
-        let Ok(new_gpu) = create_atlas_gpu(
+    fn grow_text_texture(&mut self, old_size: u32, new_size: u32) -> bool {
+        let Ok(new_gpu) = create_text_atlas_gpu(&self.device, new_size) else {
+            return false;
+        };
+
+        let src_box = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: old_size,
+            bottom: old_size,
+            back: 1,
+        };
+        unsafe {
+            self.ctx.CopySubresourceRegion(
+                &new_gpu.texture,
+                0,
+                0,
+                0,
+                0,
+                &self.text_gpu.texture,
+                0,
+                Some(&src_box),
+            );
+        }
+        self.text_gpu = new_gpu;
+        self.text_packer.grow(new_size);
+        tracing::debug!(old_size, new_size, "grew Windows D3D11 text glyph atlas");
+        true
+    }
+
+    fn ensure_color_atlas(&mut self, font: &DWriteFontContext) -> Option<()> {
+        if self.color_gpu.is_some() {
+            return Some(());
+        }
+        let d2d_factory = self.d2d_factory.as_ref()?;
+        let gpu = create_color_atlas_gpu(
+            &self.device,
+            self.color_packer.size,
+            d2d_factory,
+            font.rendering_params(),
+            font.metrics().dpi_scale,
+        )
+        .ok()?;
+        self.color_gpu = Some(gpu);
+        Some(())
+    }
+
+    fn reset_color_atlas(&mut self, font: &DWriteFontContext) -> Result<(), GuiError> {
+        let d2d_factory = self
+            .d2d_factory
+            .as_ref()
+            .ok_or_else(|| GuiError::Platform("Direct2D factory unavailable".to_string()))?;
+        let color_gpu = create_color_atlas_gpu(
+            &self.device,
+            self.color_packer.size,
+            d2d_factory,
+            font.rendering_params(),
+            font.metrics().dpi_scale,
+        )?;
+        self.color_gpu = Some(color_gpu);
+        self.color_packer.reset();
+        self.cache.retain(|_, v| !v.is_color);
+        self.color_generation = self.color_generation.wrapping_add(1);
+        Ok(())
+    }
+
+    fn prepare_color_allocation_space(&mut self, w: u32, h: u32, font: &DWriteFontContext) -> bool {
+        if self.color_packer.can_alloc(w, h) {
+            return true;
+        }
+
+        // Grow color texture up to MAX_ATLAS_SIZE (512 -> 1024 -> 2048 -> 4096).
+        while self.color_packer.size < MAX_ATLAS_SIZE {
+            let old_size = self.color_packer.size;
+            let new_size = (old_size * 2).min(MAX_ATLAS_SIZE);
+            if !self.grow_color_texture(old_size, new_size, font) {
+                break;
+            }
+            if self.color_packer.can_alloc(w, h) {
+                return true;
+            }
+        }
+
+        // Color atlas reached 4096×4096 and filled up: evict ONLY color entries, leaving
+        // text_atlas, ligature cache, and procedural masks intact.
+        if let Err(err) = self.reset_color_atlas(font) {
+            tracing::warn!(error = %err, "failed to recreate full D3D11 color glyph atlas");
+            return false;
+        }
+        self.color_packer.can_alloc(w, h)
+    }
+
+    fn allocate_color_region(
+        &mut self,
+        w: u32,
+        h: u32,
+        font: &DWriteFontContext,
+    ) -> Option<(u32, u32, PackerCheckpoint)> {
+        if !self.prepare_color_allocation_space(w, h, font) {
+            return None;
+        }
+        let checkpoint = self.color_packer.checkpoint();
+        let (ax, ay) = self.color_packer.alloc(w, h)?;
+        Some((ax, ay, checkpoint))
+    }
+
+    fn grow_color_texture(
+        &mut self,
+        old_size: u32,
+        new_size: u32,
+        font: &DWriteFontContext,
+    ) -> bool {
+        let Some(d2d_factory) = self.d2d_factory.as_ref() else {
+            return false;
+        };
+        let Some(old_gpu) = self.color_gpu.as_ref() else {
+            return false;
+        };
+        let Ok(new_gpu) = create_color_atlas_gpu(
             &self.device,
             new_size,
-            self.d2d_factory.as_ref(),
+            d2d_factory,
             font.rendering_params(),
             font.metrics().dpi_scale,
         ) else {
@@ -1322,14 +1916,14 @@ impl GlyphAtlas {
                 0,
                 0,
                 0,
-                &self.gpu.texture,
+                &old_gpu.texture,
                 0,
                 Some(&src_box),
             );
         }
-        self.gpu = new_gpu;
-        self.packer.grow(new_size);
-        tracing::debug!(old_size, new_size, "grew Windows D3D11 glyph atlas");
+        self.color_gpu = Some(new_gpu);
+        self.color_packer.grow(new_size);
+        tracing::debug!(old_size, new_size, "grew Windows D3D11 color glyph atlas");
         true
     }
 
@@ -1391,6 +1985,8 @@ impl GlyphAtlas {
                 bearing_x: bounds.left,
                 bearing_y: bounds.top,
                 is_color: false,
+                is_mask: false,
+                fallback_per_cell: false,
             });
         }
 
@@ -1423,7 +2019,7 @@ impl GlyphAtlas {
             }
         }
 
-        let (ax, ay) = self.allocate_region(w, h, font)?;
+        let (ax, ay) = self.allocate_text_region(w, h)?;
         let dst_box = D3D11_BOX {
             left: ax,
             top: ay,
@@ -1434,7 +2030,7 @@ impl GlyphAtlas {
         };
         unsafe {
             self.ctx.UpdateSubresource(
-                &self.gpu.texture,
+                &self.text_gpu.texture,
                 0,
                 Some(&dst_box),
                 self.rgba_buf.as_ptr() as *const c_void,
@@ -1451,20 +2047,20 @@ impl GlyphAtlas {
             bearing_x: bounds.left,
             bearing_y: bounds.top,
             is_color: false,
+            is_mask: false,
+            fallback_per_cell: false,
         })
     }
 
     /// Rasterizes a color Emoji glyph run (COLR/CPAL, SVG, PNG/JPEG/TIFF) directly into the
-    /// RGBA8 atlas texture via Direct2D (`ID2D1RenderTarget` + `ID2D1DeviceContext4`).
+    /// lazily-allocated color RGBA8 atlas texture via Direct2D (`ID2D1RenderTarget` +
+    /// `ID2D1DeviceContext4`).
     fn rasterize_color(
         &mut self,
         font: &DWriteFontContext,
         shaped: &ShapedRun,
     ) -> Option<AtlasEntry> {
         let factory4 = font.factory4()?;
-        if self.gpu.d2d_rt.is_none() || self.gpu.d2d_dc.is_none() || self.gpu.d2d_brush.is_none() {
-            return None;
-        }
 
         let metrics = font.metrics();
         let em_px = metrics.em_size_dip * metrics.dpi_scale;
@@ -1511,7 +2107,27 @@ impl GlyphAtlas {
             | DWRITE_GLYPH_IMAGE_FORMATS_TIFF
             | DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8;
 
-        // Pass 1: union layer world bounds (also returns Err(DWRITE_E_NOCOLOR) for non-color glyphs).
+        // Probe DirectWrite for color layers BEFORE allocating `color_gpu`!
+        // Non-color glyphs immediately get `Err(DWRITE_E_NOCOLOR)` and return `None` without
+        // ever allocating `color_gpu` or touching Direct2D.
+        let enum1 = unsafe {
+            factory4
+                .TranslateColorGlyphRun(
+                    d2d_vec2(0.0, 0.0),
+                    &run.raw,
+                    None,
+                    all_formats,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                    None,
+                    0,
+                )
+                .ok()?
+        };
+
+        // Only lazily allocate the color atlas once a genuine color glyph run is detected.
+        self.ensure_color_atlas(font)?;
+
+        // Pass 1: union layer world bounds via Direct2D device context.
         let mut fbounds = D2D_RECT_F {
             left: f32::MAX,
             top: f32::MAX,
@@ -1519,20 +2135,7 @@ impl GlyphAtlas {
             bottom: f32::MIN,
         };
         {
-            let dc = self.gpu.d2d_dc.as_ref()?;
-            let enum1 = unsafe {
-                factory4
-                    .TranslateColorGlyphRun(
-                        d2d_vec2(0.0, 0.0),
-                        &run.raw,
-                        None,
-                        all_formats,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                        None,
-                        0,
-                    )
-                    .ok()?
-            };
+            let dc = &self.color_gpu.as_ref()?.d2d_dc;
             loop {
                 let has_run = unsafe { enum1.MoveNext().ok()? };
                 if !has_run.as_bool() {
@@ -1579,8 +2182,8 @@ impl GlyphAtlas {
             return None;
         }
 
-        // Acquire the second color-glyph enumerator BEFORE touching the atlas so any failure
-        // falls back to ClearType without wasting an atlas slot or triggering atlas growth.
+        // Acquire the second color-glyph enumerator BEFORE touching the color atlas packer so
+        // any failure falls back to ClearType without wasting an atlas slot or triggering growth.
         let draw_enum = unsafe {
             factory4
                 .TranslateColorGlyphRun(
@@ -1595,22 +2198,14 @@ impl GlyphAtlas {
                 .ok()?
         };
 
-        if !self.prepare_allocation_space(w, h, font) {
-            return None;
-        }
+        let (ax, ay, checkpoint) = self.allocate_color_region(w, h, font)?;
 
-        // Verify D2D objects are still available after any texture grow/recreate BEFORE consuming
-        // space in the shelf packer.
-        if self.gpu.d2d_rt.is_none() || self.gpu.d2d_brush.is_none() {
-            return None;
-        }
-
-        let checkpoint = self.packer.checkpoint();
-        let (ax, ay) = self.packer.alloc(w, h)?;
-
-        let rt = self.gpu.d2d_rt.as_ref()?;
-        let brush = self.gpu.d2d_brush.as_ref()?;
-        let dc4 = self.gpu.d2d_dc4.as_ref();
+        // Re-fetch D2D render target, DC4, and brush from `self.color_gpu` AFTER
+        // `allocate_color_region` in case the color atlas grew or reset!
+        let color_gpu = self.color_gpu.as_ref()?;
+        let rt = &color_gpu.d2d_rt;
+        let brush = &color_gpu.d2d_brush;
+        let dc4 = color_gpu.d2d_dc4.as_ref();
 
         let clip = D2D_RECT_F {
             left: ax as f32,
@@ -1688,7 +2283,7 @@ impl GlyphAtlas {
         };
 
         if end_res.is_err() || !drew_any {
-            self.packer.restore(checkpoint);
+            self.color_packer.restore(checkpoint);
             return None;
         }
 
@@ -1700,17 +2295,61 @@ impl GlyphAtlas {
             bearing_x: left,
             bearing_y: top,
             is_color: true,
+            is_mask: false,
+            fallback_per_cell: false,
         })
     }
 }
 
-fn create_atlas_gpu(
+fn create_text_atlas_gpu(device: &ID3D11Device, size: u32) -> Result<TextAtlasGpu, GuiError> {
+    let tex_desc = D3D11_TEXTURE2D_DESC {
+        Width: size,
+        Height: size,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+
+    let mut tex_opt: Option<ID3D11Texture2D> = None;
+    unsafe {
+        device
+            .CreateTexture2D(&tex_desc, None, Some(&mut tex_opt))
+            .map_err(|e| GuiError::Platform(format!("CreateTexture2D text atlas failed: {e}")))?;
+    }
+    let texture = tex_opt.ok_or_else(|| {
+        GuiError::Platform("CreateTexture2D text atlas returned null".to_string())
+    })?;
+
+    let mut srv_opt: Option<ID3D11ShaderResourceView> = None;
+    unsafe {
+        device
+            .CreateShaderResourceView(&texture, None, Some(&mut srv_opt))
+            .map_err(|e| {
+                GuiError::Platform(format!("CreateShaderResourceView text atlas failed: {e}"))
+            })?;
+    }
+    let srv = srv_opt.ok_or_else(|| {
+        GuiError::Platform("CreateShaderResourceView text atlas returned null".to_string())
+    })?;
+
+    Ok(TextAtlasGpu { texture, srv })
+}
+
+fn create_color_atlas_gpu(
     device: &ID3D11Device,
     size: u32,
-    d2d_factory: Option<&ID2D1Factory>,
+    d2d_factory: &ID2D1Factory,
     rendering_params: &IDWriteRenderingParams,
     dpi_scale: f32,
-) -> Result<AtlasGpuResources, GuiError> {
+) -> Result<ColorAtlasGpu, GuiError> {
     let tex_desc = D3D11_TEXTURE2D_DESC {
         Width: size,
         Height: size,
@@ -1731,67 +2370,71 @@ fn create_atlas_gpu(
     unsafe {
         device
             .CreateTexture2D(&tex_desc, None, Some(&mut tex_opt))
-            .map_err(|e| GuiError::Platform(format!("CreateTexture2D atlas failed: {e}")))?;
+            .map_err(|e| GuiError::Platform(format!("CreateTexture2D color atlas failed: {e}")))?;
     }
     let texture = tex_opt.ok_or_else(|| {
-        GuiError::Platform("CreateTexture2D atlas returned null".to_string())
+        GuiError::Platform("CreateTexture2D color atlas returned null".to_string())
     })?;
 
     let mut srv_opt: Option<ID3D11ShaderResourceView> = None;
     unsafe {
         device
             .CreateShaderResourceView(&texture, None, Some(&mut srv_opt))
-            .map_err(|e| GuiError::Platform(format!("CreateShaderResourceView atlas failed: {e}")))?;
+            .map_err(|e| {
+                GuiError::Platform(format!("CreateShaderResourceView color atlas failed: {e}"))
+            })?;
     }
     let srv = srv_opt.ok_or_else(|| {
-        GuiError::Platform("CreateShaderResourceView atlas returned null".to_string())
+        GuiError::Platform("CreateShaderResourceView color atlas returned null".to_string())
     })?;
 
-    let mut d2d_rt = None;
-    let mut d2d_dc = None;
-    let mut d2d_dc4 = None;
-    let mut d2d_brush = None;
-
-    if let Some(factory) = d2d_factory
-        && let Ok(surface) = texture.cast::<IDXGISurface>()
-    {
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            usage: D2D1_RENDER_TARGET_USAGE_NONE,
-            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-        };
-        if let Ok(rt) = unsafe { factory.CreateDxgiSurfaceRenderTarget(&surface, &props) } {
-            unsafe {
-                rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                rt.SetTextRenderingParams(rendering_params);
-                let dpi = 96.0 * dpi_scale;
-                rt.SetDpi(dpi, dpi);
-            }
-            if let Ok(dc) = rt.cast::<ID2D1DeviceContext>() {
-                unsafe {
-                    dc.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
-                }
-                d2d_dc4 = dc.cast::<ID2D1DeviceContext4>().ok();
-                d2d_dc = Some(dc);
-            }
-            let white = D2D1_COLOR_F {
-                r: 1.0,
-                g: 1.0,
-                b: 1.0,
-                a: 1.0,
-            };
-            d2d_brush = unsafe { rt.CreateSolidColorBrush(&white, None).ok() };
-            d2d_rt = Some(rt);
-        }
+    let surface: IDXGISurface = texture
+        .cast()
+        .map_err(|e| GuiError::Platform(format!("color atlas IDXGISurface cast failed: {e}")))?;
+    let props = D2D1_RENDER_TARGET_PROPERTIES {
+        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        usage: D2D1_RENDER_TARGET_USAGE_NONE,
+        minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+    };
+    let d2d_rt = unsafe {
+        d2d_factory
+            .CreateDxgiSurfaceRenderTarget(&surface, &props)
+            .map_err(|e| {
+                GuiError::Platform(format!("CreateDxgiSurfaceRenderTarget failed: {e}"))
+            })?
+    };
+    unsafe {
+        d2d_rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        d2d_rt.SetTextRenderingParams(rendering_params);
+        let dpi = 96.0 * dpi_scale;
+        d2d_rt.SetDpi(dpi, dpi);
     }
+    let d2d_dc: ID2D1DeviceContext = d2d_rt.cast().map_err(|e| {
+        GuiError::Platform(format!("color atlas ID2D1DeviceContext cast failed: {e}"))
+    })?;
+    unsafe {
+        d2d_dc.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+    }
+    let d2d_dc4 = d2d_dc.cast::<ID2D1DeviceContext4>().ok();
+    let white = D2D1_COLOR_F {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a: 1.0,
+    };
+    let d2d_brush = unsafe {
+        d2d_rt
+            .CreateSolidColorBrush(&white, None)
+            .map_err(|e| GuiError::Platform(format!("CreateSolidColorBrush failed: {e}")))?
+    };
 
-    Ok(AtlasGpuResources {
+    Ok(ColorAtlasGpu {
         texture,
         srv,
         d2d_rt,

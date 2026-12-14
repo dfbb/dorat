@@ -84,6 +84,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsFontSummary => "Schrift: {family} ({size}pt)",
         StrKey::SettingsBrowseFonts => "Schriften durchsuchen...",
         StrKey::SettingsFontSizeReset => "Größe: {size}pt (Reset)",
+        StrKey::SettingsMinimumContrastLabel => "Mindestkontrast: {value}",
 
         // Settings -> Terminal
         StrKey::SettingsShellBufferCardTitle => "Shell & Puffer",
@@ -175,8 +176,11 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::ModalThemesFilterDark => "Dunkel",
         StrKey::ModalThemesFilterLight => "Hell",
         StrKey::ModalThemesTargetSingle => "Einzeln",
+        StrKey::ModalThemesMore => "Mehr (+{count})",
         StrKey::ModalFontsTitle => "Schriften",
         StrKey::ModalFontsSearchPlaceholder => "Monospace-Schriften suchen...",
+        StrKey::ModalFontsSectionBuiltIn => "Integriert",
+        StrKey::ModalFontsSectionSystem => "System",
         StrKey::ModalRenameWorkspaceTitle => "Bereich umbenennen",
         StrKey::ModalRenameWorkspacePrompt => "Leer lassen für unbenannten Bereich:",
         StrKey::ModalRenameWorkspacePlaceholder => "Bereichsname",
@@ -288,7 +292,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::MenuSettings => "Einstellungen\u{2026}",
         StrKey::MenuQuitDorat => "dorat beenden\u{2026}",
         StrKey::MenuQuitStopServer => "Beenden & Server stoppen",
-        StrKey::MenuShell => "Shell",
+        StrKey::MenuWorkspace => "Arbeitsbereich",
         StrKey::MenuEdit => "Bearbeiten",
         StrKey::MenuView => "Darstellung",
         StrKey::MenuWindow => "Fenster",

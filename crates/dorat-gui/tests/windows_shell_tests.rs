@@ -2,12 +2,12 @@ use std::collections::HashSet;
 
 use dorat_client::{
     ActiveModal, ChromeLayout, ChromeViewState, EXIT_BANNER_HEIGHT, HitTarget, IconAtlasKind,
-    ModalAction, PlatformChrome, PopoverKind, RectF, SettingsCategory, SettingsFields,
+    ModalAction, PlatformChrome, PopoverKind, RectF, SettingsCategory, SettingsFields, SnappedGrid,
     TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics,
-    build_scene_with_status_anim, min_desktop_window_size,
+    build_scene_with_status_anim, min_desktop_window_size, snap_terminal_grid,
 };
 use dorat_core::config::Config;
-use dorat_core::grid::{MIN_COLS, MIN_ROWS};
+use dorat_core::grid::{MIN_COLS, MIN_ROWS, ViewportTransform};
 use dorat_core::history_format::WindowGeometry;
 use dorat_core::icons::{
     STATUS_ICON_FRAME_COUNT, UI_ICON_COUNT, WORKSPACE_ICON_COUNT, status_icon_frame_index,
@@ -31,6 +31,17 @@ use dorat_gui::win_chrome::{
 use dorat_gui::window_state::{
     MonitorWorkArea, WINDOW_CASCADE_STEP, clamp_geometry_to_monitors, validate_external_url,
 };
+#[cfg(target_os = "windows")]
+use dorat_gui::windows::d3d11::snap_quad_edges_px;
+
+#[cfg(not(target_os = "windows"))]
+fn snap_quad_edges_px(x: f32, y: f32, w: f32, h: f32, scale: f32) -> ([f32; 2], [f32; 2]) {
+    let x0 = (x * scale).round();
+    let y0 = (y * scale).round();
+    let x1 = ((x + w) * scale).round();
+    let y1 = ((y + h) * scale).round();
+    ([x0, y0], [(x1 - x0).max(0.0), (y1 - y0).max(0.0)])
+}
 
 fn center(r: RectF) -> (f32, f32) {
     (r.x + r.w * 0.5, r.y + r.h * 0.5)
@@ -351,6 +362,7 @@ fn test_embedded_hlsl_shaders_integrity() {
         "vs_glyph",
         "ps_glyph_cleartype",
         "ps_glyph_color",
+        "ps_glyph_alpha",
     ] {
         assert!(
             SHADERS_HLSL.contains(entrypoint),
@@ -945,6 +957,13 @@ fn test_windows_shell_has_zero_native_dialogs_and_wires_v2_hooks() {
     let font_src = include_str!("../src/windows/font.rs");
     assert!(font_src.contains("pub fn enumerate_monospace_fonts"));
     assert!(font_src.contains("IsMonospacedFont"));
+    assert!(font_src.contains("IDWriteFactory5"));
+    assert!(font_src.contains("CreateInMemoryFontFileLoader"));
+    assert!(font_src.contains("GetUserDefaultLocaleName"));
+    assert!(font_src.contains("match_bundled_font"));
+    assert!(!font_src.contains("\"Malgun Gothic\""));
+    assert!(!font_src.contains("\"Microsoft YaHei\""));
+    assert!(!font_src.contains("\"Yu Gothic UI\""));
 }
 
 #[test]
@@ -1043,4 +1062,199 @@ fn test_windows_taskbar_icon_index_resolution_and_png_generation() {
         let h = u32::from_be_bytes([tile_png[20], tile_png[21], tile_png[22], tile_png[23]]);
         assert_eq!((w, h), (128, 128), "icon {idx} PNG must be 128x128");
     }
+}
+
+#[test]
+fn test_snap_quad_edges_px_adjacent_cells_at_125_and_175_dpi() {
+    // 125% DPI: x0_px = 31, w_px = 13 -> logical 24.8 + 10.4 has 1-ULP f32 drift vs 35.2,
+    // yet independent physical-edge snapping recovers exact adjacent edges x1 == next_x0 == 44.
+    let s125 = 1.25_f32;
+    let (p0, sz0) = snap_quad_edges_px(31.0 / s125, 53.0 / s125, 13.0 / s125, 21.0 / s125, s125);
+    let (p1, sz1) = snap_quad_edges_px(44.0 / s125, 53.0 / s125, 13.0 / s125, 21.0 / s125, s125);
+    assert_eq!(p0, [31.0, 53.0]);
+    assert_eq!(sz0, [13.0, 21.0]);
+    assert_eq!(p1, [44.0, 53.0]);
+    assert_eq!(sz1, [13.0, 21.0]);
+    assert_eq!(p0[0] + sz0[0], 44.0);
+    assert_eq!(p0[0] + sz0[0], p1[0]);
+
+    // 175% DPI: 80 adjacent 19px columns and 25 rows stay seam-free with zero gap or overlap.
+    let s175 = 1.75_f32;
+    for col in 0..80u32 {
+        let x0 = (7.0 + col as f32 * 19.0) / s175;
+        let x1 = (7.0 + (col + 1) as f32 * 19.0) / s175;
+        let (pa, sza) = snap_quad_edges_px(x0, 74.0 / s175, 19.0 / s175, 34.0 / s175, s175);
+        let (pb, _) = snap_quad_edges_px(x1, 74.0 / s175, 19.0 / s175, 34.0 / s175, s175);
+        assert_eq!(pa[0] + sza[0], pb[0], "seam at col {col} (175% DPI)");
+        assert_eq!(sza, [19.0, 34.0]);
+    }
+    for row in 0..25u32 {
+        let y0 = (74.0 + row as f32 * 34.0) / s175;
+        let y1 = (74.0 + (row + 1) as f32 * 34.0) / s175;
+        let (pa, sza) = snap_quad_edges_px(7.0 / s175, y0, 19.0 / s175, 34.0 / s175, s175);
+        let (pb, _) = snap_quad_edges_px(7.0 / s175, y1, 19.0 / s175, 34.0 / s175, s175);
+        assert_eq!(pa[1] + sza[1], pb[1], "seam at row {row} (175% DPI)");
+    }
+}
+
+#[test]
+fn test_windows_mouse_physical_px_to_cell_at_175_dpi() {
+    let dpi = 1.75_f32;
+    let vp = RectF::new(4.0, 42.0, 1032.0, 634.0);
+    let cell_w_px = 19.0_f32;
+    let cell_h_px = 34.0_f32;
+    let tf = ViewportTransform::unscaled(80, 25, cell_w_px / dpi, cell_h_px / dpi);
+    let grid: SnappedGrid = snap_terminal_grid(vp, &tf, dpi);
+
+    assert_eq!(grid.origin_x_px, 7.0);
+    assert_eq!(grid.origin_y_px, 74.0);
+    assert_eq!(grid.cell_w_px, cell_w_px);
+    assert_eq!(grid.cell_h_px, cell_h_px);
+
+    // Physical client pixel x = 482 -> (482 - 7) / 19 = 25.0 -> exact col 25.
+    assert_eq!(grid.hit_test_cell_px(482.0, 74.0, 80, 25), Some((25, 0)));
+
+    // Direct physical subtraction mirrors `forward_terminal_mouse` without DIP round-trip drift.
+    let local_x_px = 482.0_f32 - grid.origin_x_px;
+    let local_y_px = 74.0_f32 - grid.origin_y_px;
+    assert_eq!((local_x_px / cell_w_px).floor() as u16, 25);
+    assert_eq!((local_y_px / cell_h_px).floor() as u16, 0);
+}
+
+#[test]
+fn test_shaders_hlsl_contains_ps_glyph_alpha_and_preserves_cleartype_color() {
+    assert!(
+        SHADERS_HLSL.contains("float4 ps_glyph_alpha(GlyphVSOut i) : SV_Target0"),
+        "shaders.hlsl must define ps_glyph_alpha"
+    );
+    assert!(
+        SHADERS_HLSL.contains("DualSourceOut ps_glyph_cleartype(GlyphVSOut i)"),
+        "shaders.hlsl must keep ClearType dual-source pixel shader intact"
+    );
+    assert!(
+        SHADERS_HLSL.contains("float4 ps_glyph_color(GlyphVSOut i) : SV_Target0"),
+        "shaders.hlsl must keep color Emoji pixel shader intact"
+    );
+
+    let font_src = include_str!("../src/windows/font.rs");
+    for required in [
+        "struct TextAtlasGpu",
+        "struct ColorAtlasGpu",
+        "ensure_color_atlas",
+        "clear_all",
+        "get_or_rasterize_procedural_mask",
+        "get_cached_procedural_mask",
+        "get_or_rasterize_ligature",
+        "get_cached_ligature",
+        "symbols_face",
+        "Symbols Nerd Font Mono",
+    ] {
+        assert!(
+            font_src.contains(required),
+            "windows/font.rs missing required dual-atlas / typography feature `{required}`"
+        );
+    }
+
+    let d3d11_src = include_str!("../src/windows/d3d11.rs");
+    for required in [
+        "ps_glyph_alpha",
+        "ct_linear_glyph_scratch",
+        "mask_glyph_scratch",
+        "procedural_mask_dims_px",
+        "snap_quad_edges_px",
+        "fallback_per_cell",
+        "PSSetSamplers",
+    ] {
+        assert!(
+            d3d11_src.contains(required),
+            "windows/d3d11.rs missing required renderer feature `{required}`"
+        );
+    }
+
+    let window_src = include_str!("../src/windows/window.rs");
+    for required in ["last_snapped_grid", "last_mouse_px", "client_pos_px"] {
+        assert!(
+            window_src.contains(required),
+            "windows/window.rs missing required snapped hit-test integration `{required}`"
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn test_windows_dual_atlas_lazy_color_and_clear_all_warp() {
+    use dorat_gui::windows::font::{DWriteFontContext, GlyphAtlas};
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    };
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+        ID3D11DeviceContext,
+    };
+
+    let levels = [
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
+    ];
+    let mut device: Option<ID3D11Device> = None;
+    let mut ctx: Option<ID3D11DeviceContext> = None;
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_WARP,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&levels),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut ctx),
+        )
+        .expect("WARP D3D11CreateDevice should succeed");
+    }
+    let device = device.expect("non-null WARP device");
+    let ctx = ctx.expect("non-null WARP context");
+
+    let font = DWriteFontContext::new("JetBrains Mono Regular", 13.0, 1.25)
+        .expect("bundled JetBrains Mono DirectWrite font context should load");
+    let mut atlas = GlyphAtlas::new(device, ctx, &font).expect("GlyphAtlas::new should succeed");
+    assert!(
+        atlas.color_srv().is_none(),
+        "color_atlas must start lazily unallocated"
+    );
+
+    let ascii = atlas
+        .get_or_rasterize(&font, &['A'], false, false)
+        .expect("ASCII 'A' should rasterize");
+    assert!(!ascii.is_color && ascii.w > 0 && ascii.h > 0);
+
+    let lig = atlas
+        .get_or_rasterize_ligature(&font, &['-', '>'], false, false)
+        .expect("ligature '->' should resolve");
+    assert!(!lig.fallback_per_cell && !lig.is_color && lig.w > 0 && lig.h > 0);
+
+    let w_px = font.metrics().cell_w_px.round().max(1.0) as u32;
+    let h_px = font.metrics().cell_h_px.round().max(1.0) as u32;
+    let mask = atlas
+        .get_or_rasterize_procedural_mask('\u{E0B0}', w_px, h_px)
+        .expect("Powerline mask should rasterize");
+    assert!(mask.is_mask && !mask.is_color && mask.w == w_px && mask.h == h_px);
+    assert!(
+        atlas.get_cached_procedural_mask('\u{E0B0}', w_px, h_px).is_some(),
+        "procedural mask must hit read-only cache"
+    );
+    assert!(
+        atlas.color_srv().is_none(),
+        "non-color ASCII, ligatures, and procedural masks must NOT allocate color_atlas"
+    );
+
+    atlas.clear_all(&font).expect("clear_all should succeed");
+    assert!(atlas.color_srv().is_none());
+    assert!(atlas.get_cached(&['A'], false, false).is_none());
+    assert!(atlas.get_cached_ligature(&['-', '>'], false, false).is_none());
+    assert!(atlas.get_cached_procedural_mask('\u{E0B0}', w_px, h_px).is_none());
 }

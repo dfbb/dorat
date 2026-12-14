@@ -10,10 +10,11 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use dorat_core::Rgb;
+use dorat_core::builtin_themes::{curated_builtin_theme_rank, is_curated_builtin_theme};
 use dorat_core::config::{
     Config, ConfigPatch, MAX_FONT_SIZE, MAX_HISTORY_SCREEN_MAX_LINES,
     MAX_HISTORY_SHELL_MAX_ENTRIES, MAX_OPACITY, MAX_SCROLLBACK_MAX_BYTES, MIN_FONT_SIZE,
-    MIN_OPACITY, UrlClickMode, is_valid_search_url_template,
+    MIN_OPACITY, UrlClickMode, is_bundled_font_name, is_valid_search_url_template,
 };
 use dorat_core::i18n::{Language, LanguagePreference, StrKey, t, tf};
 use dorat_core::icons::{
@@ -22,7 +23,7 @@ use dorat_core::icons::{
 use dorat_core::keybindings::{KeyActionId, KeyBinding};
 use dorat_core::protocol::{RemoteTunnelState, TunnelLogEntry, TunnelLogLevel, TunnelStage};
 use dorat_core::security::MIN_REMOTE_PASSWORD_LEN;
-use dorat_core::theme::resolve_theme_spec;
+use dorat_core::theme::resolve_themes_batch;
 use dorat_core::workspace::{TabId, WorkspaceId};
 
 use crate::chrome::{HitTarget, RectF};
@@ -384,33 +385,62 @@ pub enum ThemeTargetMode {
 pub struct ThemeSwatchPreview {
     pub name: String,
     pub is_dark: bool,
+    /// `true` for the original 14 curated built-in themes and user custom themes on disk;
+    /// `false` for the extended Ghostty catalog revealed after clicking "More".
+    pub is_curated: bool,
     pub bg: Rgb,
     pub fg: Rgb,
     pub cursor: Rgb,
     pub ansi_8: [Rgb; 8],
 }
 
-/// Builds preview swatches for all discoverable themes.
+/// Builds preview swatches for all discoverable themes using a single directory scan,
+/// ordered with the 14 curated themes first, then user disk themes, then extended Ghostty themes.
 pub fn build_theme_swatches(
     available_themes: &[String],
     extra_dirs: &[PathBuf],
 ) -> Vec<ThemeSwatchPreview> {
-    available_themes
+    let resolved = resolve_themes_batch(available_themes, extra_dirs);
+    let mut indexed: Vec<(u8, usize, ThemeSwatchPreview)> = available_themes
         .iter()
-        .map(|name| {
-            let theme = resolve_theme_spec(name, true, extra_dirs);
+        .zip(resolved)
+        .map(|(name, (theme, is_disk))| {
             let mut ansi_8 = [Rgb::new(0, 0, 0); 8];
             ansi_8.copy_from_slice(&theme.palette[..8]);
-            ThemeSwatchPreview {
+            let curated_rank = curated_builtin_theme_rank(name);
+            let is_curated = curated_rank.is_some() || is_disk;
+            let (tier, rank) = if let Some(r) = curated_rank {
+                (0u8, r)
+            } else if is_disk {
+                (1u8, usize::MAX)
+            } else {
+                (2u8, usize::MAX)
+            };
+            let swatch = ThemeSwatchPreview {
                 name: name.clone(),
                 is_dark: theme.is_dark(),
+                is_curated: is_curated || is_curated_builtin_theme(&theme.name),
                 bg: theme.background,
                 fg: theme.foreground,
                 cursor: theme.cursor_color.unwrap_or(theme.foreground),
                 ansi_8,
-            }
+            };
+            (tier, rank, swatch)
         })
-        .collect()
+        .collect();
+
+    indexed.sort_by(|(t1, r1, s1), (t2, r2, s2)| {
+        t1.cmp(t2)
+            .then_with(|| r1.cmp(r2))
+            .then_with(|| {
+                s1.name
+                    .to_ascii_lowercase()
+                    .cmp(&s2.name.to_ascii_lowercase())
+            })
+            .then_with(|| s1.name.cmp(&s2.name))
+    });
+
+    indexed.into_iter().map(|(_, _, sw)| sw).collect()
 }
 
 /// Composes a new `config.theme` specification from `original_spec`, `chosen_theme`,
@@ -499,6 +529,7 @@ pub enum ActiveModal {
         search_focused: bool,
         filter: ThemeFilter,
         target_mode: ThemeTargetMode,
+        show_more: bool,
         scroll_y: f32,
         original_theme: String,
         preview_theme: String,
@@ -647,6 +678,34 @@ pub struct ContextMenuState {
     pub hovered_idx: Option<usize>,
 }
 
+/// Quick-pick presets for Ghostty-style `minimum_contrast` in Settings -> Appearance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MinimumContrastPreset {
+    Default,
+    Subtle,
+    Readable,
+}
+
+impl MinimumContrastPreset {
+    pub const ALL: [Self; 3] = [Self::Default, Self::Subtle, Self::Readable];
+
+    pub const fn value(self) -> f32 {
+        match self {
+            Self::Default => 1.0,
+            Self::Subtle => 1.1,
+            Self::Readable => 3.0,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "1.0",
+            Self::Subtle => "1.1",
+            Self::Readable => "3.0",
+        }
+    }
+}
+
 /// Interactive actions emitted when clicking controls inside any open modal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalAction {
@@ -660,6 +719,7 @@ pub enum ModalAction {
     FontSizeIncrease,
     OpacityDecrease,
     OpacityIncrease,
+    SetMinimumContrast(MinimumContrastPreset),
     FocusSettingsField(SettingsFieldId),
     TogglePasswordReveal,
     ToggleHistoryEnabled,
@@ -692,6 +752,7 @@ pub enum ModalAction {
     ThemeBrowserFocusSearch,
     ThemeBrowserSetFilter(ThemeFilter),
     ThemeBrowserSetTargetMode(ThemeTargetMode),
+    ThemeBrowserShowMore,
     ThemeBrowserSelectPreview(String),
     ThemeBrowserConfirm,
     ThemeBrowserCancel,
@@ -1064,6 +1125,7 @@ pub fn compute_modal_layout(input: &ModalLayoutInput<'_>) -> Option<ModalLayout>
             search_focused,
             filter,
             target_mode,
+            show_more,
             scroll_y,
             preview_theme,
             swatches,
@@ -1074,6 +1136,7 @@ pub fn compute_modal_layout(input: &ModalLayoutInput<'_>) -> Option<ModalLayout>
             *search_focused,
             *filter,
             *target_mode,
+            *show_more,
             *scroll_y,
             preview_theme,
             swatches,
@@ -1557,6 +1620,43 @@ fn build_settings_modal(
                 ui_icon: None,
                 checkbox: None,
             });
+            cy += row_h + gap;
+
+            // Minimum contrast label + 3 equal-width preset buttons (1.0 / 1.1 / 3.0)
+            let min_contrast_str = format!("{:.1}", input.config.minimum_contrast);
+            scroll_labels.push(ModalLabelVisual {
+                x: pad,
+                y: cy + 2.0,
+                max_w: inner_w,
+                text: tf(
+                    lang,
+                    StrKey::SettingsMinimumContrastLabel,
+                    &[("value", &min_contrast_str)],
+                ),
+                bold: false,
+                muted: true,
+                danger: false,
+                scale: 0.85,
+            });
+            cy += 20.0;
+
+            let mc_btn_w = ((inner_w - gap * 2.0) / 3.0).max(0.0);
+            for (idx, preset) in MinimumContrastPreset::ALL.iter().copied().enumerate() {
+                let target = ModalAction::SetMinimumContrast(preset);
+                let bx = pad + (idx as f32) * (mc_btn_w + gap);
+                let is_active = (input.config.minimum_contrast - preset.value()).abs() < 0.01;
+                scroll_buttons.push(ModalButtonVisual {
+                    rect: RectF::new(bx, cy, mc_btn_w, row_h),
+                    label: preset.label().to_string(),
+                    target: target.clone(),
+                    enabled: true,
+                    active: is_active,
+                    hovered: is_modal_hovered(input.hovered_target, &target),
+                    danger: false,
+                    ui_icon: None,
+                    checkbox: None,
+                });
+            }
             cy += row_h + pad;
             scroll_cards.push(ModalSectionCard {
                 rect: RectF::new(0.0, card2_y, content_w, cy - card2_y),
@@ -2969,6 +3069,7 @@ fn build_theme_browser_modal(
     search_focused: bool,
     filter: ThemeFilter,
     target_mode: ThemeTargetMode,
+    show_more: bool,
     raw_scroll_y: f32,
     preview_theme: &str,
     swatches: &[ThemeSwatchPreview],
@@ -3109,18 +3210,27 @@ fn build_theme_browser_modal(
     let scroll_viewport = RectF::new(modal_rect.x + pad, y, inner_w, vp_h);
 
     let query = search.text.trim().to_ascii_lowercase();
-    let filtered: Vec<&ThemeSwatchPreview> = swatches
-        .iter()
-        .filter(|s| {
-            let mode_ok = match filter {
-                ThemeFilter::All => true,
-                ThemeFilter::Dark => s.is_dark,
-                ThemeFilter::Light => !s.is_dark,
-            };
-            let query_ok = query.is_empty() || s.name.to_ascii_lowercase().contains(&query);
-            mode_ok && query_ok
-        })
-        .collect();
+    let is_swatch_selected = |name: &str| -> bool {
+        preview_theme == name || preview_theme.contains(&format!(":{name}"))
+    };
+    let mut filtered: Vec<&ThemeSwatchPreview> = Vec::new();
+    let mut hidden_more_count: usize = 0;
+    for s in swatches {
+        let mode_ok = match filter {
+            ThemeFilter::All => true,
+            ThemeFilter::Dark => s.is_dark,
+            ThemeFilter::Light => !s.is_dark,
+        };
+        let query_ok = query.is_empty() || s.name.to_ascii_lowercase().contains(&query);
+        if !(mode_ok && query_ok) {
+            continue;
+        }
+        if show_more || s.is_curated || is_swatch_selected(&s.name) {
+            filtered.push(s);
+        } else {
+            hidden_more_count += 1;
+        }
+    }
 
     let list_w = (scroll_viewport.w - 10.0).max(0.0);
     let cols: usize = if list_w >= 400.0 { 2 } else { 1 };
@@ -3150,8 +3260,7 @@ fn build_theme_browser_modal(
         let sx = scroll_viewport.x + (c as f32) * (card_w + card_gap);
         let sy = scroll_viewport.y + (r as f32) * (card_h + card_gap) - clamped_scroll;
         let act = ModalAction::ThemeBrowserSelectPreview(sw.name.clone());
-        let selected = preview_theme == sw.name
-            || preview_theme.contains(&format!(":{}", sw.name));
+        let selected = is_swatch_selected(&sw.name);
         scroll_swatches.push(ModalSwatchCardVisual {
             rect: RectF::new(sx, sy, card_w, card_h),
             swatch: (*sw).clone(),
@@ -3171,16 +3280,34 @@ fn build_theme_browser_modal(
     let btn_y = foot_y + (footer_h - btn_h) * 0.5;
     let cancel_lbl = t(lang, StrKey::CommonCancel);
     let apply_lbl = t(lang, StrKey::CommonApply);
-    let max_each = (modal_rect.w * 0.44).max(0.0);
-    let cancel_w = measure_button_width(cancel_lbl, false, 84.0, max_each);
-    let apply_w = measure_button_width(apply_lbl, false, 84.0, max_each);
+    let max_each = (modal_rect.w * 0.34).max(0.0);
+    let cancel_w = measure_button_width(cancel_lbl, false, 78.0, max_each);
+    let apply_w = measure_button_width(apply_lbl, false, 78.0, max_each);
+    let cancel_x = modal_rect.right() - apply_w - cancel_w - 16.0;
+
+    if hidden_more_count > 0 {
+        let count_str = hidden_more_count.to_string();
+        let more_lbl = tf(lang, StrKey::ModalThemesMore, &[("count", &count_str)]);
+        let avail_left = (cancel_x - (modal_rect.x + pad) - 8.0).max(0.0);
+        if avail_left >= 56.0 {
+            let more_w = measure_button_width(&more_lbl, false, 96.0, avail_left);
+            let act = ModalAction::ThemeBrowserShowMore;
+            static_buttons.push(ModalButtonVisual {
+                rect: RectF::new(modal_rect.x + pad, btn_y, more_w, btn_h),
+                label: more_lbl,
+                target: act.clone(),
+                enabled: true,
+                active: false,
+                hovered: is_modal_hovered(input.hovered_target, &act),
+                danger: false,
+                ui_icon: None,
+                checkbox: None,
+            });
+        }
+    }
+
     static_buttons.push(ModalButtonVisual {
-        rect: RectF::new(
-            modal_rect.right() - apply_w - cancel_w - 16.0,
-            btn_y,
-            cancel_w,
-            btn_h,
-        ),
+        rect: RectF::new(cancel_x, btn_y, cancel_w, btn_h),
         label: cancel_lbl.to_string(),
         target: ModalAction::ThemeBrowserCancel,
         enabled: true,
@@ -3294,18 +3421,38 @@ fn build_font_browser_modal(
     };
 
     let query = search.text.trim().to_ascii_lowercase();
-    let filtered: Vec<&String> = available_fonts
-        .iter()
-        .filter(|name| query.is_empty() || name.to_ascii_lowercase().contains(&query))
-        .collect();
+    let mut bundled_fonts: Vec<&String> = Vec::new();
+    let mut system_fonts: Vec<&String> = Vec::new();
+    for name in available_fonts {
+        if !query.is_empty() && !name.to_ascii_lowercase().contains(&query) {
+            continue;
+        }
+        if is_bundled_font_name(name) {
+            bundled_fonts.push(name);
+        } else {
+            system_fonts.push(name);
+        }
+    }
 
     let row_h = 26.0_f32;
     let gap = 4.0_f32;
-    let content_h = if filtered.is_empty() {
-        28.0
-    } else {
-        (filtered.len() as f32) * row_h + ((filtered.len().saturating_sub(1)) as f32) * gap
-    };
+    let section_h = 18.0_f32;
+    let section_gap = 6.0_f32;
+    let mut total_h = 0.0_f32;
+    if !bundled_fonts.is_empty() {
+        total_h += section_h
+            + (bundled_fonts.len() as f32) * row_h
+            + (bundled_fonts.len().saturating_sub(1) as f32) * gap;
+    }
+    if !system_fonts.is_empty() {
+        if !bundled_fonts.is_empty() {
+            total_h += section_gap;
+        }
+        total_h += section_h
+            + (system_fonts.len() as f32) * row_h
+            + (system_fonts.len().saturating_sub(1) as f32) * gap;
+    }
+    let content_h = if total_h <= 0.0 { 28.0 } else { total_h };
     let max_scroll = (content_h - scroll_viewport.h).max(0.0);
     let clamped_scroll = if raw_scroll_y.is_finite() {
         raw_scroll_y.clamp(0.0, max_scroll)
@@ -3314,17 +3461,69 @@ fn build_font_browser_modal(
     };
 
     let row_w = (scroll_viewport.w - 10.0).max(0.0);
-    let mut scroll_font_rows = Vec::with_capacity(filtered.len());
-    for (idx, font_name) in filtered.iter().enumerate() {
-        let ry = scroll_viewport.y + (idx as f32) * (row_h + gap) - clamped_scroll;
-        let act = ModalAction::FontBrowserSelectPreview((*font_name).clone());
-        scroll_font_rows.push(ModalFontRowVisual {
-            rect: RectF::new(scroll_viewport.x, ry, row_w, row_h),
-            font_name: (*font_name).clone(),
-            selected: font_name.as_str() == preview_font,
-            hovered: is_modal_hovered(input.hovered_target, &act),
-            target: act,
+    let mut scroll_labels = Vec::new();
+    let mut scroll_font_rows = Vec::with_capacity(bundled_fonts.len() + system_fonts.len());
+    let mut cursor_y = 0.0_f32;
+
+    if !bundled_fonts.is_empty() {
+        scroll_labels.push(ModalLabelVisual {
+            x: scroll_viewport.x + 2.0,
+            y: scroll_viewport.y + cursor_y + 2.0 - clamped_scroll,
+            max_w: row_w,
+            text: t(lang, StrKey::ModalFontsSectionBuiltIn).to_string(),
+            bold: true,
+            muted: true,
+            danger: false,
+            scale: 0.78,
         });
+        cursor_y += section_h;
+        for (idx, font_name) in bundled_fonts.iter().enumerate() {
+            let ry = scroll_viewport.y + cursor_y - clamped_scroll;
+            let act = ModalAction::FontBrowserSelectPreview((*font_name).clone());
+            scroll_font_rows.push(ModalFontRowVisual {
+                rect: RectF::new(scroll_viewport.x, ry, row_w, row_h),
+                font_name: (*font_name).clone(),
+                selected: font_name.eq_ignore_ascii_case(preview_font),
+                hovered: is_modal_hovered(input.hovered_target, &act),
+                target: act,
+            });
+            cursor_y += row_h;
+            if idx + 1 < bundled_fonts.len() {
+                cursor_y += gap;
+            }
+        }
+    }
+
+    if !system_fonts.is_empty() {
+        if !bundled_fonts.is_empty() {
+            cursor_y += section_gap;
+        }
+        scroll_labels.push(ModalLabelVisual {
+            x: scroll_viewport.x + 2.0,
+            y: scroll_viewport.y + cursor_y + 2.0 - clamped_scroll,
+            max_w: row_w,
+            text: t(lang, StrKey::ModalFontsSectionSystem).to_string(),
+            bold: true,
+            muted: true,
+            danger: false,
+            scale: 0.78,
+        });
+        cursor_y += section_h;
+        for (idx, font_name) in system_fonts.iter().enumerate() {
+            let ry = scroll_viewport.y + cursor_y - clamped_scroll;
+            let act = ModalAction::FontBrowserSelectPreview((*font_name).clone());
+            scroll_font_rows.push(ModalFontRowVisual {
+                rect: RectF::new(scroll_viewport.x, ry, row_w, row_h),
+                font_name: (*font_name).clone(),
+                selected: font_name.eq_ignore_ascii_case(preview_font),
+                hovered: is_modal_hovered(input.hovered_target, &act),
+                target: act,
+            });
+            cursor_y += row_h;
+            if idx + 1 < system_fonts.len() {
+                cursor_y += gap;
+            }
+        }
     }
 
     let btn_h = 26.0_f32.min((footer_h - 6.0).max(0.0));
@@ -3377,7 +3576,7 @@ fn build_font_browser_modal(
         scroll_content_h: content_h,
         scroll_y: clamped_scroll,
         scroll_cards: Vec::new(),
-        scroll_labels: Vec::new(),
+        scroll_labels,
         scroll_buttons: Vec::new(),
         scroll_fields: Vec::new(),
         scroll_progress_bars: Vec::new(),

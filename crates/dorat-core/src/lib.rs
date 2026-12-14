@@ -13,7 +13,9 @@ pub mod security;
 pub mod theme;
 pub mod workspace;
 
+pub use config::{DEFAULT_MINIMUM_CONTRAST, MAX_MINIMUM_CONTRAST, MIN_MINIMUM_CONTRAST};
 pub use ipc_path::{config_dir, history_dir, local_ipc_endpoint, state_dir};
+pub use theme::{ensure_minimum_contrast, is_nerd_font_symbol, no_min_contrast_char};
 
 /// Compile-time application build version (e.g. `0.1.0+<git_short_sha>`), used to detect
 /// when a newly built `dorat` GUI attaches to an older already-running `dorat server`.

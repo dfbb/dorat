@@ -84,6 +84,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsFontSummary => "Font: {family} ({size}pt)",
         StrKey::SettingsBrowseFonts => "Browse Fonts...",
         StrKey::SettingsFontSizeReset => "Size: {size}pt (Reset)",
+        StrKey::SettingsMinimumContrastLabel => "Minimum Contrast: {value}",
 
         // Settings -> Terminal
         StrKey::SettingsShellBufferCardTitle => "Shell & Buffer",
@@ -181,8 +182,11 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::ModalThemesFilterDark => "Dark",
         StrKey::ModalThemesFilterLight => "Light",
         StrKey::ModalThemesTargetSingle => "Single",
+        StrKey::ModalThemesMore => "More (+{count})",
         StrKey::ModalFontsTitle => "Fonts",
         StrKey::ModalFontsSearchPlaceholder => "Search monospace fonts...",
+        StrKey::ModalFontsSectionBuiltIn => "Built-in",
+        StrKey::ModalFontsSectionSystem => "System",
         StrKey::ModalRenameWorkspaceTitle => "Rename Workspace",
         StrKey::ModalRenameWorkspacePrompt => "Leave blank for an unnamed workspace:",
         StrKey::ModalRenameWorkspacePlaceholder => "Workspace name",
@@ -332,7 +336,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::MenuSettings => "Settings\u{2026}",
         StrKey::MenuQuitDorat => "Quit dorat\u{2026}",
         StrKey::MenuQuitStopServer => "Quit & Stop Server",
-        StrKey::MenuShell => "Shell",
+        StrKey::MenuWorkspace => "Workspace",
         StrKey::MenuEdit => "Edit",
         StrKey::MenuView => "View",
         StrKey::MenuWindow => "Window",

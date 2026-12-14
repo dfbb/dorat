@@ -1,7 +1,8 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -130,13 +131,20 @@ pub fn wcag_luminance(rgb: Rgb) -> f64 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
+static SRGB_TO_LINEAR_F64_LUT: OnceLock<[f64; 256]> = OnceLock::new();
+
 fn component_luminance(c: u8) -> f64 {
-    let normalized = f64::from(c) / 255.0;
-    if normalized <= 0.03928 {
-        normalized / 12.92
-    } else {
-        ((normalized + 0.055) / 1.055).powf(2.4)
-    }
+    let lut = SRGB_TO_LINEAR_F64_LUT.get_or_init(|| {
+        std::array::from_fn(|idx| {
+            let normalized = idx as f64 / 255.0;
+            if normalized <= 0.03928 {
+                normalized / 12.92
+            } else {
+                ((normalized + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    });
+    lut[usize::from(c)]
 }
 
 /// Computes WCAG 2.0 contrast ratio in `[1.0, 21.0]`.
@@ -145,6 +153,63 @@ pub fn wcag_contrast(a: Rgb, b: Rgb) -> f64 {
     let lb = wcag_luminance(b);
     let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
     (hi + 0.05) / (lo + 0.05)
+}
+
+/// Ensures `fg` meets at least `min_contrast` WCAG 2.0 contrast ratio against `bg`.
+///
+/// Matches Ghostty's `minimum-contrast` behavior:
+/// - Values `<= 1.0` (or non-finite) return `fg` unchanged on a zero-cost fast path.
+/// - Colors that already satisfy `wcag_contrast(fg, bg) >= min_contrast` are preserved.
+/// - Otherwise selects pure white if it yields strictly higher contrast against `bg`
+///   than pure black, else pure black.
+pub fn ensure_minimum_contrast(fg: Rgb, bg: Rgb, min_contrast: f32) -> Rgb {
+    if !min_contrast.is_finite() || min_contrast <= 1.0 {
+        return fg;
+    }
+    if wcag_contrast(fg, bg) >= f64::from(min_contrast) {
+        return fg;
+    }
+    let white = Rgb::new(255, 255, 255);
+    let black = Rgb::new(0, 0, 0);
+    if wcag_contrast(white, bg) > wcag_contrast(black, bg) {
+        white
+    } else {
+        black
+    }
+}
+
+/// Returns `true` for terminal graphics characters that are exempt from
+/// `minimum_contrast` adjustment (matching Ghostty's `noMinContrast`):
+/// - Box Drawing (`U+2500..=U+257F`)
+/// - Block Elements (`U+2580..=U+259F`)
+/// - Powerline (`U+E0B0..=U+E0D7`)
+/// - Symbols for Legacy Computing (`U+1FB00..=U+1FBFF`)
+/// - Symbols for Legacy Computing Supplement (`U+1CC00..=U+1CEBF`)
+pub fn no_min_contrast_char(ch: char) -> bool {
+    matches!(
+        u32::from(ch),
+        0x2500..=0x257F
+            | 0x2580..=0x259F
+            | 0xE0B0..=0xE0D7
+            | 0x1FB00..=0x1FBFF
+            | 0x1CC00..=0x1CEBF
+    )
+}
+
+/// Returns `true` for Nerd Font PUA and IEC power symbol codepoints that should
+/// prefer a system-installed `Symbols Nerd Font Mono` / `Symbols Nerd Font`
+/// fallback face when missing from the primary font.
+///
+/// Explicitly excludes procedural Powerline `U+E0B0..=U+E0BF`.
+pub fn is_nerd_font_symbol(ch: char) -> bool {
+    matches!(
+        u32::from(ch),
+        0xE000..=0xE0AF
+            | 0xE0C0..=0xF8FF
+            | 0xF0000..=0xFFFFD
+            | 0x23FB..=0x23FE
+            | 0x2B58
+    )
 }
 
 /// Parses a Ghostty-format theme document (`key = value`, `#` full-line comments).
@@ -462,7 +527,7 @@ pub fn resolve_theme_spec(spec: &str, is_dark: bool, extra_dirs: &[PathBuf]) -> 
 }
 
 /// Lists all discoverable theme names across `extra_dirs`, user/Ghostty theme directories,
-/// and the 14 built-in themes (sorted and deduplicated).
+/// and all built-in Ghostty themes (sorted and deduplicated).
 pub fn list_available_themes(extra_dirs: &[PathBuf]) -> Vec<String> {
     let mut names = BTreeSet::new();
 
@@ -490,6 +555,60 @@ pub fn list_available_themes(extra_dirs: &[PathBuf]) -> Vec<String> {
     }
 
     names.into_iter().collect()
+}
+
+/// Resolves a batch of theme names in O(dirs + names) time by scanning filesystem search
+/// directories once instead of probing disk per theme. Returns `(resolved_theme, is_disk_theme)`.
+pub fn resolve_themes_batch(
+    names: &[String],
+    extra_dirs: &[PathBuf],
+) -> Vec<(GhosttyTheme, bool)> {
+    let mut disk_paths: HashMap<String, PathBuf> = HashMap::new();
+    for dir in theme_search_dirs(extra_dirs) {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(file_name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if file_name.is_empty() || file_name.starts_with('.') {
+                continue;
+            }
+            // Earlier search directories take precedence, matching `resolve_theme_spec`.
+            disk_paths.entry(file_name).or_insert(path);
+        }
+    }
+
+    names
+        .iter()
+        .map(|name| {
+            let selected = select_theme_from_spec(name, true);
+            if !selected.is_empty() {
+                let candidate_path = Path::new(selected);
+                if candidate_path.is_absolute() {
+                    if let Some(theme) = load_theme_file(candidate_path, None) {
+                        return (theme, true);
+                    }
+                } else {
+                    if is_safe_theme_name(selected)
+                        && let Some(path) = disk_paths.get(selected)
+                        && let Some(theme) = load_theme_file(path, Some(selected))
+                    {
+                        return (theme, true);
+                    }
+                    if let Some(theme) = builtin_theme(selected) {
+                        return (theme, false);
+                    }
+                }
+            }
+            (default_fallback_theme(true), false)
+        })
+        .collect()
 }
 
 fn select_theme_from_spec(spec: &str, is_dark: bool) -> &str {
@@ -528,7 +647,10 @@ fn select_theme_from_spec(spec: &str, is_dark: bool) -> &str {
 }
 
 fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    if s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    {
         Some(&s[prefix.len()..])
     } else {
         None

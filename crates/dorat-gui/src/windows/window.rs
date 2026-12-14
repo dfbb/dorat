@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use dorat_client::{
     ChromeLayout, ChromeViewState, ClientAction, ClientRuntime, EXIT_BANNER_HEIGHT, Endpoint,
-    HitTarget, PlatformChrome, RenderKey, SceneFrame, TERMINAL_BOTTOM_PADDING_PT,
+    HitTarget, PlatformChrome, RenderKey, SceneFrame, SnappedGrid, TERMINAL_BOTTOM_PADDING_PT,
     TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics, min_desktop_window_size,
 };
 use dorat_core::config::{Config, load_config_lenient};
@@ -865,8 +865,9 @@ struct WindowState {
     last_normal_rect: Option<(f64, f64, f64, f64)>,
 
     last_chrome: ChromeLayout,
+    last_snapped_grid: SnappedGrid,
     last_cursor_dip: (f32, f32, f32, f32),
-    last_mouse_dip: (f32, f32),
+    last_mouse_px: (f32, f32),
     in_size_move: bool,
     focused: bool,
     mouse_buttons_down: u8,
@@ -925,8 +926,9 @@ impl WindowState {
             quit_confirmed: false,
             last_normal_rect: None,
             last_chrome: default_chrome,
+            last_snapped_grid: SnappedGrid::default(),
             last_cursor_dip: (0.0, 36.0, 8.0, 16.0),
-            last_mouse_dip: (0.0, 0.0),
+            last_mouse_px: (0.0, 0.0),
             in_size_move: false,
             focused: true,
             mouse_buttons_down: 0,
@@ -1399,6 +1401,7 @@ impl WindowState {
 
         let had_banner = self.has_exit_banner();
         self.last_chrome = prepared.scene.chrome.clone();
+        self.last_snapped_grid = prepared.scene.terminal_snapped_grid;
         let banner_appeared = !had_banner && self.has_exit_banner();
         self.update_cursor_anchor_from_scene(&prepared.scene);
 
@@ -1889,8 +1892,8 @@ impl WindowState {
         self.dragging_tab_id = None;
         self.pressed_caption_btn = None;
         if was_captured {
-            let (lx, ly) = self.last_mouse_dip;
-            self.forward_terminal_mouse(MouseAction::Release, Some(MouseButton::Left), lx, ly);
+            let (px, py) = self.last_mouse_px;
+            self.forward_terminal_mouse(MouseAction::Release, Some(MouseButton::Left), px, py);
         }
     }
 
@@ -2271,9 +2274,14 @@ impl WindowState {
         }
     }
 
-    fn client_pos_dip(&self, lparam: LPARAM) -> (f32, f32) {
+    fn client_pos_px(lparam: LPARAM) -> (f32, f32) {
         let px = (lparam.0 & 0xFFFF) as i16 as f32;
         let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+        (px, py)
+    }
+
+    fn client_pos_dip(&self, lparam: LPARAM) -> (f32, f32) {
+        let (px, py) = Self::client_pos_px(lparam);
         (px / self.dpi_scale, py / self.dpi_scale)
     }
 
@@ -2283,8 +2291,9 @@ impl WindowState {
         pressed: bool,
         lparam: LPARAM,
     ) -> MouseDeferred {
-        let (lx, ly) = self.client_pos_dip(lparam);
-        self.last_mouse_dip = (lx, ly);
+        let (px, py) = Self::client_pos_px(lparam);
+        let (lx, ly) = (px / self.dpi_scale, py / self.dpi_scale);
+        self.last_mouse_px = (px, py);
         let bit = match button {
             MouseButton::Left => 1u8,
             MouseButton::Right => 2u8,
@@ -2386,15 +2395,16 @@ impl WindowState {
                 MouseAction::Release
             },
             Some(button),
-            lx,
-            ly,
+            px,
+            py,
         );
         deferred
     }
 
     fn handle_mouse_move(&mut self, lparam: LPARAM) -> bool {
-        let (lx, ly) = self.client_pos_dip(lparam);
-        self.last_mouse_dip = (lx, ly);
+        let (px, py) = Self::client_pos_px(lparam);
+        let (lx, ly) = (px / self.dpi_scale, py / self.dpi_scale);
+        self.last_mouse_px = (px, py);
 
         let hit = self.last_chrome.hit_test(lx, ly);
         let hovered = match &hit {
@@ -2408,7 +2418,7 @@ impl WindowState {
         if self.dragging_tab_id.is_none()
             && (self.terminal_mouse_captured || matches!(hit, HitTarget::Terminal))
         {
-            self.forward_terminal_mouse(MouseAction::Motion, None, lx, ly);
+            self.forward_terminal_mouse(MouseAction::Motion, None, px, py);
         } else if (self.hand_cursor_active || !self.last_chrome.hovered_url_spans.is_empty())
             && let Some(rt) = &self.runtime
         {
@@ -2419,13 +2429,16 @@ impl WindowState {
     }
 
     fn handle_mouse_wheel(&mut self, wparam: WPARAM, lparam: LPARAM) {
-        // WM_MOUSEWHEEL lparam carries screen coordinates -> convert to client logical coords.
+        // WM_MOUSEWHEEL lparam carries screen coordinates -> convert to client physical pixels
+        // (for snapped terminal hit-testing) and logical DIPs (for chrome/modal hit-testing).
         let sx = (lparam.0 & 0xFFFF) as i16 as i32;
         let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
         let mut pt = POINT { x: sx, y: sy };
         let _ = unsafe { ScreenToClient(self.hwnd, &mut pt) };
-        let lx = pt.x as f32 / self.dpi_scale;
-        let ly = pt.y as f32 / self.dpi_scale;
+        let px = pt.x as f32;
+        let py = pt.y as f32;
+        let lx = px / self.dpi_scale;
+        let ly = py / self.dpi_scale;
 
         let delta = ((wparam.0 >> 16) as i16) as i32;
 
@@ -2461,7 +2474,7 @@ impl WindowState {
         let steps = notches.unsigned_abs().min(10);
         let mut consumed_by_mouse = false;
         for _ in 0..steps {
-            if self.forward_terminal_mouse(MouseAction::Press, Some(button), lx, ly) {
+            if self.forward_terminal_mouse(MouseAction::Press, Some(button), px, py) {
                 consumed_by_mouse = true;
             }
         }
@@ -2477,15 +2490,29 @@ impl WindowState {
         &self,
         action: MouseAction,
         button: Option<MouseButton>,
-        lx: f32,
-        ly: f32,
+        client_x_px: f32,
+        client_y_px: f32,
     ) -> bool {
         let vp = self.last_chrome.terminal_viewport;
         if vp.w <= 0.0 || vp.h <= 0.0 {
             return false;
         }
-        let local_x_px = (lx - vp.x) * self.dpi_scale;
-        let local_y_px = (ly - vp.y) * self.dpi_scale;
+        let (origin_x_px, origin_y_px) = if self.last_snapped_grid.cell_w_px > 0.0
+            && self.last_snapped_grid.cell_h_px > 0.0
+            && (self.last_snapped_grid.scale - self.dpi_scale).abs() < 0.001
+        {
+            (
+                self.last_snapped_grid.origin_x_px,
+                self.last_snapped_grid.origin_y_px,
+            )
+        } else {
+            (
+                (vp.x * self.dpi_scale).round(),
+                (vp.y * self.dpi_scale).round(),
+            )
+        };
+        let local_x_px = client_x_px - origin_x_px;
+        let local_y_px = client_y_px - origin_y_px;
         let (view_px, cell_px) = self.terminal_metrics_px();
 
         let input = MouseInput {

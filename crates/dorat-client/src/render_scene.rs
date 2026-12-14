@@ -2,15 +2,19 @@
 //! platform-independent quad, glyph, icon, and hardware-scissored `OverlayLayer`
 //! primitives consumed by macOS Metal and Windows D3D11.
 
-use dorat_core::Rgb;
+use dorat_core::config::DEFAULT_MINIMUM_CONTRAST;
 use dorat_core::grid::{MIN_COLS, MIN_ROWS, ViewportTransform};
 use dorat_core::icons::{STATUS_FRAMES_PER_STATE, UiIconId, status_icon_frame_index};
-use dorat_core::theme::{ChromePalette, GhosttyTheme, SelectionColor};
+use dorat_core::theme::{
+    ChromePalette, GhosttyTheme, SelectionColor, ensure_minimum_contrast, is_nerd_font_symbol,
+    no_min_contrast_char,
+};
 use dorat_core::workspace::TabAgentStatus;
+use dorat_core::Rgb;
 use dorat_vt::{CursorStyle, RenderFrame, UnderlineStyle};
 use smallvec::SmallVec;
 
-use crate::box_drawing::box_drawing_rects;
+use crate::box_drawing::{box_drawing_rects, is_procedural_mask_glyph};
 use crate::chrome::{ChromeButton, ChromeLayout, RectF};
 use crate::modals::{
     ContextMenuLayout, ModalButtonVisual, ModalFontRowVisual, ModalIconTileVisual,
@@ -70,6 +74,16 @@ pub struct QuadInstance {
     pub radius: f32,
 }
 
+/// Semantic rendering category for a [`GlyphRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GlyphKind {
+    #[default]
+    Text,
+    ProceduralMask,
+    Ligature,
+    NerdSymbol,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct GlyphRequest {
     pub x: f32,
@@ -80,6 +94,120 @@ pub struct GlyphRequest {
     pub bold: bool,
     pub italic: bool,
     pub scale: f32,
+    pub kind: GlyphKind,
+    pub draw_constraint_cells: u8,
+}
+
+impl GlyphRequest {
+    /// Constructs a regular [`GlyphKind::Text`] glyph request constrained to `cell_span.max(1)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text(
+        x: f32,
+        y: f32,
+        grapheme: SmallVec<[char; 4]>,
+        cell_span: u8,
+        color: [f32; 4],
+        bold: bool,
+        italic: bool,
+        scale: f32,
+    ) -> Self {
+        Self {
+            x,
+            y,
+            grapheme,
+            cell_span,
+            color,
+            bold,
+            italic,
+            scale,
+            kind: GlyphKind::Text,
+            draw_constraint_cells: cell_span.max(1),
+        }
+    }
+}
+
+/// Shared integer physical-pixel terminal grid geometry derived from the logical
+/// viewport, `ViewportTransform`, and display backing scale.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SnappedGrid {
+    pub origin_x_px: f32,
+    pub origin_y_px: f32,
+    pub cell_w_px: f32,
+    pub cell_h_px: f32,
+    pub scale: f32,
+}
+
+impl SnappedGrid {
+    /// Converts the snapped physical-pixel grid origin back to logical points.
+    #[inline]
+    pub fn origin_pt(&self) -> (f32, f32) {
+        let s = if self.scale > 0.0 { self.scale } else { 1.0 };
+        (self.origin_x_px / s, self.origin_y_px / s)
+    }
+
+    /// Maps a client-relative physical-pixel coordinate `(x_px, y_px)` onto a grid cell
+    /// `(col, row)`, returning `None` when outside `cols × rows` or when grid metrics are invalid.
+    pub fn hit_test_cell_px(
+        &self,
+        x_px: f32,
+        y_px: f32,
+        cols: u16,
+        rows: u16,
+    ) -> Option<(u16, u16)> {
+        if cols == 0
+            || rows == 0
+            || self.cell_w_px <= 0.0
+            || self.cell_h_px <= 0.0
+            || !x_px.is_finite()
+            || !y_px.is_finite()
+            || x_px < self.origin_x_px
+            || y_px < self.origin_y_px
+        {
+            return None;
+        }
+        let col_f = ((x_px - self.origin_x_px) / self.cell_w_px).floor();
+        let row_f = ((y_px - self.origin_y_px) / self.cell_h_px).floor();
+        if col_f < 0.0 || row_f < 0.0 || col_f >= f32::from(cols) || row_f >= f32::from(rows) {
+            return None;
+        }
+        Some((col_f as u16, row_f as u16))
+    }
+}
+
+/// Snaps the terminal grid origin and cell dimensions to integer physical pixels.
+pub fn snap_terminal_grid(vp: RectF, tf: &ViewportTransform, backing_scale: f32) -> SnappedGrid {
+    let s = if backing_scale.is_finite() {
+        backing_scale.max(0.5)
+    } else {
+        1.0
+    };
+    let origin_x_px = ((vp.x + tf.offset_x) * s).round();
+    let origin_y_px = ((vp.y + tf.offset_y) * s).round();
+    let cell_w_px = (tf.cell_w * tf.scale * s).round().max(1.0);
+    let cell_h_px = (tf.cell_h * tf.scale * s).round().max(1.0);
+    SnappedGrid {
+        origin_x_px,
+        origin_y_px,
+        cell_w_px,
+        cell_h_px,
+        scale: s,
+    }
+}
+
+/// Additional rendering options consumed by [`build_scene_with_opts`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SceneRenderOpts {
+    pub backing_scale: f32,
+    pub minimum_contrast: f32,
+}
+
+impl Default for SceneRenderOpts {
+    fn default() -> Self {
+        Self {
+            backing_scale: 1.0,
+            minimum_contrast: DEFAULT_MINIMUM_CONTRAST,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -125,6 +253,7 @@ pub struct SceneFrame {
     /// Explicit logical-pt IME candidate anchor (topbar inline rename, modal field, or terminal cursor).
     pub ime_cursor_rect: Option<RectF>,
     pub terminal_viewport_transform: ViewportTransform,
+    pub terminal_snapped_grid: SnappedGrid,
     pub chrome: ChromeLayout,
 }
 
@@ -186,6 +315,37 @@ pub fn build_scene_with_status_anim(
     preedit: Option<&str>,
     status_anim_elapsed_ms: u64,
 ) -> SceneFrame {
+    build_scene_with_opts(
+        render_frame,
+        chrome,
+        theme,
+        palette,
+        cell_w,
+        cell_h,
+        opacity,
+        focused,
+        preedit,
+        status_anim_elapsed_ms,
+        SceneRenderOpts::default(),
+    )
+}
+
+/// Builds a complete GPU `SceneFrame` using explicit display `backing_scale` grid snapping,
+/// WCAG `minimum_contrast`, and tab agent status icon animation timestamp.
+#[allow(clippy::too_many_arguments)]
+pub fn build_scene_with_opts(
+    render_frame: Option<&RenderFrame>,
+    chrome: ChromeLayout,
+    theme: &GhosttyTheme,
+    palette: &ChromePalette,
+    cell_w: f32,
+    cell_h: f32,
+    opacity: f32,
+    focused: bool,
+    preedit: Option<&str>,
+    status_anim_elapsed_ms: u64,
+    opts: SceneRenderOpts,
+) -> SceneFrame {
     let opacity = if opacity.is_finite() {
         opacity.clamp(0.1, 1.0)
     } else {
@@ -197,6 +357,7 @@ pub fn build_scene_with_status_anim(
         .unwrap_or((MIN_COLS, MIN_ROWS));
     // Desktop clients strictly use 1:1 unscaled cells (scale = 1.0, offset = 0.0).
     let tf = ViewportTransform::unscaled(pty_cols, pty_rows, cell_w, cell_h);
+    let grid = snap_terminal_grid(vp, &tf, opts.backing_scale);
 
     let default_bg = render_frame
         .map(|f| vt_to_core_rgb(f.default_bg))
@@ -226,11 +387,13 @@ pub fn build_scene_with_status_anim(
             frame,
             vp,
             &tf,
+            grid,
             theme,
             default_fg,
             default_bg,
             focused && !suppress_terminal_preedit,
             effective_terminal_preedit,
+            opts.minimum_contrast,
             &mut bg_quads,
             &mut glyphs,
             &mut overlay_quads,
@@ -240,30 +403,33 @@ pub fn build_scene_with_status_anim(
     }
 
     // URL hover 1px accent underline overlays (suppressed while modal is open).
-    if chrome.modal.is_none() && !chrome.hovered_url_spans.is_empty() {
-        let scaled_cw = tf.cell_w * tf.scale;
-        let scaled_ch = tf.cell_h * tf.scale;
-        if scaled_cw > 0.0 && scaled_ch > 0.0 {
-            let origin_x = vp.x + tf.offset_x;
-            let origin_y = vp.y + tf.offset_y;
-            let ul_h = (scaled_ch / 14.0).round().max(1.0);
-            let ul_color = palette.accent.to_f32_rgba(0.95);
-            for span in &chrome.hovered_url_spans {
-                if span.col_end <= span.col_start {
-                    continue;
-                }
-                let x = origin_x + f32::from(span.col_start) * scaled_cw;
-                let y = origin_y + (f32::from(span.row) + 1.0) * scaled_ch - ul_h - 1.0;
-                let w = f32::from(span.col_end - span.col_start) * scaled_cw;
-                overlay_quads.push(QuadInstance {
-                    x,
-                    y: y.max(origin_y),
-                    w,
-                    h: ul_h,
-                    color: ul_color,
-                    radius: 0.0,
-                });
+    if chrome.modal.is_none()
+        && !chrome.hovered_url_spans.is_empty()
+        && tf.cell_w * tf.scale > 0.0
+        && tf.cell_h * tf.scale > 0.0
+    {
+        let s = grid.scale;
+        let ul_h_px = (grid.cell_h_px / 14.0).round().max(1.0);
+        let ul_color = palette.accent.to_f32_rgba(0.95);
+        for span in &chrome.hovered_url_spans {
+            if span.col_end <= span.col_start {
+                continue;
             }
+            let x0_px = grid.origin_x_px + f32::from(span.col_start) * grid.cell_w_px;
+            let y0_px = (grid.origin_y_px
+                + (f32::from(span.row) + 1.0) * grid.cell_h_px
+                - ul_h_px
+                - 1.0)
+                .max(grid.origin_y_px);
+            let w_px = f32::from(span.col_end - span.col_start) * grid.cell_w_px;
+            overlay_quads.push(QuadInstance {
+                x: x0_px / s,
+                y: y0_px / s,
+                w: w_px / s,
+                h: ul_h_px / s,
+                color: ul_color,
+                radius: 0.0,
+            });
         }
     }
 
@@ -319,8 +485,313 @@ pub fn build_scene_with_status_anim(
         overlay_layers,
         ime_cursor_rect,
         terminal_viewport_transform: tf,
+        terminal_snapped_grid: grid,
         chrome,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreCursorCellStyle {
+    eff_fg: Rgb,
+    eff_bg: Rgb,
+    has_explicit_bg: bool,
+    bold: bool,
+    italic: bool,
+    faint: bool,
+    inverse: bool,
+    selected: bool,
+    underline: UnderlineStyle,
+    underline_color: Option<Rgb>,
+    overline: bool,
+    strikethrough: bool,
+}
+
+#[inline]
+fn is_ligature_op(ch: char) -> bool {
+    matches!(
+        ch,
+        '!' | '#'
+            | '$'
+            | '%'
+            | '&'
+            | '*'
+            | '+'
+            | '-'
+            | '.'
+            | '/'
+            | ':'
+            | '<'
+            | '='
+            | '>'
+            | '?'
+            | '@'
+            | '\\'
+            | '^'
+            | '_'
+            | '|'
+            | '~'
+    )
+}
+
+#[inline]
+fn is_ligature_candidate(cell: &dorat_vt::RenderCell) -> bool {
+    cell.cell_span == 1
+        && !cell.flags.invisible
+        && cell.grapheme.len() == 1
+        && is_ligature_op(cell.grapheme[0])
+}
+
+#[inline]
+fn is_blank_for_symbol_borrow(cell: &dorat_vt::RenderCell) -> bool {
+    if cell.cell_span == 0 {
+        return false;
+    }
+    matches!(cell.grapheme.as_slice(), [] | ['\0' | ' ' | '\u{2002}'])
+}
+
+fn compute_pre_cursor_style(
+    cell: &dorat_vt::RenderCell,
+    theme: &GhosttyTheme,
+    default_bg: Rgb,
+    minimum_contrast: f32,
+) -> PreCursorCellStyle {
+    let raw_fg = vt_to_core_rgb(cell.fg);
+    let raw_bg_opt = cell.bg.map(vt_to_core_rgb);
+    let raw_bg = raw_bg_opt.unwrap_or(default_bg);
+
+    // Step 1: SGR 7 inverse swap
+    let (mut eff_fg, mut eff_bg, mut has_explicit_bg) = if cell.flags.inverse {
+        (raw_bg, raw_fg, true)
+    } else {
+        (raw_fg, raw_bg, raw_bg_opt.is_some())
+    };
+
+    // Step 2: Selection overlay supporting Default / CellForeground / CellBackground / Rgb
+    if cell.flags.selected {
+        let base_fg = eff_fg;
+        let base_bg = eff_bg;
+        let both_default = theme.selection_background == SelectionColor::Default
+            && theme.selection_foreground == SelectionColor::Default;
+        eff_bg = match theme.selection_background {
+            SelectionColor::Default | SelectionColor::CellForeground => base_fg,
+            SelectionColor::CellBackground => base_bg,
+            SelectionColor::Rgb(c) => c,
+        };
+        eff_fg = match theme.selection_foreground {
+            SelectionColor::Default if both_default => base_bg,
+            SelectionColor::Default | SelectionColor::CellForeground => base_fg,
+            SelectionColor::CellBackground => base_bg,
+            SelectionColor::Rgb(c) => c,
+        };
+        has_explicit_bg = true;
+    }
+
+    // Step 3: SGR 2 faint
+    if cell.flags.faint && !cell.flags.selected {
+        eff_fg = blend_50(eff_fg, eff_bg);
+    }
+
+    // Step 4: Minimum contrast (skip graphics codepoints even when followed by VS15/VS16)
+    let exempt_min_contrast = cell
+        .grapheme
+        .first()
+        .is_some_and(|&ch| no_min_contrast_char(ch));
+    if !exempt_min_contrast {
+        eff_fg = ensure_minimum_contrast(eff_fg, eff_bg, minimum_contrast);
+    }
+
+    PreCursorCellStyle {
+        eff_fg,
+        eff_bg,
+        has_explicit_bg,
+        bold: cell.flags.bold,
+        italic: cell.flags.italic,
+        faint: cell.flags.faint,
+        inverse: cell.flags.inverse,
+        selected: cell.flags.selected,
+        underline: cell.flags.underline,
+        underline_color: cell.underline_color.map(vt_to_core_rgb),
+        overline: cell.flags.overline,
+        strikethrough: cell.flags.strikethrough,
+    }
+}
+
+struct TerminalRowEmitCtx<'a> {
+    row: &'a dorat_vt::RenderRow,
+    row_styles: &'a [PreCursorCellStyle],
+    grid: SnappedGrid,
+    tf_scale: f32,
+    default_bg: Rgb,
+    cursor_rgb: Rgb,
+    cursor_text_rgb: Rgb,
+    cursor_row_active: bool,
+    solid_block_cursor: bool,
+    cursor_head_col: u16,
+    cursor_span: u8,
+    cursor_end_col: u16,
+    minimum_contrast: f32,
+}
+
+fn emit_single_terminal_cell(
+    ctx: &TerminalRowEmitCtx<'_>,
+    col_idx: usize,
+    bg_quads: &mut Vec<QuadInstance>,
+    glyphs: &mut Vec<GlyphRequest>,
+) {
+    let cell = &ctx.row.cells[col_idx];
+    let style = ctx.row_styles[col_idx];
+    let col = col_idx as u16;
+    let s = ctx.grid.scale;
+    let x0_px = ctx.grid.origin_x_px + f32::from(col) * ctx.grid.cell_w_px;
+    let y0_px = ctx.grid.origin_y_px + f32::from(ctx.row.y) * ctx.grid.cell_h_px;
+    let cx = x0_px / s;
+    let cy = y0_px / s;
+    let single_cw = ctx.grid.cell_w_px / s;
+    let single_ch = ctx.grid.cell_h_px / s;
+    let span_u8 = cell.cell_span;
+    let span_f = f32::from(span_u8.max(1));
+    let span_w_px = span_f * ctx.grid.cell_w_px;
+
+    let in_cursor =
+        ctx.cursor_row_active && (ctx.cursor_head_col..ctx.cursor_end_col).contains(&col);
+    let mut eff_fg = style.eff_fg;
+
+    if in_cursor && ctx.solid_block_cursor {
+        // Solid block cursor background goes underneath the glyph once on the wide head cell;
+        // normal cell backgrounds are skipped across [cursor_head_col, cursor_end_col) so
+        // wide tail spacers never paint over the right half of a wide block cursor.
+        if col == ctx.cursor_head_col {
+            let cur_w_px = f32::from(ctx.cursor_span) * ctx.grid.cell_w_px;
+            bg_quads.push(QuadInstance {
+                x: cx,
+                y: cy,
+                w: cur_w_px / s,
+                h: single_ch,
+                color: ctx.cursor_rgb.to_f32_rgba(1.0),
+                radius: 0.0,
+            });
+            let eff_bg = ctx.cursor_rgb;
+            eff_fg = ctx.cursor_text_rgb;
+            let exempt_min_contrast = cell
+                .grapheme
+                .first()
+                .is_some_and(|&ch| no_min_contrast_char(ch));
+            if !exempt_min_contrast {
+                eff_fg = ensure_minimum_contrast(eff_fg, eff_bg, ctx.minimum_contrast);
+            }
+        }
+    } else if style.has_explicit_bg && style.eff_bg != ctx.default_bg {
+        bg_quads.push(QuadInstance {
+            x: cx,
+            y: cy,
+            w: single_cw,
+            h: single_ch,
+            color: style.eff_bg.to_f32_rgba(1.0),
+            radius: 0.0,
+        });
+    }
+
+    // Skip spacer tail and invisible cells for decorations / glyphs.
+    if span_u8 == 0 || cell.flags.invisible {
+        return;
+    }
+
+    emit_cell_decorations(
+        cell,
+        x0_px,
+        y0_px,
+        span_w_px,
+        ctx.grid.cell_h_px,
+        s,
+        span_u8,
+        eff_fg,
+        bg_quads,
+    );
+
+    if cell.grapheme.is_empty() {
+        return;
+    }
+    if cell.grapheme.len() == 1 {
+        let ch = cell.grapheme[0];
+        if ch == ' ' || ch == '\0' {
+            return;
+        }
+        if is_procedural_mask_glyph(ch) {
+            glyphs.push(GlyphRequest {
+                x: cx,
+                y: cy,
+                grapheme: cell.grapheme.clone(),
+                cell_span: span_u8,
+                color: eff_fg.to_f32_rgba(1.0),
+                bold: cell.flags.bold,
+                italic: cell.flags.italic,
+                scale: ctx.tf_scale,
+                kind: GlyphKind::ProceduralMask,
+                draw_constraint_cells: span_u8.max(1),
+            });
+            return;
+        }
+        if let Some(rects) = box_drawing_rects(ch, span_w_px, ctx.grid.cell_h_px) {
+            for r in rects {
+                bg_quads.push(QuadInstance {
+                    x: (x0_px + r.x) / s,
+                    y: (y0_px + r.y) / s,
+                    w: r.w / s,
+                    h: r.h / s,
+                    color: eff_fg.to_f32_rgba(r.alpha),
+                    radius: 0.0,
+                });
+            }
+            return;
+        }
+        if is_nerd_font_symbol(ch) {
+            let draw_constraint_cells = if span_u8 >= 2 {
+                span_u8
+            } else {
+                let next_in_cursor = ctx.cursor_row_active
+                    && (ctx.cursor_head_col..ctx.cursor_end_col).contains(&col.saturating_add(1));
+                let prev_is_non_graphics_symbol = col_idx > 0
+                    && ctx.row.cells[col_idx - 1]
+                        .grapheme
+                        .first()
+                        .is_some_and(|&prev_ch| {
+                            is_nerd_font_symbol(prev_ch) && !no_min_contrast_char(prev_ch)
+                        });
+                let can_borrow = col_idx + 1 < ctx.row.cells.len()
+                    && is_blank_for_symbol_borrow(&ctx.row.cells[col_idx + 1])
+                    && !prev_is_non_graphics_symbol
+                    && ctx.row_styles[col_idx + 1].eff_bg == style.eff_bg
+                    && ctx.row_styles[col_idx + 1].selected == style.selected
+                    && !in_cursor
+                    && !next_in_cursor;
+                if can_borrow { 2 } else { 1 }
+            };
+            glyphs.push(GlyphRequest {
+                x: cx,
+                y: cy,
+                grapheme: cell.grapheme.clone(),
+                cell_span: span_u8,
+                color: eff_fg.to_f32_rgba(1.0),
+                bold: cell.flags.bold,
+                italic: cell.flags.italic,
+                scale: ctx.tf_scale,
+                kind: GlyphKind::NerdSymbol,
+                draw_constraint_cells,
+            });
+            return;
+        }
+    }
+
+    glyphs.push(GlyphRequest::text(
+        cx,
+        cy,
+        cell.grapheme.clone(),
+        span_u8,
+        eff_fg.to_f32_rgba(1.0),
+        cell.flags.bold,
+        cell.flags.italic,
+        ctx.tf_scale,
+    ));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -328,25 +799,23 @@ fn emit_terminal_grid(
     frame: &RenderFrame,
     vp: RectF,
     tf: &ViewportTransform,
+    grid: SnappedGrid,
     theme: &GhosttyTheme,
     default_fg: Rgb,
     default_bg: Rgb,
     focused: bool,
     preedit: Option<&str>,
+    minimum_contrast: f32,
     bg_quads: &mut Vec<QuadInstance>,
     glyphs: &mut Vec<GlyphRequest>,
     overlay_quads: &mut Vec<QuadInstance>,
     overlay_glyphs: &mut Vec<GlyphRequest>,
 ) -> Option<RectF> {
-    let scaled_cw = tf.cell_w * tf.scale;
-    let scaled_ch = tf.cell_h * tf.scale;
-    if scaled_cw <= 0.0 || scaled_ch <= 0.0 {
+    if tf.cell_w * tf.scale <= 0.0 || tf.cell_h * tf.scale <= 0.0 {
         return None;
     }
 
-    let origin_x = vp.x + tf.offset_x;
-    let origin_y = vp.y + tf.offset_y;
-
+    let s = grid.scale;
     let cursor = frame.cursor;
     let show_cursor = cursor.visible
         && cursor.viewport_visible
@@ -360,162 +829,157 @@ fn emit_terminal_grid(
     let cursor_text_rgb = theme.cursor_text.unwrap_or(default_bg);
     let solid_block_cursor = show_cursor && focused && cursor.style == CursorStyle::Block;
 
+    let cursor_head_col = if cursor.wide_tail && cursor.col > 0 {
+        cursor.col - 1
+    } else {
+        cursor.col
+    };
+    let cursor_span = if show_cursor {
+        frame
+            .rows_data
+            .get(usize::from(cursor.row))
+            .filter(|r| r.y == cursor.row)
+            .or_else(|| frame.rows_data.iter().find(|r| r.y == cursor.row))
+            .and_then(|r| r.cells.get(usize::from(cursor_head_col)))
+            .map_or(1, |c| c.cell_span.max(1))
+    } else {
+        1
+    };
+    let cursor_end_col = cursor_head_col.saturating_add(u16::from(cursor_span));
+
+    let mut row_styles: Vec<PreCursorCellStyle> = Vec::with_capacity(usize::from(frame.cols));
+    let single_cw = grid.cell_w_px / s;
+    let single_ch = grid.cell_h_px / s;
+
     for row in &frame.rows_data {
-        let cy = origin_y + f32::from(row.y) * scaled_ch;
-        for (col_idx, cell) in row.cells.iter().enumerate() {
-            let col = col_idx as u16;
-            let cx = origin_x + f32::from(col) * scaled_cw;
-            let span_u8 = cell.cell_span;
-            let span_f = f32::from(span_u8.max(1));
-            let cell_span_w = scaled_cw * span_f;
+        row_styles.clear();
+        row_styles.extend(
+            row.cells
+                .iter()
+                .map(|c| compute_pre_cursor_style(c, theme, default_bg, minimum_contrast)),
+        );
 
-            let raw_fg = vt_to_core_rgb(cell.fg);
-            let raw_bg_opt = cell.bg.map(vt_to_core_rgb);
-            let raw_bg = raw_bg_opt.unwrap_or(default_bg);
+        let cursor_row_active = show_cursor && cursor.row == row.y;
+        let ctx = TerminalRowEmitCtx {
+            row,
+            row_styles: &row_styles,
+            grid,
+            tf_scale: tf.scale,
+            default_bg,
+            cursor_rgb,
+            cursor_text_rgb,
+            cursor_row_active,
+            solid_block_cursor,
+            cursor_head_col,
+            cursor_span,
+            cursor_end_col,
+            minimum_contrast,
+        };
 
-            // Step 1: SGR 7 inverse swap
-            let (mut eff_fg, mut eff_bg, mut has_explicit_bg) = if cell.flags.inverse {
-                (raw_bg, raw_fg, true)
-            } else {
-                (raw_fg, raw_bg, raw_bg_opt.is_some())
-            };
+        let y0_px = grid.origin_y_px + f32::from(row.y) * grid.cell_h_px;
+        let cy = y0_px / s;
 
-            // Step 2: Selection overlay supporting Default / CellForeground / CellBackground / Rgb
-            if cell.flags.selected {
-                let base_fg = eff_fg;
-                let base_bg = eff_bg;
-                let both_default = theme.selection_background == SelectionColor::Default
-                    && theme.selection_foreground == SelectionColor::Default;
-                eff_bg = match theme.selection_background {
-                    SelectionColor::Default | SelectionColor::CellForeground => base_fg,
-                    SelectionColor::CellBackground => base_bg,
-                    SelectionColor::Rgb(c) => c,
-                };
-                eff_fg = match theme.selection_foreground {
-                    SelectionColor::Default if both_default => base_bg,
-                    SelectionColor::Default | SelectionColor::CellForeground => base_fg,
-                    SelectionColor::CellBackground => base_bg,
-                    SelectionColor::Rgb(c) => c,
-                };
-                has_explicit_bg = true;
-            }
-
-            // Step 3: SGR 2 faint
-            if cell.flags.faint && !cell.flags.selected {
-                eff_fg = blend_50(eff_fg, eff_bg);
-            }
-
-            // Cell background quad (only emit if non-default or selected/inverse)
-            if has_explicit_bg && eff_bg != default_bg {
-                bg_quads.push(QuadInstance {
-                    x: cx,
-                    y: cy,
-                    w: scaled_cw,
-                    h: scaled_ch,
-                    color: eff_bg.to_f32_rgba(1.0),
-                    radius: 0.0,
-                });
-            }
-
-            // Solid block cursor background goes underneath the glyph so text stays sharp.
-            let is_cursor_cell = show_cursor && cursor.row == row.y && cursor.col == col;
-            if is_cursor_cell && solid_block_cursor {
-                let cur_w = if cursor.wide_tail {
-                    scaled_cw
-                } else {
-                    cell_span_w
-                };
-                bg_quads.push(QuadInstance {
-                    x: cx,
-                    y: cy,
-                    w: cur_w,
-                    h: scaled_ch,
-                    color: cursor_rgb.to_f32_rgba(1.0),
-                    radius: 0.0,
-                });
-                eff_fg = cursor_text_rgb;
-            }
-
-            // Skip spacer tail and invisible cells for decorations / glyphs.
-            if span_u8 == 0 || cell.flags.invisible {
+        let mut col_idx = 0usize;
+        while col_idx < row.cells.len() {
+            if !is_ligature_candidate(&row.cells[col_idx]) {
+                emit_single_terminal_cell(&ctx, col_idx, bg_quads, glyphs);
+                col_idx += 1;
                 continue;
             }
 
-            emit_cell_decorations(
-                cell,
-                cx,
-                cy,
-                cell_span_w,
-                scaled_ch,
-                span_u8,
-                eff_fg,
-                bg_quads,
-            );
-
-            if cell.grapheme.is_empty() {
-                continue;
+            let start = col_idx;
+            let base_style = row_styles[start];
+            let mut end = start + 1;
+            while end < row.cells.len()
+                && is_ligature_candidate(&row.cells[end])
+                && row_styles[end] == base_style
+            {
+                end += 1;
             }
-            if cell.grapheme.len() == 1 {
-                let ch = cell.grapheme[0];
-                if ch == ' ' || ch == '\0' {
-                    continue;
-                }
-                if let Some(rects) = box_drawing_rects(ch, cell_span_w, scaled_ch) {
-                    for r in rects {
+            let run_len = end - start;
+            let cursor_overlaps = cursor_row_active
+                && usize::from(cursor_head_col) < end
+                && usize::from(cursor_end_col) > start;
+
+            if (2..=4).contains(&run_len) && !cursor_overlaps {
+                let mut grapheme: SmallVec<[char; 4]> = SmallVec::new();
+                for idx in start..end {
+                    let cell = &row.cells[idx];
+                    let style = row_styles[idx];
+                    let x0_px = grid.origin_x_px + (idx as f32) * grid.cell_w_px;
+                    let cx = x0_px / s;
+                    if style.has_explicit_bg && style.eff_bg != default_bg {
                         bg_quads.push(QuadInstance {
-                            x: cx + r.x,
-                            y: cy + r.y,
-                            w: r.w,
-                            h: r.h,
-                            color: eff_fg.to_f32_rgba(r.alpha),
+                            x: cx,
+                            y: cy,
+                            w: single_cw,
+                            h: single_ch,
+                            color: style.eff_bg.to_f32_rgba(1.0),
                             radius: 0.0,
                         });
                     }
-                    continue;
+                    emit_cell_decorations(
+                        cell,
+                        x0_px,
+                        y0_px,
+                        grid.cell_w_px,
+                        grid.cell_h_px,
+                        s,
+                        1,
+                        style.eff_fg,
+                        bg_quads,
+                    );
+                    grapheme.push(cell.grapheme[0]);
+                }
+                let start_x0_px = grid.origin_x_px + (start as f32) * grid.cell_w_px;
+                glyphs.push(GlyphRequest {
+                    x: start_x0_px / s,
+                    y: cy,
+                    grapheme,
+                    cell_span: run_len as u8,
+                    color: base_style.eff_fg.to_f32_rgba(1.0),
+                    bold: base_style.bold,
+                    italic: base_style.italic,
+                    scale: tf.scale,
+                    kind: GlyphKind::Ligature,
+                    draw_constraint_cells: run_len as u8,
+                });
+            } else {
+                for idx in start..end {
+                    emit_single_terminal_cell(&ctx, idx, bg_quads, glyphs);
                 }
             }
-
-            glyphs.push(GlyphRequest {
-                x: cx,
-                y: cy,
-                grapheme: cell.grapheme.clone(),
-                cell_span: span_u8,
-                color: eff_fg.to_f32_rgba(1.0),
-                bold: cell.flags.bold,
-                italic: cell.flags.italic,
-                scale: tf.scale,
-            });
+            col_idx = end;
         }
     }
 
     let mut term_ime_rect = if show_cursor {
         Some(RectF::new(
-            origin_x + f32::from(cursor.col) * scaled_cw,
-            origin_y + f32::from(cursor.row) * scaled_ch,
-            scaled_cw,
-            scaled_ch,
+            (grid.origin_x_px + f32::from(cursor_head_col) * grid.cell_w_px) / s,
+            (grid.origin_y_px + f32::from(cursor.row) * grid.cell_h_px) / s,
+            single_cw,
+            single_ch,
         ))
     } else {
-        Some(RectF::new(origin_x, origin_y, scaled_cw, scaled_ch))
+        Some(RectF::new(
+            grid.origin_x_px / s,
+            grid.origin_y_px / s,
+            single_cw,
+            single_ch,
+        ))
     };
 
     // Non-block or unfocused cursor overlays (Bar / Underline / Hollow Block).
     if show_cursor && !solid_block_cursor {
-        let cx = origin_x + f32::from(cursor.col) * scaled_cw;
-        let cy = origin_y + f32::from(cursor.row) * scaled_ch;
-        let cursor_span = frame
-            .rows_data
-            .get(usize::from(cursor.row))
-            .and_then(|r| r.cells.get(usize::from(cursor.col)))
-            .map(|c| c.cell_span.max(1))
-            .unwrap_or(1);
-        let cur_w = if cursor.wide_tail {
-            scaled_cw
-        } else {
-            scaled_cw * f32::from(cursor_span)
-        };
+        let cx_px = grid.origin_x_px + f32::from(cursor_head_col) * grid.cell_w_px;
+        let cy_px = grid.origin_y_px + f32::from(cursor.row) * grid.cell_h_px;
+        let cur_w_px = grid.cell_w_px * f32::from(cursor_span);
+        let cx = cx_px / s;
+        let cy = cy_px / s;
+        let cur_w = cur_w_px / s;
         let color = cursor_rgb.to_f32_rgba(1.0);
-        let stroke = tf.scale.round().max(1.0);
+        let stroke_px = (tf.scale * s).round().max(1.0);
+        let stroke = stroke_px / s;
 
         let effective_style = if !focused {
             CursorStyle::BlockHollow
@@ -535,7 +999,7 @@ fn emit_terminal_grid(
                 });
                 overlay_quads.push(QuadInstance {
                     x: cx,
-                    y: cy + (scaled_ch - stroke).max(0.0),
+                    y: (cy_px + (grid.cell_h_px - stroke_px).max(0.0)) / s,
                     w: cur_w,
                     h: stroke,
                     color,
@@ -545,37 +1009,37 @@ fn emit_terminal_grid(
                     x: cx,
                     y: cy,
                     w: stroke,
-                    h: scaled_ch,
+                    h: single_ch,
                     color,
                     radius: 0.0,
                 });
                 overlay_quads.push(QuadInstance {
-                    x: cx + (cur_w - stroke).max(0.0),
+                    x: (cx_px + (cur_w_px - stroke_px).max(0.0)) / s,
                     y: cy,
                     w: stroke,
-                    h: scaled_ch,
+                    h: single_ch,
                     color,
                     radius: 0.0,
                 });
             }
             CursorStyle::Bar => {
-                let bar_w = (2.0 * tf.scale).max(1.5);
+                let bar_w_px = (2.0 * tf.scale * s).round().max(1.0);
                 overlay_quads.push(QuadInstance {
                     x: cx,
                     y: cy,
-                    w: bar_w,
-                    h: scaled_ch,
+                    w: bar_w_px / s,
+                    h: single_ch,
                     color,
                     radius: 0.0,
                 });
             }
             CursorStyle::Underline => {
-                let ul_h = (2.0 * tf.scale).max(1.5);
+                let ul_h_px = (2.0 * tf.scale * s).round().max(1.0);
                 overlay_quads.push(QuadInstance {
                     x: cx,
-                    y: cy + (scaled_ch - ul_h).max(0.0),
+                    y: (cy_px + (grid.cell_h_px - ul_h_px).max(0.0)) / s,
                     w: cur_w,
-                    h: ul_h,
+                    h: ul_h_px / s,
                     color,
                     radius: 0.0,
                 });
@@ -587,53 +1051,57 @@ fn emit_terminal_grid(
     if let Some(text) = preedit
         && !text.is_empty()
     {
-        let base_col = if show_cursor { cursor.col } else { 0 };
+        let base_col = if show_cursor { cursor_head_col } else { 0 };
         let base_row = if show_cursor { cursor.row } else { 0 };
         let mut total_span = 0usize;
         for ch in text.chars() {
             total_span += if is_wide_ui_char(ch) { 2 } else { 1 };
         }
-        let box_w = (total_span.max(1) as f32) * scaled_cw;
-        let max_x = (vp.right() - box_w).max(origin_x);
-        let px = (origin_x + f32::from(base_col) * scaled_cw).min(max_x);
-        let py = origin_y + f32::from(base_row) * scaled_ch;
+        let box_w_px = (total_span.max(1) as f32) * grid.cell_w_px;
+        let vp_right_px = (vp.right() * s).round();
+        let max_x_px = (vp_right_px - box_w_px).max(grid.origin_x_px);
+        let px_px = (grid.origin_x_px + f32::from(base_col) * grid.cell_w_px).min(max_x_px);
+        let py_px = grid.origin_y_px + f32::from(base_row) * grid.cell_h_px;
+        let px = px_px / s;
+        let py = py_px / s;
+        let box_w = box_w_px / s;
 
         overlay_quads.push(QuadInstance {
             x: px,
             y: py,
             w: box_w,
-            h: scaled_ch,
+            h: single_ch,
             color: default_bg.to_f32_rgba(0.96),
             radius: 2.0,
         });
-        let ul_h = (1.5 * tf.scale).max(1.0);
+        let ul_h_px = (1.5 * tf.scale * s).round().max(1.0);
         overlay_quads.push(QuadInstance {
             x: px,
-            y: py + (scaled_ch - ul_h).max(0.0),
+            y: (py_px + (grid.cell_h_px - ul_h_px).max(0.0)) / s,
             w: box_w,
-            h: ul_h,
+            h: ul_h_px / s,
             color: default_fg.to_f32_rgba(0.9),
             radius: 0.0,
         });
 
-        let mut gx = px;
+        let mut gx_px = px_px;
         for ch in text.chars() {
             let span = if is_wide_ui_char(ch) { 2u8 } else { 1u8 };
             let mut g = SmallVec::new();
             g.push(ch);
-            overlay_glyphs.push(GlyphRequest {
-                x: gx,
-                y: py,
-                grapheme: g,
-                cell_span: span,
-                color: default_fg.to_f32_rgba(1.0),
-                bold: false,
-                italic: false,
-                scale: tf.scale,
-            });
-            gx += f32::from(span) * scaled_cw;
+            overlay_glyphs.push(GlyphRequest::text(
+                gx_px / s,
+                py,
+                g,
+                span,
+                default_fg.to_f32_rgba(1.0),
+                false,
+                false,
+                tf.scale,
+            ));
+            gx_px += f32::from(span) * grid.cell_w_px;
         }
-        term_ime_rect = Some(RectF::new(px, py, box_w, scaled_ch));
+        term_ime_rect = Some(RectF::new(px, py, box_w, single_ch));
     }
 
     term_ime_rect
@@ -642,21 +1110,26 @@ fn emit_terminal_grid(
 #[allow(clippy::too_many_arguments)]
 fn emit_cell_decorations(
     cell: &dorat_vt::RenderCell,
-    cx: f32,
-    cy: f32,
-    cell_span_w: f32,
-    scaled_ch: f32,
+    x0_px: f32,
+    y0_px: f32,
+    span_w_px: f32,
+    cell_h_px: f32,
+    scale: f32,
     span_u8: u8,
     eff_fg: Rgb,
     bg_quads: &mut Vec<QuadInstance>,
 ) {
-    let thickness = (scaled_ch / 14.0).round().max(1.0);
+    let thickness_px = (cell_h_px / 14.0).round().max(1.0);
+    let cx = x0_px / scale;
+    let cy = y0_px / scale;
+    let span_w = span_w_px / scale;
+    let thickness = thickness_px / scale;
 
     if cell.flags.overline {
         bg_quads.push(QuadInstance {
             x: cx,
             y: cy,
-            w: cell_span_w,
+            w: span_w,
             h: thickness,
             color: eff_fg.to_f32_rgba(1.0),
             radius: 0.0,
@@ -664,11 +1137,11 @@ fn emit_cell_decorations(
     }
 
     if cell.flags.strikethrough {
-        let strike_y = cy + (scaled_ch * 0.48).round();
+        let strike_y_px = (y0_px + (cell_h_px * 0.48).round()).min(y0_px + cell_h_px - thickness_px);
         bg_quads.push(QuadInstance {
             x: cx,
-            y: strike_y.min(cy + scaled_ch - thickness),
-            w: cell_span_w,
+            y: strike_y_px / scale,
+            w: span_w,
             h: thickness,
             color: eff_fg.to_f32_rgba(1.0),
             radius: 0.0,
@@ -678,64 +1151,64 @@ fn emit_cell_decorations(
     if cell.flags.underline != UnderlineStyle::None {
         let ul_rgb = cell.underline_color.map(vt_to_core_rgb).unwrap_or(eff_fg);
         let ul_color = ul_rgb.to_f32_rgba(1.0);
-        let base_y = cy + (scaled_ch - thickness - 1.0).max(0.0);
+        let base_y_px = y0_px + (cell_h_px - thickness_px - 1.0).max(0.0);
 
         match cell.flags.underline {
             UnderlineStyle::None => {}
             UnderlineStyle::Single => {
                 bg_quads.push(QuadInstance {
                     x: cx,
-                    y: base_y,
-                    w: cell_span_w,
+                    y: base_y_px / scale,
+                    w: span_w,
                     h: thickness,
                     color: ul_color,
                     radius: 0.0,
                 });
             }
             UnderlineStyle::Double => {
-                let y1 = (base_y - thickness).max(cy);
-                let y2 = (y1 + thickness * 2.0).min(cy + scaled_ch - thickness);
+                let y1_px = (base_y_px - thickness_px).max(y0_px);
+                let y2_px = (y1_px + thickness_px * 2.0).min(y0_px + cell_h_px - thickness_px);
                 bg_quads.push(QuadInstance {
                     x: cx,
-                    y: y1,
-                    w: cell_span_w,
+                    y: y1_px / scale,
+                    w: span_w,
                     h: thickness,
                     color: ul_color,
                     radius: 0.0,
                 });
                 bg_quads.push(QuadInstance {
                     x: cx,
-                    y: y2,
-                    w: cell_span_w,
+                    y: y2_px / scale,
+                    w: span_w,
                     h: thickness,
                     color: ul_color,
                     radius: 0.0,
                 });
             }
             UnderlineStyle::Dotted => {
-                let pitch = (thickness * 2.0).max(2.0);
-                let mut ox = 0.0;
-                while ox + thickness <= cell_span_w {
+                let pitch_px = (thickness_px * 2.0).max(2.0);
+                let mut ox_px = 0.0;
+                while ox_px + thickness_px <= span_w_px {
                     bg_quads.push(QuadInstance {
-                        x: cx + ox,
-                        y: base_y,
+                        x: (x0_px + ox_px) / scale,
+                        y: base_y_px / scale,
                         w: thickness,
                         h: thickness,
                         color: ul_color,
                         radius: 0.0,
                     });
-                    ox += pitch;
+                    ox_px += pitch_px;
                 }
             }
             UnderlineStyle::Dashed => {
                 let sp = usize::from(span_u8.max(1));
-                let seg_w = cell_span_w / sp as f32;
-                let dash_w = (seg_w * 0.6).max(1.0);
+                let seg_w_px = span_w_px / sp as f32;
+                let dash_w_px = (seg_w_px * 0.6).max(1.0);
                 for k in 0..sp {
                     bg_quads.push(QuadInstance {
-                        x: cx + k as f32 * seg_w,
-                        y: base_y,
-                        w: dash_w,
+                        x: (x0_px + k as f32 * seg_w_px) / scale,
+                        y: base_y_px / scale,
+                        w: dash_w_px / scale,
                         h: thickness,
                         color: ul_color,
                         radius: 0.0,
@@ -744,19 +1217,19 @@ fn emit_cell_decorations(
             }
             UnderlineStyle::Curly => {
                 let cycles = f32::from(span_u8.max(1));
-                let steps = (cell_span_w.round() as usize).clamp(4, 32);
-                let step_w = cell_span_w / steps as f32;
-                let amp = (thickness * 1.1).min(scaled_ch * 0.12);
-                let center_y = (base_y - amp * 0.5).max(cy);
+                let steps = (span_w_px.round() as usize).clamp(4, 32);
+                let step_w_px = span_w_px / steps as f32;
+                let amp_px = (thickness_px * 1.1).min(cell_h_px * 0.12);
+                let center_y_px = (base_y_px - amp_px * 0.5).max(y0_px);
                 for i in 0..steps {
                     let phase =
                         (i as f32 + 0.5) / (steps as f32) * cycles * std::f32::consts::TAU;
-                    let wy = (center_y + phase.sin() * amp)
-                        .clamp(cy, (cy + scaled_ch - thickness).max(cy));
+                    let wy_px = (center_y_px + phase.sin() * amp_px)
+                        .clamp(y0_px, (y0_px + cell_h_px - thickness_px).max(y0_px));
                     bg_quads.push(QuadInstance {
-                        x: cx + i as f32 * step_w,
-                        y: wy,
-                        w: step_w.max(1.0),
+                        x: (x0_px + i as f32 * step_w_px) / scale,
+                        y: wy_px / scale,
+                        w: step_w_px.max(1.0) / scale,
                         h: thickness,
                         color: ul_color,
                         radius: 0.0,
@@ -1255,9 +1728,15 @@ fn emit_modal(
             emit_modal_progress_bar(bar, palette, &mut scroll_layer.quads);
         }
         for lbl in &modal.scroll_labels {
+            if lbl.y > vp.bottom() + 2.0 || (lbl.y + 24.0) < vp.y - 2.0 {
+                continue;
+            }
             emit_modal_label(lbl, palette, ui_scale, &mut scroll_layer.glyphs);
         }
         for btn in &modal.scroll_buttons {
+            if btn.rect.y > vp.bottom() + 2.0 || btn.rect.bottom() < vp.y - 2.0 {
+                continue;
+            }
             emit_modal_button(
                 btn,
                 palette,
@@ -1282,6 +1761,9 @@ fn emit_modal(
             }
         }
         for sw in &modal.scroll_swatches {
+            if sw.rect.y > vp.bottom() + 2.0 || sw.rect.bottom() < vp.y - 2.0 {
+                continue;
+            }
             emit_swatch_card(
                 sw,
                 palette,
@@ -1291,6 +1773,9 @@ fn emit_modal(
             );
         }
         for fr in &modal.scroll_font_rows {
+            if fr.rect.y > vp.bottom() + 2.0 || fr.rect.bottom() < vp.y - 2.0 {
+                continue;
+            }
             emit_font_row(
                 fr,
                 palette,
@@ -1300,6 +1785,9 @@ fn emit_modal(
             );
         }
         for tile in &modal.scroll_icon_tiles {
+            if tile.rect.y > vp.bottom() + 2.0 || tile.rect.bottom() < vp.y - 2.0 {
+                continue;
+            }
             emit_modal_icon_tile(
                 tile,
                 palette,
@@ -2260,16 +2748,16 @@ fn emit_scrolled_ui_text(
         if cx >= x - 0.5 && ch != ' ' {
             let mut g = SmallVec::new();
             g.push(ch);
-            out.push(GlyphRequest {
-                x: cx,
+            out.push(GlyphRequest::text(
+                cx,
                 y,
-                grapheme: g,
-                cell_span: span,
+                g,
+                span,
                 color,
                 bold,
-                italic: false,
-                scale: glyph_scale,
-            });
+                false,
+                glyph_scale,
+            ));
         }
         cx += w;
     }
