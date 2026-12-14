@@ -21,6 +21,7 @@ import {
     createTabStripController,
     sanitizeTabDisplayTitle,
     formatTabTitle,
+    performCreateTab,
 } from "../js/app.js";
 
 function createFakeTimerHarness(startMs = 1000) {
@@ -806,4 +807,105 @@ test("sanitizeTabDisplayTitle and formatTabTitle match Rust spinner/emoji stripp
         formatTabTitle({ title: "⠐ 🐋 Greeting", custom_title: "🐋 Custom", agent_status: "working" }),
         "🐋 Custom",
     );
+});
+
+test("formatTabTitle priority: custom_title > sanitized title > initial_title > cwd leaf > default", () => {
+    assert.equal(
+        formatTabTitle({
+            custom_title: "Pinned",
+            title: "Live",
+            initial_title: "repo-1",
+            cwd: "/tmp/other",
+        }),
+        "Pinned",
+    );
+    assert.equal(
+        formatTabTitle({
+            title: "⠐ Live",
+            agent_status: "working",
+            initial_title: "repo-1",
+            cwd: "/tmp/other",
+        }),
+        "Live",
+    );
+    assert.equal(
+        formatTabTitle({
+            title: "",
+            initial_title: "repo-1",
+            cwd: "/tmp/other",
+        }),
+        "repo-1",
+    );
+    assert.equal(
+        formatTabTitle({
+            title: "   ",
+            initial_title: "   ",
+            cwd: "/tmp/other",
+        }),
+        "other",
+    );
+    assert.equal(
+        formatTabTitle({
+            title: "",
+            initial_title: null,
+            cwd: null,
+        }, 0),
+        "Tab 1",
+    );
+});
+
+test("performCreateTab sends source_tab_id and cwd only when active tab belongs to target workspace", () => {
+    const state = createInitialViewState();
+    reconcileStateSnapshot(state, {
+        workspaces: [
+            { id: "ws1", name: "Work", tab_ids: ["tab1"], last_active_tab_id: "tab1" },
+            { id: "ws2", name: "Empty", tab_ids: [], last_active_tab_id: null },
+        ],
+        tabs: [
+            { id: "tab1", workspace_id: "ws1", title: "Shell", cwd: "/tmp/ws1-proj" },
+        ],
+        active_workspace_id: "ws1",
+    });
+
+    const sent = [];
+    const target = { cols: 100, rows: 30, cell_w_px: 9, cell_h_px: 18 };
+
+    assert.equal(performCreateTab(state, "ws1", target, (msg) => sent.push(msg)), true);
+    assert.deepEqual(sent[0], {
+        type: "create_tab",
+        workspace_id: "ws1",
+        source_tab_id: "tab1",
+        cwd: "/tmp/ws1-proj",
+        cols: 100,
+        rows: 30,
+        cell_w_px: 9,
+        cell_h_px: 18,
+    });
+
+    // When target workspace has no active tab (empty ws2 while viewedTabId still belongs to ws1 or is null):
+    assert.equal(performCreateTab(state, "ws2", target, (msg) => sent.push(msg)), true);
+    assert.deepEqual(sent[1], {
+        type: "create_tab",
+        workspace_id: "ws2",
+        source_tab_id: null,
+        cwd: null,
+        cols: 100,
+        rows: 30,
+        cell_w_px: 9,
+        cell_h_px: 18,
+    });
+
+    state.viewedWorkspaceId = "ws2";
+    state.viewedTabId = null;
+    assert.equal(performCreateTab(state, "ws2", target, (msg) => sent.push(msg)), true);
+    assert.deepEqual(sent[2], {
+        type: "create_tab",
+        workspace_id: "ws2",
+        source_tab_id: null,
+        cwd: null,
+        cols: 100,
+        rows: 30,
+        cell_w_px: 9,
+        cell_h_px: 18,
+    });
 });

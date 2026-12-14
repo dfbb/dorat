@@ -216,6 +216,9 @@ export function formatTabTitle(tab, index = 0) {
         const cleaned = sanitizeTabDisplayTitle(tab.title, hasStatus);
         return cleaned || tab.title.trim();
     }
+    if (tab?.initial_title && tab.initial_title.trim()) {
+        return tab.initial_title.trim();
+    }
     if (typeof tab?.cwd === "string" && tab.cwd.trim()) {
         const trimmed = tab.cwd.trim();
         const stripped = trimmed.replace(/[\\/]+$/, "");
@@ -426,6 +429,33 @@ export function performCloseActiveTab(targetState, sendControl) {
         return false;
     }
     sendControl?.({ type: "close_tab", tab_id: tabId });
+    return true;
+}
+
+/**
+ * Execute `CreateTab` for `workspaceId`, passing `source_tab_id` and `cwd` only when
+ * `targetState.viewedTabId` belongs to `workspaceId`.
+ */
+export function performCreateTab(targetState, workspaceId, target, sendControl) {
+    if (!workspaceId) {
+        return false;
+    }
+    const activeTab = targetState?.viewedTabId
+        ? targetState?.tabsById?.get(targetState.viewedTabId)
+        : null;
+    const sourceTabId =
+        activeTab && activeTab.workspace_id === workspaceId ? activeTab.id : null;
+    const cwd = sourceTabId ? (activeTab.cwd ?? null) : null;
+    sendControl?.({
+        type: "create_tab",
+        workspace_id: workspaceId,
+        source_tab_id: sourceTabId,
+        cwd,
+        cols: target?.cols ?? 80,
+        rows: target?.rows ?? 25,
+        cell_w_px: target?.cell_w_px ?? 8,
+        cell_h_px: target?.cell_h_px ?? 16,
+    });
     return true;
 }
 
@@ -2195,15 +2225,7 @@ function initApp() {
             cell_w_px: 8,
             cell_h_px: 16,
         };
-        wsClient.sendControl({
-            type: "create_tab",
-            workspace_id: workspaceId,
-            cwd: null,
-            cols: target.cols,
-            rows: target.rows,
-            cell_w_px: target.cell_w_px,
-            cell_h_px: target.cell_h_px,
-        });
+        performCreateTab(state, workspaceId, target, (msg) => wsClient.sendControl(msg));
     }
 
     function createWorkspace(name, iconId) {

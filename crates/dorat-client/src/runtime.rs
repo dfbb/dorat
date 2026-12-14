@@ -3270,14 +3270,19 @@ fn enqueue_create_tab(
     let ch = cell_px.1.round().max(1.0) as u32;
 
     if let Some(ws_id) = view.viewed_workspace_id.clone() {
-        let cwd = view
+        let source_tab_id = view
             .viewed_tab_id
+            .as_deref()
+            .and_then(|tid| view.tabs.get(tid))
+            .filter(|t| t.workspace_id == ws_id)
+            .map(|t| t.id.clone());
+        let cwd = source_tab_id
             .as_deref()
             .and_then(|tid| view.tabs.get(tid))
             .and_then(|t| t.cwd.clone());
         if let Ok(f) = WireFrame::client_control(&ClientControl::CreateTab {
             workspace_id: ws_id,
-            source_tab_id: None,
+            source_tab_id,
             cwd,
             cols: Some(target.cols),
             rows: Some(target.rows),

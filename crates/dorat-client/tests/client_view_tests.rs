@@ -5729,3 +5729,175 @@ fn test_nerd_symbol_borrowing_safety() {
         (GlyphKind::NerdSymbol, 2)
     );
 }
+
+#[test]
+fn test_new_tab_action_sends_source_tab_id_only_when_active_tab_in_workspace() {
+    use dorat_core::local_ipc_endpoint;
+    use dorat_core::protocol::{read_ipc_frame, write_ipc_frame};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "dorat-client-create-tab-src-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let sock_path = local_ipc_endpoint(&tmp_dir);
+    std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
+    let config_path = tmp_dir.join("config.toml");
+    std::fs::write(&config_path, "language = \"en\"\nfont_size = 13\n").unwrap();
+
+    let server_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = server_rt.block_on(async {
+        tokio::net::UnixListener::bind(&sock_path).expect("bind test uds")
+    });
+
+    let received_controls = Arc::new(std::sync::Mutex::new(Vec::<ClientControl>::new()));
+    let recv_ctrl_clone = Arc::clone(&received_controls);
+
+    let server_thread = std::thread::spawn(move || {
+        server_rt.block_on(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _hello = read_ipc_frame(&mut stream).await.unwrap().unwrap();
+            let welcome = WireFrame::server_control(&ServerControl::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                vt_build_id: vt_build_id().to_string(),
+                server_version: "0.1.0".to_string(),
+                server_pid: 999,
+                server_instance_id: "inst-uds-create-tab".to_string(),
+                resize_pull_scrollback: true,
+                scrollback_max_bytes: 8 * 1024 * 1024,
+                continuation_max_bytes: 65536,
+                is_local: true,
+                conpty_fallback: false,
+                client_id: 1,
+                search_url_template: None,
+                auto_attached_tab_id: None,
+            })
+            .unwrap();
+            write_ipc_frame(&mut stream, &welcome).await.unwrap();
+
+            let mut tab1 = make_tab("tab1", "ws1", "Shell");
+            tab1.cwd = Some("/tmp/ws1-proj".to_string());
+            let snap = WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![
+                    make_workspace("ws1", Some("Work"), &["tab1"]),
+                    make_workspace("ws2", Some("Empty"), &[]),
+                ],
+                tabs: vec![tab1],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws1".to_string()),
+            })
+            .unwrap();
+            write_ipc_frame(&mut stream, &snap).await.unwrap();
+
+            while let Ok(Some(frame)) = read_ipc_frame(&mut stream).await {
+                if let Ok(Some(ctrl)) = frame.parse_client_control() {
+                    let stop = matches!(ctrl, ClientControl::ShutdownServer);
+                    recv_ctrl_clone.lock().unwrap().push(ctrl);
+                    if stop {
+                        break;
+                    }
+                }
+            }
+        });
+    });
+
+    let runtime = ClientRuntime::spawn(
+        Endpoint::Local {
+            state_dir: tmp_dir.clone(),
+        },
+        ClientKind::LocalDesktop,
+        config_path,
+        english_config(),
+        Arc::new(|| {}),
+    )
+    .expect("spawn runtime");
+
+    // Wait until initial StateSnapshot sets active workspace to ws1 and attaches tab1.
+    let mut ready = false;
+    for _ in 0..100 {
+        let _ = runtime.prepare_scene(
+            PlatformChrome::MacOs,
+            1024.0,
+            720.0,
+            2.0,
+            8.0,
+            16.0,
+            None,
+            0,
+            None,
+            false,
+        );
+        if runtime.active_workspace_id().as_deref() == Some("ws1") {
+            let ctrls = received_controls.lock().unwrap();
+            if ctrls.iter().any(|c| matches!(c, ClientControl::AttachTab { tab_id, .. } if tab_id == "tab1")) {
+                ready = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ready, "runtime did not attach tab1 in ws1");
+
+    // 1. Triggering New Tab when ws1 has active tab1 emits source_tab_id: Some("tab1").
+    runtime.create_tab();
+    let mut saw_ws1_create = false;
+    for _ in 0..100 {
+        let ctrls = received_controls.lock().unwrap();
+        if let Some(ClientControl::CreateTab {
+            workspace_id,
+            source_tab_id,
+            cwd,
+            ..
+        }) = ctrls.iter().find(|c| {
+            matches!(c, ClientControl::CreateTab { workspace_id, .. } if workspace_id == "ws1")
+        }) {
+            assert_eq!(workspace_id, "ws1");
+            assert_eq!(source_tab_id.as_deref(), Some("tab1"));
+            assert_eq!(cwd.as_deref(), Some("/tmp/ws1-proj"));
+            saw_ws1_create = true;
+            break;
+        }
+        drop(ctrls);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw_ws1_create, "expected CreateTab for ws1");
+
+    // 2. Switch to empty workspace ws2 (viewed_tab_id = None), then trigger New Tab -> source_tab_id: None, cwd: None.
+    runtime.handle_hit_target(
+        HitTarget::PopoverItem(PopoverAction::SelectWorkspace("ws2".to_string())),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+    assert_eq!(runtime.active_workspace_id().as_deref(), Some("ws2"));
+
+    runtime.create_tab();
+    let mut saw_ws2_create = false;
+    for _ in 0..100 {
+        let ctrls = received_controls.lock().unwrap();
+        if let Some(ClientControl::CreateTab {
+            workspace_id,
+            source_tab_id,
+            cwd,
+            ..
+        }) = ctrls.iter().find(|c| {
+            matches!(c, ClientControl::CreateTab { workspace_id, .. } if workspace_id == "ws2")
+        }) {
+            assert_eq!(workspace_id, "ws2");
+            assert_eq!(*source_tab_id, None);
+            assert_eq!(*cwd, None);
+            saw_ws2_create = true;
+            break;
+        }
+        drop(ctrls);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw_ws2_create, "expected CreateTab for ws2");
+
+    runtime.request_shutdown_server();
+    drop(runtime);
+    let _ = server_thread.join();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
