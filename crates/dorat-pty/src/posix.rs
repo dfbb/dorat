@@ -356,6 +356,10 @@ impl PosixPty {
         self.child_pid as u32
     }
 
+    pub(crate) fn shell_exe(&self) -> Option<&str> {
+        None
+    }
+
     pub(crate) fn foreground_cwd(&self) -> Option<PathBuf> {
         #[cfg(target_os = "macos")]
         {
@@ -364,7 +368,14 @@ impl PosixPty {
             }
             macos_foreground_cwd(self.child_pid)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            if self.child_pid <= 0 || self.shared.child_exited.load(Ordering::Acquire) {
+                return None;
+            }
+            linux_foreground_cwd(self.master_fd, self.child_pid)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             None
         }
@@ -442,6 +453,20 @@ fn macos_foreground_cwd(child_pid: libc::pid_t) -> Option<PathBuf> {
     }
     if fg_pid != child_pid {
         return macos_pid_cwd(child_pid);
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn linux_foreground_cwd(master_fd: RawFd, child_pid: libc::pid_t) -> Option<PathBuf> {
+    let tc_pgid = unsafe { libc::tcgetpgrp(master_fd) };
+    let fg_pid = if tc_pgid > 0 { tc_pgid } else { child_pid };
+
+    if let Ok(path) = std::fs::read_link(format!("/proc/{fg_pid}/cwd")) {
+        return Some(path);
+    }
+    if fg_pid != child_pid {
+        return std::fs::read_link(format!("/proc/{child_pid}/cwd")).ok();
     }
     None
 }

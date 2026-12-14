@@ -566,6 +566,7 @@ fn test_pty_echo_resize_and_clean_exit_zero() {
     assert_eq!(collector.exit_count(), 1);
     assert!(!collector.data_after_exit());
     assert_eq!(pty.foreground_cwd(), None);
+    assert_eq!(pty.shell_exe(), Some("cmd.exe"));
     assert!(
         collector
             .output_text()
@@ -1394,7 +1395,7 @@ fn test_macos_foreground_cwd_after_cd_tmp() {
     assert_eq!(pty.foreground_cwd(), None);
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn test_non_macos_foreground_cwd_returns_none() {
     let collector = Collector::default();
@@ -1409,6 +1410,73 @@ fn test_non_macos_foreground_cwd_returns_none() {
         .wait_for_exit(Duration::from_secs(5))
         .expect("timed out waiting for shell exit");
     assert!(status.is_clean_zero());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn test_foreground_cwd_tracks_live_cd() {
+    use std::path::PathBuf;
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let base = std::env::temp_dir().join(format!("dorat-pty-fg-cwd-{}", std::process::id()));
+    let dir_a = base.join("dir_a");
+    let dir_b = base.join("dir_b");
+    std::fs::create_dir_all(&dir_a).expect("create dir_a failed");
+    std::fs::create_dir_all(&dir_b).expect("create dir_b failed");
+    let _guard = TempDirGuard(base.clone());
+
+    let expected_b = std::fs::canonicalize(&dir_b).expect("canonicalize dir_b failed");
+
+    let collector = Collector::default();
+    let opts = PtySpawnOpts {
+        shell: Some("/bin/sh".to_string()),
+        cwd: Some(dir_a),
+        ..PtySpawnOpts::default()
+    };
+    let pty = spawn_pty(opts, collector.callback()).expect("spawn_pty failed");
+    assert_eq!(pty.shell_exe(), None);
+
+    let cmd = format!("cd '{}' && echo READY_CD\n", dir_b.display());
+    pty.write_all(cmd.as_bytes()).expect("write cd failed");
+    assert!(
+        collector.wait_for_output("READY_CD", Duration::from_secs(5)),
+        "shell did not output READY_CD, got: {:?}",
+        collector.output_text()
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut matched = None;
+    while Instant::now() < deadline {
+        if let Some(cwd) = pty.foreground_cwd() {
+            let canon = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+            if canon == expected_b {
+                matched = Some(canon);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    assert_eq!(
+        matched.as_ref(),
+        Some(&expected_b),
+        "expected foreground_cwd() to track live cd to {:?}, last query: {:?}",
+        expected_b,
+        pty.foreground_cwd()
+    );
+
+    pty.write_all(b"exit 0\n").expect("write exit failed");
+    let status = collector
+        .wait_for_exit(Duration::from_secs(5))
+        .expect("timed out waiting for shell exit");
+    assert!(status.is_clean_zero());
+    assert_eq!(pty.foreground_cwd(), None);
 }
 
 #[test]

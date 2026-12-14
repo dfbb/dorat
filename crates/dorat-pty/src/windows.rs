@@ -518,6 +518,7 @@ pub(crate) struct WindowsPty {
     process_handle: SendHandle,
     thread_handle: SendHandle,
     child_pid: u32,
+    shell_exe: String,
     shared: Arc<WinShared>,
     write_lock: Mutex<()>,
     kill_lock: Mutex<()>,
@@ -812,6 +813,7 @@ impl WindowsPty {
             process_handle: SendHandle(process_handle.into_raw()),
             thread_handle: SendHandle(thread_handle.into_raw()),
             child_pid,
+            shell_exe: resolved_exe,
             shared,
             write_lock: Mutex::new(()),
             kill_lock: Mutex::new(()),
@@ -942,6 +944,10 @@ impl WindowsPty {
 
     pub(crate) fn child_pid(&self) -> u32 {
         self.child_pid
+    }
+
+    pub(crate) fn shell_exe(&self) -> Option<&str> {
+        Some(self.shell_exe.as_str())
     }
 
     pub(crate) fn foreground_cwd(&self) -> Option<PathBuf> {

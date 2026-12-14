@@ -145,10 +145,16 @@ impl PtyHandle {
         self.inner.child_pid()
     }
 
+    /// Returns the resolved Windows shell executable path used to spawn the PTY
+    /// (for example `pwsh.exe` or `cmd.exe`), or `None` on Unix.
+    pub fn shell_exe(&self) -> Option<&str> {
+        self.inner.shell_exe()
+    }
+
     /// Returns the current working directory of the foreground process attached
-    /// to the PTY on platforms that support OS-level inspection (currently macOS
-    /// via `proc_pidinfo`). Returns `None` on unsupported platforms or once the
-    /// child has exited.
+    /// to the PTY on platforms that support OS-level inspection (macOS via
+    /// `proc_pidinfo` and Linux via `/proc/<pid>/cwd`). Returns `None` on
+    /// unsupported platforms or once the child has exited.
     pub fn foreground_cwd(&self) -> Option<PathBuf> {
         self.inner.foreground_cwd()
     }
