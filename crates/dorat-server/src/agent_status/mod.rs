@@ -270,22 +270,6 @@ impl TabAgentStatusTracker {
         self.agent
     }
 
-    /// Returns `true` when the tab is currently running Codex (either via process/title
-    /// identity or an active OSC 7501 `app=codex` report) so Codex's session-summary OSC 0
-    /// title updates do not overwrite the user's clean directory/shell tab title.
-    pub fn suppresses_osc_tab_title(&self) -> bool {
-        if self.program_exited_to_shell {
-            return false;
-        }
-        if self.agent == Some(AgentApp::Codex) {
-            return true;
-        }
-        self.osc_store
-            .primary_app()
-            .and_then(AgentApp::from_process_name)
-            == Some(AgentApp::Codex)
-    }
-
     /// Returns the `osc_title` passed to manifest rules after title-ownership filtering.
     /// Returns `""` while an agent identified via process has not yet emitted a changed
     /// title (and the title lacks an unmistakable agent signature), preventing stale shell

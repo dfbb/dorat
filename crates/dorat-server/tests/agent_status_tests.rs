@@ -455,7 +455,6 @@ fn test_osc7501_precedence_root_only_clear_and_trailing_idle_latch() {
     let mut tracker = TabAgentStatusTracker::new();
     with_ctx(t0, false, codex_fg.clone(), idle_screen, |ctx| {
         assert_eq!(tracker.note_pty_output(ctx), TabAgentStatus::Idle);
-        assert!(tracker.suppresses_osc_tab_title());
         // OSC 7501 Working overrides screen Idle.
         assert_eq!(
             tracker.on_program_status(osc_report("", ProgramStatusState::Working), ctx),
@@ -516,7 +515,6 @@ fn test_osc7501_precedence_root_only_clear_and_trailing_idle_latch() {
             scoped.on_program_status(parent, ctx),
             TabAgentStatus::Working
         );
-        assert!(scoped.suppresses_osc_tab_title());
         let child = osc_report("turn-1/approval", ProgramStatusState::Blocked);
         assert_eq!(scoped.on_program_status(child, ctx), TabAgentStatus::Blocked);
         assert_eq!(scoped.osc_store().primary_app(), Some("codex"));

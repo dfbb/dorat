@@ -364,14 +364,13 @@ impl ServerManager {
                             backup = ?backup,
                             "corrupt state.json backed up; initializing default workspace"
                         );
-                        let (fresh_store, ws_id, _tab_id) =
-                            WorkspaceStore::new_with_initial_unnamed();
+                        let (fresh_store, ws_id) = new_initial_workspace_store();
                         (fresh_store, Some(ws_id), true, true)
                     }
                 }
             } else {
                 // First launch with no state.json on disk: create 1 default workspace + 1 tab.
-                let (fresh_store, ws_id, _tab_id) = WorkspaceStore::new_with_initial_unnamed();
+                let (fresh_store, ws_id) = new_initial_workspace_store();
                 (fresh_store, Some(ws_id), true, true)
             };
 
@@ -1938,6 +1937,9 @@ impl ServerManager {
                     cell_w_px: cell_w_px.unwrap_or(DEFAULT_CELL_W_PX).max(1),
                     cell_h_px: cell_h_px.unwrap_or(DEFAULT_CELL_H_PX).max(1),
                 };
+                let effective_cwd = cwd
+                    .filter(|c| Path::new(c).is_dir())
+                    .or_else(resolve_default_home_cwd);
                 let (ws_id, tab_id) = {
                     let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
                     let icon = if icon.trim().is_empty() {
@@ -1947,15 +1949,13 @@ impl ServerManager {
                     } else {
                         normalize_workspace_icon_id(&icon).to_string()
                     };
-                    let (ws_id, tab_id) = store.create_workspace(name, color, icon);
-                    if let Some(ref c) = cwd {
-                        let _ = store.set_tab_cwd(&tab_id, Some(c.clone()));
-                    }
+                    let (ws_id, tab_id) =
+                        store.create_workspace_with_cwd(name, color, icon, effective_cwd.clone());
                     let _ = store.set_tab_size(&tab_id, size.cols, size.rows);
                     (ws_id, tab_id)
                 };
                 if let Err(e) =
-                    self.create_and_spawn_tab_session(&tab_id, size, cwd.map(PathBuf::from))
+                    self.create_and_spawn_tab_session(&tab_id, size, effective_cwd.map(PathBuf::from))
                 {
                     let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = store.close_tab(&tab_id);
@@ -2044,7 +2044,7 @@ impl ServerManager {
             }
             ClientControl::CreateTab {
                 workspace_id,
-                source_tab_id: _,
+                source_tab_id,
                 cwd,
                 cols,
                 rows,
@@ -2057,9 +2057,38 @@ impl ServerManager {
                     cell_w_px: cell_w_px.unwrap_or(DEFAULT_CELL_W_PX).max(1),
                     cell_h_px: cell_h_px.unwrap_or(DEFAULT_CELL_H_PX).max(1),
                 };
+                let candidate_source_id = source_tab_id.or_else(|| {
+                    self.clients
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&client_id)
+                        .and_then(|c| c.viewed_tab_id.clone())
+                });
+                let effective_source_tab_id = candidate_source_id.filter(|sid| {
+                    self.store
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .tab(sid)
+                        .is_some_and(|t| t.workspace_id == workspace_id)
+                });
+                if let Some(ref src_id) = effective_source_tab_id {
+                    self.sample_tab_foreground_cwd(src_id, false);
+                }
+                let source_cwd = effective_source_tab_id.as_ref().and_then(|src_id| {
+                    self.store
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .tab(src_id)
+                        .and_then(|t| t.cwd.clone())
+                });
+                let effective_cwd = source_cwd
+                    .filter(|c| Path::new(c).is_dir())
+                    .or_else(|| cwd.filter(|c| Path::new(c).is_dir()))
+                    .or_else(resolve_default_home_cwd);
+
                 let tab_id = {
                     let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-                    match store.create_tab(&workspace_id, cwd.clone()) {
+                    match store.create_tab(&workspace_id, effective_cwd.clone()) {
                         Ok(tid) => {
                             let _ = store.set_tab_size(&tid, size.cols, size.rows);
                             Ok(tid)
@@ -2069,13 +2098,24 @@ impl ServerManager {
                 };
                 match tab_id {
                     Ok(tab_id) => {
+                        let cfg = self.config();
+                        if let Some(ref src_id) = effective_source_tab_id
+                            && cfg.history.enabled
+                            && cfg.history.shell_max_entries > 0
+                        {
+                            copy_tab_shell_history(&self.opts.history_dir, src_id, &tab_id);
+                        }
                         if let Err(e) = self.create_and_spawn_tab_session(
                             &tab_id,
                             size,
-                            cwd.map(PathBuf::from),
+                            effective_cwd.map(PathBuf::from),
                         ) {
-                            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = store.close_tab(&tab_id);
+                            {
+                                let mut store =
+                                    self.store.lock().unwrap_or_else(|e| e.into_inner());
+                                let _ = store.close_tab(&tab_id);
+                            }
+                            self.history_writer.remove_tab_dir(&tab_id).await;
                             self.send_error_to(client_id, "spawn_failed", e.to_string());
                             return Ok(());
                         }
@@ -3137,8 +3177,8 @@ impl ServerManager {
                     status_events.push(StatusInputEvent::ProgressReport(state, progress));
                 }
                 TerminalEvent::TitleChanged(title) => {
-                    // Feed raw OSC title to `TabAgentStatusTracker` FIRST so agent identity
-                    // is known before deciding whether to apply the title to `TabMeta`.
+                    // Feed raw OSC title to `TabAgentStatusTracker` for agent detection while
+                    // forwarding the latest title to `TabMeta` below.
                     status_events.push(StatusInputEvent::TitleChanged(title.clone()));
                     pending_osc_title = Some(title);
                 }
@@ -3218,7 +3258,6 @@ impl ServerManager {
             }
         }
 
-        let mut suppress_osc_title = false;
         if (!status_events.is_empty() || had_pty_output)
             && let Some(tab) = self.tab_session(tab_id)
         {
@@ -3242,16 +3281,19 @@ impl ServerManager {
                 if had_pty_output {
                     tracker.note_pty_output(ctx);
                 }
-                suppress_osc_title = tracker.suppresses_osc_tab_title();
             });
             self.commit_tab_agent_status(tab_id, status, hint);
         }
 
-        if let Some(title) = pending_osc_title
-            && !suppress_osc_title
-        {
+        if let Some(title) = pending_osc_title {
+            let shell_exe = self.tab_session(tab_id).and_then(|tab| tab.shell_exe());
+            let next_title = if is_windows_default_shell_osc_title(&title, shell_exe.as_deref()) {
+                String::new()
+            } else {
+                title
+            };
             let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-            if store.set_tab_title(tab_id, title).is_ok() {
+            if store.set_tab_title(tab_id, next_title).is_ok() {
                 state_dirty = true;
                 persist_needed = true;
             }
@@ -3662,6 +3704,134 @@ impl ServerManager {
             active_workspace_id,
         });
     }
+}
+
+fn resolve_default_home_cwd() -> Option<String> {
+    dorat_core::user_home_dir().map(|p| p.to_string_lossy().into_owned())
+}
+
+fn new_initial_workspace_store() -> (WorkspaceStore, WorkspaceId) {
+    let mut fresh_store = WorkspaceStore::new_empty();
+    let default_cwd = resolve_default_home_cwd();
+    let (ws_id, _tab_id) = fresh_store.create_workspace_with_cwd(
+        None,
+        DEFAULT_WORKSPACE_COLOR.to_string(),
+        DEFAULT_WORKSPACE_ICON_ID.to_string(),
+        default_cwd,
+    );
+    (fresh_store, ws_id)
+}
+
+fn copy_tab_shell_history(history_dir: &Path, source_tab_id: &str, dest_tab_id: &str) {
+    if source_tab_id == dest_tab_id
+        || !is_safe_tab_id(source_tab_id)
+        || !is_safe_tab_id(dest_tab_id)
+    {
+        return;
+    }
+    let src = history_dir.join(source_tab_id).join("shell_history");
+    let Ok(meta) = std::fs::symlink_metadata(&src) else {
+        return;
+    };
+    if !meta.is_file() {
+        return;
+    }
+    let dest_dir = history_dir.join(dest_tab_id);
+    if let Err(e) = std::fs::create_dir_all(&dest_dir) {
+        tracing::warn!(
+            source_tab_id = %source_tab_id,
+            dest_tab_id = %dest_tab_id,
+            dir = %dest_dir.display(),
+            error = %e,
+            "failed to create destination tab history directory for shell_history inheritance"
+        );
+        return;
+    }
+    let dst = dest_dir.join("shell_history");
+    if let Err(e) = std::fs::copy(&src, &dst) {
+        tracing::warn!(
+            source_tab_id = %source_tab_id,
+            dest_tab_id = %dest_tab_id,
+            src = %src.display(),
+            dst = %dst.display(),
+            error = %e,
+            "failed to copy inherited shell_history"
+        );
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!(
+                dest_tab_id = %dest_tab_id,
+                dst = %dst.display(),
+                error = %e,
+                "failed to set 0o600 permissions on inherited shell_history"
+            );
+        }
+    }
+}
+
+/// Returns `true` when a Windows ConPTY OSC 0/2 title is a default console-host / shell
+/// executable reset title for `shell_exe` (for example `C:\WINDOWS\System32\...\powershell.exe`,
+/// `Administrator: Windows PowerShell`, or `Command Prompt`), so it can be treated as a clear
+/// that restores the tab's directory title instead of overwriting it.
+pub fn is_windows_default_shell_osc_title(raw_title: &str, shell_exe: Option<&str>) -> bool {
+    let Some(exe) = shell_exe.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let mut stripped = raw_title.trim();
+    if stripped
+        .get(..14)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("administrator:"))
+    {
+        stripped = stripped[14..].trim_start();
+    }
+    if stripped.is_empty() {
+        return false;
+    }
+
+    let exe_norm = exe.replace('/', "\\");
+    let title_norm = stripped.replace('/', "\\");
+    if title_norm.eq_ignore_ascii_case(&exe_norm) {
+        return true;
+    }
+
+    let exe_filename = exe_norm
+        .rsplit('\\')
+        .next()
+        .unwrap_or(&exe_norm)
+        .to_ascii_lowercase();
+    if exe_filename.is_empty() {
+        return false;
+    }
+
+    let title_bytes = title_norm.as_bytes();
+    let is_windows_drive_path = title_bytes.len() >= 3
+        && title_bytes[0].is_ascii_alphabetic()
+        && title_bytes[1] == b':'
+        && title_bytes[2] == b'\\';
+    if is_windows_drive_path {
+        let title_filename = title_norm.rsplit('\\').next().unwrap_or("");
+        if title_filename.eq_ignore_ascii_case(&exe_filename) {
+            return true;
+        }
+    }
+
+    let title_lower = title_norm.to_ascii_lowercase();
+    if matches!(
+        exe_filename.as_str(),
+        "powershell.exe" | "pwsh.exe" | "powershell" | "pwsh"
+    ) && title_lower == "windows powershell"
+    {
+        return true;
+    }
+    if matches!(exe_filename.as_str(), "cmd.exe" | "cmd") && title_lower == "command prompt" {
+        return true;
+    }
+
+    false
 }
 
 fn ensure_and_validate_remote_password(

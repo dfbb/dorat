@@ -1568,6 +1568,17 @@ impl TabSession {
         pty.foreground_cwd()
     }
 
+    /// Returns the resolved Windows shell executable path used to spawn the live PTY off-lock,
+    /// or `None` on Unix or when no PTY is attached.
+    pub fn shell_exe(&self) -> Option<String> {
+        let pty = self
+            .current_pty
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        pty.shell_exe().map(ToOwned::to_owned)
+    }
+
     /// Best-effort snapshot of the foreground process attached to the live PTY off-lock.
     pub fn foreground_process(
         &self,

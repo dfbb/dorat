@@ -4115,8 +4115,19 @@ async fn test_osc_empty_title_after_coding_agent_exit_never_leaves_blank_tab_tit
 
     let (_, tabs, _) = mgr.workspaces_snapshot();
     let tab_id = tabs[0].id.clone();
+    if let Some(home_dir) = dorat_core::user_home_dir() {
+        let home_str = home_dir.to_string_lossy().into_owned();
+        let home_leaf = dorat_core::workspace::default_tab_title_for_cwd(Some(&home_str));
+        assert_eq!(tabs[0].cwd.as_deref(), Some(home_str.as_str()));
+        assert_eq!(tabs[0].initial_title.as_deref(), Some(home_leaf.as_str()));
+        assert_eq!(tabs[0].title, home_leaf);
+    }
+    let expected_tab1_fallback = tabs[0]
+        .initial_title
+        .clone()
+        .unwrap_or_else(|| "agent-proj".to_string());
 
-    // Case 1: Tab has CWD via OSC 7 -> coding agent sets OSC 0 title -> exits clearing with OSC 0;\x07.
+    // Case 1: Tab emits OSC 7 and coding-agent OSC 0 title -> exits clearing with OSC 0;\x07.
     mgr.inject_tab_output(
         &tab_id,
         b"\x1b]7;file://localhost/tmp/agent-proj\x07\x1b]0;codex: editing\x07".to_vec(),
@@ -4127,11 +4138,11 @@ async fn test_osc_empty_title_after_coding_agent_exit_never_leaves_blank_tab_tit
     mgr.inject_tab_output(&tab_id, b"\x1b]0;\x07".to_vec());
     let (_, tabs_after_osc_clear, _) = mgr.workspaces_snapshot();
     assert_eq!(
-        tabs_after_osc_clear[0].title, "agent-proj",
-        "empty OSC 0 on agent exit must restore CWD leaf instead of blank title"
+        tabs_after_osc_clear[0].title, expected_tab1_fallback,
+        "empty OSC 0 on agent exit must restore initial_title/CWD fallback instead of blank title"
     );
 
-    // Case 2: New tab with NO CWD -> agent pushes empty title (CSI 22;0t), sets OSC 2, then pops (CSI 23;0t).
+    // Case 2: New tab with cwd: None falls back to home directory and gets deduplicated initial_title.
     let (cid, _out) = mgr.register_client(true, None);
     mgr.process_client_control(
         cid,
@@ -4164,29 +4175,45 @@ async fn test_osc_empty_title_after_coding_agent_exit_never_leaves_blank_tab_tit
     .await
     .unwrap();
     let (_, all_tabs, _) = mgr.workspaces_snapshot();
-    let tab2_id = all_tabs
+    let t2_init = all_tabs
         .iter()
         .find(|t| t.id != tab_id)
-        .expect("second tab created")
-        .id
-        .clone();
+        .expect("second tab created");
+    let tab2_id = t2_init.id.clone();
+    let expected_tab2_title = if let Some(home_dir) = dorat_core::user_home_dir() {
+        let home_leaf = dorat_core::workspace::default_tab_title_for_cwd(home_dir.to_str());
+        let expected_dedup = format!("{home_leaf}-1");
+        assert_eq!(
+            t2_init.initial_title.as_deref(),
+            Some(expected_dedup.as_str()),
+            "tab2 must inherit home fallback and get deduplicated initial_title"
+        );
+        assert_eq!(t2_init.title, expected_dedup);
+        expected_dedup
+    } else {
+        assert_eq!(t2_init.initial_title, None);
+        assert_eq!(t2_init.title, "Terminal");
+        "Terminal".to_string()
+    };
 
     mgr.inject_tab_output(&tab2_id, b"\x1b]2;claude-code\x07".to_vec());
     let (_, tabs_mid, _) = mgr.workspaces_snapshot();
     let t2_mid = tabs_mid.iter().find(|t| t.id == tab2_id).unwrap();
     assert_eq!(t2_mid.title, "claude-code");
 
-    // Agent clears title with empty OSC 2 (BEL) or whitespace OSC 0 (ST) on exit -> restores "Terminal".
+    // Agent clears title with empty OSC 2 (BEL) or whitespace OSC 0 (ST) on exit -> restores initial_title (never blank).
     mgr.inject_tab_output(&tab2_id, b"\x1b]2;\x07".to_vec());
     let (_, tabs_clear, _) = mgr.workspaces_snapshot();
     let t2_clear = tabs_clear.iter().find(|t| t.id == tab2_id).unwrap();
-    assert_eq!(t2_clear.title, "Terminal");
-    assert_eq!(t2_clear.display_title(), "Terminal");
+    assert!(!t2_clear.title.trim().is_empty());
+    assert_eq!(t2_clear.title, expected_tab2_title);
+    assert_eq!(t2_clear.display_title(), expected_tab2_title);
 
     mgr.inject_tab_output(&tab2_id, b"\x1b]0;   \x1b\\".to_vec());
     let (_, tabs_ws, _) = mgr.workspaces_snapshot();
     let t2_ws = tabs_ws.iter().find(|t| t.id == tab2_id).unwrap();
-    assert_eq!(t2_ws.title, "Terminal");
+    assert_eq!(t2_ws.title, expected_tab2_title);
+    assert_eq!(t2_ws.display_title(), expected_tab2_title);
 
     mgr.shutdown();
 }
@@ -4633,4 +4660,760 @@ async fn test_hello_with_initial_attach_size_auto_attaches_active_tab() {
     );
 
     mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_create_tab_inherits_live_cwd_and_shell_history_without_screen_history() {
+    let tmp = TempDirGuard::new("inherit-cwd-hist");
+    let opts = tmp.opts();
+    std::fs::write(
+        &opts.config_path,
+        "shell = \"/bin/sh\"\n\n[history]\nenabled = true\nshell_max_entries = 1000\n",
+    )
+    .unwrap();
+
+    let dir_a_raw = tmp.path.join("dir_a");
+    let dir_b_raw = tmp.path.join("dir_b_name");
+    std::fs::create_dir_all(&dir_a_raw).unwrap();
+    std::fs::create_dir_all(&dir_b_raw).unwrap();
+    let dir_a = std::fs::canonicalize(&dir_a_raw).unwrap();
+    let dir_b = std::fs::canonicalize(&dir_b_raw).unwrap();
+    let dir_a_str = dir_a.to_string_lossy().into_owned();
+    let dir_b_str = dir_b.to_string_lossy().into_owned();
+
+    let mgr = ServerManager::new(opts.clone()).expect("create server manager");
+    let (cid, mut out) = mgr.register_client(true, None);
+    mgr.process_client_control(
+        cid,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut out);
+
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateWorkspace {
+            name: Some("InheritWS".to_string()),
+            color: "#89b4fa".to_string(),
+            icon: "code".to_string(),
+            cwd: Some(dir_a_str),
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (wss, _, _) = mgr.workspaces_snapshot();
+    let ws = wss
+        .iter()
+        .find(|w| w.name.as_deref() == Some("InheritWS"))
+        .expect("InheritWS created");
+    let ws_id = ws.id.clone();
+    let tab1_id = ws.tab_ids[0].clone();
+
+    mgr.process_client_control(
+        cid,
+        ClientControl::AttachTab {
+            tab_id: tab1_id.clone(),
+            last_seq: None,
+            prefer_snapshot: true,
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Write marker screen output and seed Tab 1's shell_history + screen checkpoint marker.
+    assert!(mgr.inject_tab_output(&tab1_id, b"SCREEN_ONLY_SECRET\r\n".to_vec()));
+    let tab1_hist_dir = opts.history_dir.join(&tab1_id);
+    std::fs::create_dir_all(&tab1_hist_dir).unwrap();
+    std::fs::write(tab1_hist_dir.join("shell_history"), b"echo from_parent_hist\n").unwrap();
+    std::fs::write(tab1_hist_dir.join("screen.ckpt.zlib"), b"parent-ckpt-marker").unwrap();
+
+    // Live `cd` in Tab 1's shell to dir_b (without emitting OSC 7) so CreateTab must sample live OS CWD.
+    mgr.process_client_frame(
+        cid,
+        WireFrame::PtyInput {
+            tab_id: tab1_id.clone(),
+            data: Bytes::from(format!("cd '{dir_b_str}'\n")),
+        },
+    )
+    .await
+    .unwrap();
+
+    let tab1_sess = mgr.tab_session(&tab1_id).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut cwd_switched = false;
+    while Instant::now() < deadline {
+        if tab1_sess
+            .foreground_cwd()
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .as_ref()
+            == Some(&dir_b)
+        {
+            cwd_switched = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        cwd_switched,
+        "Tab 1 foreground_cwd should switch to dir_b; got {:?}",
+        tab1_sess.foreground_cwd()
+    );
+
+    // Create Tab 2 inheriting from Tab 1.
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateTab {
+            workspace_id: ws_id.clone(),
+            source_tab_id: Some(tab1_id.clone()),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (_, tabs_after_t2, _) = mgr.workspaces_snapshot();
+    let tab2 = tabs_after_t2
+        .iter()
+        .find(|t| t.workspace_id == ws_id && t.id != tab1_id)
+        .expect("Tab 2 created in InheritWS");
+    let tab2_id = tab2.id.clone();
+
+    assert_eq!(tab2.cwd.as_deref(), Some(dir_b_str.as_str()));
+    assert_eq!(tab2.title, "dir_b_name");
+    assert_eq!(tab2.initial_title.as_deref(), Some("dir_b_name"));
+
+    let tab2_hist_dir = opts.history_dir.join(&tab2_id);
+    let tab2_hist_file = tab2_hist_dir.join("shell_history");
+    let copied_hist = std::fs::read_to_string(&tab2_hist_file)
+        .expect("Tab 2 must inherit shell_history file");
+    assert!(
+        copied_hist.contains("echo from_parent_hist"),
+        "expected inherited shell_history content, got {copied_hist:?}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&tab2_hist_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "inherited shell_history must have 0o600 mode");
+    }
+    assert!(
+        !tab2_hist_dir.join("screen.ckpt.zlib").exists(),
+        "Tab 2 must NOT copy Tab 1's screen.ckpt.zlib"
+    );
+    assert!(
+        !tab2_hist_dir.join("screen.wal").exists(),
+        "Tab 2 must NOT copy Tab 1's screen.wal"
+    );
+    let tab2_sess = mgr.tab_session(&tab2_id).unwrap();
+    assert!(
+        !tab2_sess
+            .viewport_plain_text()
+            .unwrap_or_default()
+            .contains("SCREEN_ONLY_SECRET"),
+        "Tab 2 screen must NOT inherit Tab 1's screen output"
+    );
+
+    // Create Tab 3 from Tab 2 -> deduplicated title "dir_b_name-1".
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateTab {
+            workspace_id: ws_id.clone(),
+            source_tab_id: Some(tab2_id.clone()),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (_, tabs_after_t3, _) = mgr.workspaces_snapshot();
+    let tab3 = tabs_after_t3
+        .iter()
+        .find(|t| t.workspace_id == ws_id && t.id != tab1_id && t.id != tab2_id)
+        .expect("Tab 3 created in InheritWS");
+    assert_eq!(tab3.cwd.as_deref(), Some(dir_b_str.as_str()));
+    assert_eq!(tab3.title, "dir_b_name-1");
+    assert_eq!(tab3.initial_title.as_deref(), Some("dir_b_name-1"));
+
+    // Create Tab 4 with source_tab_id: None while client views Tab 2 in the same workspace ->
+    // falls back to client's viewed_tab_id (Tab 2) and inherits dir_b + shell_history + "dir_b_name-2".
+    mgr.process_client_control(
+        cid,
+        ClientControl::AttachTab {
+            tab_id: tab2_id.clone(),
+            last_seq: None,
+            prefer_snapshot: true,
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateTab {
+            workspace_id: ws_id.clone(),
+            source_tab_id: None,
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+    let (_, tabs_after_t4, _) = mgr.workspaces_snapshot();
+    let tab4 = tabs_after_t4
+        .iter()
+        .find(|t| {
+            t.workspace_id == ws_id
+                && t.id != tab1_id
+                && t.id != tab2_id
+                && t.id != tab3.id
+        })
+        .expect("Tab 4 created from viewed_tab_id");
+    assert_eq!(tab4.cwd.as_deref(), Some(dir_b_str.as_str()));
+    assert_eq!(tab4.title, "dir_b_name-2");
+    assert_eq!(tab4.initial_title.as_deref(), Some("dir_b_name-2"));
+    let tab4_hist = std::fs::read_to_string(opts.history_dir.join(&tab4.id).join("shell_history"))
+        .expect("Tab 4 must inherit shell_history from viewed_tab_id");
+    assert!(tab4_hist.contains("echo from_parent_hist"));
+
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_create_tab_empty_workspace_cross_ws_and_deleted_dir_fall_back_to_home() {
+    let home_dir = dorat_core::user_home_dir().expect("home directory must exist for test");
+    let home_str = home_dir.to_string_lossy().into_owned();
+    let home_leaf = dorat_core::workspace::default_tab_title_for_cwd(Some(&home_str));
+
+    let tmp = TempDirGuard::new("cross-ws-deleted-dir");
+    let opts = tmp.opts();
+    std::fs::write(
+        &opts.config_path,
+        "shell = \"/bin/sh\"\n\n[history]\nenabled = true\nshell_max_entries = 1000\n",
+    )
+    .unwrap();
+
+    let dir_a_raw = tmp.path.join("ws1_dir");
+    let ephem_raw = tmp.path.join("ephemeral_gone");
+    std::fs::create_dir_all(&dir_a_raw).unwrap();
+    std::fs::create_dir_all(&ephem_raw).unwrap();
+    let dir_a = std::fs::canonicalize(&dir_a_raw).unwrap();
+    let ephem = std::fs::canonicalize(&ephem_raw).unwrap();
+    let dir_a_str = dir_a.to_string_lossy().into_owned();
+    let ephem_str = ephem.to_string_lossy().into_owned();
+
+    let mgr = ServerManager::new(opts.clone()).expect("create server manager");
+    let (cid, mut out) = mgr.register_client(true, None);
+    mgr.process_client_control(
+        cid,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut out);
+
+    // Create Workspace 1 in dir_a and populate Tab 1's shell_history.
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateWorkspace {
+            name: Some("WS1".to_string()),
+            color: "#89b4fa".to_string(),
+            icon: "code".to_string(),
+            cwd: Some(dir_a_str.clone()),
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+    let (wss1, _, _) = mgr.workspaces_snapshot();
+    let ws1_id = wss1
+        .iter()
+        .find(|w| w.name.as_deref() == Some("WS1"))
+        .unwrap()
+        .id
+        .clone();
+    let tab1_id = wss1
+        .iter()
+        .find(|w| w.id == ws1_id)
+        .unwrap()
+        .tab_ids[0]
+        .clone();
+    let tab1_hist_dir = opts.history_dir.join(&tab1_id);
+    std::fs::create_dir_all(&tab1_hist_dir).unwrap();
+    std::fs::write(tab1_hist_dir.join("shell_history"), b"echo ws1_secret_cmd\n").unwrap();
+
+    // Create Workspace 2 and close its only tab -> 0-tab empty Workspace 2.
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateWorkspace {
+            name: Some("WS2".to_string()),
+            color: "#a6e3a1".to_string(),
+            icon: "terminal".to_string(),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+    let (wss2, _, _) = mgr.workspaces_snapshot();
+    let ws2_id = wss2
+        .iter()
+        .find(|w| w.name.as_deref() == Some("WS2"))
+        .unwrap()
+        .id
+        .clone();
+    let ws2_initial_tab = wss2
+        .iter()
+        .find(|w| w.id == ws2_id)
+        .unwrap()
+        .tab_ids[0]
+        .clone();
+    mgr.process_client_control(
+        cid,
+        ClientControl::CloseTab {
+            tab_id: ws2_initial_tab,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Client views Tab 1 in WS1.
+    mgr.process_client_control(
+        cid,
+        ClientControl::AttachTab {
+            tab_id: tab1_id.clone(),
+            last_seq: None,
+            prefer_snapshot: true,
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Review Focus #1: CreateTab in empty WS2 passing cross-workspace source_tab_id (tab1 in WS1)
+    // must ignore tab1_id, resolve cwd to home dir, and NOT copy tab1's shell_history.
+    // Also verify source_tab_id: None while client's viewed_tab_id is tab1 in WS1 ignores tab1 as well.
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateTab {
+            workspace_id: ws2_id.clone(),
+            source_tab_id: Some(tab1_id.clone()),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+    let (_, tabs_ws2, _) = mgr.workspaces_snapshot();
+    let ws2_tab = tabs_ws2
+        .iter()
+        .find(|t| t.workspace_id == ws2_id)
+        .expect("new tab in WS2");
+    assert_eq!(ws2_tab.cwd.as_deref(), Some(home_str.as_str()));
+    assert_eq!(ws2_tab.title, home_leaf);
+    assert_eq!(ws2_tab.initial_title.as_deref(), Some(home_leaf.as_str()));
+    assert!(
+        !opts
+            .history_dir
+            .join(&ws2_tab.id)
+            .join("shell_history")
+            .exists(),
+        "cross-workspace CreateTab must NOT copy Tab 1's shell_history"
+    );
+
+    // Same check with source_tab_id: None while client still views tab1 in WS1 on an empty WS3.
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateWorkspace {
+            name: Some("WS3".to_string()),
+            color: "#f9e2af".to_string(),
+            icon: "folder".to_string(),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+    let (wss3, _, _) = mgr.workspaces_snapshot();
+    let ws3_id = wss3
+        .iter()
+        .find(|w| w.name.as_deref() == Some("WS3"))
+        .unwrap()
+        .id
+        .clone();
+    let ws3_init_tab = wss3
+        .iter()
+        .find(|w| w.id == ws3_id)
+        .unwrap()
+        .tab_ids[0]
+        .clone();
+    mgr.process_client_control(
+        cid,
+        ClientControl::CloseTab {
+            tab_id: ws3_init_tab,
+        },
+    )
+    .await
+    .unwrap();
+    mgr.process_client_control(
+        cid,
+        ClientControl::AttachTab {
+            tab_id: tab1_id.clone(),
+            last_seq: None,
+            prefer_snapshot: true,
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateTab {
+            workspace_id: ws3_id.clone(),
+            source_tab_id: None,
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+    let (_, tabs_ws3, _) = mgr.workspaces_snapshot();
+    let ws3_tab = tabs_ws3
+        .iter()
+        .find(|t| t.workspace_id == ws3_id)
+        .expect("new tab in empty WS3");
+    assert_eq!(ws3_tab.cwd.as_deref(), Some(home_str.as_str()));
+    assert_eq!(ws3_tab.title, home_leaf);
+    assert!(
+        !opts
+            .history_dir
+            .join(&ws3_tab.id)
+            .join("shell_history")
+            .exists(),
+        "empty-workspace CreateTab(source_tab_id: None) while viewing WS1 must NOT copy Tab 1's shell_history"
+    );
+
+    // Review Focus #3: Creating a child tab from ws2_tab (whose shell_history does not exist yet) succeeds silently.
+    let _ = drain_available_frames(&mut out);
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateTab {
+            workspace_id: ws2_id.clone(),
+            source_tab_id: Some(ws2_tab.id.clone()),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+    let err_frames = extract_controls(&drain_available_frames(&mut out));
+    assert!(
+        !err_frames
+            .iter()
+            .any(|c| matches!(c, ServerControl::Error { .. })),
+        "missing source shell_history must succeed silently without errors: {err_frames:?}"
+    );
+    let (_, tabs_after_no_hist, _) = mgr.workspaces_snapshot();
+    let ws2_child_no_hist = tabs_after_no_hist
+        .iter()
+        .find(|t| t.workspace_id == ws2_id && t.id != ws2_tab.id)
+        .expect("child tab from no-history source created");
+    assert_eq!(ws2_child_no_hist.cwd.as_deref(), Some(home_str.as_str()));
+    assert!(mgr.tab_session(&ws2_child_no_hist.id).unwrap().has_live_pty());
+
+    // Review Focus #2: Source tab whose cwd points at a deleted directory -> child tab falls back to user_home_dir().
+    mgr.inject_tab_output(
+        &ws2_child_no_hist.id,
+        format!("\x1b]7;file://localhost{ephem_str}\x07").into_bytes(),
+    );
+    std::fs::remove_dir_all(&ephem).unwrap();
+    assert!(!ephem.exists());
+
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateTab {
+            workspace_id: ws2_id.clone(),
+            source_tab_id: Some(ws2_child_no_hist.id.clone()),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+    let err_frames2 = extract_controls(&drain_available_frames(&mut out));
+    assert!(
+        !err_frames2
+            .iter()
+            .any(|c| matches!(c, ServerControl::Error { .. })),
+        "deleted source cwd must fall back to home without spawn error: {err_frames2:?}"
+    );
+    let (_, tabs_after_deleted, _) = mgr.workspaces_snapshot();
+    let ws2_child_deleted = tabs_after_deleted
+        .iter()
+        .find(|t| {
+            t.workspace_id == ws2_id
+                && t.id != ws2_tab.id
+                && t.id != ws2_child_no_hist.id
+        })
+        .expect("child tab from deleted-dir source created");
+    assert_eq!(ws2_child_deleted.cwd.as_deref(), Some(home_str.as_str()));
+    assert!(mgr.tab_session(&ws2_child_deleted.id).unwrap().has_live_pty());
+
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_osc_title_protocol_codex_allowed_custom_title_locked_and_status_icon_unaffected() {
+    let tmp = TempDirGuard::new("osc-protocol-codex");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+
+    let dir_a_raw = tmp.path.join("dir_a");
+    std::fs::create_dir_all(&dir_a_raw).unwrap();
+    let dir_a = std::fs::canonicalize(&dir_a_raw).unwrap();
+    let dir_a_str = dir_a.to_string_lossy().into_owned();
+
+    let mgr = ServerManager::new(opts).expect("create server manager");
+    let (cid, mut out) = mgr.register_client(true, None);
+    mgr.process_client_control(
+        cid,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut out);
+
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateWorkspace {
+            name: Some("CodexTitleWS".to_string()),
+            color: "#89b4fa".to_string(),
+            icon: "code".to_string(),
+            cwd: Some(dir_a_str),
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (wss, tabs, _) = mgr.workspaces_snapshot();
+    let ws = wss
+        .iter()
+        .find(|w| w.name.as_deref() == Some("CodexTitleWS"))
+        .unwrap();
+    let tab_id = ws.tab_ids[0].clone();
+    let tab_init = tabs.iter().find(|t| t.id == tab_id).unwrap();
+    assert_eq!(tab_init.initial_title.as_deref(), Some("dir_a"));
+    assert_eq!(tab_init.title, "dir_a");
+
+    // 1. Codex OSC 7501 + OSC 0 with spinner -> status icon updates AND OSC 0 is NOT suppressed,
+    //    while display_title strips the spinner so there is no duplicate icon.
+    mgr.inject_tab_output(
+        &tab_id,
+        "\x1b]7501;state=working:app=codex\x07\x1b]0;⠋ Codex: refactoring\x07"
+            .as_bytes()
+            .to_vec(),
+    );
+    let (_, tabs_codex, _) = mgr.workspaces_snapshot();
+    let tab_codex = tabs_codex.iter().find(|t| t.id == tab_id).unwrap();
+    assert_eq!(tab_codex.agent_status, TabAgentStatus::Working);
+    assert_eq!(tab_codex.title, "⠋ Codex: refactoring");
+    assert_eq!(tab_codex.display_title(), "Codex: refactoring");
+
+    // 2. Empty OSC 0 reverts tab.title to initial_title ("dir_a").
+    mgr.inject_tab_output(&tab_id, b"\x1b]0;\x07".to_vec());
+    let (_, tabs_reverted, _) = mgr.workspaces_snapshot();
+    let tab_reverted = tabs_reverted.iter().find(|t| t.id == tab_id).unwrap();
+    assert_eq!(tab_reverted.title, "dir_a");
+    assert_eq!(tab_reverted.display_title(), "dir_a");
+
+    // 3. RenameTab locks display_title while agent status and raw OSC title still track underneath.
+    mgr.process_client_control(
+        cid,
+        ClientControl::RenameTab {
+            tab_id: tab_id.clone(),
+            custom_title: Some("My Build".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    mgr.inject_tab_output(
+        &tab_id,
+        b"\x1b]0;vim main.rs\x07\x1b]7501;state=done\x07".to_vec(),
+    );
+    let (_, tabs_locked, _) = mgr.workspaces_snapshot();
+    let tab_locked = tabs_locked.iter().find(|t| t.id == tab_id).unwrap();
+    assert_eq!(tab_locked.display_title(), "My Build");
+    assert_eq!(tab_locked.agent_status, TabAgentStatus::Done);
+
+    // 4. Clearing custom_title unlocks and exposes "vim main.rs".
+    mgr.process_client_control(
+        cid,
+        ClientControl::RenameTab {
+            tab_id: tab_id.clone(),
+            custom_title: None,
+        },
+    )
+    .await
+    .unwrap();
+    let (_, tabs_unlocked, _) = mgr.workspaces_snapshot();
+    let tab_unlocked = tabs_unlocked.iter().find(|t| t.id == tab_id).unwrap();
+    assert_eq!(tab_unlocked.display_title(), "vim main.rs");
+
+    mgr.shutdown();
+}
+
+#[test]
+fn test_windows_default_shell_osc_title_detection() {
+    use dorat_server::manager::is_windows_default_shell_osc_title;
+
+    let ps = Some(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+    assert!(is_windows_default_shell_osc_title(
+        r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe",
+        ps
+    ));
+    assert!(is_windows_default_shell_osc_title(
+        r"Administrator: C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe",
+        ps
+    ));
+    assert!(is_windows_default_shell_osc_title("Windows PowerShell", ps));
+    assert!(is_windows_default_shell_osc_title(
+        "Administrator: Windows PowerShell",
+        ps
+    ));
+    assert!(is_windows_default_shell_osc_title(
+        "  administrator:   C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe ",
+        ps
+    ));
+    assert!(!is_windows_default_shell_osc_title("Command Prompt", ps));
+    assert!(!is_windows_default_shell_osc_title("codex", ps));
+    assert!(!is_windows_default_shell_osc_title("vim", ps));
+    assert!(!is_windows_default_shell_osc_title("Claude Code", ps));
+    assert!(!is_windows_default_shell_osc_title("Build", ps));
+
+    let pwsh = Some("pwsh.exe");
+    assert!(is_windows_default_shell_osc_title(
+        r"C:\Program Files\PowerShell\7\pwsh.exe",
+        pwsh
+    ));
+    assert!(is_windows_default_shell_osc_title(
+        r"Administrator: C:\Program Files\PowerShell\7\pwsh.exe",
+        pwsh
+    ));
+    assert!(is_windows_default_shell_osc_title("Windows PowerShell", pwsh));
+    assert!(is_windows_default_shell_osc_title(
+        "Administrator: Windows PowerShell",
+        pwsh
+    ));
+    assert!(!is_windows_default_shell_osc_title("codex", pwsh));
+
+    let cmd = Some("cmd.exe");
+    assert!(is_windows_default_shell_osc_title(
+        r"C:\WINDOWS\system32\cmd.exe",
+        cmd
+    ));
+    assert!(is_windows_default_shell_osc_title(
+        r"Administrator: C:\WINDOWS\system32\cmd.exe",
+        cmd
+    ));
+    assert!(is_windows_default_shell_osc_title("Command Prompt", cmd));
+    assert!(is_windows_default_shell_osc_title(
+        "Administrator: Command Prompt",
+        cmd
+    ));
+    assert!(!is_windows_default_shell_osc_title("Windows PowerShell", cmd));
+    assert!(!is_windows_default_shell_osc_title("Claude Code", cmd));
+
+    assert!(!is_windows_default_shell_osc_title(
+        r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe",
+        None
+    ));
+    assert!(!is_windows_default_shell_osc_title("Windows PowerShell", None));
+    assert!(!is_windows_default_shell_osc_title("Command Prompt", None));
+    assert!(!is_windows_default_shell_osc_title("codex", None));
 }
