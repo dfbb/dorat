@@ -5730,6 +5730,7 @@ fn test_nerd_symbol_borrowing_safety() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn test_new_tab_action_sends_source_tab_id_only_when_active_tab_in_workspace() {
     use dorat_core::local_ipc_endpoint;
