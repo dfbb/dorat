@@ -1325,9 +1325,13 @@ fn test_content_processor_osc8_wrapped_urls_cache_cap_and_tui_paired_release() {
 
 #[test]
 fn test_keybindings_recording_conflict_clear_history_and_0tab_noop() {
+    let mac_cfg = Config {
+        keybindings: dorat_core::keybindings::KeybindingsConfig::platform_defaults(true),
+        ..Config::default()
+    };
     let h = MockWsHarness::spawn(
         "kb-history",
-        Config::default(),
+        mac_cfg,
         vec![make_workspace("ws-empty", Some("Empty"), &[])],
         vec![],
         b"",
@@ -1349,12 +1353,6 @@ fn test_keybindings_recording_conflict_clear_history_and_0tab_noop() {
         .any(|c| matches!(c, ClientControl::CloseTab { .. })));
 
     // 2. MinimizeWindow keybinding emits ClientAction::MinimizeWindow!
-    let mac_cfg = Config {
-        keybindings: dorat_core::keybindings::KeybindingsConfig::platform_defaults(true),
-        ..Config::default()
-    };
-    h.runtime.update_local_config(mac_cfg);
-    let _ = h.runtime.poll_actions();
     assert!(h.runtime.handle_key_event(KeyMods::SUPER, KeyCode::Char('m'), true));
     assert!(h
         .runtime
@@ -2619,9 +2617,13 @@ fn confirm_quit_5s_countdown_local_default_keep_server_and_remote_no_prompt() {
 
 #[test]
 fn settings_modal_stays_in_front_on_terminal_backdrop_click_and_quit_keys_work() {
+    let mac_cfg = Config {
+        keybindings: dorat_core::keybindings::KeybindingsConfig::platform_defaults(true),
+        ..Config::default()
+    };
     let h = MockWsHarness::spawn(
         "settings-front-quit",
-        Config::default(),
+        mac_cfg,
         vec![make_workspace("ws-1", Some("Main"), &["tab-1"])],
         vec![make_tab("tab-1", "ws-1", "Shell")],
         b"PROMPT> ",
