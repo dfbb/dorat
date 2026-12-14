@@ -720,6 +720,7 @@ fn test_empty_tab_title_after_agent_exit_restores_fallback_title() {
         id: "t-blank".into(),
         workspace_id: "ws-1".into(),
         title: "   ".into(),
+        initial_title: None,
         custom_title: None,
         cwd: Some(r"C:\work\my-agent\".into()),
         exit_state: TabExitState::Running,
@@ -823,6 +824,7 @@ fn test_display_title_strips_duplicate_agent_spinner_and_emoji_prefixes() {
         id: "t-agent".into(),
         workspace_id: "ws-1".into(),
         title: "⠐ 🐋 Greeting".into(),
+        initial_title: None,
         custom_title: None,
         cwd: Some("/Users/dfbb/dorat".into()),
         exit_state: TabExitState::Running,
@@ -846,4 +848,185 @@ fn test_display_title_strips_duplicate_agent_spinner_and_emoji_prefixes() {
         sanitize_tab_display_title("✓ Build passed", true),
         "Build passed"
     );
+}
+
+#[test]
+fn test_user_home_dir_reexport_matches_module_fn_and_is_dir() {
+    let from_root = dorat_core::user_home_dir();
+    let from_mod = dorat_core::ipc_path::user_home_dir();
+    assert_eq!(from_root, from_mod);
+    if let Some(path) = from_root {
+        assert!(path.is_dir(), "user_home_dir must only return an existing directory");
+    }
+}
+
+#[test]
+fn test_create_tab_uses_cwd_leaf_and_deduplicates_within_workspace() {
+    let mut store = WorkspaceStore::new_empty();
+    let (ws1, t1) = store.create_workspace_with_cwd(
+        Some("Dev".into()),
+        "#89b4fa".into(),
+        "code".into(),
+        Some("/Users/dev/dorat".into()),
+    );
+    let tab1 = store.tab(&t1).unwrap();
+    assert_eq!(tab1.title, "dorat");
+    assert_eq!(tab1.initial_title.as_deref(), Some("dorat"));
+    assert_eq!(tab1.display_title(), "dorat");
+    assert_eq!(tab1.cwd.as_deref(), Some("/Users/dev/dorat"));
+
+    let t2 = store
+        .create_tab(&ws1, Some("/Users/dev/dorat/".into()))
+        .unwrap();
+    let tab2 = store.tab(&t2).unwrap();
+    assert_eq!(tab2.title, "dorat-1");
+    assert_eq!(tab2.initial_title.as_deref(), Some("dorat-1"));
+    assert_eq!(tab2.display_title(), "dorat-1");
+
+    let t3 = store
+        .create_tab(&ws1, Some("/Users/dev/dorat".into()))
+        .unwrap();
+    let tab3 = store.tab(&t3).unwrap();
+    assert_eq!(tab3.title, "dorat-2");
+    assert_eq!(tab3.initial_title.as_deref(), Some("dorat-2"));
+
+    // Closing t2 frees "dorat-1" for reuse.
+    store.close_tab(&t2).unwrap();
+    let t2_reused = store
+        .create_tab(&ws1, Some("/Users/dev/dorat".into()))
+        .unwrap();
+    assert_eq!(store.tab(&t2_reused).unwrap().title, "dorat-1");
+    assert_eq!(
+        store.tab(&t2_reused).unwrap().initial_title.as_deref(),
+        Some("dorat-1")
+    );
+
+    // Deduplication is scoped per workspace.
+    let (_ws2, ws2_t1) = store.create_workspace_with_cwd(
+        Some("Other".into()),
+        "#a6e3a1".into(),
+        "terminal".into(),
+        Some("/Users/dev/dorat".into()),
+    );
+    assert_eq!(store.tab(&ws2_t1).unwrap().title, "dorat");
+    assert_eq!(
+        store.tab(&ws2_t1).unwrap().initial_title.as_deref(),
+        Some("dorat")
+    );
+
+    // Review Focus #5: temporary OSC title preserves initial_title reservation and restores it on clear,
+    // even if CWD later changed.
+    store.set_tab_title(&t1, "vim".into()).unwrap();
+    let t4 = store
+        .create_tab(&ws1, Some("/Users/dev/dorat".into()))
+        .unwrap();
+    assert_eq!(store.tab(&t4).unwrap().title, "dorat-3");
+    assert_eq!(
+        store.tab(&t4).unwrap().initial_title.as_deref(),
+        Some("dorat-3")
+    );
+
+    store.set_tab_title(&t1, String::new()).unwrap();
+    assert_eq!(store.tab(&t1).unwrap().title, "dorat");
+    assert_eq!(store.tab(&t1).unwrap().display_title(), "dorat");
+
+    store.set_tab_title(&t2_reused, "codex".into()).unwrap();
+    store
+        .set_tab_cwd(&t2_reused, Some("/tmp/other".into()))
+        .unwrap();
+    store.set_tab_title(&t2_reused, String::new()).unwrap();
+    assert_eq!(store.tab(&t2_reused).unwrap().title, "dorat-1");
+    assert_eq!(store.tab(&t2_reused).unwrap().display_title(), "dorat-1");
+
+    // Review Focus #5 (custom rename release): custom_title locks display_title and frees "dorat".
+    store
+        .set_tab_custom_title(&t1, Some("api".into()))
+        .unwrap();
+    store.set_tab_title(&t1, "codex".into()).unwrap();
+    assert_eq!(store.tab(&t1).unwrap().display_title(), "api");
+
+    let t5 = store
+        .create_tab(&ws1, Some("/Users/dev/dorat".into()))
+        .unwrap();
+    assert_eq!(store.tab(&t5).unwrap().title, "dorat");
+    assert_eq!(
+        store.tab(&t5).unwrap().initial_title.as_deref(),
+        Some("dorat")
+    );
+
+    store.set_tab_custom_title(&t1, None).unwrap();
+    assert_eq!(store.tab(&t1).unwrap().display_title(), "codex");
+}
+
+#[test]
+fn test_initial_title_persists_and_loads_legacy_state_without_field() {
+    let mut store = WorkspaceStore::new_empty();
+    let (ws_id, _t1) = store.create_workspace_with_cwd(
+        Some("Dev".into()),
+        "#89b4fa".into(),
+        "code".into(),
+        Some("/Users/dev/dorat".into()),
+    );
+    let t2 = store
+        .create_tab(&ws_id, Some("/Users/dev/dorat".into()))
+        .unwrap();
+    assert_eq!(store.tab(&t2).unwrap().initial_title.as_deref(), Some("dorat-1"));
+    store.set_tab_title(&t2, "vim".into()).unwrap();
+    store.set_tab_cwd(&t2, Some("/tmp/other".into())).unwrap();
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "dorat-initial-title-persist-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let state_path = tmp_dir.join("state.json");
+
+    store.save_all_state(&state_path, Some(&ws_id)).unwrap();
+    let (mut loaded, loaded_active) = WorkspaceStore::load_all_state(&state_path).unwrap();
+    assert_eq!(loaded_active.as_deref(), Some(ws_id.as_str()));
+    let loaded_t2 = loaded.tab(&t2).unwrap();
+    assert_eq!(loaded_t2.initial_title.as_deref(), Some("dorat-1"));
+    assert_eq!(loaded_t2.title, "vim");
+    loaded.set_tab_title(&t2, String::new()).unwrap();
+    assert_eq!(loaded.tab(&t2).unwrap().title, "dorat-1");
+
+    // Legacy state.json omitting `initial_title` loads with `initial_title: None` and preserves CWD fallback.
+    let legacy_path = tmp_dir.join("legacy-state.json");
+    std::fs::write(
+        &legacy_path,
+        r##"{
+            "version": 2,
+            "active_workspace_id": "ws-legacy",
+            "workspaces": [{
+                "id": "ws-legacy",
+                "name": "Legacy",
+                "color": "#89b4fa",
+                "icon": "terminal",
+                "last_active_tab_id": "tab-legacy-1",
+                "tabs": [{
+                    "id": "tab-legacy-1",
+                    "title": "zsh",
+                    "custom_title": null,
+                    "cwd": "/Users/dev/legacy-repo",
+                    "cols": 80,
+                    "rows": 25
+                }]
+            }]
+        }"##,
+    )
+    .unwrap();
+    let (mut legacy_store, _) = WorkspaceStore::load_all_state(&legacy_path).unwrap();
+    let legacy_tab = legacy_store.tab("tab-legacy-1").unwrap();
+    assert_eq!(legacy_tab.initial_title, None);
+    assert_eq!(legacy_tab.title, "zsh");
+    legacy_store
+        .set_tab_title("tab-legacy-1", String::new())
+        .unwrap();
+    assert_eq!(
+        legacy_store.tab("tab-legacy-1").unwrap().title,
+        "legacy-repo"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

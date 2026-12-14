@@ -151,6 +151,7 @@ fn test_coretext_atlas_and_metal_iosurface_offscreen_render() {
             id: "tab-1".to_string(),
             workspace_id: "ws-1".to_string(),
             title: "zsh".to_string(),
+            initial_title: None,
             custom_title: None,
             cwd: None,
             attention: false,

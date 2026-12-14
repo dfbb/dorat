@@ -3277,6 +3277,7 @@ fn enqueue_create_tab(
             .and_then(|t| t.cwd.clone());
         if let Ok(f) = WireFrame::client_control(&ClientControl::CreateTab {
             workspace_id: ws_id,
+            source_tab_id: None,
             cwd,
             cols: Some(target.cols),
             rows: Some(target.rows),

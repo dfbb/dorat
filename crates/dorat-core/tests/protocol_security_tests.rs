@@ -880,6 +880,7 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
         },
         ClientControl::CreateTab {
             workspace_id: "ws-1".to_string(),
+            source_tab_id: None,
             cwd: None,
             cols: Some(80),
             rows: Some(25),
@@ -985,6 +986,7 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
                 id: "tab-1".to_string(),
                 workspace_id: "ws-1".to_string(),
                 title: "zsh".to_string(),
+                initial_title: None,
                 custom_title: None,
                 cwd: Some("/Users/dfbb".to_string()),
                 exit_state: TabExitState::Running,
@@ -1887,6 +1889,39 @@ fn test_wire_packet_compression_batching_zip_bomb_and_server_shutting_down() {
         sd_default,
         ServerControl::ServerShuttingDown {
             reason: String::new(),
+        }
+    );
+}
+
+#[test]
+fn test_create_tab_source_tab_id_roundtrip_and_backward_compat() {
+    let msg = ClientControl::CreateTab {
+        workspace_id: "ws-1".to_string(),
+        source_tab_id: Some("tab-1".to_string()),
+        cwd: Some("/Users/dev/dorat".to_string()),
+        cols: Some(100),
+        rows: Some(30),
+        cell_w_px: Some(8),
+        cell_h_px: Some(16),
+    };
+    let frame = WireFrame::client_control(&msg).unwrap();
+    let encoded = encode_frame(&frame);
+    let decoded = decode_frame(&encoded).unwrap();
+    let parsed = decoded.parse_client_control().unwrap().unwrap();
+    assert_eq!(parsed, msg);
+
+    let legacy_json = r#"{"type":"create_tab","workspace_id":"ws-1","cwd":null}"#;
+    let legacy: ClientControl = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(
+        legacy,
+        ClientControl::CreateTab {
+            workspace_id: "ws-1".to_string(),
+            source_tab_id: None,
+            cwd: None,
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
         }
     );
 }

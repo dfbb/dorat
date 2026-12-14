@@ -2044,6 +2044,7 @@ impl ServerManager {
             }
             ClientControl::CreateTab {
                 workspace_id,
+                source_tab_id: _,
                 cwd,
                 cols,
                 rows,

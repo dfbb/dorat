@@ -815,6 +815,8 @@ pub enum ClientControl {
     CreateTab {
         workspace_id: WorkspaceId,
         #[serde(default)]
+        source_tab_id: Option<TabId>,
+        #[serde(default)]
         cwd: Option<String>,
         #[serde(default)]
         cols: Option<u16>,

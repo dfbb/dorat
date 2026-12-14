@@ -112,6 +112,25 @@ pub(crate) fn resolve_history_dir(
     PathBuf::from(".dorat").join("history")
 }
 
+/// Returns the current user's home directory (`USERPROFILE` on Windows, `HOME` elsewhere)
+/// when non-empty and pointing to an existing directory.
+pub fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let raw = std::env::var("USERPROFILE").ok();
+    #[cfg(not(target_os = "windows"))]
+    let raw = std::env::var("HOME").ok();
+    resolve_user_home_dir(raw.as_deref())
+}
+
+pub(crate) fn resolve_user_home_dir(raw: Option<&str>) -> Option<PathBuf> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    path.is_dir().then_some(path)
+}
+
 /// Computes local IPC endpoint path for the given `state_dir`.
 ///
 /// - On Unix (macOS), guarantees `sun_path` fits safely under 104 bytes by
@@ -191,6 +210,43 @@ mod history_dir_tests {
             resolve_history_dir(None, None, None, None),
             PathBuf::from(".dorat/history")
         );
+    }
+}
+
+#[cfg(test)]
+mod user_home_dir_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_only_non_empty_existing_directories() {
+        assert_eq!(resolve_user_home_dir(None), None);
+        assert_eq!(resolve_user_home_dir(Some("")), None);
+        assert_eq!(resolve_user_home_dir(Some("   \t ")), None);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "dorat-user-home-dir-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert_eq!(
+            resolve_user_home_dir(tmp_dir.to_str()),
+            None,
+            "missing directory must return None"
+        );
+
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let file_path = tmp_dir.join("not-a-dir");
+        std::fs::write(&file_path, b"x").unwrap();
+        assert_eq!(
+            resolve_user_home_dir(file_path.to_str()),
+            None,
+            "regular file must return None"
+        );
+
+        let padded = format!("  {}  ", tmp_dir.display());
+        assert_eq!(resolve_user_home_dir(Some(&padded)), Some(tmp_dir.clone()));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
 

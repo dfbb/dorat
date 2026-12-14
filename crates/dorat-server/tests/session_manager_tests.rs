@@ -722,6 +722,7 @@ async fn test_focus_or_aggregation_gated_by_mode_1004() {
         client_a,
         ClientControl::CreateTab {
             workspace_id: ws_id,
+            source_tab_id: None,
             cwd: None,
             cols: None,
             rows: None,
@@ -3188,6 +3189,7 @@ async fn test_dormant_background_tab_stays_unspawned_until_attach_and_resizes_be
             cid1,
             ClientControl::CreateTab {
                 workspace_id: ws_id,
+                source_tab_id: None,
                 cwd: None,
                 cols: Some(80),
                 rows: Some(25),
@@ -3685,6 +3687,7 @@ async fn test_clear_history_cache_close_tab_dir_cleanup_welcome_fields_and_legac
             local_id,
             ClientControl::CreateTab {
                 workspace_id: ws_id,
+                source_tab_id: None,
                 cwd: None,
                 cols: None,
                 rows: None,
@@ -4150,6 +4153,7 @@ async fn test_osc_empty_title_after_coding_agent_exit_never_leaves_blank_tab_tit
         cid,
         ClientControl::CreateTab {
             workspace_id: ws_id,
+            source_tab_id: None,
             cwd: None,
             cols: Some(80),
             rows: Some(25),
@@ -4449,6 +4453,7 @@ async fn test_hello_with_initial_attach_size_auto_attaches_active_tab() {
         setup_id,
         ClientControl::CreateTab {
             workspace_id: ws_id,
+            source_tab_id: None,
             cwd: None,
             cols: Some(80),
             rows: Some(25),

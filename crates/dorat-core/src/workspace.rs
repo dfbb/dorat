@@ -49,6 +49,8 @@ pub struct TabMeta {
     pub id: TabId,
     pub workspace_id: WorkspaceId,
     pub title: String,
+    #[serde(default)]
+    pub initial_title: Option<String>,
     pub custom_title: Option<String>,
     pub cwd: Option<String>,
     pub exit_state: TabExitState,
@@ -186,6 +188,14 @@ impl TabMeta {
                 return cleaned;
             }
             return title;
+        }
+        if let Some(initial) = self
+            .initial_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return initial;
         }
         if let Some(leaf) = self.cwd.as_deref().and_then(cwd_display_leaf) {
             return leaf;
@@ -463,6 +473,8 @@ pub struct PersistedTab {
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
+    pub initial_title: Option<String>,
+    #[serde(default)]
     pub custom_title: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
@@ -470,6 +482,21 @@ pub struct PersistedTab {
     pub cols: u16,
     #[serde(default)]
     pub rows: u16,
+}
+
+impl PersistedTab {
+    fn from_tab_meta(tab: &TabMeta) -> Self {
+        let (cols, rows) = tab.effective_size();
+        Self {
+            id: tab.id.clone(),
+            title: Some(tab.title.clone()),
+            initial_title: tab.initial_title.clone(),
+            custom_title: tab.custom_title.clone(),
+            cwd: tab.cwd.clone(),
+            cols,
+            rows,
+        }
+    }
 }
 
 impl WorkspaceStore {
@@ -542,21 +569,81 @@ impl WorkspaceStore {
         Ok(())
     }
 
+    /// Returns `base` if no tab in `ws_id` currently occupies it, or the smallest
+    /// `"{base}-{n}"` (`n >= 1`) that is not occupied within `ws_id`.
+    pub fn allocate_unique_tab_title(&self, ws_id: &str, base: &str) -> String {
+        let mut occupied = HashSet::new();
+        if let Some(ws) = self.workspace(ws_id) {
+            for tid in &ws.tab_ids {
+                let Some(tab) = self.tabs.get(tid) else {
+                    continue;
+                };
+                if let Some(custom) = tab
+                    .custom_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    occupied.insert(custom);
+                } else {
+                    let display = tab.display_title().trim();
+                    if !display.is_empty() {
+                        occupied.insert(display);
+                    }
+                    if let Some(initial) = tab
+                        .initial_title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        occupied.insert(initial);
+                    }
+                }
+            }
+        }
+        if !occupied.contains(base) {
+            return base.to_string();
+        }
+        let mut n = 1usize;
+        loop {
+            let candidate = format!("{base}-{n}");
+            if !occupied.contains(candidate.as_str()) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
     pub fn create_workspace(
         &mut self,
         name: Option<String>,
         color: String,
         icon: String,
     ) -> (WorkspaceId, TabId) {
+        self.create_workspace_with_cwd(name, color, icon, None)
+    }
+
+    pub fn create_workspace_with_cwd(
+        &mut self,
+        name: Option<String>,
+        color: String,
+        icon: String,
+        cwd: Option<String>,
+    ) -> (WorkspaceId, TabId) {
         let ws_id = self.next_id("ws");
         let tab_id = self.next_tab_id();
+        let (title, initial_title) = match cwd.as_deref().and_then(cwd_display_leaf) {
+            Some(leaf) => (leaf.to_string(), Some(leaf.to_string())),
+            None => (DEFAULT_TAB_TITLE.to_string(), None),
+        };
 
         let tab = TabMeta {
             id: tab_id.clone(),
             workspace_id: ws_id.clone(),
-            title: DEFAULT_TAB_TITLE.to_string(),
+            title,
+            initial_title,
             custom_title: None,
-            cwd: None,
+            cwd,
             exit_state: TabExitState::Running,
             attention: false,
             agent_status: TabAgentStatus::None,
@@ -655,11 +742,20 @@ impl WorkspaceStore {
             .position(|w| w.id == ws_id)
             .ok_or_else(|| StoreError::WorkspaceNotFound(ws_id.to_string()))?;
 
+        let (title, initial_title) = match cwd.as_deref().and_then(cwd_display_leaf) {
+            Some(leaf) => {
+                let name = self.allocate_unique_tab_title(ws_id, leaf);
+                (name.clone(), Some(name))
+            }
+            None => (DEFAULT_TAB_TITLE.to_string(), None),
+        };
+
         let tab_id = self.next_tab_id();
         let tab = TabMeta {
             id: tab_id.clone(),
             workspace_id: ws_id.to_string(),
-            title: DEFAULT_TAB_TITLE.to_string(),
+            title,
+            initial_title,
             custom_title: None,
             cwd,
             exit_state: TabExitState::Running,
@@ -769,7 +865,12 @@ impl WorkspaceStore {
         tab.title = if cleaned.is_empty() {
             // TUI programs (e.g. coding agents like codex) often clear OSC 0/2 or pop an
             // empty title stack on exit; restore a clean non-empty fallback instead of blanking the tab.
-            default_tab_title_for_cwd(tab.cwd.as_deref())
+            tab.initial_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| default_tab_title_for_cwd(tab.cwd.as_deref()))
         } else {
             cleaned
         };
@@ -880,17 +981,7 @@ impl WorkspaceStore {
                         .tab_ids
                         .iter()
                         .filter_map(|tid| self.tabs.get(tid))
-                        .map(|t| {
-                            let (cols, rows) = t.effective_size();
-                            PersistedTab {
-                                id: t.id.clone(),
-                                title: Some(t.title.clone()),
-                                custom_title: t.custom_title.clone(),
-                                cwd: t.cwd.clone(),
-                                cols,
-                                rows,
-                            }
-                        })
+                        .map(PersistedTab::from_tab_meta)
                         .collect();
                     PersistedWorkspace {
                         id: ws.id.clone(),
@@ -963,17 +1054,7 @@ impl WorkspaceStore {
                         .tab_ids
                         .iter()
                         .filter_map(|tid| self.tabs.get(tid))
-                        .map(|t| {
-                            let (cols, rows) = t.effective_size();
-                            PersistedTab {
-                                id: t.id.clone(),
-                                title: Some(t.title.clone()),
-                                custom_title: t.custom_title.clone(),
-                                cwd: t.cwd.clone(),
-                                cols,
-                                rows,
-                            }
-                        })
+                        .map(PersistedTab::from_tab_meta)
                         .collect();
                     Some(PersistedWorkspace {
                         id: ws.id.clone(),
@@ -1046,13 +1127,19 @@ impl WorkspaceStore {
 
                 let cols = if pt.cols == 0 { MIN_COLS } else { pt.cols };
                 let rows = if pt.rows == 0 { MIN_ROWS } else { pt.rows };
+                let initial_title = normalize_optional_name(pt.initial_title);
                 let tab = TabMeta {
                     id: sanitized_id.clone(),
                     workspace_id: pws.id.clone(),
                     title: pt
                         .title
                         .filter(|t| !t.is_empty())
-                        .unwrap_or_else(|| DEFAULT_TAB_TITLE.to_string()),
+                        .unwrap_or_else(|| {
+                            initial_title
+                                .clone()
+                                .unwrap_or_else(|| DEFAULT_TAB_TITLE.to_string())
+                        }),
+                    initial_title,
                     custom_title: normalize_optional_name(pt.custom_title),
                     cwd: pt.cwd,
                     exit_state: TabExitState::Running,

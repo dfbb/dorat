@@ -46,6 +46,7 @@ fn make_tab(id: &str, ws_id: &str, title: &str) -> TabMeta {
         id: id.to_string(),
         workspace_id: ws_id.to_string(),
         title: title.to_string(),
+        initial_title: None,
         custom_title: None,
         cwd: None,
         exit_state: TabExitState::Running,
