@@ -1922,7 +1922,7 @@ impl WindowSessionView {
         let (cols, rows, cell_w_px, cell_h_px, reason) = if let Some(reason) = explicit_reason {
             let (c, r, cw, ch) = self.compute_desktop_resize(self.last_view_px, self.last_cell_px);
             (Some(c), Some(r), Some(cw), Some(ch), Some(reason))
-        } else if self.focused && self.client_kind.is_desktop() {
+        } else if self.focused && self.client_kind.is_desktop() && self.has_viewport_metrics {
             let (c, r, cw, ch) = self.compute_desktop_resize(self.last_view_px, self.last_cell_px);
             (
                 Some(c),

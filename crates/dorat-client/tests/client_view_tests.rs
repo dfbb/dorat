@@ -5902,3 +5902,95 @@ fn test_new_tab_action_sends_source_tab_id_only_when_active_tab_in_workspace() {
     let _ = server_thread.join();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_state_snapshot_attach_omits_unmeasured_viewport_metrics_and_includes_measured_size() {
+    let mut view =
+        WindowSessionView::new(ClientKind::LocalDesktop, english_config(), false, None);
+
+    let welcome = |instance_id: &str| {
+        WireFrame::server_control(&ServerControl::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            vt_build_id: vt_build_id().to_string(),
+            server_version: dorat_core::DORAT_BUILD_VERSION.to_string(),
+            server_pid: 4100,
+            server_instance_id: instance_id.to_string(),
+            resize_pull_scrollback: true,
+            scrollback_max_bytes: 1024 * 1024,
+            continuation_max_bytes: 65536,
+            is_local: true,
+            conpty_fallback: false,
+            client_id: 1,
+            search_url_template: None,
+            auto_attached_tab_id: None,
+        })
+        .unwrap()
+    };
+    let snapshot = || {
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws-1", Some("Main"), &["t1"])],
+            tabs: vec![make_tab("t1", "ws-1", "One")],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws-1".to_string()),
+        })
+        .unwrap()
+    };
+
+    // 1. Before set_viewport_metrics: initial StateSnapshot emits AttachTab with None sizing
+    //    (never the unmeasured 128x45 defaults).
+    let _ = view.handle_server_frame(welcome("inst-unmeasured")).unwrap();
+    let eff_before = view.handle_server_frame(snapshot()).unwrap();
+    let attach_before = eff_before
+        .outbound
+        .iter()
+        .find_map(|f| match f.parse_client_control().ok().flatten() {
+            Some(c @ ClientControl::AttachTab { .. }) => Some(c),
+            _ => None,
+        })
+        .expect("initial StateSnapshot must emit AttachTab");
+    assert!(
+        matches!(
+            attach_before,
+            ClientControl::AttachTab {
+                ref tab_id,
+                cols: None,
+                rows: None,
+                cell_w_px: None,
+                cell_h_px: None,
+                reason: None,
+                ..
+            } if tab_id == "t1"
+        ),
+        "unmeasured viewport must omit AttachTab size and reason, got {attach_before:?}"
+    );
+
+    // 2. After set_viewport_metrics: reconnect/resync StateSnapshot attaches with measured grid
+    //    (960x600 / 8x16 -> 120x37) and ResizeReason::DesktopFocus.
+    view.set_viewport_metrics((960.0, 600.0), (8.0, 16.0));
+    view.on_disconnected();
+    let _ = view.handle_server_frame(welcome("inst-unmeasured")).unwrap();
+    let eff_after = view.handle_server_frame(snapshot()).unwrap();
+    let attach_after = eff_after
+        .outbound
+        .iter()
+        .find_map(|f| match f.parse_client_control().ok().flatten() {
+            Some(c @ ClientControl::AttachTab { .. }) => Some(c),
+            _ => None,
+        })
+        .expect("reconnect StateSnapshot must emit AttachTab");
+    assert!(
+        matches!(
+            attach_after,
+            ClientControl::AttachTab {
+                ref tab_id,
+                cols: Some(120),
+                rows: Some(37),
+                cell_w_px: Some(8),
+                cell_h_px: Some(16),
+                reason: Some(ResizeReason::DesktopFocus),
+                ..
+            } if tab_id == "t1"
+        ),
+        "measured viewport must attach with 120x37 DesktopFocus, got {attach_after:?}"
+    );
+}
