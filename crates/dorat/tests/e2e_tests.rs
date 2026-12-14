@@ -1240,6 +1240,26 @@ async fn test_e2e_v2_cold_start_double_crash_histfile_wal_repair_delete_guard_an
     );
 
     // ClearHistoryCache must delete per-tab screen/shell history while preserving state.json.
+    // Wait until Server #3's freshly spawned shell finishes its startup rc/prompt and park it on
+    // a silent `sleep` so late shell prompt output on slow CI runners cannot race with
+    // ClearHistoryCache and immediately recreate `named_tab_dir` via `needs_baseline_on_write`.
+    tx3.send(&WireFrame::PtyInput {
+        tab_id: named_tab_id.clone(),
+        data: Bytes::from_static(b"printf 'E2E_IDLE_%s\\n' READY; exec sleep 30\n"),
+    })
+    .await
+    .unwrap();
+    assert!(
+        wait_for_pty_output_marker(
+            &mut rx3,
+            &named_tab_id,
+            "E2E_IDLE_READY",
+            Duration::from_secs(6),
+        )
+        .await,
+        "expected Server #3 shell to finish startup and become silent before ClearHistoryCache"
+    );
+
     assert!(named_tab_dir.exists(), "tab history dir must exist prior to ClearHistoryCache");
     assert!(state_path.exists(), "state.json must exist prior to ClearHistoryCache");
 
