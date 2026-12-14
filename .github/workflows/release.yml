@@ -28,10 +28,6 @@ jobs:
             arch: aarch64
             zig_target: aarch64-macos
             rust_triple: aarch64-apple-darwin
-          - runner: macos-15-intel
-            arch: x86_64
-            zig_target: x86_64-macos
-            rust_triple: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -58,9 +54,6 @@ jobs:
           - runner: windows-2022
             arch: x64
             rust_triple: x86_64-pc-windows-msvc
-          - runner: windows-11-arm
-            arch: arm64
-            rust_triple: aarch64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
