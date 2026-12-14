@@ -5233,6 +5233,43 @@ async fn test_create_tab_empty_workspace_cross_ws_and_deleted_dir_fall_back_to_h
     assert_eq!(ws2_child_deleted.cwd.as_deref(), Some(home_str.as_str()));
     assert!(mgr.tab_session(&ws2_child_deleted.id).unwrap().has_live_pty());
 
+    // Passing a stale client `cwd` alongside a source tab whose cwd was deleted must still
+    // fall back to home dir, NOT the stale `dir_a`.
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateTab {
+            workspace_id: ws2_id.clone(),
+            source_tab_id: Some(ws2_child_no_hist.id.clone()),
+            cwd: Some(dir_a_str.clone()),
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+    let err_frames3 = extract_controls(&drain_available_frames(&mut out));
+    assert!(
+        !err_frames3
+            .iter()
+            .any(|c| matches!(c, ServerControl::Error { .. })),
+        "deleted source cwd with stale client cwd must fall back to home without error: {err_frames3:?}"
+    );
+    let (_, tabs_after_stale, _) = mgr.workspaces_snapshot();
+    let ws2_child_stale_cwd = tabs_after_stale
+        .iter()
+        .find(|t| {
+            t.workspace_id == ws2_id
+                && t.id != ws2_tab.id
+                && t.id != ws2_child_no_hist.id
+                && t.id != ws2_child_deleted.id
+        })
+        .expect("child tab from deleted-dir source with stale cwd created");
+    assert_eq!(ws2_child_stale_cwd.cwd.as_deref(), Some(home_str.as_str()));
+    assert_ne!(ws2_child_stale_cwd.cwd.as_deref(), Some(dir_a_str.as_str()));
+    assert!(mgr.tab_session(&ws2_child_stale_cwd.id).unwrap().has_live_pty());
+
     mgr.shutdown();
 }
 
@@ -5345,6 +5382,27 @@ async fn test_osc_title_protocol_codex_allowed_custom_title_locked_and_status_ic
     let tab_unlocked = tabs_unlocked.iter().find(|t| t.id == tab_id).unwrap();
     assert_eq!(tab_unlocked.display_title(), "vim main.rs");
 
+    // 5. Repeating an identical OSC title does not emit a redundant StateSnapshot, while
+    //    changing to a distinct title does.
+    let _ = drain_available_frames(&mut out);
+    mgr.inject_tab_output(&tab_id, b"\x1b]0;vim main.rs\x07".to_vec());
+    let dup_controls = extract_controls(&drain_available_frames(&mut out));
+    assert!(
+        !dup_controls
+            .iter()
+            .any(|c| matches!(c, ServerControl::StateSnapshot { .. })),
+        "identical OSC title must not broadcast redundant StateSnapshot: {dup_controls:?}"
+    );
+
+    mgr.inject_tab_output(&tab_id, b"\x1b]0;cargo test\x07".to_vec());
+    let changed_controls = extract_controls(&drain_available_frames(&mut out));
+    assert!(
+        changed_controls
+            .iter()
+            .any(|c| matches!(c, ServerControl::StateSnapshot { .. })),
+        "changed OSC title must broadcast StateSnapshot: {changed_controls:?}"
+    );
+
     mgr.shutdown();
 }
 
@@ -5385,12 +5443,57 @@ fn test_windows_default_shell_osc_title_detection() {
         r"Administrator: C:\Program Files\PowerShell\7\pwsh.exe",
         pwsh
     ));
+    assert!(is_windows_default_shell_osc_title("pwsh.exe", pwsh));
+    assert!(!is_windows_default_shell_osc_title("pwsh", pwsh));
     assert!(is_windows_default_shell_osc_title("Windows PowerShell", pwsh));
     assert!(is_windows_default_shell_osc_title(
         "Administrator: Windows PowerShell",
         pwsh
     ));
     assert!(!is_windows_default_shell_osc_title("codex", pwsh));
+
+    let pwsh_bare = Some("pwsh");
+    assert!(is_windows_default_shell_osc_title(
+        r"C:\Program Files\PowerShell\7\pwsh.exe",
+        pwsh_bare
+    ));
+    assert!(is_windows_default_shell_osc_title("pwsh.exe", pwsh_bare));
+    assert!(is_windows_default_shell_osc_title(
+        "Administrator: pwsh.exe",
+        pwsh_bare
+    ));
+    assert!(is_windows_default_shell_osc_title(
+        "Windows PowerShell",
+        pwsh_bare
+    ));
+    assert!(!is_windows_default_shell_osc_title("codex", pwsh_bare));
+    assert!(!is_windows_default_shell_osc_title("vim", pwsh_bare));
+    assert!(!is_windows_default_shell_osc_title("Build", pwsh_bare));
+    assert!(!is_windows_default_shell_osc_title(
+        "Claude Code",
+        pwsh_bare
+    ));
+
+    let ps_bare = Some("powershell");
+    assert!(is_windows_default_shell_osc_title(
+        r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe",
+        ps_bare
+    ));
+    assert!(is_windows_default_shell_osc_title(
+        "powershell.exe",
+        ps_bare
+    ));
+    assert!(is_windows_default_shell_osc_title(
+        "Windows PowerShell",
+        ps_bare
+    ));
+    assert!(!is_windows_default_shell_osc_title("codex", ps_bare));
+    assert!(!is_windows_default_shell_osc_title("vim", ps_bare));
+    assert!(!is_windows_default_shell_osc_title("Build", ps_bare));
+    assert!(!is_windows_default_shell_osc_title(
+        "Claude Code",
+        ps_bare
+    ));
 
     let cmd = Some("cmd.exe");
     assert!(is_windows_default_shell_osc_title(
@@ -5401,6 +5504,8 @@ fn test_windows_default_shell_osc_title_detection() {
         r"Administrator: C:\WINDOWS\system32\cmd.exe",
         cmd
     ));
+    assert!(is_windows_default_shell_osc_title("cmd.exe", cmd));
+    assert!(!is_windows_default_shell_osc_title("cmd", cmd));
     assert!(is_windows_default_shell_osc_title("Command Prompt", cmd));
     assert!(is_windows_default_shell_osc_title(
         "Administrator: Command Prompt",
@@ -5408,6 +5513,28 @@ fn test_windows_default_shell_osc_title_detection() {
     ));
     assert!(!is_windows_default_shell_osc_title("Windows PowerShell", cmd));
     assert!(!is_windows_default_shell_osc_title("Claude Code", cmd));
+
+    let cmd_bare = Some("cmd");
+    assert!(is_windows_default_shell_osc_title(
+        r"C:\WINDOWS\system32\cmd.exe",
+        cmd_bare
+    ));
+    assert!(is_windows_default_shell_osc_title("cmd.exe", cmd_bare));
+    assert!(is_windows_default_shell_osc_title(
+        "Administrator: cmd.exe",
+        cmd_bare
+    ));
+    assert!(is_windows_default_shell_osc_title(
+        "Command Prompt",
+        cmd_bare
+    ));
+    assert!(!is_windows_default_shell_osc_title("codex", cmd_bare));
+    assert!(!is_windows_default_shell_osc_title("vim", cmd_bare));
+    assert!(!is_windows_default_shell_osc_title("Build", cmd_bare));
+    assert!(!is_windows_default_shell_osc_title(
+        "Claude Code",
+        cmd_bare
+    ));
 
     assert!(!is_windows_default_shell_osc_title(
         r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe",

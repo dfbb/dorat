@@ -2071,20 +2071,23 @@ impl ServerManager {
                         .tab(sid)
                         .is_some_and(|t| t.workspace_id == workspace_id)
                 });
-                if let Some(ref src_id) = effective_source_tab_id {
+                let effective_cwd = if let Some(ref src_id) = effective_source_tab_id {
                     self.sample_tab_foreground_cwd(src_id, false);
-                }
-                let source_cwd = effective_source_tab_id.as_ref().and_then(|src_id| {
-                    self.store
+                    let source_cwd = self
+                        .store
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .tab(src_id)
-                        .and_then(|t| t.cwd.clone())
-                });
-                let effective_cwd = source_cwd
-                    .filter(|c| Path::new(c).is_dir())
-                    .or_else(|| cwd.filter(|c| Path::new(c).is_dir()))
-                    .or_else(resolve_default_home_cwd);
+                        .and_then(|t| t.cwd.clone());
+                    // Never fall back to client-supplied `cwd` (which may be stale) when
+                    // inheriting from an existing source tab whose cwd is missing/deleted.
+                    source_cwd
+                        .filter(|c| Path::new(c).is_dir())
+                        .or_else(resolve_default_home_cwd)
+                } else {
+                    cwd.filter(|c| Path::new(c).is_dir())
+                        .or_else(resolve_default_home_cwd)
+                };
 
                 let tab_id = {
                     let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -3296,7 +3299,10 @@ impl ServerManager {
                 title
             };
             let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-            if store.set_tab_title(tab_id, next_title).is_ok() {
+            let prev_title = store.tab(tab_id).map(|t| t.title.clone());
+            if store.set_tab_title(tab_id, next_title).is_ok()
+                && store.tab(tab_id).map(|t| t.title.as_str()) != prev_title.as_deref()
+            {
                 state_dirty = true;
                 persist_needed = true;
             }
@@ -3760,26 +3766,37 @@ fn copy_tab_shell_history(history_dir: &Path, source_tab_id: &str, dest_tab_id: 
             error = %e,
             "failed to copy inherited shell_history"
         );
-        return;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600)) {
-            tracing::warn!(
-                dest_tab_id = %dest_tab_id,
-                dst = %dst.display(),
-                error = %e,
-                "failed to set 0o600 permissions on inherited shell_history"
-            );
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600)) {
+                tracing::warn!(
+                    dest_tab_id = %dest_tab_id,
+                    dst = %dst.display(),
+                    error = %e,
+                    "failed to set 0o600 permissions on inherited shell_history"
+                );
+            }
         }
+    }
+}
+
+fn split_exe_suffix(name: &str) -> (&str, bool) {
+    if name.len() >= 4
+        && let Some(suffix) = name.get(name.len() - 4..)
+        && suffix.eq_ignore_ascii_case(".exe")
+    {
+        (&name[..name.len() - 4], true)
+    } else {
+        (name, false)
     }
 }
 
 /// Returns `true` when a Windows ConPTY OSC 0/2 title is a default console-host / shell
 /// executable reset title for `shell_exe` (for example `C:\WINDOWS\System32\...\powershell.exe`,
-/// `Administrator: Windows PowerShell`, or `Command Prompt`), so it can be treated as a clear
-/// that restores the tab's directory title instead of overwriting it.
+/// `pwsh.exe`, `Administrator: Windows PowerShell`, or `Command Prompt`), so it can be treated as
+/// a clear that restores the tab's directory title instead of overwriting it.
 pub fn is_windows_default_shell_osc_title(raw_title: &str, shell_exe: Option<&str>) -> bool {
     let Some(exe) = shell_exe.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
@@ -3806,7 +3823,8 @@ pub fn is_windows_default_shell_osc_title(raw_title: &str, shell_exe: Option<&st
         .next()
         .unwrap_or(&exe_norm)
         .to_ascii_lowercase();
-    if exe_filename.is_empty() {
+    let (exe_stem, _) = split_exe_suffix(&exe_filename);
+    if exe_stem.is_empty() {
         return false;
     }
 
@@ -3817,20 +3835,22 @@ pub fn is_windows_default_shell_osc_title(raw_title: &str, shell_exe: Option<&st
         && title_bytes[2] == b'\\';
     if is_windows_drive_path {
         let title_filename = title_norm.rsplit('\\').next().unwrap_or("");
-        if title_filename.eq_ignore_ascii_case(&exe_filename) {
+        let (title_stem, _) = split_exe_suffix(title_filename);
+        if title_stem.eq_ignore_ascii_case(exe_stem) {
+            return true;
+        }
+    } else if !title_norm.contains('\\') {
+        let (title_stem, has_exe) = split_exe_suffix(&title_norm);
+        if has_exe && title_stem.eq_ignore_ascii_case(exe_stem) {
             return true;
         }
     }
 
     let title_lower = title_norm.to_ascii_lowercase();
-    if matches!(
-        exe_filename.as_str(),
-        "powershell.exe" | "pwsh.exe" | "powershell" | "pwsh"
-    ) && title_lower == "windows powershell"
-    {
+    if matches!(exe_stem, "powershell" | "pwsh") && title_lower == "windows powershell" {
         return true;
     }
-    if matches!(exe_filename.as_str(), "cmd.exe" | "cmd") && title_lower == "command prompt" {
+    if exe_stem == "cmd" && title_lower == "command prompt" {
         return true;
     }
 
