@@ -1546,6 +1546,19 @@ impl TabSession {
         inner.terminal.cursor_position()
     }
 
+    /// Returns `(cursor_x, prefix_text)` for the active row strictly before the cursor,
+    /// hydrating persisted history first if needed.
+    pub fn cursor_row_prefix_text(&self) -> (u16, String) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_history_hydrated_locked(&mut inner);
+        let (cx, cy) = inner.terminal.cursor_position();
+        let prefix = inner
+            .terminal
+            .active_row_prefix_text(cx, cy)
+            .unwrap_or_default();
+        (cx, prefix)
+    }
+
     pub fn is_alt_screen(&self) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_history_hydrated_locked(&mut inner);

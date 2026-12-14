@@ -982,3 +982,58 @@ fn test_viewport_plain_text_reads_active_screen_when_scrolled_up() {
         "viewport_plain_text must normalize CRLF to LF"
     );
 }
+
+#[test]
+fn test_active_row_prefix_text_preserves_trailing_space_and_excludes_rprompt() {
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 80,
+            rows: 10,
+            scrollback_max_bytes: 2 * 1024 * 1024,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("create terminal");
+
+    // Empty / zero-column / out-of-bounds guards.
+    assert_eq!(term.active_row_prefix_text(0, 0).unwrap(), "");
+    assert_eq!(term.active_row_prefix_text(1, 10).unwrap(), "");
+
+    // Row 0: prompt with trailing space + RPROMPT far to the right of cursor.
+    term.vt_write(b"dfbb-m5-max:~ > \x1b[1;60HRPROMPT\x1b[1;17H");
+    let (cx0, cy0) = term.cursor_position();
+    assert_eq!((cx0, cy0), (16, 0));
+    assert_eq!(
+        term.active_row_prefix_text(cx0, cy0).unwrap(),
+        "dfbb-m5-max:~ > "
+    );
+
+    // Row 1: whitespace-only prefix before cursor.
+    term.vt_write(b"\r\n    ");
+    let (cx1, cy1) = term.cursor_position();
+    assert_eq!((cx1, cy1), (4, 1));
+    assert_eq!(term.active_row_prefix_text(cx1, cy1).unwrap(), "    ");
+
+    // Row 2: wide CJK glyph before prompt terminator, plus wide glyph right before cursor.
+    term.vt_write("\r\n~/中 > ".as_bytes());
+    let (cx2, cy2) = term.cursor_position();
+    assert_eq!((cx2, cy2), (7, 2));
+    assert_eq!(term.active_row_prefix_text(cx2, cy2).unwrap(), "~/中 > ");
+    term.vt_write("\r\n~/中".as_bytes());
+    let (cx3, cy3) = term.cursor_position();
+    assert_eq!((cx3, cy3), (4, 3));
+    assert_eq!(term.active_row_prefix_text(cx3, cy3).unwrap(), "~/中");
+
+    // Push lines into scrollback and scroll viewport up; active row prefix must ignore viewport scroll.
+    for i in 0..15 {
+        term.vt_write(format!("\r\nscroll-fill-{i:02}").as_bytes());
+    }
+    term.vt_write(b"\r\nafter-scroll > ");
+    let (cx_active, cy_active) = term.cursor_position();
+    term.scroll_viewport_delta(-10).expect("scroll viewport up");
+    assert_eq!(
+        term.active_row_prefix_text(cx_active, cy_active).unwrap(),
+        "after-scroll > "
+    );
+}

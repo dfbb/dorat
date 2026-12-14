@@ -2502,11 +2502,14 @@ impl ServerManager {
         }
 
         // Strict Dormant wake steps 3 & 4: if this tab was `Dormant` and we won the wake race,
-        // emit `\r\n` if primary cursor column > 0, then spawn the shell PTY at the settled size.
+        // emit the wake prefix (clearing idle prompt lines in-place with `\r\x1b[2K`, or `\r\n`
+        // for partial non-prompt output) when cursor_x > 0, then spawn the shell PTY at the
+        // settled size.
         if tab.clear_dormant() {
-            let (cx, _cy) = tab.cursor_position();
-            if cx > 0 {
-                let events = tab.process_pty_output(b"\r\n".to_vec());
+            let (cx, row_prefix) = tab.cursor_row_prefix_text();
+            let wake_prefix = dormant_wake_prefix(cx, &row_prefix);
+            if !wake_prefix.is_empty() {
+                let events = tab.process_pty_output(wake_prefix.to_vec());
                 self.dispatch_terminal_events(tab_id, events);
             }
             let saved_cwd = self
@@ -3831,6 +3834,67 @@ pub fn is_windows_default_shell_osc_title(raw_title: &str, shell_exe: Option<&st
         return true;
     }
 
+    false
+}
+
+/// Selects the wake sequence emitted when reviving a dormant tab whose saved cursor sits at
+/// `cursor_x` with `row_prefix_before_cursor` immediately to the left of the cursor.
+///
+/// - Cursor already at column 0: emits nothing (`b""`).
+/// - Whitespace-only prefix or recognizable idle shell prompt: clears the dead prompt line in
+///   place (`b"\r\x1b[2K"`) so the newly spawned shell draws a single prompt on that row without
+///   inserting a phantom blank line.
+/// - Partial / non-prompt output: emits `b"\r\n"` so the line is preserved above the new shell.
+pub fn dormant_wake_prefix(cursor_x: u16, row_prefix_before_cursor: &str) -> &'static [u8] {
+    if cursor_x == 0 {
+        return b"";
+    }
+    if row_prefix_before_cursor.trim().is_empty()
+        || is_likely_idle_shell_prompt(row_prefix_before_cursor)
+    {
+        b"\r\x1b[2K"
+    } else {
+        b"\r\n"
+    }
+}
+
+fn is_likely_idle_shell_prompt(row_prefix_before_cursor: &str) -> bool {
+    let trimmed = row_prefix_before_cursor.trim_end();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let has_trailing_ws = row_prefix_before_cursor.len() > trimmed.len();
+    if has_trailing_ws {
+        match trimmed.chars().next_back() {
+            Some('>') => return !is_html_xml_tag_suffix(trimmed),
+            Some('%') => {
+                let before_pct = trimmed[..trimmed.len() - 1].chars().next_back();
+                return !before_pct.is_some_and(|c| c.is_ascii_digit());
+            }
+            Some('$' | '#' | '❯' | '➜' | 'λ' | '»' | '›') => return true,
+            _ => {}
+        }
+    }
+
+    // Windows cmd.exe drive prompt without trailing space (e.g. `C:\Users\alice>`).
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 4
+        && bytes[0].is_ascii_alphabetic()
+        && &bytes[1..3] == b":\\"
+        && trimmed.ends_with('>')
+        && !trimmed[..trimmed.len() - 1].contains('>')
+}
+
+fn is_html_xml_tag_suffix(trimmed: &str) -> bool {
+    if trimmed.ends_with("/>") {
+        return true;
+    }
+    if let Some(lt_idx) = trimmed.rfind('<') {
+        let tail = &trimmed[lt_idx..];
+        if tail.starts_with("</") || !tail.chars().any(char::is_whitespace) {
+            return true;
+        }
+    }
     false
 }
 

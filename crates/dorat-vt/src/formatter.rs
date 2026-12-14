@@ -218,10 +218,11 @@ pub fn format_primary_screen_replay(
     tmp.format_vt_replay(max_scrollback_rows, false, false)
 }
 
-pub(crate) fn format_plain_viewport_selection(
+fn format_plain_selection(
     term: &Terminal,
-    start: (u16, u16),
-    end: (u16, u16),
+    sel: sys::GhosttySelection,
+    unwrap: bool,
+    trim: bool,
 ) -> Result<String, VtError> {
     let mut fmt: sys::GhosttyFormatter = ptr::null_mut();
     VtError::check(unsafe {
@@ -239,34 +240,22 @@ pub(crate) fn format_plain_viewport_selection(
     }
     let _guard = Guard(fmt);
 
-    let p_start = sys::GhosttyPoint {
-        tag: sys::GHOSTTY_POINT_TAG_VIEWPORT,
-        value: sys::GhosttyPointValue {
-            coordinate: sys::GhosttyPointCoordinate {
-                x: start.0,
-                y: start.1 as u32,
-            },
-        },
-    };
-    let p_end = sys::GhosttyPoint {
-        tag: sys::GHOSTTY_POINT_TAG_VIEWPORT,
-        value: sys::GhosttyPointValue {
-            coordinate: sys::GhosttyPointCoordinate {
-                x: end.0,
-                y: end.1 as u32,
-            },
-        },
-    };
-    let mut sel = sys::GhosttySelection::default();
-    VtError::check(unsafe { sys::ghostty_terminal_grid_ref(term.raw, p_start, &mut sel.start) })?;
-    VtError::check(unsafe { sys::ghostty_terminal_grid_ref(term.raw, p_end, &mut sel.end) })?;
-
     let emit = sys::GHOSTTY_FORMATTER_FORMAT_PLAIN;
     unsafe {
         VtError::check(sys::ghostty_formatter_set(
             fmt,
             sys::GHOSTTY_FORMATTER_OPT_EMIT,
             (&emit as *const sys::GhosttyFormatterFormat).cast(),
+        ))?;
+        VtError::check(sys::ghostty_formatter_set(
+            fmt,
+            sys::GHOSTTY_FORMATTER_OPT_UNWRAP,
+            (&unwrap as *const bool).cast(),
+        ))?;
+        VtError::check(sys::ghostty_formatter_set(
+            fmt,
+            sys::GHOSTTY_FORMATTER_OPT_TRIM,
+            (&trim as *const bool).cast(),
         ))?;
         VtError::check(sys::ghostty_formatter_set(
             fmt,
@@ -296,6 +285,36 @@ pub(crate) fn format_plain_viewport_selection(
         }
         Ok(String::new())
     }
+}
+
+pub(crate) fn format_plain_viewport_selection(
+    term: &Terminal,
+    start: (u16, u16),
+    end: (u16, u16),
+) -> Result<String, VtError> {
+    let p_start = sys::GhosttyPoint {
+        tag: sys::GHOSTTY_POINT_TAG_VIEWPORT,
+        value: sys::GhosttyPointValue {
+            coordinate: sys::GhosttyPointCoordinate {
+                x: start.0,
+                y: start.1 as u32,
+            },
+        },
+    };
+    let p_end = sys::GhosttyPoint {
+        tag: sys::GHOSTTY_POINT_TAG_VIEWPORT,
+        value: sys::GhosttyPointValue {
+            coordinate: sys::GhosttyPointCoordinate {
+                x: end.0,
+                y: end.1 as u32,
+            },
+        },
+    };
+    let mut sel = sys::GhosttySelection::default();
+    VtError::check(unsafe { sys::ghostty_terminal_grid_ref(term.raw, p_start, &mut sel.start) })?;
+    VtError::check(unsafe { sys::ghostty_terminal_grid_ref(term.raw, p_end, &mut sel.end) })?;
+
+    format_plain_selection(term, sel, false, true)
 }
 
 fn try_active_grid_ref(
@@ -378,79 +397,47 @@ pub fn format_plain_active_screen(term: &Terminal) -> Result<String, VtError> {
         best_ref
     };
 
-    let mut fmt: sys::GhosttyFormatter = ptr::null_mut();
-    VtError::check(unsafe {
-        sys::ghostty_formatter_terminal_new(ptr::null(), &mut fmt, term.raw)
-    })?;
-    struct Guard(sys::GhosttyFormatter);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    sys::ghostty_formatter_free(self.0);
-                }
-            }
-        }
+    let sel = sys::GhosttySelection {
+        start: start_ref,
+        end: end_ref,
+        rectangle: false,
+    };
+    let s = format_plain_selection(term, sel, true, true)?;
+    if s.contains("\r\n") {
+        Ok(s.replace("\r\n", "\n"))
+    } else {
+        Ok(s)
     }
-    let _guard = Guard(fmt);
+}
+
+/// Formats plain text on active row `cy` strictly before column `cx` (`0..cx`) via
+/// `GHOSTTY_POINT_TAG_ACTIVE` with `OPT_TRIM = false`, preserving trailing spaces before the
+/// cursor and excluding any right-side text (such as shell `RPROMPT`).
+pub fn format_plain_active_row_prefix(
+    term: &Terminal,
+    cx: u16,
+    cy: u16,
+) -> Result<String, VtError> {
+    let (cols, rows) = term.size();
+    if cx == 0 || cols == 0 || rows == 0 || cy >= rows {
+        return Ok(String::new());
+    }
+
+    let end_col = (cx - 1).min(cols - 1);
+    let row_y = cy as u32;
+    let Some(start_ref) = try_active_grid_ref(term.raw, 0, row_y)? else {
+        return Ok(String::new());
+    };
+    let Some(end_ref) = try_active_grid_ref(term.raw, end_col, row_y)? else {
+        return Ok(String::new());
+    };
 
     let sel = sys::GhosttySelection {
         start: start_ref,
         end: end_ref,
         rectangle: false,
     };
-    let emit = sys::GHOSTTY_FORMATTER_FORMAT_PLAIN;
-    let unwrap = true;
-    let trim = true;
-
-    unsafe {
-        VtError::check(sys::ghostty_formatter_set(
-            fmt,
-            sys::GHOSTTY_FORMATTER_OPT_EMIT,
-            (&emit as *const sys::GhosttyFormatterFormat).cast(),
-        ))?;
-        VtError::check(sys::ghostty_formatter_set(
-            fmt,
-            sys::GHOSTTY_FORMATTER_OPT_UNWRAP,
-            (&unwrap as *const bool).cast(),
-        ))?;
-        VtError::check(sys::ghostty_formatter_set(
-            fmt,
-            sys::GHOSTTY_FORMATTER_OPT_TRIM,
-            (&trim as *const bool).cast(),
-        ))?;
-        VtError::check(sys::ghostty_formatter_set(
-            fmt,
-            sys::GHOSTTY_FORMATTER_OPT_SELECTION,
-            (&sel as *const sys::GhosttySelection).cast(),
-        ))?;
-    }
-
-    let mut out_ptr: *mut u8 = ptr::null_mut();
-    let mut out_len: usize = 0;
-    VtError::check(unsafe {
-        sys::ghostty_formatter_format_alloc(fmt, ptr::null(), &mut out_ptr, &mut out_len)
-    })?;
-
-    if !out_ptr.is_null() && out_len > 0 {
-        let s = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(out_ptr, out_len) })
-            .into_owned();
-        unsafe {
-            sys::ghostty_free(ptr::null(), out_ptr, out_len);
-        }
-        if s.contains("\r\n") {
-            Ok(s.replace("\r\n", "\n"))
-        } else {
-            Ok(s)
-        }
-    } else {
-        if !out_ptr.is_null() {
-            unsafe {
-                sys::ghostty_free(ptr::null(), out_ptr, out_len);
-            }
-        }
-        Ok(String::new())
-    }
+    format_plain_selection(term, sel, false, false)
 }
 
 /// Removes `?1004h`, `?2048h`, and `?9001h` emitted by `ghostty_formatter` (which emits one sequence per mode).

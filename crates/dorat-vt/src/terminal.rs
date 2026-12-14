@@ -976,6 +976,12 @@ impl Terminal {
     pub fn viewport_plain_text(&self) -> Result<String, VtError> {
         crate::formatter::format_plain_active_screen(self)
     }
+
+    /// Extracts plain text on active row `cy` strictly before column `cx` (`0..cx`),
+    /// preserving trailing spaces and excluding right-side text such as `RPROMPT`.
+    pub fn active_row_prefix_text(&self, cx: u16, cy: u16) -> Result<String, VtError> {
+        crate::formatter::format_plain_active_row_prefix(self, cx, cy)
+    }
 }
 
 unsafe fn read_terminal_string(terminal: sys::GhosttyTerminal, data: sys::GhosttyTerminalData) -> String {

@@ -2978,7 +2978,7 @@ async fn test_cold_start_restart_restores_all_workspaces_screen_history_alt_curs
         "silent replay must NOT emit ghost notifications or clipboard writes; got {init_ctrls:?}"
     );
 
-    // Attach to wake Dev tab: cursor_x == 14 > 0 injects `\r\n` so row 0 is never overwritten.
+    // Attach to wake Dev tab: idle prompt `PROMPT_AFTER> ` clears in-place (`\r\x1b[2K`) so row 0 is never overwritten.
     mgr2.process_client_control(
         cid2,
         ClientControl::AttachTab {
@@ -3269,7 +3269,7 @@ async fn test_dormant_background_tab_stays_unspawned_until_attach_and_resizes_be
         "background tab MUST remain unspawned until AttachTab"
     );
 
-    // Now AttachTab to tab_bg with 132x42 -> attach_client -> resize 132x42 -> `\r\n` -> spawn PTY at 132x42!
+    // Now AttachTab to tab_bg with 132x42 -> attach_client -> resize 132x42 -> wake prefix (`\r\x1b[2K`) -> spawn PTY at 132x42!
     mgr2.process_client_control(
         cid2,
         ClientControl::AttachTab {
@@ -3318,19 +3318,19 @@ async fn test_dormant_background_tab_stays_unspawned_until_attach_and_resizes_be
             )
         })
         .expect("expected PtyResizeEvent 132x42");
-    let idx_crlf = frames
+    let idx_wake_prefix = frames
         .iter()
         .position(|f| {
             matches!(
                 f,
                 WireFrame::PtyOutput { tab_id, data, .. }
-                    if tab_id == &tab_bg_id && data.as_ref() == b"\r\n"
+                    if tab_id == &tab_bg_id && data.as_ref() == b"\r\x1b[2K"
             )
         })
-        .expect("expected wake CRLF PtyOutput when cursor_x > 0");
+        .expect("expected wake in-place prompt clear PtyOutput when cursor_x > 0 on idle prompt");
     assert!(
-        idx_sync < idx_resize && idx_resize < idx_crlf,
-        "strict wake ordering violated: sync={idx_sync}, resize={idx_resize}, crlf={idx_crlf}"
+        idx_sync < idx_resize && idx_resize < idx_wake_prefix,
+        "strict wake ordering violated: sync={idx_sync}, resize={idx_resize}, wake_prefix={idx_wake_prefix}"
     );
 
     #[cfg(unix)]
@@ -5416,4 +5416,256 @@ fn test_windows_default_shell_osc_title_detection() {
     assert!(!is_windows_default_shell_osc_title("Windows PowerShell", None));
     assert!(!is_windows_default_shell_osc_title("Command Prompt", None));
     assert!(!is_windows_default_shell_osc_title("codex", None));
+}
+
+#[test]
+fn test_dormant_wake_prefix_classifies_idle_prompts_vs_partial_output() {
+    use dorat_server::manager::dormant_wake_prefix;
+
+    assert_eq!(dormant_wake_prefix(0, ""), b"");
+    assert_eq!(dormant_wake_prefix(4, "    "), b"\r\x1b[2K");
+    assert_eq!(dormant_wake_prefix(4, ""), b"\r\x1b[2K");
+
+    for prompt in [
+        "dfbb-m5-max:~ > ",
+        "dfbb@mac ~ % ",
+        "bash-3.2$ ",
+        "root@host:/# ",
+        r"PS C:\Users\alice> ",
+        r"C:\Users\alice>",
+        r"C:\>",
+        r"D:\My Projects>",
+        "<user> ~/dorat > ",
+        "~/dorat ❯ ",
+        "➜ ",
+        "λ ",
+        "» ",
+        "› ",
+    ] {
+        assert_eq!(
+            dormant_wake_prefix(prompt.chars().count() as u16, prompt),
+            b"\r\x1b[2K",
+            "expected idle prompt classification for {prompt:?}"
+        );
+    }
+
+    for partial in [
+        "PARTIAL_NO_NEWLINE",
+        "dfbb-m5-max:~ > git st",
+        "dfbb-m5-max:~ > git st ",
+        r"C:\Users\alice> dir",
+        r"C:\Users\alice>echo >",
+        "Loading 100%",
+        "Loading 100% ",
+        "<div>",
+        "<div> ",
+        "</div> ",
+        "<br/> ",
+        "<br /> ",
+        "foo>bar",
+    ] {
+        assert_eq!(
+            dormant_wake_prefix(partial.chars().count() as u16, partial),
+            b"\r\n",
+            "expected partial output classification for {partial:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_dormant_wake_replaces_idle_prompt_in_place_without_phantom_enter() {
+    let tmp = TempDirGuard::new("v2-dormant-wake-idle-prompt");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+
+    let tab_id: String;
+    {
+        let mgr1 = ServerManager::new(opts.clone()).expect("start server #1");
+        let (_, tabs, _) = mgr1.workspaces_snapshot();
+        tab_id = tabs[0].id.clone();
+
+        mgr1.spawn_custom_command_in_tab(
+            &tab_id,
+            Some("/bin/sh".to_string()),
+            vec!["-c".to_string(), "stty -echo; sleep 30".to_string()],
+            None,
+        )
+        .expect("park shell on tab");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        mgr1.inject_tab_output(
+            &tab_id,
+            b"\x1b[2J\x1b[1;1HPREV_OUTPUT_LINE\r\ndfbb-m5-max:~ > ".to_vec(),
+        );
+        let sess1 = mgr1.tab_session(&tab_id).unwrap();
+        assert_eq!(sess1.cursor_position(), (16, 1));
+        mgr1.shutdown();
+    }
+
+    let mgr2 = ServerManager::new(opts).expect("start server #2");
+    let sess2 = mgr2.tab_session(&tab_id).unwrap();
+    assert!(sess2.is_dormant() && !sess2.has_live_pty());
+
+    let (cid2, mut out2) = mgr2.register_client(true, None);
+    mgr2.process_client_control(
+        cid2,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut out2);
+
+    mgr2.process_client_control(
+        cid2,
+        ClientControl::AttachTab {
+            tab_id: tab_id.clone(),
+            last_seq: None,
+            prefer_snapshot: true,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+            reason: Some(ResizeReason::DesktopTabSwitch),
+        },
+    )
+    .await
+    .unwrap();
+
+    let frames = drain_available_frames(&mut out2);
+    let has_in_place_clear = frames.iter().any(|f| {
+        matches!(
+            f,
+            WireFrame::PtyOutput { tab_id: tid, data, .. }
+                if tid == &tab_id && data.as_ref() == b"\r\x1b[2K"
+        )
+    });
+    let has_crlf = frames.iter().any(|f| {
+        matches!(
+            f,
+            WireFrame::PtyOutput { tab_id: tid, data, .. }
+                if tid == &tab_id && data.as_ref() == b"\r\n"
+        )
+    });
+    assert!(
+        has_in_place_clear && !has_crlf,
+        "dormant idle prompt wake must emit \\r\\x1b[2K and never \\r\\n; frames={frames:?}"
+    );
+
+    let screen = sess2.viewport_plain_text().unwrap();
+    let first_line = screen.lines().next().unwrap_or("");
+    assert_eq!(
+        first_line, "PREV_OUTPUT_LINE",
+        "PREV_OUTPUT_LINE must stay intact on row 0; got:\n{screen}"
+    );
+    assert!(
+        !screen.contains("dfbb-m5-max:~ > "),
+        "dead saved prompt must be cleared in place on row 1; got:\n{screen}"
+    );
+    assert_eq!(
+        sess2.cursor_position().1,
+        1,
+        "woken shell must draw on row 1 without phantom Enter; got cursor {:?}",
+        sess2.cursor_position()
+    );
+
+    mgr2.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_dormant_wake_preserves_partial_non_prompt_output_with_crlf() {
+    let tmp = TempDirGuard::new("v2-dormant-wake-partial-output");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+
+    let tab_id: String;
+    {
+        let mgr1 = ServerManager::new(opts.clone()).expect("start server #1");
+        let (_, tabs, _) = mgr1.workspaces_snapshot();
+        tab_id = tabs[0].id.clone();
+
+        mgr1.spawn_custom_command_in_tab(
+            &tab_id,
+            Some("/bin/sh".to_string()),
+            vec!["-c".to_string(), "stty -echo; sleep 30".to_string()],
+            None,
+        )
+        .expect("park shell on tab");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        mgr1.inject_tab_output(&tab_id, b"\x1b[2J\x1b[1;1HPARTIAL_BG_OUTPUT".to_vec());
+        let sess1 = mgr1.tab_session(&tab_id).unwrap();
+        assert_eq!(sess1.cursor_position(), (17, 0));
+        mgr1.shutdown();
+    }
+
+    let mgr2 = ServerManager::new(opts).expect("start server #2");
+    let sess2 = mgr2.tab_session(&tab_id).unwrap();
+    assert!(sess2.is_dormant() && !sess2.has_live_pty());
+
+    let (cid2, mut out2) = mgr2.register_client(true, None);
+    mgr2.process_client_control(
+        cid2,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut out2);
+
+    mgr2.process_client_control(
+        cid2,
+        ClientControl::AttachTab {
+            tab_id: tab_id.clone(),
+            last_seq: None,
+            prefer_snapshot: true,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+            reason: Some(ResizeReason::DesktopTabSwitch),
+        },
+    )
+    .await
+    .unwrap();
+
+    let frames = drain_available_frames(&mut out2);
+    let has_crlf = frames.iter().any(|f| {
+        matches!(
+            f,
+            WireFrame::PtyOutput { tab_id: tid, data, .. }
+                if tid == &tab_id && data.as_ref() == b"\r\n"
+        )
+    });
+    assert!(
+        has_crlf,
+        "dormant partial output wake must emit \\r\\n; frames={frames:?}"
+    );
+
+    let screen = sess2.viewport_plain_text().unwrap();
+    assert!(
+        screen.contains("PARTIAL_BG_OUTPUT"),
+        "partial non-prompt output must remain visible on row 0; got:\n{screen}"
+    );
+    assert!(
+        sess2.cursor_position().1 >= 1,
+        "woken shell must move to row >= 1 to preserve partial output; got cursor {:?}",
+        sess2.cursor_position()
+    );
+
+    mgr2.shutdown();
 }

@@ -5,7 +5,8 @@ pub mod snapshot;
 pub mod terminal;
 
 pub use formatter::{
-    format_plain_active_screen, format_primary_screen_replay, format_vt_replay,
+    format_plain_active_row_prefix, format_plain_active_screen, format_primary_screen_replay,
+    format_vt_replay,
 };
 pub use input::{
     KeyAction, KeyEncoder, KeyInput, Mods, MouseAction, MouseButton, MouseEncoder, MouseInput,
