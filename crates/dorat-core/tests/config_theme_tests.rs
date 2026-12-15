@@ -8,8 +8,9 @@ use dorat_core::builtin_themes::{
 };
 use dorat_core::config::{
     BUNDLED_FONT_BOLD, BUNDLED_FONT_REGULAR, Config, ConfigPatch, ConfigWriteError,
-    DEFAULT_MINIMUM_CONTRAST, MAX_MINIMUM_CONTRAST, MIN_MINIMUM_CONTRAST, RemoteConfig,
-    default_config_path, load_config_lenient, order_available_fonts, parse_config_lenient,
+    DEFAULT_MINIMUM_CONTRAST, DEFAULT_UI_FONT_SIZE, MAX_MINIMUM_CONTRAST, MAX_UI_FONT_SIZE,
+    MIN_MINIMUM_CONTRAST, MIN_UI_FONT_SIZE, RemoteConfig, default_config_path,
+    default_font_family, load_config_lenient, order_available_fonts, parse_config_lenient,
     update_config_in_place, update_config_in_place_batch,
 };
 use dorat_core::theme::{
@@ -962,7 +963,10 @@ fn test_no_min_contrast_char_and_nerd_font_symbol_ranges() {
     for range in [
         0x2500u32..=0x257F,
         0x2580u32..=0x259F,
-        0xE0B0u32..=0xE0D7,
+        0x25A0u32..=0x25FF,
+        0x2800u32..=0x28FF,
+        0xE0A0u32..=0xE0D7,
+        0xEE00u32..=0xEE0B,
         0x1FB00u32..=0x1FBFF,
         0x1CC00u32..=0x1CEBF,
     ] {
@@ -982,9 +986,13 @@ fn test_no_min_contrast_char_and_nerd_font_symbol_ranges() {
         ' ',
         '中',
         '\u{24FF}',
-        '\u{25A0}',
-        '\u{E0AF}',
+        '\u{2600}',
+        '\u{27FF}',
+        '\u{2900}',
+        '\u{E09F}',
         '\u{E0D8}',
+        '\u{EDFF}',
+        '\u{EE0C}',
         '\u{1FAFF}',
         '\u{1FC00}',
         '\u{1CBFF}',
@@ -1002,8 +1010,10 @@ fn test_no_min_contrast_char_and_nerd_font_symbol_ranges() {
         '\u{E000}',
         '\u{E050}',
         '\u{E0AF}',
-        '\u{E0C0}',
-        '\u{E0D7}',
+        '\u{E0C9}',
+        '\u{E0D8}',
+        '\u{EDFF}',
+        '\u{EE0C}',
         '\u{F012}',
         '\u{F8FF}',
         '\u{F0000}',
@@ -1050,6 +1060,211 @@ fn test_no_min_contrast_char_and_nerd_font_symbol_ranges() {
             !is_nerd_font_symbol(ch),
             "expected U+{:04X} NOT to be recognized as Nerd Font symbol",
             u32::from(ch)
+        );
+    }
+}
+
+#[test]
+fn test_ui_font_config_defaults_clamping_and_toml_patch() {
+    let tmp = TempDir::new("ui-font");
+    let cfg_path = tmp.path().join("config.toml");
+
+    // 1. Constants & Config::default()
+    assert_eq!(DEFAULT_UI_FONT_SIZE, 13.0);
+    assert_eq!(MIN_UI_FONT_SIZE, 10.0);
+    assert_eq!(MAX_UI_FONT_SIZE, 32.0);
+    let def = Config::default();
+    assert_eq!(def.ui_font_family, default_font_family());
+    assert_eq!(def.ui_font_size, DEFAULT_UI_FONT_SIZE);
+
+    // 2. Serde default when omitted
+    let from_empty: Config = toml::from_str("").expect("serde empty config");
+    assert_eq!(from_empty.ui_font_family, default_font_family());
+    assert_eq!(from_empty.ui_font_size, DEFAULT_UI_FONT_SIZE);
+
+    // 3. materialize_missing_defaults writes ui_font_family and ui_font_size
+    update_config_in_place_batch(&cfg_path, &def, &[]).expect("materialize defaults");
+    let raw = fs::read_to_string(&cfg_path).expect("read materialized config");
+    assert!(
+        raw.contains(&format!("ui_font_family = \"{}\"", default_font_family())),
+        "expected materialized ui_font_family in:\n{raw}"
+    );
+    assert!(
+        raw.contains("ui_font_size = 13"),
+        "expected materialized ui_font_size in:\n{raw}"
+    );
+    let (loaded, warns) = load_config_lenient(&cfg_path);
+    assert!(warns.is_empty(), "unexpected warnings: {warns:?}");
+    assert_eq!(loaded.ui_font_family, default_font_family());
+    assert_eq!(loaded.ui_font_size, 13.0);
+
+    // 4. Lenient parsing: valid values, finite out-of-range clamping, non-finite & empty fallback
+    let (valid_cfg, valid_warns) =
+        parse_config_lenient("ui_font_family = \"Inter\"\nui_font_size = 18.5\n");
+    assert!(valid_warns.is_empty(), "unexpected warnings: {valid_warns:?}");
+    assert_eq!(valid_cfg.ui_font_family, "Inter");
+    assert_eq!(valid_cfg.ui_font_size, 18.5);
+
+    let (min_int_cfg, min_int_warns) = parse_config_lenient("ui_font_size = 10\n");
+    assert!(min_int_warns.is_empty());
+    assert_eq!(min_int_cfg.ui_font_size, 10.0);
+
+    let (max_int_cfg, max_int_warns) = parse_config_lenient("ui_font_size = 32\n");
+    assert!(max_int_warns.is_empty());
+    assert_eq!(max_int_cfg.ui_font_size, 32.0);
+
+    let (low_cfg, low_warns) = parse_config_lenient("ui_font_size = 6.0\n");
+    assert_eq!(low_cfg.ui_font_size, MIN_UI_FONT_SIZE);
+    assert!(low_warns.iter().any(|w| w.key == "ui_font_size"));
+
+    let (high_cfg, high_warns) = parse_config_lenient("ui_font_size = 64.0\n");
+    assert_eq!(high_cfg.ui_font_size, MAX_UI_FONT_SIZE);
+    assert!(high_warns.iter().any(|w| w.key == "ui_font_size"));
+
+    let (huge_cfg, huge_warns) = parse_config_lenient("ui_font_size = 1e300\n");
+    assert_eq!(huge_cfg.ui_font_size, MAX_UI_FONT_SIZE);
+    assert!(huge_warns.iter().any(|w| w.key == "ui_font_size"));
+
+    for bad_size_toml in [
+        "ui_font_size = nan\n",
+        "ui_font_size = inf\n",
+        "ui_font_size = -inf\n",
+        "ui_font_size = \"large\"\n",
+    ] {
+        let (cfg, warnings) = parse_config_lenient(bad_size_toml);
+        assert_eq!(
+            cfg.ui_font_size, DEFAULT_UI_FONT_SIZE,
+            "invalid `{bad_size_toml}` must fall back to default"
+        );
+        assert!(
+            warnings.iter().any(|w| w.key == "ui_font_size"),
+            "invalid `{bad_size_toml}` must warn on ui_font_size, got {warnings:?}"
+        );
+    }
+
+    for bad_family_toml in ["ui_font_family = \"\"\n", "ui_font_family = \"   \"\n", "ui_font_family = 42\n"] {
+        let (cfg, warnings) = parse_config_lenient(bad_family_toml);
+        assert_eq!(cfg.ui_font_family, default_font_family());
+        assert!(
+            warnings.iter().any(|w| w.key == "ui_font_family"),
+            "invalid `{bad_family_toml}` must warn on ui_font_family, got {warnings:?}"
+        );
+    }
+
+    // 5. ConfigPatch Debug + comment-preserving in-place patching + patch clamping
+    let commented_path = tmp.path().join("commented.toml");
+    fs::write(
+        &commented_path,
+        "# UI font settings\nui_font_family = \"Menlo\" # keep comment\nui_font_size = 14.0 # keep size comment\n",
+    )
+    .expect("write commented config");
+
+    let fam_patch = ConfigPatch::UiFontFamily("SF Pro Text".to_string());
+    let size_patch = ConfigPatch::UiFontSize(22.5);
+    assert!(format!("{fam_patch:?}").contains("UiFontFamily") && format!("{fam_patch:?}").contains("SF Pro Text"));
+    assert!(format!("{size_patch:?}").contains("UiFontSize") && format!("{size_patch:?}").contains("22.5"));
+
+    update_config_in_place(&commented_path, fam_patch).expect("patch ui_font_family");
+    update_config_in_place(&commented_path, size_patch).expect("patch ui_font_size");
+    let patched_text = fs::read_to_string(&commented_path).expect("read patched config");
+    assert!(patched_text.contains("# UI font settings"));
+    assert!(patched_text.contains("# keep comment"));
+    assert!(patched_text.contains("# keep size comment"));
+
+    let (reloaded, reload_warns) = load_config_lenient(&commented_path);
+    assert!(reload_warns.is_empty(), "unexpected warnings: {reload_warns:?}");
+    assert_eq!(reloaded.ui_font_family, "SF Pro Text");
+    assert_eq!(reloaded.ui_font_size, 22.5);
+
+    // Patch clamping & non-finite / empty normalization
+    update_config_in_place(&commented_path, ConfigPatch::UiFontSize(4.0)).expect("clamp low");
+    assert_eq!(load_config_lenient(&commented_path).0.ui_font_size, MIN_UI_FONT_SIZE);
+
+    update_config_in_place(&commented_path, ConfigPatch::UiFontSize(99.0)).expect("clamp high");
+    assert_eq!(load_config_lenient(&commented_path).0.ui_font_size, MAX_UI_FONT_SIZE);
+
+    update_config_in_place(&commented_path, ConfigPatch::UiFontSize(f32::NAN)).expect("reset nan");
+    assert_eq!(load_config_lenient(&commented_path).0.ui_font_size, DEFAULT_UI_FONT_SIZE);
+
+    update_config_in_place(&commented_path, ConfigPatch::UiFontSize(f32::INFINITY))
+        .expect("reset inf");
+    assert_eq!(load_config_lenient(&commented_path).0.ui_font_size, DEFAULT_UI_FONT_SIZE);
+
+    update_config_in_place(&commented_path, ConfigPatch::UiFontFamily("   ".to_string()))
+        .expect("normalize blank family");
+    let (blank_reloaded, blank_warns) = load_config_lenient(&commented_path);
+    assert!(blank_warns.is_empty(), "normalized blank family should reload cleanly: {blank_warns:?}");
+    assert_eq!(blank_reloaded.ui_font_family, default_font_family());
+}
+
+#[test]
+fn test_theme_sprite_exempts_and_nerd_symbol_boundaries() {
+    // 1. no_min_contrast_char covers all new sprite ranges and rejects immediate neighbors
+    for range in [
+        0x25A0u32..=0x25FF,
+        0x2800u32..=0x28FF,
+        0xE0A0u32..=0xE0D7,
+        0xEE00u32..=0xEE0B,
+    ] {
+        for cp in range {
+            let ch = char::from_u32(cp).expect("valid scalar");
+            assert!(
+                no_min_contrast_char(ch),
+                "expected sprite U+{cp:04X} to be exempt from minimum_contrast"
+            );
+        }
+    }
+    for cp in [0x24FFu32, 0x2600, 0x27FF, 0x2900, 0xE09F, 0xE0D8, 0xEDFF, 0xEE0C] {
+        let ch = char::from_u32(cp).expect("valid scalar");
+        assert!(
+            !no_min_contrast_char(ch),
+            "expected boundary neighbor U+{cp:04X} NOT to be exempt from minimum_contrast"
+        );
+    }
+
+    // 2. is_nerd_font_symbol excludes ONLY implemented Sprite Font PUA codepoints across all of U+E000..=U+F8FF
+    let is_implemented_sprite_pua = |cp: u32| -> bool {
+        matches!(
+            cp,
+            0xE0A0..=0xE0A3
+                | 0xE0B0..=0xE0C8
+                | 0xE0CA
+                | 0xE0CC..=0xE0D2
+                | 0xE0D4
+                | 0xE0D6..=0xE0D7
+                | 0xEE00..=0xEE0B
+        )
+    };
+
+    for cp in 0xE000u32..=0xF8FF {
+        let ch = char::from_u32(cp).expect("valid BMP PUA scalar");
+        let expected_nerd = !is_implemented_sprite_pua(cp);
+        assert_eq!(
+            is_nerd_font_symbol(ch),
+            expected_nerd,
+            "U+{cp:04X}: expected is_nerd_font_symbol={expected_nerd}"
+        );
+    }
+
+    // Explicitly double-check critical boundaries: unassigned holes, E0A4..=E0AF, E0D8..=EDFF, EE0C..=F8FF, astral PUA
+    for cp in [
+        0xE09Fu32, 0xE0A4, 0xE0AF, 0xE0C9, 0xE0CB, 0xE0D3, 0xE0D5, 0xE0D8, 0xEDFF, 0xEE0C,
+        0xF8FF, 0xF0000, 0xFFFFD,
+    ] {
+        let ch = char::from_u32(cp).expect("valid scalar");
+        assert!(
+            is_nerd_font_symbol(ch),
+            "expected U+{cp:04X} to remain a Nerd Font symbol"
+        );
+    }
+    for cp in [
+        0xE0A0u32, 0xE0A3, 0xE0B0, 0xE0BF, 0xE0C0, 0xE0C8, 0xE0CA, 0xE0CC, 0xE0D2, 0xE0D4,
+        0xE0D6, 0xE0D7, 0xEE00, 0xEE0B,
+    ] {
+        let ch = char::from_u32(cp).expect("valid scalar");
+        assert!(
+            !is_nerd_font_symbol(ch),
+            "expected implemented Sprite Font U+{cp:04X} to be excluded from is_nerd_font_symbol"
         );
     }
 }

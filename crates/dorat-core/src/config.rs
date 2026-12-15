@@ -20,6 +20,9 @@ pub const BUNDLED_FONT_NAMES: &[&str] = &[BUNDLED_FONT_REGULAR, BUNDLED_FONT_BOL
 pub const DEFAULT_FONT_SIZE: f32 = 13.0;
 pub const MIN_FONT_SIZE: f32 = 6.0;
 pub const MAX_FONT_SIZE: f32 = 96.0;
+pub const DEFAULT_UI_FONT_SIZE: f32 = 13.0;
+pub const MIN_UI_FONT_SIZE: f32 = 10.0;
+pub const MAX_UI_FONT_SIZE: f32 = 32.0;
 pub const DEFAULT_OPACITY: f32 = 1.0;
 pub const MIN_OPACITY: f32 = 0.1;
 pub const MAX_OPACITY: f32 = 1.0;
@@ -115,6 +118,14 @@ pub fn is_valid_search_url_template(template: &str) -> bool {
     !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+fn default_ui_font_family() -> String {
+    default_font_family().to_string()
+}
+
+fn default_ui_font_size() -> f32 {
+    DEFAULT_UI_FONT_SIZE
+}
+
 fn default_minimum_contrast() -> f32 {
     DEFAULT_MINIMUM_CONTRAST
 }
@@ -127,6 +138,10 @@ pub struct Config {
     pub theme: String,
     pub font_family: String,
     pub font_size: f32,
+    #[serde(default = "default_ui_font_family")]
+    pub ui_font_family: String,
+    #[serde(default = "default_ui_font_size")]
+    pub ui_font_size: f32,
     pub opacity: f32,
     #[serde(default = "default_minimum_contrast")]
     pub minimum_contrast: f32,
@@ -152,6 +167,8 @@ impl Default for Config {
             theme: DEFAULT_THEME.to_string(),
             font_family: default_font_family().to_string(),
             font_size: DEFAULT_FONT_SIZE,
+            ui_font_family: default_font_family().to_string(),
+            ui_font_size: DEFAULT_UI_FONT_SIZE,
             opacity: DEFAULT_OPACITY,
             minimum_contrast: DEFAULT_MINIMUM_CONTRAST,
             scrollback_max_bytes: DEFAULT_SCROLLBACK_MAX_BYTES,
@@ -285,6 +302,8 @@ pub enum ConfigPatch {
     Theme(String),
     FontFamily(String),
     FontSize(f32),
+    UiFontFamily(String),
+    UiFontSize(f32),
     Opacity(f32),
     MinimumContrast(f32),
     ScrollbackMaxBytes(usize),
@@ -309,6 +328,8 @@ impl fmt::Debug for ConfigPatch {
             Self::Theme(v) => f.debug_tuple("Theme").field(v).finish(),
             Self::FontFamily(v) => f.debug_tuple("FontFamily").field(v).finish(),
             Self::FontSize(v) => f.debug_tuple("FontSize").field(v).finish(),
+            Self::UiFontFamily(v) => f.debug_tuple("UiFontFamily").field(v).finish(),
+            Self::UiFontSize(v) => f.debug_tuple("UiFontSize").field(v).finish(),
             Self::Opacity(v) => f.debug_tuple("Opacity").field(v).finish(),
             Self::MinimumContrast(v) => f.debug_tuple("MinimumContrast").field(v).finish(),
             Self::ScrollbackMaxBytes(v) => f.debug_tuple("ScrollbackMaxBytes").field(v).finish(),
@@ -427,6 +448,46 @@ pub fn parse_config_lenient(text: &str) -> (Config, Vec<ConfigWarning>) {
                     format!("must be between {MIN_FONT_SIZE} and {MAX_FONT_SIZE}"),
                 ),
                 None => push_warn(&mut warnings, "font_size", "expected a number"),
+            },
+            "ui_font_family" => match val.as_str() {
+                Some(s) if !s.trim().is_empty() => cfg.ui_font_family = s.trim().to_string(),
+                Some(_) => {
+                    cfg.ui_font_family = default_font_family().to_string();
+                    push_warn(
+                        &mut warnings,
+                        "ui_font_family",
+                        "must be a non-empty string",
+                    );
+                }
+                None => push_warn(&mut warnings, "ui_font_family", "expected a string"),
+            },
+            "ui_font_size" => match as_f64(val) {
+                Some(v)
+                    if v.is_finite()
+                        && (f64::from(MIN_UI_FONT_SIZE)..=f64::from(MAX_UI_FONT_SIZE))
+                            .contains(&v) =>
+                {
+                    cfg.ui_font_size = v as f32;
+                }
+                Some(v) if v.is_finite() => {
+                    cfg.ui_font_size = v
+                        .clamp(f64::from(MIN_UI_FONT_SIZE), f64::from(MAX_UI_FONT_SIZE))
+                        as f32;
+                    push_warn(
+                        &mut warnings,
+                        "ui_font_size",
+                        format!("clamped to range {MIN_UI_FONT_SIZE}..={MAX_UI_FONT_SIZE}"),
+                    );
+                }
+                Some(_) => {
+                    cfg.ui_font_size = DEFAULT_UI_FONT_SIZE;
+                    push_warn(
+                        &mut warnings,
+                        "ui_font_size",
+                        format!("must be a finite number between {MIN_UI_FONT_SIZE} and {MAX_UI_FONT_SIZE}"),
+                    );
+                }
+                None => push_warn(&mut warnings, "ui_font_size", "expected a number"),
             },
             "opacity" => match as_f64(val) {
                 Some(v)
@@ -861,6 +922,16 @@ fn materialize_missing_defaults(doc: &mut DocumentMut, defaults: &Config) {
     );
     insert_root_if_missing(
         root,
+        "ui_font_family",
+        EditValue::from(defaults.ui_font_family.as_str()),
+    );
+    insert_root_if_missing(
+        root,
+        "ui_font_size",
+        EditValue::from(clean_f32_to_f64(defaults.ui_font_size)),
+    );
+    insert_root_if_missing(
+        root,
         "opacity",
         EditValue::from(clean_f32_to_f64(defaults.opacity)),
     );
@@ -1053,6 +1124,32 @@ fn apply_patch(doc: &mut DocumentMut, patch: ConfigPatch) {
             };
             let num = clean_f32_to_f64(clamped);
             set_table_value_preserving_decor(doc.as_table_mut(), "font_size", EditValue::from(num));
+        }
+        ConfigPatch::UiFontFamily(val) => {
+            let trimmed = val.trim();
+            let effective = if trimmed.is_empty() {
+                default_font_family()
+            } else {
+                trimmed
+            };
+            set_table_value_preserving_decor(
+                doc.as_table_mut(),
+                "ui_font_family",
+                EditValue::from(effective),
+            );
+        }
+        ConfigPatch::UiFontSize(val) => {
+            let clamped = if val.is_finite() {
+                val.clamp(MIN_UI_FONT_SIZE, MAX_UI_FONT_SIZE)
+            } else {
+                DEFAULT_UI_FONT_SIZE
+            };
+            let num = clean_f32_to_f64(clamped);
+            set_table_value_preserving_decor(
+                doc.as_table_mut(),
+                "ui_font_size",
+                EditValue::from(num),
+            );
         }
         ConfigPatch::Opacity(val) => {
             let clamped = if val.is_finite() {

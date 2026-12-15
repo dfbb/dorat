@@ -314,7 +314,7 @@ pub(crate) fn format_plain_viewport_selection(
     VtError::check(unsafe { sys::ghostty_terminal_grid_ref(term.raw, p_start, &mut sel.start) })?;
     VtError::check(unsafe { sys::ghostty_terminal_grid_ref(term.raw, p_end, &mut sel.end) })?;
 
-    format_plain_selection(term, sel, false, true)
+    format_plain_selection(term, sel, true, true)
 }
 
 fn try_active_grid_ref(

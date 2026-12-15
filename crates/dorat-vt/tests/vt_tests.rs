@@ -1037,3 +1037,66 @@ fn test_active_row_prefix_text_preserves_trailing_space_and_excludes_rprompt() {
         "after-scroll > "
     );
 }
+
+#[test]
+fn test_selection_unwraps_soft_wrapped_lines_and_preserves_hard_newlines() {
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 80,
+            rows: 12,
+            scrollback_max_bytes: 2 * 1024 * 1024,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("create terminal");
+
+    // 1. 120-char ASCII line soft-wraps across row 0 (80 cols) and row 1 (40 cols).
+    let ascii_120 = format!("{}{}", "a".repeat(80), "b".repeat(40));
+    term.vt_write(ascii_120.as_bytes());
+    // Hard newline followed by a short line on row 2.
+    term.vt_write(b"\r\nhard-next-line\r\n");
+
+    // 2. Wide CJK line soft-wrapping across row 3 (40 chars = 80 cells) and row 4 (10 chars = 20 cells).
+    let cjk_even: String = "汉".repeat(40) + &"字".repeat(10);
+    term.vt_write(cjk_even.as_bytes());
+    term.vt_write(b"\r\n");
+
+    // 3. Odd-column wide CJK soft wrap: leading 'x' + 45 CJK chars triggers spacer wrap at col 79
+    //    between row 5 (1 + 39*2 = 79 cells + 1 spacer) and row 6 (6*2 = 12 cells).
+    let cjk_spacer: String = format!("x{}{}", "中".repeat(39), "文".repeat(6));
+    term.vt_write(cjk_spacer.as_bytes());
+    term.vt_write(b"\r\ntail");
+
+    // Soft-wrapped 120-char ASCII line unwraps without a newline.
+    let unwrapped_ascii = term
+        .extract_selection_text((0, 0), (39, 1))
+        .expect("extract soft-wrapped ASCII");
+    assert_eq!(unwrapped_ascii, ascii_120);
+    assert!(!unwrapped_ascii.contains('\n'));
+
+    // Selection spanning soft wrap + hard \r\n unwraps the soft wrap and preserves the hard newline.
+    let ascii_plus_hard = term
+        .extract_selection_text((0, 0), (13, 2))
+        .expect("extract ASCII + hard newline");
+    assert_eq!(ascii_plus_hard, format!("{ascii_120}\nhard-next-line"));
+
+    // Exact-width CJK soft wrap unwraps cleanly without inserting a newline.
+    let unwrapped_cjk_even = term
+        .extract_selection_text((0, 3), (19, 4))
+        .expect("extract even-boundary CJK soft wrap");
+    assert_eq!(unwrapped_cjk_even, cjk_even);
+    assert!(!unwrapped_cjk_even.contains('\n'));
+
+    // Spacer-wrapped wide CJK line unwraps cleanly and preserves the subsequent hard newline.
+    let unwrapped_cjk_spacer = term
+        .extract_selection_text((0, 5), (11, 6))
+        .expect("extract spacer-wrapped CJK soft wrap");
+    assert_eq!(unwrapped_cjk_spacer, cjk_spacer);
+    assert!(!unwrapped_cjk_spacer.contains('\n'));
+
+    let cjk_spacer_plus_tail = term
+        .extract_selection_text((0, 5), (3, 7))
+        .expect("extract spacer-wrapped CJK + hard newline");
+    assert_eq!(cjk_spacer_plus_tail, format!("{cjk_spacer}\ntail"));
+}

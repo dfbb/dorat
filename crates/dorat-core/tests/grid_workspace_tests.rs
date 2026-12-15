@@ -5,8 +5,8 @@ use dorat_core::grid::{
     compute_viewport_transform, inverse_map_point,
 };
 use dorat_core::workspace::{
-    CloseTabOutcome, StoreError, TabAgentStatus, TabExitState, TabMeta, WorkspaceStore,
-    parse_osc7_uri_to_local_path,
+    CloseTabOutcome, DEFAULT_WORKSPACE_NAME, StoreError, TabAgentStatus, TabExitState, TabMeta,
+    WorkspaceStore, cwd_display_leaf, parse_osc7_uri_to_local_path,
 };
 
 #[test]
@@ -142,11 +142,14 @@ fn test_aspect_fit_inverse_hit_test_and_portrait_fill() {
 
 #[test]
 fn test_workspace_lifecycle_1a_and_named_json_persistence() {
-    // Initial unnamed workspace with 1 tab.
+    // Initial workspace receives default name "Workspace" with 1 tab.
     let (mut store, unnamed_ws, tab1) = WorkspaceStore::new_with_initial_unnamed();
     assert_eq!(store.workspaces().len(), 1);
     assert_eq!(store.tabs().len(), 1);
-    assert_eq!(store.workspace(&unnamed_ws).unwrap().name, None);
+    assert_eq!(
+        store.workspace(&unnamed_ws).unwrap().name.as_deref(),
+        Some(DEFAULT_WORKSPACE_NAME)
+    );
 
     // Add a second tab to the unnamed workspace; closing one must keep the unnamed workspace alive.
     let tab2 = store
@@ -268,9 +271,13 @@ fn test_workspace_lifecycle_1a_and_named_json_persistence() {
     assert_eq!(unnamed_ref.last_active_tab_id, None);
     assert!(store.tab(&tab2).is_none());
 
-    // Create another temporary unnamed workspace so we can verify legacy named-only JSON excludes unnamed workspaces.
+    // Create another default-named workspace -> deduplicated as "Workspace-1".
     let (temp_unnamed_ws, _temp_tab) =
         store.create_workspace(None, "#6c7086".into(), "terminal".into());
+    assert_eq!(
+        store.workspace(&temp_unnamed_ws).unwrap().name.as_deref(),
+        Some("Workspace-1")
+    );
     assert_eq!(store.workspaces().len(), 4);
 
     // Update named workspace metadata.
@@ -303,9 +310,16 @@ fn test_workspace_lifecycle_1a_and_named_json_persistence() {
 
     let loaded = WorkspaceStore::load_named_workspaces(&json_path).unwrap();
 
-    // Only the 2 named workspaces must be present; temp_unnamed_ws must NOT be persisted.
-    assert_eq!(loaded.workspaces().len(), 2);
-    assert!(loaded.workspace(&temp_unnamed_ws).is_none());
+    // All 4 workspaces are named ("Workspace", "Notes", "Work", "Workspace-1").
+    assert_eq!(loaded.workspaces().len(), 4);
+    assert_eq!(
+        loaded.workspace(&unnamed_ws).unwrap().name.as_deref(),
+        Some(DEFAULT_WORKSPACE_NAME)
+    );
+    assert_eq!(
+        loaded.workspace(&temp_unnamed_ws).unwrap().name.as_deref(),
+        Some("Workspace-1")
+    );
 
     // Empty named workspace "Notes" persists empty (no zombie tab created).
     let loaded_notes = loaded.workspace(&empty_named_ws).unwrap();
@@ -390,6 +404,10 @@ fn test_workspace_lifecycle_1a_and_named_json_persistence() {
     );
     assert!(store.workspace(&promoted_ws).is_some());
     assert!(store.workspace(&promoted_ws).unwrap().tab_ids.is_empty());
+    // Legacy save_named_workspaces still excludes explicitly unnamed (name: None) workspaces.
+    store.save_named_workspaces(&json_path).unwrap();
+    let reloaded_with_demoted = WorkspaceStore::load_named_workspaces(&json_path).unwrap();
+    assert!(reloaded_with_demoted.workspace(&promoted_ws).is_none());
     // Deleting the now-empty unnamed workspace explicitly succeeds.
     assert!(store.delete_workspace(&promoted_ws).unwrap().is_empty());
     assert!(store.workspace(&promoted_ws).is_none());
@@ -402,8 +420,10 @@ fn test_workspace_lifecycle_1a_and_named_json_persistence() {
         .collect();
     assert_eq!(entries_after_overwrite, vec!["workspaces.json".to_string()]);
     let reloaded_after_delete = WorkspaceStore::load_named_workspaces(&json_path).unwrap();
-    assert_eq!(reloaded_after_delete.workspaces().len(), 1);
-    assert_eq!(reloaded_after_delete.workspaces()[0].id, empty_named_ws);
+    assert_eq!(reloaded_after_delete.workspaces().len(), 3);
+    assert!(reloaded_after_delete.workspace(&unnamed_ws).is_some());
+    assert!(reloaded_after_delete.workspace(&empty_named_ws).is_some());
+    assert!(reloaded_after_delete.workspace(&temp_unnamed_ws).is_some());
 
     // Loading non-existent file returns empty store; corrupt JSON returns Err.
     let missing_loaded =
@@ -1029,4 +1049,162 @@ fn test_initial_title_persists_and_loads_legacy_state_without_field() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_workspace_default_name_and_collision_suffixes() {
+    // Public export sanity checks
+    assert_eq!(DEFAULT_WORKSPACE_NAME, "Workspace");
+    assert_eq!(cwd_display_leaf("/Users/dev/dorat/"), Some("dorat"));
+    assert_eq!(cwd_display_leaf("C:\\Users\\dev\\proj\\"), Some("proj"));
+    assert_eq!(cwd_display_leaf("   "), None);
+
+    // 1. Sequential default workspace creation deduplicates: Workspace, Workspace-1, Workspace-2, Workspace-3
+    let mut store = WorkspaceStore::new_empty();
+    let (ws0, _t0) = store.create_workspace(None, "#89b4fa".into(), "terminal".into());
+    let (ws1, t1) = store.create_workspace(None, "#89b4fa".into(), "terminal".into());
+    let (ws2, _t2) =
+        store.create_workspace(Some("   ".into()), "#89b4fa".into(), "terminal".into());
+    let ws3 = store.create_empty_workspace(None, None, None);
+
+    assert_eq!(store.workspace(&ws0).unwrap().name.as_deref(), Some("Workspace"));
+    assert_eq!(store.workspace(&ws1).unwrap().name.as_deref(), Some("Workspace-1"));
+    assert_eq!(store.workspace(&ws2).unwrap().name.as_deref(), Some("Workspace-2"));
+    assert_eq!(ws3.name.as_deref(), Some("Workspace-3"));
+
+    // Deleting Workspace-1 frees the smallest gap for reuse.
+    store.close_tab(&t1).unwrap();
+    store.delete_workspace(&ws1).unwrap();
+    let ws_reused = store.create_empty_workspace(None, None, None);
+    assert_eq!(ws_reused.name.as_deref(), Some("Workspace-1"));
+
+    // 2. Explicit custom name collisions also append -1, -2
+    let (dev0, _) = store.create_workspace(Some("Dev".into()), "#a6e3a1".into(), "code".into());
+    let (dev1, _) = store.create_workspace(Some("Dev".into()), "#a6e3a1".into(), "code".into());
+    let dev2 = store.create_empty_workspace(Some("  Dev  ".into()), None, None);
+    assert_eq!(store.workspace(&dev0).unwrap().name.as_deref(), Some("Dev"));
+    assert_eq!(store.workspace(&dev1).unwrap().name.as_deref(), Some("Dev-1"));
+    assert_eq!(dev2.name.as_deref(), Some("Dev-2"));
+
+    // 3. Legacy persisted state with `name: None` occupies DEFAULT_WORKSPACE_NAME ("Workspace")
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "dorat-legacy-ws-dedup-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let legacy_path = tmp_dir.join("state.json");
+    std::fs::write(
+        &legacy_path,
+        r##"{
+            "version": 2,
+            "active_workspace_id": "ws-legacy-none",
+            "workspaces": [{
+                "id": "ws-legacy-none",
+                "name": null,
+                "color": "#89b4fa",
+                "icon": "terminal",
+                "last_active_tab_id": null,
+                "tabs": []
+            }]
+        }"##,
+    )
+    .unwrap();
+
+    let (mut legacy_store, _) = WorkspaceStore::load_all_state(&legacy_path).unwrap();
+    assert_eq!(legacy_store.workspace("ws-legacy-none").unwrap().name, None);
+    assert_eq!(
+        legacy_store.allocate_unique_workspace_name(DEFAULT_WORKSPACE_NAME),
+        "Workspace-1"
+    );
+
+    let (new_ws, _) =
+        legacy_store.create_workspace(None, "#89b4fa".into(), "terminal".into());
+    assert_eq!(
+        legacy_store.workspace(&new_ws).unwrap().name.as_deref(),
+        Some("Workspace-1")
+    );
+    let new_empty = legacy_store.create_empty_workspace(None, None, None);
+    assert_eq!(new_empty.name.as_deref(), Some("Workspace-2"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_create_tab_after_inserts_adjacent_to_source_tab() {
+    let mut store = WorkspaceStore::new_empty();
+    let (ws_id, t1) = store.create_workspace_with_cwd(
+        Some("Work".into()),
+        "#89b4fa".into(),
+        "code".into(),
+        Some("/tmp/alpha".into()),
+    );
+    let t2 = store.create_tab(&ws_id, Some("/tmp/beta".into())).unwrap();
+    let t3 = store.create_tab(&ws_id, Some("/tmp/gamma".into())).unwrap();
+    assert_eq!(
+        store.workspace(&ws_id).unwrap().tab_ids,
+        vec![t1.clone(), t2.clone(), t3.clone()]
+    );
+
+    // Insert immediately after t1 (index 0 -> index 1).
+    let t_after_1 = store
+        .create_tab_after(&ws_id, Some("/tmp/alpha".into()), Some(&t1))
+        .unwrap();
+    assert_eq!(
+        store.workspace(&ws_id).unwrap().tab_ids,
+        vec![t1.clone(), t_after_1.clone(), t2.clone(), t3.clone()]
+    );
+    assert_eq!(
+        store.workspace(&ws_id).unwrap().last_active_tab_id.as_deref(),
+        Some(t_after_1.as_str())
+    );
+    assert_eq!(store.tab(&t_after_1).unwrap().title, "alpha-1");
+    let ordered_ids: Vec<String> = store.tabs().into_iter().map(|t| t.id).collect();
+    assert_eq!(
+        ordered_ids,
+        vec![t1.clone(), t_after_1.clone(), t2.clone(), t3.clone()]
+    );
+
+    // Insert immediately after the last tab (t3) -> appends at end.
+    let t_after_last = store
+        .create_tab_after(&ws_id, None, Some(&t3))
+        .unwrap();
+    assert_eq!(
+        store.workspace(&ws_id).unwrap().tab_ids,
+        vec![
+            t1.clone(),
+            t_after_1.clone(),
+            t2.clone(),
+            t3.clone(),
+            t_after_last.clone()
+        ]
+    );
+
+    // Missing after_tab_id or tab from another workspace falls back to pushing to end.
+    let (_other_ws, other_tab) =
+        store.create_workspace(Some("Other".into()), "#a6e3a1".into(), "terminal".into());
+    let t_missing_ref = store
+        .create_tab_after(&ws_id, None, Some("nonexistent-tab"))
+        .unwrap();
+    let t_other_ws_ref = store
+        .create_tab_after(&ws_id, None, Some(&other_tab))
+        .unwrap();
+    assert_eq!(
+        store.workspace(&ws_id).unwrap().tab_ids,
+        vec![
+            t1.clone(),
+            t_after_1.clone(),
+            t2.clone(),
+            t3.clone(),
+            t_after_last.clone(),
+            t_missing_ref,
+            t_other_ws_ref
+        ]
+    );
+
+    // Unknown workspace returns WorkspaceNotFound.
+    assert_eq!(
+        store.create_tab_after("missing-ws", None, Some(&t1)),
+        Err(StoreError::WorkspaceNotFound("missing-ws".into()))
+    );
 }

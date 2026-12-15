@@ -13,6 +13,7 @@ pub type WorkspaceId = String;
 pub type TabId = String;
 
 const DEFAULT_WORKSPACE_COLOR: &str = "#89b4fa";
+pub const DEFAULT_WORKSPACE_NAME: &str = "Workspace";
 pub const DEFAULT_TAB_TITLE: &str = "Terminal";
 const PERSISTENCE_VERSION: u32 = 1;
 const STATE_PERSISTENCE_VERSION: u32 = 2;
@@ -65,7 +66,7 @@ pub struct TabMeta {
 
 /// Extracts the last non-empty path component from a directory path (`/` or `\` separated)
 /// for use as a concise tab title fallback when a child program clears OSC 0/2.
-fn cwd_display_leaf(cwd: &str) -> Option<&str> {
+pub fn cwd_display_leaf(cwd: &str) -> Option<&str> {
     let trimmed = cwd.trim();
     if trimmed.is_empty() {
         return None;
@@ -614,6 +615,47 @@ impl WorkspaceStore {
         }
     }
 
+    /// Returns `base` if no existing workspace occupies it, or the smallest `"{base}-{n}"`
+    /// (`n >= 1`) that is not occupied.
+    ///
+    /// Legacy workspaces with `name: None` (or blank) are treated as occupying
+    /// [`DEFAULT_WORKSPACE_NAME`].
+    pub fn allocate_unique_workspace_name(&self, base: &str) -> String {
+        let trimmed_base = base.trim();
+        let base = if trimmed_base.is_empty() {
+            DEFAULT_WORKSPACE_NAME
+        } else {
+            trimmed_base
+        };
+        let mut occupied: HashSet<&str> = HashSet::with_capacity(self.workspaces.len());
+        for ws in &self.workspaces {
+            match ws
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(name) => {
+                    occupied.insert(name);
+                }
+                None => {
+                    occupied.insert(DEFAULT_WORKSPACE_NAME);
+                }
+            }
+        }
+        if !occupied.contains(base) {
+            return base.to_string();
+        }
+        let mut n = 1usize;
+        loop {
+            let candidate = format!("{base}-{n}");
+            if !occupied.contains(candidate.as_str()) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
     pub fn create_workspace(
         &mut self,
         name: Option<String>,
@@ -630,6 +672,9 @@ impl WorkspaceStore {
         icon: String,
         cwd: Option<String>,
     ) -> (WorkspaceId, TabId) {
+        let base_name =
+            normalize_optional_name(name).unwrap_or_else(|| DEFAULT_WORKSPACE_NAME.to_string());
+        let unique_name = self.allocate_unique_workspace_name(&base_name);
         let ws_id = self.next_id("ws");
         let tab_id = self.next_tab_id();
         let (title, initial_title) = match cwd.as_deref().and_then(cwd_display_leaf) {
@@ -652,7 +697,7 @@ impl WorkspaceStore {
         };
         let ws = Workspace {
             id: ws_id.clone(),
-            name: normalize_optional_name(name),
+            name: Some(unique_name),
             color: normalize_workspace_color(Some(color)),
             icon: normalize_workspace_icon_id(&icon).to_string(),
             tab_ids: vec![tab_id.clone()],
@@ -673,10 +718,13 @@ impl WorkspaceStore {
         color: Option<String>,
         icon: Option<String>,
     ) -> Workspace {
+        let base_name =
+            normalize_optional_name(name).unwrap_or_else(|| DEFAULT_WORKSPACE_NAME.to_string());
+        let unique_name = self.allocate_unique_workspace_name(&base_name);
         let ws_id = self.next_id("ws");
         let ws = Workspace {
             id: ws_id.clone(),
-            name: normalize_optional_name(name),
+            name: Some(unique_name),
             color: normalize_workspace_color(color),
             icon: normalize_workspace_icon_id(icon.as_deref().unwrap_or(DEFAULT_WORKSPACE_ICON_ID))
                 .to_string(),
@@ -736,6 +784,17 @@ impl WorkspaceStore {
     }
 
     pub fn create_tab(&mut self, ws_id: &str, cwd: Option<String>) -> Result<TabId, StoreError> {
+        self.create_tab_after(ws_id, cwd, None)
+    }
+
+    /// Creates a new tab inside `ws_id`, inserting it immediately after `after_tab_id` when
+    /// found in `ws.tab_ids`, or appending it to the end otherwise.
+    pub fn create_tab_after(
+        &mut self,
+        ws_id: &str,
+        cwd: Option<String>,
+        after_tab_id: Option<&str>,
+    ) -> Result<TabId, StoreError> {
         let ws_idx = self
             .workspaces
             .iter()
@@ -766,7 +825,13 @@ impl WorkspaceStore {
         };
 
         let ws = &mut self.workspaces[ws_idx];
-        ws.tab_ids.push(tab_id.clone());
+        if let Some(after_id) = after_tab_id
+            && let Some(pos) = ws.tab_ids.iter().position(|id| id == after_id)
+        {
+            ws.tab_ids.insert(pos + 1, tab_id.clone());
+        } else {
+            ws.tab_ids.push(tab_id.clone());
+        }
         ws.last_active_tab_id = Some(tab_id.clone());
         self.tabs.insert(tab_id.clone(), tab);
         self.bump_activity(ws_id);

@@ -86,6 +86,8 @@ fn test_full_config_materialization_preserves_comments_unbound_keybindings_and_s
         "theme =",
         "font_family =",
         "font_size =",
+        "ui_font_family =",
+        "ui_font_size =",
         "opacity =",
         "scrollback_max_bytes =",
         "shell =",
@@ -828,7 +830,7 @@ fn test_ui_icons_registry_and_workspace_v2_state_persistence_and_migration() {
     assert_eq!(loaded_store.workspaces().len(), 2);
 
     let loaded_unnamed = loaded_store.workspace(&unnamed_ws).unwrap();
-    assert_eq!(loaded_unnamed.name, None);
+    assert_eq!(loaded_unnamed.name.as_deref(), Some("Workspace"));
     assert_eq!(loaded_unnamed.tab_ids, vec![tab_uuid.clone()]);
     let loaded_tab = loaded_store.tab(&tab_uuid).unwrap();
     assert_eq!(loaded_tab.cols, 140);

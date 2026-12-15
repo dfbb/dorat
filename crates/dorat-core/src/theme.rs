@@ -179,10 +179,14 @@ pub fn ensure_minimum_contrast(fg: Rgb, bg: Rgb, min_contrast: f32) -> Rgb {
 }
 
 /// Returns `true` for terminal graphics characters that are exempt from
-/// `minimum_contrast` adjustment (matching Ghostty's `noMinContrast`):
+/// `minimum_contrast` adjustment (matching Ghostty's `noMinContrast` and Dorat's
+/// procedural Sprite Font blocks):
 /// - Box Drawing (`U+2500..=U+257F`)
 /// - Block Elements (`U+2580..=U+259F`)
-/// - Powerline (`U+E0B0..=U+E0D7`)
+/// - Geometric Shapes (`U+25A0..=U+25FF`)
+/// - Braille Patterns (`U+2800..=U+28FF`)
+/// - Powerline & Powerline Extra (`U+E0A0..=U+E0D7`)
+/// - FiraCode / Nerd Font Progress Bars & Spinners (`U+EE00..=U+EE0B`)
 /// - Symbols for Legacy Computing (`U+1FB00..=U+1FBFF`)
 /// - Symbols for Legacy Computing Supplement (`U+1CC00..=U+1CEBF`)
 pub fn no_min_contrast_char(ch: char) -> bool {
@@ -190,7 +194,10 @@ pub fn no_min_contrast_char(ch: char) -> bool {
         u32::from(ch),
         0x2500..=0x257F
             | 0x2580..=0x259F
-            | 0xE0B0..=0xE0D7
+            | 0x25A0..=0x25FF
+            | 0x2800..=0x28FF
+            | 0xE0A0..=0xE0D7
+            | 0xEE00..=0xEE0B
             | 0x1FB00..=0x1FBFF
             | 0x1CC00..=0x1CEBF
     )
@@ -200,12 +207,22 @@ pub fn no_min_contrast_char(ch: char) -> bool {
 /// prefer a system-installed `Symbols Nerd Font Mono` / `Symbols Nerd Font`
 /// fallback face when missing from the primary font.
 ///
-/// Explicitly excludes procedural Powerline `U+E0B0..=U+E0BF`.
+/// Explicitly excludes ONLY the implemented procedural Sprite Font PUA codepoints:
+/// `U+E0A0..=U+E0A3`, `U+E0B0..=U+E0C8`, `U+E0CA`, `U+E0CC..=U+E0D2`, `U+E0D4`,
+/// `U+E0D6..=U+E0D7`, and `U+EE00..=U+EE0B`, while keeping `U+E0A4..=U+E0AF`,
+/// unassigned holes (`U+E0C9`, `U+E0CB`, `U+E0D3`, `U+E0D5`), and all other PUA
+/// ranges as Nerd Font symbols.
 pub fn is_nerd_font_symbol(ch: char) -> bool {
     matches!(
         u32::from(ch),
-        0xE000..=0xE0AF
-            | 0xE0C0..=0xF8FF
+        0xE000..=0xE09F
+            | 0xE0A4..=0xE0AF
+            | 0xE0C9
+            | 0xE0CB
+            | 0xE0D3
+            | 0xE0D5
+            | 0xE0D8..=0xEDFF
+            | 0xEE0C..=0xF8FF
             | 0xF0000..=0xFFFFD
             | 0x23FB..=0x23FE
             | 0x2B58
