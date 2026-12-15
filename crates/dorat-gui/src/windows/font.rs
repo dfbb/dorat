@@ -95,6 +95,7 @@ pub struct FontStyleKey {
 
 #[derive(Debug, Clone, Copy)]
 pub struct FontMetrics {
+    pub font_size_pt: f32,
     pub em_size_dip: f32,
     pub dpi_scale: f32,
     pub cell_w_px: f32,
@@ -102,6 +103,7 @@ pub struct FontMetrics {
     pub cell_w_dip: f32,
     pub cell_h_dip: f32,
     pub ascent_px: f32,
+    pub descent_px: f32,
     pub enhanced_contrast: f32,
     pub gamma_ratios: [f32; 4],
 }
@@ -117,6 +119,9 @@ pub struct AtlasEntry {
     pub is_color: bool,
     pub is_mask: bool,
     pub fallback_per_cell: bool,
+    /// Height-specific baseline ascent in physical pixels for glyphs rasterized via
+    /// `get_or_insert_at_height`; `0.0` for standard base-size glyphs.
+    pub height_ascent_px: f32,
 }
 
 const NEGATIVE_LIGATURE_ENTRY: AtlasEntry = AtlasEntry {
@@ -129,6 +134,7 @@ const NEGATIVE_LIGATURE_ENTRY: AtlasEntry = AtlasEntry {
     is_color: false,
     is_mask: false,
     fallback_per_cell: true,
+    height_ascent_px: 0.0,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -137,6 +143,8 @@ struct AtlasCacheKey {
     bold: bool,
     italic: bool,
     ligature: bool,
+    /// Physical pixel target line height (`0` for standard base-size glyphs & ligatures).
+    target_height_px: u32,
 }
 
 struct StyledChainFaces {
@@ -523,6 +531,45 @@ pub fn enumerate_monospace_fonts() -> Vec<String> {
     fonts
 }
 
+/// Enumerates ALL installed system font families (both proportional and monospace) via DirectWrite
+/// (`IDWriteFactory::GetSystemFontCollection`), deduplicated and sorted alphabetically, falling
+/// back to `["Consolas", "Segoe UI"]` if empty.
+pub fn enumerate_all_fonts() -> Vec<String> {
+    let mut fonts: Vec<String> = Vec::new();
+
+    if let Ok(factory) = unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }
+    {
+        let mut collection_opt: Option<IDWriteFontCollection> = None;
+        if unsafe { factory.GetSystemFontCollection(&mut collection_opt, false) }.is_ok()
+            && let Some(collection) = collection_opt
+        {
+            let count = unsafe { collection.GetFontFamilyCount() };
+            for i in 0..count {
+                let Ok(fam) = (unsafe { collection.GetFontFamily(i) }) else {
+                    continue;
+                };
+                if unsafe { fam.GetFontCount() } == 0 {
+                    continue;
+                }
+                if let Some(name) = family_canonical_name(&fam) {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() {
+                        fonts.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    fonts.sort();
+    fonts.dedup();
+    if fonts.is_empty() {
+        fonts.push("Consolas".to_string());
+        fonts.push("Segoe UI".to_string());
+    }
+    fonts
+}
+
 fn load_styled_faces(family: &IDWriteFontFamily) -> Option<StyledChainFaces> {
     let load = |weight, style| -> Option<IDWriteFontFace> {
         unsafe {
@@ -844,6 +891,7 @@ impl DWriteFontContext {
 
         let metrics = compute_font_metrics(
             &chain[0].regular,
+            font_size_pt,
             em_size_dip,
             dpi_scale,
             sys_contrast.clamp(0.0, 2.0),
@@ -892,9 +940,47 @@ impl DWriteFontContext {
         self.rendering_mode
     }
 
+    /// Computes `(effective_pt, effective_em_dip, height_ascent_px)` from the primary face's
+    /// base `ascent_px + descent_px` ratio so that glyphs sized for `target_height_px` fit
+    /// crisply inside the requested physical height without clipping.
+    pub fn effective_size_for_height_px(&self, target_height_px: u32) -> (f32, f32, f32) {
+        let base_metrics = self.metrics;
+        let base_line_px = (base_metrics.ascent_px + base_metrics.descent_px).max(1.0);
+        let effective_pt = (base_metrics.font_size_pt
+            * (target_height_px.max(1) as f32 / base_line_px))
+            .clamp(4.0, 128.0);
+        let effective_em_dip = effective_pt * (96.0 / 72.0);
+        let height_ascent_px = self.ascent_px_for_em_dip(effective_em_dip);
+        (effective_pt, effective_em_dip, height_ascent_px)
+    }
+
+    fn ascent_px_for_em_dip(&self, em_size_dip: f32) -> f32 {
+        if let Some(primary) = self.chain.first() {
+            let mut fm = DWRITE_FONT_METRICS::default();
+            unsafe {
+                primary.regular.GetMetrics(&mut fm);
+            }
+            let upem = f32::from(fm.designUnitsPerEm.max(1));
+            let em_px = em_size_dip * self.metrics.dpi_scale;
+            (em_px * f32::from(fm.ascent) / upem).round().max(1.0)
+        } else {
+            let ratio = em_size_dip / self.metrics.em_size_dip.max(1.0);
+            (self.metrics.ascent_px * ratio).round().max(1.0)
+        }
+    }
+
     /// Resolves and shapes a single codepoint or multi-codepoint grapheme cluster (CJK, combining
     /// marks, Emoji ZWJ sequences) using the configured chain and DirectWrite system fallback.
     fn shape_grapheme(&self, grapheme: &[char], style: FontStyleKey) -> Option<ShapedRun> {
+        self.shape_grapheme_at_em(grapheme, style, self.metrics.em_size_dip)
+    }
+
+    fn shape_grapheme_at_em(
+        &self,
+        grapheme: &[char],
+        style: FontStyleKey,
+        em_size_dip: f32,
+    ) -> Option<ShapedRun> {
         if grapheme.is_empty() {
             return None;
         }
@@ -994,34 +1080,38 @@ impl DWriteFontContext {
 
         if has_emoji_hint
             && let Some(face) = self.map_fallback_face(grapheme, style)
-            && let Some(shaped) = self.shape_cluster_on_face(&face, &utf16, false)
+            && let Some(shaped) =
+                self.shape_cluster_on_face_at_em(&face, &utf16, false, em_size_dip)
         {
             return Some(shaped);
         }
 
         if let Some(primary) = self.chain.first() {
             let face = primary.face(style);
-            if let Some(shaped) = self.shape_cluster_on_face(face, &utf16, false) {
+            if let Some(shaped) = self.shape_cluster_on_face_at_em(face, &utf16, false, em_size_dip)
+            {
                 return Some(shaped);
             }
         }
 
         if !has_emoji_hint
             && let Some(face) = self.map_fallback_face(grapheme, style)
-            && let Some(shaped) = self.shape_cluster_on_face(&face, &utf16, false)
+            && let Some(shaped) =
+                self.shape_cluster_on_face_at_em(&face, &utf16, false, em_size_dip)
         {
             return Some(shaped);
         }
 
         for entry in self.chain.get(1..).unwrap_or(&[]) {
             let face = entry.face(style);
-            if let Some(shaped) = self.shape_cluster_on_face(face, &utf16, false) {
+            if let Some(shaped) = self.shape_cluster_on_face_at_em(face, &utf16, false, em_size_dip)
+            {
                 return Some(shaped);
             }
         }
 
         // Graceful degradation: render base character if full cluster shaping fails.
-        self.shape_grapheme(&grapheme[..1], style)
+        self.shape_grapheme_at_em(&grapheme[..1], style, em_size_dip)
     }
 
     fn map_fallback_face(
@@ -1088,6 +1178,16 @@ impl DWriteFontContext {
         face: &IDWriteFontFace,
         utf16: &[u16],
         enable_ligatures: bool,
+    ) -> Option<ShapedRun> {
+        self.shape_cluster_on_face_at_em(face, utf16, enable_ligatures, self.metrics.em_size_dip)
+    }
+
+    fn shape_cluster_on_face_at_em(
+        &self,
+        face: &IDWriteFontFace,
+        utf16: &[u16],
+        enable_ligatures: bool,
+        em_size_dip: f32,
     ) -> Option<ShapedRun> {
         let analyzer = self.text_analyzer.as_ref()?;
         if utf16.is_empty() || utf16.len() > MAX_CLUSTER_GLYPHS * 2 {
@@ -1174,7 +1274,7 @@ impl DWriteFontContext {
                     glyph_props.as_ptr(),
                     actual_glyph_count,
                     face,
-                    self.metrics.em_size_dip,
+                    em_size_dip,
                     false,
                     false,
                     &script,
@@ -1263,6 +1363,7 @@ fn lookup_single_glyph(face: &IDWriteFontFace, codepoint: u32) -> Option<u16> {
 
 fn compute_font_metrics(
     face: &IDWriteFontFace,
+    font_size_pt: f32,
     em_size_dip: f32,
     dpi_scale: f32,
     enhanced_contrast: f32,
@@ -1276,7 +1377,7 @@ fn compute_font_metrics(
     let em_px = em_size_dip * dpi_scale;
 
     let ascent_px = (em_px * f32::from(fm.ascent) / upem).round().max(1.0);
-    let descent_px = em_px * f32::from(fm.descent) / upem;
+    let descent_px = (em_px * f32::from(fm.descent) / upem).max(0.0);
     let line_gap_px = em_px * f32::from(fm.lineGap.max(0)) / upem;
     let cell_h_px = (em_px * f32::from(fm.ascent) / upem + descent_px + line_gap_px)
         .ceil()
@@ -1293,6 +1394,7 @@ fn compute_font_metrics(
     }
 
     FontMetrics {
+        font_size_pt,
         em_size_dip,
         dpi_scale,
         cell_w_px,
@@ -1300,6 +1402,7 @@ fn compute_font_metrics(
         cell_w_dip: cell_w_px / dpi_scale,
         cell_h_dip: cell_h_px / dpi_scale,
         ascent_px,
+        descent_px,
         enhanced_contrast,
         gamma_ratios,
     }
@@ -1559,6 +1662,7 @@ impl GlyphAtlas {
             bold,
             italic,
             ligature: false,
+            target_height_px: 0,
         };
         self.cache.get(&key).copied()
     }
@@ -1578,6 +1682,7 @@ impl GlyphAtlas {
             bold,
             italic,
             ligature: false,
+            target_height_px: 0,
         };
         if let Some(&entry) = self.cache.get(&key) {
             return Some(entry);
@@ -1589,6 +1694,67 @@ impl GlyphAtlas {
         let entry = self
             .rasterize_color(font, &shaped)
             .or_else(|| self.rasterize_cleartype(font, &shaped))?;
+
+        self.cache.insert(key, entry);
+        Some(entry)
+    }
+
+    /// Read-only lookup of an already-rasterized height-targeted glyph entry (never invokes
+    /// Direct2D or mutates GPU resources, so it is safe to call while D3D11 render targets are bound).
+    pub fn get_cached_at_height(
+        &self,
+        grapheme: &[char],
+        bold: bool,
+        italic: bool,
+        target_height_px: u32,
+    ) -> Option<AtlasEntry> {
+        if grapheme.is_empty() || target_height_px == 0 {
+            return None;
+        }
+        let key = AtlasCacheKey {
+            grapheme: SmallVec::from_slice(grapheme),
+            bold,
+            italic,
+            ligature: false,
+            target_height_px,
+        };
+        self.cache.get(&key).copied()
+    }
+
+    /// Rasterizes (or fetches from cache) a glyph sized so that `ascent + descent` fits crisply
+    /// within `target_height_px` physical pixels, recording the height-specific `height_ascent_px`
+    /// on the returned [`AtlasEntry`].
+    pub fn get_or_insert_at_height(
+        &mut self,
+        font: &DWriteFontContext,
+        grapheme: &[char],
+        bold: bool,
+        italic: bool,
+        target_height_px: u32,
+    ) -> Option<AtlasEntry> {
+        if grapheme.is_empty() || target_height_px == 0 {
+            return None;
+        }
+        let key = AtlasCacheKey {
+            grapheme: SmallVec::from_slice(grapheme),
+            bold,
+            italic,
+            ligature: false,
+            target_height_px,
+        };
+        if let Some(&entry) = self.cache.get(&key) {
+            return Some(entry);
+        }
+
+        let (_effective_pt, effective_em_dip, height_ascent_px) =
+            font.effective_size_for_height_px(target_height_px);
+        let style = FontStyleKey { bold, italic };
+        let shaped = font.shape_grapheme_at_em(grapheme, style, effective_em_dip)?;
+
+        let mut entry = self
+            .rasterize_color_at_em(font, &shaped, effective_em_dip)
+            .or_else(|| self.rasterize_cleartype_at_em(font, &shaped, effective_em_dip))?;
+        entry.height_ascent_px = height_ascent_px;
 
         self.cache.insert(key, entry);
         Some(entry)
@@ -1609,6 +1775,7 @@ impl GlyphAtlas {
             bold,
             italic,
             ligature: true,
+            target_height_px: 0,
         };
         self.cache.get(&key).copied()
     }
@@ -1631,6 +1798,7 @@ impl GlyphAtlas {
             bold,
             italic,
             ligature: true,
+            target_height_px: 0,
         };
         if let Some(&entry) = self.cache.get(&key) {
             return Some(entry);
@@ -1724,6 +1892,7 @@ impl GlyphAtlas {
             is_color: false,
             is_mask: true,
             fallback_per_cell: false,
+            height_ascent_px: 0.0,
         };
         self.procedural_cache.insert(key, entry);
         Some(entry)
@@ -1934,6 +2103,15 @@ impl GlyphAtlas {
         font: &DWriteFontContext,
         shaped: &ShapedRun,
     ) -> Option<AtlasEntry> {
+        self.rasterize_cleartype_at_em(font, shaped, font.metrics().em_size_dip)
+    }
+
+    fn rasterize_cleartype_at_em(
+        &mut self,
+        font: &DWriteFontContext,
+        shaped: &ShapedRun,
+        em_size_dip: f32,
+    ) -> Option<AtlasEntry> {
         let metrics = font.metrics();
         let zero_advances = vec![0.0f32; shaped.glyph_indices.len()];
         let advances_slice: &[f32] = if shaped.has_placements {
@@ -1949,7 +2127,7 @@ impl GlyphAtlas {
 
         let run = OwnedGlyphRun::new(
             &shaped.face,
-            metrics.em_size_dip,
+            em_size_dip,
             &shaped.glyph_indices,
             advances_slice,
             offsets_opt,
@@ -1987,6 +2165,7 @@ impl GlyphAtlas {
                 is_color: false,
                 is_mask: false,
                 fallback_per_cell: false,
+                height_ascent_px: 0.0,
             });
         }
 
@@ -2049,6 +2228,7 @@ impl GlyphAtlas {
             is_color: false,
             is_mask: false,
             fallback_per_cell: false,
+            height_ascent_px: 0.0,
         })
     }
 
@@ -2060,10 +2240,19 @@ impl GlyphAtlas {
         font: &DWriteFontContext,
         shaped: &ShapedRun,
     ) -> Option<AtlasEntry> {
+        self.rasterize_color_at_em(font, shaped, font.metrics().em_size_dip)
+    }
+
+    fn rasterize_color_at_em(
+        &mut self,
+        font: &DWriteFontContext,
+        shaped: &ShapedRun,
+        em_size_dip: f32,
+    ) -> Option<AtlasEntry> {
         let factory4 = font.factory4()?;
 
         let metrics = font.metrics();
-        let em_px = metrics.em_size_dip * metrics.dpi_scale;
+        let em_px = em_size_dip * metrics.dpi_scale;
         let advances_px: SmallVec<[f32; 8]> = if shaped.has_placements {
             shaped
                 .advances_dip
@@ -2297,6 +2486,7 @@ impl GlyphAtlas {
             is_color: true,
             is_mask: false,
             fallback_per_cell: false,
+            height_ascent_px: 0.0,
         })
     }
 }

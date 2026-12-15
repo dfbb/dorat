@@ -81,7 +81,7 @@ use crate::win_chrome::{
 };
 use crate::window_state::{MonitorWorkArea, clamp_geometry_to_monitors, open_external_url};
 use crate::windows::d3d11::{D3d11Renderer, PresentOutcome};
-use crate::windows::font::enumerate_monospace_fonts;
+use crate::windows::font::{enumerate_all_fonts, enumerate_monospace_fonts};
 use crate::{GuiEndpoint, GuiError, GuiLaunchOpts};
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("DoratMainWindowClass");
@@ -800,6 +800,7 @@ struct WakeDeferred {
     minimize_self: bool,
     enforce_min_size: bool,
     request_font_list: bool,
+    request_all_font_list: bool,
     cursor_update: Option<bool>,
     bell: bool,
     flash_if_unfocused: bool,
@@ -834,6 +835,7 @@ struct WindowState {
     opts: GuiLaunchOpts,
     config: Config,
     font_preview: Option<String>,
+    preview_ui_font_family: Option<String>,
     committed_cell_dip: (f32, f32),
     preview_resized_dirty: bool,
     hwnd: HWND,
@@ -887,16 +889,22 @@ struct WindowState {
 
 impl WindowState {
     fn new(opts: GuiLaunchOpts, config: Config) -> Self {
+        let topbar_metrics = TopBarMetrics::for_ui_font_size(config.ui_font_size, false);
         let default_chrome = ChromeLayout::compute(
             PlatformChrome::Windows,
             DEFAULT_WIN_W_DIP,
             DEFAULT_WIN_H_DIP,
-            &ChromeViewState::default(),
+            &ChromeViewState {
+                config: config.clone(),
+                metrics: topbar_metrics,
+                ..ChromeViewState::default()
+            },
         );
         Self {
             opts,
             config,
             font_preview: None,
+            preview_ui_font_family: None,
             committed_cell_dip: (8.0, 16.0),
             preview_resized_dirty: false,
             hwnd: HWND::default(),
@@ -927,7 +935,7 @@ impl WindowState {
             last_normal_rect: None,
             last_chrome: default_chrome,
             last_snapped_grid: SnappedGrid::default(),
-            last_cursor_dip: (0.0, 36.0, 8.0, 16.0),
+            last_cursor_dip: (0.0, topbar_metrics.height_pt, 8.0, 16.0),
             last_mouse_px: (0.0, 0.0),
             in_size_move: false,
             focused: true,
@@ -950,6 +958,19 @@ impl WindowState {
         self.font_preview
             .as_deref()
             .unwrap_or(self.config.font_family.as_str())
+    }
+
+    fn active_ui_font_family(&self) -> &str {
+        self.preview_ui_font_family
+            .as_deref()
+            .unwrap_or(self.config.ui_font_family.as_str())
+    }
+
+    fn sync_ui_font_metrics_to_runtime(&self) {
+        if let (Some(renderer), Some(rt)) = (&self.renderer, &self.runtime) {
+            let ui_m = renderer.ui_font_metrics();
+            rt.set_ui_font_metrics(ui_m.cell_w_dip, ui_m.cell_h_dip);
+        }
     }
 
     fn capture_current_geometry(&mut self) -> Option<WindowGeometry> {
@@ -1060,18 +1081,22 @@ impl WindowState {
             .map_err(|e| GuiError::Client(e.to_string()))?,
         );
 
-        let renderer = D3d11Renderer::new(
+        let renderer = D3d11Renderer::new_with_ui_font(
             hwnd,
             self.phys_w,
             self.phys_h,
             self.dpi_scale,
             &self.config.font_family,
             self.config.font_size,
+            &self.config.ui_font_family,
+            self.config.ui_font_size,
         )?;
         let initial_metrics = renderer.font_metrics();
+        let ui_m = renderer.ui_font_metrics();
         self.committed_cell_dip = (initial_metrics.cell_w_dip, initial_metrics.cell_h_dip);
         self.renderer = Some(renderer);
 
+        runtime.set_ui_font_metrics(ui_m.cell_w_dip, ui_m.cell_h_dip);
         let (view_px, cell_px) = self.terminal_metrics_px();
         runtime.on_window_resize(view_px, cell_px);
         self.runtime = Some(runtime);
@@ -1127,7 +1152,7 @@ impl WindowState {
     fn min_track_size_px(&self) -> (i32, i32) {
         let (cell_w_pt, cell_h_pt) = self.committed_cell_size_dip();
         let (min_w_pt, min_h_pt) = min_desktop_window_size(
-            TopBarMetrics::default(),
+            TopBarMetrics::for_ui_font_size(self.config.ui_font_size, false),
             cell_w_pt,
             cell_h_pt,
             self.has_exit_banner(),
@@ -1142,11 +1167,7 @@ impl WindowState {
     /// and left/right side padding.
     fn terminal_viewport_dip(&self) -> (f32, f32) {
         let (win_w_dip, win_h_dip) = self.win_size_dip();
-        let bar_h = if self.last_chrome.topbar_rect.h > 0.0 {
-            self.last_chrome.topbar_rect.h
-        } else {
-            TopBarMetrics::default().height_pt
-        };
+        let bar_h = TopBarMetrics::for_ui_font_size(self.config.ui_font_size, false).height_pt;
         let banner_h = if self.has_exit_banner() {
             EXIT_BANNER_HEIGHT
         } else {
@@ -1268,16 +1289,23 @@ impl WindowState {
         self.renderer = None;
         self.refresh_dpi_and_client_rect();
         let font_family = self.active_font_family().to_string();
-        match D3d11Renderer::new(
+        let ui_font_family = self.active_ui_font_family().to_string();
+        match D3d11Renderer::new_with_ui_font(
             self.hwnd,
             self.phys_w,
             self.phys_h,
             self.dpi_scale,
             &font_family,
             self.config.font_size,
+            &ui_font_family,
+            self.config.ui_font_size,
         ) {
             Ok(renderer) => {
+                let ui_m = renderer.ui_font_metrics();
                 self.renderer = Some(renderer);
+                if let Some(rt) = &self.runtime {
+                    rt.set_ui_font_metrics(ui_m.cell_w_dip, ui_m.cell_h_dip);
+                }
                 self.needs_surface_repaint = true;
                 if self.font_preview.is_some() {
                     self.preview_resized_dirty = true;
@@ -1557,6 +1585,63 @@ impl WindowState {
         }
     }
 
+    fn apply_ui_font_preview_local(&mut self, preview_opt: Option<String>) {
+        match preview_opt {
+            Some(font_name) => {
+                if self.preview_ui_font_family.as_deref() == Some(font_name.as_str()) {
+                    return;
+                }
+                self.preview_ui_font_family = Some(font_name);
+                let target_family = self.active_ui_font_family().to_string();
+                let ui_ok = match &mut self.renderer {
+                    Some(renderer) => {
+                        let res = renderer.update_ui_font(
+                            &target_family,
+                            self.config.ui_font_size,
+                            self.dpi_scale,
+                        );
+                        if let Err(err) = &res {
+                            tracing::warn!(
+                                ui_font_family = %target_family,
+                                error = %err,
+                                "failed to update DirectWrite UI font for preview"
+                            );
+                        }
+                        res.is_ok()
+                    }
+                    None => false,
+                };
+                if ui_ok {
+                    self.sync_ui_font_metrics_to_runtime();
+                }
+                // UI font preview must NEVER resize the window or emit terminal ResizeTab.
+                self.needs_surface_repaint = true;
+            }
+            None => {
+                if self.preview_ui_font_family.take().is_none() {
+                    return;
+                }
+                let target_family = self.active_ui_font_family().to_string();
+                let ui_ok = match &mut self.renderer {
+                    Some(renderer) => renderer
+                        .update_ui_font(&target_family, self.config.ui_font_size, self.dpi_scale)
+                        .is_ok(),
+                    None => false,
+                };
+                if !ui_ok {
+                    tracing::warn!(
+                        ui_font_family = %target_family,
+                        "failed to restore DirectWrite UI font after preview; rebuilding renderer"
+                    );
+                    let _ = self.rebuild_renderer();
+                } else {
+                    self.sync_ui_font_metrics_to_runtime();
+                }
+                self.needs_surface_repaint = true;
+            }
+        }
+    }
+
     fn handle_wake(&mut self) -> WakeDeferred {
         // Dekker-safe SeqCst store BEFORE draining actions and reading monotonic `dirty_gen`.
         self.wake_pending.store(false, Ordering::SeqCst);
@@ -1567,6 +1652,7 @@ impl WindowState {
 
         let mut deferred = WakeDeferred::default();
         let mut font_preview_update: Option<Option<String>> = None;
+        let mut ui_font_preview_update: Option<Option<String>> = None;
         let mut new_config: Option<Config> = None;
 
         for action in actions {
@@ -1590,8 +1676,14 @@ impl WindowState {
                 ClientAction::RequestFontList => {
                     deferred.request_font_list = true;
                 }
+                ClientAction::RequestAllFontList => {
+                    deferred.request_all_font_list = true;
+                }
                 ClientAction::SetFontPreview(opt) => {
                     font_preview_update = Some(opt);
+                }
+                ClientAction::SetUiFontPreview(opt) => {
+                    ui_font_preview_update = Some(opt);
                 }
                 ClientAction::SetCursorHand(hand) => {
                     self.hand_cursor_active = hand;
@@ -1636,6 +1728,10 @@ impl WindowState {
             if clear_preview {
                 font_preview_update = None;
             }
+            let clear_ui_preview = matches!(ui_font_preview_update, Some(None));
+            if clear_ui_preview {
+                ui_font_preview_update = None;
+            }
             let family_changed = new_cfg.font_family != self.config.font_family;
             let size_changed = (new_cfg.font_size - self.config.font_size).abs() > 0.01;
             let clearing_preview = clear_preview || family_changed;
@@ -1646,8 +1742,21 @@ impl WindowState {
                 self.font_preview = None;
             }
             let font_changed = was_previewing || family_changed || size_changed;
+
+            let ui_family_changed = new_cfg.ui_font_family != self.config.ui_font_family;
+            let ui_size_changed = (new_cfg.ui_font_size - self.config.ui_font_size).abs() > 0.01;
+            let clearing_ui_preview = clear_ui_preview || ui_family_changed;
+            let was_ui_previewing = clearing_ui_preview && self.preview_ui_font_family.is_some();
+            if clearing_ui_preview {
+                self.preview_ui_font_family = None;
+            }
+            let ui_font_changed = was_ui_previewing || ui_family_changed || ui_size_changed;
+
             let theme_changed = new_cfg.theme != self.config.theme;
             self.config = new_cfg;
+
+            let mut rebuilt_renderer = false;
+            let mut needs_viewport_reconcile = false;
             if font_changed {
                 let active_family = self.active_font_family().to_string();
                 let font_ok = match &mut self.renderer {
@@ -1660,20 +1769,50 @@ impl WindowState {
                     tracing::warn!(
                         "failed to reload DirectWrite font/atlas; rebuilding D3D11 renderer"
                     );
-                    let _ = self.rebuild_renderer();
+                    rebuilt_renderer = self.rebuild_renderer();
                 }
                 if self.font_preview.is_none() {
                     self.committed_cell_dip = self.cell_size_dip();
-                    let (view_px, cell_px) = self.terminal_metrics_px();
-                    if let Some(rt) = &self.runtime {
-                        rt.on_window_resize(view_px, cell_px);
-                    }
-                    deferred.enforce_min_size = true;
+                    needs_viewport_reconcile = true;
                 } else {
                     self.preview_resized_dirty = true;
                 }
             } else if had_preview_resize && self.font_preview.is_none() {
                 self.committed_cell_dip = self.cell_size_dip();
+                needs_viewport_reconcile = true;
+            }
+
+            if ui_font_changed && !rebuilt_renderer {
+                let active_ui_family = self.active_ui_font_family().to_string();
+                let ui_ok = match &mut self.renderer {
+                    Some(renderer) => renderer
+                        .update_ui_font(
+                            &active_ui_family,
+                            self.config.ui_font_size,
+                            self.dpi_scale,
+                        )
+                        .is_ok(),
+                    None => false,
+                };
+                if !ui_ok {
+                    tracing::warn!(
+                        "failed to reload DirectWrite UI font/atlas; rebuilding D3D11 renderer"
+                    );
+                    let _ = self.rebuild_renderer();
+                } else {
+                    self.sync_ui_font_metrics_to_runtime();
+                }
+            }
+
+            if ui_size_changed {
+                if self.font_preview.is_none() {
+                    needs_viewport_reconcile = true;
+                } else {
+                    self.preview_resized_dirty = true;
+                }
+            }
+
+            if needs_viewport_reconcile {
                 let (view_px, cell_px) = self.terminal_metrics_px();
                 if let Some(rt) = &self.runtime {
                     rt.on_window_resize(view_px, cell_px);
@@ -1683,13 +1822,16 @@ impl WindowState {
             if theme_changed {
                 self.apply_dwm_dark_mode();
             }
-            // Opacity / theme / font changes always trigger a repaint through the
+            // Opacity / theme / font / UI font changes always trigger a repaint through the
             // two-phase contract without recreating HWND.
             self.needs_surface_repaint = true;
         }
 
         if let Some(preview_opt) = font_preview_update {
             self.apply_font_preview_local(preview_opt, &mut deferred);
+        }
+        if let Some(ui_preview_opt) = ui_font_preview_update {
+            self.apply_ui_font_preview_local(ui_preview_opt);
         }
 
         if !deferred.quit_all && !deferred.close_self && self.render_if_needed(false) {
@@ -1785,15 +1927,27 @@ impl WindowState {
             self.dpi_scale = (new_dpi as f32 / 96.0).max(0.5);
         }
         let active_family = self.active_font_family().to_string();
-        let font_ok = match &mut self.renderer {
-            Some(renderer) => renderer
-                .update_font(&active_family, self.config.font_size, self.dpi_scale)
-                .is_ok(),
+        let active_ui_family = self.active_ui_font_family().to_string();
+        let fonts_ok = match &mut self.renderer {
+            Some(renderer) => {
+                renderer
+                    .update_font(&active_family, self.config.font_size, self.dpi_scale)
+                    .is_ok()
+                    && renderer
+                        .update_ui_font(
+                            &active_ui_family,
+                            self.config.ui_font_size,
+                            self.dpi_scale,
+                        )
+                        .is_ok()
+            }
             None => false,
         };
-        if !font_ok {
+        if !fonts_ok {
             tracing::warn!("failed to reload font on DPI change; rebuilding D3D11 renderer");
             let _ = self.rebuild_renderer();
+        } else {
+            self.sync_ui_font_metrics_to_runtime();
         }
         self.needs_surface_repaint = true;
     }
@@ -2629,6 +2783,16 @@ fn dispatch_wake(hwnd: HWND) {
             with_state_ref(hwnd, |state| {
                 if let Some(rt) = &state.runtime {
                     rt.set_available_fonts(fonts);
+                }
+            });
+        }
+    }
+    if deferred.request_all_font_list {
+        let fonts = enumerate_all_fonts();
+        unsafe {
+            with_state_ref(hwnd, |state| {
+                if let Some(rt) = &state.runtime {
+                    rt.set_available_all_fonts(fonts);
                 }
             });
         }

@@ -138,6 +138,8 @@ pub struct D3d11Renderer {
 
     font: DWriteFontContext,
     atlas: GlyphAtlas,
+    ui_font: DWriteFontContext,
+    ui_atlas: GlyphAtlas,
 
     phys_w: u32,
     phys_h: u32,
@@ -159,6 +161,29 @@ impl D3d11Renderer {
         dpi_scale: f32,
         font_family: &str,
         font_size_pt: f32,
+    ) -> Result<Self, GuiError> {
+        Self::new_with_ui_font(
+            hwnd,
+            phys_w,
+            phys_h,
+            dpi_scale,
+            font_family,
+            font_size_pt,
+            font_family,
+            dorat_core::config::DEFAULT_UI_FONT_SIZE,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_ui_font(
+        hwnd: HWND,
+        phys_w: u32,
+        phys_h: u32,
+        dpi_scale: f32,
+        font_family: &str,
+        font_size_pt: f32,
+        ui_font_family: &str,
+        ui_font_size_pt: f32,
     ) -> Result<Self, GuiError> {
         let phys_w = phys_w.max(1);
         let phys_h = phys_h.max(1);
@@ -392,7 +417,10 @@ impl D3d11Renderer {
         )?;
 
         let font = DWriteFontContext::new(font_family, font_size_pt, dpi_scale)?;
+        let effective_dpi = font.metrics().dpi_scale;
         let atlas = GlyphAtlas::new(device.clone(), ctx.clone(), &font)?;
+        let ui_font = DWriteFontContext::new(ui_font_family, ui_font_size_pt, effective_dpi)?;
+        let ui_atlas = GlyphAtlas::new(device.clone(), ctx.clone(), &ui_font)?;
 
         Ok(Self {
             device,
@@ -429,9 +457,11 @@ impl D3d11Renderer {
             glyph_cap: INITIAL_INSTANCE_CAPACITY,
             font,
             atlas,
+            ui_font,
+            ui_atlas,
             phys_w,
             phys_h,
-            dpi_scale,
+            dpi_scale: effective_dpi,
             quad_scratch: Vec::with_capacity(512),
             ct_glyph_scratch: Vec::with_capacity(1024),
             ct_linear_glyph_scratch: Vec::with_capacity(64),
@@ -442,6 +472,10 @@ impl D3d11Renderer {
 
     pub fn font_metrics(&self) -> FontMetrics {
         self.font.metrics()
+    }
+
+    pub fn ui_font_metrics(&self) -> FontMetrics {
+        self.ui_font.metrics()
     }
 
     pub fn dpi_scale(&self) -> f32 {
@@ -458,6 +492,18 @@ impl D3d11Renderer {
         self.atlas.clear_all(&new_font)?;
         self.dpi_scale = new_font.metrics().dpi_scale;
         self.font = new_font;
+        Ok(())
+    }
+
+    pub fn update_ui_font(
+        &mut self,
+        ui_font_family: &str,
+        ui_font_size_pt: f32,
+        dpi_scale: f32,
+    ) -> Result<(), GuiError> {
+        let new_ui_font = DWriteFontContext::new(ui_font_family, ui_font_size_pt, dpi_scale)?;
+        self.ui_atlas.clear_all(&new_ui_font)?;
+        self.ui_font = new_ui_font;
         Ok(())
     }
 
@@ -513,12 +559,15 @@ impl D3d11Renderer {
 
     /// Pre-rasterizes every glyph referenced by terminal, base overlay, and all scissored
     /// overlay layers BEFORE binding any D3D11 render target or pipeline state, ensuring
-    /// Direct2D `BeginDraw`/`EndDraw` (color Emoji) and 4096 atlas resets never clobber the
-    /// active `ID3D11DeviceContext` state.
+    /// Direct2D `BeginDraw`/`EndDraw` (color Emoji) and 4096 atlas resets on either the
+    /// terminal or UI glyph atlas never clobber the active `ID3D11DeviceContext` state.
     fn prerasterize_scene_glyphs(&mut self, scene: &SceneFrame) {
-        let metrics = self.font.metrics();
+        let term_metrics = self.font.metrics();
+        let ui_metrics = self.ui_font.metrics();
+        let dpi = self.dpi_scale;
         for _round in 0..3 {
-            let start_gen = self.atlas.generation();
+            let start_term_gen = self.atlas.generation();
+            let start_ui_gen = self.ui_atlas.generation();
             let mut reset_mid_frame = false;
 
             let all_glyphs = scene
@@ -531,33 +580,33 @@ impl D3d11Renderer {
                 if req.grapheme.is_empty() {
                     continue;
                 }
+                let (font, atlas, metrics, start_gen) = if req.use_ui_font {
+                    (&self.ui_font, &mut self.ui_atlas, &ui_metrics, start_ui_gen)
+                } else {
+                    (&self.font, &mut self.atlas, &term_metrics, start_term_gen)
+                };
                 match req.kind {
                     GlyphKind::ProceduralMask => {
-                        let (w_px, h_px) = procedural_mask_dims_px(&metrics, req);
-                        let _ = self
-                            .atlas
-                            .get_or_rasterize_procedural_mask(req.grapheme[0], w_px, h_px);
+                        let (w_px, h_px) = procedural_mask_dims_px(metrics, req);
+                        let _ =
+                            atlas.get_or_rasterize_procedural_mask(req.grapheme[0], w_px, h_px);
                     }
                     GlyphKind::Ligature => {
-                        let entry = self.atlas.get_or_rasterize_ligature(
-                            &self.font,
+                        let entry = atlas.get_or_rasterize_ligature(
+                            font,
                             &req.grapheme,
                             req.bold,
                             req.italic,
                         );
-                        if self.atlas.generation() != start_gen {
+                        if atlas.generation() != start_gen {
                             reset_mid_frame = true;
                             break;
                         }
                         if entry.is_none_or(|e| e.fallback_per_cell) {
                             for &ch in &req.grapheme {
-                                let _ = self.atlas.get_or_rasterize(
-                                    &self.font,
-                                    &[ch],
-                                    req.bold,
-                                    req.italic,
-                                );
-                                if self.atlas.generation() != start_gen {
+                                let _ =
+                                    atlas.get_or_rasterize(font, &[ch], req.bold, req.italic);
+                                if atlas.generation() != start_gen {
                                     reset_mid_frame = true;
                                     break;
                                 }
@@ -568,15 +617,27 @@ impl D3d11Renderer {
                         }
                     }
                     GlyphKind::Text | GlyphKind::NerdSymbol => {
-                        let _ = self.atlas.get_or_rasterize(
-                            &self.font,
-                            &req.grapheme,
-                            req.bold,
-                            req.italic,
-                        );
+                        if let Some(target_h_px) =
+                            resolve_target_height_px(req.target_height_pt, dpi)
+                        {
+                            let _ = atlas.get_or_insert_at_height(
+                                font,
+                                &req.grapheme,
+                                req.bold,
+                                req.italic,
+                                target_h_px,
+                            );
+                        } else {
+                            let _ = atlas.get_or_rasterize(
+                                font,
+                                &req.grapheme,
+                                req.bold,
+                                req.italic,
+                            );
+                        }
                     }
                 }
-                if self.atlas.generation() != start_gen {
+                if atlas.generation() != start_gen {
                     reset_mid_frame = true;
                     break;
                 }
@@ -668,17 +729,18 @@ impl D3d11Renderer {
 
         let term_scale = scene.terminal_viewport_transform.scale;
         let term_pixel_aligned = (term_scale - 1.0).abs() < 0.001;
+        let term_metrics = self.font.metrics();
         let glyph_atlas_dim = self.atlas.text_size() as f32;
 
         // Pass 1: Terminal background / decoration / procedural box-drawing quads (edge-snapped).
-        self.upload_constants(term_scale, glyph_atlas_dim)?;
+        self.upload_constants(term_metrics, term_scale, glyph_atlas_dim)?;
         self.draw_quads(&scene.bg_quads, true)?;
 
         // Pass 2: Terminal glyphs (1:1 point-sampled when unscaled, linear-filtered if scaled).
         self.draw_glyphs(&scene.glyphs, term_pixel_aligned, term_scale)?;
 
         // Pass 3: Chrome / top bar / exit banner / popovers / hollow cursor quads.
-        self.upload_constants(1.0, glyph_atlas_dim)?;
+        self.upload_constants(term_metrics, 1.0, glyph_atlas_dim)?;
         self.draw_quads(&scene.overlay_quads, false)?;
 
         // Pass 4: Chrome / top bar / popover / IME preedit glyphs.
@@ -704,7 +766,7 @@ impl D3d11Renderer {
                 self.ctx.RSSetScissorRects(Some(&[scissor]));
             }
             if !layer.quads.is_empty() {
-                self.upload_constants(1.0, glyph_atlas_dim)?;
+                self.upload_constants(term_metrics, 1.0, glyph_atlas_dim)?;
                 self.draw_quads(&layer.quads, false)?;
             }
             if !layer.glyphs.is_empty() {
@@ -745,8 +807,12 @@ impl D3d11Renderer {
         )))
     }
 
-    fn upload_constants(&self, viewport_scale: f32, atlas_dim: f32) -> Result<(), GuiError> {
-        let fm = self.font.metrics();
+    fn upload_constants(
+        &self,
+        fm: FontMetrics,
+        viewport_scale: f32,
+        atlas_dim: f32,
+    ) -> Result<(), GuiError> {
         let data = FrameConstants {
             screen_atlas: [self.phys_w as f32, self.phys_h as f32, atlas_dim, atlas_dim],
             ct_params: [fm.enhanced_contrast, viewport_scale, 0.0, 0.0],
@@ -861,8 +927,41 @@ impl D3d11Renderer {
             return Ok(());
         }
 
+        let mut has_term = false;
+        let mut has_ui = false;
+        for req in glyphs {
+            if req.use_ui_font {
+                has_ui = true;
+            } else {
+                has_term = true;
+            }
+            if has_term && has_ui {
+                break;
+            }
+        }
+
+        if has_term {
+            self.draw_glyphs_for_atlas(glyphs, false, pixel_aligned_1to1, viewport_scale)?;
+        }
+        if has_ui {
+            self.draw_glyphs_for_atlas(glyphs, true, pixel_aligned_1to1, viewport_scale)?;
+        }
+        Ok(())
+    }
+
+    fn draw_glyphs_for_atlas(
+        &mut self,
+        glyphs: &[GlyphRequest],
+        use_ui_font: bool,
+        pixel_aligned_1to1: bool,
+        viewport_scale: f32,
+    ) -> Result<(), GuiError> {
         let dpi = self.dpi_scale;
-        let metrics = self.font.metrics();
+        let metrics = if use_ui_font {
+            self.ui_font.metrics()
+        } else {
+            self.font.metrics()
+        };
         let ascent_px = metrics.ascent_px;
 
         self.ct_glyph_scratch.clear();
@@ -872,8 +971,13 @@ impl D3d11Renderer {
 
         // All glyphs were pre-rasterized before OMSetRenderTargets; read-only cache lookups
         // guarantee Direct2D is never invoked while D3D11 pipeline state is bound.
+        let atlas = if use_ui_font {
+            &self.ui_atlas
+        } else {
+            &self.atlas
+        };
         for req in glyphs {
-            if req.grapheme.is_empty() {
+            if req.use_ui_font != use_ui_font || req.grapheme.is_empty() {
                 continue;
             }
             let req_scale = sanitize_req_scale(req.scale);
@@ -881,9 +985,8 @@ impl D3d11Renderer {
             match req.kind {
                 GlyphKind::ProceduralMask => {
                     let (w_px, h_px) = procedural_mask_dims_px(&metrics, req);
-                    let Some(entry) = self
-                        .atlas
-                        .get_cached_procedural_mask(req.grapheme[0], w_px, h_px)
+                    let Some(entry) =
+                        atlas.get_cached_procedural_mask(req.grapheme[0], w_px, h_px)
                     else {
                         continue;
                     };
@@ -903,10 +1006,7 @@ impl D3d11Renderer {
                 GlyphKind::Ligature => {
                     // Check `fallback_per_cell` BEFORE `entry.w == 0 || entry.h == 0` so
                     // negative-cached ligatures emit individual single-cell glyphs cleanly.
-                    match self
-                        .atlas
-                        .get_cached_ligature(&req.grapheme, req.bold, req.italic)
-                    {
+                    match atlas.get_cached_ligature(&req.grapheme, req.bold, req.italic) {
                         Some(entry) if !entry.fallback_per_cell => {
                             if entry.w == 0 || entry.h == 0 {
                                 continue;
@@ -931,18 +1031,23 @@ impl D3d11Renderer {
                                     req.y * dpi + (ascent_px + entry.bearing_y as f32) * req_scale;
                                 (dst_x, dst_y, dst_w, dst_h)
                             };
-                            self.ct_glyph_scratch.push(GlyphGpuInstance {
+                            let inst = GlyphGpuInstance {
                                 pos: [dst_x, dst_y],
                                 size: [dst_w, dst_h],
                                 uv_pos: [entry.x as f32, entry.y as f32],
                                 uv_size: [entry.w as f32, entry.h as f32],
                                 fg_color: req.color,
-                            });
+                            };
+                            if is_1to1 {
+                                self.ct_glyph_scratch.push(inst);
+                            } else {
+                                self.ct_linear_glyph_scratch.push(inst);
+                            }
                         }
                         _ => {
+                            let is_1to1 = pixel_aligned_1to1 && (req_scale - 1.0).abs() < 0.001;
                             for (i, &ch) in req.grapheme.iter().enumerate() {
-                                let Some(single) =
-                                    self.atlas.get_cached(&[ch], req.bold, req.italic)
+                                let Some(single) = atlas.get_cached(&[ch], req.bold, req.italic)
                                 else {
                                     continue;
                                 };
@@ -962,18 +1067,50 @@ impl D3d11Renderer {
                                 );
                                 if single.is_color {
                                     self.color_glyph_scratch.push(inst);
-                                } else {
+                                } else if is_1to1 {
                                     self.ct_glyph_scratch.push(inst);
+                                } else {
+                                    self.ct_linear_glyph_scratch.push(inst);
                                 }
                             }
                         }
                     }
                 }
                 GlyphKind::NerdSymbol => {
-                    let Some(entry) = self
-                        .atlas
-                        .get_cached(&req.grapheme, req.bold, req.italic)
-                    else {
+                    if let Some(target_h_px) = resolve_target_height_px(req.target_height_pt, dpi) {
+                        let Some(entry) = atlas.get_cached_at_height(
+                            &req.grapheme,
+                            req.bold,
+                            req.italic,
+                            target_h_px,
+                        ) else {
+                            continue;
+                        };
+                        if entry.w == 0 || entry.h == 0 {
+                            continue;
+                        }
+                        let glyph_ascent_px = if entry.height_ascent_px > 0.0 {
+                            entry.height_ascent_px
+                        } else {
+                            ascent_px
+                        };
+                        let inst = make_text_glyph_instance(
+                            req,
+                            req.x,
+                            1.0,
+                            entry,
+                            dpi,
+                            glyph_ascent_px,
+                            true,
+                        );
+                        if entry.is_color {
+                            self.color_glyph_scratch.push(inst);
+                        } else {
+                            self.ct_glyph_scratch.push(inst);
+                        }
+                        continue;
+                    }
+                    let Some(entry) = atlas.get_cached(&req.grapheme, req.bold, req.italic) else {
                         continue;
                     };
                     if entry.w == 0 || entry.h == 0 {
@@ -990,7 +1127,8 @@ impl D3d11Renderer {
                     let needs_linear = (fit - 1.0).abs() > 0.001;
                     let dst_w = raw_w * fit;
                     let dst_h = raw_h * fit;
-                    let is_1to1 = pixel_aligned_1to1 && (req_scale - 1.0).abs() < 0.001 && !needs_linear;
+                    let is_1to1 =
+                        pixel_aligned_1to1 && (req_scale - 1.0).abs() < 0.001 && !needs_linear;
                     let (dst_x, dst_y) = if is_1to1 {
                         (
                             (req.x * dpi).round() + ((max_w - dst_w) * 0.5).round(),
@@ -1011,22 +1149,55 @@ impl D3d11Renderer {
                     };
                     if entry.is_color {
                         self.color_glyph_scratch.push(inst);
-                    } else if needs_linear {
-                        self.ct_linear_glyph_scratch.push(inst);
-                    } else {
+                    } else if is_1to1 {
                         self.ct_glyph_scratch.push(inst);
+                    } else {
+                        self.ct_linear_glyph_scratch.push(inst);
                     }
                 }
                 GlyphKind::Text => {
-                    let Some(entry) = self
-                        .atlas
-                        .get_cached(&req.grapheme, req.bold, req.italic)
-                    else {
+                    if let Some(target_h_px) = resolve_target_height_px(req.target_height_pt, dpi) {
+                        let Some(entry) = atlas.get_cached_at_height(
+                            &req.grapheme,
+                            req.bold,
+                            req.italic,
+                            target_h_px,
+                        ) else {
+                            continue;
+                        };
+                        if entry.w == 0 || entry.h == 0 {
+                            continue;
+                        }
+                        let glyph_ascent_px = if entry.height_ascent_px > 0.0 {
+                            entry.height_ascent_px
+                        } else {
+                            ascent_px
+                        };
+                        // Height-targeted glyphs (e.g. full-height far-right workspace banner)
+                        // are rasterized at exact physical height and drawn 1:1 with point sampling.
+                        let inst = make_text_glyph_instance(
+                            req,
+                            req.x,
+                            1.0,
+                            entry,
+                            dpi,
+                            glyph_ascent_px,
+                            true,
+                        );
+                        if entry.is_color {
+                            self.color_glyph_scratch.push(inst);
+                        } else {
+                            self.ct_glyph_scratch.push(inst);
+                        }
+                        continue;
+                    }
+                    let Some(entry) = atlas.get_cached(&req.grapheme, req.bold, req.italic) else {
                         continue;
                     };
                     if entry.w == 0 || entry.h == 0 {
                         continue;
                     }
+                    let is_1to1 = pixel_aligned_1to1 && (req_scale - 1.0).abs() < 0.001;
                     let inst = make_text_glyph_instance(
                         req,
                         req.x,
@@ -1038,8 +1209,10 @@ impl D3d11Renderer {
                     );
                     if entry.is_color {
                         self.color_glyph_scratch.push(inst);
-                    } else {
+                    } else if is_1to1 {
                         self.ct_glyph_scratch.push(inst);
+                    } else {
+                        self.ct_linear_glyph_scratch.push(inst);
                     }
                 }
             }
@@ -1053,32 +1226,41 @@ impl D3d11Renderer {
             return Ok(());
         }
 
+        let (text_size, text_srv, color_size, color_srv) = {
+            let atlas = if use_ui_font {
+                &self.ui_atlas
+            } else {
+                &self.atlas
+            };
+            (
+                atlas.text_size() as f32,
+                atlas.text_srv().clone(),
+                atlas.color_size() as f32,
+                atlas.color_srv().cloned(),
+            )
+        };
+
         unsafe {
             self.ctx.IASetInputLayout(&self.glyph_layout);
             self.ctx.VSSetShader(&self.vs_glyph, None);
         }
 
-        // Batches 1, 1b & 2: ClearType subpixel text (1:1 + scaled symbols) + procedural AA masks from text_atlas.
+        // Batches 1, 1b & 2: ClearType subpixel text (1:1 point + scaled linear) + procedural AA masks.
         if !self.ct_glyph_scratch.is_empty()
             || !self.ct_linear_glyph_scratch.is_empty()
             || !self.mask_glyph_scratch.is_empty()
         {
-            self.upload_constants(viewport_scale, self.atlas.text_size() as f32)?;
-            let text_srvs = [Some(self.atlas.text_srv().clone())];
+            self.upload_constants(metrics, viewport_scale, text_size)?;
+            let text_srvs = [Some(text_srv)];
             unsafe {
                 self.ctx.PSSetShaderResources(0, Some(&text_srvs));
             }
 
-            // Batch 1: Dual-source ClearType subpixel text (SRC1_COLOR / INV_SRC1_COLOR).
+            // Batch 1: Crisp 1:1 dual-source ClearType subpixel text (point-sampled).
             if !self.ct_glyph_scratch.is_empty() {
                 let count = self.ct_glyph_scratch.len();
                 self.upload_glyph_instances_from_ct()?;
-                let ct_sampler = if pixel_aligned_1to1 {
-                    self.point_sampler.clone()
-                } else {
-                    self.linear_sampler.clone()
-                };
-                let samplers = [Some(ct_sampler)];
+                let samplers = [Some(self.point_sampler.clone())];
                 unsafe {
                     self.ctx.PSSetSamplers(0, Some(&samplers));
                     self.ctx.PSSetShader(&self.ps_glyph_cleartype, None);
@@ -1088,8 +1270,7 @@ impl D3d11Renderer {
                 }
             }
 
-            // Batch 1b: Scaled non-color Nerd Font symbols using linear filtering to avoid
-            // nearest-neighbor stroke dropouts when downscaled inside a single cell.
+            // Batch 1b: Scaled ClearType text & downscaled Nerd Font symbols (linear-filtered).
             if !self.ct_linear_glyph_scratch.is_empty() {
                 let count = self.ct_linear_glyph_scratch.len();
                 self.upload_glyph_instances_from_ct_linear()?;
@@ -1120,10 +1301,10 @@ impl D3d11Renderer {
 
         // Batch 3: Direct2D premultiplied RGBA color Emoji from lazy color_atlas.
         if !self.color_glyph_scratch.is_empty()
-            && let Some(color_srv) = self.atlas.color_srv().cloned()
+            && let Some(color_srv) = color_srv
         {
             let count = self.color_glyph_scratch.len();
-            self.upload_constants(viewport_scale, self.atlas.color_size() as f32)?;
+            self.upload_constants(metrics, viewport_scale, color_size)?;
             self.upload_glyph_instances_from_color()?;
             let color_srvs = [Some(color_srv)];
             // Explicitly re-bind linear_sampler so scaled Emoji never inherit point_sampler
@@ -1204,7 +1385,7 @@ impl D3d11Renderer {
         }
 
         let count = self.color_glyph_scratch.len();
-        self.upload_constants(1.0, atlas_dim)?;
+        self.upload_constants(self.font.metrics(), 1.0, atlas_dim)?;
         self.upload_glyph_instances_from_color()?;
 
         let srv = match kind {
@@ -1287,6 +1468,15 @@ fn sanitize_req_scale(scale: f32) -> f32 {
     } else {
         1.0
     }
+}
+
+#[inline]
+fn resolve_target_height_px(target_height_pt: Option<f32>, dpi_scale: f32) -> Option<u32> {
+    let th_pt = target_height_pt?;
+    if !th_pt.is_finite() || th_pt <= 0.0 {
+        return None;
+    }
+    Some((th_pt * dpi_scale).round().clamp(1.0, 256.0) as u32)
 }
 
 #[inline]

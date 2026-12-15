@@ -1264,3 +1264,181 @@ fn test_windows_dual_atlas_lazy_color_and_clear_all_warp() {
     assert!(atlas.get_cached_ligature(&['-', '>'], false, false).is_none());
     assert!(atlas.get_cached_procedural_mask('\u{E0B0}', w_px, h_px).is_none());
 }
+
+#[test]
+fn test_windows_dual_ui_font_atlas_source_integration() {
+    let font_src = include_str!("../src/windows/font.rs");
+    for required in [
+        "pub fn enumerate_all_fonts",
+        "pub fn get_cached_at_height",
+        "pub fn get_or_insert_at_height",
+        "pub fn effective_size_for_height_px",
+        "pub height_ascent_px: f32",
+        "pub font_size_pt: f32",
+        "pub descent_px: f32",
+    ] {
+        assert!(
+            font_src.contains(required),
+            "windows/font.rs missing dual-UI-font / height-keyed glyph feature `{required}`"
+        );
+    }
+
+    let d3d11_src = include_str!("../src/windows/d3d11.rs");
+    for required in [
+        "pub fn new_with_ui_font",
+        "pub fn update_ui_font",
+        "pub fn ui_font_metrics",
+        "ui_font: DWriteFontContext",
+        "ui_atlas: GlyphAtlas",
+        "req.use_ui_font",
+        "req.target_height_pt",
+        "get_or_insert_at_height",
+        "get_cached_at_height",
+        "height_ascent_px",
+    ] {
+        assert!(
+            d3d11_src.contains(required),
+            "windows/d3d11.rs missing dual-UI-font renderer feature `{required}`"
+        );
+    }
+
+    let window_src = include_str!("../src/windows/window.rs");
+    for required in [
+        "preview_ui_font_family",
+        "active_ui_font_family",
+        "RequestAllFontList",
+        "SetUiFontPreview",
+        "enumerate_all_fonts",
+        "set_available_all_fonts",
+        "set_ui_font_metrics",
+        "D3d11Renderer::new_with_ui_font",
+        "update_ui_font",
+        "TopBarMetrics::for_ui_font_size",
+    ] {
+        assert!(
+            window_src.contains(required),
+            "windows/window.rs missing dual-UI-font shell integration `{required}`"
+        );
+    }
+    assert!(
+        !window_src.contains("TopBarMetrics::default()"),
+        "windows/window.rs must not hardcode TopBarMetrics::default()"
+    );
+
+    // Adaptive top bar scales min track height monotonically with ui_font_size.
+    let (_, min_h_13) = min_desktop_window_size(
+        TopBarMetrics::for_ui_font_size(13.0, false),
+        8.0,
+        16.0,
+        false,
+    );
+    let (_, min_h_28) = min_desktop_window_size(
+        TopBarMetrics::for_ui_font_size(28.0, false),
+        8.0,
+        16.0,
+        false,
+    );
+    assert!(
+        min_h_28 > min_h_13,
+        "larger UI font size must increase Windows minimum desktop track height ({min_h_28} > {min_h_13})"
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn test_windows_all_fonts_and_height_targeted_ui_atlas_warp() {
+    use dorat_gui::windows::font::{
+        DWriteFontContext, GlyphAtlas, enumerate_all_fonts, enumerate_monospace_fonts,
+    };
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    };
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+        ID3D11DeviceContext,
+    };
+
+    let all_fonts = enumerate_all_fonts();
+    let mono_fonts = enumerate_monospace_fonts();
+    assert!(!all_fonts.is_empty(), "enumerate_all_fonts must be non-empty");
+    assert!(
+        all_fonts.windows(2).all(|w| w[0] < w[1]),
+        "enumerate_all_fonts must be strictly sorted and deduplicated"
+    );
+    assert!(
+        all_fonts.len() >= mono_fonts.len(),
+        "all-font list ({}) should be at least as large as monospace list ({})",
+        all_fonts.len(),
+        mono_fonts.len()
+    );
+
+    let levels = [
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
+    ];
+    let mut device: Option<ID3D11Device> = None;
+    let mut ctx: Option<ID3D11DeviceContext> = None;
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_WARP,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&levels),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut ctx),
+        )
+        .expect("WARP D3D11CreateDevice should succeed");
+    }
+    let device = device.expect("non-null WARP device");
+    let ctx = ctx.expect("non-null WARP context");
+
+    let term_font = DWriteFontContext::new("JetBrains Mono Regular", 13.0, 1.25)
+        .expect("terminal font context should load");
+    let ui_font =
+        DWriteFontContext::new("Segoe UI", 16.0, 1.25).expect("UI font context should load");
+
+    let term_m = term_font.metrics();
+    let ui_m = ui_font.metrics();
+    assert!((term_m.font_size_pt - 13.0).abs() < 0.01);
+    assert!((ui_m.font_size_pt - 16.0).abs() < 0.01);
+    assert!(ui_m.ascent_px > 0.0 && ui_m.descent_px >= 0.0);
+    assert!(ui_m.cell_w_dip > 0.0 && ui_m.cell_h_dip > term_m.cell_h_dip * 0.9);
+
+    let (eff_pt, eff_em_dip, eff_ascent_px) = ui_font.effective_size_for_height_px(44);
+    assert!((4.0..=128.0).contains(&eff_pt));
+    assert!(eff_em_dip > 0.0);
+    assert!(eff_ascent_px > 0.0 && eff_ascent_px <= 44.0);
+
+    let mut ui_atlas =
+        GlyphAtlas::new(device, ctx, &ui_font).expect("UI GlyphAtlas::new should succeed");
+    let base_entry = ui_atlas
+        .get_or_rasterize(&ui_font, &['W'], false, false)
+        .expect("base UI glyph 'W' should rasterize");
+    assert_eq!(base_entry.height_ascent_px, 0.0);
+    assert!(base_entry.w > 0 && base_entry.h > 0);
+
+    let tall_entry = ui_atlas
+        .get_or_insert_at_height(&ui_font, &['W'], false, false, 44)
+        .expect("height-targeted UI glyph 'W' at 44px should rasterize");
+    assert!(tall_entry.height_ascent_px > 0.0 && tall_entry.height_ascent_px <= 44.0);
+    assert!(tall_entry.w > 0 && tall_entry.h > base_entry.h);
+    assert!(
+        ui_atlas.get_cached_at_height(&['W'], false, false, 44).is_some(),
+        "height-targeted glyph must hit read-only cache"
+    );
+    assert!(
+        ui_atlas.get_cached_at_height(&['W'], false, false, 60).is_none(),
+        "different target height must not collide in cache"
+    );
+
+    ui_atlas.clear_all(&ui_font).expect("clear_all should succeed");
+    assert!(ui_atlas.get_cached(&['W'], false, false).is_none());
+    assert!(ui_atlas.get_cached_at_height(&['W'], false, false, 44).is_none());
+}
