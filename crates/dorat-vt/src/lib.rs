@@ -20,8 +20,8 @@ pub use render::{
 pub use snapshot::{FramedSnapshot, SnapshotError, SnapshotRestore};
 pub use terminal::{
     ProgramStatusKind, ProgramStatusReport, ProgramStatusState, ProgressReportState, RowWrapFlags,
-    SemanticPromptEvent, SemanticPromptKind, SemanticPromptPromptKind, Terminal, TerminalConfig,
-    TerminalEvent, ThemeColors, ViewportCellInfo, VtError,
+    SelectionGranularity, SemanticPromptEvent, SemanticPromptKind, SemanticPromptPromptKind,
+    Terminal, TerminalConfig, TerminalEvent, ThemeColors, ViewportCellInfo, VtError,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

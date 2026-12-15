@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dorat_client::{
@@ -6377,4 +6377,410 @@ fn test_cross_screen_shift_click_selection_extend_shrink_and_autocopy() {
         "Shift+Click after typing with no active selection must not extend pre-typing anchor"
     );
     assert!(view.copy_selection().is_none());
+}
+
+#[test]
+fn test_double_click_word_url_triple_click_line_and_drag_selection() {
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    let _ = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("w1", Some("Workspace"), &["t1"])],
+                tabs: vec![make_tab("t1", "w1", "Main")],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("w1".to_string()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+    // 40x6 viewport with 6 scrollback history rows above so we can test scroll-streak reset too.
+    let mut payload = String::new();
+    for i in 0..6 {
+        payload.push_str(&format!("hist-{i:02} prev_word\r\n"));
+    }
+    // Visible rows on 40x6:
+    // row 0: "alpha beta_42 x https://a.b/c:8080/p"
+    // row 1..=2: soft-wrapped 45-char line
+    // row 3: "one two three"
+    // row 4: "" (blank)
+    // row 5: "end_line"
+    let wrapped_line = format!("softwrap_{}", "w".repeat(36));
+    payload.push_str(&format!(
+        "alpha beta_42 x https://a.b/c:8080/p\r\n\
+         {wrapped_line}\r\n\
+         one two three\r\n\
+         \r\n\
+         end_line"
+    ));
+    let _ = view
+        .handle_server_frame(WireFrame::FormatterSync {
+            tab_id: "t1".to_string(),
+            sync_id: 1,
+            seq: 1,
+            cols: 40,
+            rows: 6,
+            data: Bytes::from(payload),
+        })
+        .unwrap();
+
+    let view_px = (320.0, 96.0);
+    let cell_px = (8.0, 16.0);
+    let mk = |action: MouseAction,
+              button: Option<MouseButton>,
+              mods: Mods,
+              col: u16,
+              row: u16,
+              down: bool| MouseInput {
+        action,
+        button,
+        mods,
+        x_px: f32::from(col) * cell_px.0 + 4.0,
+        y_px: f32::from(row) * cell_px.1 + 8.0,
+        screen_w_px: view_px.0 as u32,
+        screen_h_px: view_px.1 as u32,
+        cell_w_px: cell_px.0 as u32,
+        cell_h_px: cell_px.1 as u32,
+        any_button_pressed: down,
+    };
+    let copied_texts = |effects: &dorat_client::ViewEffects| -> Vec<String> {
+        effects
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                ClientAction::CopyClipboard(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let t0 = Instant::now();
+    // 1. Double-click "beta_42" (row 0, col 8) within 500ms -> selects & auto-copies word, keeps highlight.
+    let _ = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 8, 0, true),
+        view_px,
+        cell_px,
+        t0,
+    );
+    let rel1 = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 8, 0, false),
+        view_px,
+        cell_px,
+        t0 + Duration::from_millis(40),
+    );
+    assert!(copied_texts(&rel1).is_empty());
+    assert!(view.copy_selection().is_none());
+
+    let _ = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 8, 0, true),
+        view_px,
+        cell_px,
+        t0 + Duration::from_millis(160),
+    );
+    let rel2 = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 8, 0, false),
+        view_px,
+        cell_px,
+        t0 + Duration::from_millis(200),
+    );
+    assert_eq!(copied_texts(&rel2), vec!["beta_42".to_string()]);
+    assert_eq!(view.copy_selection().as_deref(), Some("beta_42"));
+
+    // 2. Triple-click (3rd fast click on same spot) -> selects whole line; 4th fast click resets & clears.
+    let _ = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 8, 0, true),
+        view_px,
+        cell_px,
+        t0 + Duration::from_millis(320),
+    );
+    let rel3 = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 8, 0, false),
+        view_px,
+        cell_px,
+        t0 + Duration::from_millis(360),
+    );
+    assert_eq!(
+        copied_texts(&rel3),
+        vec!["alpha beta_42 x https://a.b/c:8080/p".to_string()]
+    );
+    assert_eq!(
+        view.copy_selection().as_deref(),
+        Some("alpha beta_42 x https://a.b/c:8080/p")
+    );
+
+    let _ = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 8, 0, true),
+        view_px,
+        cell_px,
+        t0 + Duration::from_millis(450),
+    );
+    let rel4 = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 8, 0, false),
+        view_px,
+        cell_px,
+        t0 + Duration::from_millis(480),
+    );
+    assert!(copied_texts(&rel4).is_empty());
+    assert!(view.copy_selection().is_none());
+
+    // 3. Slow clicks (> 500ms apart) must NOT select a word.
+    let t_slow = t0 + Duration::from_secs(2);
+    let _ = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 1, 0, true),
+        view_px,
+        cell_px,
+        t_slow,
+    );
+    let _ = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 1, 0, false),
+        view_px,
+        cell_px,
+        t_slow + Duration::from_millis(30),
+    );
+    let _ = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 1, 0, true),
+        view_px,
+        cell_px,
+        t_slow + Duration::from_millis(650),
+    );
+    let rel_slow = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 1, 0, false),
+        view_px,
+        cell_px,
+        t_slow + Duration::from_millis(680),
+    );
+    assert!(copied_texts(&rel_slow).is_empty());
+    assert!(view.copy_selection().is_none());
+
+    // 4. Single-character word ("x" at row 0, col 14) must survive Left Release and auto-copy.
+    let t_one = t_slow + Duration::from_secs(2);
+    for offset_ms in [0u64, 150] {
+        let _ = view.encode_mouse_with_effects_at(
+            mk(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 14, 0, true),
+            view_px,
+            cell_px,
+            t_one + Duration::from_millis(offset_ms),
+        );
+        let rel = view.encode_mouse_with_effects_at(
+            mk(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 14, 0, false),
+            view_px,
+            cell_px,
+            t_one + Duration::from_millis(offset_ms + 30),
+        );
+        if offset_ms == 150 {
+            assert_eq!(copied_texts(&rel), vec!["x".to_string()]);
+        }
+    }
+    assert_eq!(view.copy_selection().as_deref(), Some("x"));
+
+    // 5. Double-click on a plain URL selects & copies the entire URL (across ':') without opening it.
+    let t_url = t_one + Duration::from_secs(2);
+    let _ = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 25, 0, true),
+        view_px,
+        cell_px,
+        t_url,
+    );
+    let _ = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 25, 0, false),
+        view_px,
+        cell_px,
+        t_url + Duration::from_millis(30),
+    );
+    let _ = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 25, 0, true),
+        view_px,
+        cell_px,
+        t_url + Duration::from_millis(150),
+    );
+    let rel_url = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 25, 0, false),
+        view_px,
+        cell_px,
+        t_url + Duration::from_millis(180),
+    );
+    assert_eq!(
+        copied_texts(&rel_url),
+        vec!["https://a.b/c:8080/p".to_string()]
+    );
+    assert!(
+        !rel_url
+            .actions
+            .iter()
+            .any(|a| matches!(a, ClientAction::OpenExternalUrl(_))),
+        "double-clicking a URL must select/copy rather than open externally"
+    );
+
+    // 6. Double-click + drag word-by-word on row 3 ("one two three"): anchor on "two", drag to "three".
+    let t_drag = t_url + Duration::from_secs(2);
+    let _ = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 5, 3, true),
+        view_px,
+        cell_px,
+        t_drag,
+    );
+    let _ = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 5, 3, false),
+        view_px,
+        cell_px,
+        t_drag + Duration::from_millis(30),
+    );
+    let _ = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 5, 3, true),
+        view_px,
+        cell_px,
+        t_drag + Duration::from_millis(150),
+    );
+    let _ = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Motion, Some(MouseButton::Left), Mods::default(), 10, 3, true),
+        view_px,
+        cell_px,
+        t_drag + Duration::from_millis(190),
+    );
+    let rel_wdrag = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 10, 3, false),
+        view_px,
+        cell_px,
+        t_drag + Duration::from_millis(220),
+    );
+    assert_eq!(copied_texts(&rel_wdrag), vec!["two three".to_string()]);
+    assert_eq!(view.copy_selection().as_deref(), Some("two three"));
+
+    // 7. Triple-click soft-wrapped line (rows 1..=2) selects full unwrapped line.
+    let t_wrap = t_drag + Duration::from_secs(2);
+    for (idx, offset_ms) in [0u64, 120, 240].into_iter().enumerate() {
+        let _ = view.encode_mouse_with_effects_at(
+            mk(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 2, 2, true),
+            view_px,
+            cell_px,
+            t_wrap + Duration::from_millis(offset_ms),
+        );
+        let rel = view.encode_mouse_with_effects_at(
+            mk(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 2, 2, false),
+            view_px,
+            cell_px,
+            t_wrap + Duration::from_millis(offset_ms + 30),
+        );
+        if idx == 2 {
+            assert_eq!(copied_texts(&rel), vec![wrapped_line.clone()]);
+        }
+    }
+
+    // 8. Scrolling between two fast clicks at identical coords must reset streak (no word select).
+    let t_scroll = t_wrap + Duration::from_secs(2);
+    let _ = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 1, 0, true),
+        view_px,
+        cell_px,
+        t_scroll,
+    );
+    let _ = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 1, 0, false),
+        view_px,
+        cell_px,
+        t_scroll + Duration::from_millis(30),
+    );
+    assert!(view.on_scroll(-2));
+    let _ = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 1, 0, true),
+        view_px,
+        cell_px,
+        t_scroll + Duration::from_millis(120),
+    );
+    let rel_after_scroll = view.encode_mouse_with_effects_at(
+        mk(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 1, 0, false),
+        view_px,
+        cell_px,
+        t_scroll + Duration::from_millis(150),
+    );
+    assert!(copied_texts(&rel_after_scroll).is_empty());
+    assert!(view.copy_selection().is_none());
+
+    // 9. Double-click on unwritten empty area selects nothing and copies nothing.
+    assert!(view.on_scroll(2)); // back to bottom
+    let t_empty = t_scroll + Duration::from_secs(2);
+    for offset_ms in [0u64, 120] {
+        let _ = view.encode_mouse_with_effects_at(
+            mk(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 35, 3, true),
+            view_px,
+            cell_px,
+            t_empty + Duration::from_millis(offset_ms),
+        );
+        let rel = view.encode_mouse_with_effects_at(
+            mk(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 35, 3, false),
+            view_px,
+            cell_px,
+            t_empty + Duration::from_millis(offset_ms + 30),
+        );
+        assert!(copied_texts(&rel).is_empty());
+    }
+    assert!(view.copy_selection().is_none());
+
+    // 10. Under TUI mouse tracking (?1000h + ?1006h), Shift+DoubleClick selects the word locally
+    //     without emitting PTY mouse reports.
+    let _ = view
+        .handle_server_frame(WireFrame::PtyOutput {
+            tab_id: "t1".to_string(),
+            seq: 2,
+            data: Bytes::from_static(b"\x1b[?1000h\x1b[?1006h"),
+        })
+        .unwrap();
+    let t_tui = t_empty + Duration::from_secs(2);
+    let p1 = view.encode_mouse_with_effects_at(
+        mk(
+            MouseAction::Press,
+            Some(MouseButton::Left),
+            Mods(Mods::SHIFT),
+            1,
+            0,
+            true,
+        ),
+        view_px,
+        cell_px,
+        t_tui,
+    );
+    assert!(p1.outbound.is_empty());
+    let _ = view.encode_mouse_with_effects_at(
+        mk(
+            MouseAction::Release,
+            Some(MouseButton::Left),
+            Mods(Mods::SHIFT),
+            1,
+            0,
+            false,
+        ),
+        view_px,
+        cell_px,
+        t_tui + Duration::from_millis(30),
+    );
+    let p2 = view.encode_mouse_with_effects_at(
+        mk(
+            MouseAction::Press,
+            Some(MouseButton::Left),
+            Mods(Mods::SHIFT),
+            1,
+            0,
+            true,
+        ),
+        view_px,
+        cell_px,
+        t_tui + Duration::from_millis(140),
+    );
+    assert!(p2.outbound.is_empty());
+    let r2 = view.encode_mouse_with_effects_at(
+        mk(
+            MouseAction::Release,
+            Some(MouseButton::Left),
+            Mods(Mods::SHIFT),
+            1,
+            0,
+            false,
+        ),
+        view_px,
+        cell_px,
+        t_tui + Duration::from_millis(170),
+    );
+    assert!(r2.outbound.is_empty());
+    assert_eq!(copied_texts(&r2), vec!["alpha".to_string()]);
+    assert_eq!(view.copy_selection().as_deref(), Some("alpha"));
 }

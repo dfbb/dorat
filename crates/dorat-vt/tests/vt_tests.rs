@@ -2,9 +2,10 @@ use std::sync::{Arc, Mutex};
 
 use dorat_vt::{
     KeyAction, KeyEncoder, KeyInput, Mods, ProgramStatusKind, ProgramStatusState,
-    ProgressReportState, RenderDirty, RenderState, Rgb, RowWrapFlags, SemanticPromptEvent,
-    SemanticPromptKind, SemanticPromptPromptKind, SnapshotError, SnapshotRestore, Terminal,
-    TerminalConfig, TerminalEvent, ThemeColors, default_palette_256, vt_build_id,
+    ProgressReportState, RenderDirty, RenderState, Rgb, RowWrapFlags, SelectionGranularity,
+    SemanticPromptEvent, SemanticPromptKind, SemanticPromptPromptKind, SnapshotError,
+    SnapshotRestore, Terminal, TerminalConfig, TerminalEvent, ThemeColors, default_palette_256,
+    vt_build_id,
 };
 
 #[test]
@@ -1194,5 +1195,146 @@ fn test_cross_screen_shift_click_extend_and_shrink_across_scrollback() {
     assert!(
         !term.extend_selection_viewport((5, 0), false).unwrap(),
         "primary anchor must not leak onto alternate screen"
+    );
+}
+
+#[test]
+fn test_select_word_and_line_delimiters_cjk_softwrap_and_word_drag() {
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 40,
+            rows: 10,
+            scrollback_max_bytes: 64 * 1024,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("create terminal");
+
+    // Row 0: delimiters, file names, paths, single-char word, and box-drawing vertical bar.
+    // Row 1: wide CJK characters mixed with ASCII extension.
+    // Row 2..=3: 46-char soft-wrapped single token ("prefix_" + 39 'z').
+    // Row 4: indented line with multiple words.
+    // Row 5: blank line.
+    // Row 6: trailing line.
+    let wrapped_word = format!("prefix_{}", "z".repeat(39));
+    let payload = format!(
+        "cat SRP174132.csv /tmp/a-b.c:x │tok_1│\r\n\
+         测试 分析.docx 完成\r\n\
+         {wrapped_word}\r\n\
+         \x20   indented alpha beta gamma\r\n\
+         \r\n\
+         last_row_token"
+    );
+    term.vt_write(payload.as_bytes());
+
+    // 1. Word selection with Ghostty boundaries (keeps '.', '_', '-', '/'; splits on ' ', ':', '│').
+    assert!(term.select_word_viewport((8, 0)).unwrap());
+    assert_eq!(
+        term.extract_active_selection_text().unwrap().as_deref(),
+        Some("SRP174132.csv")
+    );
+    assert!(term.select_word_viewport((22, 0)).unwrap());
+    assert_eq!(
+        term.extract_active_selection_text().unwrap().as_deref(),
+        Some("/tmp/a-b.c")
+    );
+    assert!(term.select_word_viewport((29, 0)).unwrap());
+    assert_eq!(
+        term.extract_active_selection_text().unwrap().as_deref(),
+        Some("x")
+    );
+    assert!(term.active_selection_is_single_cell());
+    assert!(term.select_word_viewport((33, 0)).unwrap());
+    assert_eq!(
+        term.extract_active_selection_text().unwrap().as_deref(),
+        Some("tok_1")
+    );
+
+    // 2. Wide CJK characters: clicking head OR spacer tail selects full CJK+ASCII token.
+    // "测试 分析.docx 完成" -> cols: 测(0..1) 试(2..3) ' '(4) 分(5..6) 析(7..8) '.'(9) d(10) o(11) c(12) x(13)
+    assert!(term.select_word_viewport((5, 1)).unwrap());
+    assert_eq!(
+        term.extract_active_selection_text().unwrap().as_deref(),
+        Some("分析.docx")
+    );
+    assert!(term.select_word_viewport((6, 1)).unwrap());
+    assert_eq!(
+        term.extract_active_selection_text().unwrap().as_deref(),
+        Some("分析.docx")
+    );
+    assert!(term.select_word_viewport((11, 1)).unwrap());
+    assert_eq!(
+        term.extract_active_selection_text().unwrap().as_deref(),
+        Some("分析.docx")
+    );
+
+    // 3. Soft-wrapped word across row 2 and row 3 selects full unwrapped logical token.
+    assert!(term.select_word_viewport((3, 2)).unwrap());
+    assert_eq!(
+        term.extract_active_selection_text().unwrap().as_deref(),
+        Some(wrapped_word.as_str())
+    );
+    assert!(term.select_word_viewport((2, 3)).unwrap());
+    assert_eq!(
+        term.extract_active_selection_text().unwrap().as_deref(),
+        Some(wrapped_word.as_str())
+    );
+
+    // 4. Unwritten empty cell returns Ok(false) and clears any previous visible selection.
+    assert!(!term.select_word_viewport((35, 1)).unwrap());
+    assert!(!term.has_selection());
+
+    // 5. Word-granular drag forward & backward on row 4 ("    indented alpha beta gamma").
+    //    indented(4..11) alpha(13..17) beta(19..22) gamma(24..28)
+    assert!(term.select_word_viewport((15, 4)).unwrap()); // "alpha"
+    assert_eq!(
+        term.extract_active_selection_text().unwrap().as_deref(),
+        Some("alpha")
+    );
+    assert!(
+        term.update_selection_drag_viewport_with_granularity((26, 4), false, SelectionGranularity::Word)
+            .unwrap()
+    );
+    assert_eq!(
+        term.extract_active_selection_text().unwrap().as_deref(),
+        Some("alpha beta gamma")
+    );
+    assert!(
+        term.update_selection_drag_viewport_with_granularity((6, 4), false, SelectionGranularity::Word)
+            .unwrap()
+    );
+    assert_eq!(
+        term.extract_active_selection_text().unwrap().as_deref(),
+        Some("indented alpha")
+    );
+
+    // 6. Line selection spans soft-wrapped rows, keeps leading indentation, skips unwritten blank row.
+    assert!(term.select_line_viewport((2, 3)).unwrap());
+    assert_eq!(
+        term.extract_active_selection_text().unwrap().as_deref(),
+        Some(wrapped_word.as_str())
+    );
+    assert!(term.select_line_viewport((14, 4)).unwrap());
+    assert_eq!(
+        term.extract_active_selection_text().unwrap().as_deref(),
+        Some("    indented alpha beta gamma")
+    );
+    assert!(!term.select_line_viewport((0, 5)).unwrap());
+    assert!(!term.has_selection());
+
+    // 7. Line-granular drag across a blank line smoothly spans rows 4..=6.
+    assert!(term.select_line_viewport((14, 4)).unwrap());
+    assert!(
+        term.update_selection_drag_viewport_with_granularity((0, 5), false, SelectionGranularity::Line)
+            .unwrap()
+    );
+    assert!(
+        term.update_selection_drag_viewport_with_granularity((3, 6), false, SelectionGranularity::Line)
+            .unwrap()
+    );
+    assert_eq!(
+        term.extract_active_selection_text().unwrap().as_deref(),
+        Some("    indented alpha beta gamma\n\nlast_row_token")
     );
 }

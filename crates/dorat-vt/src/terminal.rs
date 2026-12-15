@@ -32,6 +32,18 @@ pub struct RowWrapFlags {
     pub has_hyperlink: bool,
 }
 
+/// Granularity of an active pointer selection gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SelectionGranularity {
+    /// Character/cell-wise drag selection (single click).
+    #[default]
+    Cell,
+    /// Word-wise selection and drag expansion (double click).
+    Word,
+    /// Logical soft-wrapped line selection and drag expansion (triple click).
+    Line,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewportCellInfo {
     /// Primary codepoint of the cell (`' '` for empty or background-only cells).
@@ -1055,6 +1067,97 @@ impl Terminal {
         })
     }
 
+    fn clear_visible_selection_only(&mut self) -> Result<(), VtError> {
+        VtError::check(unsafe {
+            sys::ghostty_terminal_set(self.raw, sys::GHOSTTY_TERMINAL_OPT_SELECTION, ptr::null())
+        })
+    }
+
+    fn select_word_raw(
+        &self,
+        grid_ref: sys::GhosttyGridRef,
+    ) -> Result<Option<sys::GhosttySelection>, VtError> {
+        let opts = sys::GhosttyTerminalSelectWordOptions {
+            size: std::mem::size_of::<sys::GhosttyTerminalSelectWordOptions>(),
+            ref_: grid_ref,
+            boundary_codepoints: ptr::null(),
+            boundary_codepoints_len: 0,
+        };
+        let mut sel = sys::GhosttySelection::default();
+        let rc = unsafe { sys::ghostty_terminal_select_word(self.raw, &opts, &mut sel) };
+        if rc == sys::GHOSTTY_NO_VALUE {
+            return Ok(None);
+        }
+        VtError::check(rc)?;
+        Ok(Some(sel))
+    }
+
+    fn select_word_between_raw(
+        &self,
+        start: sys::GhosttyGridRef,
+        end: sys::GhosttyGridRef,
+    ) -> Result<Option<sys::GhosttySelection>, VtError> {
+        let opts = sys::GhosttyTerminalSelectWordBetweenOptions {
+            size: std::mem::size_of::<sys::GhosttyTerminalSelectWordBetweenOptions>(),
+            start,
+            end,
+            boundary_codepoints: ptr::null(),
+            boundary_codepoints_len: 0,
+        };
+        let mut sel = sys::GhosttySelection::default();
+        let rc = unsafe { sys::ghostty_terminal_select_word_between(self.raw, &opts, &mut sel) };
+        if rc == sys::GHOSTTY_NO_VALUE {
+            return Ok(None);
+        }
+        VtError::check(rc)?;
+        Ok(Some(sel))
+    }
+
+    fn select_line_raw(
+        &self,
+        grid_ref: sys::GhosttyGridRef,
+    ) -> Result<Option<sys::GhosttySelection>, VtError> {
+        // Non-null empty slice preserves leading indentation while skipping unwritten trailing
+        // cells and returning NO_VALUE for completely blank rows (matching Ghostty's selectLine).
+        let opts = sys::GhosttyTerminalSelectLineOptions {
+            size: std::mem::size_of::<sys::GhosttyTerminalSelectLineOptions>(),
+            ref_: grid_ref,
+            whitespace: ptr::NonNull::<u32>::dangling().as_ptr(),
+            whitespace_len: 0,
+            semantic_prompt_boundary: true,
+        };
+        let mut sel = sys::GhosttySelection::default();
+        let rc = unsafe { sys::ghostty_terminal_select_line(self.raw, &opts, &mut sel) };
+        if rc == sys::GHOSTTY_NO_VALUE {
+            return Ok(None);
+        }
+        VtError::check(rc)?;
+        Ok(Some(sel))
+    }
+
+    fn select_line_or_physical_row_raw(
+        &self,
+        grid_ref: sys::GhosttyGridRef,
+    ) -> Result<Option<sys::GhosttySelection>, VtError> {
+        if let Some(sel) = self.select_line_raw(grid_ref)? {
+            return Ok(Some(sel));
+        }
+        let Some((_, row_y)) = self.screen_coord_from_grid_ref(&grid_ref) else {
+            return Ok(None);
+        };
+        let cols = self.size().0;
+        if cols == 0 {
+            return Ok(None);
+        }
+        let start = self.grid_ref_for_point(Self::screen_point((0, row_y)))?;
+        let end = self.grid_ref_for_point(Self::screen_point((cols - 1, row_y)))?;
+        Ok(Some(sys::GhosttySelection {
+            start,
+            end,
+            rectangle: false,
+        }))
+    }
+
     /// Returns `true` if the active terminal screen currently has a live selection.
     pub fn has_selection(&self) -> bool {
         self.active_selection_raw().ok().flatten().is_some()
@@ -1176,6 +1279,158 @@ impl Terminal {
             rectangle,
         })?;
         Ok(true)
+    }
+
+    /// Updates an in-progress drag selection from the tracked anchor to viewport cell `pos`
+    /// using the specified [`SelectionGranularity`] (`Cell`, `Word`, or `Line`).
+    /// Works seamlessly even when the tracked anchor has scrolled off-screen into scrollback.
+    pub fn update_selection_drag_viewport_with_granularity(
+        &mut self,
+        pos: (u16, u16),
+        rectangle: bool,
+        granularity: SelectionGranularity,
+    ) -> Result<bool, VtError> {
+        match granularity {
+            SelectionGranularity::Cell => self.update_selection_drag_viewport(pos, rectangle),
+            SelectionGranularity::Word => {
+                let Some(anchor_ref) = self.snapshot_active_anchor() else {
+                    return Ok(false);
+                };
+                let drag_ref = self.grid_ref_for_point(Self::viewport_point(pos))?;
+                let (Some(anchor_pt), Some(drag_pt)) = (
+                    self.screen_coord_from_grid_ref(&anchor_ref),
+                    self.screen_coord_from_grid_ref(&drag_ref),
+                ) else {
+                    return Ok(false);
+                };
+                if anchor_pt == drag_pt && self.has_selection() {
+                    return Ok(false);
+                }
+                let Some(word_start) = self.select_word_between_raw(anchor_ref, drag_ref)? else {
+                    return Ok(false);
+                };
+                let Some(word_current) = self.select_word_between_raw(drag_ref, anchor_ref)? else {
+                    return Ok(false);
+                };
+                let drag_before = (drag_pt.1, drag_pt.0) < (anchor_pt.1, anchor_pt.0);
+                let sel = if drag_before {
+                    sys::GhosttySelection {
+                        start: word_current.start,
+                        end: word_start.end,
+                        rectangle: false,
+                    }
+                } else {
+                    sys::GhosttySelection {
+                        start: word_start.start,
+                        end: word_current.end,
+                        rectangle: false,
+                    }
+                };
+                self.install_selection(sel)?;
+                Ok(true)
+            }
+            SelectionGranularity::Line => {
+                let Some(anchor_ref) = self.snapshot_active_anchor() else {
+                    return Ok(false);
+                };
+                let drag_ref = self.grid_ref_for_point(Self::viewport_point(pos))?;
+                let (Some(anchor_pt), Some(drag_pt)) = (
+                    self.screen_coord_from_grid_ref(&anchor_ref),
+                    self.screen_coord_from_grid_ref(&drag_ref),
+                ) else {
+                    return Ok(false);
+                };
+                if anchor_pt == drag_pt && self.has_selection() {
+                    return Ok(false);
+                }
+                let Some(anchor_line) = self.select_line_or_physical_row_raw(anchor_ref)? else {
+                    return Ok(false);
+                };
+                let Some(drag_line) = self.select_line_or_physical_row_raw(drag_ref)? else {
+                    return Ok(false);
+                };
+                let drag_before = (drag_pt.1, drag_pt.0) < (anchor_pt.1, anchor_pt.0);
+                let sel = if drag_before {
+                    sys::GhosttySelection {
+                        start: drag_line.start,
+                        end: anchor_line.end,
+                        rectangle: false,
+                    }
+                } else {
+                    sys::GhosttySelection {
+                        start: anchor_line.start,
+                        end: drag_line.end,
+                        rectangle: false,
+                    }
+                };
+                self.install_selection(sel)?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Selects the word under viewport cell `pos` using Ghostty's word-boundary rules
+    /// (spanning soft-wrapped lines and wide CJK/emoji cells) and tracks `pos` as the
+    /// gesture anchor for word-granular dragging.
+    ///
+    /// Returns `Ok(true)` if a word was selected, or `Ok(false)` if `pos` is an unwritten
+    /// empty cell (in which case any previous visible selection is cleared while keeping
+    /// the anchor tracked).
+    pub fn select_word_viewport(&mut self, pos: (u16, u16)) -> Result<bool, VtError> {
+        let p = Self::viewport_point(pos);
+        self.set_tracked_anchor_point(p)?;
+        let grid_ref = self.grid_ref_for_point(p)?;
+        match self.select_word_raw(grid_ref)? {
+            Some(sel) => {
+                self.install_selection(sel)?;
+                Ok(true)
+            }
+            None => {
+                self.clear_visible_selection_only()?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Selects the logical (soft-wrapped) line under viewport cell `pos` using Ghostty's
+    /// line-selection semantics (preserving leading indentation and respecting OSC 133
+    /// semantic prompt boundaries) and tracks `pos` as the gesture anchor.
+    pub fn select_line_viewport(&mut self, pos: (u16, u16)) -> Result<bool, VtError> {
+        let p = Self::viewport_point(pos);
+        self.set_tracked_anchor_point(p)?;
+        let grid_ref = self.grid_ref_for_point(p)?;
+        match self.select_line_raw(grid_ref)? {
+            Some(sel) => {
+                self.install_selection(sel)?;
+                Ok(true)
+            }
+            None => {
+                self.clear_visible_selection_only()?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Installs an explicit viewport selection range (`start..=end`) while tracking a separate
+    /// pointer `anchor` cell (for example, double-clicking a URL selects the full URL span
+    /// while anchoring subsequent drag expansion at the clicked cell).
+    pub fn select_viewport_range_with_anchor(
+        &mut self,
+        start: (u16, u16),
+        end: (u16, u16),
+        anchor: (u16, u16),
+        rectangle: bool,
+    ) -> Result<(), VtError> {
+        let p_start = Self::viewport_point(start);
+        let p_end = Self::viewport_point(end);
+        let p_anchor = Self::viewport_point(anchor);
+        self.set_tracked_anchor_point(p_anchor)?;
+        let sel = sys::GhosttySelection {
+            start: self.grid_ref_for_point(p_start)?,
+            end: self.grid_ref_for_point(p_end)?,
+            rectangle,
+        };
+        self.install_selection(sel)
     }
 
     pub fn set_selection_viewport(

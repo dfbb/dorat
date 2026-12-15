@@ -35,8 +35,8 @@ use dorat_core::theme::{
 use dorat_core::workspace::{TabExitState, TabId, TabMeta, Workspace, WorkspaceId};
 use dorat_vt::{
     KeyAction, KeyEncoder, KeyInput, Mods, MouseAction, MouseButton, MouseEncoder, MouseInput,
-    RenderFrame, RenderState, SnapshotRestore, Terminal, TerminalConfig, ThemeColors, VtError,
-    encode_paste,
+    RenderFrame, RenderState, SelectionGranularity, SnapshotRestore, Terminal, TerminalConfig,
+    ThemeColors, VtError, encode_paste,
 };
 use thiserror::Error;
 
@@ -118,6 +118,85 @@ impl ReplicaVt {
     }
 }
 
+/// Maximum interval between consecutive left-button presses to count as a double- or
+/// triple-click (matches Ghostty's default `click-repeat-interval = 500ms` and WispTerm's
+/// `MULTI_CLICK_INTERVAL_MS = 500`).
+const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Pure monotonic time + distance multi-click tracker (cycles `1 -> 2 -> 3 -> 1`).
+/// Modeled on Ghostty's `SelectionGesture` and WispTerm's `ClickTracker` so macOS,
+/// Windows, and unit tests share identical double-/triple-click detection.
+#[derive(Debug, Default)]
+struct LeftClickTracker {
+    count: u8,
+    last_time: Option<Instant>,
+    last_x: f32,
+    last_y: f32,
+    last_tab_id: TabId,
+    last_viewport_gen: u64,
+    last_is_alt_screen: bool,
+    last_shift: bool,
+}
+
+impl LeftClickTracker {
+    #[allow(clippy::too_many_arguments)]
+    fn register(
+        &mut self,
+        x: f32,
+        y: f32,
+        now: Instant,
+        max_distance: f32,
+        tab_id: &str,
+        viewport_gen: u64,
+        is_alt_screen: bool,
+        shift: bool,
+    ) -> u8 {
+        let within_interval = self.count > 0
+            && self
+                .last_time
+                .and_then(|prev| now.checked_duration_since(prev))
+                .is_some_and(|d| d <= MULTI_CLICK_INTERVAL);
+        let within_distance =
+            self.count > 0 && (x - self.last_x).hypot(y - self.last_y) <= max_distance;
+        let same_context = self.last_tab_id == tab_id
+            && self.last_viewport_gen == viewport_gen
+            && self.last_is_alt_screen == is_alt_screen
+            && self.last_shift == shift;
+
+        let next = if within_interval && within_distance && same_context {
+            (self.count % 3) + 1
+        } else {
+            1
+        };
+
+        self.count = next;
+        self.last_time = Some(now);
+        self.last_x = x;
+        self.last_y = y;
+        if self.last_tab_id != tab_id {
+            self.last_tab_id = tab_id.to_string();
+        }
+        self.last_viewport_gen = viewport_gen;
+        self.last_is_alt_screen = is_alt_screen;
+        self.last_shift = shift;
+        next
+    }
+
+    fn reset(&mut self) {
+        self.count = 0;
+        self.last_time = None;
+    }
+}
+
+fn content_match_viewport_span(m: &ContentMatch) -> Option<((u16, u16), (u16, u16))> {
+    let first = m.segments.first()?;
+    let last = m.segments.last()?;
+    if first.col_end <= first.col_start || last.col_end <= last.col_start {
+        return None;
+    }
+    Some(((first.col_start, first.row), (last.col_end - 1, last.row)))
+}
+
 struct TabReplica {
     vt: ReplicaVt,
     render_state: RenderState,
@@ -130,6 +209,7 @@ struct TabReplica {
     cell_w_px: u32,
     cell_h_px: u32,
     selecting_drag: bool,
+    selection_granularity: SelectionGranularity,
     selection_gesture_changed: bool,
     selection_shift_extended: bool,
     viewport_scroll_offset: usize,
@@ -165,6 +245,7 @@ impl TabReplica {
             cell_w_px: cell_w_px.max(1),
             cell_h_px: cell_h_px.max(1),
             selecting_drag: false,
+            selection_granularity: SelectionGranularity::Cell,
             selection_gesture_changed: false,
             selection_shift_extended: false,
             viewport_scroll_offset: 0,
@@ -200,6 +281,7 @@ impl TabReplica {
             cell_w_px: cell_w_px.max(1),
             cell_h_px: cell_h_px.max(1),
             selecting_drag: false,
+            selection_granularity: SelectionGranularity::Cell,
             selection_gesture_changed: false,
             selection_shift_extended: false,
             viewport_scroll_offset: 0,
@@ -327,6 +409,7 @@ pub struct WindowSessionView {
     last_mouse_mods: KeyMods,
     url_mouse_down: Option<(f32, f32, String)>,
     suppressed_url_mouse_down: bool,
+    left_click_tracker: LeftClickTracker,
     anim_epoch: Instant,
     dirty_gen: u64,
     config_gen: u64,
@@ -450,6 +533,7 @@ impl WindowSessionView {
             last_mouse_mods: KeyMods::NONE,
             url_mouse_down: None,
             suppressed_url_mouse_down: false,
+            left_click_tracker: LeftClickTracker::default(),
             anim_epoch: Instant::now(),
             dirty_gen: 1,
             config_gen: 1,
@@ -2273,6 +2357,7 @@ impl WindowSessionView {
             }
             bytes
         };
+        self.left_click_tracker.reset();
         if snap_dirty || echo_dirty {
             self.mark_dirty();
         }
@@ -2305,6 +2390,17 @@ impl WindowSessionView {
         view_px: (f32, f32),
         cell_px: (f32, f32),
     ) -> ViewEffects {
+        self.encode_mouse_with_effects_at(input, view_px, cell_px, Instant::now())
+    }
+
+    /// Deterministic timestamp-parameterized entry point for [`Self::encode_mouse_with_effects`].
+    pub fn encode_mouse_with_effects_at(
+        &mut self,
+        input: MouseInput,
+        view_px: (f32, f32),
+        cell_px: (f32, f32),
+        now: Instant,
+    ) -> ViewEffects {
         let mut effects = ViewEffects::default();
         self.last_view_px = view_px;
         self.last_cell_px = cell_px;
@@ -2312,6 +2408,7 @@ impl WindowSessionView {
 
         // While a foreground modal or context menu is open, never forward mouse to terminal.
         if self.active_modal.is_open() || self.context_menu.is_some() {
+            self.left_click_tracker.reset();
             return effects;
         }
 
@@ -2319,19 +2416,26 @@ impl WindowSessionView {
             return effects;
         };
         let is_desktop = self.client_kind.is_desktop();
-        let Some((pty_cols, pty_rows, mouse_tracking, viewport_gen, has_selection, selecting_drag)) =
-            self.replicas.get(&tab_id).map(|r| {
-                let (c, rr) = r.vt.terminal().size();
-                (
-                    c,
-                    rr,
-                    r.vt.terminal().is_mouse_tracking_enabled(),
-                    r.viewport_gen,
-                    r.vt.terminal().has_selection(),
-                    r.selecting_drag,
-                )
-            })
-        else {
+        let Some((
+            pty_cols,
+            pty_rows,
+            mouse_tracking,
+            viewport_gen,
+            is_alt_screen,
+            has_selection,
+            selecting_drag,
+        )) = self.replicas.get(&tab_id).map(|r| {
+            let (c, rr) = r.vt.terminal().size();
+            (
+                c,
+                rr,
+                r.vt.terminal().is_mouse_tracking_enabled(),
+                r.viewport_gen,
+                r.vt.terminal().is_alt_screen(),
+                r.vt.terminal().has_selection(),
+                r.selecting_drag,
+            )
+        }) else {
             return effects;
         };
 
@@ -2395,11 +2499,16 @@ impl WindowSessionView {
             if let Some(replica) = self.replicas.get_mut(&tab_id) {
                 let gesture_changed = replica.selection_gesture_changed;
                 let shift_extended = replica.selection_shift_extended;
+                let granularity = replica.selection_granularity;
                 replica.selecting_drag = false;
+                replica.selection_granularity = SelectionGranularity::Cell;
                 replica.selection_gesture_changed = false;
                 replica.selection_shift_extended = false;
                 if gesture_changed {
-                    if !shift_extended && replica.vt.terminal().active_selection_is_single_cell() {
+                    if !shift_extended
+                        && granularity == SelectionGranularity::Cell
+                        && replica.vt.terminal().active_selection_is_single_cell()
+                    {
                         let _ = replica.vt.terminal_mut().clear_selection();
                         replica.render_dirty = true;
                         visual_changed = true;
@@ -2408,6 +2517,10 @@ impl WindowSessionView {
                         replica.render_dirty = true;
                         visual_changed = true;
                     }
+                } else if granularity != SelectionGranularity::Cell
+                    && !replica.vt.terminal().has_selection()
+                {
+                    replica.vt.terminal_mut().clear_selection_anchor();
                 }
             }
             if had_drag_selection
@@ -2426,6 +2539,7 @@ impl WindowSessionView {
                     if let Some(replica) = self.replicas.get_mut(&tab_id) {
                         replica.vt.terminal_mut().clear_selection_anchor();
                     }
+                    self.left_click_tracker.reset();
                     effects.actions.push(ClientAction::OpenExternalUrl(url));
                 }
             }
@@ -2478,6 +2592,7 @@ impl WindowSessionView {
             && let Some(selected_text) = self.copy_selection()
         {
             self.clear_url_hover_into(&mut effects.actions);
+            self.left_click_tracker.reset();
             let (ox, oy) = self.last_terminal_viewport_origin;
             self.context_menu = Some(ContextMenuState {
                 x: ox + input.x_px,
@@ -2545,6 +2660,9 @@ impl WindowSessionView {
             };
             let bytes = replica.mouse_encoder.encode(&mapped);
             if !bytes.is_empty() {
+                if input.action == MouseAction::Press {
+                    self.left_click_tracker.reset();
+                }
                 effects.outbound.push(WireFrame::PtyInput {
                     tab_id,
                     data: Bytes::from(bytes),
@@ -2556,28 +2674,108 @@ impl WindowSessionView {
         // 5. Local viewport/scrollback selection + normal-mode URL click handling.
         let mut visual_changed = false;
         let mut extended_existing = false;
+        let mut suppress_url_open = false;
+        let mut dragged = false;
+        let mut left_press_click_count: u8 = 1;
+        let mut double_click_url_span: Option<((u16, u16), (u16, u16))> = None;
+        if input.action == MouseAction::Press {
+            match input.button {
+                Some(MouseButton::Left) => {
+                    if shift_bypass && !mouse_tracking {
+                        self.left_click_tracker.reset();
+                        left_press_click_count = 1;
+                    } else {
+                        let max_click_dist = cell_px.0.min(cell_px.1).max(4.0);
+                        left_press_click_count = self.left_click_tracker.register(
+                            input.x_px,
+                            input.y_px,
+                            now,
+                            max_click_dist,
+                            &tab_id,
+                            viewport_gen,
+                            is_alt_screen,
+                            shift_bypass,
+                        );
+                    }
+                    if left_press_click_count == 2 {
+                        double_click_url_span = self
+                            .query_url_at(&tab_id, viewport_gen, col, row)
+                            .and_then(|m| content_match_viewport_span(&m));
+                    }
+                }
+                Some(MouseButton::Right | MouseButton::Middle) => {
+                    self.left_click_tracker.reset();
+                }
+                _ => {}
+            }
+        }
+
         if let Some(replica) = self.replicas.get_mut(&tab_id) {
             match (input.action, input.button) {
                 (MouseAction::Press, Some(MouseButton::Left)) => {
-                    if shift_bypass
-                        && replica
-                            .vt
-                            .terminal_mut()
-                            .extend_selection_viewport((col, row), false)
-                            .unwrap_or(false)
-                    {
-                        extended_existing = true;
-                        replica.selecting_drag = true;
-                        replica.selection_gesture_changed = true;
-                        replica.selection_shift_extended = true;
-                    } else {
-                        let _ = replica
-                            .vt
-                            .terminal_mut()
-                            .begin_selection_viewport((col, row));
-                        replica.selecting_drag = true;
-                        replica.selection_gesture_changed = false;
-                        replica.selection_shift_extended = false;
+                    match left_press_click_count {
+                        2 => {
+                            let selected = if let Some((start, end)) = double_click_url_span {
+                                replica
+                                    .vt
+                                    .terminal_mut()
+                                    .select_viewport_range_with_anchor(
+                                        start,
+                                        end,
+                                        (col, row),
+                                        false,
+                                    )
+                                    .is_ok()
+                            } else {
+                                replica
+                                    .vt
+                                    .terminal_mut()
+                                    .select_word_viewport((col, row))
+                                    .unwrap_or(false)
+                            };
+                            replica.selecting_drag = true;
+                            replica.selection_granularity = SelectionGranularity::Word;
+                            replica.selection_gesture_changed = selected;
+                            replica.selection_shift_extended = false;
+                            suppress_url_open = true;
+                        }
+                        3 => {
+                            let selected = replica
+                                .vt
+                                .terminal_mut()
+                                .select_line_viewport((col, row))
+                                .unwrap_or(false);
+                            replica.selecting_drag = true;
+                            replica.selection_granularity = SelectionGranularity::Line;
+                            replica.selection_gesture_changed = selected;
+                            replica.selection_shift_extended = false;
+                            suppress_url_open = true;
+                        }
+                        _ => {
+                            let can_extend = shift_bypass && (!mouse_tracking || has_selection);
+                            if can_extend
+                                && replica
+                                    .vt
+                                    .terminal_mut()
+                                    .extend_selection_viewport((col, row), false)
+                                    .unwrap_or(false)
+                            {
+                                extended_existing = true;
+                                replica.selecting_drag = true;
+                                replica.selection_granularity = SelectionGranularity::Cell;
+                                replica.selection_gesture_changed = true;
+                                replica.selection_shift_extended = true;
+                            } else {
+                                let _ = replica
+                                    .vt
+                                    .terminal_mut()
+                                    .begin_selection_viewport((col, row));
+                                replica.selecting_drag = true;
+                                replica.selection_granularity = SelectionGranularity::Cell;
+                                replica.selection_gesture_changed = false;
+                                replica.selection_shift_extended = false;
+                            }
+                        }
                     }
                     replica.render_dirty = true;
                     visual_changed = true;
@@ -2586,25 +2784,34 @@ impl WindowSessionView {
                     if replica
                         .vt
                         .terminal_mut()
-                        .update_selection_drag_viewport((col, row), false)
+                        .update_selection_drag_viewport_with_granularity(
+                            (col, row),
+                            false,
+                            replica.selection_granularity,
+                        )
                         .unwrap_or(false)
                     {
                         replica.selection_gesture_changed = true;
                         replica.render_dirty = true;
                         visual_changed = true;
+                        dragged = true;
                     }
                 }
                 (MouseAction::Release, Some(MouseButton::Left)) => {
                     replica.selecting_drag = false;
+                    replica.selection_granularity = SelectionGranularity::Cell;
                     replica.selection_gesture_changed = false;
                     replica.selection_shift_extended = false;
                 }
                 _ => {}
             }
         }
+        if extended_existing || dragged {
+            self.left_click_tracker.reset();
+        }
 
         if input.action == MouseAction::Press && input.button == Some(MouseButton::Left) {
-            if extended_existing {
+            if extended_existing || suppress_url_open {
                 self.url_mouse_down = None;
             } else {
                 let click_mode = self.local_config.content.url_click_mode;
@@ -2631,6 +2838,7 @@ impl WindowSessionView {
                     if let Some(replica) = self.replicas.get_mut(&tab_id) {
                         replica.vt.terminal_mut().clear_selection_anchor();
                     }
+                    self.left_click_tracker.reset();
                     effects.actions.push(ClientAction::OpenExternalUrl(url));
                 }
             }
@@ -2824,10 +3032,12 @@ impl WindowSessionView {
     }
 
     pub fn clear_selection(&mut self) {
+        self.left_click_tracker.reset();
         if let Some(tab_id) = self.viewed_tab_id.as_deref()
             && let Some(replica) = self.replicas.get_mut(tab_id)
         {
             replica.selecting_drag = false;
+            replica.selection_granularity = SelectionGranularity::Cell;
             replica.selection_gesture_changed = false;
             replica.selection_shift_extended = false;
             let _ = replica.vt.terminal_mut().clear_selection();
@@ -2878,7 +3088,11 @@ impl WindowSessionView {
             && replica
                 .vt
                 .terminal_mut()
-                .update_selection_drag_viewport(cell, false)
+                .update_selection_drag_viewport_with_granularity(
+                    cell,
+                    false,
+                    replica.selection_granularity,
+                )
                 .unwrap_or(false)
         {
             replica.selection_gesture_changed = true;
@@ -2887,6 +3101,7 @@ impl WindowSessionView {
         replica.render_dirty = true;
         replica.local_echo.reset_to_probing();
         self.hovered_url = None;
+        self.left_click_tracker.reset();
         self.mark_dirty();
         true
     }

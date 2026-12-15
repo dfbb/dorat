@@ -163,6 +163,35 @@ pub struct GhosttySelection {
     pub rectangle: bool,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GhosttyTerminalSelectWordOptions {
+    pub size: usize,
+    pub ref_: GhosttyGridRef,
+    pub boundary_codepoints: *const u32,
+    pub boundary_codepoints_len: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GhosttyTerminalSelectWordBetweenOptions {
+    pub size: usize,
+    pub start: GhosttyGridRef,
+    pub end: GhosttyGridRef,
+    pub boundary_codepoints: *const u32,
+    pub boundary_codepoints_len: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GhosttyTerminalSelectLineOptions {
+    pub size: usize,
+    pub ref_: GhosttyGridRef,
+    pub whitespace: *const u32,
+    pub whitespace_len: usize,
+    pub semantic_prompt_boundary: bool,
+}
+
 // ---- Size report & Color scheme & Focus ----
 pub type GhosttyColorScheme = c_int;
 pub const GHOSTTY_COLOR_SCHEME_LIGHT: GhosttyColorScheme = 0;
@@ -733,6 +762,23 @@ unsafe extern "C" {
         ref_: *const GhosttyGridRef,
         tag: GhosttyPointTag,
         out: *mut GhosttyPointCoordinate,
+    ) -> GhosttyResult;
+
+    // Selection derivation (selection.h)
+    pub fn ghostty_terminal_select_word(
+        terminal: GhosttyTerminal,
+        options: *const GhosttyTerminalSelectWordOptions,
+        out_selection: *mut GhosttySelection,
+    ) -> GhosttyResult;
+    pub fn ghostty_terminal_select_word_between(
+        terminal: GhosttyTerminal,
+        options: *const GhosttyTerminalSelectWordBetweenOptions,
+        out_selection: *mut GhosttySelection,
+    ) -> GhosttyResult;
+    pub fn ghostty_terminal_select_line(
+        terminal: GhosttyTerminal,
+        options: *const GhosttyTerminalSelectLineOptions,
+        out_selection: *mut GhosttySelection,
     ) -> GhosttyResult;
 
     // TrackedGridRef
