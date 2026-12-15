@@ -287,6 +287,13 @@ fn format_plain_selection(
     }
 }
 
+pub(crate) fn format_plain_selection_ref(
+    term: &Terminal,
+    sel: sys::GhosttySelection,
+) -> Result<String, VtError> {
+    format_plain_selection(term, sel, true, true)
+}
+
 pub(crate) fn format_plain_viewport_selection(
     term: &Terminal,
     start: (u16, u16),

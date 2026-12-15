@@ -129,8 +129,9 @@ struct TabReplica {
     rows: u16,
     cell_w_px: u32,
     cell_h_px: u32,
-    selection: Option<((u16, u16), (u16, u16))>,
     selecting_drag: bool,
+    selection_gesture_changed: bool,
+    selection_shift_extended: bool,
     viewport_scroll_offset: usize,
     viewport_gen: u64,
     last_frame: Option<RenderFrame>,
@@ -163,8 +164,9 @@ impl TabReplica {
             rows,
             cell_w_px: cell_w_px.max(1),
             cell_h_px: cell_h_px.max(1),
-            selection: None,
             selecting_drag: false,
+            selection_gesture_changed: false,
+            selection_shift_extended: false,
             viewport_scroll_offset: 0,
             viewport_gen: 1,
             last_frame: None,
@@ -197,8 +199,9 @@ impl TabReplica {
             rows,
             cell_w_px: cell_w_px.max(1),
             cell_h_px: cell_h_px.max(1),
-            selection: None,
             selecting_drag: false,
+            selection_gesture_changed: false,
+            selection_shift_extended: false,
             viewport_scroll_offset: 0,
             viewport_gen: 1,
             last_frame: None,
@@ -2232,6 +2235,9 @@ impl WindowSessionView {
             let scrolled_back = replica.viewport_scroll_offset > 0;
             let _ = replica.vt.terminal_mut().scroll_viewport_bottom();
             replica.viewport_scroll_offset = 0;
+            if !replica.vt.terminal().has_selection() {
+                replica.vt.terminal_mut().clear_selection_anchor();
+            }
             if scrolled_back {
                 replica.viewport_gen = replica.viewport_gen.saturating_add(1);
                 replica.render_dirty = true;
@@ -2321,7 +2327,7 @@ impl WindowSessionView {
                     rr,
                     r.vt.terminal().is_mouse_tracking_enabled(),
                     r.viewport_gen,
-                    r.selection.is_some(),
+                    r.vt.terminal().has_selection(),
                     r.selecting_drag,
                 )
             })
@@ -2378,7 +2384,7 @@ impl WindowSessionView {
             }
         }
 
-        // 1b. Always finish an active local drag selection on Left Release EVEN if
+        // 1b. Always finish an active local drag or Shift+Click selection on Left Release EVEN if
         //     the pointer moved outside the viewport OR Shift was released before mouse-up!
         if selecting_drag
             && input.action == MouseAction::Release
@@ -2387,21 +2393,21 @@ impl WindowSessionView {
             let mut visual_changed = false;
             let mut had_drag_selection = false;
             if let Some(replica) = self.replicas.get_mut(&tab_id) {
+                let gesture_changed = replica.selection_gesture_changed;
+                let shift_extended = replica.selection_shift_extended;
                 replica.selecting_drag = false;
-                if let Some((start, end)) = replica.selection {
-                    if start == end {
-                        replica.selection = None;
+                replica.selection_gesture_changed = false;
+                replica.selection_shift_extended = false;
+                if gesture_changed {
+                    if !shift_extended && replica.vt.terminal().active_selection_is_single_cell() {
                         let _ = replica.vt.terminal_mut().clear_selection();
-                    } else {
+                        replica.render_dirty = true;
+                        visual_changed = true;
+                    } else if replica.vt.terminal().has_selection() {
                         had_drag_selection = true;
-                        replica.selection = Some((start, end));
-                        let _ = replica
-                            .vt
-                            .terminal_mut()
-                            .set_selection_viewport(start, end, false);
+                        replica.render_dirty = true;
+                        visual_changed = true;
                     }
-                    replica.render_dirty = true;
-                    visual_changed = true;
                 }
             }
             if had_drag_selection
@@ -2417,6 +2423,9 @@ impl WindowSessionView {
             {
                 let dist = ((input.x_px - dx).powi(2) + (input.y_px - dy).powi(2)).sqrt();
                 if dist <= 3.0 && is_safe_external_url(&url) {
+                    if let Some(replica) = self.replicas.get_mut(&tab_id) {
+                        replica.vt.terminal_mut().clear_selection_anchor();
+                    }
                     effects.actions.push(ClientAction::OpenExternalUrl(url));
                 }
             }
@@ -2434,15 +2443,31 @@ impl WindowSessionView {
             return effects;
         }
 
-        let Some((col, row)) = inverse_map_point(input.x_px, input.y_px, &tf) else {
+        let mod_held = self.is_url_modifier_held(key_mods);
+        let shift_bypass = (input.mods.0 & Mods::SHIFT) != 0;
+
+        let cell = inverse_map_point(input.x_px, input.y_px, &tf).or_else(|| {
+            if (selecting_drag && input.action == MouseAction::Motion && input.any_button_pressed)
+                || (is_desktop
+                    && shift_bypass
+                    && input.action == MouseAction::Press
+                    && input.button == Some(MouseButton::Left)
+                    && input.x_px >= 0.0
+                    && input.y_px >= 0.0
+                    && input.x_px < view_px.0
+                    && input.y_px < view_px.1)
+            {
+                clamped_cell_from_point(input.x_px, input.y_px, &tf)
+            } else {
+                None
+            }
+        });
+        let Some((col, row)) = cell else {
             self.last_mouse_cell = None;
             self.clear_url_hover_into(&mut effects.actions);
             return effects;
         };
         self.last_mouse_cell = Some((col, row));
-
-        let mod_held = self.is_url_modifier_held(key_mods);
-        let shift_bypass = (input.mods.0 & Mods::SHIFT) != 0;
 
         // 2. Right-click on active selection opens self-drawn Copy / Search context menu
         //    when mouse reporting is inactive OR Shift override is held.
@@ -2502,6 +2527,7 @@ impl WindowSessionView {
             ((input.y_px - tf.offset_y) / tf.scale).clamp(0.0, (grid_h - 0.01).max(0.0));
 
         if !shift_bypass
+            && !selecting_drag
             && let Some(replica) = self.replicas.get_mut(&tab_id)
         {
             replica.mouse_encoder.sync_from_terminal(replica.vt.terminal());
@@ -2527,73 +2553,84 @@ impl WindowSessionView {
             }
         }
 
-        // 5. Local viewport selection + normal-mode URL click handling.
-        if input.action == MouseAction::Press && input.button == Some(MouseButton::Left) {
-            let click_mode = self.local_config.content.url_click_mode;
-            self.url_mouse_down = self
-                .query_url_at(&tab_id, viewport_gen, col, row)
-                .and_then(|m| {
-                    let ContentAction::OpenUrl {
-                        url,
-                        is_explicit_underline,
-                    } = m.action;
-                    if url_click_allowed(click_mode, is_explicit_underline, mod_held) {
-                        Some((input.x_px, input.y_px, url))
-                    } else {
-                        None
-                    }
-                });
-        }
-
+        // 5. Local viewport/scrollback selection + normal-mode URL click handling.
         let mut visual_changed = false;
-        let mut had_drag_selection = false;
+        let mut extended_existing = false;
         if let Some(replica) = self.replicas.get_mut(&tab_id) {
             match (input.action, input.button) {
                 (MouseAction::Press, Some(MouseButton::Left)) => {
-                    replica.selection = Some(((col, row), (col, row)));
-                    replica.selecting_drag = true;
-                    let _ = replica.vt.terminal_mut().clear_selection();
+                    if shift_bypass
+                        && replica
+                            .vt
+                            .terminal_mut()
+                            .extend_selection_viewport((col, row), false)
+                            .unwrap_or(false)
+                    {
+                        extended_existing = true;
+                        replica.selecting_drag = true;
+                        replica.selection_gesture_changed = true;
+                        replica.selection_shift_extended = true;
+                    } else {
+                        let _ = replica
+                            .vt
+                            .terminal_mut()
+                            .begin_selection_viewport((col, row));
+                        replica.selecting_drag = true;
+                        replica.selection_gesture_changed = false;
+                        replica.selection_shift_extended = false;
+                    }
                     replica.render_dirty = true;
                     visual_changed = true;
                 }
                 (MouseAction::Motion, _) if replica.selecting_drag && input.any_button_pressed => {
-                    if let Some((start, _)) = replica.selection {
-                        replica.selection = Some((start, (col, row)));
-                        let _ = replica
-                            .vt
-                            .terminal_mut()
-                            .set_selection_viewport(start, (col, row), false);
+                    if replica
+                        .vt
+                        .terminal_mut()
+                        .update_selection_drag_viewport((col, row), false)
+                        .unwrap_or(false)
+                    {
+                        replica.selection_gesture_changed = true;
                         replica.render_dirty = true;
                         visual_changed = true;
                     }
                 }
                 (MouseAction::Release, Some(MouseButton::Left)) => {
                     replica.selecting_drag = false;
-                    if let Some((start, end)) = replica.selection {
-                        if start == end {
-                            replica.selection = None;
-                            let _ = replica.vt.terminal_mut().clear_selection();
-                        } else {
-                            had_drag_selection = true;
-                            let _ = replica
-                                .vt
-                                .terminal_mut()
-                                .set_selection_viewport(start, end, false);
-                        }
-                        replica.render_dirty = true;
-                        visual_changed = true;
-                    }
+                    replica.selection_gesture_changed = false;
+                    replica.selection_shift_extended = false;
                 }
                 _ => {}
             }
         }
 
+        if input.action == MouseAction::Press && input.button == Some(MouseButton::Left) {
+            if extended_existing {
+                self.url_mouse_down = None;
+            } else {
+                let click_mode = self.local_config.content.url_click_mode;
+                self.url_mouse_down = self
+                    .query_url_at(&tab_id, viewport_gen, col, row)
+                    .and_then(|m| {
+                        let ContentAction::OpenUrl {
+                            url,
+                            is_explicit_underline,
+                        } = m.action;
+                        if url_click_allowed(click_mode, is_explicit_underline, mod_held) {
+                            Some((input.x_px, input.y_px, url))
+                        } else {
+                            None
+                        }
+                    });
+            }
+        }
+
         if input.action == MouseAction::Release && input.button == Some(MouseButton::Left) {
-            if let Some((dx, dy, url)) = self.url_mouse_down.take()
-                && !had_drag_selection
-            {
+            if let Some((dx, dy, url)) = self.url_mouse_down.take() {
                 let dist = ((input.x_px - dx).powi(2) + (input.y_px - dy).powi(2)).sqrt();
                 if dist <= 3.0 && is_safe_external_url(&url) {
+                    if let Some(replica) = self.replicas.get_mut(&tab_id) {
+                        replica.vt.terminal_mut().clear_selection_anchor();
+                    }
                     effects.actions.push(ClientAction::OpenExternalUrl(url));
                 }
             }
@@ -2756,6 +2793,9 @@ impl WindowSessionView {
         let scrolled_back = replica.viewport_scroll_offset > 0;
         let _ = replica.vt.terminal_mut().scroll_viewport_bottom();
         replica.viewport_scroll_offset = 0;
+        if !replica.vt.terminal().has_selection() {
+            replica.vt.terminal_mut().clear_selection_anchor();
+        }
         let echo_cleared = replica.local_echo.reset_to_probing();
         if scrolled_back {
             replica.viewport_gen = replica.viewport_gen.saturating_add(1);
@@ -2774,7 +2814,6 @@ impl WindowSessionView {
         if let Some(tab_id) = self.viewed_tab_id.as_deref()
             && let Some(replica) = self.replicas.get_mut(tab_id)
         {
-            replica.selection = Some((start, end));
             let _ = replica
                 .vt
                 .terminal_mut()
@@ -2788,8 +2827,9 @@ impl WindowSessionView {
         if let Some(tab_id) = self.viewed_tab_id.as_deref()
             && let Some(replica) = self.replicas.get_mut(tab_id)
         {
-            replica.selection = None;
             replica.selecting_drag = false;
+            replica.selection_gesture_changed = false;
+            replica.selection_shift_extended = false;
             let _ = replica.vt.terminal_mut().clear_selection();
             replica.render_dirty = true;
             self.mark_dirty();
@@ -2799,8 +2839,7 @@ impl WindowSessionView {
     pub fn copy_selection(&self) -> Option<String> {
         let tab_id = self.viewed_tab_id.as_deref()?;
         let replica = self.replicas.get(tab_id)?;
-        let (start, end) = replica.selection?;
-        let text = replica.vt.terminal().extract_selection_text(start, end).ok()?;
+        let text = replica.vt.terminal().extract_active_selection_text().ok()??;
         if text.is_empty() { None } else { Some(text) }
     }
 
@@ -2834,6 +2873,16 @@ impl WindowSessionView {
             return false;
         }
         let _ = replica.vt.terminal_mut().scroll_viewport_delta(delta_lines);
+        if replica.selecting_drag
+            && let Some(cell) = self.last_mouse_cell
+            && replica
+                .vt
+                .terminal_mut()
+                .update_selection_drag_viewport(cell, false)
+                .unwrap_or(false)
+        {
+            replica.selection_gesture_changed = true;
+        }
         replica.viewport_gen = replica.viewport_gen.saturating_add(1);
         replica.render_dirty = true;
         replica.local_echo.reset_to_probing();
@@ -4115,6 +4164,33 @@ impl WindowSessionView {
         }
         Ok(Some(frame))
     }
+}
+
+fn clamped_cell_from_point(x: f32, y: f32, tf: &ViewportTransform) -> Option<(u16, u16)> {
+    if !x.is_finite()
+        || !y.is_finite()
+        || tf.cols == 0
+        || tf.rows == 0
+        || !tf.scale.is_finite()
+        || tf.scale <= 0.0
+        || !tf.cell_w.is_finite()
+        || !tf.cell_h.is_finite()
+        || tf.cell_w <= 0.0
+        || tf.cell_h <= 0.0
+        || !tf.scaled_w.is_finite()
+        || !tf.scaled_h.is_finite()
+        || tf.scaled_w <= 0.0
+        || tf.scaled_h <= 0.0
+    {
+        return None;
+    }
+    let lx = (x as f64 - tf.offset_x as f64).clamp(0.0, (tf.scaled_w as f64 - 0.01).max(0.0));
+    let ly = (y as f64 - tf.offset_y as f64).clamp(0.0, (tf.scaled_h as f64 - 0.01).max(0.0));
+    let scaled_cell_w = tf.cell_w as f64 * tf.scale as f64;
+    let scaled_cell_h = tf.cell_h as f64 * tf.scale as f64;
+    let col = ((lx / scaled_cell_w).floor() as u64).min((tf.cols - 1) as u64) as u16;
+    let row = ((ly / scaled_cell_h).floor() as u64).min((tf.rows - 1) as u64) as u16;
+    Some((col, row))
 }
 
 fn zeroize_string(mut s: String) {

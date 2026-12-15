@@ -3795,8 +3795,14 @@ define_class!(
             let wid = self.ivars().window_id.get();
             let (x, y) = self.event_point_top_left(event);
             let mods = nsevent_mods_to_ghostty(event.modifierFlags());
-            let dy = event.scrollingDeltaY();
+            let mut dy = event.scrollingDeltaY();
             let precise = event.hasPreciseScrollingDeltas();
+            // On macOS, holding Shift while turning a non-precise vertical mouse wheel
+            // converts scrollingDeltaY into scrollingDeltaX. Terminal views have no
+            // horizontal scroll, so recover the vertical delta for Shift+scroll selection.
+            if !precise && dy.abs() <= 0.001 && (mods.0 & Mods::SHIFT) != 0 {
+                dy = event.scrollingDeltaX();
+            }
 
             with_app_state(|state| {
                 let Some(entry) = state.windows.get_mut(&wid) else {

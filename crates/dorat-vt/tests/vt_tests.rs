@@ -1100,3 +1100,99 @@ fn test_selection_unwraps_soft_wrapped_lines_and_preserves_hard_newlines() {
         .expect("extract spacer-wrapped CJK + hard newline");
     assert_eq!(cjk_spacer_plus_tail, format!("{cjk_spacer}\ntail"));
 }
+
+#[test]
+fn test_cross_screen_shift_click_extend_and_shrink_across_scrollback() {
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 40,
+            rows: 5,
+            scrollback_max_bytes: 2 * 1024 * 1024,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("create terminal");
+
+    for i in 0..30 {
+        if i > 0 {
+            term.vt_write(b"\r\n");
+        }
+        term.vt_write(format!("line-{i:02}").as_bytes());
+    }
+    assert_eq!(term.scrollback_rows(), 25);
+
+    // Viewport at bottom shows line-25..line-29. Select line-26..line-27.
+    term.set_selection_viewport((0, 1), (6, 2), false)
+        .expect("set initial selection");
+    assert_eq!(
+        term.extract_active_selection_text().unwrap().as_deref(),
+        Some("line-26\nline-27")
+    );
+
+    // Scroll up 20 rows -> viewport shows line-05..line-09 (selection is off-screen below).
+    term.scroll_viewport_delta(-20).expect("scroll up 20");
+    assert_eq!(
+        term.extract_active_selection_text().unwrap().as_deref(),
+        Some("line-26\nline-27"),
+        "scrolling away must preserve tracked selection text"
+    );
+
+    // Shift+Click at line-06 (above selection) -> extends upward keeping line-27 fixed.
+    assert!(term.extend_selection_viewport((0, 1), false).unwrap());
+    let up_text = term.extract_active_selection_text().unwrap().unwrap();
+    let up_lines: Vec<&str> = up_text.lines().collect();
+    assert_eq!(up_lines.first().copied(), Some("line-06"));
+    assert_eq!(up_lines.last().copied(), Some("line-27"));
+    assert_eq!(up_lines.len(), 22);
+
+    // Scroll down 5 rows -> viewport shows line-10..line-14.
+    // Shift+Click at line-11 (inside selection, closer to top line-06) -> shrinks top edge.
+    term.scroll_viewport_delta(5).expect("scroll down 5");
+    assert!(term.extend_selection_viewport((0, 1), false).unwrap());
+    let shrink_top = term.extract_active_selection_text().unwrap().unwrap();
+    let shrink_top_lines: Vec<&str> = shrink_top.lines().collect();
+    assert_eq!(shrink_top_lines.first().copied(), Some("line-11"));
+    assert_eq!(shrink_top_lines.last().copied(), Some("line-27"));
+    assert_eq!(shrink_top_lines.len(), 17);
+
+    // Scroll down 10 rows -> viewport shows line-20..line-24.
+    // Shift+Click at line-23 (inside selection, closer to bottom line-27) -> shrinks bottom edge.
+    term.scroll_viewport_delta(10).expect("scroll down 10");
+    assert!(term.extend_selection_viewport((6, 3), false).unwrap());
+    let shrink_bot = term.extract_active_selection_text().unwrap().unwrap();
+    let shrink_bot_lines: Vec<&str> = shrink_bot.lines().collect();
+    assert_eq!(shrink_bot_lines.first().copied(), Some("line-11"));
+    assert_eq!(shrink_bot_lines.last().copied(), Some("line-23"));
+    assert_eq!(shrink_bot_lines.len(), 13);
+
+    // Scroll to bottom -> viewport shows line-25..line-29.
+    // Shift+Click at line-28 (below selection) -> extends downward keeping line-11 fixed.
+    term.scroll_viewport_bottom().expect("scroll bottom");
+    assert!(term.extend_selection_viewport((6, 3), false).unwrap());
+    let ext_bot = term.extract_active_selection_text().unwrap().unwrap();
+    let ext_bot_lines: Vec<&str> = ext_bot.lines().collect();
+    assert_eq!(ext_bot_lines.first().copied(), Some("line-11"));
+    assert_eq!(ext_bot_lines.last().copied(), Some("line-28"));
+    assert_eq!(ext_bot_lines.len(), 18);
+
+    // Plain click anchor -> scroll up -> Shift+Click builds cross-screen selection.
+    term.begin_selection_viewport((6, 4)).unwrap(); // line-29 col 6
+    assert!(!term.has_selection());
+    term.scroll_viewport_delta(-10).unwrap(); // line-15..line-19
+    assert!(term.extend_selection_viewport((0, 2), false).unwrap()); // line-17 col 0
+    let from_anchor = term.extract_active_selection_text().unwrap().unwrap();
+    let anchor_lines: Vec<&str> = from_anchor.lines().collect();
+    assert_eq!(anchor_lines.first().copied(), Some("line-17"));
+    assert_eq!(anchor_lines.last().copied(), Some("line-29"));
+    assert_eq!(anchor_lines.len(), 13);
+
+    // Switching from primary to alternate screen must never reuse a primary-screen anchor.
+    term.begin_selection_viewport((0, 0)).unwrap();
+    term.vt_write(b"\x1b[?1049hALT-SCREEN");
+    assert!(term.is_alt_screen());
+    assert!(
+        !term.extend_selection_viewport((5, 0), false).unwrap(),
+        "primary anchor must not leak onto alternate screen"
+    );
+}

@@ -6016,3 +6016,359 @@ fn test_state_snapshot_attach_omits_unmeasured_viewport_metrics_and_includes_mea
         "measured viewport must attach with 120x37 DesktopFocus, got {attach_after:?}"
     );
 }
+
+#[test]
+fn test_cross_screen_shift_click_selection_extend_shrink_and_autocopy() {
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    let _ = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("w1", Some("Workspace"), &["t1"])],
+                tabs: vec![make_tab("t1", "w1", "Main")],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("w1".to_string()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut payload = String::new();
+    for i in 0..25 {
+        if i > 0 {
+            payload.push_str("\r\n");
+        }
+        payload.push_str(&format!("row-{i:02}"));
+    }
+    let _ = view
+        .handle_server_frame(WireFrame::FormatterSync {
+            tab_id: "t1".to_string(),
+            sync_id: 1,
+            seq: 1,
+            cols: 40,
+            rows: 5,
+            data: Bytes::from(payload),
+        })
+        .unwrap();
+
+    let view_px = (320.0, 80.0);
+    let cell_px = (8.0, 16.0);
+    let mouse = |action: MouseAction,
+                 button: Option<MouseButton>,
+                 mods: Mods,
+                 col: u16,
+                 row: u16,
+                 down: bool| MouseInput {
+        action,
+        button,
+        mods,
+        x_px: f32::from(col) * cell_px.0 + 4.0,
+        y_px: f32::from(row) * cell_px.1 + 8.0,
+        screen_w_px: view_px.0 as u32,
+        screen_h_px: view_px.1 as u32,
+        cell_w_px: cell_px.0 as u32,
+        cell_h_px: cell_px.1 as u32,
+        any_button_pressed: down,
+    };
+    let copied_texts = |effects: &dorat_client::ViewEffects| -> Vec<String> {
+        effects
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                ClientAction::CopyClipboard(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Bottom viewport shows row-20..row-24. Drag-select row-21 (cols 0..=5).
+    let _ = view.encode_mouse_with_effects(
+        mouse(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 0, 1, true),
+        view_px,
+        cell_px,
+    );
+    let _ = view.encode_mouse_with_effects(
+        mouse(MouseAction::Motion, Some(MouseButton::Left), Mods::default(), 5, 1, true),
+        view_px,
+        cell_px,
+    );
+    let rel1 = view.encode_mouse_with_effects(
+        mouse(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 5, 1, false),
+        view_px,
+        cell_px,
+    );
+    assert_eq!(copied_texts(&rel1), vec!["row-21".to_string()]);
+    assert_eq!(view.copy_selection().as_deref(), Some("row-21"));
+
+    // 2. Scroll UP 15 rows -> viewport shows row-05..row-09. Existing selection survives off-screen.
+    assert!(view.on_scroll(-15));
+    assert_eq!(view.copy_selection().as_deref(), Some("row-21"));
+
+    // 3. Shift+LeftClick (no drag!) at row-07 (viewport row 2, col 0) -> extends upward to row-07..row-21
+    //    and auto-copies on Left Release (even if Shift is released before mouse-up).
+    let _ = view.encode_mouse_with_effects(
+        mouse(
+            MouseAction::Press,
+            Some(MouseButton::Left),
+            Mods(Mods::SHIFT),
+            0,
+            2,
+            true,
+        ),
+        view_px,
+        cell_px,
+    );
+    let rel2 = view.encode_mouse_with_effects(
+        mouse(
+            MouseAction::Release,
+            Some(MouseButton::Left),
+            Mods::default(),
+            0,
+            2,
+            false,
+        ),
+        view_px,
+        cell_px,
+    );
+    let copied2 = copied_texts(&rel2);
+    assert_eq!(copied2.len(), 1);
+    let lines2: Vec<&str> = copied2[0].lines().collect();
+    assert_eq!(lines2.first().copied(), Some("row-07"));
+    assert_eq!(lines2.last().copied(), Some("row-21"));
+    assert_eq!(lines2.len(), 15);
+
+    // 4. Scroll DOWN 5 rows -> viewport shows row-10..row-14.
+    //    Shift+LeftClick at row-10 (closer to top row-07) -> shrinks top edge to row-10..row-21.
+    assert!(view.on_scroll(5));
+    let _ = view.encode_mouse_with_effects(
+        mouse(
+            MouseAction::Press,
+            Some(MouseButton::Left),
+            Mods(Mods::SHIFT),
+            0,
+            0,
+            true,
+        ),
+        view_px,
+        cell_px,
+    );
+    let rel3 = view.encode_mouse_with_effects(
+        mouse(
+            MouseAction::Release,
+            Some(MouseButton::Left),
+            Mods(Mods::SHIFT),
+            0,
+            0,
+            false,
+        ),
+        view_px,
+        cell_px,
+    );
+    let copied3 = copied_texts(&rel3);
+    let lines3: Vec<&str> = copied3[0].lines().collect();
+    assert_eq!(lines3.first().copied(), Some("row-10"));
+    assert_eq!(lines3.last().copied(), Some("row-21"));
+    assert_eq!(lines3.len(), 12);
+
+    // 5. Scroll DOWN 5 rows -> viewport shows row-15..row-19.
+    //    Shift+LeftClick at row-18 (closer to bottom row-21) -> shrinks bottom edge to row-10..row-18.
+    assert!(view.on_scroll(5));
+    let _ = view.encode_mouse_with_effects(
+        mouse(
+            MouseAction::Press,
+            Some(MouseButton::Left),
+            Mods(Mods::SHIFT),
+            5,
+            3,
+            true,
+        ),
+        view_px,
+        cell_px,
+    );
+    let rel4 = view.encode_mouse_with_effects(
+        mouse(
+            MouseAction::Release,
+            Some(MouseButton::Left),
+            Mods(Mods::SHIFT),
+            5,
+            3,
+            false,
+        ),
+        view_px,
+        cell_px,
+    );
+    let copied4 = copied_texts(&rel4);
+    let lines4: Vec<&str> = copied4[0].lines().collect();
+    assert_eq!(lines4.first().copied(), Some("row-10"));
+    assert_eq!(lines4.last().copied(), Some("row-18"));
+    assert_eq!(lines4.len(), 9);
+
+    // 6. Shift+LeftPress then Drag (releasing Shift mid-drag) moves the chosen endpoint smoothly.
+    let _ = view.encode_mouse_with_effects(
+        mouse(
+            MouseAction::Press,
+            Some(MouseButton::Left),
+            Mods(Mods::SHIFT),
+            5,
+            1, // row-16
+            true,
+        ),
+        view_px,
+        cell_px,
+    );
+    let _ = view.encode_mouse_with_effects(
+        mouse(
+            MouseAction::Motion,
+            Some(MouseButton::Left),
+            Mods::default(),
+            5,
+            2, // row-17
+            true,
+        ),
+        view_px,
+        cell_px,
+    );
+    let rel5 = view.encode_mouse_with_effects(
+        mouse(
+            MouseAction::Release,
+            Some(MouseButton::Left),
+            Mods::default(),
+            5,
+            2,
+            false,
+        ),
+        view_px,
+        cell_px,
+    );
+    let copied5 = copied_texts(&rel5);
+    let lines5: Vec<&str> = copied5[0].lines().collect();
+    assert_eq!(lines5.first().copied(), Some("row-10"));
+    assert_eq!(lines5.last().copied(), Some("row-17"));
+    assert_eq!(lines5.len(), 8);
+
+    // 7. Mid-drag scrolling: LeftPress at row-17 (col 5, row 2), scroll UP 10 rows (viewport row-05..row-09,
+    //    pointer stays at col 5, row 2 => '7' on row-07), then drag to col 0 on row-07 and release.
+    let _ = view.encode_mouse_with_effects(
+        mouse(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 5, 2, true),
+        view_px,
+        cell_px,
+    );
+    assert!(view.on_scroll(-10));
+    let mid_scroll = view
+        .copy_selection()
+        .expect("on_scroll during drag must update selection live");
+    let mid_lines: Vec<&str> = mid_scroll.lines().collect();
+    assert_eq!(mid_lines.first().copied(), Some("7"));
+    assert_eq!(mid_lines.last().copied(), Some("row-17"));
+    assert_eq!(mid_lines.len(), 11);
+    let _ = view.encode_mouse_with_effects(
+        mouse(MouseAction::Motion, Some(MouseButton::Left), Mods::default(), 0, 2, true),
+        view_px,
+        cell_px,
+    );
+    let rel6 = view.encode_mouse_with_effects(
+        mouse(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 0, 2, false),
+        view_px,
+        cell_px,
+    );
+    let copied6 = copied_texts(&rel6);
+    let lines6: Vec<&str> = copied6[0].lines().collect();
+    assert_eq!(lines6.first().copied(), Some("row-07"));
+    assert_eq!(lines6.last().copied(), Some("row-17"));
+    assert_eq!(lines6.len(), 11);
+
+    // 8. Plain click (no drag, clears selection & does NOT copy) -> scroll down -> Shift+Click selects span.
+    let _ = view.encode_mouse_with_effects(
+        mouse(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 0, 1, true), // row-06
+        view_px,
+        cell_px,
+    );
+    let plain_rel = view.encode_mouse_with_effects(
+        mouse(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 0, 1, false),
+        view_px,
+        cell_px,
+    );
+    assert!(copied_texts(&plain_rel).is_empty());
+    assert!(view.copy_selection().is_none());
+    assert!(view.on_scroll(5)); // row-10..row-14
+    let _ = view.encode_mouse_with_effects(
+        mouse(
+            MouseAction::Press,
+            Some(MouseButton::Left),
+            Mods(Mods::SHIFT),
+            5,
+            2, // row-12
+            true,
+        ),
+        view_px,
+        cell_px,
+    );
+    let rel7 = view.encode_mouse_with_effects(
+        mouse(
+            MouseAction::Release,
+            Some(MouseButton::Left),
+            Mods(Mods::SHIFT),
+            5,
+            2,
+            false,
+        ),
+        view_px,
+        cell_px,
+    );
+    let copied7 = copied_texts(&rel7);
+    let lines7: Vec<&str> = copied7[0].lines().collect();
+    assert_eq!(lines7.first().copied(), Some("row-06"));
+    assert_eq!(lines7.last().copied(), Some("row-12"));
+    assert_eq!(lines7.len(), 7);
+
+    // 9. Plain click -> typing a key clears the invisible plain-click anchor so a later Shift+Click
+    //    does not jump back to pre-typing lines.
+    let _ = view.encode_mouse_with_effects(
+        mouse(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 0, 0, true),
+        view_px,
+        cell_px,
+    );
+    let _ = view.encode_mouse_with_effects(
+        mouse(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 0, 0, false),
+        view_px,
+        cell_px,
+    );
+    let _ = view.encode_key(KeyInput {
+        action: KeyAction::Press,
+        key: 20, // GHOSTTY_KEY_A
+        mods: Mods::default(),
+        consumed_mods: Mods::default(),
+        utf8: "a".to_string(),
+        unshifted_codepoint: 'a' as u32,
+        composing: false,
+    });
+    assert!(view.on_scroll(-5));
+    let _ = view.encode_mouse_with_effects(
+        mouse(
+            MouseAction::Press,
+            Some(MouseButton::Left),
+            Mods(Mods::SHIFT),
+            5,
+            1,
+            true,
+        ),
+        view_px,
+        cell_px,
+    );
+    let rel8 = view.encode_mouse_with_effects(
+        mouse(
+            MouseAction::Release,
+            Some(MouseButton::Left),
+            Mods(Mods::SHIFT),
+            5,
+            1,
+            false,
+        ),
+        view_px,
+        cell_px,
+    );
+    assert!(
+        copied_texts(&rel8).is_empty(),
+        "Shift+Click after typing with no active selection must not extend pre-typing anchor"
+    );
+    assert!(view.copy_selection().is_none());
+}

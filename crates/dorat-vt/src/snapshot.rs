@@ -332,6 +332,7 @@ impl SnapshotRestore {
                 is_dark: true,
                 on_event: None,
             }),
+            selection_anchor: None,
         };
         std::mem::replace(&mut self.terminal, empty)
     }

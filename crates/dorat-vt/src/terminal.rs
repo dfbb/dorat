@@ -177,9 +177,29 @@ impl CallbackState {
     }
 }
 
+pub(crate) struct TrackedAnchor {
+    raw: sys::GhosttyTrackedGridRef,
+    is_alt_screen: bool,
+}
+
+// SAFETY: Owned exclusively by `Terminal` and accessed/freed under `&mut Terminal`.
+unsafe impl Send for TrackedAnchor {}
+
+impl Drop for TrackedAnchor {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                sys::ghostty_tracked_grid_ref_free(self.raw);
+            }
+            self.raw = ptr::null_mut();
+        }
+    }
+}
+
 pub struct Terminal {
     pub(crate) raw: sys::GhosttyTerminal,
     pub(crate) cb_state: Pin<Box<CallbackState>>,
+    pub(crate) selection_anchor: Option<TrackedAnchor>,
 }
 
 // SAFETY: GhosttyTerminal is thread-confined via Rust ownership (&mut self for mutations).
@@ -187,6 +207,8 @@ unsafe impl Send for Terminal {}
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        // Untrack any selection anchor while the terminal is still alive.
+        self.selection_anchor = None;
         if !self.raw.is_null() {
             unsafe {
                 sys::ghostty_terminal_free(self.raw);
@@ -218,7 +240,11 @@ impl Terminal {
             on_event,
         });
 
-        let mut term = Self { raw, cb_state };
+        let mut term = Self {
+            raw,
+            cb_state,
+            selection_anchor: None,
+        };
         term.set_scrollback_max_bytes(cfg.scrollback_max_bytes)?;
         term.set_continuation_max_bytes(cfg.continuation_max_bytes)?;
         term.set_resize_pull_scrollback(cfg.resize_pull_scrollback)?;
@@ -277,7 +303,11 @@ impl Terminal {
             is_dark: true,
             on_event: None,
         });
-        let mut term = Self { raw, cb_state };
+        let mut term = Self {
+            raw,
+            cb_state,
+            selection_anchor: None,
+        };
         term.install_callbacks(false)?;
         Ok(term)
     }
@@ -920,37 +950,102 @@ impl Terminal {
         crate::formatter::format_primary_screen_replay(self, max_scrollback_rows)
     }
 
-    pub fn set_selection_viewport(
-        &mut self,
-        start: (u16, u16),
-        end: (u16, u16),
-        rectangle: bool,
-    ) -> Result<(), VtError> {
-        let p_start = sys::GhosttyPoint {
+    fn viewport_point(pos: (u16, u16)) -> sys::GhosttyPoint {
+        sys::GhosttyPoint {
             tag: sys::GHOSTTY_POINT_TAG_VIEWPORT,
             value: sys::GhosttyPointValue {
                 coordinate: sys::GhosttyPointCoordinate {
-                    x: start.0,
-                    y: start.1 as u32,
+                    x: pos.0,
+                    y: pos.1 as u32,
                 },
             },
-        };
-        let p_end = sys::GhosttyPoint {
-            tag: sys::GHOSTTY_POINT_TAG_VIEWPORT,
+        }
+    }
+
+    fn screen_point(pos: (u16, u32)) -> sys::GhosttyPoint {
+        sys::GhosttyPoint {
+            tag: sys::GHOSTTY_POINT_TAG_SCREEN,
             value: sys::GhosttyPointValue {
-                coordinate: sys::GhosttyPointCoordinate {
-                    x: end.0,
-                    y: end.1 as u32,
-                },
+                coordinate: sys::GhosttyPointCoordinate { x: pos.0, y: pos.1 },
             },
+        }
+    }
+
+    fn grid_ref_for_point(&self, point: sys::GhosttyPoint) -> Result<sys::GhosttyGridRef, VtError> {
+        let mut grid_ref = sys::GhosttyGridRef::default();
+        VtError::check(unsafe { sys::ghostty_terminal_grid_ref(self.raw, point, &mut grid_ref) })?;
+        Ok(grid_ref)
+    }
+
+    fn screen_coord_from_grid_ref(&self, grid_ref: &sys::GhosttyGridRef) -> Option<(u16, u32)> {
+        let mut coord = sys::GhosttyPointCoordinate::default();
+        let rc = unsafe {
+            sys::ghostty_terminal_point_from_grid_ref(
+                self.raw,
+                grid_ref,
+                sys::GHOSTTY_POINT_TAG_SCREEN,
+                &mut coord,
+            )
         };
-        let mut sel = sys::GhosttySelection {
-            start: sys::GhosttyGridRef::default(),
-            end: sys::GhosttyGridRef::default(),
-            rectangle,
+        if rc == sys::GHOSTTY_SUCCESS {
+            Some((coord.x, coord.y))
+        } else {
+            None
+        }
+    }
+
+    fn set_tracked_anchor_point(&mut self, point: sys::GhosttyPoint) -> Result<(), VtError> {
+        let is_alt = self.is_alt_screen();
+        if let Some(anchor) = self.selection_anchor.as_mut() {
+            let rc = unsafe { sys::ghostty_tracked_grid_ref_set(anchor.raw, self.raw, point) };
+            if rc == sys::GHOSTTY_SUCCESS {
+                anchor.is_alt_screen = is_alt;
+                return Ok(());
+            }
+            self.selection_anchor = None;
+        }
+        let mut raw_ref: sys::GhosttyTrackedGridRef = ptr::null_mut();
+        VtError::check(unsafe {
+            sys::ghostty_terminal_grid_ref_track(self.raw, point, &mut raw_ref)
+        })?;
+        self.selection_anchor = Some(TrackedAnchor {
+            raw: raw_ref,
+            is_alt_screen: is_alt,
+        });
+        Ok(())
+    }
+
+    fn snapshot_active_anchor(&self) -> Option<sys::GhosttyGridRef> {
+        let anchor = self.selection_anchor.as_ref()?;
+        if anchor.is_alt_screen != self.is_alt_screen() {
+            return None;
+        }
+        let mut grid_ref = sys::GhosttyGridRef::default();
+        let rc = unsafe { sys::ghostty_tracked_grid_ref_snapshot(anchor.raw, &mut grid_ref) };
+        if rc == sys::GHOSTTY_SUCCESS {
+            Some(grid_ref)
+        } else {
+            None
+        }
+    }
+
+    fn active_selection_raw(&self) -> Result<Option<sys::GhosttySelection>, VtError> {
+        let mut sel = sys::GhosttySelection::default();
+        let rc = unsafe {
+            sys::ghostty_terminal_get(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_DATA_SELECTION,
+                (&mut sel as *mut sys::GhosttySelection).cast(),
+            )
         };
-        VtError::check(unsafe { sys::ghostty_terminal_grid_ref(self.raw, p_start, &mut sel.start) })?;
-        VtError::check(unsafe { sys::ghostty_terminal_grid_ref(self.raw, p_end, &mut sel.end) })?;
+        if rc == sys::GHOSTTY_NO_VALUE {
+            return Ok(None);
+        }
+        VtError::check(rc)?;
+        Ok(Some(sel))
+    }
+
+    fn install_selection(&mut self, sel: sys::GhosttySelection) -> Result<(), VtError> {
         VtError::check(unsafe {
             sys::ghostty_terminal_set(
                 self.raw,
@@ -960,10 +1055,166 @@ impl Terminal {
         })
     }
 
-    pub fn clear_selection(&mut self) -> Result<(), VtError> {
+    /// Returns `true` if the active terminal screen currently has a live selection.
+    pub fn has_selection(&self) -> bool {
+        self.active_selection_raw().ok().flatten().is_some()
+    }
+
+    /// Returns `true` if the active terminal selection starts and ends on the exact same cell.
+    pub fn active_selection_is_single_cell(&self) -> bool {
+        let Ok(Some(sel)) = self.active_selection_raw() else {
+            return false;
+        };
+        match (
+            self.screen_coord_from_grid_ref(&sel.start),
+            self.screen_coord_from_grid_ref(&sel.end),
+        ) {
+            (Some(a), Some(b)) => a == b,
+            _ => sel.start.node == sel.end.node && sel.start.x == sel.end.x && sel.start.y == sel.end.y,
+        }
+    }
+
+    /// Starts a fresh selection gesture anchored at viewport cell `pos` (tracked across scrollback)
+    /// and clears any existing visible selection.
+    pub fn begin_selection_viewport(&mut self, pos: (u16, u16)) -> Result<(), VtError> {
+        let p = Self::viewport_point(pos);
+        self.set_tracked_anchor_point(p)?;
         VtError::check(unsafe {
             sys::ghostty_terminal_set(self.raw, sys::GHOSTTY_TERMINAL_OPT_SELECTION, ptr::null())
         })
+    }
+
+    /// Updates an in-progress drag selection from the tracked anchor to viewport cell `pos`.
+    /// Works seamlessly even when the tracked anchor has scrolled off-screen into scrollback.
+    ///
+    /// Returns `Ok(true)` if the terminal selection was updated, or `Ok(false)` if there is no
+    /// valid anchor on the active screen or the pointer has not yet left the initial anchor cell.
+    pub fn update_selection_drag_viewport(
+        &mut self,
+        pos: (u16, u16),
+        rectangle: bool,
+    ) -> Result<bool, VtError> {
+        let Some(anchor_ref) = self.snapshot_active_anchor() else {
+            return Ok(false);
+        };
+        let end_ref = self.grid_ref_for_point(Self::viewport_point(pos))?;
+        if !self.has_selection()
+            && self.screen_coord_from_grid_ref(&anchor_ref)
+                == self.screen_coord_from_grid_ref(&end_ref)
+        {
+            return Ok(false);
+        }
+        let sel = sys::GhosttySelection {
+            start: anchor_ref,
+            end: end_ref,
+            rectangle,
+        };
+        self.install_selection(sel)?;
+        Ok(true)
+    }
+
+    /// Extends or shrinks the active selection (or a previous click anchor) to viewport cell `pos`
+    /// on Shift+LeftClick, across arbitrary scrollback distance.
+    ///
+    /// - Clicking above/before the selection keeps the bottom endpoint fixed (extends upward).
+    /// - Clicking below/after the selection keeps the top endpoint fixed (extends downward).
+    /// - Clicking inside the selection moves the closer endpoint to `pos` (shrinks from that side).
+    /// - Updates the tracked drag anchor to the chosen fixed endpoint so continuing to drag moves
+    ///   the clicked endpoint smoothly.
+    ///
+    /// Returns `Ok(true)` if a selection was extended/shrunk or created from a prior click anchor,
+    /// or `Ok(false)` if there was no active selection or valid distinct prior anchor.
+    pub fn extend_selection_viewport(
+        &mut self,
+        pos: (u16, u16),
+        rectangle: bool,
+    ) -> Result<bool, VtError> {
+        let click_pt = {
+            let click_ref = self.grid_ref_for_point(Self::viewport_point(pos))?;
+            let Some(pt) = self.screen_coord_from_grid_ref(&click_ref) else {
+                return Ok(false);
+            };
+            pt
+        };
+
+        if let Some(cur_sel) = self.active_selection_raw()? {
+            let (Some(start_pt), Some(end_pt)) = (
+                self.screen_coord_from_grid_ref(&cur_sel.start),
+                self.screen_coord_from_grid_ref(&cur_sel.end),
+            ) else {
+                return Ok(false);
+            };
+            let cols = self.size().0;
+            let anchor_pt = choose_shift_click_anchor(start_pt, end_pt, click_pt, cols);
+            let rect = cur_sel.rectangle || rectangle;
+            self.set_tracked_anchor_point(Self::screen_point(anchor_pt))?;
+            let Some(anchor_ref) = self.snapshot_active_anchor() else {
+                return Ok(false);
+            };
+            let click_ref = self.grid_ref_for_point(Self::viewport_point(pos))?;
+            self.install_selection(sys::GhosttySelection {
+                start: anchor_ref,
+                end: click_ref,
+                rectangle: rect,
+            })?;
+            return Ok(true);
+        }
+
+        let Some(anchor_ref) = self.snapshot_active_anchor() else {
+            return Ok(false);
+        };
+        let Some(anchor_pt) = self.screen_coord_from_grid_ref(&anchor_ref) else {
+            return Ok(false);
+        };
+        if anchor_pt == click_pt {
+            return Ok(false);
+        }
+        let click_ref = self.grid_ref_for_point(Self::viewport_point(pos))?;
+        self.install_selection(sys::GhosttySelection {
+            start: anchor_ref,
+            end: click_ref,
+            rectangle,
+        })?;
+        Ok(true)
+    }
+
+    pub fn set_selection_viewport(
+        &mut self,
+        start: (u16, u16),
+        end: (u16, u16),
+        rectangle: bool,
+    ) -> Result<(), VtError> {
+        let p_start = Self::viewport_point(start);
+        let p_end = Self::viewport_point(end);
+        self.set_tracked_anchor_point(p_start)?;
+        let sel = sys::GhosttySelection {
+            start: self.grid_ref_for_point(p_start)?,
+            end: self.grid_ref_for_point(p_end)?,
+            rectangle,
+        };
+        self.install_selection(sel)
+    }
+
+    pub fn clear_selection(&mut self) -> Result<(), VtError> {
+        self.selection_anchor = None;
+        VtError::check(unsafe {
+            sys::ghostty_terminal_set(self.raw, sys::GHOSTTY_TERMINAL_OPT_SELECTION, ptr::null())
+        })
+    }
+
+    /// Clears any remembered click-to-anchor position without disturbing an active selection.
+    pub fn clear_selection_anchor(&mut self) {
+        self.selection_anchor = None;
+    }
+
+    /// Extracts unwrapped, right-trimmed plain text of the terminal's currently active tracked
+    /// selection (spanning scrollback and/or active viewport regardless of current scroll offset).
+    pub fn extract_active_selection_text(&self) -> Result<Option<String>, VtError> {
+        let Some(sel) = self.active_selection_raw()? else {
+            return Ok(None);
+        };
+        let text = crate::formatter::format_plain_selection_ref(self, sel)?;
+        Ok(Some(text))
     }
 
     pub fn extract_selection_text(&self, start: (u16, u16), end: (u16, u16)) -> Result<String, VtError> {
@@ -1306,9 +1557,68 @@ unsafe extern "C" fn on_progress_report(
     st.emit(TerminalEvent::ProgressReport { state, progress });
 }
 
+/// Chooses which endpoint of an existing selection `(start, end)` stays fixed as the
+/// anchor when the user Shift+LeftClicks at `click` (all in `GHOSTTY_POINT_TAG_SCREEN`
+/// `(col, row)` coordinates).
+///
+/// - Clicking before/above the selection keeps the bottom endpoint fixed (extends up).
+/// - Clicking after/below the selection keeps the top endpoint fixed (extends down).
+/// - Clicking inside moves the closer endpoint to `click` (shrinks from that side),
+///   breaking exact-midpoint ties by keeping the existing logical `start`.
+fn choose_shift_click_anchor(
+    start: (u16, u32),
+    end: (u16, u32),
+    click: (u16, u32),
+    cols: u16,
+) -> (u16, u32) {
+    let key = |p: (u16, u32)| (p.1, p.0);
+    let (top, bot, was_forward) = if key(start) <= key(end) {
+        (start, end, true)
+    } else {
+        (end, start, false)
+    };
+
+    if key(click) < key(top) {
+        bot
+    } else if key(click) > key(bot) {
+        top
+    } else {
+        let stride = u64::from(cols.max(1));
+        let lin = |p: (u16, u32)| u64::from(p.1) * stride + u64::from(p.0);
+        let dist_top = lin(click).saturating_sub(lin(top));
+        let dist_bot = lin(bot).saturating_sub(lin(click));
+        match dist_top.cmp(&dist_bot) {
+            std::cmp::Ordering::Less => bot,
+            std::cmp::Ordering::Greater => top,
+            std::cmp::Ordering::Equal => {
+                if was_forward {
+                    top
+                } else {
+                    bot
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{MAX_STATUS_TEXT_BYTES, sanitize_untrusted_status_text};
+    use super::{MAX_STATUS_TEXT_BYTES, choose_shift_click_anchor, sanitize_untrusted_status_text};
+
+    #[test]
+    fn choose_shift_click_anchor_extends_and_shrinks_both_sides() {
+        // Forward selection spanning lines 10..200 on 80-col screen.
+        let start = (5, 10);
+        let end = (20, 200);
+        assert_eq!(choose_shift_click_anchor(start, end, (0, 250), 80), start);
+        assert_eq!(choose_shift_click_anchor(start, end, (3, 2), 80), end);
+        assert_eq!(choose_shift_click_anchor(start, end, (10, 180), 80), start);
+        assert_eq!(choose_shift_click_anchor(start, end, (10, 30), 80), end);
+
+        // Reverse selection behaves identically for outside/nearer shrink and preserves logical start on exact midpoint.
+        assert_eq!(choose_shift_click_anchor((20, 5), (10, 5), (15, 5), 80), (20, 5));
+        assert_eq!(choose_shift_click_anchor((10, 5), (20, 5), (15, 5), 80), (10, 5));
+    }
 
     #[test]
     fn sanitize_strips_controls_bidi_and_caps_utf8_bytes() {
