@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use dorat_client::{
-    ChromeLayout, ChromeViewState, ClientAction, ClientRuntime, EXIT_BANNER_HEIGHT, Endpoint,
+    ChromeLayout, ChromeViewState, ClientAction, ClientRuntime, Endpoint,
     HitTarget, PlatformChrome, RenderKey, SceneFrame, SnappedGrid, TERMINAL_BOTTOM_PADDING_PT,
     TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics, min_desktop_window_size,
 };
@@ -1167,9 +1167,10 @@ impl WindowState {
     /// and left/right side padding.
     fn terminal_viewport_dip(&self) -> (f32, f32) {
         let (win_w_dip, win_h_dip) = self.win_size_dip();
-        let bar_h = TopBarMetrics::for_ui_font_size(self.config.ui_font_size, false).height_pt;
+        let topbar = TopBarMetrics::for_ui_font_size(self.config.ui_font_size, false);
+        let bar_h = topbar.height_pt;
         let banner_h = if self.has_exit_banner() {
-            EXIT_BANNER_HEIGHT
+            topbar.exit_banner_h_pt
         } else {
             0.0
         };
@@ -2788,13 +2789,23 @@ fn dispatch_wake(hwnd: HWND) {
         }
     }
     if deferred.request_all_font_list {
-        let fonts = enumerate_all_fonts();
-        unsafe {
-            with_state_ref(hwnd, |state| {
-                if let Some(rt) = &state.runtime {
+        let rt_opt = unsafe { with_state_ref(hwnd, |state| state.runtime.clone()).flatten() };
+        if let Some(rt) = rt_opt {
+            let hwnd_raw = hwnd.0 as usize;
+            let _ = std::thread::Builder::new()
+                .name("dorat-win-fonts".to_string())
+                .spawn(move || {
+                    let fonts = enumerate_all_fonts();
                     rt.set_available_all_fonts(fonts);
-                }
-            });
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as *mut c_void)),
+                            WM_WAKE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                });
         }
     }
     if deferred.bell {

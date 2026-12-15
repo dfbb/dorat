@@ -535,39 +535,45 @@ pub fn enumerate_monospace_fonts() -> Vec<String> {
 /// (`IDWriteFactory::GetSystemFontCollection`), deduplicated and sorted alphabetically, falling
 /// back to `["Consolas", "Segoe UI"]` if empty.
 pub fn enumerate_all_fonts() -> Vec<String> {
-    let mut fonts: Vec<String> = Vec::new();
+    static CACHED_ALL_FONTS: OnceLock<Vec<String>> = OnceLock::new();
+    CACHED_ALL_FONTS
+        .get_or_init(|| {
+            let mut fonts: Vec<String> = Vec::new();
 
-    if let Ok(factory) = unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }
-    {
-        let mut collection_opt: Option<IDWriteFontCollection> = None;
-        if unsafe { factory.GetSystemFontCollection(&mut collection_opt, false) }.is_ok()
-            && let Some(collection) = collection_opt
-        {
-            let count = unsafe { collection.GetFontFamilyCount() };
-            for i in 0..count {
-                let Ok(fam) = (unsafe { collection.GetFontFamily(i) }) else {
-                    continue;
-                };
-                if unsafe { fam.GetFontCount() } == 0 {
-                    continue;
-                }
-                if let Some(name) = family_canonical_name(&fam) {
-                    let trimmed = name.trim();
-                    if !trimmed.is_empty() {
-                        fonts.push(trimmed.to_string());
+            if let Ok(factory) =
+                unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }
+            {
+                let mut collection_opt: Option<IDWriteFontCollection> = None;
+                if unsafe { factory.GetSystemFontCollection(&mut collection_opt, false) }.is_ok()
+                    && let Some(collection) = collection_opt
+                {
+                    let count = unsafe { collection.GetFontFamilyCount() };
+                    for i in 0..count {
+                        let Ok(fam) = (unsafe { collection.GetFontFamily(i) }) else {
+                            continue;
+                        };
+                        if unsafe { fam.GetFontCount() } == 0 {
+                            continue;
+                        }
+                        if let Some(name) = family_canonical_name(&fam) {
+                            let trimmed = name.trim();
+                            if !trimmed.is_empty() {
+                                fonts.push(trimmed.to_string());
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
 
-    fonts.sort();
-    fonts.dedup();
-    if fonts.is_empty() {
-        fonts.push("Consolas".to_string());
-        fonts.push("Segoe UI".to_string());
-    }
-    fonts
+            fonts.sort();
+            fonts.dedup();
+            if fonts.is_empty() {
+                fonts.push("Consolas".to_string());
+                fonts.push("Segoe UI".to_string());
+            }
+            fonts
+        })
+        .clone()
 }
 
 fn load_styled_faces(family: &IDWriteFontFamily) -> Option<StyledChainFaces> {

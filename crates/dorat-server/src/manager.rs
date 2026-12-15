@@ -277,6 +277,7 @@ pub struct ServerManager {
     persisted_state_version: AtomicU64,
     state_save_lock: Mutex<()>,
     history_sync_lock: Mutex<()>,
+    cleared_watermarks: Mutex<HashMap<TabId, (usize, Vec<u8>)>>,
     tabs: Mutex<HashMap<TabId, Arc<TabSession>>>,
     tab_consumers: Mutex<HashMap<TabId, tokio::task::AbortHandle>>,
     tab_status_watchdogs: Mutex<HashMap<TabId, StatusWatchdogEntry>>,
@@ -443,6 +444,7 @@ impl ServerManager {
                 persisted_state_version: AtomicU64::new(0),
                 state_save_lock: Mutex::new(()),
                 history_sync_lock: Mutex::new(()),
+                cleared_watermarks: Mutex::new(HashMap::new()),
                 tabs: Mutex::new(HashMap::new()),
                 tab_consumers: Mutex::new(HashMap::new()),
                 tab_status_watchdogs: Mutex::new(HashMap::new()),
@@ -2809,6 +2811,34 @@ impl ServerManager {
             let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
             store.tabs().into_iter().map(|t| t.id).collect()
         };
+        // Snapshot each live tab's current history watermark in memory BEFORE deleting on-disk
+        // tab directories so any surviving shell that later re-flushes its in-memory seeded
+        // history (e.g. Bash 3.2 `history -w` or Zsh `SAVEHIST`) won't re-append seeded lines.
+        {
+            let _sync_guard = self
+                .history_sync_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut cleared = self
+                .cleared_watermarks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for tid in &valid_tab_ids {
+                if !is_safe_tab_id(tid) {
+                    continue;
+                }
+                let tab_dir = self.opts.history_dir.join(tid);
+                let hist_path = tab_dir.join("shell_history");
+                let snap = fs::read(&hist_path)
+                    .ok()
+                    .filter(|b| !b.is_empty())
+                    .map(|raw| (raw.len(), extract_tail_anchor(&raw).to_vec()))
+                    .or_else(|| read_history_watermark(&tab_dir));
+                if let Some(wm) = snap {
+                    cleared.insert(tid.clone(), wm);
+                }
+            }
+        }
         if let Err(e) = self.history_writer.flush_and_clear_all(valid_tab_ids).await {
             tracing::warn!(error = %e, "ClearHistoryCache failed");
             self.send_error_to(client_id, "clear_history_failed", e.to_string());
@@ -3528,6 +3558,10 @@ impl ServerManager {
 
     fn teardown_tab_session(&self, tab_id: &str) {
         self.abort_tab_status_watchdog(tab_id);
+        self.cleared_watermarks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(tab_id);
         if let Some(handle) = self
             .tab_consumers
             .lock()
@@ -3616,13 +3650,19 @@ impl ServerManager {
             set_private_file_permissions(&hist_path);
             if (sync_active || tab_dir.join(HISTORY_WATERMARK_FILE).exists())
                 && let Ok(raw) = fs::read(&hist_path)
-                && let Err(e) = write_history_watermark(tab_dir, &raw)
             {
-                tracing::warn!(
-                    tab_id = %tab_id,
-                    error = %e,
-                    "failed to re-anchor shell history watermark after compaction"
-                );
+                if let Err(e) = write_history_watermark(tab_dir, &raw) {
+                    tracing::warn!(
+                        tab_id = %tab_id,
+                        error = %e,
+                        "failed to re-anchor shell history watermark after compaction"
+                    );
+                } else {
+                    self.cleared_watermarks
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(tab_id);
+                }
             }
             return hist_path;
         }
@@ -3648,7 +3688,13 @@ impl ServerManager {
                 && let Ok(src_raw) = fs::read(&src_hist)
             {
                 let src_extra: &[u8] = if seeded_from_user {
-                    let src_wm = read_history_watermark(&src_dir);
+                    let src_wm = read_history_watermark(&src_dir).or_else(|| {
+                        self.cleared_watermarks
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(src_id)
+                            .cloned()
+                    });
                     trim_empty_edge_lines(extract_post_watermark_delta(&src_raw, src_wm.as_ref()))
                 } else {
                     &src_raw
@@ -3740,7 +3786,13 @@ impl ServerManager {
             return;
         }
 
-        let watermark = read_history_watermark(&tab_dir);
+        let watermark = read_history_watermark(&tab_dir).or_else(|| {
+            self.cleared_watermarks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(tab_id)
+                .cloned()
+        });
         let delta_slice = extract_post_watermark_delta(&raw, watermark.as_ref());
         let delta = trim_empty_edge_lines(delta_slice);
         if delta.is_empty() {
@@ -3757,6 +3809,10 @@ impl ServerManager {
             return;
         }
 
+        self.cleared_watermarks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tab_id.to_string(), (raw.len(), extract_tail_anchor(&raw).to_vec()));
         if let Err(e) = write_history_watermark(&tab_dir, &raw) {
             tracing::warn!(
                 tab_id = %tab_id,
@@ -4528,9 +4584,15 @@ pub fn normalize_shell_osc_title(
 
     if let Some(init) = initial_title.map(str::trim).filter(|s| !s.is_empty())
         && tab_cwd.and_then(cwd_display_leaf) == Some(leaf)
-        && (init == leaf || init.starts_with(&format!("{leaf}-")))
     {
-        return init.to_string();
+        let is_numeric_dedup = init == leaf
+            || init
+                .strip_prefix(leaf)
+                .and_then(|rest| rest.strip_prefix('-'))
+                .is_some_and(|num| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()));
+        if is_numeric_dedup {
+            return init.to_string();
+        }
     }
 
     leaf.to_string()

@@ -6070,6 +6070,17 @@ async fn test_normalize_shell_osc_title_extracts_basename_and_preserves_app_titl
         "user@host: vim /etc/hosts"
     );
 
+    // Hyphenated directory switching to prefix parent (`dorat-client` -> `dorat`) MUST NOT stick.
+    assert_eq!(
+        normalize_shell_osc_title(
+            "/Users/dfbb/Sites/apps/dorat",
+            Some("/Users/dfbb/Sites/apps/dorat"),
+            Some("dorat-client"),
+            None,
+        ),
+        "dorat"
+    );
+
     // 5. End-to-end wiring via ServerManager OSC 2 injection.
     let tmp = TempDirGuard::new("osc-title-basename");
     let opts = tmp.opts();
@@ -6261,4 +6272,78 @@ async fn test_shell_history_inherits_user_history_preserves_raw_bytes_and_append
         user_after_second_shutdown, expected_after_shutdown,
         "second shutdown must be strictly idempotent after post-compaction watermark re-anchor"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_clear_history_cache_does_not_reappend_seeded_user_history_on_close() {
+    let tmp = TempDirGuard::new("clear-cache-no-dup-user-hist");
+    let fake_user_hist = tmp.path.join("fake_user_bash_history");
+    let seed_bytes = b"echo seeded_1\necho seeded_2\n";
+    std::fs::write(&fake_user_hist, seed_bytes).unwrap();
+
+    let mut opts = tmp.opts();
+    opts.user_history_sync = true;
+    opts.user_history_override = Some(fake_user_hist.clone());
+    std::fs::write(
+        &opts.config_path,
+        "shell = \"/bin/sh\"\n\n[history]\nenabled = true\nshell_max_entries = 1000\n",
+    )
+    .unwrap();
+
+    let history_dir = opts.history_dir.clone();
+    let mgr = ServerManager::new(opts).expect("create server manager");
+    let (cid, mut out) = mgr.register_client(true, None);
+    mgr.process_client_control(
+        cid,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut out);
+
+    let (_, tabs, _) = mgr.workspaces_snapshot();
+    let tab_id = tabs[0].id.clone();
+    let tab_dir = history_dir.join(&tab_id);
+    assert!(tab_dir.join("shell_history").is_file());
+
+    // User clicks "Clear History Cache" while the tab's shell is still alive.
+    mgr.process_client_control(cid, ClientControl::ClearHistoryCache)
+        .await
+        .unwrap();
+    assert!(
+        !tab_dir.exists(),
+        "ClearHistoryCache must remove on-disk tab directory"
+    );
+
+    // Simulate surviving Bash 3.2 `history -w` / Zsh SAVEHIST recreating `shell_history`
+    // containing ALL previously seeded lines plus one brand-new command.
+    std::fs::create_dir_all(&tab_dir).unwrap();
+    let rewritten = b"echo seeded_1\necho seeded_2\necho only_new_after_clear\n";
+    std::fs::write(tab_dir.join("shell_history"), rewritten).unwrap();
+
+    // Closing the tab must append ONLY `echo only_new_after_clear\n` (zero duplicated seed lines!).
+    mgr.process_client_control(
+        cid,
+        ClientControl::CloseTab {
+            tab_id: tab_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let final_user = std::fs::read(&fake_user_hist).unwrap();
+    assert_eq!(
+        final_user,
+        b"echo seeded_1\necho seeded_2\necho only_new_after_clear\n",
+        "ClearHistoryCache must not cause seeded history to be duplicated back into user history"
+    );
+    mgr.shutdown();
 }

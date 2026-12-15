@@ -743,8 +743,8 @@ impl D3d11Renderer {
         self.upload_constants(term_metrics, 1.0, glyph_atlas_dim)?;
         self.draw_quads(&scene.overlay_quads, false)?;
 
-        // Pass 4: Chrome / top bar / popover / IME preedit glyphs.
-        self.draw_glyphs(&scene.overlay_glyphs, false, 1.0)?;
+        // Pass 4: Chrome / top bar / popover / IME preedit glyphs (1:1 point-sampled when req.scale == 1.0).
+        self.draw_glyphs(&scene.overlay_glyphs, true, 1.0)?;
 
         // Pass 5: Base overlay icons (64-icon workspace atlas & 16-icon UI atlas).
         self.draw_icons(&scene.overlay_icons)?;
@@ -770,7 +770,7 @@ impl D3d11Renderer {
                 self.draw_quads(&layer.quads, false)?;
             }
             if !layer.glyphs.is_empty() {
-                self.draw_glyphs(&layer.glyphs, false, 1.0)?;
+                self.draw_glyphs(&layer.glyphs, true, 1.0)?;
             }
             if !layer.icons.is_empty() {
                 self.draw_icons(&layer.icons)?;

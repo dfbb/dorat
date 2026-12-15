@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use dorat_client::{
-    ChromeLayout, ClientAction, ClientRuntime, EXIT_BANNER_HEIGHT, Endpoint, HitTarget,
+    ChromeLayout, ClientAction, ClientRuntime, Endpoint, HitTarget,
     PlatformChrome, PopoverAction, RectF, RenderKey, SnappedGrid, TERMINAL_BOTTOM_PADDING_PT,
     TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics, WorkspaceMenuEntry,
     min_desktop_window_size,
@@ -1538,9 +1538,10 @@ fn compute_terminal_viewport_pt(
     ui_font_size: f32,
     has_exit_banner: bool,
 ) -> (f32, f32) {
-    let topbar_h = TopBarMetrics::for_ui_font_size(ui_font_size, true).height_pt;
+    let topbar = TopBarMetrics::for_ui_font_size(ui_font_size, true);
+    let topbar_h = topbar.height_pt;
     let banner_h = if has_exit_banner {
-        EXIT_BANNER_HEIGHT
+        topbar.exit_banner_h_pt
     } else {
         0.0
     };

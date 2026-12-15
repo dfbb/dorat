@@ -317,6 +317,8 @@ fn main() -> ExitCode {
                     .ok()
                     .zip(std::fs::canonicalize(&default_state).ok())
                     .is_some_and(|(a, b)| a == b);
+            let enable_user_history_sync =
+                std::env::var("DORAT_DISABLE_USER_HISTORY_SYNC").ok().as_deref() != Some("1");
             let opts = ServerOpts {
                 config_path,
                 state_dir,
@@ -324,7 +326,7 @@ fn main() -> ExitCode {
                 enable_cloudflare_tunnel,
                 replace_existing: true,
                 replace_all_user_servers: is_default_state_dir,
-                user_history_sync: true,
+                user_history_sync: enable_user_history_sync,
                 ..ServerOpts::default()
             };
             match rt.block_on(run_server(opts)) {

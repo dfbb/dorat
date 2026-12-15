@@ -3736,27 +3736,46 @@ fn build_workspace_rename_modal(
     let ui = input.ui_metrics();
     let ui_char_w = input.effective_char_advance();
     let header_h = ui.header_h;
-    let label_h = ui.label_row_h;
+    let line_h = ui.label_row_h;
     let field_h = ui.row_h;
     let btn_h = ui.row_h;
-    let desired_w = (400.0 * ui.scale.clamp(1.0, 1.45)).max(400.0);
-    let desired_h = (header_h + 6.0 + label_h + 4.0 + field_h + 16.0 + btn_h + 12.0).max(168.0);
-    let modal_rect = clamp_modal_rect(desired_w, desired_h, input.win_w, input.win_h);
     let pad = 12.0_f32;
+    let desired_w = (400.0 * ui.scale.clamp(1.0, 1.45)).max(400.0);
+    let est_modal_w = clamp_modal_rect(desired_w, 200.0, input.win_w, input.win_h).w;
+    let est_inner_w = (est_modal_w - pad * 2.0).max(40.0);
+    let prompt_lines = wrap_modal_text_with_advance(
+        t(lang, StrKey::ModalRenameWorkspacePrompt),
+        est_inner_w,
+        0.85,
+        ui_char_w,
+    );
+    let prompt_block_h = (prompt_lines.len().max(1) as f32) * line_h;
+    let desired_h =
+        (header_h + 6.0 + prompt_block_h + 4.0 + field_h + 16.0 + btn_h + 12.0).max(168.0);
+    let modal_rect = clamp_modal_rect(desired_w, desired_h, input.win_w, input.win_h);
     let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
+    let prompt_lines = wrap_modal_text_with_advance(
+        t(lang, StrKey::ModalRenameWorkspacePrompt),
+        inner_w,
+        0.85,
+        ui_char_w,
+    );
 
     let prompt_y = modal_rect.y + header_h + 4.0;
-    let field_y = prompt_y + label_h + 4.0;
-    let static_labels = vec![ModalLabelVisual {
-        x: modal_rect.x + pad,
-        y: prompt_y,
-        max_w: inner_w,
-        text: t(lang, StrKey::ModalRenameWorkspacePrompt).to_string(),
-        bold: false,
-        muted: true,
-        danger: false,
-        scale: 0.85,
-    }];
+    let mut static_labels = Vec::with_capacity(prompt_lines.len());
+    for (idx, line) in prompt_lines.iter().enumerate() {
+        static_labels.push(ModalLabelVisual {
+            x: modal_rect.x + pad,
+            y: prompt_y + (idx as f32) * line_h,
+            max_w: inner_w,
+            text: line.clone(),
+            bold: false,
+            muted: true,
+            danger: false,
+            scale: 0.85,
+        });
+    }
+    let field_y = prompt_y + (prompt_lines.len().max(1) as f32) * line_h + 4.0;
     let static_fields = vec![ModalTextFieldVisual {
         rect: RectF::new(modal_rect.x + pad, field_y, inner_w, field_h),
         field: field.clone(),

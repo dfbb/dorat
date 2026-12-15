@@ -49,6 +49,8 @@ pub struct UiMetrics {
     pub label_row_h: f32,
     pub sub_label_h: f32,
     pub section_h: f32,
+    pub exit_banner_h: f32,
+    pub restart_btn_h: f32,
 }
 
 impl UiMetrics {
@@ -72,6 +74,8 @@ impl UiMetrics {
         let label_row_h = (cell_h * 0.85 + 7.0).round().max(20.0);
         let sub_label_h = (cell_h * 0.82 + 5.5).round().max(18.0);
         let section_h = (cell_h * 0.78 + 6.0).round().max(18.0);
+        let exit_banner_h = (row_h + 6.0).max(EXIT_BANNER_HEIGHT);
+        let restart_btn_h = (exit_banner_h - 10.0).max(24.0);
         Self {
             font_size,
             scale,
@@ -88,6 +92,8 @@ impl UiMetrics {
             label_row_h,
             sub_label_h,
             section_h,
+            exit_banner_h,
+            restart_btn_h,
         }
     }
 }
@@ -103,11 +109,12 @@ pub struct TopBarMetrics {
     pub height_pt: f32,
     pub traffic_lights_w_pt: f32,
     pub caption_btns_w_pt: f32,
+    pub exit_banner_h_pt: f32,
 }
 
 impl TopBarMetrics {
     /// Computes adaptive top-bar metrics for the configured `ui_font_size` (`10..=32pt`),
-    /// preserving the exact default `36.0pt` bar height at `13.0pt`.
+    /// preserving the exact default `36.0pt` bar height and `34.0pt` exit banner height at `13.0pt`.
     pub fn for_ui_font_size(ui_font_size: f32, _is_macos: bool) -> Self {
         let defaults = Self::default();
         let ui = UiMetrics::from_font_size(ui_font_size);
@@ -115,6 +122,7 @@ impl TopBarMetrics {
             height_pt: ui.bar_h,
             traffic_lights_w_pt: defaults.traffic_lights_w_pt,
             caption_btns_w_pt: defaults.caption_btns_w_pt,
+            exit_banner_h_pt: ui.exit_banner_h,
         }
     }
 }
@@ -125,6 +133,7 @@ impl Default for TopBarMetrics {
             height_pt: 36.0,
             traffic_lights_w_pt: 72.0,
             caption_btns_w_pt: 138.0,
+            exit_banner_h_pt: EXIT_BANNER_HEIGHT,
         }
     }
 }
@@ -431,7 +440,11 @@ pub fn min_desktop_window_size(
         16.0
     };
     let banner_h = if has_exit_banner {
-        EXIT_BANNER_HEIGHT
+        if metrics.exit_banner_h_pt.is_finite() {
+            metrics.exit_banner_h_pt.max(EXIT_BANNER_HEIGHT)
+        } else {
+            EXIT_BANNER_HEIGHT
+        }
     } else {
         0.0
     };
@@ -697,8 +710,9 @@ impl ChromeLayout {
         let exit_banner = active_tab.and_then(|tab| match &tab.exit_state {
             TabExitState::Running => None,
             TabExitState::ExitedAbnormal { code, signal } => {
-                let banner_rect = RectF::new(0.0, content_y, win_w, EXIT_BANNER_HEIGHT);
-                content_y += EXIT_BANNER_HEIGHT;
+                let exit_banner_h = ui.exit_banner_h;
+                let banner_rect = RectF::new(0.0, content_y, win_w, exit_banner_h);
+                content_y += exit_banner_h;
                 let code_str = code.to_string();
                 let message = match signal {
                     Some(sig) => {
@@ -723,10 +737,10 @@ impl ChromeLayout {
                     (win_w * 0.35).max(84.0),
                     ui_cell_w,
                 );
-                let restart_h = 24.0_f32;
+                let restart_h = ui.restart_btn_h;
                 let restart_rect = RectF::new(
                     (win_w - restart_w - 12.0).max(8.0),
-                    banner_rect.y + (EXIT_BANNER_HEIGHT - restart_h) * 0.5,
+                    banner_rect.y + (exit_banner_h - restart_h) * 0.5,
                     restart_w,
                     restart_h,
                 );
