@@ -4,8 +4,9 @@ use regex_lite::Regex;
 
 use super::AgentApp;
 use super::manifest::{
-    Lines, ManifestResult, ManifestState, bottom_non_empty_lines, contains_ascii_ci_bytes,
-    current_codex_prompt_index, normalize_input_text,
+    Lines, ManifestInput, ManifestResult, ManifestState, after_last_horizontal_rule,
+    bottom_non_empty_lines, contains_ascii_ci_bytes, current_codex_prompt_index, detect,
+    normalize_input_text,
 };
 
 fn codex_reconnect_failed_regex() -> &'static Regex {
@@ -147,6 +148,116 @@ pub fn detect_active_bottom_error(app: AgentApp, screen: &str) -> bool {
                 contains_ascii_ci_bytes(line, "fatal error:")
                     || contains_ascii_ci_bytes(line, "authentication required")
             })
+        }
+    }
+}
+
+/// Returns `true` when the active terminal screen itself (ignoring potentially stale
+/// `osc_title` / `osc_progress` metadata) still shows live TUI presence for `app`.
+///
+/// Used when local OS process inspection cannot confirm `app` is still the foreground
+/// process (e.g. inside `ssh`, `limactl`, `tmux`, or a local subshell) so exiting an
+/// `Idle` coding agent without an `OSC 0` reset or `OSC 133` / `OSC 7501 state=clear`
+/// cleanly stops the bubbling animation.
+pub fn screen_shows_live_agent_ui(app: AgentApp, screen: &str) -> bool {
+    let norm_screen = normalize_input_text(screen);
+    if norm_screen.trim().is_empty() {
+        return false;
+    }
+    let lines = Lines::collect(&norm_screen);
+    let bottom8 = bottom_non_empty_lines(&lines, 8);
+
+    // Evaluate screen-only manifest rules (`osc_title` and `osc_progress` intentionally empty).
+    let screen_only = detect(
+        app,
+        ManifestInput {
+            screen,
+            osc_title: "",
+            osc_progress: "",
+        },
+    )
+    .ok();
+
+    match app {
+        AgentApp::ClaudeCode => {
+            // Inline Claude exit prints "Resume this session with: / claude --resume ..."
+            // below the last horizontal rule while leaving the old prompt box above it.
+            let after_rule = after_last_horizontal_rule(&lines);
+            if contains_ascii_ci_bytes(after_rule, "resume this session")
+                || contains_ascii_ci_bytes(after_rule, "claude --resume")
+            {
+                return false;
+            }
+            if let Some(ref res) = screen_only
+                && let Some(rule_id) = res.matched_rule.as_deref()
+            {
+                if rule_id == "live_prompt_box" {
+                    // Require the prompt box to stay anchored near the bottom (<= 4 non-empty
+                    // footer/statusLine rows below the bottom border) so an abandoned inline
+                    // box scrolled above shell commands does not keep Idle alive.
+                    let non_empty_after = after_rule
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .count();
+                    if non_empty_after <= 4 {
+                        return true;
+                    }
+                } else {
+                    return true;
+                }
+            }
+            contains_ascii_ci_bytes(bottom8, "? for shortcuts")
+                || contains_ascii_ci_bytes(bottom8, "shift+tab")
+                || contains_ascii_ci_bytes(bottom8, "esc to interrupt")
+                || contains_ascii_ci_bytes(bottom8, "esc to cancel")
+                || contains_ascii_ci_bytes(bottom8, "ctrl+o to")
+                || contains_ascii_ci_bytes(bottom8, "bypass permissions")
+                || contains_ascii_ci_bytes(bottom8, "accept edits on")
+                || contains_ascii_ci_bytes(bottom8, "plan mode on")
+        }
+        AgentApp::Codex => {
+            if let Some(ref res) = screen_only
+                && res.matched_rule.is_some()
+            {
+                return true;
+            }
+            if let Some(prompt_idx) = current_codex_prompt_index(&lines) {
+                let after_prompt = lines.from(prompt_idx + 1);
+                if !contains_ascii_ci_bytes(after_prompt, "to continue this session")
+                    && !contains_ascii_ci_bytes(after_prompt, "token usage:")
+                {
+                    let non_empty_after = after_prompt
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .count();
+                    if non_empty_after <= 6 {
+                        return true;
+                    }
+                }
+            }
+            bottom8
+                .lines()
+                .rev()
+                .take_while(|l| !contains_ascii_ci_bytes(l, "to continue this session"))
+                .any(|l| {
+                    contains_ascii_ci_bytes(l, "? for shortcuts")
+                        || contains_ascii_ci_bytes(l, "context left")
+                        || contains_ascii_ci_bytes(l, "% left")
+                        || contains_ascii_ci_bytes(l, "esc to interrupt")
+                        || contains_ascii_ci_bytes(l, "esc to cancel")
+                })
+        }
+        AgentApp::Antigravity => {
+            if let Some(ref res) = screen_only
+                && res.matched_rule.is_some()
+            {
+                return true;
+            }
+            contains_ascii_ci_bytes(bottom8, "? for shortcuts")
+                || (contains_ascii_ci_bytes(bottom8, "navigate")
+                    && contains_ascii_ci_bytes(bottom8, "tab complete"))
+                || contains_ascii_ci_bytes(bottom8, "esc to cancel")
+                || contains_ascii_ci_bytes(bottom8, "shift+tab")
         }
     }
 }

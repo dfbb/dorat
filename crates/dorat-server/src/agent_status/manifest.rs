@@ -861,7 +861,7 @@ fn above_prompt_box<'a>(lines: &Lines<'a>) -> &'a str {
     }
 }
 
-fn after_last_horizontal_rule<'a>(lines: &Lines<'a>) -> &'a str {
+pub(crate) fn after_last_horizontal_rule<'a>(lines: &Lines<'a>) -> &'a str {
     let mut last_rule_end = 0usize;
     for (i, line) in lines.items.iter().enumerate() {
         if is_horizontal_rule(line.text) {

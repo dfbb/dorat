@@ -178,7 +178,11 @@ pub fn is_real_user_pty_input(data: &[u8]) -> bool {
 enum IdentitySource {
     #[default]
     None,
+    /// Directly observed via local OS foreground process inspection (`probe_foreground`).
     Process,
+    /// Seeded from an OSC 7501 `app=` report (may be running over SSH/tmux/subshell).
+    Osc,
+    /// Inferred via Priority-2 OSC 0/2 window-title fallback (e.g. over SSH/tmux).
     Title,
 }
 
@@ -233,6 +237,10 @@ pub struct TabAgentStatusTracker {
     // Title ownership snapshot taken when an agent is first identified via foreground process.
     pre_agent_title: String,
     agent_updated_title: bool,
+    // Stale OSC 0/2 title left behind by an exited agent (e.g. remote shells that do not
+    // overwrite OSC 0 on prompt), suppressed from re-triggering title fallback until a fresh
+    // `on_title_changed` or live agent screen UI appears.
+    suppressed_stale_title: Option<String>,
 
     // Identity & screen-fallback detector state.
     agent: Option<AgentApp>,
@@ -383,8 +391,11 @@ impl TabAgentStatusTracker {
             if self.osc_store.is_empty() {
                 if is_root {
                     // Empty-id Clear (including RIS) clears all OSC records and stale latches,
-                    // then falls back to screen detection if an agent is still running
-                    // (matching WispTerm `screen_detect.zig:117-122`).
+                    // then falls back to screen detection ONLY if a real local agent process
+                    // is still running in the foreground (matching WispTerm `screen_detect.zig`).
+                    // For remote/wrapper sessions (`identity != Process`), also clear the
+                    // OSC-seeded/title-inferred agent and suppress any stale OSC 0 title left
+                    // behind by the exiting agent.
                     self.presentation.clear_all();
                     self.program_exited_to_shell = false;
                     self.has_worked_in_turn = false;
@@ -392,6 +403,12 @@ impl TabAgentStatusTracker {
                     self.last_bottom_error = false;
                     self.osc_progress.clear();
                     self.screen_state = TabAgentStatus::None;
+                    if self.identity != IdentitySource::Process {
+                        self.clear_screen_agent_state();
+                        if !self.raw_osc_title.is_empty() {
+                            self.suppressed_stale_title = Some(self.raw_osc_title.clone());
+                        }
+                    }
                 } else {
                     self.presentation.osc_dismissed = false;
                 }
@@ -419,14 +436,16 @@ impl TabAgentStatusTracker {
             return self.status();
         }
 
-        // Seed known agent identity from OSC 7501 `app=` so subsequent `state=clear`
-        // fallback knows which manifest to evaluate.
+        // Seed known agent identity from OSC 7501 `app=` as `IdentitySource::Osc` (never
+        // `IdentitySource::Process`, which is reserved for direct local OS process detection)
+        // so root `state=clear` and idle screen-liveness checks release cleanly over SSH/tmux.
+        self.suppressed_stale_title = None;
         if let Some(app) = report_app
             .or_else(|| self.osc_store.primary_app().and_then(AgentApp::from_process_name))
             && self.agent.is_none()
         {
             self.agent = Some(app);
-            self.identity = IdentitySource::Process;
+            self.identity = IdentitySource::Osc;
             self.title_miss_ticks = 0;
         }
 
@@ -549,6 +568,9 @@ impl TabAgentStatusTracker {
     pub fn on_title_changed(&mut self, raw_title: &str, ctx: &EvalContext<'_>) -> TabAgentStatus {
         self.raw_osc_title.clear();
         self.raw_osc_title.push_str(raw_title);
+        // Any freshly emitted OSC 0/2 sequence lifts stale-title suppression (including when
+        // a newly launched agent over SSH sets the exact same title string as a prior run).
+        self.suppressed_stale_title = None;
 
         if self.root_pty_exited_abnormal {
             return self.status();
@@ -592,7 +614,7 @@ impl TabAgentStatusTracker {
 
         if self.is_osc_active() {
             if !self.program_exited_to_shell && identity_due {
-                self.refresh_identity(ctx, false);
+                self.refresh_identity(ctx, true);
             }
             return self.status();
         }
@@ -752,13 +774,16 @@ impl TabAgentStatusTracker {
     fn handle_returned_to_shell(&mut self) {
         self.program_exited_to_shell = true;
         self.osc_store.drop_transient();
-        if self.presentation.osc_dismissed {
+        if self.presentation.latched.is_none() {
             self.osc_store.clear_all();
             self.presentation.osc_dismissed = false;
         }
         if self.agent.is_some() {
             self.clear_screen_agent_state();
             self.has_worked_in_turn = false;
+        }
+        if !self.raw_osc_title.is_empty() {
+            self.suppressed_stale_title = Some(self.raw_osc_title.clone());
         }
     }
 
@@ -798,6 +823,8 @@ impl TabAgentStatusTracker {
             if let Some(app) = proc_app {
                 self.program_exited_to_shell = false;
                 self.had_agent_in_turn = true;
+                self.suppressed_stale_title = None;
+                self.title_miss_ticks = 0;
                 if self.agent != Some(app) || self.identity != IdentitySource::Process {
                     let switching_app = self.agent != Some(app);
                     if switching_app {
@@ -820,30 +847,67 @@ impl TabAgentStatusTracker {
         }
 
         // Foreground process is either unavailable (`None`, e.g. unsupported OS) or a non-shell
-        // wrapper/transport (`ssh`, `tmux`, `node.exe`, or a subprocess spawned by an agent).
-        if self.is_osc_active() {
-            return;
-        }
-
+        // wrapper/transport (`ssh`, `limactl`, `tmux`, local subshell `bash`/`zsh`, or a child).
         if let Some(cur_app) = self.agent {
+            if self.status() == TabAgentStatus::Idle {
+                // Local OS did not confirm `cur_app` is still in the foreground, and the tab is
+                // currently projecting `Idle` (bubbling). Verify live screen TUI presence on
+                // ~1 Hz identity ticks so exiting an agent over SSH/tmux/subshell without an
+                // OSC 0 reset, OSC 133 prompt, or OSC 7501 Clear cleanly stops bubbling.
+                if allow_title_miss_increment {
+                    let live_ui = (ctx.read_screen)()
+                        .is_none_or(|screen| dorat_rules::screen_shows_live_agent_ui(cur_app, &screen));
+                    if live_ui {
+                        self.title_miss_ticks = 0;
+                    } else {
+                        self.title_miss_ticks = self.title_miss_ticks.saturating_add(1);
+                        if self.title_miss_ticks >= TITLE_RELEASE_MISS_TICKS {
+                            self.handle_returned_to_shell();
+                        }
+                    }
+                }
+                return;
+            }
+
+            if self.is_osc_active() {
+                return;
+            }
+
             if self.identity == IdentitySource::Title {
                 if title_keeps_agent(cur_app, &self.raw_osc_title) {
                     self.title_miss_ticks = 0;
                 } else if allow_title_miss_increment {
                     self.title_miss_ticks = self.title_miss_ticks.saturating_add(1);
                     if self.title_miss_ticks >= TITLE_RELEASE_MISS_TICKS {
-                        self.clear_screen_agent_state();
-                        self.has_worked_in_turn = false;
+                        self.handle_returned_to_shell();
                     }
                 }
             }
-            // If `identity == IdentitySource::Process`, keep current agent identity while a
-            // non-shell child (such as `git` or `cargo`) is running in the foreground.
+            // While `Working` / `Blocked` / unread `Done` / `Error`, keep `IdentitySource::Process`
+            // intact if a non-shell child (such as `git` or `cargo`) briefly holds the TTY.
+            return;
+        }
+
+        if self.is_osc_active() {
             return;
         }
 
         // Priority-2 title fallback (only reachable when foreground is NOT confirmed to be shell).
         if let Some(app) = detect_agent_from_title(&self.raw_osc_title) {
+            let title_suppressed = self
+                .suppressed_stale_title
+                .as_deref()
+                .is_some_and(|stale| stale == self.raw_osc_title);
+            if title_suppressed {
+                // Only lift stale-title suppression without a fresh OSC 0 if live TUI for `app`
+                // actually reappeared on the active screen (e.g. quiet relaunch over SSH).
+                let live_ui = (ctx.read_screen)()
+                    .is_some_and(|screen| dorat_rules::screen_shows_live_agent_ui(app, &screen));
+                if !live_ui {
+                    return;
+                }
+                self.suppressed_stale_title = None;
+            }
             self.program_exited_to_shell = false;
             self.had_agent_in_turn = true;
             self.agent = Some(app);

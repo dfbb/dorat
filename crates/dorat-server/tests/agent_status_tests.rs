@@ -1136,3 +1136,250 @@ fn test_buttonless_mouse_motion_and_unfocused_input_do_not_dismiss_done() {
         );
     });
 }
+
+#[test]
+fn test_ssh_osc7501_idle_clear_stops_bubbling_even_with_stale_title() {
+    let t0 = Instant::now();
+    let ssh_fg = Some(fg_proc("limactl", None, false));
+
+    for (app_name, osc_title, live_screen, expected_app) in [
+        (
+            "codex",
+            "codex",
+            "OpenAI Codex\n› \n? for shortcuts   100% context left\n",
+            AgentApp::Codex,
+        ),
+        (
+            "agy",
+            "Antigravity",
+            "Antigravity CLI\n? for shortcuts\n",
+            AgentApp::Antigravity,
+        ),
+    ] {
+        let mut tracker = TabAgentStatusTracker::new();
+        let mut work = osc_report("", ProgramStatusState::Working);
+        work.app = app_name.to_string();
+        let mut idle = osc_report("", ProgramStatusState::Idle);
+        idle.app = app_name.to_string();
+        let mut clear = osc_report("", ProgramStatusState::Clear);
+        clear.app = app_name.to_string();
+
+        with_ctx(t0, true, ssh_fg.clone(), live_screen, |ctx| {
+            tracker.on_title_changed(osc_title, ctx);
+            assert_eq!(tracker.on_program_status(work, ctx), TabAgentStatus::Working);
+            assert_eq!(tracker.on_program_status(idle, ctx), TabAgentStatus::Idle);
+        });
+        assert_eq!(tracker.detected_agent(), Some(expected_app));
+
+        // Agent exits over SSH emitting root OSC 7501 Clear; remote shell does NOT reset OSC 0
+        // title or emit OSC 133. Bubbling must stop immediately.
+        let t1 = t0 + Duration::from_millis(500);
+        with_ctx(t1, true, ssh_fg.clone(), "ai-vm:~/Sites/apps/dorat > ", |ctx| {
+            assert_eq!(
+                tracker.on_program_status(clear, ctx),
+                TabAgentStatus::None,
+                "{app_name} root OSC 7501 Clear over SSH must stop Idle bubbling immediately"
+            );
+            assert_eq!(tracker.detected_agent(), None);
+            assert_eq!(tracker.timer_hint(t1), TrackerTimerHint::None);
+        });
+
+        // Subsequent remote shell output must NOT ghost-retrigger Idle from stale OSC 0 title.
+        let t2 = t1 + Duration::from_secs(2);
+        with_ctx(
+            t2,
+            true,
+            ssh_fg.clone(),
+            "Cargo.toml\ncrates/\nai-vm:~/Sites/apps/dorat > ",
+            |ctx| {
+                assert_eq!(tracker.note_pty_output(ctx), TabAgentStatus::None);
+                assert_eq!(tracker.detected_agent(), None);
+            },
+        );
+
+        // Relaunching the agent with a fresh OSC 0 title (even identical text) re-detects it.
+        let t3 = t2 + Duration::from_secs(2);
+        with_ctx(t3, true, ssh_fg.clone(), live_screen, |ctx| {
+            assert_eq!(tracker.on_title_changed(osc_title, ctx), TabAgentStatus::Idle);
+            assert_eq!(tracker.detected_agent(), Some(expected_app));
+        });
+    }
+}
+
+#[test]
+fn test_ssh_title_detected_idle_agent_exit_without_title_reset_stops_bubbling() {
+    let t0 = Instant::now();
+    let ssh_fg = Some(fg_proc("ssh", None, false));
+
+    let cases = [
+        (
+            "✳ Claude Code",
+            "Claude Code\n──────────\n❯ \n──────────\n? for shortcuts\n",
+            "──────────\n❯ \n──────────\nResume this session with:\nclaude --resume abc123\nai-vm:~/Sites/apps/dorat > ",
+            AgentApp::ClaudeCode,
+        ),
+        (
+            "codex",
+            "OpenAI Codex\n› \n? for shortcuts   100% context left\n",
+            "OpenAI Codex\n› \nTo continue this session, run codex resume 019c\nai-vm:~/Sites/apps/dorat > ",
+            AgentApp::Codex,
+        ),
+        (
+            "Antigravity",
+            "Antigravity CLI\n? for shortcuts\nmodel: gemini | 12% 5h\n",
+            "ai-vm:~/Sites/apps/dorat > ",
+            AgentApp::Antigravity,
+        ),
+    ];
+
+    for (title, live_screen, exited_screen, expected_app) in cases {
+        let mut tracker = TabAgentStatusTracker::new();
+        with_ctx(t0, true, ssh_fg.clone(), live_screen, |ctx| {
+            assert_eq!(tracker.on_title_changed(title, ctx), TabAgentStatus::Idle);
+        });
+        assert_eq!(tracker.detected_agent(), Some(expected_app));
+
+        // While agent remains visibly on screen (even with statusLine), stay Idle across ticks.
+        for s in 1..=4u64 {
+            with_ctx(t0 + Duration::from_secs(s), true, ssh_fg.clone(), live_screen, |ctx| {
+                assert_eq!(
+                    tracker.on_timer_tick(ctx),
+                    TabAgentStatus::Idle,
+                    "{expected_app:?} must remain Idle while live UI is on screen at +{s}s"
+                );
+            });
+        }
+
+        // Agent exits back to remote shell WITHOUT resetting OSC 0 title or emitting OSC 133.
+        let t_exit = t0 + Duration::from_secs(5);
+        with_ctx(t_exit, true, ssh_fg.clone(), exited_screen, |ctx| {
+            assert_eq!(tracker.on_timer_tick(ctx), TabAgentStatus::Idle); // miss 1
+        });
+        with_ctx(t_exit + Duration::from_secs(1), true, ssh_fg.clone(), exited_screen, |ctx| {
+            assert_eq!(tracker.on_timer_tick(ctx), TabAgentStatus::Idle); // miss 2
+        });
+        with_ctx(t_exit + Duration::from_secs(2), true, ssh_fg.clone(), exited_screen, |ctx| {
+            assert_eq!(
+                tracker.on_timer_tick(ctx),
+                TabAgentStatus::None,
+                "{expected_app:?} must stop bubbling on 3rd tick after exiting over SSH"
+            );
+            assert_eq!(tracker.detected_agent(), None);
+            assert_eq!(tracker.timer_hint(ctx.now), TrackerTimerHint::None);
+        });
+
+        // Subsequent remote shell commands with unchanged stale OSC 0 title stay None.
+        with_ctx(
+            t_exit + Duration::from_secs(4),
+            true,
+            ssh_fg.clone(),
+            "README.md\nai-vm:~/Sites/apps/dorat > ",
+            |ctx| {
+                assert_eq!(tracker.note_pty_output(ctx), TabAgentStatus::None);
+                assert_eq!(tracker.detected_agent(), None);
+            },
+        );
+    }
+}
+
+#[test]
+fn test_ssh_osc7501_idle_exit_without_clear_stops_bubbling() {
+    let t0 = Instant::now();
+    let ssh_fg = Some(fg_proc("ssh", None, false));
+    let live_screen = "OpenAI Codex\n› \n? for shortcuts   100% context left\n";
+    let shell_screen = "ai-vm:~/Sites/apps/dorat > ";
+
+    // Variant A: OSC 7501 state=idle without Clear on exit, with ongoing shell output.
+    let mut t_idle = TabAgentStatusTracker::new();
+    with_ctx(t0, true, ssh_fg.clone(), live_screen, |ctx| {
+        t_idle.on_title_changed("codex", ctx);
+        assert_eq!(
+            t_idle.on_program_status(osc_report("", ProgramStatusState::Idle), ctx),
+            TabAgentStatus::Idle
+        );
+    });
+    for s in 1..=2u64 {
+        with_ctx(t0 + Duration::from_secs(s), true, ssh_fg.clone(), shell_screen, |ctx| {
+            assert_eq!(t_idle.note_pty_output(ctx), TabAgentStatus::Idle);
+        });
+    }
+    with_ctx(t0 + Duration::from_secs(3), true, ssh_fg.clone(), shell_screen, |ctx| {
+        assert_eq!(
+            t_idle.note_pty_output(ctx),
+            TabAgentStatus::None,
+            "un-cleared OSC 7501 Idle over SSH must release after 3 ticks once UI is gone"
+        );
+        assert!(!t_idle.is_osc_active());
+        assert_eq!(t_idle.timer_hint(ctx.now), TrackerTimerHint::None);
+    });
+
+    // Variant B: OSC 7501 Working -> Done -> dismissed (projecting Idle), then exits without Clear.
+    let mut t_done = TabAgentStatusTracker::new();
+    with_ctx(t0, false, ssh_fg.clone(), live_screen, |ctx| {
+        t_done.on_program_status(osc_report("", ProgramStatusState::Working), ctx);
+        assert_eq!(
+            t_done.on_program_status(osc_report("", ProgramStatusState::Done), ctx),
+            TabAgentStatus::Done
+        );
+    });
+    with_ctx(t0 + Duration::from_millis(200), true, ssh_fg.clone(), live_screen, |ctx| {
+        assert_eq!(t_done.on_focus_changed(true, ctx), TabAgentStatus::Idle);
+    });
+    for s in 1..=2u64 {
+        with_ctx(
+            t0 + Duration::from_millis(200) + Duration::from_secs(s),
+            true,
+            ssh_fg.clone(),
+            shell_screen,
+            |ctx| {
+                assert_eq!(t_done.on_timer_tick(ctx), TabAgentStatus::Idle);
+            },
+        );
+    }
+    with_ctx(
+        t0 + Duration::from_millis(200) + Duration::from_secs(3),
+        true,
+        ssh_fg,
+        shell_screen,
+        |ctx| {
+            assert_eq!(t_done.on_timer_tick(ctx), TabAgentStatus::None);
+            assert!(!t_done.is_osc_active());
+        },
+    );
+}
+
+#[test]
+fn test_local_subshell_agent_exit_from_idle_stops_bubbling() {
+    let t0 = Instant::now();
+    let claude_fg = Some(fg_proc("claude", None, false));
+    let subshell_fg = Some(fg_proc("bash", None, false));
+    let live_screen = "Claude Code\n──────────\n❯ \n──────────\n? for shortcuts\n";
+    let subshell_screen = "bash-5.2$ ";
+
+    let mut tracker = TabAgentStatusTracker::new();
+    with_ctx(t0, true, claude_fg, live_screen, |ctx| {
+        assert_eq!(tracker.note_pty_output(ctx), TabAgentStatus::Idle);
+    });
+    assert_eq!(tracker.detected_agent(), Some(AgentApp::ClaudeCode));
+
+    for s in 1..=2u64 {
+        with_ctx(
+            t0 + Duration::from_secs(s),
+            true,
+            subshell_fg.clone(),
+            subshell_screen,
+            |ctx| {
+                assert_eq!(tracker.on_timer_tick(ctx), TabAgentStatus::Idle);
+            },
+        );
+    }
+    with_ctx(t0 + Duration::from_secs(3), true, subshell_fg, subshell_screen, |ctx| {
+        assert_eq!(
+            tracker.on_timer_tick(ctx),
+            TabAgentStatus::None,
+            "exiting agent into local subshell must stop bubbling animation"
+        );
+        assert_eq!(tracker.detected_agent(), None);
+        assert_eq!(tracker.timer_hint(ctx.now), TrackerTimerHint::None);
+    });
+}
