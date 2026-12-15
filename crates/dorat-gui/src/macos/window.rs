@@ -89,6 +89,7 @@ struct WindowEntry {
     last_has_exit_banner: bool,
     config: Config,
     preview_font_family: Option<String>,
+    preview_ui_font_family: Option<String>,
     committed_cell_pt: (f32, f32),
     preview_resized_dirty: bool,
     preedit: String,
@@ -112,6 +113,12 @@ impl WindowEntry {
         self.preview_font_family
             .as_deref()
             .unwrap_or(&self.config.font_family)
+    }
+
+    fn effective_ui_font_family(&self) -> &str {
+        self.preview_ui_font_family
+            .as_deref()
+            .unwrap_or(&self.config.ui_font_family)
     }
 
     fn committed_cell_pt_for_min_size(&self) -> (f32, f32) {
@@ -145,6 +152,7 @@ struct AppState {
     menu_workspace_ids: Vec<WorkspaceId>,
     applied_menu_signature: Option<MenuSignature>,
     cached_monospace_fonts: Option<Vec<String>>,
+    cached_all_fonts: Option<Vec<String>>,
     geometry_save_seq: u64,
     app_quitting_confirmed: bool,
     launch_error: Option<GuiError>,
@@ -269,6 +277,7 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
             menu_workspace_ids: Vec::new(),
             applied_menu_signature: Some(initial_menu_sig),
             cached_monospace_fonts: None,
+            cached_all_fonts: None,
             geometry_save_seq: 0,
             app_quitting_confirmed: false,
             launch_error: None,
@@ -1152,15 +1161,18 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
     apply_window_opacity(&window, local_config.opacity);
 
     let mut scale_factor = (window.backingScaleFactor() as f32).max(1.0);
-    let mut renderer = MetalRenderer::new(
+    let mut renderer = MetalRenderer::new_with_ui_font(
         &local_config.font_family,
         local_config.font_size,
+        &local_config.ui_font_family,
+        local_config.ui_font_size,
         scale_factor,
     )?;
     let mut metrics = renderer.font_metrics();
+    let mut ui_metrics = renderer.ui_font_metrics();
 
     let (min_w_pt, min_h_pt) = min_desktop_window_size(
-        TopBarMetrics::default(),
+        TopBarMetrics::for_ui_font_size(local_config.ui_font_size, true),
         metrics.cell_w_pt(),
         metrics.cell_h_pt(),
         false,
@@ -1201,6 +1213,15 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
             } else {
                 metrics = renderer.font_metrics();
             }
+            if let Err(e) = renderer.rebuild_ui_font(
+                &local_config.ui_font_family,
+                local_config.ui_font_size,
+                scale_factor,
+            ) {
+                tracing::warn!(error = %e, "failed to rebuild UI font atlas for restored screen DPI");
+            } else {
+                ui_metrics = renderer.ui_font_metrics();
+            }
         }
     } else if cascade_pt.x == 0.0 && cascade_pt.y == 0.0 {
         window.center();
@@ -1227,7 +1248,13 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
     view.setWantsLayer(true);
 
     window.setContentView(Some(&view));
-    apply_min_window_size(&window, metrics.cell_w_pt(), metrics.cell_h_pt(), false);
+    apply_min_window_size(
+        &window,
+        metrics.cell_w_pt(),
+        metrics.cell_h_pt(),
+        local_config.ui_font_size,
+        false,
+    );
 
     let delegate = DoratWindowDelegate::new(mtm, window_id);
     window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
@@ -1235,11 +1262,13 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
 
     let is_dark = detect_dark_appearance(&view);
     runtime.set_appearance(is_dark);
+    runtime.set_ui_font_metrics(ui_metrics.cell_w_pt(), ui_metrics.cell_h_pt());
 
     let bounds = view.bounds();
     let vp_pt = compute_terminal_viewport_pt(
         bounds.size.width as f32,
         bounds.size.height as f32,
+        local_config.ui_font_size,
         false,
     );
     let cell_pt = (metrics.cell_w_pt(), metrics.cell_h_pt());
@@ -1265,6 +1294,7 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
         last_has_exit_banner: false,
         config: local_config,
         preview_font_family: None,
+        preview_ui_font_family: None,
         committed_cell_pt: cell_pt,
         preview_resized_dirty: false,
         preedit: String::new(),
@@ -1473,9 +1503,15 @@ fn discard_ime_marked_text(window_id: u64, view: &DoratView) {
 ///
 /// MUST be invoked outside `with_app_state` because `NSWindow::setContentSize` can
 /// synchronously trigger `windowDidResize:`.
-fn apply_min_window_size(window: &NSWindow, cell_w: f32, cell_h: f32, has_exit_banner: bool) {
+fn apply_min_window_size(
+    window: &NSWindow,
+    cell_w: f32,
+    cell_h: f32,
+    ui_font_size: f32,
+    has_exit_banner: bool,
+) {
     let (min_w, min_h) = min_desktop_window_size(
-        TopBarMetrics::default(),
+        TopBarMetrics::for_ui_font_size(ui_font_size, true),
         cell_w,
         cell_h,
         has_exit_banner,
@@ -1496,8 +1532,13 @@ fn apply_min_window_size(window: &NSWindow, cell_w: f32, cell_h: f32, has_exit_b
     }
 }
 
-fn compute_terminal_viewport_pt(win_w: f32, win_h: f32, has_exit_banner: bool) -> (f32, f32) {
-    let topbar_h = TopBarMetrics::default().height_pt;
+fn compute_terminal_viewport_pt(
+    win_w: f32,
+    win_h: f32,
+    ui_font_size: f32,
+    has_exit_banner: bool,
+) -> (f32, f32) {
+    let topbar_h = TopBarMetrics::for_ui_font_size(ui_font_size, true).height_pt;
     let banner_h = if has_exit_banner {
         EXIT_BANNER_HEIGHT
     } else {
@@ -1568,6 +1609,25 @@ fn sync_backing_scale_and_min_size(wid: u64) {
             tracing::warn!(error = %e, "failed to rebuild font atlas on DPI change");
             return None;
         }
+        let ui_family = entry.effective_ui_font_family().to_string();
+        let ui_metrics_update = match entry.renderer.rebuild_ui_font(
+            &ui_family,
+            entry.config.ui_font_size,
+            new_scale,
+        ) {
+            Ok(()) => {
+                let ui_m = entry.renderer.ui_font_metrics();
+                Some((
+                    Arc::clone(&entry.runtime),
+                    ui_m.cell_w_pt(),
+                    ui_m.cell_h_pt(),
+                ))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to rebuild UI font atlas on DPI change");
+                None
+            }
+        };
         entry.layer.setContentsScale(f64::from(new_scale));
         entry.needs_surface_repaint = true;
         let is_previewing = entry.preview_font_family.is_some();
@@ -1582,14 +1642,28 @@ fn sync_backing_scale_and_min_size(wid: u64) {
             entry.window.clone(),
             min_cell_w_pt,
             min_cell_h_pt,
+            entry.config.ui_font_size,
             entry_has_exit_banner(entry),
             is_previewing,
+            ui_metrics_update,
         ))
     })
     .flatten();
 
-    if let Some((window, cell_w_pt, cell_h_pt, has_exit_banner, is_previewing)) = resize_info {
-        apply_min_window_size(&window, cell_w_pt, cell_h_pt, has_exit_banner);
+    if let Some((
+        window,
+        cell_w_pt,
+        cell_h_pt,
+        ui_font_size,
+        has_exit_banner,
+        is_previewing,
+        ui_metrics_update,
+    )) = resize_info
+    {
+        if let Some((rt, ui_cw, ui_ch)) = ui_metrics_update {
+            rt.set_ui_font_metrics(ui_cw, ui_ch);
+        }
+        apply_min_window_size(&window, cell_w_pt, cell_h_pt, ui_font_size, has_exit_banner);
         if !is_previewing {
             with_app_state(|state| {
                 if let Some(entry) = state.windows.get(&wid) {
@@ -1642,7 +1716,9 @@ fn process_window_wake(window_id: u64) {
     let mut copy_texts: Vec<String> = Vec::new();
     let mut notifications: Vec<(String, String)> = Vec::new();
     let mut request_font_list = false;
+    let mut request_all_font_list = false;
     let mut font_preview_update: Option<Option<String>> = None;
+    let mut ui_font_preview_update: Option<Option<String>> = None;
     let mut cursor_hand_update: Option<bool> = None;
     let mut ring_bell = false;
     let mut new_config: Option<Config> = None;
@@ -1665,7 +1741,9 @@ fn process_window_wake(window_id: u64) {
             ClientAction::OpenConfigFile(path) => open_config_paths.push(path),
             ClientAction::OpenExternalUrl(url) => open_external_urls.push(url),
             ClientAction::RequestFontList => request_font_list = true,
+            ClientAction::RequestAllFontList => request_all_font_list = true,
             ClientAction::SetFontPreview(opt) => font_preview_update = Some(opt),
+            ClientAction::SetUiFontPreview(opt) => ui_font_preview_update = Some(opt),
             ClientAction::SetCursorHand(hand) => cursor_hand_update = Some(hand),
             ClientAction::MinimizeWindow => minimize_this = true,
             ClientAction::CloseWindow => close_this = true,
@@ -1717,6 +1795,9 @@ fn process_window_wake(window_id: u64) {
     if request_font_list {
         fulfill_font_list_request(window_id);
     }
+    if request_all_font_list {
+        fulfill_all_font_list_request(window_id);
+    }
     if let Some(hand) = cursor_hand_update {
         let cursor_target = with_app_state(|state| {
             let entry = state.windows.get_mut(&window_id)?;
@@ -1737,10 +1818,17 @@ fn process_window_wake(window_id: u64) {
         if clear_preview {
             font_preview_update = None;
         }
-        apply_config_change(window_id, cfg, clear_preview, mtm);
+        let clear_ui_preview = matches!(ui_font_preview_update, Some(None));
+        if clear_ui_preview {
+            ui_font_preview_update = None;
+        }
+        apply_config_change(window_id, cfg, clear_preview, clear_ui_preview, mtm);
     }
     if let Some(preview_opt) = font_preview_update {
         apply_font_preview_local(window_id, preview_opt);
+    }
+    if let Some(ui_preview_opt) = ui_font_preview_update {
+        apply_ui_font_preview_local(window_id, ui_preview_opt);
     }
     if park_remote
         && let Some(rt) =
@@ -1812,6 +1900,30 @@ fn fulfill_font_list_request(window_id: u64) {
     });
 }
 
+fn fulfill_all_font_list_request(window_id: u64) {
+    let info = with_app_state(|state| {
+        let rt = state.windows.get(&window_id).map(|e| Arc::clone(&e.runtime))?;
+        Some((rt, state.cached_all_fonts.clone()))
+    })
+    .flatten();
+    let Some((rt, cached)) = info else {
+        return;
+    };
+    if let Some(fonts) = cached {
+        rt.set_available_all_fonts(fonts);
+        return;
+    }
+    std::thread::spawn(move || {
+        let fonts = crate::macos::font::enumerate_all_fonts();
+        rt.set_available_all_fonts(fonts.clone());
+        DispatchQueue::main().exec_async(move || {
+            with_app_state(|state| {
+                state.cached_all_fonts = Some(fonts);
+            });
+        });
+    });
+}
+
 /// Applies live click-preview font changes locally in `MetalRenderer` WITHOUT calling
 /// `apply_min_window_size` or sending `ResizeTab` to the server. When preview ends
 /// (`preview_opt == None` without a coalesced `ConfigChanged`), restores the committed font
@@ -1875,6 +1987,7 @@ fn apply_font_preview_local(window_id: u64, preview_opt: Option<String>) {
                         entry.window.clone(),
                         metrics.cell_w_pt(),
                         metrics.cell_h_pt(),
+                        entry.config.ui_font_size,
                         entry_has_exit_banner(entry),
                     ))
                 } else {
@@ -1885,8 +1998,10 @@ fn apply_font_preview_local(window_id: u64, preview_opt: Option<String>) {
     })
     .flatten();
 
-    if let Some((window, cell_w_pt, cell_h_pt, has_exit_banner)) = restore_resize_info {
-        apply_min_window_size(&window, cell_w_pt, cell_h_pt, has_exit_banner);
+    if let Some((window, cell_w_pt, cell_h_pt, ui_font_size, has_exit_banner)) =
+        restore_resize_info
+    {
+        apply_min_window_size(&window, cell_w_pt, cell_h_pt, ui_font_size, has_exit_banner);
         with_app_state(|state| {
             if let Some(entry) = state.windows.get(&window_id) {
                 let (vp, cell) = entry_viewport_and_cell(entry);
@@ -1896,10 +2011,59 @@ fn apply_font_preview_local(window_id: u64, preview_opt: Option<String>) {
     }
 }
 
+/// Applies live click-preview UI font changes locally in `MetalRenderer` and updates
+/// `ClientRuntime::set_ui_font_metrics` WITHOUT calling `apply_min_window_size` or sending
+/// `ResizeTab` to the server.
+fn apply_ui_font_preview_local(window_id: u64, preview_opt: Option<String>) {
+    let ui_metrics_update = with_app_state(|state| {
+        let entry = state.windows.get_mut(&window_id)?;
+        match preview_opt {
+            Some(font_name) => {
+                if entry.preview_ui_font_family.as_deref() == Some(font_name.as_str()) {
+                    return None;
+                }
+                entry.preview_ui_font_family = Some(font_name);
+            }
+            None => {
+                if entry.preview_ui_font_family.take().is_none() {
+                    return None;
+                }
+            }
+        }
+        let target_ui_family = entry.effective_ui_font_family().to_string();
+        let scale = (entry.window.backingScaleFactor() as f32).max(1.0);
+        if let Err(e) = entry.renderer.rebuild_ui_font(
+            &target_ui_family,
+            entry.config.ui_font_size,
+            scale,
+        ) {
+            tracing::warn!(
+                error = %e,
+                font = %target_ui_family,
+                "failed to rebuild CoreText UI font atlas for live preview"
+            );
+            return None;
+        }
+        entry.needs_surface_repaint = true;
+        let ui_m = entry.renderer.ui_font_metrics();
+        Some((
+            Arc::clone(&entry.runtime),
+            ui_m.cell_w_pt(),
+            ui_m.cell_h_pt(),
+        ))
+    })
+    .flatten();
+
+    if let Some((rt, ui_cell_w, ui_cell_h)) = ui_metrics_update {
+        rt.set_ui_font_metrics(ui_cell_w, ui_cell_h);
+    }
+}
+
 fn apply_config_change(
     window_id: u64,
     cfg: Config,
     clear_font_preview: bool,
+    clear_ui_font_preview: bool,
     mtm: MainThreadMarker,
 ) {
     let outcome = with_app_state(|state| {
@@ -1917,6 +2081,16 @@ fn apply_config_change(
             entry.preview_font_family = None;
         }
         let font_changed = was_previewing || family_changed || size_changed;
+
+        let ui_family_changed = entry.config.ui_font_family != cfg.ui_font_family;
+        let ui_size_changed = (entry.config.ui_font_size - cfg.ui_font_size).abs() > 0.01;
+        let clearing_ui_preview = clear_ui_font_preview || ui_family_changed;
+        let was_ui_previewing = clearing_ui_preview && entry.preview_ui_font_family.is_some();
+        if clearing_ui_preview {
+            entry.preview_ui_font_family = None;
+        }
+        let ui_font_changed = was_ui_previewing || ui_family_changed || ui_size_changed;
+
         let keybindings_changed = entry.config.keybindings != cfg.keybindings;
         let language_changed = entry.config.language != cfg.language;
 
@@ -1925,8 +2099,32 @@ fn apply_config_change(
         entry.config = cfg.clone();
         entry.needs_surface_repaint = true;
 
-        let font_resize_info = if font_changed {
-            let scale = (entry.window.backingScaleFactor() as f32).max(1.0);
+        let scale = (entry.window.backingScaleFactor() as f32).max(1.0);
+
+        let ui_metrics_update = if ui_font_changed {
+            let target_ui_family = entry.effective_ui_font_family().to_string();
+            match entry
+                .renderer
+                .rebuild_ui_font(&target_ui_family, cfg.ui_font_size, scale)
+            {
+                Ok(()) => {
+                    let ui_m = entry.renderer.ui_font_metrics();
+                    Some((
+                        Arc::clone(&entry.runtime),
+                        ui_m.cell_w_pt(),
+                        ui_m.cell_h_pt(),
+                    ))
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to rebuild CoreText UI font atlas");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut font_resize_info = if font_changed {
             let target_family = entry.effective_font_family().to_string();
             match entry
                 .renderer
@@ -1940,7 +2138,9 @@ fn apply_config_change(
                             entry.window.clone(),
                             metrics.cell_w_pt(),
                             metrics.cell_h_pt(),
+                            cfg.ui_font_size,
                             entry_has_exit_banner(entry),
+                            true,
                         ))
                     } else {
                         entry.preview_resized_dirty = true;
@@ -1959,35 +2159,61 @@ fn apply_config_change(
                 entry.window.clone(),
                 metrics.cell_w_pt(),
                 metrics.cell_h_pt(),
+                cfg.ui_font_size,
                 entry_has_exit_banner(entry),
+                true,
             ))
         } else {
             None
         };
 
+        if ui_size_changed && font_resize_info.is_none() {
+            let (min_cw, min_ch) = entry.committed_cell_pt_for_min_size();
+            let notify_resize = entry.preview_font_family.is_none();
+            if !notify_resize {
+                entry.preview_resized_dirty = true;
+            }
+            font_resize_info = Some((
+                entry.window.clone(),
+                min_cw,
+                min_ch,
+                cfg.ui_font_size,
+                entry_has_exit_banner(entry),
+                notify_resize,
+            ));
+        }
+
         let should_rebuild_menu = keybindings_changed || language_changed;
         let _ = (menu_handler, allow_stop_server);
 
-        Some((font_resize_info, should_rebuild_menu))
+        Some((ui_metrics_update, font_resize_info, should_rebuild_menu))
     })
     .flatten();
 
-    let Some((font_resize_info, should_rebuild_menu)) = outcome else {
+    let Some((ui_metrics_update, font_resize_info, should_rebuild_menu)) = outcome else {
         return;
     };
+
+    if let Some((rt, ui_cw, ui_ch)) = ui_metrics_update {
+        rt.set_ui_font_metrics(ui_cw, ui_ch);
+    }
 
     if should_rebuild_menu {
         rebuild_menus_for_window(window_id, mtm);
     }
 
-    if let Some((window, cell_w_pt, cell_h_pt, has_exit_banner)) = font_resize_info {
-        apply_min_window_size(&window, cell_w_pt, cell_h_pt, has_exit_banner);
-        with_app_state(|state| {
-            if let Some(entry) = state.windows.get(&window_id) {
-                let (vp, cell) = entry_viewport_and_cell(entry);
-                entry.runtime.on_window_resize(vp, cell);
-            }
-        });
+    if let Some((window, cell_w_pt, cell_h_pt, ui_font_size, has_exit_banner, notify_resize)) =
+        font_resize_info
+    {
+        apply_min_window_size(&window, cell_w_pt, cell_h_pt, ui_font_size, has_exit_banner);
+        if notify_resize {
+            with_app_state(|state| {
+                if let Some(entry) = state.windows.get(&window_id) {
+                    let (vp, cell) = entry_viewport_and_cell(entry);
+                    entry.runtime.on_window_resize(vp, cell);
+                }
+            });
+        }
     }
 }
 
@@ -2093,7 +2319,13 @@ fn render_window(window_id: u64, force: bool) {
         let banner_min_update = if has_exit_banner != entry.last_has_exit_banner {
             entry.last_has_exit_banner = has_exit_banner;
             let (min_cw, min_ch) = entry.committed_cell_pt_for_min_size();
-            Some((entry.window.clone(), min_cw, min_ch, has_exit_banner))
+            Some((
+                entry.window.clone(),
+                min_cw,
+                min_ch,
+                entry.config.ui_font_size,
+                has_exit_banner,
+            ))
         } else {
             None
         };
@@ -2145,8 +2377,8 @@ fn render_window(window_id: u64, force: bool) {
     })
     .flatten();
 
-    if let Some((window, cell_w_pt, cell_h_pt, has_exit_banner)) = min_size_update {
-        apply_min_window_size(&window, cell_w_pt, cell_h_pt, has_exit_banner);
+    if let Some((window, cell_w_pt, cell_h_pt, ui_font_size, has_exit_banner)) = min_size_update {
+        apply_min_window_size(&window, cell_w_pt, cell_h_pt, ui_font_size, has_exit_banner);
     }
     if let Some(mtm) = MainThreadMarker::new() {
         sync_application_icon_for_active_window(mtm);
@@ -2621,6 +2853,7 @@ fn entry_viewport_and_cell(entry: &WindowEntry) -> ((f32, f32), (f32, f32)) {
     let vp = compute_terminal_viewport_pt(
         bounds.size.width as f32,
         bounds.size.height as f32,
+        entry.config.ui_font_size,
         entry_has_exit_banner(entry),
     );
     let m = entry.renderer.font_metrics();
@@ -3888,11 +4121,13 @@ define_class!(
                 let rect = if let Some(r) = entry.last_ime_cursor_rect {
                     r
                 } else {
+                    let topbar_h =
+                        TopBarMetrics::for_ui_font_size(entry.config.ui_font_size, true).height_pt;
                     let vp = entry
                         .last_chrome
                         .as_ref()
                         .map(|c| c.terminal_viewport)
-                        .unwrap_or(RectF::new(0.0, 36.0, bounds.size.width as f32, 20.0));
+                        .unwrap_or(RectF::new(0.0, topbar_h, bounds.size.width as f32, 20.0));
                     let m = entry.renderer.font_metrics();
                     RectF::new(vp.x + 8.0, vp.y + 8.0, m.cell_w_pt(), m.cell_h_pt())
                 };

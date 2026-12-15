@@ -12,6 +12,7 @@ use dispatch2::{DispatchQueue, DispatchRetained, DispatchSemaphore, DispatchTime
 use dorat_client::{
     GlyphKind, GlyphRequest, IconAtlasKind, IconInstance, QuadInstance, RectF, SceneFrame,
 };
+use dorat_core::config::DEFAULT_UI_FONT_SIZE;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{Message, msg_send};
@@ -38,7 +39,7 @@ use crate::icons_atlas::{
     UI_ICON_TILE_PX, status_icon_atlas_bgra, status_icon_uv_px, ui_icon_atlas_bgra, ui_icon_uv_px,
     workspace_icon_atlas_bgra, workspace_icon_uv_px,
 };
-use crate::macos::font::{AtlasKind, CoreTextFontAtlas, FontMetrics};
+use crate::macos::font::{AtlasKind, AtlasUpload, CoreTextFontAtlas, FontMetrics};
 
 pub const MAX_SURFACE_SLOTS: usize = 3;
 const INITIAL_QUAD_CAPACITY: usize = 4096;
@@ -108,9 +109,14 @@ impl Drop for BlitEncoderGuard {
 
 type PendingAtlasTexture = (Retained<ProtocolObject<dyn MTLTexture>>, u32, u64);
 
-struct PendingAtlasCommit {
+struct PendingAtlasPair {
     new_gray: Option<PendingAtlasTexture>,
     new_color: Option<PendingAtlasTexture>,
+}
+
+struct PendingAtlasCommit {
+    term: PendingAtlasPair,
+    ui: PendingAtlasPair,
 }
 
 struct IconDrawBatch {
@@ -123,8 +129,10 @@ struct PreparedOverlayLayer {
     scissor: Option<MTLScissorRect>,
     quad_start: usize,
     quad_count: usize,
-    glyph_start: usize,
-    glyph_count: usize,
+    term_glyph_start: usize,
+    term_glyph_count: usize,
+    ui_glyph_start: usize,
+    ui_glyph_count: usize,
     icon_batches: Vec<IconDrawBatch>,
 }
 
@@ -303,6 +311,12 @@ pub struct MetalRenderer {
     color_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     color_texture_size: u32,
     color_texture_gen: u64,
+    ui_gray_texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    ui_gray_texture_size: u32,
+    ui_gray_texture_gen: u64,
+    ui_color_texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    ui_color_texture_size: u32,
+    ui_color_texture_gen: u64,
     icon_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     ui_icon_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     status_icon_texture: Retained<ProtocolObject<dyn MTLTexture>>,
@@ -318,6 +332,7 @@ pub struct MetalRenderer {
     gpu_error_repaint: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     font_atlas: CoreTextFontAtlas,
+    ui_font_atlas: CoreTextFontAtlas,
 }
 
 impl Drop for MetalRenderer {
@@ -332,6 +347,23 @@ impl MetalRenderer {
     pub fn new(
         font_family: &str,
         font_size_pt: f32,
+        scale_factor: f32,
+    ) -> Result<Self, GuiError> {
+        Self::new_with_ui_font(
+            font_family,
+            font_size_pt,
+            font_family,
+            DEFAULT_UI_FONT_SIZE,
+            scale_factor,
+        )
+    }
+
+    /// Initializes a Metal + CoreText renderer with independent terminal and UI font atlases.
+    pub fn new_with_ui_font(
+        font_family: &str,
+        font_size_pt: f32,
+        ui_font_family: &str,
+        ui_font_size_pt: f32,
         scale_factor: f32,
     ) -> Result<Self, GuiError> {
         let device = MTLCreateSystemDefaultDevice().ok_or_else(|| {
@@ -368,6 +400,12 @@ impl MetalRenderer {
         let gray_gen = font_atlas.gray_generation();
         let color_gen = font_atlas.color_generation();
 
+        let ui_font_atlas = CoreTextFontAtlas::new(ui_font_family, ui_font_size_pt, scale_factor)?;
+        let ui_gray_size = ui_font_atlas.gray_atlas_size();
+        let ui_color_size = ui_font_atlas.color_atlas_size();
+        let ui_gray_gen = ui_font_atlas.gray_generation();
+        let ui_color_gen = ui_font_atlas.color_generation();
+
         let has_unified_memory = device.hasUnifiedMemory();
         let surface_storage_mode = if has_unified_memory {
             MTLStorageMode::Shared
@@ -377,6 +415,10 @@ impl MetalRenderer {
 
         let gray_texture = create_atlas_texture(&device, MTLPixelFormat::R8Unorm, gray_size)?;
         let color_texture = create_atlas_texture(&device, MTLPixelFormat::BGRA8Unorm, color_size)?;
+        let ui_gray_texture =
+            create_atlas_texture(&device, MTLPixelFormat::R8Unorm, ui_gray_size)?;
+        let ui_color_texture =
+            create_atlas_texture(&device, MTLPixelFormat::BGRA8Unorm, ui_color_size)?;
         let icon_texture = create_static_bgra_atlas_texture(
             &device,
             surface_storage_mode,
@@ -411,6 +453,12 @@ impl MetalRenderer {
             color_texture,
             color_texture_size: color_size,
             color_texture_gen: color_gen,
+            ui_gray_texture,
+            ui_gray_texture_size: ui_gray_size,
+            ui_gray_texture_gen: ui_gray_gen,
+            ui_color_texture,
+            ui_color_texture_size: ui_color_size,
+            ui_color_texture_gen: ui_color_gen,
             icon_texture,
             ui_icon_texture,
             status_icon_texture,
@@ -426,6 +474,7 @@ impl MetalRenderer {
             gpu_error_repaint: Arc::new(AtomicBool::new(false)),
             alive: Arc::new(AtomicBool::new(true)),
             font_atlas,
+            ui_font_atlas,
         })
     }
 
@@ -439,6 +488,18 @@ impl MetalRenderer {
 
     pub fn font_atlas_mut(&mut self) -> &mut CoreTextFontAtlas {
         &mut self.font_atlas
+    }
+
+    pub fn ui_font_metrics(&self) -> FontMetrics {
+        self.ui_font_atlas.metrics()
+    }
+
+    pub fn ui_font_atlas(&self) -> &CoreTextFontAtlas {
+        &self.ui_font_atlas
+    }
+
+    pub fn ui_font_atlas_mut(&mut self) -> &mut CoreTextFontAtlas {
+        &mut self.ui_font_atlas
     }
 
     pub fn allocated_slot_count(&self) -> usize {
@@ -464,6 +525,29 @@ impl MetalRenderer {
         self.color_texture_size = color_size;
         self.color_texture_gen = color_gen;
         self.font_atlas = new_atlas;
+        Ok(())
+    }
+
+    pub fn rebuild_ui_font(
+        &mut self,
+        ui_font_family: &str,
+        ui_font_size_pt: f32,
+        scale_factor: f32,
+    ) -> Result<(), GuiError> {
+        let new_atlas = CoreTextFontAtlas::new(ui_font_family, ui_font_size_pt, scale_factor)?;
+        let gray_size = new_atlas.gray_atlas_size();
+        let color_size = new_atlas.color_atlas_size();
+        let gray_gen = new_atlas.gray_generation();
+        let color_gen = new_atlas.color_generation();
+        self.ui_gray_texture =
+            create_atlas_texture(&self.device, MTLPixelFormat::R8Unorm, gray_size)?;
+        self.ui_gray_texture_size = gray_size;
+        self.ui_gray_texture_gen = gray_gen;
+        self.ui_color_texture =
+            create_atlas_texture(&self.device, MTLPixelFormat::BGRA8Unorm, color_size)?;
+        self.ui_color_texture_size = color_size;
+        self.ui_color_texture_gen = color_gen;
+        self.ui_font_atlas = new_atlas;
         Ok(())
     }
 
@@ -604,51 +688,95 @@ impl MetalRenderer {
 
         // Allow up to 3 packing rounds so even a dual gray + color 4096x4096 atlas wrap inside a
         // single frame rebuilds EVERY glyph instance (terminal + chrome + all scissored overlay
-        // layers) with valid, non-stale UV coordinates.
+        // layers) across BOTH terminal and UI atlases with valid, non-stale UV coordinates.
         let mut term_glyphs: Vec<GpuTextInst> = Vec::with_capacity(scene.glyphs.len());
-        let mut overlay_glyphs: Vec<GpuTextInst> = Vec::with_capacity(scene.overlay_glyphs.len());
-        let mut layer_glyphs: Vec<Vec<GpuTextInst>> = active_layers
+        let mut overlay_term_glyphs: Vec<GpuTextInst> = Vec::new();
+        let mut overlay_ui_glyphs: Vec<GpuTextInst> =
+            Vec::with_capacity(scene.overlay_glyphs.len());
+        let mut layer_term_glyphs: Vec<Vec<GpuTextInst>> =
+            active_layers.iter().map(|_| Vec::new()).collect();
+        let mut layer_ui_glyphs: Vec<Vec<GpuTextInst>> = active_layers
             .iter()
             .map(|(idx, _)| Vec::with_capacity(scene.overlay_layers[*idx].glyphs.len()))
             .collect();
         for _round in 0..3 {
             term_glyphs.clear();
-            overlay_glyphs.clear();
-            for lg in &mut layer_glyphs {
+            overlay_term_glyphs.clear();
+            overlay_ui_glyphs.clear();
+            for lg in &mut layer_term_glyphs {
                 lg.clear();
             }
-            let gen_before = self.font_atlas.atlas_generation();
+            for lg in &mut layer_ui_glyphs {
+                lg.clear();
+            }
+            let term_gen_before = self.font_atlas.atlas_generation();
+            let ui_gen_before = self.ui_font_atlas.atlas_generation();
             for g in &scene.glyphs {
-                self.append_glyph_instances(g, &mut term_glyphs);
+                append_glyph_instances_for_atlas(&mut self.font_atlas, g, &mut term_glyphs);
             }
             for g in &scene.overlay_glyphs {
-                self.append_glyph_instances(g, &mut overlay_glyphs);
+                if g.use_ui_font {
+                    append_glyph_instances_for_atlas(
+                        &mut self.ui_font_atlas,
+                        g,
+                        &mut overlay_ui_glyphs,
+                    );
+                } else {
+                    append_glyph_instances_for_atlas(
+                        &mut self.font_atlas,
+                        g,
+                        &mut overlay_term_glyphs,
+                    );
+                }
             }
             for (pos, &(layer_idx, _)) in active_layers.iter().enumerate() {
                 for g in &scene.overlay_layers[layer_idx].glyphs {
-                    self.append_glyph_instances(g, &mut layer_glyphs[pos]);
+                    if g.use_ui_font {
+                        append_glyph_instances_for_atlas(
+                            &mut self.ui_font_atlas,
+                            g,
+                            &mut layer_ui_glyphs[pos],
+                        );
+                    } else {
+                        append_glyph_instances_for_atlas(
+                            &mut self.font_atlas,
+                            g,
+                            &mut layer_term_glyphs[pos],
+                        );
+                    }
                 }
             }
-            if self.font_atlas.atlas_generation() == gen_before {
+            if self.font_atlas.atlas_generation() == term_gen_before
+                && self.ui_font_atlas.atlas_generation() == ui_gen_before
+            {
                 break;
             }
         }
 
-        let layer_text_est: usize = layer_glyphs.iter().map(Vec::len).sum::<usize>()
+        let layer_text_est: usize = layer_term_glyphs.iter().map(Vec::len).sum::<usize>()
+            + layer_ui_glyphs.iter().map(Vec::len).sum::<usize>()
             + active_layers
                 .iter()
                 .map(|(idx, _)| scene.overlay_layers[*idx].icons.len())
                 .sum::<usize>();
         let mut text_insts: Vec<GpuTextInst> = Vec::with_capacity(
-            term_glyphs.len() + overlay_glyphs.len() + scene.overlay_icons.len() + layer_text_est,
+            term_glyphs.len()
+                + overlay_term_glyphs.len()
+                + overlay_ui_glyphs.len()
+                + scene.overlay_icons.len()
+                + layer_text_est,
         );
 
         let term_glyph_count = term_glyphs.len();
         text_insts.extend_from_slice(&term_glyphs);
 
-        let overlay_glyph_start = text_insts.len();
-        let overlay_glyph_count = overlay_glyphs.len();
-        text_insts.extend_from_slice(&overlay_glyphs);
+        let overlay_term_start = text_insts.len();
+        let overlay_term_count = overlay_term_glyphs.len();
+        text_insts.extend_from_slice(&overlay_term_glyphs);
+
+        let overlay_ui_start = text_insts.len();
+        let overlay_ui_count = overlay_ui_glyphs.len();
+        text_insts.extend_from_slice(&overlay_ui_glyphs);
 
         let base_icon_batches =
             append_icon_instances(&scene.overlay_icons, scale, &mut text_insts);
@@ -657,9 +785,12 @@ impl MetalRenderer {
             Vec::with_capacity(active_layers.len());
         for (pos, &(layer_idx, scissor)) in active_layers.iter().enumerate() {
             let (quad_start, quad_count) = layer_quad_ranges[pos];
-            let glyph_start = text_insts.len();
-            let glyph_count = layer_glyphs[pos].len();
-            text_insts.extend_from_slice(&layer_glyphs[pos]);
+            let term_glyph_start = text_insts.len();
+            let term_glyph_count = layer_term_glyphs[pos].len();
+            text_insts.extend_from_slice(&layer_term_glyphs[pos]);
+            let ui_glyph_start = text_insts.len();
+            let ui_glyph_count = layer_ui_glyphs[pos].len();
+            text_insts.extend_from_slice(&layer_ui_glyphs[pos]);
             let icon_batches = append_icon_instances(
                 &scene.overlay_layers[layer_idx].icons,
                 scale,
@@ -669,8 +800,10 @@ impl MetalRenderer {
                 scissor,
                 quad_start,
                 quad_count,
-                glyph_start,
-                glyph_count,
+                term_glyph_start,
+                term_glyph_count,
+                ui_glyph_start,
+                ui_glyph_count,
                 icon_batches,
             });
         }
@@ -724,34 +857,68 @@ impl MetalRenderer {
         };
 
         let active_gray_tex: &ProtocolObject<dyn MTLTexture> = pending_atlas
+            .term
             .new_gray
             .as_ref()
             .map(|(t, _, _)| &**t)
             .unwrap_or(&self.gray_texture);
         let active_gray_size = pending_atlas
+            .term
             .new_gray
             .as_ref()
             .map(|(_, sz, _)| *sz)
             .unwrap_or(self.gray_texture_size);
         let active_color_tex: &ProtocolObject<dyn MTLTexture> = pending_atlas
+            .term
             .new_color
             .as_ref()
             .map(|(t, _, _)| &**t)
             .unwrap_or(&self.color_texture);
         let active_color_size = pending_atlas
+            .term
             .new_color
             .as_ref()
             .map(|(_, sz, _)| *sz)
             .unwrap_or(self.color_texture_size);
 
+        let active_ui_gray_tex: &ProtocolObject<dyn MTLTexture> = pending_atlas
+            .ui
+            .new_gray
+            .as_ref()
+            .map(|(t, _, _)| &**t)
+            .unwrap_or(&self.ui_gray_texture);
+        let active_ui_gray_size = pending_atlas
+            .ui
+            .new_gray
+            .as_ref()
+            .map(|(_, sz, _)| *sz)
+            .unwrap_or(self.ui_gray_texture_size);
+        let active_ui_color_tex: &ProtocolObject<dyn MTLTexture> = pending_atlas
+            .ui
+            .new_color
+            .as_ref()
+            .map(|(t, _, _)| &**t)
+            .unwrap_or(&self.ui_color_texture);
+        let active_ui_color_size = pending_atlas
+            .ui
+            .new_color
+            .as_ref()
+            .map(|(_, sz, _)| *sz)
+            .unwrap_or(self.ui_color_texture_size);
+
         // Step 2: Encode render pass into slot's IOSurface-backed MTLTexture.
-        let uniforms = FrameUniforms {
+        let term_uniforms = FrameUniforms {
             viewport_pt: [scene.win_w.max(1.0), scene.win_h.max(1.0)],
             viewport_px: [width_px as f32, height_px as f32],
             scale,
             gray_atlas_size: active_gray_size as f32,
             color_atlas_size: active_color_size as f32,
             _pad0: 0.0,
+        };
+        let ui_uniforms = FrameUniforms {
+            gray_atlas_size: active_ui_gray_size as f32,
+            color_atlas_size: active_ui_color_size as f32,
+            ..term_uniforms
         };
 
         let slot = self.slots[slot_idx].as_mut().expect("slot exists");
@@ -794,7 +961,7 @@ impl MetalRenderer {
         });
         encoder.setScissorRect(full_scissor);
 
-        let uniforms_ptr = NonNull::from(&uniforms).cast::<c_void>();
+        let uniforms_ptr = NonNull::from(&term_uniforms).cast::<c_void>();
         let uniforms_len = std::mem::size_of::<FrameUniforms>();
 
         // 1) Terminal & cell background quads
@@ -813,21 +980,16 @@ impl MetalRenderer {
         }
 
         // 2) Terminal glyphs (grayscale + color emoji)
-        if term_glyph_count > 0 {
-            encoder.setRenderPipelineState(&self.text_pipeline);
-            unsafe {
-                encoder.setVertexBuffer_offset_atIndex(Some(&slot.text_buffer), 0, 0);
-                encoder.setVertexBytes_length_atIndex(uniforms_ptr, uniforms_len, 1);
-                encoder.setFragmentTexture_atIndex(Some(active_gray_tex), 0);
-                encoder.setFragmentTexture_atIndex(Some(active_color_tex), 1);
-                encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
-                    MTLPrimitiveType::TriangleStrip,
-                    0,
-                    4,
-                    term_glyph_count,
-                );
-            }
-        }
+        encode_text_batch(
+            &encoder,
+            &self.text_pipeline,
+            &slot.text_buffer,
+            &term_uniforms,
+            active_gray_tex,
+            active_color_tex,
+            0,
+            term_glyph_count,
+        );
 
         // 3) Chrome, cursor, IME preedit, banner & popover quads
         if overlay_quad_count > 0 {
@@ -845,30 +1007,34 @@ impl MetalRenderer {
             }
         }
 
-        // 4) Chrome, IME preedit, banner & popover glyphs
-        if overlay_glyph_count > 0 {
-            let offset = overlay_glyph_start * std::mem::size_of::<GpuTextInst>();
-            encoder.setRenderPipelineState(&self.text_pipeline);
-            unsafe {
-                encoder.setVertexBuffer_offset_atIndex(Some(&slot.text_buffer), offset, 0);
-                encoder.setVertexBytes_length_atIndex(uniforms_ptr, uniforms_len, 1);
-                encoder.setFragmentTexture_atIndex(Some(active_gray_tex), 0);
-                encoder.setFragmentTexture_atIndex(Some(active_color_tex), 1);
-                encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
-                    MTLPrimitiveType::TriangleStrip,
-                    0,
-                    4,
-                    overlay_glyph_count,
-                );
-            }
-        }
+        // 4) Chrome, IME preedit, banner & popover glyphs (dual-atlas sub-batched: terminal then UI)
+        encode_text_batch(
+            &encoder,
+            &self.text_pipeline,
+            &slot.text_buffer,
+            &term_uniforms,
+            active_gray_tex,
+            active_color_tex,
+            overlay_term_start,
+            overlay_term_count,
+        );
+        encode_text_batch(
+            &encoder,
+            &self.text_pipeline,
+            &slot.text_buffer,
+            &ui_uniforms,
+            active_ui_gray_tex,
+            active_ui_color_tex,
+            overlay_ui_start,
+            overlay_ui_count,
+        );
 
         // 5) Chrome & popover sprite icons (Workspace 512x512 + UI 256x256 + Status 512x512)
         encode_icon_batches(
             &encoder,
             &self.text_pipeline,
             &slot.text_buffer,
-            &uniforms,
+            &term_uniforms,
             active_gray_tex,
             &self.icon_texture,
             &self.ui_icon_texture,
@@ -895,27 +1061,31 @@ impl MetalRenderer {
                     );
                 }
             }
-            if layer.glyph_count > 0 {
-                let offset = layer.glyph_start * std::mem::size_of::<GpuTextInst>();
-                encoder.setRenderPipelineState(&self.text_pipeline);
-                unsafe {
-                    encoder.setVertexBuffer_offset_atIndex(Some(&slot.text_buffer), offset, 0);
-                    encoder.setVertexBytes_length_atIndex(uniforms_ptr, uniforms_len, 1);
-                    encoder.setFragmentTexture_atIndex(Some(active_gray_tex), 0);
-                    encoder.setFragmentTexture_atIndex(Some(active_color_tex), 1);
-                    encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
-                        MTLPrimitiveType::TriangleStrip,
-                        0,
-                        4,
-                        layer.glyph_count,
-                    );
-                }
-            }
+            encode_text_batch(
+                &encoder,
+                &self.text_pipeline,
+                &slot.text_buffer,
+                &term_uniforms,
+                active_gray_tex,
+                active_color_tex,
+                layer.term_glyph_start,
+                layer.term_glyph_count,
+            );
+            encode_text_batch(
+                &encoder,
+                &self.text_pipeline,
+                &slot.text_buffer,
+                &ui_uniforms,
+                active_ui_gray_tex,
+                active_ui_color_tex,
+                layer.ui_glyph_start,
+                layer.ui_glyph_count,
+            );
             encode_icon_batches(
                 &encoder,
                 &self.text_pipeline,
                 &slot.text_buffer,
-                &uniforms,
+                &term_uniforms,
                 active_gray_tex,
                 &self.icon_texture,
                 &self.ui_icon_texture,
@@ -1074,17 +1244,28 @@ impl MetalRenderer {
         cmd_buf.commit();
 
         // Commit atlas texture swaps and clear pending CPU glyph uploads ONLY after commit().
-        if let Some((tex, sz, tex_gen)) = pending_atlas.new_gray {
+        if let Some((tex, sz, tex_gen)) = pending_atlas.term.new_gray {
             self.gray_texture = tex;
             self.gray_texture_size = sz;
             self.gray_texture_gen = tex_gen;
         }
-        if let Some((tex, sz, tex_gen)) = pending_atlas.new_color {
+        if let Some((tex, sz, tex_gen)) = pending_atlas.term.new_color {
             self.color_texture = tex;
             self.color_texture_size = sz;
             self.color_texture_gen = tex_gen;
         }
+        if let Some((tex, sz, tex_gen)) = pending_atlas.ui.new_gray {
+            self.ui_gray_texture = tex;
+            self.ui_gray_texture_size = sz;
+            self.ui_gray_texture_gen = tex_gen;
+        }
+        if let Some((tex, sz, tex_gen)) = pending_atlas.ui.new_color {
+            self.ui_color_texture = tex;
+            self.ui_color_texture_size = sz;
+            self.ui_color_texture_gen = tex_gen;
+        }
         self.font_atlas.clear_pending_uploads();
+        self.ui_font_atlas.clear_pending_uploads();
 
         Ok(Some(OffscreenFrame {
             slot_index: slot_idx,
@@ -1155,378 +1336,429 @@ impl MetalRenderer {
         &self,
         cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
     ) -> Result<PendingAtlasCommit, GuiError> {
-        let uploads = self.font_atlas.pending_uploads();
-        let want_gray_size = self.font_atlas.gray_atlas_size();
-        let want_color_size = self.font_atlas.color_atlas_size();
-        let want_gray_gen = self.font_atlas.gray_generation();
-        let want_color_gen = self.font_atlas.color_generation();
+        let term_uploads = self.font_atlas.pending_uploads();
+        let term_want_gray_size = self.font_atlas.gray_atlas_size();
+        let term_want_color_size = self.font_atlas.color_atlas_size();
+        let term_want_gray_gen = self.font_atlas.gray_generation();
+        let term_want_color_gen = self.font_atlas.color_generation();
 
-        let gray_reset = want_gray_gen != self.gray_texture_gen;
-        let color_reset = want_color_gen != self.color_texture_gen;
-        let gray_grew = !gray_reset && want_gray_size != self.gray_texture_size;
-        let color_grew = !color_reset && want_color_size != self.color_texture_size;
+        let term_gray_reset = term_want_gray_gen != self.gray_texture_gen;
+        let term_color_reset = term_want_color_gen != self.color_texture_gen;
+        let term_gray_grew = !term_gray_reset && term_want_gray_size != self.gray_texture_size;
+        let term_color_grew = !term_color_reset && term_want_color_size != self.color_texture_size;
+
+        let ui_uploads = self.ui_font_atlas.pending_uploads();
+        let ui_want_gray_size = self.ui_font_atlas.gray_atlas_size();
+        let ui_want_color_size = self.ui_font_atlas.color_atlas_size();
+        let ui_want_gray_gen = self.ui_font_atlas.gray_generation();
+        let ui_want_color_gen = self.ui_font_atlas.color_generation();
+
+        let ui_gray_reset = ui_want_gray_gen != self.ui_gray_texture_gen;
+        let ui_color_reset = ui_want_color_gen != self.ui_color_texture_gen;
+        let ui_gray_grew = !ui_gray_reset && ui_want_gray_size != self.ui_gray_texture_size;
+        let ui_color_grew = !ui_color_reset && ui_want_color_size != self.ui_color_texture_size;
 
         // On 4096x4096 atlas reset, allocate a fresh zeroed GPU texture so stale padding never
         // bleeds into newly packed glyphs under bilinear filtering.
-        let new_gray = if gray_reset || gray_grew {
-            let tex = create_atlas_texture(&self.device, MTLPixelFormat::R8Unorm, want_gray_size)?;
-            Some((tex, want_gray_size, want_gray_gen))
+        let term_new_gray = if term_gray_reset || term_gray_grew {
+            let tex =
+                create_atlas_texture(&self.device, MTLPixelFormat::R8Unorm, term_want_gray_size)?;
+            Some((tex, term_want_gray_size, term_want_gray_gen))
         } else {
             None
         };
-        let new_color = if color_reset || color_grew {
+        let term_new_color = if term_color_reset || term_color_grew {
+            let tex = create_atlas_texture(
+                &self.device,
+                MTLPixelFormat::BGRA8Unorm,
+                term_want_color_size,
+            )?;
+            Some((tex, term_want_color_size, term_want_color_gen))
+        } else {
+            None
+        };
+        let ui_new_gray = if ui_gray_reset || ui_gray_grew {
             let tex =
-                create_atlas_texture(&self.device, MTLPixelFormat::BGRA8Unorm, want_color_size)?;
-            Some((tex, want_color_size, want_color_gen))
+                create_atlas_texture(&self.device, MTLPixelFormat::R8Unorm, ui_want_gray_size)?;
+            Some((tex, ui_want_gray_size, ui_want_gray_gen))
+        } else {
+            None
+        };
+        let ui_new_color = if ui_color_reset || ui_color_grew {
+            let tex = create_atlas_texture(
+                &self.device,
+                MTLPixelFormat::BGRA8Unorm,
+                ui_want_color_size,
+            )?;
+            Some((tex, ui_want_color_size, ui_want_color_gen))
         } else {
             None
         };
 
-        if gray_grew || color_grew || !uploads.is_empty() {
+        let term_needs_blit = term_gray_grew || term_color_grew || !term_uploads.is_empty();
+        let ui_needs_blit = ui_gray_grew || ui_color_grew || !ui_uploads.is_empty();
+
+        if term_needs_blit || ui_needs_blit {
             let blit = BlitEncoderGuard::new(cmd_buf.blitCommandEncoder().ok_or_else(|| {
                 GuiError::Platform("MTLCommandBuffer::blitCommandEncoder returned nil".to_string())
             })?);
 
-            if gray_grew
-                && let Some((ref new_tex, _, _)) = new_gray
-            {
-                let copy_dim = self.gray_texture_size.min(want_gray_size) as usize;
-                unsafe {
-                    blit.encoder().copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                        &self.gray_texture,
-                        0,
-                        0,
-                        MTLOrigin { x: 0, y: 0, z: 0 },
-                        MTLSize {
-                            width: copy_dim,
-                            height: copy_dim,
-                            depth: 1,
-                        },
-                        new_tex,
-                        0,
-                        0,
-                        MTLOrigin { x: 0, y: 0, z: 0 },
-                    );
-                }
+            if term_needs_blit {
+                encode_single_atlas_blit(
+                    &self.device,
+                    blit.encoder(),
+                    &self.gray_texture,
+                    self.gray_texture_size,
+                    &self.color_texture,
+                    self.color_texture_size,
+                    term_gray_grew,
+                    term_color_grew,
+                    term_new_gray.as_ref(),
+                    term_new_color.as_ref(),
+                    term_uploads,
+                )?;
             }
-
-            if color_grew
-                && let Some((ref new_tex, _, _)) = new_color
-            {
-                let copy_dim = self.color_texture_size.min(want_color_size) as usize;
-                unsafe {
-                    blit.encoder().copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                        &self.color_texture,
-                        0,
-                        0,
-                        MTLOrigin { x: 0, y: 0, z: 0 },
-                        MTLSize {
-                            width: copy_dim,
-                            height: copy_dim,
-                            depth: 1,
-                        },
-                        new_tex,
-                        0,
-                        0,
-                        MTLOrigin { x: 0, y: 0, z: 0 },
-                    );
-                }
-            }
-
-            if !uploads.is_empty() {
-                let gray_target: &ProtocolObject<dyn MTLTexture> = new_gray
-                    .as_ref()
-                    .map(|(t, _, _)| &**t)
-                    .unwrap_or(&self.gray_texture);
-                let color_target: &ProtocolObject<dyn MTLTexture> = new_color
-                    .as_ref()
-                    .map(|(t, _, _)| &**t)
-                    .unwrap_or(&self.color_texture);
-
-                // Pack all dirty glyph uploads into one temporary staging buffer (aligned to 16 bytes)
-                // and GPU-blit them into the atlas textures in strict command-buffer order.
-                let mut total_bytes: usize = 0;
-                let mut offsets: Vec<usize> = Vec::with_capacity(uploads.len());
-                for u in uploads {
-                    let aligned = (total_bytes + 15) & !15;
-                    offsets.push(aligned);
-                    total_bytes = aligned + u.bytes.len();
-                }
-
-                if total_bytes > 0 {
-                    let staging = create_shared_buffer(&self.device, total_bytes)?;
-                    let base_ptr = staging.contents().as_ptr().cast::<u8>();
-                    for (u, &off) in uploads.iter().zip(offsets.iter()) {
-                        if !u.bytes.is_empty() {
-                            unsafe {
-                                ptr::copy_nonoverlapping(
-                                    u.bytes.as_ptr(),
-                                    base_ptr.add(off),
-                                    u.bytes.len(),
-                                );
-                            }
-                        }
-                    }
-
-                    for (u, &off) in uploads.iter().zip(offsets.iter()) {
-                        if u.w == 0 || u.h == 0 || u.bytes.is_empty() {
-                            continue;
-                        }
-                        let (tex, bpp) = match u.kind {
-                            AtlasKind::Gray => (gray_target, 1usize),
-                            AtlasKind::Color => (color_target, 4usize),
-                        };
-                        let bpr = (u.w as usize) * bpp;
-                        let bpi = bpr * (u.h as usize);
-                        unsafe {
-                            blit.encoder().copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                                &staging,
-                                off,
-                                bpr,
-                                bpi,
-                                MTLSize {
-                                    width: u.w as usize,
-                                    height: u.h as usize,
-                                    depth: 1,
-                                },
-                                tex,
-                                0,
-                                0,
-                                MTLOrigin {
-                                    x: u.x as usize,
-                                    y: u.y as usize,
-                                    z: 0,
-                                },
-                            );
-                        }
-                    }
-                }
+            if ui_needs_blit {
+                encode_single_atlas_blit(
+                    &self.device,
+                    blit.encoder(),
+                    &self.ui_gray_texture,
+                    self.ui_gray_texture_size,
+                    &self.ui_color_texture,
+                    self.ui_color_texture_size,
+                    ui_gray_grew,
+                    ui_color_grew,
+                    ui_new_gray.as_ref(),
+                    ui_new_color.as_ref(),
+                    ui_uploads,
+                )?;
             }
         }
 
         Ok(PendingAtlasCommit {
-            new_gray,
-            new_color,
+            term: PendingAtlasPair {
+                new_gray: term_new_gray,
+                new_color: term_new_color,
+            },
+            ui: PendingAtlasPair {
+                new_gray: ui_new_gray,
+                new_color: ui_new_color,
+            },
         })
     }
+}
 
-    fn append_glyph_instances(&mut self, req: &GlyphRequest, out: &mut Vec<GpuTextInst>) {
-        if req.grapheme.is_empty() {
-            return;
+#[allow(clippy::too_many_arguments)]
+fn encode_single_atlas_blit(
+    device: &ProtocolObject<dyn MTLDevice>,
+    blit_encoder: &ProtocolObject<dyn MTLBlitCommandEncoder>,
+    old_gray: &ProtocolObject<dyn MTLTexture>,
+    old_gray_size: u32,
+    old_color: &ProtocolObject<dyn MTLTexture>,
+    old_color_size: u32,
+    gray_grew: bool,
+    color_grew: bool,
+    new_gray: Option<&PendingAtlasTexture>,
+    new_color: Option<&PendingAtlasTexture>,
+    uploads: &[AtlasUpload],
+) -> Result<(), GuiError> {
+    if gray_grew
+        && let Some((new_tex, want_gray_size, _)) = new_gray
+    {
+        let copy_dim = old_gray_size.min(*want_gray_size) as usize;
+        unsafe {
+            blit_encoder.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                old_gray,
+                0,
+                0,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+                MTLSize {
+                    width: copy_dim,
+                    height: copy_dim,
+                    depth: 1,
+                },
+                new_tex,
+                0,
+                0,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+            );
+        }
+    }
+
+    if color_grew
+        && let Some((new_tex, want_color_size, _)) = new_color
+    {
+        let copy_dim = old_color_size.min(*want_color_size) as usize;
+        unsafe {
+            blit_encoder.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                old_color,
+                0,
+                0,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+                MTLSize {
+                    width: copy_dim,
+                    height: copy_dim,
+                    depth: 1,
+                },
+                new_tex,
+                0,
+                0,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+            );
+        }
+    }
+
+    if !uploads.is_empty() {
+        let gray_target: &ProtocolObject<dyn MTLTexture> = new_gray
+            .map(|(t, _, _)| &**t)
+            .unwrap_or(old_gray);
+        let color_target: &ProtocolObject<dyn MTLTexture> = new_color
+            .map(|(t, _, _)| &**t)
+            .unwrap_or(old_color);
+
+        // Pack all dirty glyph uploads into one temporary staging buffer (aligned to 16 bytes)
+        // and GPU-blit them into the atlas textures in strict command-buffer order.
+        let mut total_bytes: usize = 0;
+        let mut offsets: Vec<usize> = Vec::with_capacity(uploads.len());
+        for u in uploads {
+            let aligned = (total_bytes + 15) & !15;
+            offsets.push(aligned);
+            total_bytes = aligned + u.bytes.len();
         }
 
-        let metrics = self.font_atlas.metrics();
-        let backing_scale = metrics.scale_factor;
-        let gscale = if req.scale.is_finite() && req.scale > 0.0 {
-            req.scale
-        } else {
-            1.0
-        };
-        let cell_x_px = req.x * backing_scale;
-        let cell_y_px = req.y * backing_scale;
-
-        match req.kind {
-            GlyphKind::ProceduralMask => {
-                let span_cells = u32::from(req.cell_span.max(1));
-                let (w_px, h_px) = if (gscale - 1.0).abs() <= 0.001 {
-                    (
-                        metrics.cell_w_px.saturating_mul(span_cells).max(1),
-                        metrics.cell_h_px.max(1),
-                    )
-                } else {
-                    (
-                        ((metrics.cell_w_px as f32) * (span_cells as f32) * gscale)
-                            .round()
-                            .max(1.0) as u32,
-                        ((metrics.cell_h_px as f32) * gscale).round().max(1.0) as u32,
-                    )
-                };
-                let Some(entry) = self
-                    .font_atlas
-                    .get_or_insert_procedural_mask(req.grapheme[0], w_px, h_px)
-                else {
-                    return;
-                };
-                if entry.is_empty() {
-                    return;
-                }
-                let gw = entry.width_px as f32;
-                let gh = entry.height_px as f32;
-                out.push(GpuTextInst {
-                    pos_px: [cell_x_px.round(), cell_y_px.round()],
-                    size_px: [gw, gh],
-                    uv_px: [entry.atlas_x as f32, entry.atlas_y as f32],
-                    uv_size_px: [gw, gh],
-                    fg_color: req.color,
-                    color_flag: 0.0,
-                    linear_flag: 0.0,
-                    _pad: [0.0, 0.0],
-                });
-            }
-            GlyphKind::Ligature => {
-                let entry_opt = self
-                    .font_atlas
-                    .get_or_insert_ligature(&req.grapheme, req.bold, req.italic);
-                // Check `fallback_per_cell` BEFORE `is_empty()` because negative sentinels have 0x0 size.
-                let Some(entry) = entry_opt.filter(|e| !e.fallback_per_cell) else {
-                    let step_x_px = (metrics.cell_w_px as f32) * gscale;
-                    for (i, &ch) in req.grapheme.iter().enumerate() {
-                        let single_x_px = cell_x_px + (i as f32) * step_x_px;
-                        self.append_text_or_symbol_instance(
-                            &[ch],
-                            [single_x_px, cell_y_px],
-                            req,
-                            TextPlacement::Text { span_cells: 1 },
-                            out,
+        if total_bytes > 0 {
+            let staging = create_shared_buffer(device, total_bytes)?;
+            let base_ptr = staging.contents().as_ptr().cast::<u8>();
+            for (u, &off) in uploads.iter().zip(offsets.iter()) {
+                if !u.bytes.is_empty() {
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            u.bytes.as_ptr(),
+                            base_ptr.add(off),
+                            u.bytes.len(),
                         );
                     }
-                    return;
+                }
+            }
+
+            for (u, &off) in uploads.iter().zip(offsets.iter()) {
+                if u.w == 0 || u.h == 0 || u.bytes.is_empty() {
+                    continue;
+                }
+                let (tex, bpp) = match u.kind {
+                    AtlasKind::Gray => (gray_target, 1usize),
+                    AtlasKind::Color => (color_target, 4usize),
                 };
-                if entry.is_empty() {
-                    return;
+                let bpr = (u.w as usize) * bpp;
+                let bpi = bpr * (u.h as usize);
+                unsafe {
+                    blit_encoder.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                        &staging,
+                        off,
+                        bpr,
+                        bpi,
+                        MTLSize {
+                            width: u.w as usize,
+                            height: u.h as usize,
+                            depth: 1,
+                        },
+                        tex,
+                        0,
+                        0,
+                        MTLOrigin {
+                            x: u.x as usize,
+                            y: u.y as usize,
+                            z: 0,
+                        },
+                    );
                 }
-                let use_linear = (gscale - 1.0).abs() > 0.001;
-                let span = f32::from(req.cell_span.max(1));
-                let gw = entry.width_px as f32;
-                let gh = entry.height_px as f32;
-                let run_w_px = (metrics.cell_w_px as f32) * span * gscale;
-                let w = gw * gscale;
-                let h = gh * gscale;
-                let half_leading =
-                    ((metrics.cell_h_px as f32) - (metrics.ascent_px + metrics.descent_px))
-                        .max(0.0)
-                        * 0.5;
-                let baseline_y = cell_y_px + (metrics.ascent_px + half_leading) * gscale;
-                let mut x = cell_x_px + ((run_w_px - w) * 0.5).round();
-                let mut y = baseline_y - (entry.bearing_y_px + gh) * gscale;
-                if !use_linear {
-                    x = x.round();
-                    y = y.round();
-                }
-                out.push(GpuTextInst {
-                    pos_px: [x, y],
-                    size_px: [w, h],
-                    uv_px: [entry.atlas_x as f32, entry.atlas_y as f32],
-                    uv_size_px: [gw, gh],
-                    fg_color: req.color,
-                    color_flag: 0.0,
-                    linear_flag: if use_linear { 1.0 } else { 0.0 },
-                    _pad: [0.0, 0.0],
-                });
-            }
-            GlyphKind::NerdSymbol => {
-                self.append_text_or_symbol_instance(
-                    &req.grapheme,
-                    [cell_x_px, cell_y_px],
-                    req,
-                    TextPlacement::NerdSymbol {
-                        constraint_cells: req.draw_constraint_cells.max(1),
-                        span_cells: req.cell_span.max(1),
-                    },
-                    out,
-                );
-            }
-            GlyphKind::Text => {
-                self.append_text_or_symbol_instance(
-                    &req.grapheme,
-                    [cell_x_px, cell_y_px],
-                    req,
-                    TextPlacement::Text {
-                        span_cells: req.cell_span.max(1),
-                    },
-                    out,
-                );
             }
         }
     }
 
-    fn append_text_or_symbol_instance(
-        &mut self,
-        grapheme: &[char],
-        pos_px: [f32; 2],
-        req: &GlyphRequest,
-        placement: TextPlacement,
-        out: &mut Vec<GpuTextInst>,
-    ) {
-        let Some(entry) = self.font_atlas.get_or_insert(grapheme, req.bold, req.italic) else {
+    Ok(())
+}
+
+fn append_glyph_instances_for_atlas(
+    atlas: &mut CoreTextFontAtlas,
+    req: &GlyphRequest,
+    out: &mut Vec<GpuTextInst>,
+) {
+    if req.grapheme.is_empty() {
+        return;
+    }
+
+    let metrics = atlas.metrics();
+    let backing_scale = metrics.scale_factor;
+    let gscale = if req.scale.is_finite() && req.scale > 0.0 {
+        req.scale
+    } else {
+        1.0
+    };
+    let cell_x_px = req.x * backing_scale;
+    let cell_y_px = req.y * backing_scale;
+
+    match req.kind {
+        GlyphKind::ProceduralMask => {
+            let span_cells = u32::from(req.cell_span.max(1));
+            let (w_px, h_px) = if (gscale - 1.0).abs() <= 0.001 {
+                (
+                    metrics.cell_w_px.saturating_mul(span_cells).max(1),
+                    metrics.cell_h_px.max(1),
+                )
+            } else {
+                (
+                    ((metrics.cell_w_px as f32) * (span_cells as f32) * gscale)
+                        .round()
+                        .max(1.0) as u32,
+                    ((metrics.cell_h_px as f32) * gscale).round().max(1.0) as u32,
+                )
+            };
+            let Some(entry) = atlas.get_or_insert_procedural_mask(req.grapheme[0], w_px, h_px)
+            else {
+                return;
+            };
+            if entry.is_empty() {
+                return;
+            }
+            let gw = entry.width_px as f32;
+            let gh = entry.height_px as f32;
+            out.push(GpuTextInst {
+                pos_px: [cell_x_px.round(), cell_y_px.round()],
+                size_px: [gw, gh],
+                uv_px: [entry.atlas_x as f32, entry.atlas_y as f32],
+                uv_size_px: [gw, gh],
+                fg_color: req.color,
+                color_flag: 0.0,
+                linear_flag: 0.0,
+                _pad: [0.0, 0.0],
+            });
+        }
+        GlyphKind::Ligature => {
+            let entry_opt = atlas.get_or_insert_ligature(&req.grapheme, req.bold, req.italic);
+            // Check `fallback_per_cell` BEFORE `is_empty()` because negative sentinels have 0x0 size.
+            let Some(entry) = entry_opt.filter(|e| !e.fallback_per_cell) else {
+                let step_x_px = (metrics.cell_w_px as f32) * gscale;
+                for (i, &ch) in req.grapheme.iter().enumerate() {
+                    let single_x_px = cell_x_px + (i as f32) * step_x_px;
+                    append_text_or_symbol_instance_for_atlas(
+                        atlas,
+                        &[ch],
+                        [single_x_px, cell_y_px],
+                        req,
+                        TextPlacement::Text { span_cells: 1 },
+                        out,
+                    );
+                }
+                return;
+            };
+            if entry.is_empty() {
+                return;
+            }
+            let use_linear = (gscale - 1.0).abs() > 0.001;
+            let span = f32::from(req.cell_span.max(1));
+            let gw = entry.width_px as f32;
+            let gh = entry.height_px as f32;
+            let run_w_px = (metrics.cell_w_px as f32) * span * gscale;
+            let w = gw * gscale;
+            let h = gh * gscale;
+            let half_leading =
+                ((metrics.cell_h_px as f32) - (metrics.ascent_px + metrics.descent_px))
+                    .max(0.0)
+                    * 0.5;
+            let baseline_y = cell_y_px + (metrics.ascent_px + half_leading) * gscale;
+            let mut x = cell_x_px + ((run_w_px - w) * 0.5).round();
+            let mut y = baseline_y - (entry.bearing_y_px + gh) * gscale;
+            if !use_linear {
+                x = x.round();
+                y = y.round();
+            }
+            out.push(GpuTextInst {
+                pos_px: [x, y],
+                size_px: [w, h],
+                uv_px: [entry.atlas_x as f32, entry.atlas_y as f32],
+                uv_size_px: [gw, gh],
+                fg_color: req.color,
+                color_flag: 0.0,
+                linear_flag: if use_linear { 1.0 } else { 0.0 },
+                _pad: [0.0, 0.0],
+            });
+        }
+        GlyphKind::NerdSymbol => {
+            append_text_or_symbol_instance_for_atlas(
+                atlas,
+                &req.grapheme,
+                [cell_x_px, cell_y_px],
+                req,
+                TextPlacement::NerdSymbol {
+                    constraint_cells: req.draw_constraint_cells.max(1),
+                    span_cells: req.cell_span.max(1),
+                },
+                out,
+            );
+        }
+        GlyphKind::Text => {
+            append_text_or_symbol_instance_for_atlas(
+                atlas,
+                &req.grapheme,
+                [cell_x_px, cell_y_px],
+                req,
+                TextPlacement::Text {
+                    span_cells: req.cell_span.max(1),
+                },
+                out,
+            );
+        }
+    }
+}
+
+fn append_text_or_symbol_instance_for_atlas(
+    atlas: &mut CoreTextFontAtlas,
+    grapheme: &[char],
+    pos_px: [f32; 2],
+    req: &GlyphRequest,
+    placement: TextPlacement,
+    out: &mut Vec<GpuTextInst>,
+) {
+    let metrics = atlas.metrics();
+    let backing_scale = metrics.scale_factor;
+
+    // Height-targeted chrome glyph (e.g. far-right full-height workspace banner):
+    // rasterize directly at target physical height for crisp 1:1 native pixels.
+    if let Some(th_pt) = req.target_height_pt
+        && th_pt.is_finite()
+        && th_pt > 0.0
+        && matches!(placement, TextPlacement::Text { .. })
+    {
+        let target_height_px = (th_pt * backing_scale).round().max(1.0) as u32;
+        let Some(entry) =
+            atlas.get_or_insert_at_height(grapheme, req.bold, req.italic, target_height_px)
+        else {
             return;
         };
         if entry.is_empty() {
             return;
         }
-
-        let metrics = self.font_atlas.metrics();
-        let gscale = if req.scale.is_finite() && req.scale > 0.0 {
-            req.scale
-        } else {
-            1.0
-        };
-        let mut use_linear = (gscale - 1.0).abs() > 0.001;
         let [cell_x_px, cell_y_px] = pos_px;
         let gw = entry.width_px as f32;
         let gh = entry.height_px as f32;
+        let target_h = target_height_px as f32;
 
-        let (draw_x, draw_y, draw_w, draw_h) = match (placement, entry.is_color) {
-            (TextPlacement::Text { span_cells }, true) => {
-                // Color emoji: aspect-fit cleanly within the cell span box and center.
-                let max_w =
-                    (metrics.cell_w_px as f32 * f32::from(span_cells.max(1)) * gscale).max(1.0);
-                let max_h = (metrics.cell_h_px as f32 * gscale).max(1.0);
-                let fit = (max_w / gw).min(max_h / gh).min(gscale);
-                if (fit - 1.0).abs() > 0.001 {
-                    use_linear = true;
-                }
-                let w = gw * fit;
-                let h = gh * fit;
-                let x = cell_x_px + (max_w - w) * 0.5;
-                let y = cell_y_px + (max_h - h) * 0.5;
-                (x, y, w, h)
-            }
-            (
-                TextPlacement::NerdSymbol {
-                    constraint_cells,
-                    span_cells,
-                },
-                is_color,
-            ) => {
-                let fit_cells = if is_color {
-                    constraint_cells.max(span_cells.max(1))
-                } else {
-                    constraint_cells.max(1)
-                };
-                let max_w = (metrics.cell_w_px as f32 * f32::from(fit_cells) * gscale).max(1.0);
-                let max_h = (metrics.cell_h_px as f32 * gscale).max(1.0);
-                let fit = (max_w / gw).min(max_h / gh).min(gscale);
-                if (fit - 1.0).abs() > 0.001 {
-                    use_linear = true;
-                }
-                let w = gw * fit;
-                let h = gh * fit;
-                let mut x = cell_x_px + (max_w - w) * 0.5;
-                let mut y = cell_y_px + (max_h - h) * 0.5;
-                if !is_color && !use_linear {
-                    x = x.round();
-                    y = y.round();
-                }
-                (x, y, w, h)
-            }
-            (TextPlacement::Text { .. }, false) => {
-                let half_leading =
-                    ((metrics.cell_h_px as f32) - (metrics.ascent_px + metrics.descent_px))
-                        .max(0.0)
-                        * 0.5;
-                let baseline_y = cell_y_px + (metrics.ascent_px + half_leading) * gscale;
-                let mut x = cell_x_px + entry.bearing_x_px * gscale;
-                let mut y = baseline_y - (entry.bearing_y_px + gh) * gscale;
-                let w = gw * gscale;
-                let h = gh * gscale;
-                if !use_linear {
-                    // >= 80x25 1:1 pixel-aligned snapping for razor-sharp text.
-                    x = x.round();
-                    y = y.round();
-                }
-                (x, y, w, h)
-            }
+        let (draw_x, draw_y, draw_w, draw_h, use_linear) = if entry.is_color {
+            let max_h = target_h.max(1.0);
+            let max_w = target_h.max(1.0);
+            let fit = (max_w / gw).min(max_h / gh).min(1.0);
+            let w = gw * fit;
+            let h = gh * fit;
+            let x = cell_x_px + (max_w - w) * 0.5;
+            let y = cell_y_px + (max_h - h) * 0.5;
+            (x, y, w, h, (fit - 1.0).abs() > 0.001)
+        } else {
+            let half_leading = (target_h - (entry.ascent_px + entry.descent_px)).max(0.0) * 0.5;
+            let baseline_y = cell_y_px + entry.ascent_px + half_leading;
+            let x = (cell_x_px + entry.bearing_x_px).round();
+            let y = (baseline_y - (entry.bearing_y_px + gh)).round();
+            (x, y, gw, gh, false)
         };
 
         out.push(GpuTextInst {
@@ -1539,6 +1771,130 @@ impl MetalRenderer {
             linear_flag: if use_linear { 1.0 } else { 0.0 },
             _pad: [0.0, 0.0],
         });
+        return;
+    }
+
+    let Some(entry) = atlas.get_or_insert(grapheme, req.bold, req.italic) else {
+        return;
+    };
+    if entry.is_empty() {
+        return;
+    }
+
+    let gscale = if req.scale.is_finite() && req.scale > 0.0 {
+        req.scale
+    } else {
+        1.0
+    };
+    let mut use_linear = (gscale - 1.0).abs() > 0.001;
+    let [cell_x_px, cell_y_px] = pos_px;
+    let gw = entry.width_px as f32;
+    let gh = entry.height_px as f32;
+
+    let (draw_x, draw_y, draw_w, draw_h) = match (placement, entry.is_color) {
+        (TextPlacement::Text { span_cells }, true) => {
+            // Color emoji: aspect-fit cleanly within the cell span box and center.
+            let max_w =
+                (metrics.cell_w_px as f32 * f32::from(span_cells.max(1)) * gscale).max(1.0);
+            let max_h = (metrics.cell_h_px as f32 * gscale).max(1.0);
+            let fit = (max_w / gw).min(max_h / gh).min(gscale);
+            if (fit - 1.0).abs() > 0.001 {
+                use_linear = true;
+            }
+            let w = gw * fit;
+            let h = gh * fit;
+            let x = cell_x_px + (max_w - w) * 0.5;
+            let y = cell_y_px + (max_h - h) * 0.5;
+            (x, y, w, h)
+        }
+        (
+            TextPlacement::NerdSymbol {
+                constraint_cells,
+                span_cells,
+            },
+            is_color,
+        ) => {
+            let fit_cells = if is_color {
+                constraint_cells.max(span_cells.max(1))
+            } else {
+                constraint_cells.max(1)
+            };
+            let max_w = (metrics.cell_w_px as f32 * f32::from(fit_cells) * gscale).max(1.0);
+            let max_h = (metrics.cell_h_px as f32 * gscale).max(1.0);
+            let fit = (max_w / gw).min(max_h / gh).min(gscale);
+            if (fit - 1.0).abs() > 0.001 {
+                use_linear = true;
+            }
+            let w = gw * fit;
+            let h = gh * fit;
+            let mut x = cell_x_px + (max_w - w) * 0.5;
+            let mut y = cell_y_px + (max_h - h) * 0.5;
+            if !is_color && !use_linear {
+                x = x.round();
+                y = y.round();
+            }
+            (x, y, w, h)
+        }
+        (TextPlacement::Text { .. }, false) => {
+            let half_leading =
+                ((metrics.cell_h_px as f32) - (metrics.ascent_px + metrics.descent_px))
+                    .max(0.0)
+                    * 0.5;
+            let baseline_y = cell_y_px + (metrics.ascent_px + half_leading) * gscale;
+            let mut x = cell_x_px + entry.bearing_x_px * gscale;
+            let mut y = baseline_y - (entry.bearing_y_px + gh) * gscale;
+            let w = gw * gscale;
+            let h = gh * gscale;
+            if !use_linear {
+                // >= 80x25 1:1 pixel-aligned snapping for razor-sharp text.
+                x = x.round();
+                y = y.round();
+            }
+            (x, y, w, h)
+        }
+    };
+
+    out.push(GpuTextInst {
+        pos_px: [draw_x, draw_y],
+        size_px: [draw_w, draw_h],
+        uv_px: [entry.atlas_x as f32, entry.atlas_y as f32],
+        uv_size_px: [gw, gh],
+        fg_color: req.color,
+        color_flag: if entry.is_color { 1.0 } else { 0.0 },
+        linear_flag: if use_linear { 1.0 } else { 0.0 },
+        _pad: [0.0, 0.0],
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_text_batch(
+    encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    text_pipeline: &ProtocolObject<dyn MTLRenderPipelineState>,
+    text_buffer: &ProtocolObject<dyn MTLBuffer>,
+    uniforms: &FrameUniforms,
+    gray_tex: &ProtocolObject<dyn MTLTexture>,
+    color_tex: &ProtocolObject<dyn MTLTexture>,
+    start: usize,
+    count: usize,
+) {
+    if count == 0 {
+        return;
+    }
+    let offset = start * std::mem::size_of::<GpuTextInst>();
+    let uniforms_ptr = NonNull::from(uniforms).cast::<c_void>();
+    let uniforms_len = std::mem::size_of::<FrameUniforms>();
+    encoder.setRenderPipelineState(text_pipeline);
+    unsafe {
+        encoder.setVertexBuffer_offset_atIndex(Some(text_buffer), offset, 0);
+        encoder.setVertexBytes_length_atIndex(uniforms_ptr, uniforms_len, 1);
+        encoder.setFragmentTexture_atIndex(Some(gray_tex), 0);
+        encoder.setFragmentTexture_atIndex(Some(color_tex), 1);
+        encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+            MTLPrimitiveType::TriangleStrip,
+            0,
+            4,
+            count,
+        );
     }
 }
 

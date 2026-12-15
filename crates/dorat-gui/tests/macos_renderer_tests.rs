@@ -16,7 +16,8 @@ use dorat_core::icons::{UiIconId, status_icon_frame_index, workspace_icon_index}
 use dorat_core::theme::{derive_chrome_palette, resolve_theme_spec};
 use dorat_core::workspace::{TabAgentStatus, TabExitState, TabMeta, Workspace};
 use dorat_gui::macos::font::{
-    AtlasKind, CoreTextFontAtlas, INITIAL_ATLAS_SIZE, enumerate_monospace_fonts,
+    AtlasKind, CoreTextFontAtlas, INITIAL_ATLAS_SIZE, enumerate_all_fonts,
+    enumerate_monospace_fonts,
 };
 use dorat_gui::macos::metal::{MAX_SURFACE_SLOTS, MetalRenderer};
 use dorat_gui::macos::window::{
@@ -635,6 +636,8 @@ fn test_metal_overlay_layer_scissor_clipping_and_zero_area_skip() {
                         scale: 1.0,
                         kind: GlyphKind::Text,
                         draw_constraint_cells: 1,
+                        use_ui_font: false,
+                        target_height_pt: None,
                     },
                     GlyphRequest {
                         x: 150.0,
@@ -647,6 +650,8 @@ fn test_metal_overlay_layer_scissor_clipping_and_zero_area_skip() {
                         scale: 1.0,
                         kind: GlyphKind::Text,
                         draw_constraint_cells: 1,
+                        use_ui_font: false,
+                        target_height_pt: None,
                     },
                 ],
                 icons: Vec::new(),
@@ -1219,6 +1224,8 @@ fn test_macos_jetbrains_mono_ligature_positive_and_negative_cache() {
                 scale: 1.0,
                 kind: GlyphKind::Ligature,
                 draw_constraint_cells: 2,
+                use_ui_font: false,
+                target_height_pt: None,
             },
             GlyphRequest {
                 x: 10.0,
@@ -1231,6 +1238,8 @@ fn test_macos_jetbrains_mono_ligature_positive_and_negative_cache() {
                 scale: 1.0,
                 kind: GlyphKind::Ligature,
                 draw_constraint_cells: 2,
+                use_ui_font: false,
+                target_height_pt: None,
             },
         ],
         overlay_quads: Vec::new(),
@@ -1479,6 +1488,7 @@ fn test_macos_bg_quads_and_powerline_seamless_offscreen() {
         SceneRenderOpts {
             backing_scale: scale,
             minimum_contrast: 1.0,
+            ..SceneRenderOpts::default()
         },
     );
     assert!(
@@ -1566,5 +1576,328 @@ fn test_macos_bg_quads_and_powerline_seamless_offscreen() {
     assert!(
         rgb_close(corner_px, bg_rgb, 2),
         "expected U+E0B0 top-right corner outside wedge to stay terminal bg {bg_rgb:?}, got {corner_px:?}"
+    );
+}
+
+/// Verifies `enumerate_all_fonts()` enumerates all non-hidden macOS system fonts (including
+/// proportional UI fonts alongside monospace families), strictly sorted and deduplicated.
+#[test]
+fn test_coretext_enumerate_all_fonts() {
+    let all_fonts = enumerate_all_fonts();
+    let mono_fonts = enumerate_monospace_fonts();
+    assert!(!all_fonts.is_empty(), "enumerate_all_fonts must not be empty");
+    assert!(
+        all_fonts.iter().any(|f| f == "Menlo"),
+        "enumerate_all_fonts must include Menlo (got {all_fonts:?})"
+    );
+    assert!(
+        all_fonts.len() >= mono_fonts.len(),
+        "enumerate_all_fonts ({}) must be at least as large as enumerate_monospace_fonts ({})",
+        all_fonts.len(),
+        mono_fonts.len()
+    );
+    assert!(
+        all_fonts
+            .iter()
+            .all(|f| !f.trim().is_empty() && !f.starts_with('.')),
+        "enumerate_all_fonts must exclude empty and hidden '.'-prefixed fonts"
+    );
+    assert!(
+        all_fonts.windows(2).all(|w| w[0] < w[1]),
+        "enumerate_all_fonts must be strictly sorted and deduplicated"
+    );
+}
+
+/// Verifies `CoreTextFontAtlas::get_or_insert_at_height` scales glyphs using the base font's
+/// `(ascent_px + descent_px)` ratio, caches by target height, and records exact height-specific
+/// ascent/descent metrics for clipping-free baseline alignment.
+#[test]
+fn test_coretext_height_targeted_glyph_cache() {
+    let mut atlas = CoreTextFontAtlas::new("JetBrains Mono Regular", 13.0, 2.0)
+        .expect("CoreTextFontAtlas::new should succeed");
+    let normal_a = atlas
+        .get_or_insert(&['A'], false, false)
+        .expect("normal 'A' entry");
+    assert!(!normal_a.is_empty());
+
+    let tall_a = atlas
+        .get_or_insert_at_height(&['A'], false, false, 68)
+        .expect("height-targeted 'A' entry");
+    assert!(!tall_a.is_empty());
+    assert!(
+        tall_a.height_px > normal_a.height_px,
+        "68px tall 'A' ({}) must exceed normal 13pt 'A' ({})",
+        tall_a.height_px,
+        normal_a.height_px
+    );
+    assert!(
+        tall_a.ascent_px > normal_a.ascent_px && tall_a.advance_px > normal_a.advance_px,
+        "height-targeted entry must report scaled ascent_px and advance_px: {tall_a:?} vs {normal_a:?}"
+    );
+
+    let uploads_before = atlas.pending_uploads().len();
+    let cached_a = atlas
+        .get_or_insert_at_height(&['A'], false, false, 68)
+        .expect("cached height-targeted 'A'");
+    assert_eq!(cached_a, tall_a);
+    assert_eq!(
+        atlas.pending_uploads().len(),
+        uploads_before,
+        "repeat get_or_insert_at_height lookup must hit cache with zero extra uploads"
+    );
+
+    let tall_g = atlas
+        .get_or_insert_at_height(&['g'], false, false, 68)
+        .expect("height-targeted descender 'g'");
+    assert!(!tall_g.is_empty());
+    let line_h = tall_g.ascent_px + tall_g.descent_px;
+    assert!(
+        (line_h - 68.0).abs() <= 8.0,
+        "scaled ascent+descent ({line_h}) must track target_height_px=68 closely"
+    );
+}
+
+/// Verifies `MetalRenderer::new_with_ui_font` + `rebuild_ui_font` at `32.0pt` renders mixed
+/// `!use_ui_font` + `use_ui_font` + `target_height_pt: Some(36.0)` workspace banner +
+/// Sprite Font `U+EE00..=U+EE0B` / `U+2800..=U+28FF` cleanly offscreen with zero panics or
+/// zero-sized drops.
+#[test]
+fn test_macos_dual_font_atlas_mixed_ui_banner_and_sprite_font_offscreen() {
+    let scale = 2.0_f32;
+    let mut renderer = MetalRenderer::new_with_ui_font(
+        "JetBrains Mono Regular",
+        13.0,
+        "Helvetica Neue",
+        13.0,
+        scale,
+    )
+    .expect("MetalRenderer::new_with_ui_font should succeed headless");
+
+    renderer
+        .rebuild_ui_font("Helvetica Neue", 32.0, scale)
+        .expect("rebuild_ui_font at 32.0pt should succeed");
+    let term_m = renderer.font_metrics();
+    let ui_m = renderer.ui_font_metrics();
+    assert!(
+        (ui_m.font_size_pt - 32.0).abs() < 0.01,
+        "UI atlas font_size_pt should be 32.0, got {}",
+        ui_m.font_size_pt
+    );
+    assert!(
+        ui_m.cell_h_pt() > term_m.cell_h_pt(),
+        "32pt UI font cell_h ({}) must exceed 13pt terminal cell_h ({})",
+        ui_m.cell_h_pt(),
+        term_m.cell_h_pt()
+    );
+
+    // Confirm every Sprite Font glyph in U+EE00..=U+EE0B and U+2800..=U+28FF packs cleanly
+    // with exact terminal cell dimensions and zero dropped entries.
+    for cp in (0xEE00u32..=0xEE0B).chain(0x2800u32..=0x28FF) {
+        let ch = char::from_u32(cp).expect("valid scalar");
+        let entry = renderer
+            .font_atlas_mut()
+            .get_or_insert_procedural_mask(ch, term_m.cell_w_px, term_m.cell_h_px)
+            .unwrap_or_else(|| panic!("Sprite Font U+{cp:04X} must pack into terminal gray atlas"));
+        assert!(
+            entry.is_mask
+                && !entry.is_empty()
+                && entry.width_px == term_m.cell_w_px
+                && entry.height_px == term_m.cell_h_px,
+            "Sprite Font U+{cp:04X} produced unexpected atlas entry: {entry:?}"
+        );
+    }
+
+    let mut term_glyphs: Vec<GlyphRequest> = Vec::new();
+    let cw_pt = term_m.cell_w_pt();
+    let sprite_samples: [char; 15] = [
+        '\u{EE00}', '\u{EE01}', '\u{EE02}', '\u{EE03}', '\u{EE04}', '\u{EE05}', '\u{EE06}',
+        '\u{EE07}', '\u{EE08}', '\u{EE09}', '\u{EE0A}', '\u{EE0B}', '\u{2800}', '\u{2801}',
+        '\u{28FF}',
+    ];
+    for (idx, ch) in sprite_samples.into_iter().enumerate() {
+        term_glyphs.push(GlyphRequest {
+            x: 10.0 + (idx as f32) * cw_pt,
+            y: 20.0,
+            grapheme: smallvec![ch],
+            cell_span: 1,
+            color: [0.3, 0.8, 1.0, 1.0],
+            bold: false,
+            italic: false,
+            scale: 1.0,
+            kind: GlyphKind::ProceduralMask,
+            draw_constraint_cells: 1,
+            use_ui_font: false,
+            target_height_pt: None,
+        });
+    }
+
+    let overlay_glyphs = vec![
+        // Simulated terminal IME preedit (`!use_ui_font`) mixed into `overlay_glyphs`.
+        GlyphRequest::text(
+            10.0,
+            80.0,
+            smallvec!['A'],
+            1,
+            [1.0, 1.0, 1.0, 1.0],
+            false,
+            false,
+            1.0,
+        ),
+        // Regular 32pt UI chrome glyph (`use_ui_font = true`).
+        GlyphRequest::ui_text(
+            100.0,
+            80.0,
+            smallvec!['M'],
+            1,
+            [0.2, 0.9, 1.0, 1.0],
+            true,
+            false,
+            1.0,
+            None,
+        ),
+        // Full-height workspace banner glyphs (`use_ui_font = true`, `target_height_pt = Some(36.0)`).
+        GlyphRequest::ui_text(
+            260.0,
+            80.0,
+            smallvec!['W'],
+            1,
+            [1.0, 0.9, 0.2, 1.0],
+            false,
+            false,
+            1.0,
+            Some(36.0),
+        ),
+        GlyphRequest::ui_text(
+            295.0,
+            80.0,
+            smallvec!['g'],
+            1,
+            [1.0, 0.9, 0.2, 1.0],
+            false,
+            false,
+            1.0,
+            Some(36.0),
+        ),
+    ];
+
+    let overlay_layers = vec![OverlayLayer {
+        clip_rect: Some(RectF::new(10.0, 160.0, 400.0, 120.0)),
+        quads: Vec::new(),
+        glyphs: vec![
+            // Simulated Terminal FontBrowser preview (`!use_ui_font`).
+            GlyphRequest::text(
+                20.0,
+                175.0,
+                smallvec!['T'],
+                1,
+                [0.2, 1.0, 0.3, 1.0],
+                false,
+                false,
+                1.0,
+            ),
+            // Modal UI label (`use_ui_font = true`).
+            GlyphRequest::ui_text(
+                160.0,
+                175.0,
+                smallvec!['U'],
+                1,
+                [1.0, 0.3, 0.9, 1.0],
+                false,
+                false,
+                1.0,
+                None,
+            ),
+        ],
+        icons: Vec::new(),
+    }];
+
+    let win_w = 500.0_f32;
+    let win_h = 300.0_f32;
+    let chrome = ChromeLayout::compute(
+        PlatformChrome::MacOs,
+        win_w,
+        win_h,
+        &ChromeViewState::default(),
+    );
+    let scene = SceneFrame {
+        win_w,
+        win_h,
+        clear_color: [0.0, 0.0, 0.0, 1.0],
+        bg_quads: Vec::new(),
+        glyphs: term_glyphs,
+        overlay_quads: Vec::new(),
+        overlay_glyphs,
+        overlay_icons: Vec::new(),
+        overlay_layers,
+        ime_cursor_rect: None,
+        terminal_viewport_transform: ViewportTransform::unscaled(
+            80,
+            25,
+            term_m.cell_w_pt(),
+            term_m.cell_h_pt(),
+        ),
+        terminal_snapped_grid: SnappedGrid::default(),
+        chrome,
+    };
+
+    let frame = renderer
+        .render_offscreen(&scene)
+        .expect("offscreen dual-atlas render should succeed")
+        .expect("IOSurface slot should be available");
+    assert!(
+        frame.wait_completed(Duration::from_secs(5)),
+        "GPU completion semaphore must signal for dual-atlas render"
+    );
+    assert!(
+        !renderer.take_gpu_error_repaint(),
+        "Metal command buffer must complete cleanly for dual-atlas render"
+    );
+    assert!(
+        renderer.font_atlas().pending_uploads().is_empty()
+            && renderer.ui_font_atlas().pending_uploads().is_empty(),
+        "both terminal and UI pending atlas uploads must drain after commit"
+    );
+
+    let (w_px, h_px, bpr, pixels) = frame
+        .read_pixels_bgra()
+        .expect("IOSurface readback should succeed");
+    assert_eq!((w_px, h_px), (1000, 600));
+
+    let count_lit = |x0: u32, y0: u32, x1: u32, y1: u32| -> usize {
+        let mut n = 0usize;
+        for y in y0..y1.min(h_px) {
+            for x in x0..x1.min(w_px) {
+                let p = pixel_bgra(&pixels, bpr, x, y);
+                if p[0] > 20 || p[1] > 20 || p[2] > 20 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+
+    assert!(
+        count_lit(20, 36, 320, 90) > 40,
+        "Sprite Font U+EE00..=U+EE0B and Braille U+2801/U+28FF must render non-zero pixels"
+    );
+    assert!(
+        count_lit(10, 150, 70, 220) > 10,
+        "mixed overlay_glyphs terminal glyph (!use_ui_font) must render"
+    );
+    assert!(
+        count_lit(190, 150, 310, 260) > 40,
+        "mixed overlay_glyphs 32pt UI glyph (use_ui_font=true) must render"
+    );
+    assert!(
+        count_lit(510, 155, 720, 240) > 80,
+        "full-height workspace banner (target_height_pt=Some(36.0)) must render crisp pixels"
+    );
+    assert!(
+        count_lit(30, 340, 100, 420) > 10,
+        "scissored OverlayLayer terminal preview glyph (!use_ui_font) must render"
+    );
+    assert!(
+        count_lit(310, 340, 440, 470) > 40,
+        "scissored OverlayLayer 32pt UI glyph (use_ui_font=true) must render"
     );
 }

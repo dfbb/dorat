@@ -76,6 +76,12 @@ pub struct AtlasEntry {
     pub bearing_y_px: f32,
     /// Typographic advance in physical pixels.
     pub advance_px: f32,
+    /// Font ascent in physical pixels at this glyph's rasterized point size.
+    /// Equals `metrics.ascent_px` for normal glyphs and the scaled font's exact ascent for
+    /// height-targeted glyphs (`get_or_insert_at_height`).
+    pub ascent_px: f32,
+    /// Font descent in physical pixels at this glyph's rasterized point size.
+    pub descent_px: f32,
     pub is_color: bool,
     pub is_mask: bool,
     pub fallback_per_cell: bool,
@@ -116,6 +122,8 @@ struct GlyphKey {
     bold: bool,
     italic: bool,
     ligature: bool,
+    /// `0` for normal cell-size glyphs; `target_height_px.max(1)` for height-targeted glyphs.
+    height_px: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -393,6 +401,7 @@ impl CoreTextFontAtlas {
             bold,
             italic,
             ligature: false,
+            height_px: 0,
         };
         if let Some(&entry) = self.cache.get(&key) {
             return Some(entry);
@@ -408,6 +417,8 @@ impl CoreTextFontAtlas {
                 bearing_x_px: raster.bearing_x_px,
                 bearing_y_px: raster.bearing_y_px,
                 advance_px: raster.advance_px,
+                ascent_px: self.metrics.ascent_px,
+                descent_px: self.metrics.descent_px,
                 is_color: raster.is_color,
                 is_mask: false,
                 fallback_per_cell: false,
@@ -440,6 +451,123 @@ impl CoreTextFontAtlas {
             bearing_x_px: raster.bearing_x_px,
             bearing_y_px: raster.bearing_y_px,
             advance_px: raster.advance_px,
+            ascent_px: self.metrics.ascent_px,
+            descent_px: self.metrics.descent_px,
+            is_color: raster.is_color,
+            is_mask: false,
+            fallback_per_cell: false,
+        };
+        self.cache.insert(key, entry);
+        Some(entry)
+    }
+
+    /// Looks up or rasterizes and packs `grapheme` at an explicit physical pixel line height
+    /// `target_height_px` (used for full-height chrome banners such as the far-right workspace
+    /// title). Computes the effective em size from the base font's actual `(ascent_px + descent_px)`
+    /// ratio so the rasterized vector glyph fills `target_height_px` crisply with exact baseline
+    /// metrics (`ascent_px`, `descent_px`, `advance_px`) and zero top/bottom clipping.
+    pub fn get_or_insert_at_height(
+        &mut self,
+        grapheme: &[char],
+        bold: bool,
+        italic: bool,
+        target_height_px: u32,
+    ) -> Option<AtlasEntry> {
+        if grapheme.is_empty() {
+            return None;
+        }
+        let target_height_px = target_height_px.max(1);
+        let key = GlyphKey {
+            grapheme: SmallVec::from_slice(grapheme),
+            bold,
+            italic,
+            ligature: false,
+            height_px: target_height_px,
+        };
+        if let Some(&entry) = self.cache.get(&key) {
+            return Some(entry);
+        }
+
+        let base_line_px = (self.metrics.ascent_px + self.metrics.descent_px).max(1.0);
+        let effective_pt = (self.metrics.font_size_pt * (target_height_px as f32 / base_line_px))
+            .clamp(4.0, 128.0);
+        let scale_factor = self.metrics.scale_factor;
+
+        let face = self.face_for(bold, italic);
+        let (scaled_font, synth_bold, allow_fallback): (CFRetained<CTFont>, bool, bool) =
+            if grapheme.len() == 1
+                && is_nerd_font_symbol(grapheme[0])
+                && !font_has_char(&face.font, grapheme[0])
+                && let Some(sym) = self.symbols_font.as_deref()
+                && font_has_char(sym, grapheme[0])
+            {
+                let scaled =
+                    unsafe { sym.copy_with_attributes(f64::from(effective_pt), ptr::null(), None) };
+                (scaled, false, false)
+            } else {
+                let scaled = unsafe {
+                    face.font
+                        .copy_with_attributes(f64::from(effective_pt), ptr::null(), None)
+                };
+                (scaled, face.synthetic_bold, true)
+            };
+
+        let scaled_ascent_px = (unsafe { scaled_font.ascent() } as f32).max(1.0) * scale_factor;
+        let scaled_descent_px = (unsafe { scaled_font.descent() } as f32).max(0.0) * scale_factor;
+
+        let raster = rasterize_grapheme_with_face(
+            &scaled_font,
+            synth_bold,
+            grapheme,
+            effective_pt,
+            scale_factor,
+            allow_fallback,
+        )?;
+        if raster.width_px == 0 || raster.height_px == 0 {
+            let empty = AtlasEntry {
+                atlas_x: 0,
+                atlas_y: 0,
+                width_px: 0,
+                height_px: 0,
+                bearing_x_px: raster.bearing_x_px,
+                bearing_y_px: raster.bearing_y_px,
+                advance_px: raster.advance_px,
+                ascent_px: scaled_ascent_px,
+                descent_px: scaled_descent_px,
+                is_color: raster.is_color,
+                is_mask: false,
+                fallback_per_cell: false,
+            };
+            self.cache.insert(key, empty);
+            return Some(empty);
+        }
+
+        let kind = if raster.is_color {
+            AtlasKind::Color
+        } else {
+            AtlasKind::Gray
+        };
+
+        let (atlas_x, atlas_y) = self.pack_with_grow(kind, raster.width_px, raster.height_px)?;
+        self.pending_uploads.push(AtlasUpload {
+            kind,
+            x: atlas_x,
+            y: atlas_y,
+            w: raster.width_px,
+            h: raster.height_px,
+            bytes: raster.pixels,
+        });
+
+        let entry = AtlasEntry {
+            atlas_x,
+            atlas_y,
+            width_px: raster.width_px,
+            height_px: raster.height_px,
+            bearing_x_px: raster.bearing_x_px,
+            bearing_y_px: raster.bearing_y_px,
+            advance_px: raster.advance_px,
+            ascent_px: scaled_ascent_px,
+            descent_px: scaled_descent_px,
             is_color: raster.is_color,
             is_mask: false,
             fallback_per_cell: false,
@@ -488,6 +616,8 @@ impl CoreTextFontAtlas {
             bearing_x_px: 0.0,
             bearing_y_px: 0.0,
             advance_px: w_px as f32,
+            ascent_px: 0.0,
+            descent_px: 0.0,
             is_color: false,
             is_mask: true,
             fallback_per_cell: false,
@@ -514,6 +644,7 @@ impl CoreTextFontAtlas {
             bold,
             italic,
             ligature: true,
+            height_px: 0,
         };
         if let Some(&entry) = self.cache.get(&key) {
             return Some(entry);
@@ -527,6 +658,8 @@ impl CoreTextFontAtlas {
             bearing_x_px: 0.0,
             bearing_y_px: 0.0,
             advance_px: 0.0,
+            ascent_px: 0.0,
+            descent_px: 0.0,
             is_color: false,
             is_mask: false,
             fallback_per_cell: true,
@@ -573,6 +706,8 @@ impl CoreTextFontAtlas {
             bearing_x_px: raster.bearing_x_px,
             bearing_y_px: raster.bearing_y_px,
             advance_px: raster.advance_px,
+            ascent_px: self.metrics.ascent_px,
+            descent_px: self.metrics.descent_px,
             is_color: false,
             is_mask: false,
             fallback_per_cell: false,
@@ -698,6 +833,86 @@ pub fn enumerate_monospace_fonts() -> Vec<String> {
     }
 
     families.into_iter().collect()
+}
+
+/// Enumerates ALL installed non-hidden font family names on macOS using CoreText
+/// (`CTFontCollectionCreateFromAvailableFonts` + `kCTFontFamilyNameAttribute`) without the
+/// `TraitMonoSpace` filter, deduplicated and sorted alphabetically.
+///
+/// Includes proportional UI and CJK families (e.g. `"SF Pro"`, `"Helvetica Neue"`,
+/// `"PingFang SC"`) alongside monospace families (`"Menlo"`, `"SF Mono"`, etc.), while
+/// excluding internal `.`-prefixed system families.
+pub fn enumerate_all_fonts() -> Vec<String> {
+    let mut families: BTreeSet<String> = BTreeSet::new();
+
+    let collection = unsafe { CTFontCollection::from_available_fonts(None) };
+    if let Some(descriptors) = unsafe { collection.matching_font_descriptors() } {
+        let family_key: &CFString = unsafe { kCTFontFamilyNameAttribute };
+
+        let count = descriptors.count();
+        for i in 0..count {
+            let raw_ptr = unsafe { descriptors.value_at_index(i) };
+            if raw_ptr.is_null() {
+                continue;
+            }
+            let cf_ty: &CFType = unsafe { &*(raw_ptr.cast::<CFType>()) };
+            let Some(desc) = cf_ty.downcast_ref::<CTFontDescriptor>() else {
+                continue;
+            };
+            let Some(family_val) = (unsafe { desc.attribute(family_key) }) else {
+                continue;
+            };
+            if let Some(cf_family) = family_val.downcast_ref::<CFString>() {
+                let name = cf_family.to_string();
+                let trimmed = name.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with('.') {
+                    families.insert(trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    // Ensure standard macOS system UI and monospace families are visible when installed.
+    for fb in [
+        "SF Pro",
+        "SF Pro Display",
+        "SF Pro Text",
+        "Helvetica Neue",
+        "PingFang SC",
+        "Menlo",
+        "SF Mono",
+    ] {
+        if let Some(font) = try_create_font_by_name_or_family(fb, 13.0) {
+            let actual = unsafe { font.family_name() }.to_string();
+            let trimmed = actual.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('.') {
+                families.insert(trimmed.to_string());
+            }
+        }
+    }
+    if !families.iter().any(|f| f.eq_ignore_ascii_case("Menlo")) {
+        families.insert("Menlo".to_string());
+    }
+
+    families.into_iter().collect()
+}
+
+fn try_create_font_by_name_or_family(name: &str, size_pt: f32) -> Option<CFRetained<CTFont>> {
+    let cf_name = CFString::from_str(name);
+    let font = unsafe { CTFont::with_name(&cf_name, f64::from(size_pt), ptr::null()) };
+    if font_matches_request(&font, name) {
+        return Some(font);
+    }
+    let family_key: &CFString = unsafe { kCTFontFamilyNameAttribute };
+    let family_val: &CFType = cf_name.as_ref();
+    let attrs: CFRetained<CFDictionary<CFString, CFType>> =
+        CFDictionary::from_slices(&[family_key], &[family_val]);
+    let desc = unsafe { CTFontDescriptor::with_attributes(attrs.as_opaque()) };
+    let desc_font = unsafe { CTFont::with_font_descriptor(&desc, f64::from(size_pt), ptr::null()) };
+    if font_matches_request(&desc_font, name) {
+        return Some(desc_font);
+    }
+    None
 }
 
 fn normalize_family_name(name: &str) -> String {
@@ -881,9 +1096,7 @@ fn resolve_primary_font(
     }
 
     for &name in &candidates {
-        let cf_name = CFString::from_str(name);
-        let font = unsafe { CTFont::with_name(&cf_name, f64::from(size_pt), ptr::null()) };
-        if font_matches_request(&font, name) {
+        if let Some(font) = try_create_font_by_name_or_family(name, size_pt) {
             let actual = unsafe { font.family_name() }.to_string();
             return Ok((actual, font));
         }
