@@ -84,6 +84,9 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsFontSummary => "Шрифт: {family} ({size}pt)",
         StrKey::SettingsBrowseFonts => "Выбрать шрифт...",
         StrKey::SettingsFontSizeReset => "Размер: {size}pt (Сброс)",
+        StrKey::SettingsUiFontSummary => "Шрифт UI: {family} ({size}pt)",
+        StrKey::SettingsBrowseUiFonts => "Выбрать шрифт UI...",
+        StrKey::SettingsUiFontSizeReset => "Размер UI: {size}pt (Сброс)",
         StrKey::SettingsMinimumContrastLabel => "Минимальный контраст: {value}",
 
         // Settings -> Terminal
@@ -181,6 +184,8 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::ModalFontsSearchPlaceholder => "Поиск моноширинных шрифтов...",
         StrKey::ModalFontsSectionBuiltIn => "Встроенные",
         StrKey::ModalFontsSectionSystem => "Системные",
+        StrKey::ModalUiFontsTitle => "Шрифт UI",
+        StrKey::ModalUiFontsSearchPlaceholder => "Поиск шрифтов...",
         StrKey::ModalRenameWorkspaceTitle => "Переименовать",
         StrKey::ModalRenameWorkspacePrompt => "Оставьте пустым для пространства без имени:",
         StrKey::ModalRenameWorkspacePlaceholder => "Имя пространства",

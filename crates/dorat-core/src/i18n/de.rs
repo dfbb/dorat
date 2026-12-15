@@ -84,6 +84,9 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsFontSummary => "Schrift: {family} ({size}pt)",
         StrKey::SettingsBrowseFonts => "Schriften durchsuchen...",
         StrKey::SettingsFontSizeReset => "Größe: {size}pt (Reset)",
+        StrKey::SettingsUiFontSummary => "UI-Schrift: {family} ({size}pt)",
+        StrKey::SettingsBrowseUiFonts => "UI-Schriften durchsuchen...",
+        StrKey::SettingsUiFontSizeReset => "UI-Größe: {size}pt (Reset)",
         StrKey::SettingsMinimumContrastLabel => "Mindestkontrast: {value}",
 
         // Settings -> Terminal
@@ -181,6 +184,8 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::ModalFontsSearchPlaceholder => "Monospace-Schriften suchen...",
         StrKey::ModalFontsSectionBuiltIn => "Integriert",
         StrKey::ModalFontsSectionSystem => "System",
+        StrKey::ModalUiFontsTitle => "UI-Schrift",
+        StrKey::ModalUiFontsSearchPlaceholder => "Schriften suchen...",
         StrKey::ModalRenameWorkspaceTitle => "Bereich umbenennen",
         StrKey::ModalRenameWorkspacePrompt => "Leer lassen für unbenannten Bereich:",
         StrKey::ModalRenameWorkspacePlaceholder => "Bereichsname",

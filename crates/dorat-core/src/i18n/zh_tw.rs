@@ -84,6 +84,9 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsFontSummary => "字體：{family} ({size}pt)",
         StrKey::SettingsBrowseFonts => "瀏覽字體...",
         StrKey::SettingsFontSizeReset => "大小：{size}pt（重設）",
+        StrKey::SettingsUiFontSummary => "介面字體：{family} ({size}pt)",
+        StrKey::SettingsBrowseUiFonts => "瀏覽介面字體...",
+        StrKey::SettingsUiFontSizeReset => "介面大小：{size}pt（重設）",
         StrKey::SettingsMinimumContrastLabel => "最小對比度：{value}",
 
         // Settings -> Terminal
@@ -181,6 +184,8 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::ModalFontsSearchPlaceholder => "搜尋等寬字體...",
         StrKey::ModalFontsSectionBuiltIn => "內建",
         StrKey::ModalFontsSectionSystem => "系統",
+        StrKey::ModalUiFontsTitle => "介面字體",
+        StrKey::ModalUiFontsSearchPlaceholder => "搜尋字體...",
         StrKey::ModalRenameWorkspaceTitle => "重新命名工作區",
         StrKey::ModalRenameWorkspacePrompt => "留空表示未命名工作區：",
         StrKey::ModalRenameWorkspacePlaceholder => "工作區名稱",

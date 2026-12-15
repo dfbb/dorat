@@ -84,6 +84,9 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsFontSummary => "フォント: {family} ({size}pt)",
         StrKey::SettingsBrowseFonts => "フォントを参照...",
         StrKey::SettingsFontSizeReset => "サイズ: {size}pt（リセット）",
+        StrKey::SettingsUiFontSummary => "UI フォント: {family} ({size}pt)",
+        StrKey::SettingsBrowseUiFonts => "UI フォントを参照...",
+        StrKey::SettingsUiFontSizeReset => "UI サイズ: {size}pt（リセット）",
         StrKey::SettingsMinimumContrastLabel => "最小コントラスト: {value}",
 
         // Settings -> Terminal
@@ -181,6 +184,8 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::ModalFontsSearchPlaceholder => "等幅フォントを検索...",
         StrKey::ModalFontsSectionBuiltIn => "内蔵",
         StrKey::ModalFontsSectionSystem => "システム",
+        StrKey::ModalUiFontsTitle => "UI フォント",
+        StrKey::ModalUiFontsSearchPlaceholder => "フォントを検索...",
         StrKey::ModalRenameWorkspaceTitle => "ワークスペース名を変更",
         StrKey::ModalRenameWorkspacePrompt => "名称未設定にする場合は空欄にしてください:",
         StrKey::ModalRenameWorkspacePlaceholder => "ワークスペース名",

@@ -84,6 +84,9 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsFontSummary => "글꼴: {family} ({size}pt)",
         StrKey::SettingsBrowseFonts => "글꼴 찾아보기...",
         StrKey::SettingsFontSizeReset => "크기: {size}pt (재설정)",
+        StrKey::SettingsUiFontSummary => "UI 글꼴: {family} ({size}pt)",
+        StrKey::SettingsBrowseUiFonts => "UI 글꼴 찾아보기...",
+        StrKey::SettingsUiFontSizeReset => "UI 크기: {size}pt (재설정)",
         StrKey::SettingsMinimumContrastLabel => "최소 대비: {value}",
 
         // Settings -> Terminal
@@ -181,6 +184,8 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::ModalFontsSearchPlaceholder => "고정폭 글꼴 검색...",
         StrKey::ModalFontsSectionBuiltIn => "내장",
         StrKey::ModalFontsSectionSystem => "시스템",
+        StrKey::ModalUiFontsTitle => "UI 글꼴",
+        StrKey::ModalUiFontsSearchPlaceholder => "글꼴 검색...",
         StrKey::ModalRenameWorkspaceTitle => "작업 공간 이름 변경",
         StrKey::ModalRenameWorkspacePrompt => "이름 없는 작업 공간으로 두려면 비워 두세요:",
         StrKey::ModalRenameWorkspacePlaceholder => "작업 공간 이름",

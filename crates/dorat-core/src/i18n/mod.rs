@@ -331,6 +331,9 @@ pub enum StrKey {
     SettingsFontSummary,
     SettingsBrowseFonts,
     SettingsFontSizeReset,
+    SettingsUiFontSummary,
+    SettingsBrowseUiFonts,
+    SettingsUiFontSizeReset,
     SettingsMinimumContrastLabel,
 
     // Settings -> Terminal
@@ -428,6 +431,8 @@ pub enum StrKey {
     ModalFontsSearchPlaceholder,
     ModalFontsSectionBuiltIn,
     ModalFontsSectionSystem,
+    ModalUiFontsTitle,
+    ModalUiFontsSearchPlaceholder,
     ModalRenameWorkspaceTitle,
     ModalRenameWorkspacePrompt,
     ModalRenameWorkspacePlaceholder,
@@ -629,6 +634,9 @@ impl StrKey {
         Self::SettingsFontSummary,
         Self::SettingsBrowseFonts,
         Self::SettingsFontSizeReset,
+        Self::SettingsUiFontSummary,
+        Self::SettingsBrowseUiFonts,
+        Self::SettingsUiFontSizeReset,
         Self::SettingsMinimumContrastLabel,
         // Settings -> Terminal
         Self::SettingsShellBufferCardTitle,
@@ -719,6 +727,8 @@ impl StrKey {
         Self::ModalFontsSearchPlaceholder,
         Self::ModalFontsSectionBuiltIn,
         Self::ModalFontsSectionSystem,
+        Self::ModalUiFontsTitle,
+        Self::ModalUiFontsSearchPlaceholder,
         Self::ModalRenameWorkspaceTitle,
         Self::ModalRenameWorkspacePrompt,
         Self::ModalRenameWorkspacePlaceholder,
