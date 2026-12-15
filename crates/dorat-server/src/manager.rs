@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -26,8 +27,9 @@ use dorat_core::security::{
 use dorat_core::theme::{resolve_theme_spec, resolve_theme_watch_targets};
 use dorat_core::workspace::{
     StoreError, TabAgentStatus, TabId, TabMeta, Workspace, WorkspaceId, WorkspaceStore,
-    parse_osc7_uri_to_local_path,
+    cwd_display_leaf, parse_osc7_uri_to_local_path,
 };
+use dorat_pty::shell_hook::{ShellKind, detect_shell_kind, resolve_user_shell_history_path};
 use dorat_pty::{PtyHandle, PtyOutputMsg, PtySize, PtySpawnOpts, spawn_pty};
 use dorat_tunnel::{QuickTunnelHandle, TunnelEvent, TunnelOrigin, spawn_quick_tunnel};
 use dorat_vt::{
@@ -57,6 +59,8 @@ const MAX_TUNNEL_LOG_MESSAGE_CHARS: usize = 200;
 const RESTART_DIVIDER: &[u8] = b"\r\n--- Process restarted ---\r\n";
 const REMOTE_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const REMOTE_SHUTDOWN_DRAIN_POLL: Duration = Duration::from_millis(10);
+const HISTORY_WATERMARK_FILE: &str = ".history_watermark";
+const MAX_USER_HISTORY_SEED_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Injectable factory spawning a persistent Cloudflare Quick Tunnel supervisor.
 ///
@@ -93,6 +97,13 @@ pub struct ServerOpts {
     /// When `true` alongside `replace_existing`, also terminates any other `dorat server`
     /// processes owned by the current user (preventing duplicate servers across drifted env dirs).
     pub replace_all_user_servers: bool,
+    /// When `true`, new tabs seed per-tab `shell_history` from the host user's native shell
+    /// history file and append post-watermark commands back on tab close/exit/shutdown.
+    /// Defaults to `false` so automated tests never read or modify the host user's `$HOME`.
+    pub user_history_sync: bool,
+    /// Optional explicit user shell history file path overriding automatic shell path
+    /// resolution (primarily for deterministic integration tests).
+    pub user_history_override: Option<PathBuf>,
 }
 
 impl Default for ServerOpts {
@@ -107,6 +118,8 @@ impl Default for ServerOpts {
             enable_cloudflare_tunnel: false,
             replace_existing: false,
             replace_all_user_servers: false,
+            user_history_sync: false,
+            user_history_override: None,
         }
     }
 }
@@ -263,6 +276,7 @@ pub struct ServerManager {
     state_version: AtomicU64,
     persisted_state_version: AtomicU64,
     state_save_lock: Mutex<()>,
+    history_sync_lock: Mutex<()>,
     tabs: Mutex<HashMap<TabId, Arc<TabSession>>>,
     tab_consumers: Mutex<HashMap<TabId, tokio::task::AbortHandle>>,
     tab_status_watchdogs: Mutex<HashMap<TabId, StatusWatchdogEntry>>,
@@ -428,6 +442,7 @@ impl ServerManager {
                 state_version: AtomicU64::new(if needs_initial_save { 1 } else { 0 }),
                 persisted_state_version: AtomicU64::new(0),
                 state_save_lock: Mutex::new(()),
+                history_sync_lock: Mutex::new(()),
                 tabs: Mutex::new(HashMap::new()),
                 tab_consumers: Mutex::new(HashMap::new()),
                 tab_status_watchdogs: Mutex::new(HashMap::new()),
@@ -458,7 +473,7 @@ impl ServerManager {
                     cell_h_px: DEFAULT_CELL_H_PX,
                 };
                 let cwd = tab_meta.cwd.as_deref().map(PathBuf::from);
-                if let Err(e) = mgr.create_and_spawn_tab_session(&tab_meta.id, size, cwd) {
+                if let Err(e) = mgr.create_and_spawn_tab_session(&tab_meta.id, size, cwd, None) {
                     tracing::warn!(
                         tab_id = %tab_meta.id,
                         error = %e,
@@ -1362,10 +1377,22 @@ impl ServerManager {
             h.abort();
         }
 
-        // 3. Flush & compact all tabs (including alt-screen primary snapshots) and shell histories.
-        let shell_max_entries = self.config().history.shell_max_entries;
+        // 3a. Flush all tabs' post-watermark shell history deltas to user history BEFORE compaction.
+        for tid in &live_tab_ids {
+            let shell_exe = self.tab_session(tid).and_then(|t| t.shell_exe());
+            self.flush_tab_shell_history_to_user(tid, shell_exe.as_deref());
+        }
+
+        // 3b. Flush & compact all tabs (including alt-screen primary snapshots) and shell histories.
+        let cfg_snap = self.config();
+        let shell_max_entries = cfg_snap.history.shell_max_entries;
         self.history_writer
-            .compact_all_on_shutdown_blocking(live_tab_ids, shell_max_entries);
+            .compact_all_on_shutdown_blocking(live_tab_ids.clone(), shell_max_entries);
+
+        // 3c. Re-anchor `.history_watermark` to post-compaction `shell_history` bytes.
+        if cfg_snap.history.enabled && shell_max_entries > 0 {
+            self.reanchor_tab_shell_history_watermarks(&live_tab_ids);
+        }
 
         // 4. Persist final `state.json` atomically.
         self.persist_state_now();
@@ -1954,9 +1981,12 @@ impl ServerManager {
                     let _ = store.set_tab_size(&tab_id, size.cols, size.rows);
                     (ws_id, tab_id)
                 };
-                if let Err(e) =
-                    self.create_and_spawn_tab_session(&tab_id, size, effective_cwd.map(PathBuf::from))
-                {
+                if let Err(e) = self.create_and_spawn_tab_session(
+                    &tab_id,
+                    size,
+                    effective_cwd.map(PathBuf::from),
+                    None,
+                ) {
                     let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = store.close_tab(&tab_id);
                     self.send_error_to(client_id, "spawn_failed", e.to_string());
@@ -2012,6 +2042,8 @@ impl ServerManager {
                 match delete_res {
                     Ok((tab_ids, fallback_active)) => {
                         for tid in &tab_ids {
+                            let shell_exe = self.tab_session(tid).and_then(|t| t.shell_exe());
+                            self.flush_tab_shell_history_to_user(tid, shell_exe.as_deref());
                             self.teardown_tab_session(tid);
                             self.history_writer.remove_tab_dir(tid).await;
                         }
@@ -2091,7 +2123,11 @@ impl ServerManager {
 
                 let tab_id = {
                     let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-                    match store.create_tab(&workspace_id, effective_cwd.clone()) {
+                    match store.create_tab_after(
+                        &workspace_id,
+                        effective_cwd.clone(),
+                        effective_source_tab_id.as_deref(),
+                    ) {
                         Ok(tid) => {
                             let _ = store.set_tab_size(&tid, size.cols, size.rows);
                             Ok(tid)
@@ -2101,17 +2137,11 @@ impl ServerManager {
                 };
                 match tab_id {
                     Ok(tab_id) => {
-                        let cfg = self.config();
-                        if let Some(ref src_id) = effective_source_tab_id
-                            && cfg.history.enabled
-                            && cfg.history.shell_max_entries > 0
-                        {
-                            copy_tab_shell_history(&self.opts.history_dir, src_id, &tab_id);
-                        }
                         if let Err(e) = self.create_and_spawn_tab_session(
                             &tab_id,
                             size,
                             effective_cwd.map(PathBuf::from),
+                            effective_source_tab_id.as_deref(),
                         ) {
                             {
                                 let mut store =
@@ -2137,6 +2167,8 @@ impl ServerManager {
                 };
                 match res {
                     Ok(_outcome) => {
+                        let shell_exe = self.tab_session(&tab_id).and_then(|t| t.shell_exe());
+                        self.flush_tab_shell_history_to_user(&tab_id, shell_exe.as_deref());
                         self.teardown_tab_session(&tab_id);
                         self.history_writer.remove_tab_dir(&tab_id).await;
                         self.clear_clients_viewing_tab(&tab_id);
@@ -2524,7 +2556,8 @@ impl ServerManager {
                 .map(PathBuf::from);
             let cfg = self.config();
             let pty_gen = tab.next_pty_gen();
-            if let Err(e) = self.spawn_pty_for_tab(&tab, pty_gen, cfg.shell, Vec::new(), saved_cwd)
+            if let Err(e) =
+                self.spawn_pty_for_tab(&tab, pty_gen, cfg.shell, Vec::new(), saved_cwd, None)
             {
                 tracing::warn!(tab_id = %tab_id, error = %e, "failed to wake dormant tab PTY");
                 tab.set_dormant(true);
@@ -2847,6 +2880,7 @@ impl ServerManager {
             shell,
             Vec::new(),
             saved_cwd.map(PathBuf::from),
+            None,
         ) {
             self.send_error_to(client_id, "restart_failed", e.to_string());
             return;
@@ -2897,7 +2931,7 @@ impl ServerManager {
         if let Some(old_pty) = tab.replace_pty(None) {
             teardown_ptys_async(vec![old_pty]);
         }
-        self.spawn_pty_for_tab(&tab, new_gen, shell, args, cwd)
+        self.spawn_pty_for_tab(&tab, new_gen, shell, args, cwd, None)
     }
 
     fn create_and_spawn_tab_session(
@@ -2905,6 +2939,7 @@ impl ServerManager {
         tab_id: &str,
         size: TabGridSize,
         cwd: Option<PathBuf>,
+        source_tab_id: Option<&str>,
     ) -> Result<Arc<TabSession>, ServerError> {
         let cfg = self.config();
         let vt_theme = self.resolve_vt_theme(&cfg);
@@ -2923,7 +2958,9 @@ impl ServerManager {
             .unwrap_or_else(|e| e.into_inner())
             .insert(tab_id.to_string(), Arc::clone(&tab));
 
-        if let Err(e) = self.spawn_pty_for_tab(&tab, pty_gen, cfg.shell, Vec::new(), cwd) {
+        if let Err(e) =
+            self.spawn_pty_for_tab(&tab, pty_gen, cfg.shell, Vec::new(), cwd, source_tab_id)
+        {
             self.tabs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2940,6 +2977,7 @@ impl ServerManager {
         shell: Option<String>,
         args: Vec<String>,
         cwd: Option<PathBuf>,
+        source_tab_id: Option<&str>,
     ) -> io::Result<()> {
         let size = tab.size();
         let cfg = self.config();
@@ -2957,18 +2995,13 @@ impl ServerManager {
                     );
                     (None, 0)
                 } else {
-                    let hist_path = tab_dir.join("shell_history");
-                    if hist_path.exists()
-                        && let Err(e) =
-                            compact_shell_history(&hist_path, cfg.history.shell_max_entries)
-                    {
-                        tracing::warn!(
-                            tab_id = %tab_id_str,
-                            path = %hist_path.display(),
-                            error = %e,
-                            "failed to compact shell_history before PTY spawn"
-                        );
-                    }
+                    let hist_path = self.prepare_tab_shell_history_for_spawn(
+                        &tab_id_str,
+                        &tab_dir,
+                        shell.as_deref(),
+                        source_tab_id,
+                        cfg.history.shell_max_entries,
+                    );
                     (Some(hist_path), cfg.history.shell_max_entries)
                 }
             } else {
@@ -3112,6 +3145,8 @@ impl ServerManager {
         match outcome {
             Ok(Some(_close_outcome)) => {
                 // Clean exit 0 (non-signaled): auto-closed by WorkspaceStore (Decision 1A).
+                let shell_exe = self.tab_session(tab_id).and_then(|t| t.shell_exe());
+                self.flush_tab_shell_history_to_user(tab_id, shell_exe.as_deref());
                 self.teardown_tab_session(tab_id);
                 self.history_writer.remove_tab_dir_nowait(tab_id);
                 self.clear_clients_viewing_tab(tab_id);
@@ -3126,8 +3161,10 @@ impl ServerManager {
                 self.broadcast_state_snapshot();
             }
             Ok(None) => {
-                // Abnormal exit (non-zero or signaled): keep tab with exit banner + Restart button
-                // and mark its agent status as Error until restarted.
+                // Abnormal exit (non-zero or signaled): flush post-watermark history once
+                // while keeping tab with exit banner + Restart button until restarted/closed.
+                let shell_exe = self.tab_session(tab_id).and_then(|t| t.shell_exe());
+                self.flush_tab_shell_history_to_user(tab_id, shell_exe.as_deref());
                 self.abort_tab_status_watchdog(tab_id);
                 if let Some(tab) = self.tab_session(tab_id) {
                     if let Some(old_pty) = tab.replace_pty(None) {
@@ -3293,13 +3330,17 @@ impl ServerManager {
 
         if let Some(title) = pending_osc_title {
             let shell_exe = self.tab_session(tab_id).and_then(|tab| tab.shell_exe());
-            let next_title = if is_windows_default_shell_osc_title(&title, shell_exe.as_deref()) {
-                String::new()
-            } else {
-                title
-            };
             let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-            let prev_title = store.tab(tab_id).map(|t| t.title.clone());
+            let (prev_title, tab_cwd, initial_title) = store
+                .tab(tab_id)
+                .map(|t| (Some(t.title.clone()), t.cwd.clone(), t.initial_title.clone()))
+                .unwrap_or((None, None, None));
+            let next_title = normalize_shell_osc_title(
+                &title,
+                tab_cwd.as_deref(),
+                initial_title.as_deref(),
+                shell_exe.as_deref(),
+            );
             if store.set_tab_title(tab_id, next_title).is_ok()
                 && store.tab(tab_id).map(|t| t.title.as_str()) != prev_title.as_deref()
             {
@@ -3529,6 +3570,231 @@ impl ServerManager {
         }
     }
 
+    fn is_user_history_sync_active(&self) -> bool {
+        self.opts.user_history_sync || self.opts.user_history_override.is_some()
+    }
+
+    fn resolve_target_user_history_path(&self, shell_override: Option<&str>) -> Option<PathBuf> {
+        if let Some(ref override_path) = self.opts.user_history_override {
+            return Some(override_path.clone());
+        }
+        if !self.opts.user_history_sync {
+            return None;
+        }
+        let cfg_shell = self.config().shell;
+        let kind = resolve_effective_shell_kind(shell_override, cfg_shell.as_deref());
+        resolve_user_shell_history_path(kind, &self.opts.history_dir)
+    }
+
+    fn prepare_tab_shell_history_for_spawn(
+        &self,
+        tab_id: &str,
+        tab_dir: &Path,
+        shell_override: Option<&str>,
+        source_tab_id: Option<&str>,
+        shell_max_entries: usize,
+    ) -> PathBuf {
+        let _guard = self
+            .history_sync_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let hist_path = tab_dir.join("shell_history");
+        let sync_active = self.is_user_history_sync_active();
+
+        if hist_path.exists() {
+            // Existing tab history (RestartTab / Dormant wake): flush post-watermark delta FIRST,
+            // compact in place, preserve 0o600, then re-anchor watermark to compacted bytes.
+            self.flush_tab_shell_history_to_user_locked(tab_id, shell_override);
+            if let Err(e) = compact_shell_history(&hist_path, shell_max_entries) {
+                tracing::warn!(
+                    tab_id = %tab_id,
+                    path = %hist_path.display(),
+                    error = %e,
+                    "failed to compact shell_history before PTY spawn"
+                );
+            }
+            set_private_file_permissions(&hist_path);
+            if (sync_active || tab_dir.join(HISTORY_WATERMARK_FILE).exists())
+                && let Ok(raw) = fs::read(&hist_path)
+                && let Err(e) = write_history_watermark(tab_dir, &raw)
+            {
+                tracing::warn!(
+                    tab_id = %tab_id,
+                    error = %e,
+                    "failed to re-anchor shell history watermark after compaction"
+                );
+            }
+            return hist_path;
+        }
+
+        // First-time seeding for a new tab's `shell_history`.
+        let mut combined: Vec<u8> = Vec::new();
+        let mut seeded_from_user = false;
+        if let Some(user_hist_path) = self.resolve_target_user_history_path(shell_override) {
+            let user_tail = read_user_history_tail_raw(&user_hist_path, shell_max_entries);
+            if !user_tail.is_empty() {
+                combined.extend_from_slice(&user_tail);
+                seeded_from_user = true;
+            }
+        }
+
+        if let Some(src_id) = source_tab_id
+            && src_id != tab_id
+            && is_safe_tab_id(src_id)
+        {
+            let src_dir = self.opts.history_dir.join(src_id);
+            let src_hist = src_dir.join("shell_history");
+            if fs::symlink_metadata(&src_hist).is_ok_and(|m| m.is_file())
+                && let Ok(src_raw) = fs::read(&src_hist)
+            {
+                let src_extra: &[u8] = if seeded_from_user {
+                    let src_wm = read_history_watermark(&src_dir);
+                    trim_empty_edge_lines(extract_post_watermark_delta(&src_raw, src_wm.as_ref()))
+                } else {
+                    &src_raw
+                };
+                if !src_extra.is_empty() {
+                    if !combined.is_empty() && !combined.ends_with(b"\n") {
+                        combined.push(b'\n');
+                    }
+                    combined.extend_from_slice(src_extra);
+                    if !combined.ends_with(b"\n") {
+                        combined.push(b'\n');
+                    }
+                }
+            }
+        }
+
+        if !combined.is_empty() {
+            if let Err(e) = atomic_write_private_bytes(&hist_path, &combined) {
+                tracing::warn!(
+                    tab_id = %tab_id,
+                    path = %hist_path.display(),
+                    error = %e,
+                    "failed to seed per-tab shell_history"
+                );
+            } else {
+                if let Err(e) = compact_shell_history(&hist_path, shell_max_entries) {
+                    tracing::warn!(
+                        tab_id = %tab_id,
+                        path = %hist_path.display(),
+                        error = %e,
+                        "failed to compact seeded shell_history"
+                    );
+                }
+                set_private_file_permissions(&hist_path);
+                if sync_active {
+                    let final_raw = fs::read(&hist_path).unwrap_or(combined);
+                    if let Err(e) = write_history_watermark(tab_dir, &final_raw) {
+                        tracing::warn!(
+                            tab_id = %tab_id,
+                            error = %e,
+                            "failed to write initial shell history watermark"
+                        );
+                    }
+                }
+            }
+        } else if sync_active
+            && let Err(e) = write_history_watermark(tab_dir, b"")
+        {
+            tracing::warn!(
+                tab_id = %tab_id,
+                error = %e,
+                "failed to write empty shell history watermark"
+            );
+        }
+
+        hist_path
+    }
+
+    /// Appends any new post-watermark raw bytes from `tab_id`'s `shell_history` to the host
+    /// user's resolved shell history file (or `user_history_override`) and atomically advances
+    /// `<tab_dir>/.history_watermark` so repeated flushes are strictly idempotent.
+    pub fn flush_tab_shell_history_to_user(&self, tab_id: &str, shell_override: Option<&str>) {
+        let _guard = self
+            .history_sync_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.flush_tab_shell_history_to_user_locked(tab_id, shell_override);
+    }
+
+    fn flush_tab_shell_history_to_user_locked(&self, tab_id: &str, shell_override: Option<&str>) {
+        if !is_safe_tab_id(tab_id) {
+            return;
+        }
+        let Some(target_path) = self.resolve_target_user_history_path(shell_override) else {
+            return;
+        };
+        let tab_dir = self.opts.history_dir.join(tab_id);
+        let hist_path = tab_dir.join("shell_history");
+        let Ok(meta) = fs::symlink_metadata(&hist_path) else {
+            return;
+        };
+        if !meta.is_file() {
+            return;
+        }
+        let Ok(raw) = fs::read(&hist_path) else {
+            return;
+        };
+        if raw.is_empty() {
+            return;
+        }
+
+        let watermark = read_history_watermark(&tab_dir);
+        let delta_slice = extract_post_watermark_delta(&raw, watermark.as_ref());
+        let delta = trim_empty_edge_lines(delta_slice);
+        if delta.is_empty() {
+            return;
+        }
+
+        if let Err(e) = append_raw_history_delta(&target_path, delta) {
+            tracing::warn!(
+                tab_id = %tab_id,
+                target = %target_path.display(),
+                error = %e,
+                "failed to append tab shell_history delta to user history"
+            );
+            return;
+        }
+
+        if let Err(e) = write_history_watermark(&tab_dir, &raw) {
+            tracing::warn!(
+                tab_id = %tab_id,
+                error = %e,
+                "failed to update shell history watermark after flush"
+            );
+        }
+    }
+
+    fn reanchor_tab_shell_history_watermarks(&self, tab_ids: &[TabId]) {
+        let _guard = self
+            .history_sync_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sync_active = self.is_user_history_sync_active();
+        for tid in tab_ids {
+            if !is_safe_tab_id(tid) {
+                continue;
+            }
+            let tab_dir = self.opts.history_dir.join(tid);
+            let hist_path = tab_dir.join("shell_history");
+            if !fs::symlink_metadata(&hist_path).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            set_private_file_permissions(&hist_path);
+            if (sync_active || tab_dir.join(HISTORY_WATERMARK_FILE).exists())
+                && let Ok(raw) = fs::read(&hist_path)
+                && let Err(e) = write_history_watermark(&tab_dir, &raw)
+            {
+                tracing::warn!(
+                    tab_id = %tid,
+                    error = %e,
+                    "failed to re-anchor shell history watermark after shutdown compaction"
+                );
+            }
+        }
+    }
+
     fn theme_extra_dirs(&self) -> Vec<PathBuf> {
         self.opts
             .config_path
@@ -3731,55 +3997,373 @@ fn new_initial_workspace_store() -> (WorkspaceStore, WorkspaceId) {
     (fresh_store, ws_id)
 }
 
-fn copy_tab_shell_history(history_dir: &Path, source_tab_id: &str, dest_tab_id: &str) {
-    if source_tab_id == dest_tab_id
-        || !is_safe_tab_id(source_tab_id)
-        || !is_safe_tab_id(dest_tab_id)
+fn resolve_effective_shell_kind(shell_override: Option<&str>, cfg_shell: Option<&str>) -> ShellKind {
+    let raw_shell = shell_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| cfg_shell.map(str::trim).filter(|s| !s.is_empty()))
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            #[cfg(windows)]
+            {
+                dorat_pty::shell_hook::resolve_windows_default_shell()
+            }
+            #[cfg(not(windows))]
+            {
+                std::env::var("SHELL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "/bin/sh".to_string())
+            }
+        });
+
+    #[cfg(windows)]
+    let exe = dorat_pty::shell_hook::split_windows_command_line(&raw_shell).0;
+    #[cfg(not(windows))]
+    let exe = raw_shell;
+
+    detect_shell_kind(&exe)
+}
+
+fn set_private_file_permissions(path: &Path) {
+    #[cfg(unix)]
     {
-        return;
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
-    let src = history_dir.join(source_tab_id).join("shell_history");
-    let Ok(meta) = std::fs::symlink_metadata(&src) else {
-        return;
-    };
-    if !meta.is_file() {
-        return;
+    #[cfg(not(unix))]
+    {
+        let _ = path;
     }
-    let dest_dir = history_dir.join(dest_tab_id);
-    if let Err(e) = std::fs::create_dir_all(&dest_dir) {
-        tracing::warn!(
-            source_tab_id = %source_tab_id,
-            dest_tab_id = %dest_tab_id,
-            dir = %dest_dir.display(),
-            error = %e,
-            "failed to create destination tab history directory for shell_history inheritance"
-        );
-        return;
-    }
-    let dst = dest_dir.join("shell_history");
-    if let Err(e) = std::fs::copy(&src, &dst) {
-        tracing::warn!(
-            source_tab_id = %source_tab_id,
-            dest_tab_id = %dest_tab_id,
-            src = %src.display(),
-            dst = %dst.display(),
-            error = %e,
-            "failed to copy inherited shell_history"
-        );
-    } else {
+}
+
+fn atomic_write_private_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("dorat-history");
+
+    let pid = std::process::id();
+    let base_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+
+    let mut created: Option<(PathBuf, fs::File)> = None;
+    for attempt in 0u64..32 {
+        let suffix = base_ns.wrapping_add(attempt.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{suffix:016x}"));
+        let mut oo = OpenOptions::new();
+        oo.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            if let Err(e) = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600)) {
-                tracing::warn!(
-                    dest_tab_id = %dest_tab_id,
-                    dst = %dst.display(),
-                    error = %e,
-                    "failed to set 0o600 permissions on inherited shell_history"
-                );
+            use std::os::unix::fs::OpenOptionsExt;
+            oo.mode(0o600);
+        }
+        match oo.open(&tmp_path) {
+            Ok(file) => {
+                created = Some((tmp_path, file));
+                break;
             }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
         }
     }
+
+    let (tmp_path, mut file) = created.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to create unique temporary history file",
+        )
+    })?;
+
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    set_private_file_permissions(&tmp_path);
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    set_private_file_permissions(path);
+    Ok(())
+}
+
+fn strip_trailing_cr(bytes: &[u8]) -> &[u8] {
+    bytes.strip_suffix(b"\r").unwrap_or(bytes)
+}
+
+fn extract_tail_anchor(raw: &[u8]) -> &[u8] {
+    raw.split(|&b| b == b'\n')
+        .rev()
+        .map(strip_trailing_cr)
+        .find(|line| !line.is_empty())
+        .unwrap_or(b"")
+}
+
+fn write_history_watermark(tab_dir: &Path, raw_hist: &[u8]) -> io::Result<()> {
+    let anchor = extract_tail_anchor(raw_hist);
+    let len_str = raw_hist.len().to_string();
+    let mut buf = Vec::with_capacity(len_str.len() + 1 + anchor.len());
+    buf.extend_from_slice(len_str.as_bytes());
+    buf.push(b'\n');
+    buf.extend_from_slice(anchor);
+    atomic_write_private_bytes(&tab_dir.join(HISTORY_WATERMARK_FILE), &buf)
+}
+
+fn read_history_watermark(tab_dir: &Path) -> Option<(usize, Vec<u8>)> {
+    let bytes = fs::read(tab_dir.join(HISTORY_WATERMARK_FILE)).ok()?;
+    let nl = bytes.iter().position(|&b| b == b'\n')?;
+    let offset = std::str::from_utf8(&bytes[..nl])
+        .ok()?
+        .trim()
+        .parse::<usize>()
+        .ok()?;
+    let anchor = strip_trailing_cr(&bytes[nl + 1..]).to_vec();
+    Some((offset, anchor))
+}
+
+fn find_bytes_after_last_matching_line<'a>(raw: &'a [u8], anchor: &[u8]) -> Option<&'a [u8]> {
+    if anchor.is_empty() {
+        return None;
+    }
+    let mut end = raw.len();
+    loop {
+        let line_start = raw[..end]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map(|pos| pos + 1)
+            .unwrap_or(0);
+        let line = strip_trailing_cr(&raw[line_start..end]);
+        if line == anchor {
+            let after = if end < raw.len() && raw[end] == b'\n' {
+                end + 1
+            } else {
+                end
+            };
+            return Some(&raw[after..]);
+        }
+        if line_start == 0 {
+            return None;
+        }
+        end = line_start - 1;
+    }
+}
+
+fn extract_post_watermark_delta<'a>(
+    raw: &'a [u8],
+    watermark: Option<&(usize, Vec<u8>)>,
+) -> &'a [u8] {
+    let Some((offset, tail_anchor)) = watermark else {
+        return raw;
+    };
+    let offset = *offset;
+    if raw.len() >= offset && extract_tail_anchor(&raw[..offset]) == tail_anchor.as_slice() {
+        return &raw[offset..];
+    }
+    if tail_anchor.is_empty() {
+        return if offset == 0 { raw } else { b"" };
+    }
+    find_bytes_after_last_matching_line(raw, tail_anchor).unwrap_or(b"")
+}
+
+fn trim_empty_edge_lines(mut bytes: &[u8]) -> &[u8] {
+    while let Some(pos) = bytes.iter().position(|&b| b == b'\n') {
+        let line = strip_trailing_cr(&bytes[..pos]);
+        if line.iter().all(|b| b.is_ascii_whitespace()) {
+            bytes = &bytes[pos + 1..];
+        } else {
+            break;
+        }
+    }
+    loop {
+        let line_start = bytes
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map(|pos| pos + 1)
+            .unwrap_or(0);
+        let line = strip_trailing_cr(&bytes[line_start..]);
+        if line.iter().all(|b| b.is_ascii_whitespace()) {
+            if line_start == 0 {
+                return b"";
+            }
+            bytes = &bytes[..line_start - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn zsh_extended_command_slice(entry: &[u8]) -> Option<&[u8]> {
+    let rest = entry.strip_prefix(b": ")?;
+    let mut i = 0;
+    while i < rest.len() && rest[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 || i >= rest.len() || rest[i] != b':' {
+        return None;
+    }
+    i += 1;
+    let dur_start = i;
+    while i < rest.len() && rest[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == dur_start || i >= rest.len() || rest[i] != b';' {
+        return None;
+    }
+    Some(&rest[i + 1..])
+}
+
+fn extract_history_tail_raw(raw: &[u8], max_entries: usize) -> Vec<u8> {
+    if raw.is_empty() || max_entries == 0 {
+        return Vec::new();
+    }
+    let body = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let lines: Vec<&[u8]> = body.split(|&b| b == b'\n').collect();
+    let mut entries: Vec<Vec<u8>> = Vec::new();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let line = lines[i];
+        if line.iter().all(|b| b.is_ascii_whitespace()) {
+            i += 1;
+            continue;
+        }
+        if zsh_extended_command_slice(line).is_some() {
+            let mut entry = line.to_vec();
+            let mut prev_ended_with_backslash = strip_trailing_cr(line).ends_with(b"\\");
+            i += 1;
+            while i < lines.len() {
+                let next = lines[i];
+                if !prev_ended_with_backslash && zsh_extended_command_slice(next).is_some() {
+                    break;
+                }
+                if !prev_ended_with_backslash && next.iter().all(|b| b.is_ascii_whitespace()) {
+                    i += 1;
+                    continue;
+                }
+                entry.push(b'\n');
+                entry.extend_from_slice(next);
+                prev_ended_with_backslash = strip_trailing_cr(next).ends_with(b"\\");
+                i += 1;
+            }
+            entries.push(entry);
+        } else {
+            entries.push(line.to_vec());
+            i += 1;
+        }
+    }
+
+    let start = entries.len().saturating_sub(max_entries);
+    let kept = &entries[start..];
+    let total_len: usize = kept.iter().map(|e| e.len() + 1).sum();
+    let mut out = Vec::with_capacity(total_len);
+    for entry in kept {
+        out.extend_from_slice(entry);
+        out.push(b'\n');
+    }
+    out
+}
+
+fn read_user_history_tail_raw(path: &Path, max_entries: usize) -> Vec<u8> {
+    if max_entries == 0 {
+        return Vec::new();
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return Vec::new();
+    }
+
+    let mut raw = Vec::new();
+    let truncated_head = if meta.len() > MAX_USER_HISTORY_SEED_BYTES {
+        let start = meta.len() - MAX_USER_HISTORY_SEED_BYTES;
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return Vec::new();
+        }
+        true
+    } else {
+        false
+    };
+    if file.read_to_end(&mut raw).is_err() {
+        return Vec::new();
+    }
+    let slice: &[u8] = if truncated_head {
+        match raw.iter().position(|&b| b == b'\n') {
+            Some(pos) => &raw[pos + 1..],
+            None => &raw,
+        }
+    } else {
+        &raw
+    };
+    extract_history_tail_raw(slice, max_entries)
+}
+
+fn append_raw_history_delta(target_path: &Path, delta: &[u8]) -> io::Result<()> {
+    if delta.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let existed = target_path.exists();
+    let mut oo = OpenOptions::new();
+    oo.create(true).read(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        oo.mode(0o600);
+    }
+    let mut file = oo.open(target_path)?;
+
+    let mut needs_leading_newline = false;
+    let file_len = file.metadata()?.len();
+    if file_len > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last_byte = [0u8; 1];
+        if file.read_exact(&mut last_byte).is_ok() && last_byte[0] != b'\n' {
+            needs_leading_newline = true;
+        }
+    }
+
+    let mut payload = Vec::with_capacity(delta.len() + 2);
+    if needs_leading_newline {
+        payload.push(b'\n');
+    }
+    payload.extend_from_slice(delta);
+    payload.push(b'\n');
+
+    file.write_all(&payload)?;
+    file.flush()?;
+
+    if !existed {
+        set_private_file_permissions(target_path);
+    }
+    Ok(())
 }
 
 fn split_exe_suffix(name: &str) -> (&str, bool) {
@@ -3855,6 +4439,101 @@ pub fn is_windows_default_shell_osc_title(raw_title: &str, shell_exe: Option<&st
     }
 
     false
+}
+
+fn is_windows_drive_path_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
+}
+
+fn is_home_tilde_root(s: &str) -> bool {
+    s == "~" || s == "~/" || s == "~\\"
+}
+
+fn is_explicit_path_prefix(s: &str) -> bool {
+    s.starts_with('/')
+        || s.starts_with("~/")
+        || s.starts_with("~\\")
+        || is_windows_drive_path_prefix(s)
+}
+
+fn extract_shell_path_candidate(trimmed: &str) -> Option<&str> {
+    if trimmed.contains("://") {
+        return None;
+    }
+    if is_home_tilde_root(trimmed) || is_explicit_path_prefix(trimmed) {
+        return Some(trimmed);
+    }
+    let colon = trimmed.find(':')?;
+    let prefix = &trimmed[..colon];
+    let at = prefix.find('@')?;
+    let user = &prefix[..at];
+    let host = &prefix[at + 1..];
+    if user.is_empty() || host.is_empty() || prefix.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let rhs = trimmed[colon + 1..].trim_start();
+    if rhs.contains("://") {
+        return None;
+    }
+    if is_home_tilde_root(rhs) || is_explicit_path_prefix(rhs) {
+        Some(rhs)
+    } else {
+        None
+    }
+}
+
+/// Normalizes a raw OSC 0/2 shell title before storing it on a tab:
+/// - Windows default console-host / shell executable titles (e.g. `C:\...\pwsh.exe`) return `""`
+///   so `WorkspaceStore::set_tab_title` restores the tab's directory title.
+/// - Path-like shell titles (`~`, `/a/b`, `~/a/b`, `C:\a\b`, `user@host:/a/b`) are condensed to
+///   their display leaf via `cwd_display_leaf`, preserving creation deduplication suffixes
+///   (e.g. `dorat-1`) while still in the creation directory.
+/// - Non-path titles (URLs, branch names like `feat/ui`, apps like `Claude Code`, `vim Cargo.toml`,
+///   `codex`) are preserved intact.
+pub fn normalize_shell_osc_title(
+    raw_title: &str,
+    tab_cwd: Option<&str>,
+    initial_title: Option<&str>,
+    shell_exe: Option<&str>,
+) -> String {
+    if is_windows_default_shell_osc_title(raw_title, shell_exe) {
+        return String::new();
+    }
+    let trimmed = raw_title.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let Some(path_part) = extract_shell_path_candidate(trimmed) else {
+        return trimmed.to_string();
+    };
+
+    let leaf_opt = if is_home_tilde_root(path_part) {
+        tab_cwd.and_then(cwd_display_leaf)
+    } else {
+        cwd_display_leaf(path_part)
+    };
+
+    let Some(leaf) = leaf_opt else {
+        return if is_home_tilde_root(path_part) {
+            "~".to_string()
+        } else {
+            trimmed.to_string()
+        };
+    };
+
+    if let Some(init) = initial_title.map(str::trim).filter(|s| !s.is_empty())
+        && tab_cwd.and_then(cwd_display_leaf) == Some(leaf)
+        && (init == leaf || init.starts_with(&format!("{leaf}-")))
+    {
+        return init.to_string();
+    }
+
+    leaf.to_string()
 }
 
 /// Selects the wake sequence emitted when reviving a dormant tab whose saved cursor sits at

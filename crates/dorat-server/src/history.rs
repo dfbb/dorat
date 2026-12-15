@@ -786,16 +786,18 @@ impl HistoryWorker {
                         self.try_compact_tab(tid, true);
                         if shell_max_entries > 0 {
                             let hist_path = self.history_dir.join(tid).join("shell_history");
-                            if hist_path.exists()
-                                && let Err(e) =
+                            if hist_path.exists() {
+                                if let Err(e) =
                                     compact_shell_history(&hist_path, shell_max_entries)
-                            {
-                                tracing::warn!(
-                                    tab_id = %tid,
-                                    path = %hist_path.display(),
-                                    error = %e,
-                                    "failed to compact shell_history on shutdown"
-                                );
+                                {
+                                    tracing::warn!(
+                                        tab_id = %tid,
+                                        path = %hist_path.display(),
+                                        error = %e,
+                                        "failed to compact shell_history on shutdown"
+                                    );
+                                }
+                                set_private_history_permissions(&hist_path);
                             }
                         }
                     }
@@ -1366,6 +1368,18 @@ fn clear_all_tab_dirs_on_disk(
     match first_err {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+fn set_private_history_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
     }
 }
 

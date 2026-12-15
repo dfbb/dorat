@@ -1906,3 +1906,163 @@ fn test_linux_foreground_process_extracts_runtime_script_hint() {
         .expect("timed out waiting for shell exit");
     assert!(status.is_clean_zero());
 }
+
+#[test]
+fn test_resolve_user_shell_history_path_for_zsh_bash_powershell_and_dorat_dir_guard() {
+    use std::path::{Path, PathBuf};
+
+    use dorat_pty::shell_hook::{
+        ShellKind, resolve_user_shell_history_path_with_env, write_zsh_zdotdir_shim,
+    };
+
+    let dorat_hist = Path::new("/tmp/dorat/history");
+
+    // 1. Zsh: explicit external HISTFILE wins.
+    assert_eq!(
+        resolve_user_shell_history_path_with_env(
+            ShellKind::Zsh,
+            dorat_hist,
+            Some("/custom/user_zsh_history"),
+            Some("/Users/alice/.config/zsh"),
+            Some("/Users/alice"),
+            None,
+            false,
+        ),
+        Some(PathBuf::from("/custom/user_zsh_history"))
+    );
+
+    // 2. Zsh: HISTFILE inside dorat_history_dir is ignored -> falls back to $ZDOTDIR/.zsh_history,
+    //    and ZDOTDIR inside dorat_history_dir is ignored -> falls back to $HOME/.zsh_history.
+    assert_eq!(
+        resolve_user_shell_history_path_with_env(
+            ShellKind::Zsh,
+            dorat_hist,
+            Some("/tmp/dorat/history/tab-1/shell_history"),
+            Some("/Users/alice/.config/zsh"),
+            Some("/Users/alice"),
+            None,
+            false,
+        ),
+        Some(PathBuf::from("/Users/alice/.config/zsh/.zsh_history"))
+    );
+    assert_eq!(
+        resolve_user_shell_history_path_with_env(
+            ShellKind::Zsh,
+            dorat_hist,
+            Some("/tmp/dorat/history/tab-1/../tab-2/shell_history"),
+            Some("/tmp/dorat/history/tab-1/.zdotdir"),
+            Some("/Users/alice"),
+            None,
+            false,
+        ),
+        Some(PathBuf::from("/Users/alice/.zsh_history"))
+    );
+    // Sibling prefix directory `/tmp/dorat/history_backup` is NOT inside `/tmp/dorat/history`.
+    assert_eq!(
+        resolve_user_shell_history_path_with_env(
+            ShellKind::Zsh,
+            dorat_hist,
+            Some("/tmp/dorat/history_backup/my_zsh_history"),
+            None,
+            Some("/Users/alice"),
+            None,
+            false,
+        ),
+        Some(PathBuf::from("/tmp/dorat/history_backup/my_zsh_history"))
+    );
+
+    // 3. Bash: external HISTFILE wins; HISTFILE inside dorat_history_dir falls back to $HOME/.bash_history.
+    assert_eq!(
+        resolve_user_shell_history_path_with_env(
+            ShellKind::Bash,
+            dorat_hist,
+            Some("/Users/alice/.my_bash_hist"),
+            None,
+            Some("/Users/alice"),
+            None,
+            false,
+        ),
+        Some(PathBuf::from("/Users/alice/.my_bash_hist"))
+    );
+    assert_eq!(
+        resolve_user_shell_history_path_with_env(
+            ShellKind::Bash,
+            dorat_hist,
+            Some("/tmp/dorat/history/tab-9/shell_history"),
+            None,
+            Some("/Users/alice"),
+            None,
+            false,
+        ),
+        Some(PathBuf::from("/Users/alice/.bash_history"))
+    );
+    assert_eq!(
+        resolve_user_shell_history_path_with_env(
+            ShellKind::Bash,
+            dorat_hist,
+            Some("   "),
+            None,
+            Some("/Users/alice"),
+            None,
+            false,
+        ),
+        Some(PathBuf::from("/Users/alice/.bash_history"))
+    );
+
+    // 4. PowerShell: Windows %APPDATA% path vs POSIX $HOME/.local/share/... path.
+    assert_eq!(
+        resolve_user_shell_history_path_with_env(
+            ShellKind::PowerShell,
+            Path::new(r"C:\Users\Alice\AppData\Local\dorat\history"),
+            None,
+            None,
+            Some(r"C:\Users\Alice"),
+            Some(r"C:\Users\Alice\AppData\Roaming"),
+            true,
+        ),
+        Some(PathBuf::from(
+            r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt"
+        ))
+    );
+    assert_eq!(
+        resolve_user_shell_history_path_with_env(
+            ShellKind::PowerShell,
+            dorat_hist,
+            None,
+            None,
+            Some("/Users/alice"),
+            None,
+            false,
+        ),
+        Some(PathBuf::from(
+            "/Users/alice/.local/share/powershell/PSReadLine/ConsoleHost_history.txt"
+        ))
+    );
+
+    // 5. ShellKind::Other always returns None.
+    assert_eq!(
+        resolve_user_shell_history_path_with_env(
+            ShellKind::Other,
+            dorat_hist,
+            Some("/Users/alice/.sh_history"),
+            None,
+            Some("/Users/alice"),
+            None,
+            false,
+        ),
+        None
+    );
+
+    // 6. Verify Zsh shim preserves user's EXTENDED_HISTORY while enforcing APPEND_HISTORY INC_APPEND_HISTORY.
+    let tmp = std::env::temp_dir().join(format!("dorat-zsh-shim-ext-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let zdotdir = write_zsh_zdotdir_shim(&tmp.join("shell_history")).unwrap();
+    let zshrc = std::fs::read_to_string(zdotdir.join(".zshrc")).unwrap();
+    assert!(zshrc.contains("extended_history"));
+    assert!(zshrc.contains("setopt EXTENDED_HISTORY"));
+    assert!(zshrc.contains("setopt APPEND_HISTORY INC_APPEND_HISTORY"));
+    assert!(zshrc.contains("unsetopt SHARE_HISTORY"));
+    assert!(!zshrc.contains("unsetopt EXTENDED_HISTORY"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}

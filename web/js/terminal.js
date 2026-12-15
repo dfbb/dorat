@@ -299,6 +299,7 @@ export function createTerminalPane({
     maxPendingWriteBytes = MAX_PENDING_WRITE_BYTES,
     onInputTransform,
     onTransformChange,
+    onAutoCopySelection,
     TerminalImpl = Terminal,
     FitAddonImpl = FitAddon,
 } = {}) {
@@ -322,6 +323,9 @@ export function createTerminalPane({
     let fontsReadyHooked = false;
     let fontRafId = null;
     let disposed = false;
+    let leftDragActive = false;
+    let selectionChangedDuringDrag = false;
+    let selectionDisposable = null;
 
     let currentTabId = null;
     let authoritativeCols = MIN_COLS;
@@ -450,6 +454,10 @@ export function createTerminalPane({
     }
 
     function disposeTerminalInstance() {
+        leftDragActive = false;
+        selectionChangedDuringDrag = false;
+        selectionDisposable?.dispose?.();
+        selectionDisposable = null;
         suppressorHandle?.dispose();
         suppressorHandle = null;
         if (terminal) {
@@ -459,6 +467,36 @@ export function createTerminalPane({
         fitAddon = null;
         if (typeof mountEl.replaceChildren === "function") {
             mountEl.replaceChildren();
+        }
+    }
+
+    function onStageMouseDown(ev) {
+        if (disposed) {
+            return;
+        }
+        if (ev && typeof ev.button === "number" && ev.button !== 0) {
+            return;
+        }
+        leftDragActive = true;
+        selectionChangedDuringDrag = false;
+    }
+
+    function onWindowMouseUp(ev) {
+        if (!leftDragActive) {
+            return;
+        }
+        if (ev && typeof ev.button === "number" && ev.button !== 0) {
+            return;
+        }
+        const hadSelectionChange = selectionChangedDuringDrag;
+        leftDragActive = false;
+        selectionChangedDuringDrag = false;
+        if (!hadSelectionChange || disposed || typeof onAutoCopySelection !== "function") {
+            return;
+        }
+        const text = getSelectedText();
+        if (text.length > 0) {
+            onAutoCopySelection(text);
         }
     }
 
@@ -475,9 +513,13 @@ export function createTerminalPane({
             resizeObserver.observe(stageEl);
         }
 
+        if (typeof stageEl.addEventListener === "function") {
+            stageEl.addEventListener("mousedown", onStageMouseDown, true);
+        }
         if (typeof globalThis.addEventListener === "function") {
             globalThis.addEventListener("focus", onWindowFocus);
             globalThis.addEventListener("blur", onWindowBlur);
+            globalThis.addEventListener("mouseup", onWindowMouseUp);
         }
         if (typeof document !== "undefined") {
             document.addEventListener("visibilitychange", onVisibilityChange);
@@ -534,6 +576,16 @@ export function createTerminalPane({
             }
             wsClient?.sendPtyInput(currentTabId, bytes);
         });
+        if (typeof inst.onSelectionChange === "function") {
+            selectionDisposable = inst.onSelectionChange(() => {
+                if (terminal !== inst || disposed) {
+                    return;
+                }
+                if (leftDragActive) {
+                    selectionChangedDuringDrag = true;
+                }
+            });
+        }
 
         applyViewportTransform();
     }
@@ -759,6 +811,8 @@ export function createTerminalPane({
     }
 
     function onWindowBlur() {
+        leftDragActive = false;
+        selectionChangedDuringDrag = false;
         setWindowFocused(false);
     }
 
@@ -1111,9 +1165,13 @@ export function createTerminalPane({
         resizeObserver = null;
         if (paneListenersInstalled) {
             paneListenersInstalled = false;
+            if (typeof stageEl.removeEventListener === "function") {
+                stageEl.removeEventListener("mousedown", onStageMouseDown, true);
+            }
             if (typeof globalThis.removeEventListener === "function") {
                 globalThis.removeEventListener("focus", onWindowFocus);
                 globalThis.removeEventListener("blur", onWindowBlur);
+                globalThis.removeEventListener("mouseup", onWindowMouseUp);
             }
             if (typeof document !== "undefined") {
                 document.removeEventListener("visibilitychange", onVisibilityChange);

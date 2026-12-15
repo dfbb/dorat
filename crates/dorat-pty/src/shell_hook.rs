@@ -15,6 +15,182 @@ pub enum ShellKind {
     Other,
 }
 
+fn split_normalized_path_segments(raw: &str, is_windows: bool) -> (bool, Vec<String>) {
+    let normalized = if is_windows {
+        raw.replace('\\', "/")
+    } else {
+        raw.to_string()
+    };
+    let is_abs = normalized.starts_with('/')
+        || (is_windows
+            && normalized.len() >= 2
+            && normalized.as_bytes()[0].is_ascii_alphabetic()
+            && normalized.as_bytes()[1] == b':');
+    let mut segs: Vec<String> = Vec::new();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            let is_drive_root = is_windows && segs.len() == 1 && segs[0].ends_with(':');
+            if !is_drive_root && !segs.is_empty() {
+                segs.pop();
+            }
+            continue;
+        }
+        segs.push(if is_windows {
+            part.to_ascii_lowercase()
+        } else {
+            part.to_string()
+        });
+    }
+    (is_abs, segs)
+}
+
+fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut missing_tail = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            missing_tail.push(name.to_os_string());
+        }
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut canon) = fs::canonicalize(parent) {
+            for seg in missing_tail.into_iter().rev() {
+                canon.push(seg);
+            }
+            return Some(canon);
+        }
+        cur = parent;
+    }
+    None
+}
+
+fn is_path_inside_dir(candidate: &Path, dir: &Path, is_windows: bool) -> bool {
+    if candidate.as_os_str().is_empty() || dir.as_os_str().is_empty() {
+        return false;
+    }
+    if candidate.starts_with(dir) {
+        return true;
+    }
+    let cand_str = candidate.to_string_lossy();
+    let dir_str = dir.to_string_lossy();
+    let (cand_abs, cand_segs) = split_normalized_path_segments(&cand_str, is_windows);
+    let (dir_abs, dir_segs) = split_normalized_path_segments(&dir_str, is_windows);
+    if cand_abs == dir_abs && !dir_segs.is_empty() && cand_segs.starts_with(&dir_segs) {
+        return true;
+    }
+    if let Ok(canon_dir) = fs::canonicalize(dir)
+        && let Some(canon_cand) = canonicalize_existing_prefix(candidate)
+        && canon_cand.starts_with(&canon_dir)
+    {
+        return true;
+    }
+    false
+}
+
+/// Pure, testable helper for resolving the host user's native shell history file path
+/// while rejecting any path inside `dorat_history_dir` (preventing feedback loops when
+/// `HISTFILE` or `ZDOTDIR` is inherited from an existing Dorat shell).
+pub fn resolve_user_shell_history_path_with_env(
+    shell_kind: ShellKind,
+    dorat_history_dir: &Path,
+    histfile: Option<&str>,
+    zdotdir: Option<&str>,
+    home: Option<&str>,
+    appdata: Option<&str>,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    fn clean_env(val: Option<&str>) -> Option<&str> {
+        val.map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    match shell_kind {
+        ShellKind::Zsh => {
+            if let Some(hf) = clean_env(histfile) {
+                let candidate = PathBuf::from(hf);
+                if !is_path_inside_dir(&candidate, dorat_history_dir, is_windows) {
+                    return Some(candidate);
+                }
+            }
+            let base = clean_env(zdotdir)
+                .filter(|z| !is_path_inside_dir(Path::new(z), dorat_history_dir, is_windows))
+                .or_else(|| clean_env(home))?;
+            let path = PathBuf::from(base).join(".zsh_history");
+            (!is_path_inside_dir(&path, dorat_history_dir, is_windows)).then_some(path)
+        }
+        ShellKind::Bash => {
+            if let Some(hf) = clean_env(histfile) {
+                let candidate = PathBuf::from(hf);
+                if !is_path_inside_dir(&candidate, dorat_history_dir, is_windows) {
+                    return Some(candidate);
+                }
+            }
+            let base = clean_env(home)?;
+            let path = PathBuf::from(base).join(".bash_history");
+            (!is_path_inside_dir(&path, dorat_history_dir, is_windows)).then_some(path)
+        }
+        ShellKind::PowerShell => {
+            let path = if is_windows {
+                let base = clean_env(appdata)?;
+                if cfg!(windows) {
+                    PathBuf::from(base)
+                        .join("Microsoft")
+                        .join("Windows")
+                        .join("PowerShell")
+                        .join("PSReadLine")
+                        .join("ConsoleHost_history.txt")
+                } else {
+                    let trimmed = base.trim_end_matches(['\\', '/']);
+                    PathBuf::from(format!(
+                        "{trimmed}\\Microsoft\\Windows\\PowerShell\\PSReadLine\\ConsoleHost_history.txt"
+                    ))
+                }
+            } else {
+                let base = clean_env(home)?;
+                PathBuf::from(base)
+                    .join(".local")
+                    .join("share")
+                    .join("powershell")
+                    .join("PSReadLine")
+                    .join("ConsoleHost_history.txt")
+            };
+            (!is_path_inside_dir(&path, dorat_history_dir, is_windows)).then_some(path)
+        }
+        ShellKind::Other => None,
+    }
+}
+
+/// Resolves the host user's native shell history file path for `shell_kind` using the
+/// current process environment, ignoring any `HISTFILE`/`ZDOTDIR` located inside
+/// `dorat_history_dir`.
+pub fn resolve_user_shell_history_path(
+    shell_kind: ShellKind,
+    dorat_history_dir: &Path,
+) -> Option<PathBuf> {
+    let histfile = std::env::var("HISTFILE").ok();
+    let zdotdir = std::env::var("ZDOTDIR").ok();
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("USERPROFILE").ok());
+    let appdata = std::env::var("APPDATA").ok();
+    resolve_user_shell_history_path_with_env(
+        shell_kind,
+        dorat_history_dir,
+        histfile.as_deref(),
+        zdotdir.as_deref(),
+        home.as_deref(),
+        appdata.as_deref(),
+        cfg!(windows),
+    )
+}
+
 /// Detects the shell family from an executable path or `argv[0]` string.
 ///
 /// Handles both POSIX (`/`) and Windows (`\`) path separators on any host OS,
@@ -674,8 +850,16 @@ if [[ -n "${DORAT_HISTFILE:-}" && -d "${DORAT_HISTFILE:h}" ]]; then
   HISTFILE="$DORAT_HISTFILE"
   HISTSIZE="${DORAT_HISTSIZE:-2000}"
   SAVEHIST="${DORAT_HISTSIZE:-2000}"
+  __dorat_had_ext_hist=0
+  if [[ -o extended_history ]]; then
+    __dorat_had_ext_hist=1
+  fi
   unsetopt SHARE_HISTORY 2>/dev/null
   setopt APPEND_HISTORY INC_APPEND_HISTORY
+  if [[ "$__dorat_had_ext_hist" == "1" ]]; then
+    setopt EXTENDED_HISTORY
+  fi
+  unset __dorat_had_ext_hist
 fi
 if [[ -o login && -n "${DORAT_ZDOTDIR:-}" ]]; then
   if (( $+parameters[ZDOTDIR] )); then
@@ -704,8 +888,16 @@ if [[ -n "${DORAT_HISTFILE:-}" && -d "${DORAT_HISTFILE:h}" ]]; then
   HISTFILE="$DORAT_HISTFILE"
   HISTSIZE="${DORAT_HISTSIZE:-2000}"
   SAVEHIST="${DORAT_HISTSIZE:-2000}"
+  __dorat_had_ext_hist=0
+  if [[ -o extended_history ]]; then
+    __dorat_had_ext_hist=1
+  fi
   unsetopt SHARE_HISTORY 2>/dev/null
   setopt APPEND_HISTORY INC_APPEND_HISTORY
+  if [[ "$__dorat_had_ext_hist" == "1" ]]; then
+    setopt EXTENDED_HISTORY
+  fi
+  unset __dorat_had_ext_hist
 fi
 unset DORAT_ZDOTDIR DORAT_ORIG_ZDOTDIR DORAT_HAD_ZDOTDIR
 "#;

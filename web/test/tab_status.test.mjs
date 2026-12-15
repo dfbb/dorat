@@ -21,8 +21,11 @@ import {
     createTabStripController,
     sanitizeTabDisplayTitle,
     formatTabTitle,
+    formatWorkspaceLabel,
+    copyTextToClipboard,
     performCreateTab,
 } from "../js/app.js";
+import { createTerminalPane } from "../js/terminal.js";
 
 function createFakeTimerHarness(startMs = 1000) {
     let nowMs = startMs;
@@ -908,4 +911,208 @@ test("performCreateTab sends source_tab_id and cwd only when active tab belongs 
         cell_w_px: 9,
         cell_h_px: 18,
     });
+});
+
+test("formatWorkspaceLabel returns trimmed name or plain Workspace without numeric index, and popover omits ws-row-count", () => {
+    assert.equal(formatWorkspaceLabel({ name: "  Backend  " }, 0), "Backend");
+    assert.equal(formatWorkspaceLabel({ name: "Workspace-1" }, 1), "Workspace-1");
+    assert.equal(formatWorkspaceLabel({ name: null }, 0), "Workspace");
+    assert.equal(formatWorkspaceLabel({ name: "   " }, 3), "Workspace");
+    assert.equal(formatWorkspaceLabel(null, 5), "Workspace");
+
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const appSrc = fs.readFileSync(path.join(dir, "..", "js", "app.js"), "utf8");
+    assert.doesNotMatch(appSrc, /ws-row-count/);
+});
+
+test("createTerminalPane auto-copies drag selection on left mouseup without clearing selection or duplicating on plain click", () => {
+    const stageListeners = new Map();
+    const globalListeners = new Map();
+    const origAdd = globalThis.addEventListener;
+    const origRemove = globalThis.removeEventListener;
+
+    globalThis.addEventListener = (type, fn) => {
+        if (!globalListeners.has(type)) globalListeners.set(type, new Set());
+        globalListeners.get(type).add(fn);
+    };
+    globalThis.removeEventListener = (type, fn) => {
+        globalListeners.get(type)?.delete(fn);
+    };
+
+    try {
+        const stageEl = {
+            clientWidth: 960,
+            clientHeight: 600,
+            getBoundingClientRect: () => ({ width: 960, height: 600 }),
+            classList: { toggle() {} },
+            addEventListener(type, fn) {
+                if (!stageListeners.has(type)) stageListeners.set(type, new Set());
+                stageListeners.get(type).add(fn);
+            },
+            removeEventListener(type, fn) {
+                stageListeners.get(type)?.delete(fn);
+            },
+        };
+        const mountEl = { style: {}, replaceChildren() {} };
+        const wsClient = {
+            isConnected: () => true,
+            attachTab() {},
+            detachTab() {},
+            resizeTab() {},
+            setFocus() {},
+            sendPtyInput() {},
+        };
+
+        let termInst = null;
+        let clearCount = 0;
+        class SelectableTerminal {
+            constructor(opts) {
+                this.cols = opts.cols;
+                this.rows = opts.rows;
+                this.options = { ...opts };
+                this._sel = "";
+                this._selListeners = new Set();
+                this._core = { _renderService: { dimensions: { css: { cell: { width: 8, height: 16 } } } } };
+                this.parser = {
+                    registerCsiHandler: () => ({ dispose() {} }),
+                    registerOscHandler: () => ({ dispose() {} }),
+                    registerDcsHandler: () => ({ dispose() {} }),
+                };
+                termInst = this;
+            }
+            loadAddon() {}
+            open() {}
+            onData() { return { dispose() {} }; }
+            onBinary() { return { dispose() {} }; }
+            onSelectionChange(cb) {
+                this._selListeners.add(cb);
+                return { dispose: () => this._selListeners.delete(cb) };
+            }
+            triggerSelection(text) {
+                this._sel = text;
+                for (const cb of this._selListeners) cb();
+            }
+            hasSelection() { return this._sel.length > 0; }
+            getSelection() { return this._sel; }
+            clearSelection() {
+                clearCount += 1;
+                this._sel = "";
+            }
+            resize(c, r) { this.cols = c; this.rows = r; }
+            reset() {}
+            write(_d, cb) { cb?.(); }
+            focus() {}
+            dispose() {}
+        }
+
+        const copied = [];
+        const pane = createTerminalPane({
+            stageEl,
+            mountEl,
+            wsClient,
+            allowScale: false,
+            onAutoCopySelection: (text) => copied.push(text),
+            TerminalImpl: SelectableTerminal,
+            FitAddonImpl: class { activate() {} dispose() {} },
+        });
+        pane.attachTab("tab-auto-copy", { isReconnect: false });
+
+        const fireStage = (type, ev) => {
+            for (const fn of stageListeners.get(type) ?? []) fn(ev);
+        };
+        const fireGlobal = (type, ev) => {
+            for (const fn of globalListeners.get(type) ?? []) fn(ev);
+        };
+
+        // 1. Left-mouse drag selection -> copies once on mouseup, does NOT clear selection.
+        fireStage("mousedown", { button: 0 });
+        termInst.triggerSelection("cargo test -p dorat-pty");
+        fireGlobal("mouseup", { button: 0 });
+        assert.deepEqual(copied, ["cargo test -p dorat-pty"]);
+        assert.equal(clearCount, 0);
+        assert.equal(pane.getSelectedText(), "cargo test -p dorat-pty");
+
+        // 2. Plain left click without selection change -> must NOT re-copy existing selection.
+        fireStage("mousedown", { button: 0 });
+        fireGlobal("mouseup", { button: 0 });
+        assert.deepEqual(copied, ["cargo test -p dorat-pty"]);
+
+        // 3. Right-click -> ignored.
+        fireStage("mousedown", { button: 2 });
+        termInst.triggerSelection("ignored right click");
+        fireGlobal("mouseup", { button: 2 });
+        assert.deepEqual(copied, ["cargo test -p dorat-pty"]);
+
+        // 4. Left-drag ending in empty selection -> must NOT copy.
+        fireStage("mousedown", { button: 0 });
+        termInst.triggerSelection("");
+        fireGlobal("mouseup", { button: 0 });
+        assert.deepEqual(copied, ["cargo test -p dorat-pty"]);
+
+        pane.dispose();
+    } finally {
+        globalThis.addEventListener = origAdd;
+        globalThis.removeEventListener = origRemove;
+    }
+});
+
+test("copyTextToClipboard HTTP fallback restores terminal focus only when terminal was focused", async () => {
+    let restoreCount = 0;
+    let copiedViaExec = "";
+    const termInput = { id: "xterm-textarea" };
+    const modalInput = { id: "modal-input" };
+    const terminalMountEl = {
+        contains(el) {
+            return el === termInput;
+        },
+    };
+    const makeDoc = (activeEl) => ({
+        activeElement: activeEl,
+        body: {
+            appendChild(el) {
+                this.lastChild = el;
+            },
+        },
+        createElement(tag) {
+            assert.equal(tag, "textarea");
+            return {
+                value: "",
+                style: {},
+                setAttribute() {},
+                select() {
+                    copiedViaExec = this.value;
+                },
+                remove() {
+                    this.removed = true;
+                },
+            };
+        },
+        execCommand(cmd) {
+            return cmd === "copy";
+        },
+    });
+
+    const ok1 = await copyTextToClipboard("hello http", {
+        nav: {},
+        doc: makeDoc(termInput),
+        terminalMountEl,
+        onRestoreFocus: () => {
+            restoreCount += 1;
+        },
+    });
+    assert.equal(ok1, true);
+    assert.equal(copiedViaExec, "hello http");
+    assert.equal(restoreCount, 1);
+
+    // When focus was elsewhere (e.g. a modal input), fallback must NOT steal focus back to terminal.
+    const ok2 = await copyTextToClipboard("from modal", {
+        nav: {},
+        doc: makeDoc(modalInput),
+        terminalMountEl,
+        onRestoreFocus: () => {
+            restoreCount += 1;
+        },
+    });
+    assert.equal(ok2, true);
+    assert.equal(restoreCount, 1);
 });

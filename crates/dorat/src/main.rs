@@ -324,6 +324,7 @@ fn main() -> ExitCode {
                 enable_cloudflare_tunnel,
                 replace_existing: true,
                 replace_all_user_servers: is_default_state_dir,
+                user_history_sync: true,
                 ..ServerOpts::default()
             };
             match rt.block_on(run_server(opts)) {

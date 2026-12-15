@@ -176,11 +176,63 @@ export function normalizeTabCustomTitle(rawTitle) {
     return trimmed.length > 0 ? trimmed : null;
 }
 
-export function formatWorkspaceLabel(ws, index = 0) {
+export function formatWorkspaceLabel(ws) {
     if (ws?.name && ws.name.trim()) {
         return ws.name.trim();
     }
-    return t("workspace.default_name", { index: index + 1 });
+    return "Workspace";
+}
+
+export async function copyTextToClipboard(
+    text,
+    {
+        nav = globalThis.navigator,
+        doc = globalThis.document,
+        terminalMountEl = null,
+        onRestoreFocus = null,
+    } = {},
+) {
+    if (!text) {
+        return false;
+    }
+    try {
+        if (nav?.clipboard && typeof nav.clipboard.writeText === "function") {
+            await nav.clipboard.writeText(text);
+            return true;
+        }
+    } catch {
+        // Fallback below when Clipboard API is blocked over non-HTTPS origins.
+    }
+    if (!doc || typeof doc.createElement !== "function" || !doc.body) {
+        return false;
+    }
+    const wasTerminalFocused = Boolean(
+        terminalMountEl &&
+            typeof terminalMountEl.contains === "function" &&
+            doc.activeElement &&
+            terminalMountEl.contains(doc.activeElement),
+    );
+    try {
+        const ta = doc.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "readonly");
+        ta.style.position = "fixed";
+        ta.style.top = "-9999px";
+        ta.style.left = "-9999px";
+        doc.body.appendChild(ta);
+        ta.select();
+        const ok = doc.execCommand?.("copy") ?? false;
+        ta.remove();
+        if (wasTerminalFocused) {
+            onRestoreFocus?.();
+        }
+        return Boolean(ok);
+    } catch {
+        if (wasTerminalFocused) {
+            onRestoreFocus?.();
+        }
+        return false;
+    }
 }
 
 const LEADING_SPINNER_GLYPH_RE =
@@ -1324,33 +1376,11 @@ function initApp() {
         }
     }
 
-    async function copyTextToClipboard(text) {
-        if (!text) {
-            return false;
-        }
-        try {
-            if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-                await navigator.clipboard.writeText(text);
-                return true;
-            }
-        } catch {
-            // Fallback below when Clipboard API is blocked over non-HTTPS origins.
-        }
-        try {
-            const ta = document.createElement("textarea");
-            ta.value = text;
-            ta.setAttribute("readonly", "readonly");
-            ta.style.position = "fixed";
-            ta.style.top = "-9999px";
-            ta.style.left = "-9999px";
-            document.body.appendChild(ta);
-            ta.select();
-            const ok = document.execCommand?.("copy") ?? false;
-            ta.remove();
-            return Boolean(ok);
-        } catch {
-            return false;
-        }
+    async function copyToClipboard(text) {
+        return copyTextToClipboard(text, {
+            terminalMountEl: dom.terminalMount,
+            onRestoreFocus: () => terminalPane?.focus?.(),
+        });
     }
 
     // Local per-client view state
@@ -1833,14 +1863,7 @@ function initApp() {
             nameSpan.className = "ws-row-name";
             nameSpan.textContent = wsLabel;
 
-            const countSpan = document.createElement("span");
-            countSpan.className = "ws-row-count";
-            countSpan.textContent =
-                tabCount === 1
-                    ? t("workspace.tab_count_one")
-                    : t("workspace.tab_count_other", { count: tabCount });
-
-            mainBtn.append(nameSpan, countSpan);
+            mainBtn.append(nameSpan);
             row.appendChild(mainBtn);
 
             const actions = document.createElement("div");
@@ -2375,6 +2398,9 @@ function initApp() {
                         });
                     }
                 },
+                onAutoCopySelection(text) {
+                    void copyToClipboard(text);
+                },
             });
         }
 
@@ -2562,7 +2588,7 @@ function initApp() {
         e.stopPropagation();
         const text = state.contextMenu?.selectedText || "";
         closeContextMenu();
-        await copyTextToClipboard(text);
+        await copyToClipboard(text);
         terminalPane?.focus();
     });
 

@@ -1248,8 +1248,8 @@ async fn test_named_workspace_restart_recovery_and_tab_restart_keeps_buffer() {
         .expect("EmptyNamed workspace restored");
     let restored_unnamed = wss
         .iter()
-        .find(|w| w.name.is_none())
-        .expect("initial unnamed workspace restored");
+        .find(|w| w.name.as_deref() == Some(dorat_core::workspace::DEFAULT_WORKSPACE_NAME))
+        .expect("initial default workspace restored");
     assert_eq!(restored_work.tab_ids, vec![work_tab_id.clone()]);
     assert!(
         restored_empty.tab_ids.is_empty(),
@@ -5795,4 +5795,470 @@ async fn test_dormant_wake_preserves_partial_non_prompt_output_with_crlf() {
     );
 
     mgr2.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_create_tab_inserts_immediately_after_source_tab() {
+    let tmp = TempDirGuard::new("create-tab-after");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+
+    let mgr = ServerManager::new(opts).expect("create server manager");
+    let (cid, mut out) = mgr.register_client(true, None);
+    mgr.process_client_control(
+        cid,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut out);
+
+    let (wss0, _, _) = mgr.workspaces_snapshot();
+    let ws_id = wss0[0].id.clone();
+    let tab_a = wss0[0].tab_ids[0].clone();
+
+    // Create Tab B after Tab A -> [A, B]
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateTab {
+            workspace_id: ws_id.clone(),
+            source_tab_id: Some(tab_a.clone()),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+    let (wss1, _, _) = mgr.workspaces_snapshot();
+    let tab_b = wss1[0]
+        .tab_ids
+        .iter()
+        .find(|id| *id != &tab_a)
+        .unwrap()
+        .clone();
+    assert_eq!(wss1[0].tab_ids, vec![tab_a.clone(), tab_b.clone()]);
+
+    // Create Tab C after Tab B -> [A, B, C]
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateTab {
+            workspace_id: ws_id.clone(),
+            source_tab_id: Some(tab_b.clone()),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+    let (wss2, _, _) = mgr.workspaces_snapshot();
+    let tab_c = wss2[0]
+        .tab_ids
+        .iter()
+        .find(|id| *id != &tab_a && *id != &tab_b)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        wss2[0].tab_ids,
+        vec![tab_a.clone(), tab_b.clone(), tab_c.clone()]
+    );
+
+    // Create Tab D with source_tab_id = Some(tab_a) -> inserted immediately after A: [A, D, B, C]
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateTab {
+            workspace_id: ws_id.clone(),
+            source_tab_id: Some(tab_a.clone()),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+    let (wss3, _, _) = mgr.workspaces_snapshot();
+    let tab_d = wss3[0]
+        .tab_ids
+        .iter()
+        .find(|id| *id != &tab_a && *id != &tab_b && *id != &tab_c)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        wss3[0].tab_ids,
+        vec![tab_a.clone(), tab_d.clone(), tab_b.clone(), tab_c.clone()],
+        "new tab must be inserted immediately after explicit source_tab_id"
+    );
+
+    // Attach to Tab B, then CreateTab with source_tab_id = None -> falls back to viewed_tab_id (B): [A, D, B, E, C]
+    mgr.process_client_control(
+        cid,
+        ClientControl::AttachTab {
+            tab_id: tab_b.clone(),
+            last_seq: None,
+            prefer_snapshot: true,
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateTab {
+            workspace_id: ws_id.clone(),
+            source_tab_id: None,
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+    let (wss4, _, _) = mgr.workspaces_snapshot();
+    let tab_e = wss4[0]
+        .tab_ids
+        .iter()
+        .find(|id| *id != &tab_a && *id != &tab_b && *id != &tab_c && *id != &tab_d)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        wss4[0].tab_ids,
+        vec![tab_a, tab_d, tab_b, tab_e, tab_c],
+        "new tab with source_tab_id=None must insert immediately after client's viewed_tab_id"
+    );
+
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_normalize_shell_osc_title_extracts_basename_and_preserves_app_titles() {
+    use dorat_server::manager::normalize_shell_osc_title;
+
+    // 1. Windows default shell executable titles reset to "" (NEVER "pwsh.exe").
+    assert_eq!(
+        normalize_shell_osc_title(
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+            Some(r"C:\Users\alice\dorat"),
+            Some("dorat"),
+            Some("pwsh.exe"),
+        ),
+        ""
+    );
+    assert_eq!(
+        normalize_shell_osc_title(
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            Some(r"C:\Users\alice\dorat"),
+            Some("dorat"),
+            Some("powershell.exe"),
+        ),
+        ""
+    );
+
+    // 2. Path-like titles extract basename via cwd_display_leaf.
+    assert_eq!(
+        normalize_shell_osc_title("/Users/dfbb/Sites/apps/dorat", None, None, None),
+        "dorat"
+    );
+    assert_eq!(
+        normalize_shell_osc_title("~/Sites/apps/dorat/", None, None, None),
+        "dorat"
+    );
+    assert_eq!(
+        normalize_shell_osc_title(
+            r"C:\Users\alice\projects\dorat",
+            Some(r"C:\Users\alice\projects\dorat"),
+            None,
+            Some("pwsh.exe"),
+        ),
+        "dorat"
+    );
+    assert_eq!(
+        normalize_shell_osc_title("dfbb@mac:/Users/dfbb/Sites/apps/dorat", None, None, None),
+        "dorat"
+    );
+    assert_eq!(
+        normalize_shell_osc_title("dfbb@mac: ~/Sites/apps/dorat", None, None, None),
+        "dorat"
+    );
+    assert_eq!(
+        normalize_shell_osc_title("~", Some("/Users/dfbb"), None, None),
+        "dfbb"
+    );
+    assert_eq!(
+        normalize_shell_osc_title("~/", Some("/Users/dfbb"), None, None),
+        "dfbb"
+    );
+    assert_eq!(
+        normalize_shell_osc_title("dfbb@mac: ~", Some("/Users/dfbb"), None, None),
+        "dfbb"
+    );
+    assert_eq!(normalize_shell_osc_title("~", None, None, None), "~");
+
+    // 3. Preserve creation deduplication suffix (e.g. `dorat-1`) while still in creation dir.
+    assert_eq!(
+        normalize_shell_osc_title(
+            "/Users/dfbb/Sites/apps/dorat",
+            Some("/Users/dfbb/Sites/apps/dorat"),
+            Some("dorat-1"),
+            None,
+        ),
+        "dorat-1"
+    );
+    assert_eq!(
+        normalize_shell_osc_title(
+            "dfbb@mac: ~/Sites/apps/dorat",
+            Some("/Users/dfbb/Sites/apps/dorat"),
+            Some("dorat-1"),
+            None,
+        ),
+        "dorat-1"
+    );
+    // Moving to a different directory drops the creation suffix.
+    assert_eq!(
+        normalize_shell_osc_title(
+            "/Users/dfbb/Sites/apps/other",
+            Some("/Users/dfbb/Sites/apps/other"),
+            Some("dorat-1"),
+            None,
+        ),
+        "other"
+    );
+
+    // 4. URLs, relative branch slashes, and app titles MUST remain verbatim.
+    assert_eq!(
+        normalize_shell_osc_title("https://github.com/org/dorat", None, None, None),
+        "https://github.com/org/dorat"
+    );
+    assert_eq!(
+        normalize_shell_osc_title("feat/ui", None, None, None),
+        "feat/ui"
+    );
+    assert_eq!(
+        normalize_shell_osc_title("Claude Code", None, None, None),
+        "Claude Code"
+    );
+    assert_eq!(
+        normalize_shell_osc_title("vim Cargo.toml", None, None, None),
+        "vim Cargo.toml"
+    );
+    assert_eq!(
+        normalize_shell_osc_title("codex", None, None, None),
+        "codex"
+    );
+    assert_eq!(
+        normalize_shell_osc_title("user@host: vim /etc/hosts", None, None, None),
+        "user@host: vim /etc/hosts"
+    );
+
+    // 5. End-to-end wiring via ServerManager OSC 2 injection.
+    let tmp = TempDirGuard::new("osc-title-basename");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+    let mgr = ServerManager::new(opts).expect("create server manager");
+    let (_, tabs0, _) = mgr.workspaces_snapshot();
+    let tab_id = tabs0[0].id.clone();
+
+    mgr.inject_tab_output(&tab_id, b"\x1b]2;alice@dev: /var/tmp/my_service\x07".to_vec());
+    let (_, tabs1, _) = mgr.workspaces_snapshot();
+    assert_eq!(
+        tabs1.iter().find(|t| t.id == tab_id).unwrap().title,
+        "my_service"
+    );
+
+    mgr.inject_tab_output(&tab_id, b"\x1b]2;Claude Code\x07".to_vec());
+    let (_, tabs2, _) = mgr.workspaces_snapshot();
+    assert_eq!(
+        tabs2.iter().find(|t| t.id == tab_id).unwrap().title,
+        "Claude Code"
+    );
+
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_shell_history_inherits_user_history_preserves_raw_bytes_and_appends_once_on_close() {
+    let tmp = TempDirGuard::new("user-history-sync");
+    let fake_user_hist = tmp.path.join("fake_user_zsh_history");
+
+    // Pre-populate fake user history with Zsh extended entries including non-UTF-8 metafied bytes
+    // (0x83 followed by byte ^ 0x20) to verify 100% raw-byte preservation.
+    let seed_entry_1: &[u8] = b": 1700000001:0;echo \xe4\xb8\x83\x83\xa0\n";
+    let seed_entry_2: &[u8] = b": 1700000002:0;git status\n";
+    let mut initial_user_bytes = Vec::new();
+    initial_user_bytes.extend_from_slice(seed_entry_1);
+    initial_user_bytes.extend_from_slice(seed_entry_2);
+    std::fs::write(&fake_user_hist, &initial_user_bytes).unwrap();
+
+    let mut opts = tmp.opts();
+    opts.user_history_sync = true;
+    opts.user_history_override = Some(fake_user_hist.clone());
+    std::fs::write(
+        &opts.config_path,
+        "shell = \"/bin/sh\"\n\n[history]\nenabled = true\nshell_max_entries = 1000\n",
+    )
+    .unwrap();
+
+    let mgr = ServerManager::new(opts.clone()).expect("create server manager");
+    let (cid, mut out) = mgr.register_client(true, None);
+    mgr.process_client_control(
+        cid,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut out);
+
+    let (wss0, _, _) = mgr.workspaces_snapshot();
+    let ws_id = wss0[0].id.clone();
+    let tab1_id = wss0[0].tab_ids[0].clone();
+    let tab1_dir = opts.history_dir.join(&tab1_id);
+    let tab1_hist = tab1_dir.join("shell_history");
+
+    // 1. Initial tab inherited raw bytes verbatim (including Zsh metafied bytes) + 0o600 + watermark.
+    let tab1_raw = std::fs::read(&tab1_hist).expect("tab1 shell_history must be seeded");
+    assert_eq!(tab1_raw, initial_user_bytes);
+    assert!(
+        tab1_dir.join(".history_watermark").is_file(),
+        "seeded tab must write .history_watermark"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&tab1_hist).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let wm_mode = std::fs::metadata(tab1_dir.join(".history_watermark"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(wm_mode, 0o600);
+    }
+
+    // 2. Append a new metafied command to Tab 1 and verify double-flush idempotency.
+    let new_metafied_cmd: &[u8] = b": 1700000003:0;echo \x83\x9f\xe6\x96\x87\n";
+    let mut tab1_updated = tab1_raw;
+    tab1_updated.extend_from_slice(new_metafied_cmd);
+    std::fs::write(&tab1_hist, &tab1_updated).unwrap();
+
+    mgr.flush_tab_shell_history_to_user(&tab1_id, None);
+    mgr.flush_tab_shell_history_to_user(&tab1_id, None);
+
+    let user_after_double_flush = std::fs::read(&fake_user_hist).unwrap();
+    let mut expected_after_flush = initial_user_bytes;
+    expected_after_flush.extend_from_slice(new_metafied_cmd);
+    assert_eq!(
+        user_after_double_flush, expected_after_flush,
+        "double flush must append new raw metafied bytes exactly once"
+    );
+
+    // 3. Simulate Bash 3.2 `history -w` rolling rewrite: oldest entry evicted so file shrinks
+    //    while tail anchor (`: 1700000003:0;echo ...`) remains followed by a new command.
+    let post_rewrite_cmd: &[u8] = b": 1700000004:0;echo after_bash32_rewrite\n";
+    let mut rewritten = Vec::new();
+    rewritten.extend_from_slice(seed_entry_2);
+    rewritten.extend_from_slice(new_metafied_cmd);
+    rewritten.extend_from_slice(post_rewrite_cmd);
+    std::fs::write(&tab1_hist, &rewritten).unwrap();
+
+    // Create Tab 2 from Tab 1 BEFORE closing Tab 1 -> Tab 2 inherits user history + Tab 1's
+    // post-watermark command (`after_bash32_rewrite`), anchored so Tab 2 won't duplicate it.
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateTab {
+            workspace_id: ws_id.clone(),
+            source_tab_id: Some(tab1_id.clone()),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+    let (wss1, _, _) = mgr.workspaces_snapshot();
+    let tab2_id = wss1[0]
+        .tab_ids
+        .iter()
+        .find(|id| *id != &tab1_id)
+        .unwrap()
+        .clone();
+    let tab2_hist = opts.history_dir.join(&tab2_id).join("shell_history");
+    let tab2_raw = std::fs::read(&tab2_hist).expect("tab2 shell_history must be seeded");
+    assert!(
+        tab2_raw
+            .windows(post_rewrite_cmd.len())
+            .any(|w| w == post_rewrite_cmd),
+        "Tab 2 must inherit Tab 1's unflushed post-watermark command"
+    );
+
+    // Close Tab 1 -> flushes `post_rewrite_cmd` once before removing Tab 1 dir.
+    mgr.process_client_control(
+        cid,
+        ClientControl::CloseTab {
+            tab_id: tab1_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let user_after_tab1_close = std::fs::read(&fake_user_hist).unwrap();
+    let mut expected_after_tab1_close = expected_after_flush;
+    expected_after_tab1_close.extend_from_slice(post_rewrite_cmd);
+    assert_eq!(
+        user_after_tab1_close, expected_after_tab1_close,
+        "CloseTab after Bash 3.2 history -w rewrite must append ONLY post-anchor delta once"
+    );
+
+    // Append a Tab 2-specific command and verify shutdown flushes it once without duplicating Tab 1's delta.
+    let tab2_cmd: &[u8] = b": 1700000005:0;echo tab2_only_cmd\n";
+    let mut tab2_updated = tab2_raw;
+    tab2_updated.extend_from_slice(tab2_cmd);
+    std::fs::write(&tab2_hist, &tab2_updated).unwrap();
+
+    mgr.shutdown();
+
+    let user_after_shutdown = std::fs::read(&fake_user_hist).unwrap();
+    let mut expected_after_shutdown = expected_after_tab1_close;
+    expected_after_shutdown.extend_from_slice(tab2_cmd);
+    assert_eq!(
+        user_after_shutdown, expected_after_shutdown,
+        "shutdown must flush Tab 2's own delta once without duplicating inherited history"
+    );
+
+    // Cold-start Server #2 + shutdown again -> watermark was re-anchored post-compaction, so zero duplicates!
+    let mgr2 = ServerManager::new(opts).expect("start server #2");
+    mgr2.shutdown();
+    let user_after_second_shutdown = std::fs::read(&fake_user_hist).unwrap();
+    assert_eq!(
+        user_after_second_shutdown, expected_after_shutdown,
+        "second shutdown must be strictly idempotent after post-compaction watermark re-anchor"
+    );
 }
