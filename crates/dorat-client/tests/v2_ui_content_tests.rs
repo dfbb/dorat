@@ -3755,14 +3755,18 @@ fn test_workspace_popover_omits_tab_count_and_topbar_renders_far_right_workspace
     assert_eq!(ws2_btn.label, DEFAULT_WORKSPACE_NAME);
     assert!(!ws2_btn.label.contains("(2)"));
 
-    // 2. macOS far-right workspace title: right-aligned to win_w - 8.0, [+] immediately left, WindowDrag hit test.
+    // 2. macOS right controls: `[WorkspaceName] [+]` with `[+]` right-aligned to win_w - 8.0,
+    //    workspace title 4pt left of `[+]`, and WindowDrag hit test on workspace title.
     assert_eq!(mac.workspace_title_text, "Backend");
     let mac_ws = mac
         .workspace_title_rect
         .expect("macOS workspace_title_rect present");
-    assert!((mac_ws.right() - (1200.0 - 8.0)).abs() < 0.01);
+    assert!((mac.new_tab_button.rect.right() - (1200.0 - 8.0)).abs() < 0.01);
     assert!(mac_ws.w <= 1200.0 * 0.28 + 0.01);
-    assert!((mac_ws.x - mac.new_tab_button.rect.right() - 4.0).abs() < 0.01);
+    assert!((mac.new_tab_button.rect.x - mac_ws.right() - 4.0).abs() < 0.01);
+    assert!((mac.drag_gap_rect.right() - mac_ws.x).abs() < 0.01);
+    assert_eq!(mac.new_tab_button.rect.w, mac.settings_button.rect.w);
+    assert_eq!(mac.new_tab_button.rect.h, mac.settings_button.rect.h);
     let mac_no_pop = ChromeLayout::compute(
         PlatformChrome::MacOs,
         1200.0,
@@ -3776,8 +3780,15 @@ fn test_workspace_popover_omits_tab_count_and_topbar_renders_far_right_workspace
         mac_no_pop.hit_test(mac_ws.x + mac_ws.w * 0.5, mac_ws.y + mac_ws.h * 0.5),
         HitTarget::WindowDrag
     );
+    assert_eq!(
+        mac_no_pop.hit_test(
+            mac_no_pop.new_tab_button.rect.x + mac_no_pop.new_tab_button.rect.w * 0.5,
+            mac_no_pop.new_tab_button.rect.y + mac_no_pop.new_tab_button.rect.h * 0.5,
+        ),
+        HitTarget::NewTabButton
+    );
 
-    // 3. Windows far-right workspace title: right-aligned left of caption_min (cap_x0 - 8.0), [+] left of it.
+    // 3. Windows right controls: `[WorkspaceName] [+] [—][□][×]` with `[+]` right-aligned at cap_x0 - 8.0.
     let win_state = ChromeViewState {
         popover: PopoverKind::None,
         is_macos: false,
@@ -3788,12 +3799,42 @@ fn test_workspace_popover_omits_tab_count_and_topbar_renders_far_right_workspace
     let win_ws = win
         .workspace_title_rect
         .expect("Windows workspace_title_rect present");
-    assert!((win_ws.right() - (c_min.rect.x - 8.0)).abs() < 0.01);
-    assert!((win_ws.x - win.new_tab_button.rect.right() - 4.0).abs() < 0.01);
+    assert!((win.new_tab_button.rect.right() - (c_min.rect.x - 8.0)).abs() < 0.01);
+    assert!((win.new_tab_button.rect.x - win_ws.right() - 4.0).abs() < 0.01);
+    assert!((win.drag_gap_rect.right() - win_ws.x).abs() < 0.01);
     assert_eq!(
         win.hit_test(win_ws.x + win_ws.w * 0.5, win_ws.y + win_ws.h * 0.5),
         HitTarget::WindowDrag
     );
+    assert_eq!(
+        win.hit_test(
+            win.new_tab_button.rect.x + win.new_tab_button.rect.w * 0.5,
+            win.new_tab_button.rect.y + win.new_tab_button.rect.h * 0.5,
+        ),
+        HitTarget::NewTabButton
+    );
+
+    // 3b. Many tabs never overlap workspace_title_rect or new_tab_button.
+    let many_tabs: Vec<_> = (0..12)
+        .map(|i| make_tab(&format!("mt-{i}"), "ws1", &format!("tab-{i}")))
+        .collect();
+    let many_state = ChromeViewState {
+        popover: PopoverKind::None,
+        tabs: many_tabs,
+        ..state.clone()
+    };
+    let many_mac = ChromeLayout::compute(PlatformChrome::MacOs, 1000.0, 700.0, &many_state);
+    let many_ws = many_mac
+        .workspace_title_rect
+        .expect("workspace_title_rect present with many tabs");
+    for tab in &many_mac.tabs {
+        assert!(
+            tab.rect.right() <= many_ws.x - 5.9,
+            "tab right ({}) must stay clear of workspace_title_rect.x ({})",
+            tab.rect.right(),
+            many_ws.x
+        );
+    }
 
     // 4. Ultra-narrow window (< 28pt remaining) omits workspace_title_rect cleanly.
     let narrow = ChromeLayout::compute(PlatformChrome::MacOs, 150.0, 200.0, &win_state);
@@ -3832,6 +3873,30 @@ fn test_workspace_popover_omits_tab_count_and_topbar_renders_far_right_workspace
         dx > 12.0,
         "workspace title horizontal advance must scale with target_height_pt / ui_cell_h, got {dx}"
     );
+
+    // 6. Topbar settings, tab close, and new-tab icons render at identical size (18x18pt).
+    let settings_icon = scene
+        .overlay_icons
+        .iter()
+        .find(|i| i.atlas == IconAtlasKind::Ui && i.icon_index == UiIconId::Settings.index())
+        .expect("settings icon");
+    let new_tab_icon = scene
+        .overlay_icons
+        .iter()
+        .find(|i| i.atlas == IconAtlasKind::Ui && i.icon_index == UiIconId::Plus.index())
+        .expect("new tab icon");
+    let close_icons: Vec<_> = scene
+        .overlay_icons
+        .iter()
+        .filter(|i| i.atlas == IconAtlasKind::Ui && i.icon_index == UiIconId::Close.index())
+        .collect();
+    assert!(!close_icons.is_empty(), "expected at least one tab close icon");
+    assert_eq!(new_tab_icon.w, settings_icon.w);
+    assert_eq!(new_tab_icon.h, settings_icon.h);
+    for close_icon in &close_icons {
+        assert_eq!(close_icon.w, settings_icon.w);
+        assert_eq!(close_icon.h, settings_icon.h);
+    }
 }
 
 #[test]

@@ -928,7 +928,7 @@ export function createTabStripController({
                 const closeBtn = doc.createElement("button");
                 closeBtn.type = "button";
                 closeBtn.className = "tab-close-btn";
-                closeBtn.appendChild(createUiIconSvg("close", 13, doc));
+                closeBtn.appendChild(createUiIconSvg("close", 16, doc));
                 closeBtn.title = t("tab.close_title");
                 closeBtn.setAttribute(
                     "aria-label",

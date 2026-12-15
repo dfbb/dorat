@@ -1,8 +1,8 @@
 //! Shared UI Chrome layout and hit-testing for macOS and Windows desktop windows.
 //!
 //! Enforces the locked left-to-right top bar order:
-//! - macOS:   `[● ● ●] [ <ws-icon> ] [ ⚙ ] [ Tab 1 × ] [ Tab 2 × ] ... [WindowDrag gap] [ + ] [WorkspaceName]`
-//! - Windows: `[ <ws-icon> ] [ ⚙ ] [ Tab 1 × ] [ Tab 2 × ] ... [WindowDrag gap] [ + ] [WorkspaceName] [ — ][ □ ][ × ]`
+//! - macOS:   `[● ● ●] [ <ws-icon> ] [ ⚙ ] [ Tab 1 × ] [ Tab 2 × ] ... [WindowDrag gap] [WorkspaceName] [ + ]`
+//! - Windows: `[ <ws-icon> ] [ ⚙ ] [ Tab 1 × ] [ Tab 2 × ] ... [WindowDrag gap] [WorkspaceName] [ + ] [ — ][ □ ][ × ]`
 
 use dorat_core::Rgb;
 use dorat_core::config::{Config, DEFAULT_UI_FONT_SIZE, MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE};
@@ -407,8 +407,8 @@ pub const TERMINAL_BOTTOM_PADDING_PT: f32 = 4.0;
 
 pub const EXIT_BANNER_HEIGHT: f32 = 34.0;
 const WORKSPACE_BTN_W: f32 = 30.0;
-const NEW_TAB_BTN_W: f32 = 30.0;
 const SETTINGS_BTN_W: f32 = 30.0;
+const NEW_TAB_BTN_W: f32 = SETTINGS_BTN_W;
 const BTN_H: f32 = 26.0;
 const TAB_MAX_W: f32 = 176.0;
 const TAB_MIN_W: f32 = 68.0;
@@ -556,8 +556,8 @@ impl ChromeLayout {
         cursor_x = settings_button.rect.right() + 8.0;
 
         // Right-anchored controls:
-        // - macOS:   `[+] [WorkspaceName]` right-aligned against `win_w - 8.0`
-        // - Windows: `[+] [WorkspaceName] [—][□][×]` with WorkspaceName right-aligned against `cap_x0 - 8.0`
+        // - macOS:   `[WorkspaceName] [+]` with `[+]` right-aligned against `win_w - 8.0`
+        // - Windows: `[WorkspaceName] [+] [—][□][×]` with `[+]` right-aligned against `cap_x0 - 8.0`
         let (caption_min, caption_max, caption_close, right_edge) = match platform {
             PlatformChrome::Windows => {
                 let total_cap_w = state.metrics.caption_btns_w_pt.max(90.0);
@@ -607,25 +607,7 @@ impl ChromeLayout {
             PlatformChrome::MacOs => (None, None, None, (win_w - 8.0).max(cursor_x)),
         };
 
-        let title_h = (bar_h - 2.0).max(12.0);
-        let title_char_adv = ui_cell_w * (title_h / ui_cell_h.max(1.0));
-        let max_ws_w = (win_w * 0.28).max(0.0);
-        let avail_for_ws = (right_edge - (cursor_x + new_tab_btn_w + CTRL_GAP)).max(0.0);
-        let ws_cap = max_ws_w.min(avail_for_ws);
-        let (workspace_title_rect, new_tab_x) =
-            if !workspace_title_text.is_empty() && ws_cap >= 28.0 {
-                let text_w = measure_ui_text_width(&workspace_title_text, title_char_adv);
-                let ws_w = (text_w + 4.0).clamp(1.0, ws_cap);
-                let ws_x = (right_edge - ws_w).max(cursor_x + new_tab_btn_w + CTRL_GAP);
-                let actual_w = (right_edge - ws_x).max(0.0);
-                (
-                    Some(RectF::new(ws_x, 0.0, actual_w, bar_h)),
-                    (ws_x - CTRL_GAP - new_tab_btn_w).max(cursor_x),
-                )
-            } else {
-                (None, (right_edge - new_tab_btn_w).max(cursor_x))
-            };
-
+        let new_tab_x = (right_edge - new_tab_btn_w).max(cursor_x);
         let new_tab_button = ChromeButton {
             rect: RectF::new(new_tab_x, btn_y, new_tab_btn_w, btn_h),
             label: String::new(),
@@ -640,9 +622,28 @@ impl ChromeLayout {
             icon_atlas: IconAtlasKind::Ui,
         };
 
-        // Middle tab strip between settings_button and drag gap / new_tab_button
+        let title_h = (bar_h - 2.0).max(12.0);
+        let title_char_adv = ui_cell_w * (title_h / ui_cell_h.max(1.0));
+        let max_ws_w = (win_w * 0.28).max(0.0);
+        let ws_right_edge = (new_tab_x - CTRL_GAP).max(cursor_x);
+        let avail_for_ws = (ws_right_edge - cursor_x).max(0.0);
+        let ws_cap = max_ws_w.min(avail_for_ws);
+        let workspace_title_rect = if !workspace_title_text.is_empty() && ws_cap >= 28.0 {
+            let text_w = measure_ui_text_width(&workspace_title_text, title_char_adv);
+            let ws_w = (text_w + 4.0).clamp(1.0, ws_cap);
+            let ws_x = (ws_right_edge - ws_w).max(cursor_x);
+            let actual_w = (ws_right_edge - ws_x).max(0.0);
+            Some(RectF::new(ws_x, 0.0, actual_w, bar_h))
+        } else {
+            None
+        };
+
+        // Middle tab strip between settings_button and drag gap / workspace_title / new_tab_button
+        let right_cluster_x = workspace_title_rect
+            .map(|r| r.x)
+            .unwrap_or(new_tab_button.rect.x);
         let strip_left = cursor_x;
-        let strip_right = (new_tab_button.rect.x - 6.0).max(strip_left);
+        let strip_right = (right_cluster_x - 6.0).max(strip_left);
         let avail_strip_w = (strip_right - strip_left).max(0.0);
 
         let min_drag_reserve = if avail_strip_w > 240.0 { 36.0 } else { 0.0 };
@@ -692,11 +693,11 @@ impl ChromeLayout {
             .last()
             .map(|t| t.rect.right())
             .unwrap_or(strip_left)
-            .min(new_tab_button.rect.x);
+            .min(right_cluster_x);
         let drag_gap_rect = RectF::new(
             drag_start_x,
             0.0,
-            (new_tab_button.rect.x - drag_start_x).max(0.0),
+            (right_cluster_x - drag_start_x).max(0.0),
             bar_h,
         );
 
@@ -994,13 +995,13 @@ impl ChromeLayout {
                     return HitTarget::Tab(tab.tab_id.clone());
                 }
             }
-            if self.new_tab_button.rect.contains(x, y) {
-                return HitTarget::NewTabButton;
-            }
             if let Some(ws_rect) = self.workspace_title_rect
                 && ws_rect.contains(x, y)
             {
                 return HitTarget::WindowDrag;
+            }
+            if self.new_tab_button.rect.contains(x, y) {
+                return HitTarget::NewTabButton;
             }
             if let Some(btn) = &self.caption_min
                 && btn.rect.contains(x, y)

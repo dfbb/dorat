@@ -1382,6 +1382,8 @@ fn emit_chrome(
         radius: 0.0,
     });
 
+    const TOPBAR_ACTION_ICON_SZ: f32 = 18.0;
+
     emit_topbar_atlas_button(
         &chrome.workspace_button,
         palette,
@@ -1394,7 +1396,7 @@ fn emit_chrome(
         &chrome.settings_button,
         palette,
         5.0,
-        18.0,
+        TOPBAR_ACTION_ICON_SZ,
         overlay_quads,
         overlay_icons,
     );
@@ -1519,8 +1521,11 @@ fn emit_chrome(
             overlay_glyphs,
         );
 
-        // Close button rendered via Macintosh UI SVG atlas (`UiIconId::Close`)
-        let close_sz = 12.0_f32.min(tab.close_rect.w).min(tab.close_rect.h);
+        // Close button rendered via Macintosh UI SVG atlas (`UiIconId::Close`),
+        // matching the settings and new-tab button icon size (`TOPBAR_ACTION_ICON_SZ`).
+        let close_sz = TOPBAR_ACTION_ICON_SZ
+            .min(tab.close_rect.w)
+            .min(tab.close_rect.h);
         if close_sz > 0.0 {
             overlay_icons.push(IconInstance {
                 x: tab.close_rect.x + (tab.close_rect.w - close_sz) * 0.5,
@@ -1534,16 +1539,7 @@ fn emit_chrome(
         }
     }
 
-    emit_topbar_atlas_button(
-        &chrome.new_tab_button,
-        palette,
-        5.0,
-        17.0,
-        overlay_quads,
-        overlay_icons,
-    );
-
-    // Far-right full-height workspace name (same color as inactive tab text: `palette.fg_muted`).
+    // Full-height workspace name immediately left of `+` (same color as inactive tab text: `palette.fg_muted`).
     if let Some(ws_rect) = chrome.workspace_title_rect
         && !chrome.workspace_title_text.is_empty()
         && ws_rect.w > 2.0
@@ -1567,6 +1563,15 @@ fn emit_chrome(
             overlay_glyphs,
         );
     }
+
+    emit_topbar_atlas_button(
+        &chrome.new_tab_button,
+        palette,
+        5.0,
+        TOPBAR_ACTION_ICON_SZ,
+        overlay_quads,
+        overlay_icons,
+    );
 
     if let Some(btn) = &chrome.caption_min {
         emit_caption_button(btn, palette, ui, overlay_quads, overlay_glyphs);
