@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use dorat_core::config::{
     Config, ConfigPatch, ConfigWriteError, DEFAULT_FONT_SIZE, DEFAULT_MINIMUM_CONTRAST,
-    MAX_FONT_SIZE, MAX_HISTORY_SCREEN_MAX_LINES, MAX_HISTORY_SHELL_MAX_ENTRIES,
-    MAX_MINIMUM_CONTRAST, MAX_OPACITY, MAX_SCROLLBACK_MAX_BYTES, MIN_FONT_SIZE,
-    MIN_MINIMUM_CONTRAST, MIN_OPACITY, load_config_lenient, update_config_in_place_batch,
+    DEFAULT_UI_FONT_SIZE, MAX_FONT_SIZE, MAX_HISTORY_SCREEN_MAX_LINES,
+    MAX_HISTORY_SHELL_MAX_ENTRIES, MAX_MINIMUM_CONTRAST, MAX_OPACITY, MAX_SCROLLBACK_MAX_BYTES,
+    MAX_UI_FONT_SIZE, MIN_FONT_SIZE, MIN_MINIMUM_CONTRAST, MIN_OPACITY, MIN_UI_FONT_SIZE,
+    load_config_lenient, update_config_in_place_batch,
 };
 use dorat_core::grid::compute_desktop_target_grid;
 use dorat_core::i18n::{Language, StrKey, t, tf};
@@ -36,8 +37,8 @@ use tokio::sync::{Notify, mpsc, watch};
 use crate::chrome::{HitTarget, PlatformChrome, PopoverAction, PopoverKind};
 use crate::content_processor::build_search_url;
 use crate::modals::{
-    ActiveModal, ContextMenuAction, ModalAction, RemoteLoginReturn, RemoteStopReason,
-    SettingsCategory, compose_theme_spec, format_tunnel_log_entry,
+    ActiveModal, ContextMenuAction, FontBrowserTarget, ModalAction, RemoteLoginReturn,
+    RemoteStopReason, SettingsCategory, format_tunnel_log_entry,
 };
 use crate::render_scene::SceneFrame;
 use crate::session_view::{ClientViewError, ViewEffects, WindowSessionView};
@@ -80,7 +81,9 @@ pub enum ClientAction {
     ConfigChanged(Config),
     OpenExternalUrl(String),
     RequestFontList,
+    RequestAllFontList,
     SetFontPreview(Option<String>),
+    SetUiFontPreview(Option<String>),
     SetCursorHand(bool),
     MinimizeWindow,
     SwitchToLocalMode,
@@ -116,7 +119,9 @@ impl fmt::Debug for ClientAction {
             Self::ConfigChanged(cfg) => f.debug_tuple("ConfigChanged").field(cfg).finish(),
             Self::OpenExternalUrl(url) => f.debug_tuple("OpenExternalUrl").field(url).finish(),
             Self::RequestFontList => f.write_str("RequestFontList"),
+            Self::RequestAllFontList => f.write_str("RequestAllFontList"),
             Self::SetFontPreview(opt) => f.debug_tuple("SetFontPreview").field(opt).finish(),
+            Self::SetUiFontPreview(opt) => f.debug_tuple("SetUiFontPreview").field(opt).finish(),
             Self::SetCursorHand(hand) => f.debug_tuple("SetCursorHand").field(hand).finish(),
             Self::MinimizeWindow => f.write_str("MinimizeWindow"),
             Self::SwitchToLocalMode => f.write_str("SwitchToLocalMode"),
@@ -160,9 +165,20 @@ pub struct RenderKey {
     pub dpi_scale_bits: u32,
     pub cell_w_bits: u32,
     pub cell_h_bits: u32,
+    pub ui_cell_w_q: u32,
+    pub ui_cell_h_q: u32,
     pub preedit: Option<String>,
     pub config_gen: u64,
     pub status_anim_sig: u64,
+}
+
+#[inline]
+fn quantize_ui_metric(val: f32) -> u32 {
+    if val.is_finite() && val > 0.0 {
+        (val.clamp(0.0, 1000.0) * 100.0).round() as u32
+    } else {
+        0
+    }
 }
 
 impl RenderKey {
@@ -174,6 +190,8 @@ impl RenderKey {
         dpi_scale: f32,
         cell_w: f32,
         cell_h: f32,
+        ui_cell_w: f32,
+        ui_cell_h: f32,
         preedit: Option<&str>,
         config_gen: u64,
         status_anim_sig: u64,
@@ -185,6 +203,8 @@ impl RenderKey {
             dpi_scale_bits: dpi_scale.to_bits(),
             cell_w_bits: cell_w.to_bits(),
             cell_h_bits: cell_h.to_bits(),
+            ui_cell_w_q: quantize_ui_metric(ui_cell_w),
+            ui_cell_h_q: quantize_ui_metric(ui_cell_h),
             preedit: preedit.filter(|s| !s.is_empty()).map(str::to_string),
             config_gen,
             status_anim_sig,
@@ -468,9 +488,14 @@ impl ClientRuntime {
         preedit: Option<&str>,
         now: Instant,
     ) -> RenderKey {
-        let (config_gen, status_anim_sig) = {
+        let (config_gen, status_anim_sig, ui_cell_w, ui_cell_h) = {
             let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-            (view.config_gen(), view.status_anim_signature_at(now))
+            (
+                view.config_gen(),
+                view.status_anim_signature_at(now),
+                view.ui_cell_w,
+                view.ui_cell_h,
+            )
         };
         RenderKey::new(
             platform,
@@ -479,6 +504,8 @@ impl ClientRuntime {
             dpi_scale,
             cell_w,
             cell_h,
+            ui_cell_w,
+            ui_cell_h,
             preedit,
             config_gen,
             status_anim_sig,
@@ -571,6 +598,8 @@ impl ClientRuntime {
             dpi_scale,
             cell_w,
             cell_h,
+            view.ui_cell_w,
+            view.ui_cell_h,
             preedit,
             view.config_gen(),
             view.status_anim_signature_at(now),
@@ -893,6 +922,13 @@ impl ClientRuntime {
                 actions.extend(view.open_font_browser().actions);
                 actions.push(ClientAction::RequestFontList);
             }
+            ModalAction::OpenUiFontBrowser => {
+                let need_list = view.available_all_fonts.is_empty();
+                actions.extend(view.open_ui_font_browser().actions);
+                if need_list {
+                    actions.push(ClientAction::RequestAllFontList);
+                }
+            }
             ModalAction::SetLanguage(pref) => {
                 if self.persist_and_apply_config_patch(view, ConfigPatch::Language(pref), actions) {
                     let new_lang = view.resolved_language();
@@ -914,6 +950,23 @@ impl ClientRuntime {
                 self.persist_and_apply_config_patch(
                     view,
                     ConfigPatch::FontSize(DEFAULT_FONT_SIZE),
+                    actions,
+                );
+            }
+            ModalAction::UiFontSizeDecrease => {
+                let next = (view.local_config.ui_font_size - 1.0)
+                    .clamp(MIN_UI_FONT_SIZE, MAX_UI_FONT_SIZE);
+                self.persist_and_apply_config_patch(view, ConfigPatch::UiFontSize(next), actions);
+            }
+            ModalAction::UiFontSizeIncrease => {
+                let next = (view.local_config.ui_font_size + 1.0)
+                    .clamp(MIN_UI_FONT_SIZE, MAX_UI_FONT_SIZE);
+                self.persist_and_apply_config_patch(view, ConfigPatch::UiFontSize(next), actions);
+            }
+            ModalAction::UiFontSizeReset => {
+                self.persist_and_apply_config_patch(
+                    view,
+                    ConfigPatch::UiFontSize(DEFAULT_UI_FONT_SIZE),
                     actions,
                 );
             }
@@ -1480,12 +1533,6 @@ impl ClientRuntime {
                     view.mark_dirty();
                 }
             }
-            ModalAction::ThemeBrowserSetTargetMode(mode) => {
-                if let ActiveModal::ThemeBrowser { target_mode, .. } = &mut view.active_modal {
-                    *target_mode = mode;
-                    view.mark_dirty();
-                }
-            }
             ModalAction::ThemeBrowserShowMore => {
                 if let ActiveModal::ThemeBrowser { show_more, .. } = &mut view.active_modal {
                     *show_more = true;
@@ -1494,17 +1541,15 @@ impl ClientRuntime {
             }
             ModalAction::ThemeBrowserSelectPreview(name) => {
                 let spec_opt = if let ActiveModal::ThemeBrowser {
-                    original_theme,
-                    target_mode,
                     preview_theme,
                     search_focused,
                     ..
                 } = &mut view.active_modal
                 {
                     *search_focused = false;
-                    let spec = compose_theme_spec(original_theme, &name, *target_mode);
-                    *preview_theme = spec.clone();
-                    Some(spec)
+                    let chosen = name.trim().to_string();
+                    *preview_theme = chosen.clone();
+                    Some(chosen)
                 } else {
                     None
                 };
@@ -1537,8 +1582,9 @@ impl ClientRuntime {
                 }
             }
             ModalAction::FontBrowserSelectPreview(font_name) => {
-                // Click-only live preview: emit SetFontPreview(Some(name)), NEVER ResizeTab!
-                if let ActiveModal::FontBrowser {
+                // Click-only live preview: emit SetFontPreview / SetUiFontPreview, NEVER ResizeTab!
+                let target_opt = if let ActiveModal::FontBrowser {
+                    target,
                     preview_font,
                     search_focused,
                     ..
@@ -1546,26 +1592,58 @@ impl ClientRuntime {
                 {
                     *search_focused = false;
                     *preview_font = font_name.clone();
-                    view.font_preview = Some(font_name.clone());
-                    view.mark_dirty();
-                    actions.push(ClientAction::SetFontPreview(Some(font_name)));
+                    Some(*target)
+                } else {
+                    None
+                };
+                match target_opt {
+                    Some(FontBrowserTarget::Terminal) => {
+                        view.font_preview = Some(font_name.clone());
+                        view.mark_dirty();
+                        actions.push(ClientAction::SetFontPreview(Some(font_name)));
+                    }
+                    Some(FontBrowserTarget::Ui) => {
+                        view.ui_font_preview = Some(font_name.clone());
+                        view.mark_dirty();
+                        actions.push(ClientAction::SetUiFontPreview(Some(font_name)));
+                    }
+                    None => {}
                 }
             }
             ModalAction::FontBrowserConfirm => {
-                let chosen = if let ActiveModal::FontBrowser { preview_font, .. } =
-                    &view.active_modal
+                let chosen = if let ActiveModal::FontBrowser {
+                    target,
+                    preview_font,
+                    ..
+                } = &view.active_modal
                 {
-                    Some(preview_font.clone())
+                    Some((*target, preview_font.clone()))
                 } else {
                     None
                 };
                 view.active_modal = ActiveModal::None;
-                view.font_preview = None;
-                actions.push(ClientAction::SetFontPreview(None));
-                if let Some(font) = chosen {
-                    self.persist_and_apply_config_patch(view, ConfigPatch::FontFamily(font), actions);
-                } else {
-                    view.mark_dirty();
+                match chosen {
+                    Some((FontBrowserTarget::Terminal, font)) => {
+                        view.font_preview = None;
+                        actions.push(ClientAction::SetFontPreview(None));
+                        self.persist_and_apply_config_patch(
+                            view,
+                            ConfigPatch::FontFamily(font),
+                            actions,
+                        );
+                    }
+                    Some((FontBrowserTarget::Ui, font)) => {
+                        view.ui_font_preview = None;
+                        actions.push(ClientAction::SetUiFontPreview(None));
+                        self.persist_and_apply_config_patch(
+                            view,
+                            ConfigPatch::UiFontFamily(font),
+                            actions,
+                        );
+                    }
+                    None => {
+                        view.mark_dirty();
+                    }
                 }
             }
             ModalAction::FontBrowserCancel => {
@@ -2783,13 +2861,38 @@ impl ClientRuntime {
         }
     }
 
-    /// Updates the enumerated system monospace fonts list (used by `FontBrowser`).
+    /// Updates the enumerated system monospace fonts list (used by terminal `FontBrowser`).
     pub fn set_available_fonts(&self, fonts: Vec<String>) {
         let dirtied = self.shared.with_view_mut(|view| {
             let before = view.dirty_gen();
             view.set_available_fonts(fonts);
             view.dirty_gen() != before
         });
+        if dirtied {
+            self.shared.push_action(ClientAction::Redraw);
+            self.shared.wake();
+        }
+    }
+
+    /// Updates the enumerated full system font list (used by UI `FontBrowser`).
+    pub fn set_available_all_fonts(&self, fonts: Vec<String>) {
+        let dirtied = self.shared.with_view_mut(|view| {
+            let before = view.dirty_gen();
+            view.set_available_all_fonts(fonts);
+            view.dirty_gen() != before
+        });
+        if dirtied {
+            self.shared.push_action(ClientAction::Redraw);
+            self.shared.wake();
+        }
+    }
+
+    /// Updates the measured logical UI font cell metrics (`ui_cell_w`, `ui_cell_h` in pt)
+    /// reported by the active GUI renderer's UI font atlas.
+    pub fn set_ui_font_metrics(&self, ui_cell_w: f32, ui_cell_h: f32) {
+        let dirtied = self
+            .shared
+            .with_view_mut(|view| view.set_ui_font_metrics(ui_cell_w, ui_cell_h));
         if dirtied {
             self.shared.push_action(ClientAction::Redraw);
             self.shared.wake();
@@ -3229,6 +3332,14 @@ fn apply_config_patch_in_memory(cfg: &mut Config, patch: ConfigPatch, is_macos: 
         ConfigPatch::Theme(t) => cfg.theme = t,
         ConfigPatch::FontFamily(f) => cfg.font_family = f,
         ConfigPatch::FontSize(sz) => cfg.font_size = sz.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
+        ConfigPatch::UiFontFamily(f) => cfg.ui_font_family = f,
+        ConfigPatch::UiFontSize(sz) => {
+            cfg.ui_font_size = if sz.is_finite() {
+                sz.clamp(MIN_UI_FONT_SIZE, MAX_UI_FONT_SIZE)
+            } else {
+                DEFAULT_UI_FONT_SIZE
+            };
+        }
         ConfigPatch::Opacity(op) => cfg.opacity = op.clamp(MIN_OPACITY, MAX_OPACITY),
         ConfigPatch::MinimumContrast(v) => {
             cfg.minimum_contrast = if v.is_finite() {

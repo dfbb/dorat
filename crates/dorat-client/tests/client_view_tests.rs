@@ -1587,7 +1587,8 @@ fn test_ui_scale_independence_topbar_hierarchy_and_terminal_top_padding() {
         HitTarget::None
     );
 
-    // 1. UI text scale normalization when zooming terminal from ~13pt (7.5x15.5) to ~24pt (15x31).
+    // 1. Dual-atlas UI independence: zooming terminal from ~13pt (7.5x15.5) to ~24pt (15x31)
+    //    must leave UI font glyphs completely invariant in position, scale, and UI-atlas routing.
     let scene_13 = build_scene(
         None,
         chrome_closed.clone(),
@@ -1617,13 +1618,14 @@ fn test_ui_scale_independence_topbar_hierarchy_and_terminal_top_padding() {
         .iter()
         .zip(scene_24.overlay_glyphs.iter())
     {
+        assert!(g13.use_ui_font && g24.use_ui_font);
         assert!(
             (g13.x - g24.x).abs() < 0.01,
             "logical advance x must stay invariant across terminal font zoom"
         );
         assert!(
-            (g24.scale - g13.scale * 0.5).abs() < 0.001,
-            "24pt terminal cell must scale UI glyphs by ui_scale=0.5 (13pt={}, 24pt={})",
+            (g24.scale - g13.scale).abs() < 0.001,
+            "UI-atlas glyph scale must stay invariant across terminal font zoom (13pt={}, 24pt={})",
             g13.scale,
             g24.scale
         );
@@ -5181,6 +5183,7 @@ fn test_fractional_dpi_adjacent_bg_edges_match() {
             SceneRenderOpts {
                 backing_scale,
                 minimum_contrast: 1.0,
+                ..SceneRenderOpts::default()
             },
         );
         let grid = scene.terminal_snapped_grid;
@@ -5394,9 +5397,10 @@ fn test_minimum_contrast_wide_block_cursor_and_graphics_exemption() {
     let low_light_fg = dorat_vt::Rgb::new(235, 235, 235);
     let light_bg = dorat_vt::Rgb::new(245, 245, 245);
 
-    // 1. Low-contrast text snaps at 3.0, stays original at 1.0; multi-codepoint graphics stay exempt.
+    // 1. Low-contrast text snaps at 3.0, stays original at 1.0; VS15 graphics cells route
+    //    to procedural quads / masks and stay exempt from minimum_contrast (Carbon I1).
     let frame_contrast = make_synth_frame(
-        3,
+        4,
         vec![dorat_vt::RenderRow {
             y: 0,
             dirty: true,
@@ -5411,6 +5415,13 @@ fn test_minimum_contrast_wide_block_cursor_and_graphics_exemption() {
                 ),
                 make_synth_cell(
                     &['\u{2588}', '\u{FE0E}'],
+                    1,
+                    low_dark_fg,
+                    None,
+                    dorat_vt::CellFlags::default(),
+                ),
+                make_synth_cell(
+                    &['\u{EE04}', '\u{FE0E}'],
                     1,
                     low_dark_fg,
                     None,
@@ -5442,6 +5453,7 @@ fn test_minimum_contrast_wide_block_cursor_and_graphics_exemption() {
         SceneRenderOpts {
             backing_scale: 1.0,
             minimum_contrast: 1.0,
+            ..SceneRenderOpts::default()
         },
     );
     let scene_on = build_scene_with_opts(
@@ -5458,6 +5470,7 @@ fn test_minimum_contrast_wide_block_cursor_and_graphics_exemption() {
         SceneRenderOpts {
             backing_scale: 1.0,
             minimum_contrast: 3.0,
+            ..SceneRenderOpts::default()
         },
     );
 
@@ -5478,17 +5491,25 @@ fn test_minimum_contrast_wide_block_cursor_and_graphics_exemption() {
     }
     assert_eq!(find_glyph(&scene_off, &['A']).color, orig_dark_rgba);
     assert_eq!(find_glyph(&scene_off, &['B']).color, orig_light_rgba);
-    assert_eq!(
-        find_glyph(&scene_off, &['\u{2588}', '\u{FE0E}']).color,
-        orig_dark_rgba
+    assert!(
+        scene_off.bg_quads.iter().any(|q| q.color == orig_dark_rgba),
+        "VS15 full-block cell must route to procedural box_drawing quad"
     );
+    let mask_off = find_glyph(&scene_off, &['\u{EE04}']);
+    assert_eq!(mask_off.kind, GlyphKind::ProceduralMask);
+    assert_eq!(mask_off.color, orig_dark_rgba);
 
     assert_eq!(find_glyph(&scene_on, &['A']).color, white_rgba);
     assert_eq!(find_glyph(&scene_on, &['B']).color, black_rgba);
+    assert!(
+        scene_on.bg_quads.iter().any(|q| q.color == orig_dark_rgba),
+        "VS15 block quad must stay exempt from minimum_contrast"
+    );
+    let mask_on = find_glyph(&scene_on, &['\u{EE04}']);
+    assert_eq!(mask_on.kind, GlyphKind::ProceduralMask);
     assert_eq!(
-        find_glyph(&scene_on, &['\u{2588}', '\u{FE0E}']).color,
-        orig_dark_rgba,
-        "multi-codepoint graphics cell must stay exempt from minimum_contrast"
+        mask_on.color, orig_dark_rgba,
+        "VS15 procedural sprite mask must stay exempt from minimum_contrast"
     );
 
     // 2. Wide-char block cursor with wide_tail == true on col 1 of 2-cell CJK at col 0.
@@ -5541,6 +5562,7 @@ fn test_minimum_contrast_wide_block_cursor_and_graphics_exemption() {
         SceneRenderOpts {
             backing_scale: 1.0,
             minimum_contrast: 3.0,
+            ..SceneRenderOpts::default()
         },
     );
 

@@ -5,14 +5,16 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use dorat_client::{
-    ActiveModal, ClientAction, ClientRuntime, ContentAction, ContextMenuAction, ContextMenuState,
-    Endpoint, HitTarget, IconAtlasKind, LogicalLineCache, MinimumContrastPreset, ModalAction,
-    PlatformChrome, PopoverAction, PopoverKind, SettingsCategory, SettingsFieldId, SettingsFields,
-    TextFieldKeyResult, TextFieldState, ThemeTargetMode, WindowSessionView, build_search_url,
-    match_at,
+    ActiveModal, ChromeLayout, ChromeViewState, ClientAction, ClientRuntime, ContentAction,
+    ContextMenuAction, ContextMenuState, Endpoint, HitTarget, IconAtlasKind, LogicalLineCache,
+    MinimumContrastPreset, ModalAction, PlatformChrome, PopoverAction, PopoverKind,
+    SettingsCategory, SettingsFieldId, SettingsFields, TextFieldKeyResult, TextFieldState,
+    ThemeFilter, TopBarMetrics, UiMetrics, WindowSessionView, build_scene_with_opts,
+    build_search_url, match_at,
 };
 use dorat_core::config::{
-    Config, ConfigPatch, UrlClickMode, effective_scrollback_max_bytes, load_config_lenient,
+    Config, ConfigPatch, DEFAULT_UI_FONT_SIZE, MAX_UI_FONT_SIZE, UrlClickMode,
+    effective_scrollback_max_bytes, load_config_lenient,
 };
 use dorat_core::i18n::{Language, LanguagePreference, StrKey, t};
 use dorat_core::icons::{UiIconId, WORKSPACE_ICONS, status_icon_frame_index};
@@ -23,7 +25,10 @@ use dorat_core::protocol::{
 };
 use dorat_core::remote_store::load_remembered_remote_url;
 use dorat_core::security::normalize_remote_host;
-use dorat_core::workspace::{TabAgentStatus, TabExitState, TabMeta, Workspace};
+use dorat_core::theme::{derive_chrome_palette, resolve_theme_spec};
+use dorat_core::workspace::{
+    DEFAULT_WORKSPACE_NAME, TabAgentStatus, TabExitState, TabMeta, Workspace,
+};
 use dorat_vt::{
     KeyAction, KeyInput, Mods, MouseAction, MouseButton, MouseInput, Terminal, TerminalConfig,
     vt_build_id,
@@ -501,17 +506,13 @@ fn test_modals_clamp_6pt_window_scroll_routing_and_inline_tab_rename_ime_rect() 
     assert!(theme_modal.modal_rect.h <= 221.0 - 24.0 + 0.01);
     assert!(theme_modal.modal_rect.right() <= 296.0 && theme_modal.modal_rect.bottom() <= 221.0);
     assert!(theme_scene.overlay_layers.iter().any(|l| l.clip_rect.is_some()));
-    for expected_mode in [
-        ThemeTargetMode::Single,
-        ThemeTargetMode::LightOnly,
-        ThemeTargetMode::DarkOnly,
-    ] {
+    for expected_filter in [ThemeFilter::All, ThemeFilter::Dark, ThemeFilter::Light] {
         let btn = theme_modal
             .static_buttons
             .iter()
-            .find(|b| b.target == ModalAction::ThemeBrowserSetTargetMode(expected_mode))
+            .find(|b| b.target == ModalAction::ThemeBrowserSetFilter(expected_filter))
             .unwrap_or_else(|| {
-                panic!("compact ThemeBrowser must include target mode button {expected_mode:?}")
+                panic!("compact ThemeBrowser must include filter button {expected_filter:?}")
             });
         assert!(btn.rect.w > 0.0 && btn.rect.h > 0.0);
         assert!(
@@ -519,7 +520,7 @@ fn test_modals_clamp_6pt_window_scroll_routing_and_inline_tab_rename_ime_rect() 
                 && btn.rect.right() <= theme_modal.modal_rect.right() + 0.01
                 && btn.rect.y >= theme_modal.modal_rect.y
                 && btn.rect.bottom() <= theme_modal.modal_rect.bottom() + 0.01,
-            "target mode button {expected_mode:?} must fit inside compact modal_rect"
+            "filter button {expected_filter:?} must fit inside compact modal_rect"
         );
     }
 
@@ -639,15 +640,10 @@ fn test_font_browser_click_preview_no_resize_cancel_restores_and_confirm_saves()
     let disk_toml = std::fs::read_to_string(&h.config_path).unwrap();
     assert!(disk_toml.contains("Fira Code"));
 
-    // ThemeBrowser live preview + LightOnly target + Cancel restores + Confirm commits.
+    // ThemeBrowser live preview -> direct single theme selection -> Confirm commits.
     h.runtime.open_settings();
     h.runtime.handle_hit_target(
         HitTarget::ModalItem(ModalAction::OpenThemeBrowser),
-        (1024.0, 684.0),
-        (8.0, 16.0),
-    );
-    h.runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::ThemeBrowserSetTargetMode(ThemeTargetMode::DarkOnly)),
         (1024.0, 684.0),
         (8.0, 16.0),
     );
@@ -661,7 +657,7 @@ fn test_font_browser_click_preview_no_resize_cancel_restores_and_confirm_saves()
         (1024.0, 684.0),
         (8.0, 16.0),
     );
-    assert!(h.runtime.current_config().theme.contains("dark:Dracula"));
+    assert_eq!(h.runtime.current_config().theme, "Dracula");
 }
 
 // ---------------------------------------------------------------------------
@@ -3606,4 +3602,631 @@ fn test_settings_appearance_minimum_contrast_presets() {
         (8.0, 16.0),
     );
     assert!((h.runtime.current_config().minimum_contrast - 1.1).abs() < 1e-5);
+}
+
+#[test]
+fn test_theme_browser_has_only_three_filter_buttons_and_no_card_badges() {
+    let cfg = Config {
+        language: LanguagePreference::Fixed(Language::En),
+        ..Config::default()
+    };
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
+            tabs: vec![make_tab("t1", "ws1", "Shell")],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    view.open_theme_browser();
+
+    let scene = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .expect("theme browser scene");
+    let modal = scene.chrome.modal.as_ref().expect("theme browser modal");
+
+    // Exactly 3 filter buttons ([All] [Dark] [Light]) spanning full inner_w on one row.
+    let filter_btns: Vec<_> = modal
+        .static_buttons
+        .iter()
+        .filter(|b| matches!(b.target, ModalAction::ThemeBrowserSetFilter(_)))
+        .collect();
+    assert_eq!(filter_btns.len(), 3);
+    assert_eq!(
+        filter_btns[0].target,
+        ModalAction::ThemeBrowserSetFilter(ThemeFilter::All)
+    );
+    assert_eq!(
+        filter_btns[1].target,
+        ModalAction::ThemeBrowserSetFilter(ThemeFilter::Dark)
+    );
+    assert_eq!(
+        filter_btns[2].target,
+        ModalAction::ThemeBrowserSetFilter(ThemeFilter::Light)
+    );
+    let y0 = filter_btns[0].rect.y;
+    for btn in &filter_btns {
+        assert!((btn.rect.y - y0).abs() < 0.01, "all 3 filter buttons share one row");
+    }
+    assert!(
+        (filter_btns[0].rect.x - (modal.modal_rect.x + 10.0)).abs() < 0.01,
+        "first filter button starts at left inner edge"
+    );
+    assert!(
+        (filter_btns[2].rect.right() - (modal.modal_rect.right() - 10.0)).abs() < 1.0,
+        "third filter button spans full inner_w (right={}, modal_right={})",
+        filter_btns[2].rect.right(),
+        modal.modal_rect.right()
+    );
+    assert!(filter_btns[0].rect.right() < filter_btns[1].rect.x);
+    assert!(filter_btns[1].rect.right() < filter_btns[2].rect.x);
+
+    // No extra target-mode buttons exist in static_buttons (only 3 filters + optional More + Cancel + Apply).
+    for btn in &modal.static_buttons {
+        assert!(
+            matches!(
+                btn.target,
+                ModalAction::ThemeBrowserSetFilter(_)
+                    | ModalAction::ThemeBrowserShowMore
+                    | ModalAction::ThemeBrowserCancel
+                    | ModalAction::ThemeBrowserConfirm
+            ),
+            "unexpected button in ThemeBrowser: {:?}",
+            btn.target
+        );
+    }
+
+    // Swatch cards render only theme name glyphs (no Dark/Light mode badge glyphs on the right).
+    assert!(!modal.scroll_swatches.is_empty());
+    let first_sw = &modal.scroll_swatches[0];
+    let scroll_layer = scene
+        .overlay_layers
+        .iter()
+        .find(|l| l.clip_rect == modal.scroll_viewport)
+        .expect("theme browser scroll layer");
+    let first_card_glyphs: Vec<_> = scroll_layer
+        .glyphs
+        .iter()
+        .filter(|g| {
+            g.x >= first_sw.rect.x
+                && g.x < first_sw.rect.right()
+                && g.y >= first_sw.rect.y
+                && g.y < first_sw.rect.bottom()
+        })
+        .collect();
+    let expected_non_space = first_sw
+        .swatch
+        .name
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .count();
+    assert_eq!(
+        first_card_glyphs.len(),
+        expected_non_space,
+        "swatch card must render only the theme name with no trailing mode badge"
+    );
+    assert!(
+        first_card_glyphs.iter().all(|g| g.use_ui_font),
+        "swatch card theme names must route to UI font atlas"
+    );
+}
+
+#[test]
+fn test_workspace_popover_omits_tab_count_and_topbar_renders_far_right_workspace_title() {
+    let cfg = Config {
+        language: LanguagePreference::Fixed(Language::En),
+        ..Config::default()
+    };
+    let ws1 = make_workspace("ws1", Some("Backend"), &["t1", "t2", "t3"]);
+    let ws2 = make_workspace("ws2", None, &["t4", "t5"]);
+    let state = ChromeViewState {
+        workspaces: vec![ws1, ws2],
+        active_workspace_id: Some("ws1".to_string()),
+        tabs: vec![
+            make_tab("t1", "ws1", "api"),
+            make_tab("t2", "ws1", "worker"),
+            make_tab("t3", "ws1", "db"),
+        ],
+        active_tab_id: Some("t1".to_string()),
+        popover: PopoverKind::Workspace,
+        config: cfg.clone(),
+        ..ChromeViewState::default()
+    };
+
+    // 1. Workspace popover displays workspace names directly (fallback DEFAULT_WORKSPACE_NAME) with NO tab count.
+    let mac = ChromeLayout::compute(PlatformChrome::MacOs, 1200.0, 800.0, &state);
+    let pop = mac.popover.as_ref().expect("workspace popover");
+    let ws1_btn = pop
+        .items
+        .iter()
+        .find(|b| b.target == HitTarget::PopoverItem(PopoverAction::SelectWorkspace("ws1".into())))
+        .expect("ws1 row");
+    assert_eq!(ws1_btn.label, "Backend");
+    assert!(!ws1_btn.label.contains("(3)"));
+
+    let ws2_btn = pop
+        .items
+        .iter()
+        .find(|b| b.target == HitTarget::PopoverItem(PopoverAction::SelectWorkspace("ws2".into())))
+        .expect("ws2 row");
+    assert_eq!(ws2_btn.label, DEFAULT_WORKSPACE_NAME);
+    assert!(!ws2_btn.label.contains("(2)"));
+
+    // 2. macOS far-right workspace title: right-aligned to win_w - 8.0, [+] immediately left, WindowDrag hit test.
+    assert_eq!(mac.workspace_title_text, "Backend");
+    let mac_ws = mac
+        .workspace_title_rect
+        .expect("macOS workspace_title_rect present");
+    assert!((mac_ws.right() - (1200.0 - 8.0)).abs() < 0.01);
+    assert!(mac_ws.w <= 1200.0 * 0.28 + 0.01);
+    assert!((mac_ws.x - mac.new_tab_button.rect.right() - 4.0).abs() < 0.01);
+    let mac_no_pop = ChromeLayout::compute(
+        PlatformChrome::MacOs,
+        1200.0,
+        800.0,
+        &ChromeViewState {
+            popover: PopoverKind::None,
+            ..state.clone()
+        },
+    );
+    assert_eq!(
+        mac_no_pop.hit_test(mac_ws.x + mac_ws.w * 0.5, mac_ws.y + mac_ws.h * 0.5),
+        HitTarget::WindowDrag
+    );
+
+    // 3. Windows far-right workspace title: right-aligned left of caption_min (cap_x0 - 8.0), [+] left of it.
+    let win_state = ChromeViewState {
+        popover: PopoverKind::None,
+        is_macos: false,
+        ..state.clone()
+    };
+    let win = ChromeLayout::compute(PlatformChrome::Windows, 1200.0, 800.0, &win_state);
+    let c_min = win.caption_min.as_ref().expect("Windows caption_min");
+    let win_ws = win
+        .workspace_title_rect
+        .expect("Windows workspace_title_rect present");
+    assert!((win_ws.right() - (c_min.rect.x - 8.0)).abs() < 0.01);
+    assert!((win_ws.x - win.new_tab_button.rect.right() - 4.0).abs() < 0.01);
+    assert_eq!(
+        win.hit_test(win_ws.x + win_ws.w * 0.5, win_ws.y + win_ws.h * 0.5),
+        HitTarget::WindowDrag
+    );
+
+    // 4. Ultra-narrow window (< 28pt remaining) omits workspace_title_rect cleanly.
+    let narrow = ChromeLayout::compute(PlatformChrome::MacOs, 150.0, 200.0, &win_state);
+    assert!(narrow.workspace_title_rect.is_none());
+
+    // 5. Scene renders workspace title using UI font, target_height_pt = topbar_h - 2, and fg_muted color.
+    let theme = resolve_theme_spec(&cfg.theme, true, &[]);
+    let palette = derive_chrome_palette(&theme);
+    let scene = build_scene_with_opts(
+        None,
+        mac_no_pop.clone(),
+        &theme,
+        &palette,
+        8.0,
+        16.0,
+        1.0,
+        true,
+        None,
+        0,
+        dorat_client::SceneRenderOpts::default(),
+    );
+    let expected_target_h = (mac_no_pop.topbar_rect.h - 2.0).max(12.0);
+    let ws_glyphs: Vec<_> = scene
+        .overlay_glyphs
+        .iter()
+        .filter(|g| g.target_height_pt == Some(expected_target_h))
+        .collect();
+    assert_eq!(ws_glyphs.len(), "Backend".len());
+    for g in &ws_glyphs {
+        assert!(g.use_ui_font);
+        assert_eq!(g.color, palette.fg_muted.to_f32_rgba(1.0));
+        assert!(g.x >= mac_ws.x - 0.5 && g.x < mac_ws.right());
+    }
+    let dx = ws_glyphs[1].x - ws_glyphs[0].x;
+    assert!(
+        dx > 12.0,
+        "workspace title horizontal advance must scale with target_height_pt / ui_cell_h, got {dx}"
+    );
+}
+
+#[test]
+fn test_left_drag_release_auto_copies_and_preserves_selection() {
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
+            tabs: vec![make_tab("t1", "ws1", "Shell")],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    view.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 1,
+        seq: 1,
+        cols: 80,
+        rows: 25,
+        data: Bytes::from_static(b"hello dorat world\r\n"),
+    })
+    .unwrap();
+
+    let mk = |action, button, mods, x_px, y_px, any_btn| MouseInput {
+        action,
+        button,
+        mods,
+        x_px,
+        y_px,
+        screen_w_px: 640,
+        screen_h_px: 400,
+        cell_w_px: 8,
+        cell_h_px: 16,
+        any_button_pressed: any_btn,
+    };
+
+    // A. Left-button drag releasing inside viewport auto-copies AND preserves selection.
+    let _ = view.encode_mouse_with_effects(
+        mk(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 4.0, 4.0, true),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    let _ = view.encode_mouse_with_effects(
+        mk(MouseAction::Motion, None, Mods::default(), 84.0, 4.0, true),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    let rel_inside = view.encode_mouse_with_effects(
+        mk(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 84.0, 4.0, false),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    assert!(
+        rel_inside
+            .actions
+            .contains(&ClientAction::CopyClipboard("hello dorat".to_string())),
+        "left drag release must auto-copy selected text, got {:?}",
+        rel_inside.actions
+    );
+    assert_eq!(
+        view.copy_selection().as_deref(),
+        Some("hello dorat"),
+        "selection must stay highlighted after auto-copy"
+    );
+
+    // B. Left-button drag releasing OUTSIDE viewport still finishes selection, auto-copies, and preserves selection (Carbon I5).
+    let _ = view.encode_mouse_with_effects(
+        mk(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 52.0, 4.0, true),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    let _ = view.encode_mouse_with_effects(
+        mk(MouseAction::Motion, None, Mods::default(), 132.0, 4.0, true),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    let rel_outside = view.encode_mouse_with_effects(
+        mk(MouseAction::Release, Some(MouseButton::Left), Mods::default(), -40.0, -20.0, false),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    assert!(
+        rel_outside
+            .actions
+            .contains(&ClientAction::CopyClipboard("dorat world".to_string())),
+        "left drag releasing outside viewport must still auto-copy, got {:?}",
+        rel_outside.actions
+    );
+    assert_eq!(view.copy_selection().as_deref(), Some("dorat world"));
+
+    // C. Plain click (start == end) clears selection and does NOT emit CopyClipboard.
+    let _ = view.encode_mouse_with_effects(
+        mk(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 4.0, 4.0, true),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    let rel_click = view.encode_mouse_with_effects(
+        mk(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 4.0, 4.0, false),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    assert!(
+        !rel_click
+            .actions
+            .iter()
+            .any(|a| matches!(a, ClientAction::CopyClipboard(_)))
+    );
+    assert!(view.copy_selection().is_none());
+
+    // D. Shift-bypassed drag in TUI mouse reporting where Shift is released before mouse-up (Carbon I5).
+    view.handle_server_frame(WireFrame::PtyOutput {
+        tab_id: "t1".to_string(),
+        seq: 2,
+        data: Bytes::from_static(b"\x1b[?1000h\x1b[?1006h"),
+    })
+    .unwrap();
+    let shift = Mods(Mods::SHIFT);
+    let _ = view.encode_mouse_with_effects(
+        mk(MouseAction::Press, Some(MouseButton::Left), shift, 4.0, 4.0, true),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    let _ = view.encode_mouse_with_effects(
+        mk(MouseAction::Motion, None, shift, 36.0, 4.0, true),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    let rel_tui = view.encode_mouse_with_effects(
+        mk(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 36.0, 4.0, false),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    assert!(
+        rel_tui.outbound.is_empty(),
+        "finishing Shift-drag must not leak mouse release to TUI"
+    );
+    assert!(
+        rel_tui
+            .actions
+            .contains(&ClientAction::CopyClipboard("hello".to_string()))
+    );
+    assert_eq!(view.copy_selection().as_deref(), Some("hello"));
+}
+
+#[test]
+fn test_ui_font_settings_controls_and_32pt_adaptive_layout() {
+    let initial_cfg = Config {
+        language: LanguagePreference::Fixed(Language::En),
+        ui_font_family: "Menlo".to_string(),
+        ui_font_size: 31.0,
+        ..Config::default()
+    };
+
+    let h = MockWsHarness::spawn(
+        "ui-font-32pt",
+        initial_cfg,
+        vec![make_workspace("ws1", Some("Work"), &["t1"])],
+        vec![make_tab("t1", "ws1", "Shell")],
+        b"READY",
+    );
+    let _ = h.runtime.poll_actions();
+    h.received_controls.lock().unwrap().clear();
+
+    // 1. Open Settings -> Appearance and verify UI font controls exist & step up to 32.0 clamp.
+    h.runtime.open_settings();
+    let prep_31 = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1280.0, 860.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .expect("settings 31pt scene");
+    let modal_31 = prep_31.scene.chrome.modal.as_ref().expect("settings modal");
+    assert!(
+        modal_31
+            .scroll_labels
+            .iter()
+            .any(|l| l.text == "UI Font: Menlo (31pt)"),
+        "expected SettingsUiFontSummary label, got {:?}",
+        modal_31.scroll_labels
+    );
+    assert!(
+        modal_31
+            .scroll_buttons
+            .iter()
+            .any(|b| b.target == ModalAction::OpenUiFontBrowser)
+    );
+    let inc_31 = modal_31
+        .scroll_buttons
+        .iter()
+        .find(|b| b.target == ModalAction::UiFontSizeIncrease)
+        .expect("UI A+ button");
+    assert!(inc_31.enabled, "A+ must be enabled at 31pt");
+
+    // Step 31 -> 32, then try stepping again -> strictly clamped at 32.0pt!
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::UiFontSizeIncrease),
+        (1280.0, 800.0),
+        (8.0, 16.0),
+    );
+    assert_eq!(h.runtime.current_config().ui_font_size, MAX_UI_FONT_SIZE);
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::UiFontSizeIncrease),
+        (1280.0, 800.0),
+        (8.0, 16.0),
+    );
+    assert_eq!(h.runtime.current_config().ui_font_size, 32.0);
+    let _ = h.runtime.poll_actions();
+
+    // At 32pt: A+ is disabled, topbar height adapts cleanly, and zero scrollable buttons overlap.
+    let key_before_metrics = h.runtime.make_render_key(
+        PlatformChrome::MacOs,
+        1280.0,
+        860.0,
+        2.0,
+        8.0,
+        16.0,
+        None,
+    );
+    let ui_32 = UiMetrics::from_font_size(32.0);
+    h.runtime.set_ui_font_metrics(ui_32.char_w + 0.5, ui_32.cell_h + 0.5);
+    let key_after_metrics = h.runtime.make_render_key(
+        PlatformChrome::MacOs,
+        1280.0,
+        860.0,
+        2.0,
+        8.0,
+        16.0,
+        None,
+    );
+    assert_ne!(
+        key_before_metrics, key_after_metrics,
+        "RenderKey must include quantized (ui_cell_w, ui_cell_h)"
+    );
+
+    let prep_32 = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1280.0, 860.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .expect("settings 32pt scene");
+    assert_eq!(
+        prep_32.scene.chrome.topbar_rect.h,
+        TopBarMetrics::for_ui_font_size(32.0, true).height_pt
+    );
+    assert!(prep_32.scene.chrome.topbar_rect.h >= 60.0);
+    let modal_32 = prep_32.scene.chrome.modal.as_ref().expect("settings modal 32pt");
+    let inc_32 = modal_32
+        .scroll_buttons
+        .iter()
+        .find(|b| b.target == ModalAction::UiFontSizeIncrease)
+        .expect("UI A+ at 32pt");
+    assert!(!inc_32.enabled, "UI A+ button must be disabled at 32.0pt");
+    for i in 0..modal_32.scroll_buttons.len() {
+        for j in (i + 1)..modal_32.scroll_buttons.len() {
+            let a = modal_32.scroll_buttons[i].rect;
+            let b = modal_32.scroll_buttons[j].rect;
+            let overlaps = a.x < b.right() - 0.1
+                && a.right() > b.x + 0.1
+                && a.y < b.bottom() - 0.1
+                && a.bottom() > b.y + 0.1;
+            assert!(
+                !overlaps,
+                "32pt Settings buttons {i} ({:?}) and {j} ({:?}) overlapped: {a:?} vs {b:?}",
+                modal_32.scroll_buttons[i].target,
+                modal_32.scroll_buttons[j].target
+            );
+        }
+    }
+
+    // 2. Open UI FontBrowser -> emits RequestAllFontList, routes preview to UI atlas, zero ResizeTab!
+    let _ = h.runtime.poll_actions();
+    h.received_controls.lock().unwrap().clear();
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::OpenUiFontBrowser),
+        (1280.0, 800.0),
+        (8.0, 16.0),
+    );
+    let open_ui_actions = h.runtime.poll_actions();
+    assert!(open_ui_actions.contains(&ClientAction::RequestAllFontList));
+
+    h.runtime.set_available_all_fonts(vec![
+        "SF Pro".to_string(),
+        "Menlo".to_string(),
+        "Helvetica Neue".to_string(),
+    ]);
+    let prep_ui_fb = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1280.0, 860.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .expect("UI font browser scene");
+    let ui_fb_modal = prep_ui_fb.scene.chrome.modal.as_ref().expect("UI font browser");
+    assert!(ui_fb_modal.font_preview_use_ui_font);
+    let ui_preview_layer = prep_ui_fb
+        .scene
+        .overlay_layers
+        .iter()
+        .find(|l| l.clip_rect == ui_fb_modal.font_preview_rect)
+        .expect("UI font preview layer");
+    assert!(!ui_preview_layer.glyphs.is_empty());
+    assert!(
+        ui_preview_layer.glyphs.iter().all(|g| g.use_ui_font),
+        "UI FontBrowser preview panel must route sample text to UI font atlas"
+    );
+
+    // Click live preview emits SetUiFontPreview WITHOUT ResizeTab.
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::FontBrowserSelectPreview("SF Pro".to_string())),
+        (1280.0, 800.0),
+        (8.0, 16.0),
+    );
+    let ui_preview_actions = h.runtime.poll_actions();
+    assert!(
+        ui_preview_actions.contains(&ClientAction::SetUiFontPreview(Some("SF Pro".to_string())))
+    );
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(
+        !h.received_controls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, ClientControl::ResizeTab { .. })),
+        "SetUiFontPreview MUST NOT send ResizeTab"
+    );
+
+    // Cancel rolls back SetUiFontPreview(None) and preserves original ui_font_family.
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::FontBrowserCancel),
+        (1280.0, 800.0),
+        (8.0, 16.0),
+    );
+    let ui_cancel_actions = h.runtime.poll_actions();
+    assert!(ui_cancel_actions.contains(&ClientAction::SetUiFontPreview(None)));
+    assert_eq!(h.runtime.current_config().ui_font_family, "Menlo");
+
+    // Re-open UI FontBrowser (cached list -> no redundant RequestAllFontList) and confirm "SF Pro".
+    h.runtime.open_settings();
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::OpenUiFontBrowser),
+        (1280.0, 800.0),
+        (8.0, 16.0),
+    );
+    let reopen_actions = h.runtime.poll_actions();
+    assert!(!reopen_actions.contains(&ClientAction::RequestAllFontList));
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::FontBrowserSelectPreview("SF Pro".to_string())),
+        (1280.0, 800.0),
+        (8.0, 16.0),
+    );
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::FontBrowserConfirm),
+        (1280.0, 800.0),
+        (8.0, 16.0),
+    );
+    let ui_confirm_actions = h.runtime.poll_actions();
+    assert!(ui_confirm_actions.contains(&ClientAction::SetUiFontPreview(None)));
+    assert!(ui_confirm_actions.iter().any(|a| matches!(
+        a,
+        ClientAction::ConfigChanged(cfg) if cfg.ui_font_family == "SF Pro"
+    )));
+    let (disk_cfg, _) = load_config_lenient(&h.config_path);
+    assert_eq!(disk_cfg.ui_font_family, "SF Pro");
+    assert_eq!(disk_cfg.ui_font_size, 32.0);
+
+    // 3. Terminal FontBrowser preview panel routes sample code lines to terminal atlas (`use_ui_font == false`, Carbon C3).
+    h.runtime.open_settings();
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::OpenFontBrowser),
+        (1280.0, 800.0),
+        (8.0, 16.0),
+    );
+    let prep_term_fb = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1280.0, 860.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .expect("Terminal font browser scene");
+    let term_fb_modal = prep_term_fb
+        .scene
+        .chrome
+        .modal
+        .as_ref()
+        .expect("Terminal font browser");
+    assert!(!term_fb_modal.font_preview_use_ui_font);
+    let term_preview_layer = prep_term_fb
+        .scene
+        .overlay_layers
+        .iter()
+        .find(|l| l.clip_rect == term_fb_modal.font_preview_rect)
+        .expect("Terminal font preview layer");
+    assert!(
+        term_preview_layer.glyphs.iter().any(|g| !g.use_ui_font),
+        "Terminal FontBrowser preview sample lines must route to terminal font atlas"
+    );
+
+    // 4. UI font size reset restores DEFAULT_UI_FONT_SIZE (13.0).
+    h.runtime.open_settings();
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::UiFontSizeReset),
+        (1280.0, 800.0),
+        (8.0, 16.0),
+    );
+    assert_eq!(h.runtime.current_config().ui_font_size, DEFAULT_UI_FONT_SIZE);
 }

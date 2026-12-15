@@ -23,7 +23,7 @@ pub use chrome::{
     ChromeButton, ChromeLayout, ChromeViewState, EXIT_BANNER_HEIGHT, EmptyStateLayout,
     ExitBannerLayout, HitTarget, PlatformChrome, PopoverAction, PopoverKind, PopoverLayout, RectF,
     TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TabChromeItem,
-    TopBarMetrics, min_desktop_window_size,
+    TopBarMetrics, UiMetrics, min_desktop_window_size,
 };
 pub use content_processor::{
     CellSpan, ContentAction, ContentMatch, LogicalLineCache, MAX_SEARCH_QUERY_BYTES,
@@ -35,12 +35,12 @@ pub use local_echo::{
 };
 pub use modals::{
     ActiveModal, ContextMenuAction, ContextMenuItemLayout, ContextMenuLayout, ContextMenuState,
-    InlineTabRename, MinimumContrastPreset, ModalAction, ModalButtonVisual, ModalFontRowVisual,
-    ModalIconTileVisual, ModalLabelVisual, ModalLayout, ModalLayoutInput, ModalProgressBarVisual,
-    ModalSectionCard, ModalSwatchCardVisual, ModalTextFieldVisual, RemoteLoginReturn,
-    RemoteStopReason, SettingsCategory, SettingsFieldId, SettingsFields, ThemeFilter,
-    ThemeSwatchPreview, ThemeTargetMode, build_theme_swatches, clamp_modal_rect,
-    compose_theme_spec, compute_context_menu_layout, compute_modal_layout,
+    FontBrowserTarget, InlineTabRename, MinimumContrastPreset, ModalAction, ModalButtonVisual,
+    ModalFontRowVisual, ModalIconTileVisual, ModalLabelVisual, ModalLayout, ModalLayoutInput,
+    ModalProgressBarVisual, ModalSectionCard, ModalSwatchCardVisual, ModalTextFieldVisual,
+    RemoteLoginReturn, RemoteStopReason, SettingsCategory, SettingsFieldId, SettingsFields,
+    ThemeFilter, ThemeSwatchPreview, build_theme_swatches, clamp_modal_rect,
+    compute_context_menu_layout, compute_modal_layout,
 };
 pub use render_scene::{
     GlyphKind, GlyphRequest, IconAtlasKind, IconInstance, OverlayLayer, QuadInstance,

@@ -42,15 +42,15 @@ use thiserror::Error;
 
 use crate::chrome::{
     ChromeLayout, ChromeViewState, HitTarget, PlatformChrome, PopoverKind,
-    TERMINAL_TOP_PADDING_PT, TopBarMetrics,
+    TERMINAL_TOP_PADDING_PT, TopBarMetrics, UiMetrics,
 };
 use crate::content_processor::{
     ContentAction, ContentMatch, LogicalLineCache, is_safe_external_url, match_at,
 };
 use crate::local_echo::{EchoMode, LocalEchoState, classify_printable_grapheme};
 use crate::modals::{
-    ActiveModal, ContextMenuState, InlineTabRename, ModalLayoutInput, RemoteLoginReturn,
-    RemoteStopReason, SettingsCategory, SettingsFields, ThemeFilter, ThemeTargetMode,
+    ActiveModal, ContextMenuState, FontBrowserTarget, InlineTabRename, ModalLayoutInput,
+    RemoteLoginReturn, RemoteStopReason, SettingsCategory, SettingsFields, ThemeFilter,
     build_theme_swatches, compute_modal_layout, confirm_quit_remaining_secs,
 };
 use crate::render_scene::{
@@ -273,7 +273,11 @@ pub struct WindowSessionView {
     pub chrome_palette: ChromePalette,
     pub available_themes: Vec<String>,
     pub available_fonts: Vec<String>,
+    pub available_all_fonts: Vec<String>,
     pub font_preview: Option<String>,
+    pub ui_font_preview: Option<String>,
+    pub ui_cell_w: f32,
+    pub ui_cell_h: f32,
     pub active_popover: PopoverKind,
     pub active_modal: ActiveModal,
     pub inline_tab_rename: Option<InlineTabRename>,
@@ -287,6 +291,7 @@ pub struct WindowSessionView {
     pub metrics: TopBarMetrics,
 
     hovered_target: Option<HitTarget>,
+    ui_metrics_measured_for_size: Option<f32>,
     extra_theme_dirs: Vec<PathBuf>,
     state_dir: PathBuf,
     has_viewport_metrics: bool,
@@ -355,6 +360,10 @@ impl WindowSessionView {
             ActiveModal::None
         };
 
+        let is_macos = cfg!(target_os = "macos");
+        let ui_metrics = UiMetrics::from_font_size(local_config.ui_font_size);
+        let topbar_metrics = TopBarMetrics::for_ui_font_size(local_config.ui_font_size, is_macos);
+
         Self {
             viewed_workspace_id: None,
             viewed_tab_id: None,
@@ -385,7 +394,11 @@ impl WindowSessionView {
             chrome_palette,
             available_themes,
             available_fonts,
+            available_all_fonts: Vec::new(),
             font_preview: None,
+            ui_font_preview: None,
+            ui_cell_w: ui_metrics.char_w,
+            ui_cell_h: ui_metrics.cell_h,
             active_popover: PopoverKind::None,
             active_modal,
             inline_tab_rename: None,
@@ -395,9 +408,10 @@ impl WindowSessionView {
             pending_stop_server_confirm: false,
             status_message: None,
             history_dir_display,
-            is_macos: cfg!(target_os = "macos"),
-            metrics: TopBarMetrics::default(),
+            is_macos,
+            metrics: topbar_metrics,
             hovered_target: None,
+            ui_metrics_measured_for_size: None,
             extra_theme_dirs: Vec::new(),
             state_dir: dorat_core::state_dir(),
             has_viewport_metrics: false,
@@ -416,7 +430,7 @@ impl WindowSessionView {
             last_win_size: (1040.0, 680.0),
             last_terminal_viewport_origin: (
                 crate::chrome::TERMINAL_SIDE_PADDING_PT,
-                TopBarMetrics::default().height_pt + TERMINAL_TOP_PADDING_PT,
+                topbar_metrics.height_pt + TERMINAL_TOP_PADDING_PT,
             ),
             last_sent_resize: None,
             last_server_instance_id: None,
@@ -2364,6 +2378,62 @@ impl WindowSessionView {
             }
         }
 
+        // 1b. Always finish an active local drag selection on Left Release EVEN if
+        //     the pointer moved outside the viewport OR Shift was released before mouse-up!
+        if selecting_drag
+            && input.action == MouseAction::Release
+            && input.button == Some(MouseButton::Left)
+        {
+            let mut visual_changed = false;
+            let mut had_drag_selection = false;
+            if let Some(replica) = self.replicas.get_mut(&tab_id) {
+                replica.selecting_drag = false;
+                if let Some((start, end)) = replica.selection {
+                    if start == end {
+                        replica.selection = None;
+                        let _ = replica.vt.terminal_mut().clear_selection();
+                    } else {
+                        had_drag_selection = true;
+                        replica.selection = Some((start, end));
+                        let _ = replica
+                            .vt
+                            .terminal_mut()
+                            .set_selection_viewport(start, end, false);
+                    }
+                    replica.render_dirty = true;
+                    visual_changed = true;
+                }
+            }
+            if had_drag_selection
+                && let Some(selected_text) = self.copy_selection()
+                && !selected_text.is_empty()
+            {
+                effects
+                    .actions
+                    .push(ClientAction::CopyClipboard(selected_text));
+            }
+            if let Some((dx, dy, url)) = self.url_mouse_down.take()
+                && !had_drag_selection
+            {
+                let dist = ((input.x_px - dx).powi(2) + (input.y_px - dy).powi(2)).sqrt();
+                if dist <= 3.0 && is_safe_external_url(&url) {
+                    effects.actions.push(ClientAction::OpenExternalUrl(url));
+                }
+            }
+            if let Some((col, row)) = inverse_map_point(input.x_px, input.y_px, &tf) {
+                self.last_mouse_cell = Some((col, row));
+                self.refresh_url_hover_at(&tab_id, viewport_gen, col, row, &mut effects.actions);
+            } else {
+                self.last_mouse_cell = None;
+                self.clear_url_hover_into(&mut effects.actions);
+            }
+            if visual_changed {
+                self.mark_dirty();
+                effects.actions.push(ClientAction::Redraw);
+            }
+            return effects;
+        }
+
         let Some((col, row)) = inverse_map_point(input.x_px, input.y_px, &tf) else {
             self.last_mouse_cell = None;
             self.clear_url_hover_into(&mut effects.actions);
@@ -2787,11 +2857,29 @@ impl WindowSessionView {
         outbound
     }
 
+    fn sync_ui_font_metrics_from_config(&mut self, old_ui_font_size: f32) {
+        self.metrics =
+            TopBarMetrics::for_ui_font_size(self.local_config.ui_font_size, self.is_macos);
+        let size_changed = (self.local_config.ui_font_size - old_ui_font_size).abs() > 0.005;
+        if size_changed
+            || self.ui_metrics_measured_for_size != Some(self.local_config.ui_font_size)
+        {
+            let ui = UiMetrics::from_font_size(self.local_config.ui_font_size);
+            self.ui_cell_w = ui.char_w;
+            self.ui_cell_h = ui.cell_h;
+            if size_changed {
+                self.ui_metrics_measured_for_size = None;
+            }
+        }
+    }
+
     /// Updates local configuration, synchronizes effective replica scrollback bytes,
     /// and re-applies resolved local theme to all live replicas.
     pub fn update_local_config(&mut self, config: Config) {
         let old_eff_sb = effective_scrollback_max_bytes(&self.local_config);
+        let old_ui_font_size = self.local_config.ui_font_size;
         self.local_config = config;
+        self.sync_ui_font_metrics_from_config(old_ui_font_size);
         let new_eff_sb = effective_scrollback_max_bytes(&self.local_config);
         if !self.is_remote || new_eff_sb != old_eff_sb {
             self.scrollback_max_bytes = new_eff_sb;
@@ -2816,6 +2904,7 @@ impl WindowSessionView {
     pub fn reload_local_config(&mut self, config: Config) -> bool {
         let old_cfg = self.local_config.clone();
         let old_eff_sb = effective_scrollback_max_bytes(&old_cfg);
+        let old_ui_font_size = old_cfg.ui_font_size;
         let old_theme = self.resolved_theme.clone();
         let old_available = self.available_themes.clone();
         let old_lang = old_cfg.resolved_language();
@@ -2831,6 +2920,7 @@ impl WindowSessionView {
             || new_theme != old_theme
             || new_available != old_available;
         if changed {
+            self.sync_ui_font_metrics_from_config(old_ui_font_size);
             if !self.is_remote || new_eff_sb != old_eff_sb {
                 self.scrollback_max_bytes = new_eff_sb;
             }
@@ -2930,10 +3020,16 @@ impl WindowSessionView {
                     self.preview_theme_spec(&original_theme);
                 }
             }
-            ActiveModal::FontBrowser { .. } => {
-                self.font_preview = None;
-                eff.actions.push(ClientAction::SetFontPreview(None));
-            }
+            ActiveModal::FontBrowser { target, .. } => match target {
+                FontBrowserTarget::Terminal => {
+                    self.font_preview = None;
+                    eff.actions.push(ClientAction::SetFontPreview(None));
+                }
+                FontBrowserTarget::Ui => {
+                    self.ui_font_preview = None;
+                    eff.actions.push(ClientAction::SetUiFontPreview(None));
+                }
+            },
             _ => {}
         }
         self.mark_dirty();
@@ -2994,7 +3090,6 @@ impl WindowSessionView {
                     .with_placeholder(t(lang, StrKey::ModalThemesSearchPlaceholder)),
                 search_focused: false,
                 filter: ThemeFilter::All,
-                target_mode: ThemeTargetMode::Single,
                 show_more: false,
                 scroll_y: 0.0,
                 original_theme: original.clone(),
@@ -3017,6 +3112,7 @@ impl WindowSessionView {
         let original = self.local_config.font_family.clone();
         self.replace_active_modal(
             ActiveModal::FontBrowser {
+                target: FontBrowserTarget::Terminal,
                 search: TextFieldState::new("")
                     .with_placeholder(t(lang, StrKey::ModalFontsSearchPlaceholder)),
                 search_focused: false,
@@ -3030,16 +3126,85 @@ impl WindowSessionView {
         eff
     }
 
+    pub fn open_ui_font_browser(&mut self) -> ViewEffects {
+        let mut eff = ViewEffects::default();
+        let lang = self.resolved_language();
+        self.active_popover = PopoverKind::None;
+        self.context_menu = None;
+        self.inline_tab_rename = None;
+        let modal_fonts = if self.available_all_fonts.is_empty() {
+            default_font_list(&self.local_config.ui_font_family)
+        } else {
+            self.available_all_fonts = order_available_fonts(
+                std::mem::take(&mut self.available_all_fonts),
+                &self.local_config.ui_font_family,
+            );
+            self.available_all_fonts.clone()
+        };
+        let original = self.local_config.ui_font_family.clone();
+        self.replace_active_modal(
+            ActiveModal::FontBrowser {
+                target: FontBrowserTarget::Ui,
+                search: TextFieldState::new("")
+                    .with_placeholder(t(lang, StrKey::ModalUiFontsSearchPlaceholder)),
+                search_focused: false,
+                scroll_y: 0.0,
+                available_fonts: modal_fonts,
+                original_font: original.clone(),
+                preview_font: original,
+            },
+            &mut eff,
+        );
+        eff
+    }
+
     pub fn set_available_fonts(&mut self, fonts: Vec<String>) {
         let ordered = order_available_fonts(fonts, &self.local_config.font_family);
         self.available_fonts = ordered.clone();
         if let ActiveModal::FontBrowser {
-            available_fonts, ..
+            target: FontBrowserTarget::Terminal,
+            available_fonts,
+            ..
         } = &mut self.active_modal
         {
             *available_fonts = ordered;
             self.mark_dirty();
         }
+    }
+
+    pub fn set_available_all_fonts(&mut self, fonts: Vec<String>) {
+        let ordered = order_available_fonts(fonts, &self.local_config.ui_font_family);
+        self.available_all_fonts = ordered.clone();
+        if let ActiveModal::FontBrowser {
+            target: FontBrowserTarget::Ui,
+            available_fonts,
+            ..
+        } = &mut self.active_modal
+        {
+            *available_fonts = ordered;
+            self.mark_dirty();
+        }
+    }
+
+    /// Records measured logical UI font metrics (`ui_cell_w`, `ui_cell_h` in pt) from the GPU
+    /// UI font atlas, bumping `dirty_gen` and returning `true` when they meaningfully changed.
+    pub fn set_ui_font_metrics(&mut self, ui_cell_w: f32, ui_cell_h: f32) -> bool {
+        if !ui_cell_w.is_finite()
+            || !ui_cell_h.is_finite()
+            || ui_cell_w <= 0.0
+            || ui_cell_h <= 0.0
+        {
+            return false;
+        }
+        let changed = (self.ui_cell_w - ui_cell_w).abs() > 0.005
+            || (self.ui_cell_h - ui_cell_h).abs() > 0.005;
+        self.ui_cell_w = ui_cell_w;
+        self.ui_cell_h = ui_cell_h;
+        self.ui_metrics_measured_for_size = Some(self.local_config.ui_font_size);
+        if changed {
+            self.mark_dirty();
+        }
+        changed
     }
 
     pub fn open_workspace_rename(&mut self, workspace_id: WorkspaceId) -> ViewEffects {
@@ -3676,6 +3841,8 @@ impl WindowSessionView {
         }
 
         let (win_w, win_h) = self.last_win_size;
+        let ui_line_h = (self.ui_cell_h + 4.5)
+            .max(UiMetrics::from_font_size(self.local_config.ui_font_size).line_h);
         let layout = {
             let input = ModalLayoutInput {
                 modal: &self.active_modal,
@@ -3693,6 +3860,8 @@ impl WindowSessionView {
                 resolved_theme_name: &self.resolved_theme.name,
                 status_message: self.status_message.as_deref(),
                 hovered_target: self.hovered_target.as_ref(),
+                ui_char_advance: self.ui_cell_w,
+                ui_line_height: ui_line_h,
             };
             compute_modal_layout(&input)
         };
@@ -3826,6 +3995,8 @@ impl WindowSessionView {
             status_message: self.status_message.clone(),
             hovered_target: self.hovered_target.clone(),
             metrics: self.metrics,
+            ui_cell_w: Some(self.ui_cell_w),
+            ui_cell_h: Some(self.ui_cell_h),
             initial_sync_complete: self.first_snapshot_applied,
         }
     }
@@ -3916,6 +4087,9 @@ impl WindowSessionView {
             SceneRenderOpts {
                 backing_scale: dpi_scale,
                 minimum_contrast: self.local_config.minimum_contrast,
+                ui_cell_w: self.ui_cell_w,
+                ui_cell_h: self.ui_cell_h,
+                ui_font_size: self.local_config.ui_font_size,
             },
         );
         Ok(scene)

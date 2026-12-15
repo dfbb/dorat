@@ -1,24 +1,26 @@
 //! Shared UI Chrome layout and hit-testing for macOS and Windows desktop windows.
 //!
 //! Enforces the locked left-to-right top bar order:
-//! - macOS:   `[● ● ●] [ <ws-icon> ] [ ⚙ ] [ Tab 1 × ] [ Tab 2 × ] ... [WindowDrag gap] [ + ]`
-//! - Windows: `[ <ws-icon> ] [ ⚙ ] [ Tab 1 × ] [ Tab 2 × ] ... [WindowDrag gap] [ + ] [ — ][ □ ][ × ]`
+//! - macOS:   `[● ● ●] [ <ws-icon> ] [ ⚙ ] [ Tab 1 × ] [ Tab 2 × ] ... [WindowDrag gap] [ + ] [WorkspaceName]`
+//! - Windows: `[ <ws-icon> ] [ ⚙ ] [ Tab 1 × ] [ Tab 2 × ] ... [WindowDrag gap] [ + ] [WorkspaceName] [ — ][ □ ][ × ]`
 
 use dorat_core::Rgb;
-use dorat_core::config::Config;
+use dorat_core::config::{Config, DEFAULT_UI_FONT_SIZE, MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE};
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
 use dorat_core::i18n::{Language, StrKey, t, tf};
 use dorat_core::icons::{UiIconId, resolve_workspace_icon, workspace_icon_index};
 use dorat_core::protocol::{RemoteTunnelState, TunnelLogEntry};
-use dorat_core::workspace::{TabAgentStatus, TabExitState, TabId, TabMeta, Workspace, WorkspaceId};
+use dorat_core::workspace::{
+    DEFAULT_WORKSPACE_NAME, TabAgentStatus, TabExitState, TabId, TabMeta, Workspace, WorkspaceId,
+};
 
 use crate::content_processor::CellSpan;
 use crate::modals::{
     ActiveModal, ContextMenuAction, ContextMenuLayout, ContextMenuState, InlineTabRename,
-    ModalAction, ModalLayout, ModalLayoutInput, compute_context_menu_layout, compute_modal_layout,
-    measure_button_width, tunnel_stage_label,
+    ModalAction, ModalLayout, ModalLayoutInput, compute_context_menu_layout_with_metrics,
+    compute_modal_layout, measure_button_width_scaled, tunnel_stage_label,
 };
-use crate::render_scene::IconAtlasKind;
+use crate::render_scene::{IconAtlasKind, measure_ui_text_width};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlatformChrome {
@@ -26,11 +28,95 @@ pub enum PlatformChrome {
     Windows,
 }
 
+/// Adaptive UI chrome & modal geometry derived from `config.ui_font_size` (`10..=32pt`).
+///
+/// At the default `13.0pt`, every dimension reproduces the historical defaults identically
+/// (`bar_h = 36.0`, `btn_h = 26.0`, `row_h = 28.0`, `char_w = 7.5`, `cell_h = 15.5`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UiMetrics {
+    pub font_size: f32,
+    pub scale: f32,
+    pub bar_h: f32,
+    pub btn_h: f32,
+    pub row_h: f32,
+    pub cell_h: f32,
+    pub line_h: f32,
+    pub char_w: f32,
+    pub header_h: f32,
+    pub footer_h: f32,
+    pub field_h: f32,
+    pub card_header_h: f32,
+    pub label_row_h: f32,
+    pub sub_label_h: f32,
+    pub section_h: f32,
+}
+
+impl UiMetrics {
+    pub fn from_font_size(ui_font_size: f32) -> Self {
+        let font_size = if ui_font_size.is_finite() {
+            ui_font_size.clamp(MIN_UI_FONT_SIZE, MAX_UI_FONT_SIZE)
+        } else {
+            DEFAULT_UI_FONT_SIZE
+        };
+        let scale = font_size / DEFAULT_UI_FONT_SIZE;
+        let bar_h = (font_size * 1.45 + 16.0).round().max(36.0);
+        let btn_h = (bar_h - 10.0).max(26.0);
+        let row_h = (font_size * 1.4 + 9.8).round().max(28.0);
+        let char_w = font_size * (7.5 / DEFAULT_UI_FONT_SIZE);
+        let cell_h = font_size * (15.5 / DEFAULT_UI_FONT_SIZE);
+        let line_h = (cell_h + 4.5).round().max(20.0);
+        let header_h = (cell_h + 18.5).round().max(34.0);
+        let footer_h = (btn_h + 12.0).max(38.0);
+        let field_h = btn_h.max(26.0);
+        let card_header_h = (cell_h * 0.88 + 10.5).round().max(24.0);
+        let label_row_h = (cell_h * 0.85 + 7.0).round().max(20.0);
+        let sub_label_h = (cell_h * 0.82 + 5.5).round().max(18.0);
+        let section_h = (cell_h * 0.78 + 6.0).round().max(18.0);
+        Self {
+            font_size,
+            scale,
+            bar_h,
+            btn_h,
+            row_h,
+            cell_h,
+            line_h,
+            char_w,
+            header_h,
+            footer_h,
+            field_h,
+            card_header_h,
+            label_row_h,
+            sub_label_h,
+            section_h,
+        }
+    }
+}
+
+impl Default for UiMetrics {
+    fn default() -> Self {
+        Self::from_font_size(DEFAULT_UI_FONT_SIZE)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TopBarMetrics {
     pub height_pt: f32,
     pub traffic_lights_w_pt: f32,
     pub caption_btns_w_pt: f32,
+}
+
+impl TopBarMetrics {
+    /// Computes adaptive top-bar metrics for the configured `ui_font_size` (`10..=32pt`),
+    /// preserving the exact default `36.0pt` bar height at `13.0pt`.
+    pub fn for_ui_font_size(ui_font_size: f32, _is_macos: bool) -> Self {
+        let defaults = Self::default();
+        let ui = UiMetrics::from_font_size(ui_font_size);
+        Self {
+            height_pt: ui.bar_h,
+            traffic_lights_w_pt: defaults.traffic_lights_w_pt,
+            caption_btns_w_pt: defaults.caption_btns_w_pt,
+        }
+    }
 }
 
 impl Default for TopBarMetrics {
@@ -223,6 +309,10 @@ pub struct ChromeViewState {
     pub status_message: Option<String>,
     pub hovered_target: Option<HitTarget>,
     pub metrics: TopBarMetrics,
+    /// Optional measured logical UI font advance width in pt (falls back to `UiMetrics`).
+    pub ui_cell_w: Option<f32>,
+    /// Optional measured logical UI font line height in pt (falls back to `UiMetrics`).
+    pub ui_cell_h: Option<f32>,
     /// `true` once the first `StateSnapshot` from the server has been applied (defaults to `true`
     /// for standalone layout tests; `false` during initial connect to suppress `"New Tab"` flash).
     pub initial_sync_complete: bool,
@@ -264,6 +354,8 @@ impl Default for ChromeViewState {
             status_message: None,
             hovered_target: None,
             metrics: TopBarMetrics::default(),
+            ui_cell_w: None,
+            ui_cell_h: None,
             initial_sync_complete: true,
         }
     }
@@ -281,6 +373,8 @@ pub struct ChromeLayout {
     pub tabs: Vec<TabChromeItem>,
     pub drag_gap_rect: RectF,
     pub new_tab_button: ChromeButton,
+    pub workspace_title_rect: Option<RectF>,
+    pub workspace_title_text: String,
     pub caption_min: Option<ChromeButton>,
     pub caption_max: Option<ChromeButton>,
     pub caption_close: Option<ChromeButton>,
@@ -360,9 +454,26 @@ impl ChromeLayout {
         let win_w = if win_w.is_finite() { win_w.max(0.0) } else { 0.0 };
         let win_h = if win_h.is_finite() { win_h.max(0.0) } else { 0.0 };
         let lang = state.config.resolved_language();
-        let bar_h = state.metrics.height_pt.max(24.0);
+        let ui = UiMetrics::from_font_size(state.config.ui_font_size);
+        let ui_cell_w = state
+            .ui_cell_w
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(ui.char_w);
+        let ui_cell_h = state
+            .ui_cell_h
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(ui.cell_h);
+        let ui_line_h = (ui_cell_h + 4.5).max(ui.line_h);
+        let bar_h = state.metrics.height_pt.max(ui.bar_h).max(24.0);
         let topbar_rect = RectF::new(0.0, 0.0, win_w, bar_h);
-        let btn_y = ((bar_h - BTN_H) * 0.5).max(0.0);
+        let btn_h = (bar_h - 10.0).clamp(BTN_H, ui.btn_h.max(BTN_H));
+        let btn_y = ((bar_h - btn_h) * 0.5).max(0.0);
+        let workspace_btn_w = (btn_h + 4.0).max(WORKSPACE_BTN_W);
+        let settings_btn_w = (btn_h + 4.0).max(SETTINGS_BTN_W);
+        let new_tab_btn_w = (btn_h + 4.0).max(NEW_TAB_BTN_W);
+        let tab_close_sz = (btn_h * 0.42).clamp(TAB_CLOSE_SZ, 26.0);
+        let tab_min_w = (TAB_MIN_W * ui.scale.max(1.0)).min(140.0);
+        let tab_max_w = (TAB_MAX_W * ui.scale.max(1.0)).min(320.0);
 
         let mut cursor_x = 6.0_f32;
         let traffic_lights_rect = match platform {
@@ -383,8 +494,18 @@ impl ChromeLayout {
         let ws_icon_idx = active_ws
             .map(|w| workspace_icon_index(&w.icon))
             .unwrap_or(0);
+        let workspace_title_text = active_ws
+            .map(|w| {
+                w.name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(DEFAULT_WORKSPACE_NAME)
+                    .to_string()
+            })
+            .unwrap_or_default();
         let workspace_button = ChromeButton {
-            rect: RectF::new(cursor_x, btn_y, WORKSPACE_BTN_W, BTN_H),
+            rect: RectF::new(cursor_x, btn_y, workspace_btn_w, btn_h),
             label: String::new(),
             sublabel: None,
             target: HitTarget::WorkspaceButton,
@@ -407,7 +528,7 @@ impl ChromeLayout {
                     | ActiveModal::FontBrowser { .. }
             );
         let settings_button = ChromeButton {
-            rect: RectF::new(cursor_x, btn_y, SETTINGS_BTN_W, BTN_H),
+            rect: RectF::new(cursor_x, btn_y, settings_btn_w, btn_h),
             label: String::new(),
             sublabel: Some(t(lang, StrKey::ChromeSettings).to_string()),
             target: HitTarget::SettingsButton,
@@ -421,7 +542,9 @@ impl ChromeLayout {
         };
         cursor_x = settings_button.rect.right() + 8.0;
 
-        // Right-anchored controls: Windows caption buttons ([—][□][×]) + [ + ] NewTabButton
+        // Right-anchored controls:
+        // - macOS:   `[+] [WorkspaceName]` right-aligned against `win_w - 8.0`
+        // - Windows: `[+] [WorkspaceName] [—][□][×]` with WorkspaceName right-aligned against `cap_x0 - 8.0`
         let (caption_min, caption_max, caption_close, right_edge) = match platform {
             PlatformChrome::Windows => {
                 let total_cap_w = state.metrics.caption_btns_w_pt.max(90.0);
@@ -466,14 +589,32 @@ impl ChromeLayout {
                     icon_index: None,
                     icon_atlas: IconAtlasKind::Ui,
                 };
-                (Some(c_min), Some(c_max), Some(c_close), cap_x0 - 6.0)
+                (Some(c_min), Some(c_max), Some(c_close), (cap_x0 - 8.0).max(cursor_x))
             }
             PlatformChrome::MacOs => (None, None, None, (win_w - 8.0).max(cursor_x)),
         };
 
-        let new_tab_x = (right_edge - NEW_TAB_BTN_W).max(cursor_x);
+        let title_h = (bar_h - 2.0).max(12.0);
+        let title_char_adv = ui_cell_w * (title_h / ui_cell_h.max(1.0));
+        let max_ws_w = (win_w * 0.28).max(0.0);
+        let avail_for_ws = (right_edge - (cursor_x + new_tab_btn_w + CTRL_GAP)).max(0.0);
+        let ws_cap = max_ws_w.min(avail_for_ws);
+        let (workspace_title_rect, new_tab_x) =
+            if !workspace_title_text.is_empty() && ws_cap >= 28.0 {
+                let text_w = measure_ui_text_width(&workspace_title_text, title_char_adv);
+                let ws_w = (text_w + 4.0).clamp(1.0, ws_cap);
+                let ws_x = (right_edge - ws_w).max(cursor_x + new_tab_btn_w + CTRL_GAP);
+                let actual_w = (right_edge - ws_x).max(0.0);
+                (
+                    Some(RectF::new(ws_x, 0.0, actual_w, bar_h)),
+                    (ws_x - CTRL_GAP - new_tab_btn_w).max(cursor_x),
+                )
+            } else {
+                (None, (right_edge - new_tab_btn_w).max(cursor_x))
+            };
+
         let new_tab_button = ChromeButton {
-            rect: RectF::new(new_tab_x, btn_y, NEW_TAB_BTN_W, BTN_H),
+            rect: RectF::new(new_tab_x, btn_y, new_tab_btn_w, btn_h),
             label: String::new(),
             sublabel: Some(t(lang, StrKey::ChromeNewTab).to_string()),
             target: HitTarget::NewTabButton,
@@ -499,7 +640,7 @@ impl ChromeLayout {
         if !state.tabs.is_empty() && tab_budget_w >= 24.0 {
             let count = state.tabs.len() as f32;
             let total_gaps = (count - 1.0).max(0.0) * CTRL_GAP;
-            let raw_tab_w = ((tab_budget_w - total_gaps) / count).clamp(TAB_MIN_W, TAB_MAX_W);
+            let raw_tab_w = ((tab_budget_w - total_gaps) / count).clamp(tab_min_w, tab_max_w);
             let tab_w = if raw_tab_w * count + total_gaps > avail_strip_w {
                 ((avail_strip_w - total_gaps) / count).max(28.0)
             } else {
@@ -511,14 +652,14 @@ impl ChromeLayout {
                     break;
                 }
                 let actual_w = tab_w.min(strip_right - tab_x).max(0.0);
-                let rect = RectF::new(tab_x, btn_y, actual_w, BTN_H);
-                let close_x = (rect.right() - TAB_CLOSE_SZ - 4.0).max(rect.x + 2.0);
-                let close_y = rect.y + (rect.h - TAB_CLOSE_SZ) * 0.5;
+                let rect = RectF::new(tab_x, btn_y, actual_w, btn_h);
+                let close_x = (rect.right() - tab_close_sz - 4.0).max(rect.x + 2.0);
+                let close_y = rect.y + (rect.h - tab_close_sz) * 0.5;
                 let close_rect = RectF::new(
                     close_x,
                     close_y,
-                    TAB_CLOSE_SZ.min((rect.right() - close_x).max(0.0)),
-                    TAB_CLOSE_SZ,
+                    tab_close_sz.min((rect.right() - close_x).max(0.0)),
+                    tab_close_sz,
                 );
                 tabs.push(TabChromeItem {
                     tab_id: tab.id.clone(),
@@ -575,8 +716,13 @@ impl ChromeLayout {
                     ),
                 };
                 let restart_label = t(lang, StrKey::ChromeRestart);
-                let restart_w =
-                    measure_button_width(restart_label, false, 84.0, (win_w * 0.35).max(84.0));
+                let restart_w = measure_button_width_scaled(
+                    restart_label,
+                    false,
+                    84.0,
+                    (win_w * 0.35).max(84.0),
+                    ui_cell_w,
+                );
                 let restart_h = 24.0_f32;
                 let restart_rect = RectF::new(
                     (win_w - restart_w - 12.0).max(8.0),
@@ -636,13 +782,14 @@ impl ChromeLayout {
                 _ => t(lang, StrKey::ChromeNoOpenTabs).to_string(),
             };
             let new_tab_label = t(lang, StrKey::ChromeNewTab);
-            let btn_w = measure_button_width(
+            let btn_w = measure_button_width_scaled(
                 new_tab_label,
                 true,
                 128.0,
                 (terminal_viewport.w - 16.0).max(128.0),
+                ui_cell_w,
             );
-            let btn_h = 32.0_f32;
+            let btn_h = (ui.row_h + 4.0).max(32.0);
             let cx = terminal_viewport.x + (terminal_viewport.w - btn_w) * 0.5;
             let cy = terminal_viewport.y + (terminal_viewport.h - btn_h) * 0.5 + 16.0;
             Some(EmptyStateLayout {
@@ -703,12 +850,22 @@ impl ChromeLayout {
             resolved_theme_name: &state.theme_name,
             status_message: state.status_message.as_deref(),
             hovered_target: state.hovered_target.as_ref(),
+            ui_char_advance: ui_cell_w,
+            ui_line_height: ui_line_h,
         };
         let modal = compute_modal_layout(&modal_input);
 
         // Selection context menu layout
         let context_menu = state.context_menu.as_ref().map(|menu| {
-            compute_context_menu_layout(menu, win_w, win_h, state.hovered_target.as_ref(), lang)
+            compute_context_menu_layout_with_metrics(
+                menu,
+                win_w,
+                win_h,
+                state.hovered_target.as_ref(),
+                lang,
+                ui_cell_w,
+                ui.row_h,
+            )
         });
 
         Self {
@@ -722,6 +879,8 @@ impl ChromeLayout {
             tabs,
             drag_gap_rect,
             new_tab_button,
+            workspace_title_rect,
+            workspace_title_text,
             caption_min,
             caption_max,
             caption_close,
@@ -824,6 +983,11 @@ impl ChromeLayout {
             if self.new_tab_button.rect.contains(x, y) {
                 return HitTarget::NewTabButton;
             }
+            if let Some(ws_rect) = self.workspace_title_rect
+                && ws_rect.contains(x, y)
+            {
+                return HitTarget::WindowDrag;
+            }
             if let Some(btn) = &self.caption_min
                 && btn.rect.contains(x, y)
             {
@@ -876,34 +1040,31 @@ fn build_workspace_popover(
     state: &ChromeViewState,
     lang: Language,
 ) -> PopoverLayout {
-    let pop_w = 316.0_f32.min((win_w - 16.0).max(200.0));
+    let ui = UiMetrics::from_font_size(state.config.ui_font_size);
+    let pop_w = (316.0 * ui.scale.clamp(1.0, 1.55)).min((win_w - 16.0).max(200.0));
     let pop_x = anchor_x.clamp(8.0, (win_w - pop_w - 8.0).max(8.0));
     let pad = 10.0_f32;
     let inner_w = (pop_w - pad * 2.0).max(0.0);
-    let row_h = 28.0_f32;
+    let row_h = ui.row_h;
     let gap = 4.0_f32;
     let mut items = Vec::new();
     let notices = Vec::new();
 
-    let mut y = anchor_y + 30.0;
+    let mut y = anchor_y + (ui.cell_h + 14.5).round().max(30.0);
 
-    let icon_btn_w = 24.0_f32;
-    let small_w = 22.0_f32;
+    let icon_btn_w = (row_h * 0.85).clamp(24.0, 44.0);
+    let small_w = (row_h * 0.78).clamp(22.0, 40.0);
     let select_w = (inner_w - icon_btn_w - small_w * 2.0 - gap * 3.0).max(56.0);
 
     for ws in &state.workspaces {
         let is_active = state.active_workspace_id.as_deref() == Some(ws.id.as_str());
-        let name = ws
+        let label = ws
             .name
             .as_deref()
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or_else(|| t(lang, StrKey::CommonUnnamed));
-        let count_str = ws.tab_ids.len().to_string();
-        let label = tf(
-            lang,
-            StrKey::ChromeWorkspaceTabCount,
-            &[("name", name), ("count", count_str.as_str())],
-        );
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(DEFAULT_WORKSPACE_NAME)
+            .to_string();
         let ws_icon_meta = resolve_workspace_icon(&ws.icon);
 
         // Workspace preset icon button (clicking opens the foreground icon picker modal)
@@ -1011,11 +1172,12 @@ fn build_settings_popover(
     state: &ChromeViewState,
     lang: Language,
 ) -> PopoverLayout {
-    let pop_w = 296.0_f32.min((win_w - 16.0).max(180.0));
+    let ui = UiMetrics::from_font_size(state.config.ui_font_size);
+    let pop_w = (296.0 * ui.scale.clamp(1.0, 1.55)).min((win_w - 16.0).max(180.0));
     let pop_x = anchor_x.clamp(8.0, (win_w - pop_w - 8.0).max(8.0));
     let pad = 10.0_f32;
     let inner_w = pop_w - pad * 2.0;
-    let row_h = 28.0_f32;
+    let row_h = ui.row_h;
     let gap = 5.0_f32;
 
     let mut notices = Vec::new();
@@ -1108,10 +1270,12 @@ fn build_settings_popover(
         notices.push(msg.clone());
     }
 
-    let mut y = anchor_y + 28.0 + (notices.len() as f32) * 18.0 + 4.0;
+    let title_h = (ui.cell_h + 12.5).round().max(28.0);
+    let notice_h = (ui.cell_h * 0.82 + 5.0).round().max(18.0);
+    let mut y = anchor_y + title_h + (notices.len() as f32) * notice_h + 4.0;
     let mut items = Vec::new();
 
-    let step_w = 32.0_f32;
+    let step_w = (32.0 * ui.scale.max(1.0)).clamp(32.0, (inner_w * 0.25).max(32.0));
     let mid_w = (inner_w - step_w * 2.0 - gap * 2.0).max(60.0);
     let is_hovered = |t: &HitTarget| state.hovered_target.as_ref() == Some(t);
     items.push(ChromeButton {

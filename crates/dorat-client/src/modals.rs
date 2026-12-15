@@ -13,8 +13,9 @@ use dorat_core::Rgb;
 use dorat_core::builtin_themes::{curated_builtin_theme_rank, is_curated_builtin_theme};
 use dorat_core::config::{
     Config, ConfigPatch, MAX_FONT_SIZE, MAX_HISTORY_SCREEN_MAX_LINES,
-    MAX_HISTORY_SHELL_MAX_ENTRIES, MAX_OPACITY, MAX_SCROLLBACK_MAX_BYTES, MIN_FONT_SIZE,
-    MIN_OPACITY, UrlClickMode, is_bundled_font_name, is_valid_search_url_template,
+    MAX_HISTORY_SHELL_MAX_ENTRIES, MAX_OPACITY, MAX_SCROLLBACK_MAX_BYTES, MAX_UI_FONT_SIZE,
+    MIN_FONT_SIZE, MIN_OPACITY, MIN_UI_FONT_SIZE, UrlClickMode, is_bundled_font_name,
+    is_valid_search_url_template,
 };
 use dorat_core::i18n::{Language, LanguagePreference, StrKey, t, tf};
 use dorat_core::icons::{
@@ -26,8 +27,9 @@ use dorat_core::security::MIN_REMOTE_PASSWORD_LEN;
 use dorat_core::theme::resolve_themes_batch;
 use dorat_core::workspace::{TabId, WorkspaceId};
 
-use crate::chrome::{HitTarget, RectF};
-use crate::text_field::{TextFieldState, is_wide_ui_char, measure_str_width};
+use crate::chrome::{HitTarget, RectF, UiMetrics};
+use crate::render_scene::{measure_ui_text_width, ui_char_width_factor};
+use crate::text_field::TextFieldState;
 use crate::transport::RemoteConnectStage;
 
 /// Six macOS System Settings sidebar categories covering every `config.toml` option.
@@ -371,13 +373,13 @@ pub enum ThemeFilter {
     Light,
 }
 
-/// Target mode for writing a selected theme into `config.theme`.
+/// Distinguishes whether [`ActiveModal::FontBrowser`] selects the terminal monospace font
+/// or the independent UI chrome/modal font.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ThemeTargetMode {
+pub enum FontBrowserTarget {
     #[default]
-    Single,
-    LightOnly,
-    DarkOnly,
+    Terminal,
+    Ui,
 }
 
 /// Cached color swatch metadata for a discoverable theme.
@@ -443,53 +445,6 @@ pub fn build_theme_swatches(
     indexed.into_iter().map(|(_, _, sw)| sw).collect()
 }
 
-/// Composes a new `config.theme` specification from `original_spec`, `chosen_theme`,
-/// and `target_mode` (preserving the other branch for `LightOnly` / `DarkOnly`).
-pub fn compose_theme_spec(
-    original_spec: &str,
-    chosen_theme: &str,
-    target_mode: ThemeTargetMode,
-) -> String {
-    let chosen = chosen_theme.trim();
-    match target_mode {
-        ThemeTargetMode::Single => chosen.to_string(),
-        ThemeTargetMode::LightOnly => {
-            let (_, existing_dark) = split_light_dark_spec(original_spec);
-            let dark_name = existing_dark.unwrap_or("Catppuccin Mocha");
-            format!("light:{chosen},dark:{dark_name}")
-        }
-        ThemeTargetMode::DarkOnly => {
-            let (existing_light, _) = split_light_dark_spec(original_spec);
-            let light_name = existing_light.unwrap_or("Catppuccin Latte");
-            format!("light:{light_name},dark:{chosen}")
-        }
-    }
-}
-
-fn split_light_dark_spec(spec: &str) -> (Option<&str>, Option<&str>) {
-    let trimmed = spec.trim();
-    let mut light = None;
-    let mut dark = None;
-    let mut has_prefix = false;
-    for part in trimmed.split(',') {
-        let p = part.trim();
-        if p.len() >= 6 && p[..6].eq_ignore_ascii_case("light:") {
-            light = Some(p[6..].trim());
-            has_prefix = true;
-        } else if p.len() >= 5 && p[..5].eq_ignore_ascii_case("dark:") {
-            dark = Some(p[5..].trim());
-            has_prefix = true;
-        }
-    }
-    if has_prefix {
-        (light, dark)
-    } else if !trimmed.is_empty() {
-        (Some(trimmed), Some(trimmed))
-    } else {
-        (None, None)
-    }
-}
-
 /// Structured reason why a remote session ended cleanly or had credentials revoked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteStopReason {
@@ -528,7 +483,6 @@ pub enum ActiveModal {
         search: TextFieldState,
         search_focused: bool,
         filter: ThemeFilter,
-        target_mode: ThemeTargetMode,
         show_more: bool,
         scroll_y: f32,
         original_theme: String,
@@ -536,6 +490,7 @@ pub enum ActiveModal {
         swatches: Vec<ThemeSwatchPreview>,
     },
     FontBrowser {
+        target: FontBrowserTarget,
         search: TextFieldState,
         search_focused: bool,
         scroll_y: f32,
@@ -717,6 +672,10 @@ pub enum ModalAction {
     FontSizeDecrease,
     FontSizeReset,
     FontSizeIncrease,
+    OpenUiFontBrowser,
+    UiFontSizeDecrease,
+    UiFontSizeReset,
+    UiFontSizeIncrease,
     OpacityDecrease,
     OpacityIncrease,
     SetMinimumContrast(MinimumContrastPreset),
@@ -751,7 +710,6 @@ pub enum ModalAction {
     SaveSettings,
     ThemeBrowserFocusSearch,
     ThemeBrowserSetFilter(ThemeFilter),
-    ThemeBrowserSetTargetMode(ThemeTargetMode),
     ThemeBrowserShowMore,
     ThemeBrowserSelectPreview(String),
     ThemeBrowserConfirm,
@@ -835,7 +793,6 @@ pub struct ModalTextFieldVisual {
 pub struct ModalSwatchCardVisual {
     pub rect: RectF,
     pub swatch: ThemeSwatchPreview,
-    pub mode_badge: String,
     pub selected: bool,
     pub hovered: bool,
     pub target: ModalAction,
@@ -895,6 +852,7 @@ pub struct ModalLayout {
     pub font_preview_rect: Option<RectF>,
     pub font_preview_name: Option<String>,
     pub font_preview_size: f32,
+    pub font_preview_use_ui_font: bool,
 }
 
 impl ModalLayout {
@@ -1040,6 +998,30 @@ pub struct ModalLayoutInput<'a> {
     pub resolved_theme_name: &'a str,
     pub status_message: Option<&'a str>,
     pub hovered_target: Option<&'a HitTarget>,
+    pub ui_char_advance: f32,
+    pub ui_line_height: f32,
+}
+
+impl ModalLayoutInput<'_> {
+    fn ui_metrics(&self) -> UiMetrics {
+        UiMetrics::from_font_size(self.config.ui_font_size)
+    }
+
+    fn effective_char_advance(&self) -> f32 {
+        if self.ui_char_advance.is_finite() && self.ui_char_advance > 0.0 {
+            self.ui_char_advance
+        } else {
+            self.ui_metrics().char_w
+        }
+    }
+
+    fn effective_line_height(&self) -> f32 {
+        if self.ui_line_height.is_finite() && self.ui_line_height > 0.0 {
+            self.ui_line_height
+        } else {
+            self.ui_metrics().line_h
+        }
+    }
 }
 
 const MAX_VISIBLE_TUNNEL_LOG_LINES: usize = 12;
@@ -1054,17 +1036,39 @@ pub(crate) fn tunnel_stage_label(stage: TunnelStage, lang: Language) -> &'static
     }
 }
 
-pub(crate) fn measure_button_width(label: &str, has_icon: bool, min_w: f32, max_w: f32) -> f32 {
-    let text_w = measure_str_width(label, 7.5 * 0.86);
+pub(crate) fn measure_button_width_scaled(
+    label: &str,
+    has_icon: bool,
+    min_w: f32,
+    max_w: f32,
+    ui_char_advance: f32,
+) -> f32 {
+    let adv = if ui_char_advance.is_finite() && ui_char_advance > 0.0 {
+        ui_char_advance
+    } else {
+        7.5
+    };
+    let text_w = measure_ui_text_width(label, adv * 0.86);
     let icon_extra = if has_icon { 22.0 } else { 0.0 };
     let lo = min_w.min(max_w).max(0.0);
     let hi = max_w.max(lo);
     (text_w + icon_extra + 18.0).clamp(lo, hi)
 }
 
-fn measure_checkbox_width(label: &str, max_w: f32) -> f32 {
-    let text_w = measure_str_width(label, 7.5 * 0.85);
-    (text_w + 28.0).clamp(0.0, max_w.max(0.0))
+#[allow(dead_code)]
+pub(crate) fn measure_button_width(label: &str, has_icon: bool, min_w: f32, max_w: f32) -> f32 {
+    measure_button_width_scaled(label, has_icon, min_w, max_w, 7.5)
+}
+
+fn measure_checkbox_width_scaled(label: &str, max_w: f32, ui_char_advance: f32) -> f32 {
+    let adv = if ui_char_advance.is_finite() && ui_char_advance > 0.0 {
+        ui_char_advance
+    } else {
+        7.5
+    };
+    let text_w = measure_ui_text_width(label, adv * 0.85);
+    let box_extra = (adv * 3.4).max(28.0);
+    (text_w + box_extra).clamp(0.0, max_w.max(0.0))
 }
 
 fn is_feedback_danger(fb: &str, lang: Language) -> bool {
@@ -1124,7 +1128,6 @@ pub fn compute_modal_layout(input: &ModalLayoutInput<'_>) -> Option<ModalLayout>
             search,
             search_focused,
             filter,
-            target_mode,
             show_more,
             scroll_y,
             preview_theme,
@@ -1135,13 +1138,13 @@ pub fn compute_modal_layout(input: &ModalLayoutInput<'_>) -> Option<ModalLayout>
             search,
             *search_focused,
             *filter,
-            *target_mode,
             *show_more,
             *scroll_y,
             preview_theme,
             swatches,
         )),
         ActiveModal::FontBrowser {
+            target,
             search,
             search_focused,
             scroll_y,
@@ -1150,6 +1153,7 @@ pub fn compute_modal_layout(input: &ModalLayoutInput<'_>) -> Option<ModalLayout>
             ..
         } => Some(build_font_browser_modal(
             input,
+            *target,
             search,
             *search_focused,
             *scroll_y,
@@ -1236,13 +1240,34 @@ pub fn compute_context_menu_layout(
     hovered_target: Option<&HitTarget>,
     lang: Language,
 ) -> ContextMenuLayout {
+    compute_context_menu_layout_with_metrics(menu, win_w, win_h, hovered_target, lang, 7.5, 28.0)
+}
+
+pub fn compute_context_menu_layout_with_metrics(
+    menu: &ContextMenuState,
+    win_w: f32,
+    win_h: f32,
+    hovered_target: Option<&HitTarget>,
+    lang: Language,
+    ui_char_advance: f32,
+    ui_row_h: f32,
+) -> ContextMenuLayout {
+    let adv = if ui_char_advance.is_finite() && ui_char_advance > 0.0 {
+        ui_char_advance
+    } else {
+        7.5
+    };
     let copy_label = t(lang, StrKey::CommonCopy);
     let search_label = t(lang, StrKey::CommonSearch);
-    let max_lbl_w = measure_str_width(copy_label, 7.5 * 0.9)
-        .max(measure_str_width(search_label, 7.5 * 0.9));
+    let max_lbl_w = measure_ui_text_width(copy_label, adv * 0.9)
+        .max(measure_ui_text_width(search_label, adv * 0.9));
     let desired_w = (max_lbl_w + 56.0).max(176.0);
     let w = desired_w.min((win_w - 16.0).max(120.0));
-    let item_h = 28.0_f32;
+    let item_h = if ui_row_h.is_finite() {
+        ui_row_h.max(28.0)
+    } else {
+        28.0
+    };
     let pad = 6.0_f32;
     let gap = 4.0_f32;
     let h = pad * 2.0 + item_h * 2.0 + gap;
@@ -1304,12 +1329,20 @@ fn build_settings_modal(
     save_feedback: Option<&str>,
 ) -> ModalLayout {
     let lang = input.config.resolved_language();
-    let modal_rect = clamp_modal_rect(680.0, 480.0, input.win_w, input.win_h);
-    let header_h = 34.0_f32.min(modal_rect.h);
-    let footer_h = 38.0_f32.min((modal_rect.h - header_h).max(0.0));
+    let ui = input.ui_metrics();
+    let ui_char_w = input.effective_char_advance();
+    let modal_scale = ui.scale.clamp(1.0, 1.55);
+    let modal_rect = clamp_modal_rect(
+        680.0 * modal_scale,
+        480.0 * modal_scale,
+        input.win_w,
+        input.win_h,
+    );
+    let header_h = ui.header_h.min(modal_rect.h);
+    let footer_h = ui.footer_h.min((modal_rect.h - header_h).max(0.0));
     let collapsed = modal_rect.w < 560.0;
 
-    let close_sz = 22.0_f32;
+    let close_sz = (header_h - 12.0).clamp(22.0, 32.0);
     let close_button = (modal_rect.w >= 40.0 && header_h >= 24.0).then(|| ModalButtonVisual {
         rect: RectF::new(
             modal_rect.right() - close_sz - 8.0,
@@ -1332,7 +1365,7 @@ fn build_settings_modal(
     let mut sidebar_rect = None;
 
     let (vp_x, vp_y, vp_w, vp_h) = if collapsed {
-        let tabs_h = 28.0_f32.min((modal_rect.h - header_h - footer_h).max(0.0));
+        let tabs_h = ui.row_h.min((modal_rect.h - header_h - footer_h).max(0.0));
         let tab_count = SettingsCategory::ALL.len() as f32;
         let tab_gap = 3.0_f32;
         let avail_w = (modal_rect.w - 16.0).max(0.0);
@@ -1363,16 +1396,26 @@ fn build_settings_modal(
             (modal_rect.h - header_h - tabs_h - footer_h - 8.0).max(0.0),
         )
     } else {
-        let sb_w = if modal_rect.w >= 620.0 { 166.0_f32 } else { 156.0_f32 }
-            .min(modal_rect.w * 0.32);
+        let max_cat_w = SettingsCategory::ALL
+            .iter()
+            .map(|c| measure_ui_text_width(c.label_localized(lang), ui_char_w * 0.86))
+            .fold(0.0_f32, f32::max);
+        let base_sb_w = if modal_rect.w >= 620.0 {
+            166.0_f32
+        } else {
+            156.0_f32
+        };
+        let sb_w = (max_cat_w + 46.0)
+            .max(base_sb_w)
+            .min(modal_rect.w * 0.36);
         let sb_h = (modal_rect.h - header_h - footer_h).max(0.0);
         sidebar_rect = Some(RectF::new(modal_rect.x, modal_rect.y + header_h, sb_w, sb_h));
         let mut sy = modal_rect.y + header_h + 10.0;
-        let row_h = 28.0_f32;
+        let sb_row_h = ui.row_h;
         for cat in SettingsCategory::ALL {
             let target = ModalAction::SelectSettingsCategory(cat);
             static_buttons.push(ModalButtonVisual {
-                rect: RectF::new(modal_rect.x + 8.0, sy, (sb_w - 16.0).max(0.0), row_h),
+                rect: RectF::new(modal_rect.x + 8.0, sy, (sb_w - 16.0).max(0.0), sb_row_h),
                 label: cat.label_localized(lang).to_string(),
                 target: target.clone(),
                 enabled: true,
@@ -1382,7 +1425,7 @@ fn build_settings_modal(
                 ui_icon: Some(cat.icon()),
                 checkbox: None,
             });
-            sy += row_h + 4.0;
+            sy += sb_row_h + 4.0;
         }
         (
             modal_rect.x + sb_w + 10.0,
@@ -1405,14 +1448,19 @@ fn build_settings_modal(
     let mut cy = 0.0_f32;
     let pad = 10.0_f32;
     let inner_w = (content_w - pad * 2.0).max(0.0);
-    let row_h = 26.0_f32;
+    let row_h = ui.btn_h;
+    let field_h = ui.field_h;
+    let card_header_h = ui.card_header_h;
+    let label_h = ui.label_row_h;
+    let sub_label_h = ui.sub_label_h;
+    let small_line_h = (ui.cell_h * 0.80 + 4.0).round().max(16.0);
     let gap = 6.0_f32;
 
     match category {
         SettingsCategory::Appearance => {
             // Card 0: Language (Auto (System) + all 9 languages in native autonyms)
             let lang_card_y = cy;
-            cy += 24.0;
+            cy += card_header_h;
             scroll_labels.push(ModalLabelVisual {
                 x: pad,
                 y: cy,
@@ -1423,10 +1471,11 @@ fn build_settings_modal(
                 danger: false,
                 scale: 0.82,
             });
-            cy += 18.0;
+            cy += sub_label_h;
+            let lang_btn_h = (ui.btn_h - 2.0).max(24.0);
             let auto_act = ModalAction::SetLanguage(LanguagePreference::Auto);
             scroll_buttons.push(ModalButtonVisual {
-                rect: RectF::new(pad, cy, inner_w, 24.0),
+                rect: RectF::new(pad, cy, inner_w, lang_btn_h),
                 label: t(lang, StrKey::SettingsLanguageAuto).to_string(),
                 target: auto_act.clone(),
                 enabled: true,
@@ -1436,12 +1485,15 @@ fn build_settings_modal(
                 ui_icon: Some(UiIconId::Globe),
                 checkbox: None,
             });
-            cy += 24.0 + gap;
+            cy += lang_btn_h + gap;
 
-            let lang_cols: usize = if inner_w >= 280.0 { 3 } else { 2 };
+            let lang_cols: usize = if inner_w >= (280.0 * ui.scale.max(1.0)).min(480.0) {
+                3
+            } else {
+                2
+            };
             let lang_btn_w =
                 ((inner_w - gap * (lang_cols as f32 - 1.0)) / lang_cols as f32).max(0.0);
-            let lang_btn_h = 24.0_f32;
             for (idx, option_lang) in Language::ALL.iter().enumerate() {
                 let col_i = idx % lang_cols;
                 let row_i = idx / lang_cols;
@@ -1473,7 +1525,7 @@ fn build_settings_modal(
 
             // Card 1: Theme
             let card_y = cy;
-            cy += 24.0;
+            cy += card_header_h;
             scroll_labels.push(ModalLabelVisual {
                 x: pad,
                 y: cy,
@@ -1491,10 +1543,11 @@ fn build_settings_modal(
                 danger: false,
                 scale: 0.85,
             });
-            cy += 20.0;
+            cy += label_h;
             let theme_btn = ModalAction::OpenThemeBrowser;
             let browse_themes_lbl = t(lang, StrKey::SettingsBrowseThemes);
-            let browse_themes_w = measure_button_width(browse_themes_lbl, true, 160.0, inner_w);
+            let browse_themes_w =
+                measure_button_width_scaled(browse_themes_lbl, true, 160.0, inner_w, ui_char_w);
             scroll_buttons.push(ModalButtonVisual {
                 rect: RectF::new(pad, cy, browse_themes_w, row_h),
                 label: browse_themes_lbl.to_string(),
@@ -1515,7 +1568,7 @@ fn build_settings_modal(
 
             // Card 2: Font & Opacity
             let card2_y = cy;
-            cy += 24.0;
+            cy += card_header_h;
             let size_str = format!("{:.0}", input.config.font_size);
             scroll_labels.push(ModalLabelVisual {
                 x: pad,
@@ -1531,10 +1584,11 @@ fn build_settings_modal(
                 danger: false,
                 scale: 0.85,
             });
-            cy += 20.0;
+            cy += label_h;
             let font_btn = ModalAction::OpenFontBrowser;
             let browse_fonts_lbl = t(lang, StrKey::SettingsBrowseFonts);
-            let browse_fonts_w = measure_button_width(browse_fonts_lbl, true, 160.0, inner_w);
+            let browse_fonts_w =
+                measure_button_width_scaled(browse_fonts_lbl, true, 160.0, inner_w, ui_char_w);
             scroll_buttons.push(ModalButtonVisual {
                 rect: RectF::new(pad, cy, browse_fonts_w, row_h),
                 label: browse_fonts_lbl.to_string(),
@@ -1548,8 +1602,8 @@ fn build_settings_modal(
             });
             cy += row_h + gap;
 
-            // Font size stepper
-            let step_w = 34.0_f32.min(inner_w * 0.25);
+            // Terminal font size stepper
+            let step_w = (34.0 * ui.scale.max(1.0)).clamp(34.0, (inner_w * 0.25).max(34.0));
             let mid_w = (inner_w - step_w * 2.0 - gap * 2.0).max(40.0);
             scroll_buttons.push(ModalButtonVisual {
                 rect: RectF::new(pad, cy, step_w, row_h),
@@ -1584,7 +1638,84 @@ fn build_settings_modal(
                 ui_icon: None,
                 checkbox: None,
             });
+            cy += row_h + gap + 4.0;
+
+            // Independent UI Font & UI Font Size (10..=32pt)
+            let ui_size_str = format!("{:.0}", input.config.ui_font_size);
+            scroll_labels.push(ModalLabelVisual {
+                x: pad,
+                y: cy,
+                max_w: inner_w,
+                text: tf(
+                    lang,
+                    StrKey::SettingsUiFontSummary,
+                    &[
+                        ("family", &input.config.ui_font_family),
+                        ("size", &ui_size_str),
+                    ],
+                ),
+                bold: false,
+                muted: true,
+                danger: false,
+                scale: 0.85,
+            });
+            cy += label_h;
+            let ui_font_btn = ModalAction::OpenUiFontBrowser;
+            let browse_ui_fonts_lbl = t(lang, StrKey::SettingsBrowseUiFonts);
+            let browse_ui_fonts_w =
+                measure_button_width_scaled(browse_ui_fonts_lbl, true, 160.0, inner_w, ui_char_w);
+            scroll_buttons.push(ModalButtonVisual {
+                rect: RectF::new(pad, cy, browse_ui_fonts_w, row_h),
+                label: browse_ui_fonts_lbl.to_string(),
+                target: ui_font_btn.clone(),
+                enabled: true,
+                active: false,
+                hovered: is_modal_hovered(input.hovered_target, &ui_font_btn),
+                danger: false,
+                ui_icon: Some(UiIconId::Font),
+                checkbox: None,
+            });
             cy += row_h + gap;
+
+            // UI font size stepper [A-] [UI Size: {size}pt (Reset)] [A+]
+            scroll_buttons.push(ModalButtonVisual {
+                rect: RectF::new(pad, cy, step_w, row_h),
+                label: "A-".to_string(),
+                target: ModalAction::UiFontSizeDecrease,
+                enabled: input.config.ui_font_size > MIN_UI_FONT_SIZE,
+                active: false,
+                hovered: is_modal_hovered(input.hovered_target, &ModalAction::UiFontSizeDecrease),
+                danger: false,
+                ui_icon: None,
+                checkbox: None,
+            });
+            scroll_buttons.push(ModalButtonVisual {
+                rect: RectF::new(pad + step_w + gap, cy, mid_w, row_h),
+                label: tf(
+                    lang,
+                    StrKey::SettingsUiFontSizeReset,
+                    &[("size", &ui_size_str)],
+                ),
+                target: ModalAction::UiFontSizeReset,
+                enabled: true,
+                active: false,
+                hovered: is_modal_hovered(input.hovered_target, &ModalAction::UiFontSizeReset),
+                danger: false,
+                ui_icon: None,
+                checkbox: None,
+            });
+            scroll_buttons.push(ModalButtonVisual {
+                rect: RectF::new(pad + step_w + mid_w + gap * 2.0, cy, step_w, row_h),
+                label: "A+".to_string(),
+                target: ModalAction::UiFontSizeIncrease,
+                enabled: input.config.ui_font_size < MAX_UI_FONT_SIZE,
+                active: false,
+                hovered: is_modal_hovered(input.hovered_target, &ModalAction::UiFontSizeIncrease),
+                danger: false,
+                ui_icon: None,
+                checkbox: None,
+            });
+            cy += row_h + gap + 4.0;
 
             // Opacity stepper
             let opacity_pct = ((input.config.opacity * 100.0).round() as u32).to_string();
@@ -1601,7 +1732,7 @@ fn build_settings_modal(
             });
             scroll_labels.push(ModalLabelVisual {
                 x: pad + step_w + gap + 6.0,
-                y: cy + 5.0,
+                y: cy + ((row_h - ui.cell_h * 0.9) * 0.5).max(2.0),
                 max_w: (mid_w - 12.0).max(0.0),
                 text: tf(lang, StrKey::ChromeOpacityLabel, &[("pct", &opacity_pct)]),
                 bold: false,
@@ -1638,7 +1769,7 @@ fn build_settings_modal(
                 danger: false,
                 scale: 0.85,
             });
-            cy += 20.0;
+            cy += label_h;
 
             let mc_btn_w = ((inner_w - gap * 2.0) / 3.0).max(0.0);
             for (idx, preset) in MinimumContrastPreset::ALL.iter().copied().enumerate() {
@@ -1665,7 +1796,7 @@ fn build_settings_modal(
         }
         SettingsCategory::Terminal => {
             let card_y = cy;
-            cy += 24.0;
+            cy += card_header_h;
             cy = push_labeled_field(
                 &mut scroll_labels,
                 &mut scroll_fields,
@@ -1678,6 +1809,8 @@ fn build_settings_modal(
                 input.hovered_target,
                 false,
                 lang,
+                ui,
+                ui_char_w,
             );
             cy += 6.0;
             cy = push_labeled_field(
@@ -1692,6 +1825,8 @@ fn build_settings_modal(
                 input.hovered_target,
                 false,
                 lang,
+                ui,
+                ui_char_w,
             );
             cy += pad;
             scroll_cards.push(ModalSectionCard {
@@ -1701,7 +1836,7 @@ fn build_settings_modal(
             cy += 10.0;
 
             let sys_card_y = cy;
-            cy += 24.0;
+            cy += card_header_h;
             scroll_buttons.push(ModalButtonVisual {
                 rect: RectF::new(pad, cy, inner_w, row_h),
                 label: t(lang, StrKey::ChromeOpenConfigToml).to_string(),
@@ -1772,7 +1907,7 @@ fn build_settings_modal(
         }
         SettingsCategory::History => {
             let card_y = cy;
-            cy += 24.0;
+            cy += card_header_h;
             let toggle = ModalAction::ToggleHistoryEnabled;
             scroll_buttons.push(ModalButtonVisual {
                 rect: RectF::new(pad, cy, inner_w, row_h),
@@ -1808,6 +1943,8 @@ fn build_settings_modal(
                 input.hovered_target,
                 false,
                 lang,
+                ui,
+                ui_char_w,
             );
             cy += 4.0;
             let max_shell = MAX_HISTORY_SHELL_MAX_ENTRIES.to_string();
@@ -1828,6 +1965,8 @@ fn build_settings_modal(
                 input.hovered_target,
                 false,
                 lang,
+                ui,
+                ui_char_w,
             );
             cy += 6.0;
             scroll_labels.push(ModalLabelVisual {
@@ -1844,7 +1983,7 @@ fn build_settings_modal(
                 danger: false,
                 scale: 0.82,
             });
-            cy += 20.0;
+            cy += label_h;
 
             if confirm_clear_history {
                 let half_w = ((inner_w - gap) * 0.5).max(0.0);
@@ -1858,7 +1997,7 @@ fn build_settings_modal(
                     danger: true,
                     scale: 0.84,
                 });
-                cy += 18.0;
+                cy += sub_label_h;
                 scroll_buttons.push(ModalButtonVisual {
                     rect: RectF::new(pad, cy, half_w, row_h),
                     label: t(lang, StrKey::SettingsHistoryConfirmClear).to_string(),
@@ -1889,7 +2028,8 @@ fn build_settings_modal(
                 });
             } else {
                 let clear_lbl = t(lang, StrKey::SettingsHistoryClearCache);
-                let clear_w = measure_button_width(clear_lbl, true, 180.0, inner_w);
+                let clear_w =
+                    measure_button_width_scaled(clear_lbl, true, 180.0, inner_w, ui_char_w);
                 scroll_buttons.push(ModalButtonVisual {
                     rect: RectF::new(pad, cy, clear_w, row_h),
                     label: clear_lbl.to_string(),
@@ -1931,7 +2071,7 @@ fn build_settings_modal(
                     danger: true,
                     scale: 0.85,
                 });
-                cy += 18.0;
+                cy += sub_label_h;
                 let half_w = ((inner_w - gap) * 0.5).max(0.0);
                 let target_name = t(lang, target_act.str_key());
                 scroll_buttons.push(ModalButtonVisual {
@@ -1972,18 +2112,23 @@ fn build_settings_modal(
             }
 
             let card_y = cy;
-            cy += 24.0;
+            cy += card_header_h;
             let reset_lbl = t(lang, StrKey::CommonReset);
-            let reset_btn_w =
-                measure_button_width(reset_lbl, false, 50.0, (inner_w * 0.28).max(50.0));
-            let bind_btn_w = 112.0_f32.min(inner_w * 0.42);
+            let reset_btn_w = measure_button_width_scaled(
+                reset_lbl,
+                false,
+                50.0,
+                (inner_w * 0.28).max(50.0),
+                ui_char_w,
+            );
+            let bind_btn_w = (112.0 * ui.scale.max(1.0)).min(inner_w * 0.42);
             let label_w = (inner_w - bind_btn_w - reset_btn_w - gap * 2.0).max(40.0);
 
             for action in KeyActionId::ALL {
                 let is_rec = recording_action == Some(action);
                 scroll_labels.push(ModalLabelVisual {
                     x: pad,
-                    y: cy + 5.0,
+                    y: cy + ((row_h - ui.cell_h * 0.85) * 0.5).max(2.0),
                     max_w: label_w,
                     text: t(lang, action.str_key()).to_string(),
                     bold: is_rec,
@@ -2033,7 +2178,8 @@ fn build_settings_modal(
             }
             cy += 4.0;
             let reset_all_lbl = t(lang, StrKey::SettingsKeybindingResetAll);
-            let reset_all_w = measure_button_width(reset_all_lbl, true, 180.0, inner_w);
+            let reset_all_w =
+                measure_button_width_scaled(reset_all_lbl, true, 180.0, inner_w, ui_char_w);
             scroll_buttons.push(ModalButtonVisual {
                 rect: RectF::new(pad, cy, reset_all_w, row_h),
                 label: reset_all_lbl.to_string(),
@@ -2053,7 +2199,7 @@ fn build_settings_modal(
         }
         SettingsCategory::Remote => {
             // Edge-to-edge full-width Login / Logout button at the very top of Settings -> Remote.
-            let top_btn_h = 32.0_f32;
+            let top_btn_h = (ui.row_h + 4.0).max(32.0);
             if input.is_remote {
                 let logout_act = ModalAction::LogoutFromRemoteHost;
                 scroll_buttons.push(ModalButtonVisual {
@@ -2085,7 +2231,7 @@ fn build_settings_modal(
 
             if input.is_remote {
                 let card_y = cy;
-                cy += 24.0;
+                cy += card_header_h;
                 let host = input
                     .remote_host_label
                     .unwrap_or_else(|| t(lang, StrKey::CommonRemoteServer));
@@ -2099,9 +2245,10 @@ fn build_settings_modal(
                     danger: false,
                     scale: 0.88,
                 });
-                cy += 22.0;
+                cy += (label_h + 2.0).max(22.0);
                 let fit_lbl = t(lang, StrKey::ChromeFitRemotePty);
-                let fit_w = measure_button_width(fit_lbl, true, 160.0, inner_w);
+                let fit_w =
+                    measure_button_width_scaled(fit_lbl, true, 160.0, inner_w, ui_char_w);
                 scroll_buttons.push(ModalButtonVisual {
                     rect: RectF::new(pad, cy, fit_w, row_h),
                     label: fit_lbl.to_string(),
@@ -2134,8 +2281,12 @@ fn build_settings_modal(
                     checkbox: None,
                 });
                 cy += row_h + 4.0;
-                for line in wrap_modal_text(t(lang, StrKey::SettingsRemoteLocalEchoHint), inner_w, 0.80)
-                {
+                for line in wrap_modal_text_with_advance(
+                    t(lang, StrKey::SettingsRemoteLocalEchoHint),
+                    inner_w,
+                    0.80,
+                    ui_char_w,
+                ) {
                     scroll_labels.push(ModalLabelVisual {
                         x: pad,
                         y: cy,
@@ -2146,7 +2297,7 @@ fn build_settings_modal(
                         danger: false,
                         scale: 0.80,
                     });
-                    cy += 16.0;
+                    cy += small_line_h;
                 }
                 cy += pad - 2.0;
                 scroll_cards.push(ModalSectionCard {
@@ -2157,7 +2308,7 @@ fn build_settings_modal(
                 // Card 1: Remote Access — Local 127.0.0.1 listen, Cloudflare URL, Password,
                 // single Remote Access toggle, Progress, and Local Echo toggle.
                 let card_y = cy;
-                cy += 24.0;
+                cy += card_header_h;
 
                 // 1. Local Listen Address (strictly 127.0.0.1 only) + editable Port
                 let count_str = input.connected_clients.to_string();
@@ -2191,7 +2342,7 @@ fn build_settings_modal(
                     danger: false,
                     scale: 0.84,
                 });
-                cy += 18.0;
+                cy += sub_label_h;
 
                 cy = push_labeled_field(
                     &mut scroll_labels,
@@ -2205,6 +2356,8 @@ fn build_settings_modal(
                     input.hovered_target,
                     false,
                     lang,
+                    ui,
+                    ui_char_w,
                 );
                 cy += 6.0;
 
@@ -2266,7 +2419,7 @@ fn build_settings_modal(
                     danger: false,
                     scale: 0.84,
                 });
-                cy += 18.0;
+                cy += sub_label_h;
 
                 let has_public_url = match input.remote_tunnel {
                     RemoteTunnelState::Connected { public_url, .. } => !public_url.is_empty(),
@@ -2318,7 +2471,7 @@ fn build_settings_modal(
                     danger: false,
                     scale: 0.84,
                 });
-                cy += 17.0;
+                cy += sub_label_h;
 
                 let pw_field_state = fields.remote_password.clone();
                 let regen_lbl = t(lang, StrKey::SettingsRemoteRegenerate);
@@ -2327,11 +2480,21 @@ fn build_settings_modal(
                 } else {
                     t(lang, StrKey::CommonShow)
                 };
-                let regen_w =
-                    measure_button_width(regen_lbl, false, 84.0, (inner_w * 0.34).max(84.0));
-                let rev_w = measure_button_width(rev_lbl, false, 50.0, (inner_w * 0.22).max(50.0));
+                let regen_w = measure_button_width_scaled(
+                    regen_lbl,
+                    false,
+                    84.0,
+                    (inner_w * 0.34).max(84.0),
+                    ui_char_w,
+                );
+                let rev_w = measure_button_width_scaled(
+                    rev_lbl,
+                    false,
+                    50.0,
+                    (inner_w * 0.22).max(50.0),
+                    ui_char_w,
+                );
                 let pw_field_w = (inner_w - rev_w - regen_w - 12.0).max(0.0);
-                let field_h = 26.0_f32;
                 let rev_act = ModalAction::TogglePasswordReveal;
                 let reveal_button = Some(ModalButtonVisual {
                     rect: RectF::new(pad + pw_field_w + 6.0, cy, rev_w, field_h),
@@ -2378,7 +2541,7 @@ fn build_settings_modal(
                         danger: true,
                         scale: 0.8,
                     });
-                    cy += 16.0;
+                    cy += small_line_h;
                 }
                 cy += 6.0;
 
@@ -2395,8 +2558,13 @@ fn build_settings_modal(
                 );
                 if show_retry {
                     let retry_lbl = t(lang, StrKey::CommonRetry);
-                    let retry_w =
-                        measure_button_width(retry_lbl, false, 72.0, (inner_w * 0.32).max(72.0));
+                    let retry_w = measure_button_width_scaled(
+                        retry_lbl,
+                        false,
+                        72.0,
+                        (inner_w * 0.32).max(72.0),
+                        ui_char_w,
+                    );
                     let toggle_w = (inner_w - retry_w - gap).max(0.0);
                     scroll_buttons.push(ModalButtonVisual {
                         rect: RectF::new(pad, cy, toggle_w, row_h),
@@ -2534,7 +2702,7 @@ fn build_settings_modal(
                     danger: status_danger,
                     scale: 0.82,
                 });
-                cy += 17.0;
+                cy += sub_label_h;
 
                 match input.remote_tunnel {
                     RemoteTunnelState::Disabled => {
@@ -2602,7 +2770,7 @@ fn build_settings_modal(
                             danger: true,
                             scale: 0.82,
                         });
-                        cy += 18.0;
+                        cy += sub_label_h;
                     }
                     RemoteTunnelState::Error {
                         message,
@@ -2618,7 +2786,7 @@ fn build_settings_modal(
                             danger: true,
                             scale: 0.82,
                         });
-                        cy += 18.0;
+                        cy += sub_label_h;
                         if let Some(secs) = retry_in_secs {
                             let secs_str = secs.to_string();
                             scroll_labels.push(ModalLabelVisual {
@@ -2635,7 +2803,7 @@ fn build_settings_modal(
                                 danger: true,
                                 scale: 0.80,
                             });
-                            cy += 17.0;
+                            cy += small_line_h;
                         }
                     }
                     _ => {}
@@ -2661,8 +2829,12 @@ fn build_settings_modal(
                     checkbox: None,
                 });
                 cy += row_h + 4.0;
-                for line in wrap_modal_text(t(lang, StrKey::SettingsRemoteLocalEchoHint), inner_w, 0.80)
-                {
+                for line in wrap_modal_text_with_advance(
+                    t(lang, StrKey::SettingsRemoteLocalEchoHint),
+                    inner_w,
+                    0.80,
+                    ui_char_w,
+                ) {
                     scroll_labels.push(ModalLabelVisual {
                         x: pad,
                         y: cy,
@@ -2673,7 +2845,7 @@ fn build_settings_modal(
                         danger: false,
                         scale: 0.80,
                     });
-                    cy += 16.0;
+                    cy += small_line_h;
                 }
 
                 cy += pad - 2.0;
@@ -2686,18 +2858,20 @@ fn build_settings_modal(
                 // Card 2: Tunnel Log (UTC) directly below Remote Access card
                 let log_card_y = cy;
                 let copy_log_lbl = t(lang, StrKey::SettingsRemoteCopyLog);
-                let copy_log_w = measure_button_width(
+                let copy_log_w = measure_button_width_scaled(
                     copy_log_lbl,
                     true,
                     82.0,
                     (inner_w * 0.45).max(82.0).min(inner_w),
+                    ui_char_w,
                 );
+                let copy_log_h = (ui.btn_h - 6.0).max(20.0);
                 scroll_buttons.push(ModalButtonVisual {
                     rect: RectF::new(
                         pad + (inner_w - copy_log_w).max(0.0),
                         log_card_y + 4.0,
                         copy_log_w,
-                        20.0,
+                        copy_log_h,
                     ),
                     label: copy_log_lbl.to_string(),
                     target: ModalAction::CopyTunnelLog,
@@ -2708,7 +2882,7 @@ fn build_settings_modal(
                     ui_icon: Some(UiIconId::Copy),
                     checkbox: None,
                 });
-                cy += 28.0;
+                cy += (copy_log_h + 8.0).max(card_header_h + 4.0);
 
                 if input.remote_tunnel_logs.is_empty() {
                     scroll_labels.push(ModalLabelVisual {
@@ -2721,7 +2895,7 @@ fn build_settings_modal(
                         danger: false,
                         scale: 0.80,
                     });
-                    cy += 18.0;
+                    cy += sub_label_h;
                 } else {
                     let start = input
                         .remote_tunnel_logs
@@ -2743,7 +2917,7 @@ fn build_settings_modal(
                             danger,
                             scale: 0.78,
                         });
-                        cy += 16.0;
+                        cy += small_line_h;
                     }
                 }
                 cy += pad - 2.0;
@@ -2756,7 +2930,7 @@ fn build_settings_modal(
         }
         SettingsCategory::Content => {
             let card_y = cy;
-            cy += 24.0;
+            cy += card_header_h;
             cy = push_labeled_field(
                 &mut scroll_labels,
                 &mut scroll_fields,
@@ -2769,6 +2943,8 @@ fn build_settings_modal(
                 input.hovered_target,
                 false,
                 lang,
+                ui,
+                ui_char_w,
             );
             cy += 4.0;
             let presets = [
@@ -2777,11 +2953,12 @@ fn build_settings_modal(
                 ("DuckDuckGo", "https://duckduckgo.com/?q={query}"),
                 ("GitHub", "https://github.com/search?q={query}"),
             ];
+            let preset_h = (ui.btn_h - 4.0).max(22.0);
             let pw = ((inner_w - gap * 3.0) / 4.0).max(0.0);
             for (i, (name, tpl)) in presets.iter().enumerate() {
                 let act = ModalAction::SetSearchTemplatePreset((*tpl).to_string());
                 scroll_buttons.push(ModalButtonVisual {
-                    rect: RectF::new(pad + (i as f32) * (pw + gap), cy, pw, 22.0),
+                    rect: RectF::new(pad + (i as f32) * (pw + gap), cy, pw, preset_h),
                     label: (*name).to_string(),
                     target: act.clone(),
                     enabled: true,
@@ -2792,7 +2969,7 @@ fn build_settings_modal(
                     checkbox: None,
                 });
             }
-            cy += 30.0;
+            cy += preset_h + 8.0;
             scroll_labels.push(ModalLabelVisual {
                 x: pad,
                 y: cy,
@@ -2803,7 +2980,7 @@ fn build_settings_modal(
                 danger: false,
                 scale: 0.85,
             });
-            cy += 18.0;
+            cy += sub_label_h;
             let modes = [
                 (
                     UrlClickMode::Smart,
@@ -2864,18 +3041,19 @@ fn build_settings_modal(
 
     // Footer bar: feedback notice + Save/Apply & Close buttons
     let foot_y = modal_rect.bottom() - footer_h;
-    let btn_h = 26.0_f32.min((footer_h - 6.0).max(0.0));
+    let btn_h = ui.btn_h.min((footer_h - 6.0).max(0.0));
     let btn_y = foot_y + (footer_h - btn_h) * 0.5;
     let save_lbl = t(lang, StrKey::CommonApplySave);
     let close_lbl = t(lang, StrKey::CommonClose);
-    let save_w = measure_button_width(save_lbl, false, 96.0, modal_rect.w * 0.45);
-    let close_w = measure_button_width(close_lbl, false, 72.0, modal_rect.w * 0.32);
+    let save_w = measure_button_width_scaled(save_lbl, false, 96.0, modal_rect.w * 0.45, ui_char_w);
+    let close_w =
+        measure_button_width_scaled(close_lbl, false, 72.0, modal_rect.w * 0.32, ui_char_w);
 
     if let Some(fb) = save_feedback.or(input.status_message) {
         let danger = is_feedback_danger(fb, lang);
         static_labels.push(ModalLabelVisual {
             x: modal_rect.x + 12.0,
-            y: btn_y + 5.0,
+            y: btn_y + ((btn_h - ui.cell_h * 0.82) * 0.5).max(2.0),
             max_w: (modal_rect.w - save_w - close_w - 36.0).max(0.0),
             text: fb.to_string(),
             bold: false,
@@ -2942,6 +3120,7 @@ fn build_settings_modal(
         font_preview_rect: None,
         font_preview_name: None,
         font_preview_size: input.config.font_size,
+        font_preview_use_ui_font: false,
     }
 }
 
@@ -2958,6 +3137,8 @@ fn push_labeled_field(
     hovered_target: Option<&HitTarget>,
     has_reveal: bool,
     lang: Language,
+    ui: UiMetrics,
+    ui_char_w: f32,
 ) -> f32 {
     labels.push(ModalLabelVisual {
         x,
@@ -2969,7 +3150,7 @@ fn push_labeled_field(
         danger: false,
         scale: 0.84,
     });
-    y += 17.0;
+    y += ui.sub_label_h;
 
     let field_state = fields.get(id).clone();
     let rev_lbl = if field_state.reveal_password {
@@ -2978,7 +3159,7 @@ fn push_labeled_field(
         t(lang, StrKey::CommonShow)
     };
     let rev_w = if has_reveal {
-        measure_button_width(rev_lbl, false, 54.0, (w * 0.3).max(54.0))
+        measure_button_width_scaled(rev_lbl, false, 54.0, (w * 0.3).max(54.0), ui_char_w)
     } else {
         0.0
     };
@@ -2987,7 +3168,7 @@ fn push_labeled_field(
     } else {
         w
     };
-    let field_h = 26.0_f32;
+    let field_h = ui.field_h;
     let reveal_button = has_reveal.then(|| {
         let act = ModalAction::TogglePasswordReveal;
         ModalButtonVisual {
@@ -3022,7 +3203,7 @@ fn push_labeled_field(
             danger: true,
             scale: 0.8,
         });
-        y += 16.0;
+        y += (ui.cell_h * 0.8 + 4.0).round().max(16.0);
     }
     y
 }
@@ -3068,20 +3249,27 @@ fn build_theme_browser_modal(
     search: &TextFieldState,
     search_focused: bool,
     filter: ThemeFilter,
-    target_mode: ThemeTargetMode,
     show_more: bool,
     raw_scroll_y: f32,
     preview_theme: &str,
     swatches: &[ThemeSwatchPreview],
 ) -> ModalLayout {
     let lang = input.config.resolved_language();
-    let modal_rect = clamp_modal_rect(640.0, 480.0, input.win_w, input.win_h);
-    let header_h = 32.0_f32.min(modal_rect.h);
-    let footer_h = 36.0_f32.min((modal_rect.h - header_h).max(0.0));
+    let ui = input.ui_metrics();
+    let ui_char_w = input.effective_char_advance();
+    let modal_scale = ui.scale.clamp(1.0, 1.55);
+    let modal_rect = clamp_modal_rect(
+        640.0 * modal_scale,
+        480.0 * modal_scale,
+        input.win_w,
+        input.win_h,
+    );
+    let header_h = ui.header_h.min(modal_rect.h);
+    let footer_h = ui.footer_h.min((modal_rect.h - header_h).max(0.0));
     let pad = 10.0_f32;
     let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
 
-    let close_sz = 22.0_f32;
+    let close_sz = (header_h - 12.0).clamp(22.0, 32.0);
     let close_button = (modal_rect.w >= 40.0 && header_h >= 24.0).then(|| ModalButtonVisual {
         rect: RectF::new(
             modal_rect.right() - close_sz - 8.0,
@@ -3104,7 +3292,7 @@ fn build_theme_browser_modal(
     let mut y = modal_rect.y + header_h + 4.0;
 
     // Search field
-    let search_h = 24.0_f32;
+    let search_h = (ui.field_h - 2.0).max(24.0);
     static_fields.push(ModalTextFieldVisual {
         rect: RectF::new(modal_rect.x + pad, y, inner_w, search_h),
         field: search.clone(),
@@ -3114,96 +3302,30 @@ fn build_theme_browser_modal(
     });
     y += search_h + 6.0;
 
-    // Filter + Target Mode bar
-    let bar_h = 22.0_f32;
+    // Filter bar: [All] [Dark] [Light] spanning full `inner_w` cleanly.
+    let bar_h = (ui.btn_h - 4.0).max(22.0);
     let gap = 4.0_f32;
-    let compact = inner_w < 420.0;
     let filters = [
         (ThemeFilter::All, t(lang, StrKey::ModalThemesFilterAll)),
         (ThemeFilter::Dark, t(lang, StrKey::ModalThemesFilterDark)),
         (ThemeFilter::Light, t(lang, StrKey::ModalThemesFilterLight)),
     ];
-    let targets = [
-        (
-            ThemeTargetMode::Single,
-            t(lang, StrKey::ModalThemesTargetSingle),
-        ),
-        (
-            ThemeTargetMode::LightOnly,
-            t(lang, StrKey::ModalThemesFilterLight),
-        ),
-        (
-            ThemeTargetMode::DarkOnly,
-            t(lang, StrKey::ModalThemesFilterDark),
-        ),
-    ];
-
-    if compact {
-        let fw = ((inner_w - gap * 2.0) / 3.0).max(0.0);
-        for (i, (f, lbl)) in filters.iter().enumerate() {
-            let act = ModalAction::ThemeBrowserSetFilter(*f);
-            static_buttons.push(ModalButtonVisual {
-                rect: RectF::new(modal_rect.x + pad + (i as f32) * (fw + gap), y, fw, bar_h),
-                label: (*lbl).to_string(),
-                target: act.clone(),
-                enabled: true,
-                active: *f == filter,
-                hovered: is_modal_hovered(input.hovered_target, &act),
-                danger: false,
-                ui_icon: None,
-                checkbox: None,
-            });
-        }
-        y += bar_h + 4.0;
-        for (i, (m, lbl)) in targets.iter().enumerate() {
-            let act = ModalAction::ThemeBrowserSetTargetMode(*m);
-            static_buttons.push(ModalButtonVisual {
-                rect: RectF::new(modal_rect.x + pad + (i as f32) * (fw + gap), y, fw, bar_h),
-                label: (*lbl).to_string(),
-                target: act.clone(),
-                enabled: true,
-                active: *m == target_mode,
-                hovered: is_modal_hovered(input.hovered_target, &act),
-                danger: false,
-                ui_icon: None,
-                checkbox: None,
-            });
-        }
-        y += bar_h + 4.0;
-    } else {
-        let half = ((inner_w - 10.0) * 0.5).max(0.0);
-        let fw = ((half - gap * 2.0) / 3.0).max(0.0);
-        for (i, (f, lbl)) in filters.iter().enumerate() {
-            let act = ModalAction::ThemeBrowserSetFilter(*f);
-            static_buttons.push(ModalButtonVisual {
-                rect: RectF::new(modal_rect.x + pad + (i as f32) * (fw + gap), y, fw, bar_h),
-                label: (*lbl).to_string(),
-                target: act.clone(),
-                enabled: true,
-                active: *f == filter,
-                hovered: is_modal_hovered(input.hovered_target, &act),
-                danger: false,
-                ui_icon: None,
-                checkbox: None,
-            });
-        }
-        let tx0 = modal_rect.x + pad + half + 10.0;
-        for (i, (m, lbl)) in targets.iter().enumerate() {
-            let act = ModalAction::ThemeBrowserSetTargetMode(*m);
-            static_buttons.push(ModalButtonVisual {
-                rect: RectF::new(tx0 + (i as f32) * (fw + gap), y, fw, bar_h),
-                label: (*lbl).to_string(),
-                target: act.clone(),
-                enabled: true,
-                active: *m == target_mode,
-                hovered: is_modal_hovered(input.hovered_target, &act),
-                danger: false,
-                ui_icon: None,
-                checkbox: None,
-            });
-        }
-        y += bar_h + 6.0;
+    let fw = ((inner_w - gap * 2.0) / 3.0).max(0.0);
+    for (i, (f, lbl)) in filters.iter().enumerate() {
+        let act = ModalAction::ThemeBrowserSetFilter(*f);
+        static_buttons.push(ModalButtonVisual {
+            rect: RectF::new(modal_rect.x + pad + (i as f32) * (fw + gap), y, fw, bar_h),
+            label: (*lbl).to_string(),
+            target: act.clone(),
+            enabled: true,
+            active: *f == filter,
+            hovered: is_modal_hovered(input.hovered_target, &act),
+            danger: false,
+            ui_icon: None,
+            checkbox: None,
+        });
     }
+    y += bar_h + 6.0;
 
     let foot_y = modal_rect.bottom() - footer_h;
     let vp_h = (foot_y - y - 4.0).max(0.0);
@@ -3236,11 +3358,11 @@ fn build_theme_browser_modal(
     let cols: usize = if list_w >= 400.0 { 2 } else { 1 };
     let card_gap = 6.0_f32;
     let card_w = ((list_w - card_gap * (cols as f32 - 1.0)) / cols as f32).max(0.0);
-    let card_h = 54.0_f32;
+    let card_h = (ui.cell_h * 0.86 + 34.0).round().max(54.0);
 
     let rows_count = filtered.len().div_ceil(cols);
     let content_h = if rows_count == 0 {
-        28.0
+        ui.row_h
     } else {
         (rows_count as f32) * card_h + ((rows_count.saturating_sub(1)) as f32) * card_gap
     };
@@ -3252,8 +3374,6 @@ fn build_theme_browser_modal(
     };
 
     let mut scroll_swatches = Vec::with_capacity(filtered.len());
-    let dark_badge = t(lang, StrKey::ModalThemesFilterDark);
-    let light_badge = t(lang, StrKey::ModalThemesFilterLight);
     for (idx, sw) in filtered.iter().enumerate() {
         let r = idx / cols;
         let c = idx % cols;
@@ -3264,11 +3384,6 @@ fn build_theme_browser_modal(
         scroll_swatches.push(ModalSwatchCardVisual {
             rect: RectF::new(sx, sy, card_w, card_h),
             swatch: (*sw).clone(),
-            mode_badge: if sw.is_dark {
-                dark_badge.to_string()
-            } else {
-                light_badge.to_string()
-            },
             selected,
             hovered: is_modal_hovered(input.hovered_target, &act),
             target: act,
@@ -3276,13 +3391,13 @@ fn build_theme_browser_modal(
     }
 
     // Footer buttons
-    let btn_h = 26.0_f32.min((footer_h - 6.0).max(0.0));
+    let btn_h = ui.btn_h.min((footer_h - 6.0).max(0.0));
     let btn_y = foot_y + (footer_h - btn_h) * 0.5;
     let cancel_lbl = t(lang, StrKey::CommonCancel);
     let apply_lbl = t(lang, StrKey::CommonApply);
     let max_each = (modal_rect.w * 0.34).max(0.0);
-    let cancel_w = measure_button_width(cancel_lbl, false, 78.0, max_each);
-    let apply_w = measure_button_width(apply_lbl, false, 78.0, max_each);
+    let cancel_w = measure_button_width_scaled(cancel_lbl, false, 78.0, max_each, ui_char_w);
+    let apply_w = measure_button_width_scaled(apply_lbl, false, 78.0, max_each, ui_char_w);
     let cancel_x = modal_rect.right() - apply_w - cancel_w - 16.0;
 
     if hidden_more_count > 0 {
@@ -3290,7 +3405,7 @@ fn build_theme_browser_modal(
         let more_lbl = tf(lang, StrKey::ModalThemesMore, &[("count", &count_str)]);
         let avail_left = (cancel_x - (modal_rect.x + pad) - 8.0).max(0.0);
         if avail_left >= 56.0 {
-            let more_w = measure_button_width(&more_lbl, false, 96.0, avail_left);
+            let more_w = measure_button_width_scaled(&more_lbl, false, 96.0, avail_left, ui_char_w);
             let act = ModalAction::ThemeBrowserShowMore;
             static_buttons.push(ModalButtonVisual {
                 rect: RectF::new(modal_rect.x + pad, btn_y, more_w, btn_h),
@@ -3354,12 +3469,14 @@ fn build_theme_browser_modal(
         font_preview_rect: None,
         font_preview_name: None,
         font_preview_size: input.config.font_size,
+        font_preview_use_ui_font: false,
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_font_browser_modal(
     input: &ModalLayoutInput<'_>,
+    target: FontBrowserTarget,
     search: &TextFieldState,
     search_focused: bool,
     raw_scroll_y: f32,
@@ -3367,13 +3484,21 @@ fn build_font_browser_modal(
     preview_font: &str,
 ) -> ModalLayout {
     let lang = input.config.resolved_language();
-    let modal_rect = clamp_modal_rect(640.0, 440.0, input.win_w, input.win_h);
-    let header_h = 32.0_f32.min(modal_rect.h);
-    let footer_h = 36.0_f32.min((modal_rect.h - header_h).max(0.0));
+    let ui = input.ui_metrics();
+    let ui_char_w = input.effective_char_advance();
+    let modal_scale = ui.scale.clamp(1.0, 1.55);
+    let modal_rect = clamp_modal_rect(
+        640.0 * modal_scale,
+        440.0 * modal_scale,
+        input.win_w,
+        input.win_h,
+    );
+    let header_h = ui.header_h.min(modal_rect.h);
+    let footer_h = ui.footer_h.min((modal_rect.h - header_h).max(0.0));
     let pad = 10.0_f32;
     let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
 
-    let close_sz = 22.0_f32;
+    let close_sz = (header_h - 12.0).clamp(22.0, 32.0);
     let close_button = (modal_rect.w >= 40.0 && header_h >= 24.0).then(|| ModalButtonVisual {
         rect: RectF::new(
             modal_rect.right() - close_sz - 8.0,
@@ -3395,7 +3520,7 @@ fn build_font_browser_modal(
     let mut static_buttons = Vec::new();
     let mut y = modal_rect.y + header_h + 4.0;
 
-    let search_h = 24.0_f32;
+    let search_h = (ui.field_h - 2.0).max(24.0);
     static_fields.push(ModalTextFieldVisual {
         rect: RectF::new(modal_rect.x + pad, y, inner_w, search_h),
         field: search.clone(),
@@ -3434,9 +3559,9 @@ fn build_font_browser_modal(
         }
     }
 
-    let row_h = 26.0_f32;
+    let row_h = ui.btn_h;
     let gap = 4.0_f32;
-    let section_h = 18.0_f32;
+    let section_h = ui.section_h;
     let section_gap = 6.0_f32;
     let mut total_h = 0.0_f32;
     if !bundled_fonts.is_empty() {
@@ -3452,7 +3577,7 @@ fn build_font_browser_modal(
             + (system_fonts.len() as f32) * row_h
             + (system_fonts.len().saturating_sub(1) as f32) * gap;
     }
-    let content_h = if total_h <= 0.0 { 28.0 } else { total_h };
+    let content_h = if total_h <= 0.0 { ui.row_h } else { total_h };
     let max_scroll = (content_h - scroll_viewport.h).max(0.0);
     let clamped_scroll = if raw_scroll_y.is_finite() {
         raw_scroll_y.clamp(0.0, max_scroll)
@@ -3526,13 +3651,13 @@ fn build_font_browser_modal(
         }
     }
 
-    let btn_h = 26.0_f32.min((footer_h - 6.0).max(0.0));
+    let btn_h = ui.btn_h.min((footer_h - 6.0).max(0.0));
     let btn_y = foot_y + (footer_h - btn_h) * 0.5;
     let cancel_lbl = t(lang, StrKey::CommonCancel);
     let apply_lbl = t(lang, StrKey::CommonApply);
     let max_each = (modal_rect.w * 0.44).max(0.0);
-    let cancel_w = measure_button_width(cancel_lbl, false, 84.0, max_each);
-    let apply_w = measure_button_width(apply_lbl, false, 84.0, max_each);
+    let cancel_w = measure_button_width_scaled(cancel_lbl, false, 84.0, max_each, ui_char_w);
+    let apply_w = measure_button_width_scaled(apply_lbl, false, 84.0, max_each, ui_char_w);
     static_buttons.push(ModalButtonVisual {
         rect: RectF::new(
             modal_rect.right() - apply_w - cancel_w - 16.0,
@@ -3561,10 +3686,23 @@ fn build_font_browser_modal(
         checkbox: None,
     });
 
+    let (title, font_preview_size, font_preview_use_ui_font) = match target {
+        FontBrowserTarget::Terminal => (
+            t(lang, StrKey::ModalFontsTitle).to_string(),
+            input.config.font_size,
+            false,
+        ),
+        FontBrowserTarget::Ui => (
+            t(lang, StrKey::ModalUiFontsTitle).to_string(),
+            input.config.ui_font_size,
+            true,
+        ),
+    };
+
     ModalLayout {
         backdrop_dismissible: false,
         modal_rect,
-        title: t(lang, StrKey::ModalFontsTitle).to_string(),
+        title,
         close_button,
         sidebar_rect: None,
         static_cards: Vec::new(),
@@ -3585,7 +3723,8 @@ fn build_font_browser_modal(
         scroll_icon_tiles: Vec::new(),
         font_preview_rect,
         font_preview_name: Some(preview_font.to_string()),
-        font_preview_size: input.config.font_size,
+        font_preview_size,
+        font_preview_use_ui_font,
     }
 }
 
@@ -3594,13 +3733,23 @@ fn build_workspace_rename_modal(
     field: &TextFieldState,
 ) -> ModalLayout {
     let lang = input.config.resolved_language();
-    let modal_rect = clamp_modal_rect(400.0, 168.0, input.win_w, input.win_h);
+    let ui = input.ui_metrics();
+    let ui_char_w = input.effective_char_advance();
+    let header_h = ui.header_h;
+    let label_h = ui.label_row_h;
+    let field_h = ui.row_h;
+    let btn_h = ui.row_h;
+    let desired_w = (400.0 * ui.scale.clamp(1.0, 1.45)).max(400.0);
+    let desired_h = (header_h + 6.0 + label_h + 4.0 + field_h + 16.0 + btn_h + 12.0).max(168.0);
+    let modal_rect = clamp_modal_rect(desired_w, desired_h, input.win_w, input.win_h);
     let pad = 12.0_f32;
     let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
 
+    let prompt_y = modal_rect.y + header_h + 4.0;
+    let field_y = prompt_y + label_h + 4.0;
     let static_labels = vec![ModalLabelVisual {
         x: modal_rect.x + pad,
-        y: modal_rect.y + 38.0,
+        y: prompt_y,
         max_w: inner_w,
         text: t(lang, StrKey::ModalRenameWorkspacePrompt).to_string(),
         bold: false,
@@ -3609,20 +3758,19 @@ fn build_workspace_rename_modal(
         scale: 0.85,
     }];
     let static_fields = vec![ModalTextFieldVisual {
-        rect: RectF::new(modal_rect.x + pad, modal_rect.y + 62.0, inner_w, 28.0),
+        rect: RectF::new(modal_rect.x + pad, field_y, inner_w, field_h),
         field: field.clone(),
         focused: true,
         target: ModalAction::WorkspaceRenameFocusField,
         reveal_button: None,
     }];
 
-    let btn_h = 28.0_f32;
     let cancel_lbl = t(lang, StrKey::CommonCancel);
     let save_lbl = t(lang, StrKey::CommonSave);
     let max_each = ((inner_w - 8.0) * 0.5).max(0.0);
-    let cancel_w = measure_button_width(cancel_lbl, false, 84.0, max_each);
-    let save_w = measure_button_width(save_lbl, false, 84.0, max_each);
-    let btn_y = (modal_rect.bottom() - btn_h - 12.0).max(modal_rect.y + 96.0);
+    let cancel_w = measure_button_width_scaled(cancel_lbl, false, 84.0, max_each, ui_char_w);
+    let save_w = measure_button_width_scaled(save_lbl, false, 84.0, max_each, ui_char_w);
+    let btn_y = (modal_rect.bottom() - btn_h - 12.0).max(field_y + field_h + 6.0);
     let static_buttons = vec![
         ModalButtonVisual {
             rect: RectF::new(
@@ -3678,6 +3826,7 @@ fn build_workspace_rename_modal(
         font_preview_rect: None,
         font_preview_name: None,
         font_preview_size: input.config.font_size,
+        font_preview_use_ui_font: false,
     }
 }
 
@@ -3709,14 +3858,22 @@ fn build_workspace_icon_picker_modal(
     raw_scroll_y: f32,
 ) -> ModalLayout {
     let lang = input.config.resolved_language();
-    let modal_rect = clamp_modal_rect(404.0, 468.0, input.win_w, input.win_h);
+    let ui = input.ui_metrics();
+    let ui_char_w = input.effective_char_advance();
+    let modal_scale = ui.scale.clamp(1.0, 1.45);
+    let modal_rect = clamp_modal_rect(
+        404.0 * modal_scale,
+        468.0 * modal_scale,
+        input.win_w,
+        input.win_h,
+    );
     let pad = 12.0_f32;
-    let header_h = 34.0_f32.min(modal_rect.h);
-    let caption_h = 22.0_f32;
-    let footer_h = 40.0_f32.min((modal_rect.h - header_h).max(0.0));
+    let header_h = ui.header_h.min(modal_rect.h);
+    let caption_h = (ui.label_row_h + 2.0).max(22.0);
+    let footer_h = (ui.footer_h + 2.0).max(40.0).min((modal_rect.h - header_h).max(0.0));
     let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
 
-    let close_sz = 22.0_f32;
+    let close_sz = (header_h - 12.0).clamp(22.0, 32.0);
     let close_button = (modal_rect.w >= 40.0 && header_h >= 24.0).then(|| ModalButtonVisual {
         rect: RectF::new(
             modal_rect.right() - close_sz - 8.0,
@@ -3804,9 +3961,9 @@ fn build_workspace_icon_picker_modal(
         });
     }
 
-    let btn_h = 26.0_f32;
+    let btn_h = ui.btn_h.min((footer_h - 8.0).max(0.0));
     let cancel_lbl = t(lang, StrKey::CommonCancel);
-    let btn_w = measure_button_width(cancel_lbl, false, 88.0, inner_w);
+    let btn_w = measure_button_width_scaled(cancel_lbl, false, 88.0, inner_w, ui_char_w);
     let btn_y = (modal_rect.bottom() - btn_h - 8.0).max(vp.bottom() + 4.0);
     let static_buttons = vec![ModalButtonVisual {
         rect: RectF::new(modal_rect.right() - btn_w - 12.0, btn_y, btn_w, btn_h),
@@ -3860,13 +4017,24 @@ fn build_workspace_icon_picker_modal(
         font_preview_rect: None,
         font_preview_name: None,
         font_preview_size: input.config.font_size,
+        font_preview_use_ui_font: false,
     }
 }
 
 /// Wraps modal prose to fit inside `max_w` logical points using the same glyph advance
-/// model as `render_scene::emit_scrolled_ui_text` (`7.5 * scale * span`).
-fn wrap_modal_text(text: &str, max_w: f32, scale: f32) -> Vec<String> {
-    let advance = (7.5 * scale).max(1.0);
+/// model as `render_scene::emit_ui_text` (`ui_char_advance * scale * factor`).
+fn wrap_modal_text_with_advance(
+    text: &str,
+    max_w: f32,
+    scale: f32,
+    ui_char_advance: f32,
+) -> Vec<String> {
+    let base_adv = if ui_char_advance.is_finite() && ui_char_advance > 0.0 {
+        ui_char_advance
+    } else {
+        7.5
+    };
+    let advance = (base_adv * scale).max(1.0);
     if max_w <= advance || text.is_empty() {
         return if text.is_empty() {
             Vec::new()
@@ -3875,9 +4043,7 @@ fn wrap_modal_text(text: &str, max_w: f32, scale: f32) -> Vec<String> {
         };
     }
 
-    let char_w = |ch: char| -> f32 {
-        advance * if is_wide_ui_char(ch) { 2.0 } else { 1.0 }
-    };
+    let char_w = |ch: char| -> f32 { advance * ui_char_width_factor(ch) };
     let str_w = |s: &str| -> f32 { s.chars().map(char_w).sum() };
 
     let mut lines = Vec::new();
@@ -3976,11 +4142,15 @@ fn build_confirm_delete_workspace_modal(
     workspace_name: &str,
 ) -> ModalLayout {
     let lang = input.config.resolved_language();
-    let desired_w = 400.0_f32;
+    let ui = input.ui_metrics();
+    let ui_char_w = input.effective_char_advance();
+    let ui_line_h = input.effective_line_height();
+    let desired_w = (400.0 * ui.scale.clamp(1.0, 1.45)).max(400.0);
     let pad = 12.0_f32;
     let scale = 0.9_f32;
-    let line_h = 20.0_f32;
-    let btn_h = 28.0_f32;
+    let line_h = ui_line_h.max(20.0);
+    let btn_h = ui.row_h;
+    let header_off = ui.header_h + 10.0;
 
     let preview_w = clamp_modal_rect(desired_w, 156.0, input.win_w, input.win_h).w;
     let preview_inner_w = (preview_w - pad * 2.0).max(0.0);
@@ -3989,22 +4159,23 @@ fn build_confirm_delete_workspace_modal(
         StrKey::ModalDeleteWorkspacePrompt,
         &[("name", workspace_name)],
     );
-    let wrapped = wrap_modal_text(&message, preview_inner_w, scale);
-    let needed_h = (44.0 + (wrapped.len().max(1) as f32) * line_h + 16.0 + btn_h + 12.0).max(156.0);
+    let wrapped = wrap_modal_text_with_advance(&message, preview_inner_w, scale, ui_char_w);
+    let needed_h =
+        (header_off + (wrapped.len().max(1) as f32) * line_h + 16.0 + btn_h + 12.0).max(156.0);
 
     let modal_rect = clamp_modal_rect(desired_w, needed_h, input.win_w, input.win_h);
     let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
     let cancel_lbl = t(lang, StrKey::CommonCancel);
     let delete_lbl = t(lang, StrKey::CommonDelete);
     let max_each = ((inner_w - 8.0) * 0.5).max(0.0);
-    let cancel_w = measure_button_width(cancel_lbl, false, 88.0, max_each);
-    let delete_w = measure_button_width(delete_lbl, true, 96.0, max_each);
-    let btn_y = (modal_rect.bottom() - btn_h - 12.0).max(modal_rect.y + 76.0);
+    let cancel_w = measure_button_width_scaled(cancel_lbl, false, 88.0, max_each, ui_char_w);
+    let delete_w = measure_button_width_scaled(delete_lbl, true, 96.0, max_each, ui_char_w);
+    let btn_y = (modal_rect.bottom() - btn_h - 12.0).max(modal_rect.y + header_off + line_h);
 
     let mut static_labels = Vec::with_capacity(wrapped.len());
     for (idx, line) in wrapped.into_iter().enumerate() {
-        let y = modal_rect.y + 44.0 + (idx as f32) * line_h;
-        if idx > 0 && y + 16.0 > btn_y - 4.0 {
+        let y = modal_rect.y + header_off + (idx as f32) * line_h;
+        if idx > 0 && y + line_h * 0.75 > btn_y - 4.0 {
             break;
         }
         static_labels.push(ModalLabelVisual {
@@ -4075,19 +4246,24 @@ fn build_confirm_delete_workspace_modal(
         font_preview_rect: None,
         font_preview_name: None,
         font_preview_size: input.config.font_size,
+        font_preview_use_ui_font: false,
     }
 }
 
 fn build_confirm_quit_modal(input: &ModalLayoutInput<'_>, remaining_secs: u8) -> ModalLayout {
     let lang = input.config.resolved_language();
-    let desired_w = 480.0_f32;
+    let ui = input.ui_metrics();
+    let ui_char_w = input.effective_char_advance();
+    let ui_line_h = input.effective_line_height();
+    let desired_w = (480.0 * ui.scale.clamp(1.0, 1.45)).max(480.0);
     let pad = 12.0_f32;
     let gap = 8.0_f32;
-    let btn_h = 28.0_f32;
+    let btn_h = ui.row_h;
     let primary_scale = 0.9_f32;
     let secondary_scale = 0.82_f32;
-    let primary_lh = 20.0_f32;
-    let secondary_lh = 18.0_f32;
+    let primary_lh = ui_line_h.max(20.0);
+    let secondary_lh = ui.sub_label_h.max(18.0);
+    let header_off = ui.header_h + 8.0;
     let rem = remaining_secs.max(1);
     let rem_str = rem.to_string();
 
@@ -4097,32 +4273,46 @@ fn build_confirm_quit_modal(input: &ModalLayoutInput<'_>, remaining_secs: u8) ->
 
     let preview_w = clamp_modal_rect(desired_w, 176.0, input.win_w, input.win_h).w;
     let preview_inner_w = (preview_w - pad * 2.0).max(0.0);
-    let cancel_w_need = measure_button_width(cancel_lbl, false, 72.0, preview_inner_w);
-    let stop_w_need = measure_button_width(stop_lbl, false, 128.0, preview_inner_w);
-    let keep_w_need = measure_button_width(&keep_label, false, 148.0, preview_inner_w);
-    let stacked_buttons =
-        preview_inner_w < 340.0 || (cancel_w_need + stop_w_need + keep_w_need + gap * 2.0) > preview_inner_w;
+    let cancel_w_need =
+        measure_button_width_scaled(cancel_lbl, false, 72.0, preview_inner_w, ui_char_w);
+    let stop_w_need =
+        measure_button_width_scaled(stop_lbl, false, 128.0, preview_inner_w, ui_char_w);
+    let keep_w_need =
+        measure_button_width_scaled(&keep_label, false, 148.0, preview_inner_w, ui_char_w);
+    let stacked_buttons = preview_inner_w < 340.0
+        || (cancel_w_need + stop_w_need + keep_w_need + gap * 2.0) > preview_inner_w;
     let buttons_block_h = if stacked_buttons {
         btn_h * 2.0 + gap
     } else {
         btn_h
     };
-    let primary_lines = wrap_modal_text(t(lang, StrKey::ModalQuitPrompt), preview_inner_w, primary_scale);
+    let primary_lines = wrap_modal_text_with_advance(
+        t(lang, StrKey::ModalQuitPrompt),
+        preview_inner_w,
+        primary_scale,
+        ui_char_w,
+    );
     let secondary_text = tf(lang, StrKey::ModalQuitCountdown, &[("secs", &rem_str)]);
-    let secondary_lines = wrap_modal_text(&secondary_text, preview_inner_w, secondary_scale);
+    let secondary_lines = wrap_modal_text_with_advance(
+        &secondary_text,
+        preview_inner_w,
+        secondary_scale,
+        ui_char_w,
+    );
     let body_h = (primary_lines.len().max(1) as f32) * primary_lh
         + 4.0
         + (secondary_lines.len().max(1) as f32) * secondary_lh;
-    let needed_h = (42.0 + body_h + 16.0 + buttons_block_h + 12.0).max(168.0);
+    let needed_h = (header_off + body_h + 16.0 + buttons_block_h + 12.0).max(168.0);
 
     let modal_rect = clamp_modal_rect(desired_w, needed_h, input.win_w, input.win_h);
     let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
-    let btn_block_top = (modal_rect.bottom() - buttons_block_h - 12.0).max(modal_rect.y + 88.0);
+    let btn_block_top =
+        (modal_rect.bottom() - buttons_block_h - 12.0).max(modal_rect.y + header_off + primary_lh);
 
     let mut static_labels = Vec::with_capacity(primary_lines.len() + secondary_lines.len());
-    let mut y = modal_rect.y + 42.0;
+    let mut y = modal_rect.y + header_off;
     for (idx, line) in primary_lines.into_iter().enumerate() {
-        if idx > 0 && y + 16.0 > btn_block_top - 4.0 {
+        if idx > 0 && y + primary_lh * 0.75 > btn_block_top - 4.0 {
             break;
         }
         static_labels.push(ModalLabelVisual {
@@ -4139,7 +4329,7 @@ fn build_confirm_quit_modal(input: &ModalLayoutInput<'_>, remaining_secs: u8) ->
     }
     y += 4.0;
     for line in secondary_lines {
-        if y + 15.0 > btn_block_top - 4.0 {
+        if y + secondary_lh * 0.75 > btn_block_top - 4.0 {
             break;
         }
         static_labels.push(ModalLabelVisual {
@@ -4268,49 +4458,56 @@ fn build_confirm_quit_modal(input: &ModalLayoutInput<'_>, remaining_secs: u8) ->
         font_preview_rect: None,
         font_preview_name: None,
         font_preview_size: input.config.font_size,
+        font_preview_use_ui_font: false,
     }
 }
 
 fn build_confirm_quit_stop_server_modal(input: &ModalLayoutInput<'_>) -> ModalLayout {
     let lang = input.config.resolved_language();
-    let desired_w = 430.0_f32;
+    let ui = input.ui_metrics();
+    let ui_char_w = input.effective_char_advance();
+    let ui_line_h = input.effective_line_height();
+    let desired_w = (430.0 * ui.scale.clamp(1.0, 1.45)).max(430.0);
     let pad = 12.0_f32;
-    let btn_h = 28.0_f32;
+    let btn_h = ui.row_h;
     let primary_scale = 0.9_f32;
     let secondary_scale = 0.82_f32;
-    let primary_lh = 20.0_f32;
-    let secondary_lh = 18.0_f32;
+    let primary_lh = ui_line_h.max(20.0);
+    let secondary_lh = ui.sub_label_h.max(18.0);
+    let header_off = ui.header_h + 8.0;
 
     let preview_w = clamp_modal_rect(desired_w, 164.0, input.win_w, input.win_h).w;
     let preview_inner_w = (preview_w - pad * 2.0).max(0.0);
-    let primary_lines = wrap_modal_text(
+    let primary_lines = wrap_modal_text_with_advance(
         t(lang, StrKey::ModalQuitStopPrompt),
         preview_inner_w,
         primary_scale,
+        ui_char_w,
     );
-    let secondary_lines = wrap_modal_text(
+    let secondary_lines = wrap_modal_text_with_advance(
         t(lang, StrKey::ModalQuitStopDetail),
         preview_inner_w,
         secondary_scale,
+        ui_char_w,
     );
     let body_h = (primary_lines.len().max(1) as f32) * primary_lh
         + 4.0
         + (secondary_lines.len().max(1) as f32) * secondary_lh;
-    let needed_h = (42.0 + body_h + 16.0 + btn_h + 12.0).max(164.0);
+    let needed_h = (header_off + body_h + 16.0 + btn_h + 12.0).max(164.0);
 
     let modal_rect = clamp_modal_rect(desired_w, needed_h, input.win_w, input.win_h);
     let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
     let cancel_lbl = t(lang, StrKey::CommonCancel);
     let confirm_lbl = t(lang, StrKey::ModalQuitStopConfirmBtn);
     let max_each = ((inner_w - 8.0) * 0.5).max(0.0);
-    let cancel_w = measure_button_width(cancel_lbl, false, 88.0, max_each);
-    let confirm_w = measure_button_width(confirm_lbl, false, 112.0, max_each);
-    let btn_y = (modal_rect.bottom() - btn_h - 12.0).max(modal_rect.y + 92.0);
+    let cancel_w = measure_button_width_scaled(cancel_lbl, false, 88.0, max_each, ui_char_w);
+    let confirm_w = measure_button_width_scaled(confirm_lbl, false, 112.0, max_each, ui_char_w);
+    let btn_y = (modal_rect.bottom() - btn_h - 12.0).max(modal_rect.y + header_off + primary_lh);
 
     let mut static_labels = Vec::with_capacity(primary_lines.len() + secondary_lines.len());
-    let mut y = modal_rect.y + 42.0;
+    let mut y = modal_rect.y + header_off;
     for (idx, line) in primary_lines.into_iter().enumerate() {
-        if idx > 0 && y + 16.0 > btn_y - 4.0 {
+        if idx > 0 && y + primary_lh * 0.75 > btn_y - 4.0 {
             break;
         }
         static_labels.push(ModalLabelVisual {
@@ -4327,7 +4524,7 @@ fn build_confirm_quit_stop_server_modal(input: &ModalLayoutInput<'_>) -> ModalLa
     }
     y += 4.0;
     for line in secondary_lines {
-        if y + 15.0 > btn_y - 4.0 {
+        if y + secondary_lh * 0.75 > btn_y - 4.0 {
             break;
         }
         static_labels.push(ModalLabelVisual {
@@ -4398,32 +4595,38 @@ fn build_confirm_quit_stop_server_modal(input: &ModalLayoutInput<'_>) -> ModalLa
         font_preview_rect: None,
         font_preview_name: None,
         font_preview_size: input.config.font_size,
+        font_preview_use_ui_font: false,
     }
 }
 
 fn build_notice_modal(input: &ModalLayoutInput<'_>, title: &str, message: &str) -> ModalLayout {
     let lang = input.config.resolved_language();
-    let desired_w = 400.0_f32;
+    let ui = input.ui_metrics();
+    let ui_char_w = input.effective_char_advance();
+    let ui_line_h = input.effective_line_height();
+    let desired_w = (400.0 * ui.scale.clamp(1.0, 1.45)).max(400.0);
     let pad = 12.0_f32;
     let scale = 0.88_f32;
-    let line_h = 20.0_f32;
-    let btn_h = 28.0_f32;
+    let line_h = ui_line_h.max(20.0);
+    let btn_h = ui.row_h;
+    let header_off = ui.header_h + 10.0;
 
     let preview_w = clamp_modal_rect(desired_w, 156.0, input.win_w, input.win_h).w;
     let preview_inner_w = (preview_w - pad * 2.0).max(0.0);
-    let wrapped = wrap_modal_text(message, preview_inner_w, scale);
-    let needed_h = (44.0 + (wrapped.len().max(1) as f32) * line_h + 16.0 + btn_h + 12.0).max(156.0);
+    let wrapped = wrap_modal_text_with_advance(message, preview_inner_w, scale, ui_char_w);
+    let needed_h =
+        (header_off + (wrapped.len().max(1) as f32) * line_h + 16.0 + btn_h + 12.0).max(156.0);
 
     let modal_rect = clamp_modal_rect(desired_w, needed_h, input.win_w, input.win_h);
     let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
     let ok_lbl = t(lang, StrKey::CommonOk);
-    let btn_w = measure_button_width(ok_lbl, false, 84.0, inner_w);
-    let btn_y = (modal_rect.bottom() - btn_h - 12.0).max(modal_rect.y + 76.0);
+    let btn_w = measure_button_width_scaled(ok_lbl, false, 84.0, inner_w, ui_char_w);
+    let btn_y = (modal_rect.bottom() - btn_h - 12.0).max(modal_rect.y + header_off + line_h);
 
     let mut static_labels = Vec::with_capacity(wrapped.len());
     for (idx, line) in wrapped.into_iter().enumerate() {
-        let y = modal_rect.y + 44.0 + (idx as f32) * line_h;
-        if idx > 0 && y + 16.0 > btn_y - 4.0 {
+        let y = modal_rect.y + header_off + (idx as f32) * line_h;
+        if idx > 0 && y + line_h * 0.75 > btn_y - 4.0 {
             break;
         }
         static_labels.push(ModalLabelVisual {
@@ -4475,6 +4678,7 @@ fn build_notice_modal(input: &ModalLayoutInput<'_>, title: &str, message: &str) 
         font_preview_rect: None,
         font_preview_name: None,
         font_preview_size: input.config.font_size,
+        font_preview_use_ui_font: false,
     }
 }
 
@@ -4488,13 +4692,13 @@ struct FooterBtnSpec {
     min_w: f32,
 }
 
-fn footer_rows_needed(specs: &[FooterBtnSpec], inner_w: f32, gap: f32) -> usize {
+fn footer_rows_needed(specs: &[FooterBtnSpec], inner_w: f32, gap: f32, ui_char_w: f32) -> usize {
     if specs.is_empty() {
         return 0;
     }
     let total: f32 = specs
         .iter()
-        .map(|s| measure_button_width(&s.label, s.ui_icon.is_some(), s.min_w, inner_w))
+        .map(|s| measure_button_width_scaled(&s.label, s.ui_icon.is_some(), s.min_w, inner_w, ui_char_w))
         .sum::<f32>()
         + gap * (specs.len().saturating_sub(1) as f32);
     if total <= inner_w + 0.5 || specs.len() <= 1 {
@@ -4504,6 +4708,7 @@ fn footer_rows_needed(specs: &[FooterBtnSpec], inner_w: f32, gap: f32) -> usize 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn layout_footer_buttons(
     specs: Vec<FooterBtnSpec>,
     x0: f32,
@@ -4512,13 +4717,14 @@ fn layout_footer_buttons(
     btn_h: f32,
     gap: f32,
     hovered_target: Option<&HitTarget>,
+    ui_char_w: f32,
 ) -> Vec<ModalButtonVisual> {
     if specs.is_empty() {
         return Vec::new();
     }
     let widths: Vec<f32> = specs
         .iter()
-        .map(|s| measure_button_width(&s.label, s.ui_icon.is_some(), s.min_w, inner_w))
+        .map(|s| measure_button_width_scaled(&s.label, s.ui_icon.is_some(), s.min_w, inner_w, ui_char_w))
         .collect();
     let total: f32 = widths.iter().sum::<f32>() + gap * (specs.len().saturating_sub(1) as f32);
 
@@ -4577,12 +4783,17 @@ fn build_remote_connecting_modal(
     progress_pct: u8,
 ) -> ModalLayout {
     let lang = input.config.resolved_language();
-    let desired_w = 456.0_f32;
+    let ui = input.ui_metrics();
+    let ui_char_w = input.effective_char_advance();
+    let desired_w = (456.0 * ui.scale.clamp(1.0, 1.45)).max(456.0);
     let pad = 14.0_f32;
     let gap = 8.0_f32;
-    let btn_h = 28.0_f32;
+    let btn_h = ui.row_h;
     let detail_scale = 0.86_f32;
-    let detail_lh = 18.0_f32;
+    let detail_lh = ui.sub_label_h.max(18.0);
+    let header_off = ui.header_h + 6.0;
+    let host_lh = (ui.label_row_h + 2.0).max(22.0);
+    let progress_lh = ui.label_row_h.max(20.0);
 
     let stage_detail = match stage {
         RemoteConnectStage::Dialing => tf(
@@ -4622,19 +4833,26 @@ fn build_remote_connecting_modal(
 
     let preview_w = clamp_modal_rect(desired_w, 190.0, input.win_w, input.win_h).w;
     let preview_inner_w = (preview_w - pad * 2.0).max(0.0);
-    let detail_lines = wrap_modal_text(&stage_detail, preview_inner_w, detail_scale);
-    let btn_rows = footer_rows_needed(&specs, preview_inner_w, gap);
+    let detail_lines =
+        wrap_modal_text_with_advance(&stage_detail, preview_inner_w, detail_scale, ui_char_w);
+    let btn_rows = footer_rows_needed(&specs, preview_inner_w, gap, ui_char_w);
     let buttons_block_h = (btn_rows as f32) * btn_h + (btn_rows.saturating_sub(1) as f32) * gap;
-    let needed_h =
-        (40.0 + 22.0 + 18.0 + (detail_lines.len().max(1) as f32) * detail_lh + 18.0 + buttons_block_h + 14.0)
-            .max(178.0);
+    let needed_h = (header_off
+        + host_lh
+        + progress_lh
+        + (detail_lines.len().max(1) as f32) * detail_lh
+        + 18.0
+        + buttons_block_h
+        + 14.0)
+        .max(178.0);
 
     let modal_rect = clamp_modal_rect(desired_w, needed_h, input.win_w, input.win_h);
     let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
-    let btn_block_top = (modal_rect.bottom() - buttons_block_h - 14.0).max(modal_rect.y + 100.0);
+    let btn_block_top = (modal_rect.bottom() - buttons_block_h - 14.0)
+        .max(modal_rect.y + header_off + host_lh + progress_lh);
 
     let mut static_labels = Vec::new();
-    let mut y = modal_rect.y + 40.0;
+    let mut y = modal_rect.y + header_off;
     static_labels.push(ModalLabelVisual {
         x: modal_rect.x + pad,
         y,
@@ -4645,10 +4863,10 @@ fn build_remote_connecting_modal(
         danger: false,
         scale: 0.84,
     });
-    y += 22.0;
+    y += host_lh;
 
     let pct_label = format!("{progress_pct}%");
-    let pct_w = 38.0_f32;
+    let pct_w = (38.0 * ui.scale.max(1.0)).max(38.0);
     let bar_w = (inner_w - pct_w - 8.0).max(40.0);
     let static_progress_bars = vec![ModalProgressBarVisual {
         rect: RectF::new(modal_rect.x + pad, y + 3.0, bar_w, 8.0),
@@ -4666,10 +4884,10 @@ fn build_remote_connecting_modal(
         danger: false,
         scale: 0.82,
     });
-    y += 20.0;
+    y += progress_lh;
 
     for line in detail_lines {
-        if y + 15.0 > btn_block_top - 4.0 {
+        if y + detail_lh * 0.75 > btn_block_top - 4.0 {
             break;
         }
         static_labels.push(ModalLabelVisual {
@@ -4693,6 +4911,7 @@ fn build_remote_connecting_modal(
         btn_h,
         gap,
         input.hovered_target,
+        ui_char_w,
     );
 
     ModalLayout {
@@ -4720,6 +4939,7 @@ fn build_remote_connecting_modal(
         font_preview_rect: None,
         font_preview_name: None,
         font_preview_size: input.config.font_size,
+        font_preview_use_ui_font: false,
     }
 }
 
@@ -4732,14 +4952,17 @@ fn build_remote_connect_failed_modal(
     can_edit_url: bool,
 ) -> ModalLayout {
     let lang = input.config.resolved_language();
-    let desired_w = 480.0_f32;
+    let ui = input.ui_metrics();
+    let ui_char_w = input.effective_char_advance();
+    let desired_w = (480.0 * ui.scale.clamp(1.0, 1.45)).max(480.0);
     let pad = 14.0_f32;
     let gap = 8.0_f32;
-    let btn_h = 28.0_f32;
+    let btn_h = ui.row_h;
     let summary_scale = 0.88_f32;
     let detail_scale = 0.82_f32;
-    let summary_lh = 19.0_f32;
-    let detail_lh = 17.0_f32;
+    let summary_lh = ui.label_row_h.max(19.0);
+    let detail_lh = ui.sub_label_h.max(17.0);
+    let header_off = ui.header_h + 6.0;
 
     let mut specs = Vec::new();
     if retryable {
@@ -4785,30 +5008,33 @@ fn build_remote_connect_failed_modal(
 
     let preview_w = clamp_modal_rect(desired_w, 210.0, input.win_w, input.win_h).w;
     let preview_inner_w = (preview_w - pad * 2.0).max(0.0);
-    let summary_lines = wrap_modal_text(summary, preview_inner_w, summary_scale);
+    let summary_lines =
+        wrap_modal_text_with_advance(summary, preview_inner_w, summary_scale, ui_char_w);
     let show_detail = !detail.trim().is_empty() && detail.trim() != summary.trim();
     let detail_lines = if show_detail {
-        wrap_modal_text(detail, preview_inner_w, detail_scale)
+        wrap_modal_text_with_advance(detail, preview_inner_w, detail_scale, ui_char_w)
     } else {
         Vec::new()
     };
-    let btn_rows = footer_rows_needed(&specs, preview_inner_w, gap);
+    let btn_rows = footer_rows_needed(&specs, preview_inner_w, gap, ui_char_w);
     let buttons_block_h = (btn_rows as f32) * btn_h + (btn_rows.saturating_sub(1) as f32) * gap;
-    let body_h = 20.0
+    let host_lh = ui.label_row_h.max(20.0);
+    let body_h = host_lh
         + (summary_lines.len().max(1) as f32) * summary_lh
         + if detail_lines.is_empty() {
             0.0
         } else {
             4.0 + (detail_lines.len() as f32) * detail_lh
         };
-    let needed_h = (40.0 + body_h + 18.0 + buttons_block_h + 14.0).max(176.0);
+    let needed_h = (header_off + body_h + 18.0 + buttons_block_h + 14.0).max(176.0);
 
     let modal_rect = clamp_modal_rect(desired_w, needed_h, input.win_w, input.win_h);
     let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
-    let btn_block_top = (modal_rect.bottom() - buttons_block_h - 14.0).max(modal_rect.y + 92.0);
+    let btn_block_top = (modal_rect.bottom() - buttons_block_h - 14.0)
+        .max(modal_rect.y + header_off + host_lh + summary_lh);
 
     let mut static_labels = Vec::new();
-    let mut y = modal_rect.y + 40.0;
+    let mut y = modal_rect.y + header_off;
     if !host_display.trim().is_empty() {
         static_labels.push(ModalLabelVisual {
             x: modal_rect.x + pad,
@@ -4820,10 +5046,10 @@ fn build_remote_connect_failed_modal(
             danger: false,
             scale: 0.84,
         });
-        y += 20.0;
+        y += host_lh;
     }
     for (idx, line) in summary_lines.into_iter().enumerate() {
-        if idx > 0 && y + 15.0 > btn_block_top - 4.0 {
+        if idx > 0 && y + summary_lh * 0.75 > btn_block_top - 4.0 {
             break;
         }
         static_labels.push(ModalLabelVisual {
@@ -4841,7 +5067,7 @@ fn build_remote_connect_failed_modal(
     if !detail_lines.is_empty() {
         y += 4.0;
         for line in detail_lines {
-            if y + 14.0 > btn_block_top - 4.0 {
+            if y + detail_lh * 0.75 > btn_block_top - 4.0 {
                 break;
             }
             static_labels.push(ModalLabelVisual {
@@ -4866,6 +5092,7 @@ fn build_remote_connect_failed_modal(
         btn_h,
         gap,
         input.hovered_target,
+        ui_char_w,
     );
 
     ModalLayout {
@@ -4893,6 +5120,7 @@ fn build_remote_connect_failed_modal(
         font_preview_rect: None,
         font_preview_name: None,
         font_preview_size: input.config.font_size,
+        font_preview_use_ui_font: false,
     }
 }
 
@@ -4902,6 +5130,8 @@ fn build_remote_server_stopped_modal(
     reason: RemoteStopReason,
 ) -> ModalLayout {
     let lang = input.config.resolved_language();
+    let ui = input.ui_metrics();
+    let ui_char_w = input.effective_char_advance();
     let (title_key, body_key) = match reason {
         RemoteStopReason::HostStopped => {
             (StrKey::RemoteStoppedHostTitle, StrKey::RemoteStoppedHostBody)
@@ -4916,12 +5146,14 @@ fn build_remote_server_stopped_modal(
         ),
     };
 
-    let desired_w = 468.0_f32;
+    let desired_w = (468.0 * ui.scale.clamp(1.0, 1.45)).max(468.0);
     let pad = 14.0_f32;
     let gap = 8.0_f32;
-    let btn_h = 28.0_f32;
+    let btn_h = ui.row_h;
     let body_scale = 0.88_f32;
-    let body_lh = 19.0_f32;
+    let body_lh = ui.label_row_h.max(19.0);
+    let header_off = ui.header_h + 6.0;
+    let host_lh = ui.label_row_h.max(20.0);
 
     let specs = vec![
         FooterBtnSpec {
@@ -4946,19 +5178,25 @@ fn build_remote_server_stopped_modal(
 
     let preview_w = clamp_modal_rect(desired_w, 190.0, input.win_w, input.win_h).w;
     let preview_inner_w = (preview_w - pad * 2.0).max(0.0);
-    let body_lines = wrap_modal_text(t(lang, body_key), preview_inner_w, body_scale);
-    let btn_rows = footer_rows_needed(&specs, preview_inner_w, gap);
+    let body_lines =
+        wrap_modal_text_with_advance(t(lang, body_key), preview_inner_w, body_scale, ui_char_w);
+    let btn_rows = footer_rows_needed(&specs, preview_inner_w, gap, ui_char_w);
     let buttons_block_h = (btn_rows as f32) * btn_h + (btn_rows.saturating_sub(1) as f32) * gap;
-    let needed_h =
-        (40.0 + 20.0 + (body_lines.len().max(1) as f32) * body_lh + 18.0 + buttons_block_h + 14.0)
-            .max(174.0);
+    let needed_h = (header_off
+        + host_lh
+        + (body_lines.len().max(1) as f32) * body_lh
+        + 18.0
+        + buttons_block_h
+        + 14.0)
+        .max(174.0);
 
     let modal_rect = clamp_modal_rect(desired_w, needed_h, input.win_w, input.win_h);
     let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
-    let btn_block_top = (modal_rect.bottom() - buttons_block_h - 14.0).max(modal_rect.y + 90.0);
+    let btn_block_top = (modal_rect.bottom() - buttons_block_h - 14.0)
+        .max(modal_rect.y + header_off + host_lh + body_lh);
 
     let mut static_labels = Vec::new();
-    let mut y = modal_rect.y + 40.0;
+    let mut y = modal_rect.y + header_off;
     if !host_display.trim().is_empty() {
         static_labels.push(ModalLabelVisual {
             x: modal_rect.x + pad,
@@ -4970,10 +5208,10 @@ fn build_remote_server_stopped_modal(
             danger: false,
             scale: 0.84,
         });
-        y += 20.0;
+        y += host_lh;
     }
     for (idx, line) in body_lines.into_iter().enumerate() {
-        if idx > 0 && y + 15.0 > btn_block_top - 4.0 {
+        if idx > 0 && y + body_lh * 0.75 > btn_block_top - 4.0 {
             break;
         }
         static_labels.push(ModalLabelVisual {
@@ -4997,6 +5235,7 @@ fn build_remote_server_stopped_modal(
         btn_h,
         gap,
         input.hovered_target,
+        ui_char_w,
     );
 
     ModalLayout {
@@ -5024,6 +5263,7 @@ fn build_remote_server_stopped_modal(
         font_preview_rect: None,
         font_preview_name: None,
         font_preview_size: input.config.font_size,
+        font_preview_use_ui_font: false,
     }
 }
 
@@ -5034,14 +5274,18 @@ fn build_remote_login_modal(
     error_message: Option<&str>,
 ) -> ModalLayout {
     let lang = input.config.resolved_language();
-    let desired_w = 480.0_f32;
+    let ui = input.ui_metrics();
+    let ui_char_w = input.effective_char_advance();
+    let desired_w = (480.0 * ui.scale.clamp(1.0, 1.45)).max(480.0);
     let pad = 14.0_f32;
     let gap = 8.0_f32;
-    let header_h = 34.0_f32;
-    let field_h = 28.0_f32;
-    let btn_h = 28.0_f32;
+    let header_h = ui.header_h;
+    let field_h = ui.row_h;
+    let btn_h = ui.row_h;
     let label_scale = 0.85_f32;
     let err_scale = 0.82_f32;
+    let prompt_lh = ui.sub_label_h.max(18.0);
+    let err_lh = (ui.cell_h * 0.82 + 4.0).round().max(16.0);
 
     let rem_lbl = t(lang, StrKey::RemoteLoginRememberCheckbox);
     let cancel_lbl = t(lang, StrKey::CommonCancel);
@@ -5049,15 +5293,22 @@ fn build_remote_login_modal(
 
     let preview_w = clamp_modal_rect(desired_w, 210.0, input.win_w, input.win_h).w;
     let preview_inner_w = (preview_w - pad * 2.0).max(0.0);
-    let prompt_lines = wrap_modal_text(t(lang, StrKey::RemoteLoginUrlLabel), preview_inner_w, label_scale);
+    let prompt_lines = wrap_modal_text_with_advance(
+        t(lang, StrKey::RemoteLoginUrlLabel),
+        preview_inner_w,
+        label_scale,
+        ui_char_w,
+    );
     let err_text = error_message.or(url_field.error.as_deref());
     let err_lines = err_text
-        .map(|e| wrap_modal_text(e, preview_inner_w, err_scale))
+        .map(|e| wrap_modal_text_with_advance(e, preview_inner_w, err_scale, ui_char_w))
         .unwrap_or_default();
 
-    let cb_w = measure_checkbox_width(rem_lbl, preview_inner_w);
-    let cancel_w = measure_button_width(cancel_lbl, false, 78.0, preview_inner_w * 0.45);
-    let login_w = measure_button_width(login_lbl, false, 82.0, preview_inner_w * 0.45);
+    let cb_w = measure_checkbox_width_scaled(rem_lbl, preview_inner_w, ui_char_w);
+    let cancel_w =
+        measure_button_width_scaled(cancel_lbl, false, 78.0, preview_inner_w * 0.45, ui_char_w);
+    let login_w =
+        measure_button_width_scaled(login_lbl, false, 82.0, preview_inner_w * 0.45, ui_char_w);
     let single_footer_row = cb_w + cancel_w + login_w + gap * 2.0 <= preview_inner_w + 0.5;
     let footer_block_h = if single_footer_row {
         btn_h
@@ -5068,16 +5319,23 @@ fn build_remote_login_modal(
     let err_h = if err_lines.is_empty() {
         0.0
     } else {
-        6.0 + (err_lines.len() as f32) * 16.0
+        6.0 + (err_lines.len() as f32) * err_lh
     };
-    let needed_h =
-        (header_h + 8.0 + (prompt_lines.len().max(1) as f32) * 18.0 + 4.0 + field_h + err_h + 16.0 + footer_block_h + 14.0)
-            .max(182.0);
+    let needed_h = (header_h
+        + 8.0
+        + (prompt_lines.len().max(1) as f32) * prompt_lh
+        + 4.0
+        + field_h
+        + err_h
+        + 16.0
+        + footer_block_h
+        + 14.0)
+        .max(182.0);
 
     let modal_rect = clamp_modal_rect(desired_w, needed_h, input.win_w, input.win_h);
     let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
 
-    let close_sz = 22.0_f32;
+    let close_sz = (header_h - 12.0).clamp(22.0, 32.0);
     let close_button = (modal_rect.w >= 40.0).then(|| ModalButtonVisual {
         rect: RectF::new(
             modal_rect.right() - close_sz - 8.0,
@@ -5108,7 +5366,7 @@ fn build_remote_login_modal(
             danger: false,
             scale: label_scale,
         });
-        y += 18.0;
+        y += prompt_lh;
     }
     y += 4.0;
 
@@ -5117,7 +5375,8 @@ fn build_remote_login_modal(
     } else {
         t(lang, StrKey::CommonShow)
     };
-    let rev_w = measure_button_width(rev_lbl, false, 54.0, (inner_w * 0.30).max(54.0));
+    let rev_w =
+        measure_button_width_scaled(rev_lbl, false, 54.0, (inner_w * 0.30).max(54.0), ui_char_w);
     let field_w = (inner_w - rev_w - 6.0).max(40.0);
     let reveal_button = Some(ModalButtonVisual {
         rect: RectF::new(modal_rect.x + pad + field_w + 6.0, y, rev_w, field_h),
@@ -5141,7 +5400,7 @@ fn build_remote_login_modal(
 
     let footer_top = (modal_rect.bottom() - footer_block_h - 14.0).max(y + 4.0);
     for line in err_lines {
-        if y + 14.0 > footer_top - 2.0 {
+        if y + err_lh * 0.75 > footer_top - 2.0 {
             break;
         }
         static_labels.push(ModalLabelVisual {
@@ -5154,7 +5413,7 @@ fn build_remote_login_modal(
             danger: true,
             scale: err_scale,
         });
-        y += 16.0;
+        y += err_lh;
     }
 
     let mut static_buttons = Vec::with_capacity(3);
@@ -5268,5 +5527,6 @@ fn build_remote_login_modal(
         font_preview_rect: None,
         font_preview_name: None,
         font_preview_size: input.config.font_size,
+        font_preview_use_ui_font: false,
     }
 }

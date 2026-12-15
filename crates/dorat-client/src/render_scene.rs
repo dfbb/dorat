@@ -2,7 +2,7 @@
 //! platform-independent quad, glyph, icon, and hardware-scissored `OverlayLayer`
 //! primitives consumed by macOS Metal and Windows D3D11.
 
-use dorat_core::config::DEFAULT_MINIMUM_CONTRAST;
+use dorat_core::config::{DEFAULT_MINIMUM_CONTRAST, DEFAULT_UI_FONT_SIZE};
 use dorat_core::grid::{MIN_COLS, MIN_ROWS, ViewportTransform};
 use dorat_core::icons::{STATUS_FRAMES_PER_STATE, UiIconId, status_icon_frame_index};
 use dorat_core::theme::{
@@ -15,7 +15,7 @@ use dorat_vt::{CursorStyle, RenderFrame, UnderlineStyle};
 use smallvec::SmallVec;
 
 use crate::box_drawing::{box_drawing_rects, is_procedural_mask_glyph};
-use crate::chrome::{ChromeButton, ChromeLayout, RectF};
+use crate::chrome::{ChromeButton, ChromeLayout, RectF, UiMetrics};
 use crate::modals::{
     ContextMenuLayout, ModalButtonVisual, ModalFontRowVisual, ModalIconTileVisual,
     ModalLabelVisual, ModalLayout, ModalProgressBarVisual, ModalSectionCard, ModalSwatchCardVisual,
@@ -96,10 +96,16 @@ pub struct GlyphRequest {
     pub scale: f32,
     pub kind: GlyphKind,
     pub draw_constraint_cells: u8,
+    /// When `true`, GPU renderers route this glyph to the independent UI font atlas instead
+    /// of the terminal monospace atlas.
+    pub use_ui_font: bool,
+    /// Optional explicit logical height (pt) for oversized UI chrome glyphs such as the
+    /// full-height far-right top-bar workspace title.
+    pub target_height_pt: Option<f32>,
 }
 
 impl GlyphRequest {
-    /// Constructs a regular [`GlyphKind::Text`] glyph request constrained to `cell_span.max(1)`.
+    /// Constructs a regular terminal [`GlyphKind::Text`] glyph request constrained to `cell_span.max(1)`.
     #[allow(clippy::too_many_arguments)]
     pub fn text(
         x: f32,
@@ -122,8 +128,68 @@ impl GlyphRequest {
             scale,
             kind: GlyphKind::Text,
             draw_constraint_cells: cell_span.max(1),
+            use_ui_font: false,
+            target_height_pt: None,
         }
     }
+
+    /// Constructs a UI-atlas [`GlyphKind::Text`] glyph request (`use_ui_font = true`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ui_text(
+        x: f32,
+        y: f32,
+        grapheme: SmallVec<[char; 4]>,
+        cell_span: u8,
+        color: [f32; 4],
+        bold: bool,
+        italic: bool,
+        scale: f32,
+        target_height_pt: Option<f32>,
+    ) -> Self {
+        Self {
+            x,
+            y,
+            grapheme,
+            cell_span,
+            color,
+            bold,
+            italic,
+            scale,
+            kind: GlyphKind::Text,
+            draw_constraint_cells: cell_span.max(1),
+            use_ui_font: true,
+            target_height_pt,
+        }
+    }
+}
+
+/// Gentle proportional width multiplier for non-editable UI text so proportional UI fonts
+/// (such as SF Pro / Segoe UI) never overlap wide glyphs (`W`, `M`) or over-space narrow ones.
+#[inline]
+pub(crate) fn ui_char_width_factor(ch: char) -> f32 {
+    if is_wide_ui_char(ch) {
+        return 2.0;
+    }
+    match ch {
+        'W' | 'M' | '@' | '%' | '&' => 1.28,
+        'm' | 'w' | 'G' | 'O' | 'Q' | 'D' | 'H' | 'N' | 'U' | 'A' | 'B' | 'C' | 'K' | 'R' | 'V'
+        | 'X' | 'Y' => 1.12,
+        'i' | 'l' | 'I' | '1' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' | 'j' | 'f'
+        | 't' | 'r' => 0.78,
+        ' ' => 0.72,
+        _ => 1.0,
+    }
+}
+
+/// Measures non-editable UI string width in logical points using [`ui_char_width_factor`].
+#[inline]
+pub(crate) fn measure_ui_text_width(text: &str, base_advance: f32) -> f32 {
+    let adv = if base_advance.is_finite() && base_advance > 0.0 {
+        base_advance
+    } else {
+        7.5
+    };
+    text.chars().map(|ch| adv * ui_char_width_factor(ch)).sum()
 }
 
 /// Shared integer physical-pixel terminal grid geometry derived from the logical
@@ -199,6 +265,9 @@ pub fn snap_terminal_grid(vp: RectF, tf: &ViewportTransform, backing_scale: f32)
 pub struct SceneRenderOpts {
     pub backing_scale: f32,
     pub minimum_contrast: f32,
+    pub ui_cell_w: f32,
+    pub ui_cell_h: f32,
+    pub ui_font_size: f32,
 }
 
 impl Default for SceneRenderOpts {
@@ -206,8 +275,24 @@ impl Default for SceneRenderOpts {
         Self {
             backing_scale: 1.0,
             minimum_contrast: DEFAULT_MINIMUM_CONTRAST,
+            ui_cell_w: 7.5,
+            ui_cell_h: 15.5,
+            ui_font_size: DEFAULT_UI_FONT_SIZE,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UiRenderMetrics {
+    cell_w: f32,
+    cell_h: f32,
+    font_size: f32,
+    term_ui_scale: f32,
+}
+
+#[inline]
+fn center_ui_text_y(rect: RectF, ui_cell_h: f32, logical_scale: f32) -> f32 {
+    rect.y + ((rect.h - ui_cell_h * logical_scale) * 0.5).max(0.0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -443,12 +528,27 @@ pub fn build_scene_with_opts(
     } else {
         15.5
     };
-    let ui_scale = (7.5 / safe_cell_w).min(15.5 / safe_cell_h);
+    let term_ui_scale = (7.5 / safe_cell_w).min(15.5 / safe_cell_h);
+    let ui_defaults = UiMetrics::from_font_size(opts.ui_font_size);
+    let ui = UiRenderMetrics {
+        cell_w: if opts.ui_cell_w.is_finite() && opts.ui_cell_w > 0.0 {
+            opts.ui_cell_w
+        } else {
+            ui_defaults.char_w
+        },
+        cell_h: if opts.ui_cell_h.is_finite() && opts.ui_cell_h > 0.0 {
+            opts.ui_cell_h
+        } else {
+            ui_defaults.cell_h
+        },
+        font_size: ui_defaults.font_size,
+        term_ui_scale,
+    };
 
     emit_chrome(
         &chrome,
         palette,
-        ui_scale,
+        ui,
         status_anim_elapsed_ms,
         &mut overlay_quads,
         &mut overlay_glyphs,
@@ -461,7 +561,7 @@ pub fn build_scene_with_opts(
         emit_modal(
             modal,
             palette,
-            ui_scale,
+            ui,
             chrome.win_w,
             chrome.win_h,
             &mut overlay_layers,
@@ -470,7 +570,7 @@ pub fn build_scene_with_opts(
     }
 
     if let Some(menu) = &chrome.context_menu {
-        emit_context_menu(menu, palette, ui_scale, &mut overlay_layers);
+        emit_context_menu(menu, palette, ui, &mut overlay_layers);
     }
 
     SceneFrame {
@@ -711,16 +811,22 @@ fn emit_single_terminal_cell(
     if cell.grapheme.is_empty() {
         return;
     }
-    if cell.grapheme.len() == 1 {
-        let ch = cell.grapheme[0];
+    let single_or_vs15 = match cell.grapheme.as_slice() {
+        [ch] => Some(*ch),
+        [ch, '\u{FE0E}'] => Some(*ch),
+        _ => None,
+    };
+    if let Some(ch) = single_or_vs15 {
         if ch == ' ' || ch == '\0' {
             return;
         }
         if is_procedural_mask_glyph(ch) {
+            let mut grapheme = SmallVec::new();
+            grapheme.push(ch);
             glyphs.push(GlyphRequest {
                 x: cx,
                 y: cy,
-                grapheme: cell.grapheme.clone(),
+                grapheme,
                 cell_span: span_u8,
                 color: eff_fg.to_f32_rgba(1.0),
                 bold: cell.flags.bold,
@@ -728,6 +834,8 @@ fn emit_single_terminal_cell(
                 scale: ctx.tf_scale,
                 kind: GlyphKind::ProceduralMask,
                 draw_constraint_cells: span_u8.max(1),
+                use_ui_font: false,
+                target_height_pt: None,
             });
             return;
         }
@@ -777,6 +885,8 @@ fn emit_single_terminal_cell(
                 scale: ctx.tf_scale,
                 kind: GlyphKind::NerdSymbol,
                 draw_constraint_cells,
+                use_ui_font: false,
+                target_height_pt: None,
             });
             return;
         }
@@ -943,6 +1053,8 @@ fn emit_terminal_grid(
                     scale: tf.scale,
                     kind: GlyphKind::Ligature,
                     draw_constraint_cells: run_len as u8,
+                    use_ui_font: false,
+                    target_height_pt: None,
                 });
             } else {
                 for idx in start..end {
@@ -1244,7 +1356,7 @@ fn emit_cell_decorations(
 fn emit_chrome(
     chrome: &ChromeLayout,
     palette: &ChromePalette,
-    ui_scale: f32,
+    ui: UiRenderMetrics,
     status_anim_elapsed_ms: u64,
     overlay_quads: &mut Vec<QuadInstance>,
     overlay_glyphs: &mut Vec<GlyphRequest>,
@@ -1300,7 +1412,7 @@ fn emit_chrome(
                 &inline.field,
                 true,
                 palette,
-                ui_scale,
+                ui,
                 &mut layer.quads,
                 &mut layer.glyphs,
             );
@@ -1398,12 +1510,12 @@ fn emit_chrome(
         emit_ui_text(
             &tab.title,
             text_x,
-            tab.rect.y + 5.0,
+            center_ui_text_y(tab.rect, ui.cell_h, 0.9),
             text_max_w,
             text_color.to_f32_rgba(1.0),
             tab.active,
             0.9,
-            ui_scale,
+            ui,
             overlay_glyphs,
         );
 
@@ -1431,14 +1543,39 @@ fn emit_chrome(
         overlay_icons,
     );
 
+    // Far-right full-height workspace name (same color as inactive tab text: `palette.fg_muted`).
+    if let Some(ws_rect) = chrome.workspace_title_rect
+        && !chrome.workspace_title_text.is_empty()
+        && ws_rect.w > 2.0
+    {
+        let target_h = (chrome.topbar_rect.h - 2.0).max(12.0);
+        let y = ws_rect.y + ((ws_rect.h - target_h) * 0.5).max(0.0);
+        let height_scale = target_h / ui.cell_h.max(1.0);
+        let base_adv = ui.cell_w * height_scale;
+        let text_w = measure_ui_text_width(&chrome.workspace_title_text, base_adv);
+        let start_x = (ws_rect.right() - text_w).max(ws_rect.x);
+        let avail_w = (ws_rect.right() - start_x).max(0.0);
+        emit_ui_text_with_height(
+            &chrome.workspace_title_text,
+            start_x,
+            y,
+            avail_w,
+            palette.fg_muted.to_f32_rgba(1.0),
+            false,
+            base_adv,
+            target_h,
+            overlay_glyphs,
+        );
+    }
+
     if let Some(btn) = &chrome.caption_min {
-        emit_caption_button(btn, palette, ui_scale, overlay_quads, overlay_glyphs);
+        emit_caption_button(btn, palette, ui, overlay_quads, overlay_glyphs);
     }
     if let Some(btn) = &chrome.caption_max {
-        emit_caption_button(btn, palette, ui_scale, overlay_quads, overlay_glyphs);
+        emit_caption_button(btn, palette, ui, overlay_quads, overlay_glyphs);
     }
     if let Some(btn) = &chrome.caption_close {
-        emit_caption_button(btn, palette, ui_scale, overlay_quads, overlay_glyphs);
+        emit_caption_button(btn, palette, ui, overlay_quads, overlay_glyphs);
     }
 
     // Abnormal exit banner
@@ -1462,19 +1599,19 @@ fn emit_chrome(
         emit_ui_text(
             &banner.message,
             banner.rect.x + 12.0,
-            banner.rect.y + 9.0,
+            center_ui_text_y(banner.rect, ui.cell_h, 0.9),
             (banner.restart_button.rect.x - banner.rect.x - 20.0).max(0.0),
             palette.fg.to_f32_rgba(1.0),
             false,
             0.9,
-            ui_scale,
+            ui,
             overlay_glyphs,
         );
         emit_button(
             &banner.restart_button,
             palette,
             4.0,
-            ui_scale,
+            ui,
             overlay_quads,
             overlay_glyphs,
             overlay_icons,
@@ -1483,10 +1620,11 @@ fn emit_chrome(
 
     // Empty workspace state
     if let Some(empty) = &chrome.empty_state {
-        let msg_w = (empty.message.chars().count() as f32) * 7.5;
+        let msg_w = measure_ui_text_width(&empty.message, ui.cell_w * 0.95);
         let msg_x = (chrome.terminal_viewport.x + (chrome.terminal_viewport.w - msg_w) * 0.5)
             .max(12.0);
-        let msg_y = (empty.new_tab_button.rect.y - 26.0).max(chrome.terminal_viewport.y + 8.0);
+        let msg_y = (empty.new_tab_button.rect.y - (ui.cell_h + 10.5).max(26.0))
+            .max(chrome.terminal_viewport.y + 8.0);
         emit_ui_text(
             &empty.message,
             msg_x,
@@ -1495,14 +1633,14 @@ fn emit_chrome(
             palette.fg_muted.to_f32_rgba(1.0),
             false,
             0.95,
-            ui_scale,
+            ui,
             overlay_glyphs,
         );
         emit_button(
             &empty.new_tab_button,
             palette,
             6.0,
-            ui_scale,
+            ui,
             overlay_quads,
             overlay_glyphs,
             overlay_icons,
@@ -1535,10 +1673,11 @@ fn emit_chrome(
             palette.fg.to_f32_rgba(1.0),
             true,
             0.95,
-            ui_scale,
+            ui,
             overlay_glyphs,
         );
-        let mut ny = pop.rect.y + 28.0;
+        let notice_step = (ui.cell_h * 0.82 + 5.0).round().max(18.0);
+        let mut ny = pop.rect.y + (ui.cell_h + 12.5).round().max(28.0);
         for notice in &pop.notices {
             emit_ui_text(
                 notice,
@@ -1548,17 +1687,17 @@ fn emit_chrome(
                 palette.fg_muted.to_f32_rgba(1.0),
                 false,
                 0.82,
-                ui_scale,
+                ui,
                 overlay_glyphs,
             );
-            ny += 18.0;
+            ny += notice_step;
         }
         for item in &pop.items {
             emit_button(
                 item,
                 palette,
                 5.0,
-                ui_scale,
+                ui,
                 overlay_quads,
                 overlay_glyphs,
                 overlay_icons,
@@ -1570,7 +1709,7 @@ fn emit_chrome(
 fn emit_modal(
     modal: &ModalLayout,
     palette: &ChromePalette,
-    ui_scale: f32,
+    ui: UiRenderMetrics,
     win_w: f32,
     win_h: f32,
     overlay_layers: &mut Vec<OverlayLayer>,
@@ -1638,16 +1777,17 @@ fn emit_modal(
     }
 
     // Modal header title + divider
-    let header_h = 34.0_f32.min(r.h);
+    let header_h = UiMetrics::from_font_size(ui.font_size).header_h.min(r.h);
+    let header_rect = RectF::new(r.x, r.y, r.w, header_h);
     emit_ui_text(
         &modal.title,
         r.x + 12.0,
-        r.y + ((header_h - 14.0) * 0.5).max(4.0),
+        center_ui_text_y(header_rect, ui.cell_h, 0.96),
         (r.w - 48.0).max(0.0),
         palette.fg.to_f32_rgba(1.0),
         true,
         0.96,
-        ui_scale,
+        ui,
         &mut base.glyphs,
     );
     base.quads.push(QuadInstance {
@@ -1663,7 +1803,7 @@ fn emit_modal(
         emit_modal_button(
             close,
             palette,
-            ui_scale,
+            ui,
             &mut base.quads,
             &mut base.glyphs,
             &mut base.icons,
@@ -1671,19 +1811,19 @@ fn emit_modal(
     }
 
     for card in &modal.static_cards {
-        emit_section_card(card, palette, ui_scale, &mut base.quads, &mut base.glyphs);
+        emit_section_card(card, palette, ui, &mut base.quads, &mut base.glyphs);
     }
     for bar in &modal.static_progress_bars {
         emit_modal_progress_bar(bar, palette, &mut base.quads);
     }
     for lbl in &modal.static_labels {
-        emit_modal_label(lbl, palette, ui_scale, &mut base.glyphs);
+        emit_modal_label(lbl, palette, ui, &mut base.glyphs);
     }
     for btn in &modal.static_buttons {
         emit_modal_button(
             btn,
             palette,
-            ui_scale,
+            ui,
             &mut base.quads,
             &mut base.glyphs,
             &mut base.icons,
@@ -1693,7 +1833,7 @@ fn emit_modal(
         let caret = emit_modal_text_field(
             tf,
             palette,
-            ui_scale,
+            ui,
             &mut base.quads,
             &mut base.glyphs,
             &mut base.icons,
@@ -1719,7 +1859,7 @@ fn emit_modal(
             emit_section_card(
                 card,
                 palette,
-                ui_scale,
+                ui,
                 &mut scroll_layer.quads,
                 &mut scroll_layer.glyphs,
             );
@@ -1728,10 +1868,11 @@ fn emit_modal(
             emit_modal_progress_bar(bar, palette, &mut scroll_layer.quads);
         }
         for lbl in &modal.scroll_labels {
-            if lbl.y > vp.bottom() + 2.0 || (lbl.y + 24.0) < vp.y - 2.0 {
+            let lbl_h = (ui.cell_h * lbl.scale + 8.0).max(24.0);
+            if lbl.y > vp.bottom() + 2.0 || (lbl.y + lbl_h) < vp.y - 2.0 {
                 continue;
             }
-            emit_modal_label(lbl, palette, ui_scale, &mut scroll_layer.glyphs);
+            emit_modal_label(lbl, palette, ui, &mut scroll_layer.glyphs);
         }
         for btn in &modal.scroll_buttons {
             if btn.rect.y > vp.bottom() + 2.0 || btn.rect.bottom() < vp.y - 2.0 {
@@ -1740,7 +1881,7 @@ fn emit_modal(
             emit_modal_button(
                 btn,
                 palette,
-                ui_scale,
+                ui,
                 &mut scroll_layer.quads,
                 &mut scroll_layer.glyphs,
                 &mut scroll_layer.icons,
@@ -1750,7 +1891,7 @@ fn emit_modal(
             let caret = emit_modal_text_field(
                 tf,
                 palette,
-                ui_scale,
+                ui,
                 &mut scroll_layer.quads,
                 &mut scroll_layer.glyphs,
                 &mut scroll_layer.icons,
@@ -1767,7 +1908,7 @@ fn emit_modal(
             emit_swatch_card(
                 sw,
                 palette,
-                ui_scale,
+                ui,
                 &mut scroll_layer.quads,
                 &mut scroll_layer.glyphs,
             );
@@ -1779,7 +1920,7 @@ fn emit_modal(
             emit_font_row(
                 fr,
                 palette,
-                ui_scale,
+                ui,
                 &mut scroll_layer.quads,
                 &mut scroll_layer.glyphs,
             );
@@ -1854,7 +1995,7 @@ fn emit_modal(
             palette.accent.to_f32_rgba(1.0),
             true,
             0.95,
-            ui_scale,
+            ui,
             &mut preview_layer.glyphs,
         );
         let samples = [
@@ -1864,23 +2005,43 @@ fn emit_modal(
             "  // 中文混排终端字体预览 123456",
             "}",
         ];
-        let mut sy = pr.y + 36.0;
+        let header_step = (ui.cell_h * 0.95 + 18.0).max(36.0);
+        let sample_step = if modal.font_preview_use_ui_font {
+            (ui.cell_h * 0.92 + 5.0).max(20.0)
+        } else {
+            20.0
+        };
+        let mut sy = pr.y + header_step;
         for line in samples {
-            if sy + 16.0 > pr.bottom() {
+            if sy + sample_step * 0.75 > pr.bottom() {
                 break;
             }
-            emit_ui_text(
-                line,
-                pr.x + pad,
-                sy,
-                mw,
-                palette.fg.to_f32_rgba(1.0),
-                false,
-                0.92,
-                ui_scale,
-                &mut preview_layer.glyphs,
-            );
-            sy += 20.0;
+            if modal.font_preview_use_ui_font {
+                emit_ui_text(
+                    line,
+                    pr.x + pad,
+                    sy,
+                    mw,
+                    palette.fg.to_f32_rgba(1.0),
+                    false,
+                    0.92,
+                    ui,
+                    &mut preview_layer.glyphs,
+                );
+            } else {
+                emit_terminal_preview_text(
+                    line,
+                    pr.x + pad,
+                    sy,
+                    mw,
+                    palette.fg.to_f32_rgba(1.0),
+                    false,
+                    0.92,
+                    ui.term_ui_scale,
+                    &mut preview_layer.glyphs,
+                );
+            }
+            sy += sample_step;
         }
         overlay_layers.push(preview_layer);
     }
@@ -1889,7 +2050,7 @@ fn emit_modal(
 fn emit_context_menu(
     menu: &ContextMenuLayout,
     palette: &ChromePalette,
-    ui_scale: f32,
+    ui: UiRenderMetrics,
     overlay_layers: &mut Vec<OverlayLayer>,
 ) {
     if menu.rect.w <= 0.0 || menu.rect.h <= 0.0 {
@@ -1931,12 +2092,12 @@ fn emit_context_menu(
         emit_ui_text(
             &item.label,
             item.rect.x + 30.0,
-            item.rect.y + ((item.rect.h - 14.0) * 0.5).max(2.0),
+            center_ui_text_y(item.rect, ui.cell_h, 0.9),
             (item.rect.w - 36.0).max(0.0),
             palette.fg.to_f32_rgba(1.0),
             item.hovered,
             0.9,
-            ui_scale,
+            ui,
             &mut layer.glyphs,
         );
     }
@@ -1988,7 +2149,7 @@ fn emit_modal_progress_bar(
 fn emit_section_card(
     card: &ModalSectionCard,
     palette: &ChromePalette,
-    ui_scale: f32,
+    ui: UiRenderMetrics,
     quads: &mut Vec<QuadInstance>,
     glyphs: &mut Vec<GlyphRequest>,
 ) {
@@ -2009,7 +2170,7 @@ fn emit_section_card(
             palette.fg.to_f32_rgba(1.0),
             true,
             0.88,
-            ui_scale,
+            ui,
             glyphs,
         );
     }
@@ -2018,7 +2179,7 @@ fn emit_section_card(
 fn emit_modal_label(
     lbl: &ModalLabelVisual,
     palette: &ChromePalette,
-    ui_scale: f32,
+    ui: UiRenderMetrics,
     glyphs: &mut Vec<GlyphRequest>,
 ) {
     let color = if lbl.danger {
@@ -2036,7 +2197,7 @@ fn emit_modal_label(
         color,
         lbl.bold,
         lbl.scale,
-        ui_scale,
+        ui,
         glyphs,
     );
 }
@@ -2087,7 +2248,7 @@ fn emit_modal_icon_tile(
 fn emit_modal_button(
     btn: &ModalButtonVisual,
     palette: &ChromePalette,
-    ui_scale: f32,
+    ui: UiRenderMetrics,
     quads: &mut Vec<QuadInstance>,
     glyphs: &mut Vec<GlyphRequest>,
     icons: &mut Vec<IconInstance>,
@@ -2103,7 +2264,7 @@ fn emit_modal_button(
                 radius: 5.0,
             });
         }
-        let box_sz = 14.0_f32.min(btn.rect.h.max(0.0));
+        let box_sz = (ui.cell_h * 0.9).clamp(14.0, 24.0).min(btn.rect.h.max(0.0));
         let box_x = btn.rect.x + 2.0;
         let box_y = btn.rect.y + (btn.rect.h - box_sz) * 0.5;
         let border_color = if !btn.enabled {
@@ -2142,15 +2303,17 @@ fn emit_modal_button(
             } else {
                 [1.0, 1.0, 1.0, 1.0]
             };
+            let check_scale = (box_sz / ui.cell_h.max(1.0) * 0.85).clamp(0.45, 0.9);
+            let check_rect = RectF::new(box_x, box_y, box_sz, box_sz);
             emit_ui_text(
                 "\u{2713}",
                 box_x + 2.5,
-                box_y + ((box_sz - 12.0) * 0.5).max(0.0),
+                center_ui_text_y(check_rect, ui.cell_h, check_scale),
                 box_sz,
                 check_fg,
                 true,
-                0.82,
-                ui_scale,
+                check_scale,
+                ui,
                 glyphs,
             );
         }
@@ -2163,12 +2326,12 @@ fn emit_modal_button(
         emit_ui_text(
             &btn.label,
             text_x,
-            btn.rect.y + ((btn.rect.h - 14.0) * 0.5).max(2.0),
+            center_ui_text_y(btn.rect, ui.cell_h, 0.85),
             (btn.rect.right() - text_x - 4.0).max(0.0),
             fg,
             false,
             0.85,
-            ui_scale,
+            ui,
             glyphs,
         );
         return;
@@ -2207,14 +2370,7 @@ fn emit_modal_button(
             | crate::modals::ModalAction::StartRecordKeybinding(_)
     );
     let label_scale = 0.86_f32;
-    let label_w: f32 = btn
-        .label
-        .chars()
-        .map(|ch| {
-            let span = if is_wide_ui_char(ch) { 2.0 } else { 1.0 };
-            7.5 * label_scale * span
-        })
-        .sum();
+    let label_w = measure_ui_text_width(&btn.label, ui.cell_w * label_scale);
     let icon_sz = if btn.ui_icon.is_some() && !btn.label.is_empty() {
         16.0_f32.min(btn.rect.w).min(btn.rect.h)
     } else {
@@ -2264,12 +2420,12 @@ fn emit_modal_button(
     emit_ui_text(
         &btn.label,
         text_x,
-        btn.rect.y + ((btn.rect.h - 14.0) * 0.5).max(2.0),
+        center_ui_text_y(btn.rect, ui.cell_h, label_scale),
         (btn.rect.right() - text_x - 6.0).max(0.0),
         fg,
         btn.active,
-        0.86,
-        ui_scale,
+        label_scale,
+        ui,
         glyphs,
     );
 }
@@ -2277,7 +2433,7 @@ fn emit_modal_button(
 fn emit_modal_text_field(
     tf: &ModalTextFieldVisual,
     palette: &ChromePalette,
-    ui_scale: f32,
+    ui: UiRenderMetrics,
     quads: &mut Vec<QuadInstance>,
     glyphs: &mut Vec<GlyphRequest>,
     icons: &mut Vec<IconInstance>,
@@ -2287,12 +2443,12 @@ fn emit_modal_text_field(
         &tf.field,
         tf.focused,
         palette,
-        ui_scale,
+        ui,
         quads,
         glyphs,
     );
     if let Some(rev) = &tf.reveal_button {
-        emit_modal_button(rev, palette, ui_scale, quads, glyphs, icons);
+        emit_modal_button(rev, palette, ui, quads, glyphs, icons);
     }
     caret
 }
@@ -2302,7 +2458,7 @@ fn emit_text_field(
     field: &TextFieldState,
     focused: bool,
     palette: &ChromePalette,
-    ui_scale: f32,
+    ui: UiRenderMetrics,
     quads: &mut Vec<QuadInstance>,
     glyphs: &mut Vec<GlyphRequest>,
 ) -> RectF {
@@ -2334,8 +2490,8 @@ fn emit_text_field(
     let inner_x = rect.x + pad_x;
     let inner_w = (rect.w - pad_x * 2.0).max(0.0);
     let logical_scale = 0.88_f32;
-    let char_adv = 7.5 * logical_scale;
-    let text_y = rect.y + ((rect.h - 14.0) * 0.5).max(2.0);
+    let char_adv = ui.cell_w * logical_scale;
+    let text_y = center_ui_text_y(rect, ui.cell_h, logical_scale);
     let scroll_x = field.effective_scroll_x(inner_w, char_adv);
 
     let (display, pre_start, pre_end) = field.display_with_preedit();
@@ -2362,15 +2518,17 @@ fn emit_text_field(
     }
 
     if display.is_empty() && !field.placeholder.is_empty() {
-        emit_ui_text(
+        emit_scrolled_ui_text(
             &field.placeholder,
             inner_x,
             text_y,
             inner_w,
+            0.0,
             palette.fg_muted.to_f32_rgba(0.65),
             false,
             logical_scale,
-            ui_scale,
+            ui,
+            false,
             glyphs,
         );
     } else if !display.is_empty() {
@@ -2383,7 +2541,8 @@ fn emit_text_field(
             palette.fg.to_f32_rgba(1.0),
             false,
             logical_scale,
-            ui_scale,
+            ui,
+            false,
             glyphs,
         );
     }
@@ -2430,7 +2589,7 @@ fn emit_text_field(
 fn emit_swatch_card(
     sw: &ModalSwatchCardVisual,
     palette: &ChromePalette,
-    ui_scale: f32,
+    ui: UiRenderMetrics,
     quads: &mut Vec<QuadInstance>,
     glyphs: &mut Vec<GlyphRequest>,
 ) {
@@ -2458,29 +2617,15 @@ fn emit_swatch_card(
         radius: 6.0,
     });
 
-    let badge = sw.mode_badge.as_str();
-    let badge_w = crate::text_field::measure_str_width(badge, 7.5 * 0.78)
-        .clamp(32.0, (sw.rect.w * 0.42).max(32.0));
     emit_ui_text(
         &sw.swatch.name,
         sw.rect.x + 8.0,
         sw.rect.y + 6.0,
-        (sw.rect.w - badge_w - 20.0).max(0.0),
+        (sw.rect.w - 16.0).max(0.0),
         sw.swatch.fg.to_f32_rgba(1.0),
         sw.selected,
         0.86,
-        ui_scale,
-        glyphs,
-    );
-    emit_ui_text(
-        badge,
-        (sw.rect.right() - badge_w - 8.0).max(sw.rect.x + 8.0),
-        sw.rect.y + 6.0,
-        badge_w + 4.0,
-        sw.swatch.cursor.to_f32_rgba(0.9),
-        false,
-        0.78,
-        ui_scale,
+        ui,
         glyphs,
     );
 
@@ -2507,7 +2652,7 @@ fn emit_swatch_card(
 fn emit_font_row(
     fr: &ModalFontRowVisual,
     palette: &ChromePalette,
-    ui_scale: f32,
+    ui: UiRenderMetrics,
     quads: &mut Vec<QuadInstance>,
     glyphs: &mut Vec<GlyphRequest>,
 ) {
@@ -2529,12 +2674,12 @@ fn emit_font_row(
     emit_ui_text(
         &fr.font_name,
         fr.rect.x + 8.0,
-        fr.rect.y + ((fr.rect.h - 14.0) * 0.5).max(2.0),
+        center_ui_text_y(fr.rect, ui.cell_h, 0.88),
         (fr.rect.w - 16.0).max(0.0),
         palette.fg.to_f32_rgba(1.0),
         fr.selected,
         0.88,
-        ui_scale,
+        ui,
         glyphs,
     );
 }
@@ -2585,7 +2730,7 @@ fn emit_button(
     btn: &ChromeButton,
     palette: &ChromePalette,
     radius: f32,
-    ui_scale: f32,
+    ui: UiRenderMetrics,
     overlay_quads: &mut Vec<QuadInstance>,
     overlay_glyphs: &mut Vec<GlyphRequest>,
     overlay_icons: &mut Vec<IconInstance>,
@@ -2661,12 +2806,12 @@ fn emit_button(
     emit_ui_text(
         &btn.label,
         text_x,
-        btn.rect.y + ((btn.rect.h - 14.0) * 0.5).max(2.0),
+        center_ui_text_y(btn.rect, ui.cell_h, 0.9),
         (btn.rect.right() - text_x - 6.0).max(0.0),
         fg,
         btn.active,
         0.9,
-        ui_scale,
+        ui,
         overlay_glyphs,
     );
 }
@@ -2674,7 +2819,7 @@ fn emit_button(
 fn emit_caption_button(
     btn: &ChromeButton,
     palette: &ChromePalette,
-    ui_scale: f32,
+    ui: UiRenderMetrics,
     overlay_quads: &mut Vec<QuadInstance>,
     overlay_glyphs: &mut Vec<GlyphRequest>,
 ) {
@@ -2691,15 +2836,17 @@ fn emit_caption_button(
     } else {
         palette.fg_muted.to_f32_rgba(0.95)
     };
+    let cap_scale = (0.95_f32).min((btn.rect.h / ui.cell_h.max(1.0)) * 0.75);
+    let glyph_w = measure_ui_text_width(&btn.label, ui.cell_w * cap_scale);
     emit_ui_text(
         &btn.label,
-        btn.rect.x + (btn.rect.w * 0.5 - 4.0).max(4.0),
-        btn.rect.y + ((btn.rect.h - 14.0) * 0.5).max(2.0),
+        btn.rect.x + ((btn.rect.w - glyph_w) * 0.5).max(4.0),
+        center_ui_text_y(btn.rect, ui.cell_h, cap_scale),
         btn.rect.w,
         fg,
         false,
-        0.95,
-        ui_scale,
+        cap_scale,
+        ui,
         overlay_glyphs,
     );
 }
@@ -2713,10 +2860,98 @@ fn emit_ui_text(
     color: [f32; 4],
     bold: bool,
     logical_scale: f32,
-    ui_scale: f32,
+    ui: UiRenderMetrics,
     out: &mut Vec<GlyphRequest>,
 ) {
-    emit_scrolled_ui_text(text, x, y, max_w, 0.0, color, bold, logical_scale, ui_scale, out);
+    emit_scrolled_ui_text(text, x, y, max_w, 0.0, color, bold, logical_scale, ui, true, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_ui_text_with_height(
+    text: &str,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    color: [f32; 4],
+    bold: bool,
+    base_advance: f32,
+    target_height_pt: f32,
+    out: &mut Vec<GlyphRequest>,
+) {
+    if max_w <= 2.0 || text.is_empty() {
+        return;
+    }
+    let advance = base_advance.max(1.0);
+    let mut cx = x;
+    let limit = x + max_w;
+    for ch in text.chars() {
+        let span = if is_wide_ui_char(ch) { 2u8 } else { 1u8 };
+        let w = advance * ui_char_width_factor(ch);
+        if cx + w > limit + 0.5 {
+            break;
+        }
+        if ch != ' ' {
+            let mut g = SmallVec::new();
+            g.push(ch);
+            out.push(GlyphRequest::ui_text(
+                cx,
+                y,
+                g,
+                span,
+                color,
+                bold,
+                false,
+                1.0,
+                Some(target_height_pt),
+            ));
+        }
+        cx += w;
+    }
+}
+
+/// Emits sample code lines for the Terminal FontBrowser live-preview panel through the
+/// terminal monospace font atlas (`use_ui_font = false`) so `SetFontPreview` updates it live.
+#[allow(clippy::too_many_arguments)]
+fn emit_terminal_preview_text(
+    text: &str,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    color: [f32; 4],
+    bold: bool,
+    logical_scale: f32,
+    term_ui_scale: f32,
+    out: &mut Vec<GlyphRequest>,
+) {
+    if max_w <= 2.0 || text.is_empty() {
+        return;
+    }
+    let advance = 7.5 * logical_scale;
+    let glyph_scale = logical_scale * term_ui_scale;
+    let mut cx = x;
+    let limit = x + max_w;
+    for ch in text.chars() {
+        let span = if is_wide_ui_char(ch) { 2u8 } else { 1u8 };
+        let w = advance * f32::from(span);
+        if cx + w > limit {
+            break;
+        }
+        if ch != ' ' {
+            let mut g = SmallVec::new();
+            g.push(ch);
+            out.push(GlyphRequest::text(
+                cx,
+                y,
+                g,
+                span,
+                color,
+                bold,
+                false,
+                glyph_scale,
+            ));
+        }
+        cx += w;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2729,26 +2964,30 @@ fn emit_scrolled_ui_text(
     color: [f32; 4],
     bold: bool,
     logical_scale: f32,
-    ui_scale: f32,
+    ui: UiRenderMetrics,
+    proportional: bool,
     out: &mut Vec<GlyphRequest>,
 ) {
     if max_w <= 2.0 || text.is_empty() {
         return;
     }
-    let advance = 7.5 * logical_scale;
-    let glyph_scale = logical_scale * ui_scale;
+    let advance = ui.cell_w * logical_scale;
     let mut cx = x - scroll_x;
     let limit = x + max_w;
     for ch in text.chars() {
         let span = if is_wide_ui_char(ch) { 2u8 } else { 1u8 };
-        let w = advance * f32::from(span);
+        let w = if proportional {
+            advance * ui_char_width_factor(ch)
+        } else {
+            advance * f32::from(span)
+        };
         if cx + w > limit {
             break;
         }
         if cx >= x - 0.5 && ch != ' ' {
             let mut g = SmallVec::new();
             g.push(ch);
-            out.push(GlyphRequest::text(
+            out.push(GlyphRequest::ui_text(
                 cx,
                 y,
                 g,
@@ -2756,7 +2995,8 @@ fn emit_scrolled_ui_text(
                 color,
                 bold,
                 false,
-                glyph_scale,
+                logical_scale,
+                None,
             ));
         }
         cx += w;
