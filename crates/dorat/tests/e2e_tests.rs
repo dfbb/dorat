@@ -785,7 +785,7 @@ async fn test_e2e_v2_cold_start_double_crash_histfile_wal_repair_delete_guard_an
     let (unnamed_ws_id, unnamed_tab_id) = match init_snap {
         ServerControl::StateSnapshot { workspaces, .. } => {
             assert_eq!(workspaces.len(), 1);
-            assert!(workspaces[0].name.is_none());
+            assert_eq!(workspaces[0].name.as_deref(), Some("Workspace"));
             (workspaces[0].id.clone(), workspaces[0].tab_ids[0].clone())
         }
         other => panic!("expected initial StateSnapshot, got {other:?}"),
@@ -974,7 +974,9 @@ async fn test_e2e_v2_cold_start_double_crash_histfile_wal_repair_delete_guard_an
                 let wss = store.workspaces();
                 active_ws.as_deref() == Some(named_ws_id.as_str())
                     && wss.len() == 3
-                    && wss.iter().any(|w| w.id == unnamed_ws_id && w.name.is_none())
+                    && wss
+                        .iter()
+                        .any(|w| w.id == unnamed_ws_id && w.name.as_deref() == Some("Workspace"))
                     && wss.iter().any(|w| w.id == empty_ws_id && w.tab_ids.is_empty())
                     && store
                         .tab(&named_tab_id)
@@ -1069,7 +1071,11 @@ async fn test_e2e_v2_cold_start_double_crash_histfile_wal_repair_delete_guard_an
             assert!(
                 workspaces
                     .iter()
-                    .any(|w| w.id == unnamed_ws_id && w.name.is_none() && w.tab_ids.len() == 1),
+                    .any(|w| {
+                        w.id == unnamed_ws_id
+                            && w.name.as_deref() == Some("Workspace")
+                            && w.tab_ids.len() == 1
+                    }),
                 "unnamed workspace must restore across restart"
             );
             assert!(

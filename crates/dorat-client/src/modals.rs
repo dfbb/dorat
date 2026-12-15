@@ -4043,7 +4043,10 @@ fn wrap_modal_text_with_advance(
         };
     }
 
-    let char_w = |ch: char| -> f32 { advance * ui_char_width_factor(ch) };
+    // Use conservative `max(1.0)` so wrapped lines fit cleanly under both monospace
+    // (where narrow ASCII glyphs still occupy 1.0 cell) and proportional UI fonts
+    // (where wide glyphs like `W`/`M` exceed 1.0).
+    let char_w = |ch: char| -> f32 { advance * ui_char_width_factor(ch).max(1.0) };
     let str_w = |s: &str| -> f32 { s.chars().map(char_w).sum() };
 
     let mut lines = Vec::new();

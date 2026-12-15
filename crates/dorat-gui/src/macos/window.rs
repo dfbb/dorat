@@ -2025,9 +2025,7 @@ fn apply_ui_font_preview_local(window_id: u64, preview_opt: Option<String>) {
                 entry.preview_ui_font_family = Some(font_name);
             }
             None => {
-                if entry.preview_ui_font_family.take().is_none() {
-                    return None;
-                }
+                entry.preview_ui_font_family.take()?;
             }
         }
         let target_ui_family = entry.effective_ui_font_family().to_string();
