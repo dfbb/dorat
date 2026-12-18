@@ -25,7 +25,9 @@ nav {
   display: flex; align-items: center; justify-content: space-between;
   padding: 20px 0; border-bottom: 1px solid var(--border);
 }
-.brand { font-weight: 800; font-size: 18px; letter-spacing: -0.02em; color: var(--fg); }
+.brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 800; font-size: 18px; letter-spacing: -0.02em; color: var(--fg); }
+.brand:hover { text-decoration: none; }
+.brand-icon { width: 28px; height: 28px; border-radius: 7px; display: block; }
 .nav-links { display: flex; align-items: center; gap: 18px; font-size: 14px; }
 .hero { text-align: center; padding: 56px 0 40px; }
 .pill {

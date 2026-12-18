@@ -1,6 +1,6 @@
 <div align="center">
 
-# Dorat
+<h1><img src="assets/icons/app/dorat-128.png" alt="Dorat" width="36" height="36" align="absmiddle" /> Dorat</h1>
 
 **A blazing-fast, native GPU terminal built in Rust for coding agents and remote workflows.**
 

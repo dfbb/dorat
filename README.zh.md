@@ -1,6 +1,6 @@
 <div align="center">
 
-# Dorat
+<h1><img src="assets/icons/app/dorat-128.png" alt="Dorat" width="36" height="36" align="absmiddle" /> Dorat</h1>
 
 **专为 Coding Agent 与远程开发打造的极速原生 GPU 终端（Rust 从零编写）**
 
