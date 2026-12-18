@@ -46,6 +46,7 @@ h1 { font-size: clamp(2.2rem, 5vw, 3.2rem); font-weight: 800; letter-spacing: -0
 .btn:hover { text-decoration: none; transform: translateY(-1px); border-color: var(--accent); }
 .btn.primary { background: var(--accent); color: #0b0d14; border-color: var(--accent); }
 .release-meta { font-size: 13px; color: var(--muted); }
+.hero-shot { margin: 28px auto 0; max-width: 920px; }
 .highlights {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
   gap: 14px; margin: 36px 0 52px;

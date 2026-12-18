@@ -8,6 +8,10 @@
 
 [项目主页](https://dfbb.github.io/dorat/zh/) · [最新 Release 下载](https://github.com/dfbb/dorat/releases/latest) · [English](README.md)
 
+<p align="center">
+  <img src="docs/assets/dorat-hero.png" alt="Dorat 桌面端主界面截图" width="900" />
+</p>
+
 </div>
 
 ---

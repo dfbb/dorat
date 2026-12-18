@@ -8,6 +8,10 @@ Single < 6 MB executable · Zero Electron · Metal & DirectX 11 · Embedded JetB
 
 [Homepage](https://dfbb.github.io/dorat/) · [Latest Releases](https://github.com/dfbb/dorat/releases/latest) · [简体中文](README.zh.md)
 
+<p align="center">
+  <img src="docs/assets/dorat-hero.png" alt="Dorat desktop terminal with live coding agent and CRT tab icons" width="900" />
+</p>
+
 </div>
 
 ---
