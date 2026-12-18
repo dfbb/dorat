@@ -422,24 +422,13 @@ mod tests {
             assert!(has_alpha, "status icon frame {idx} must have opaque pixels");
         }
 
-        // Rows 5..7 (y = 320..512) must be completely transparent.
-        let pad_start_y = 5 * (STATUS_ICON_TILE_PX as usize);
-        for y in pad_start_y..(STATUS_ICON_ATLAS_DIM as usize) {
-            for x in 0..(STATUS_ICON_ATLAS_DIM as usize) {
-                let off = (y * STATUS_ICON_ATLAS_DIM as usize + x) * 4;
-                assert_eq!(
-                    bytes[off + 3],
-                    0,
-                    "status atlas padding row pixel ({x}, {y}) must be transparent"
-                );
-            }
-        }
-
         // UV boundary and out-of-range fallback assertions.
         assert_eq!(status_icon_uv_px(0), (0.0, 0.0));
         assert_eq!(status_icon_uv_px(7), (448.0, 0.0));
         assert_eq!(status_icon_uv_px(8), (0.0, 64.0));
         assert_eq!(status_icon_uv_px(39), (448.0, 256.0));
+        assert_eq!(status_icon_uv_px(40), (0.0, 320.0));
+        assert_eq!(status_icon_uv_px(63), (448.0, 448.0));
         assert_eq!(status_icon_uv_px(STATUS_ICON_FRAME_COUNT as u8), (0.0, 0.0));
         assert_eq!(status_icon_uv_px(255), (0.0, 0.0));
     }

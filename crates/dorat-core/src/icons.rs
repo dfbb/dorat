@@ -1,4 +1,4 @@
-use crate::workspace::TabAgentStatus;
+use crate::workspace::{TabAgentStatus, TabStatusIcon};
 
 /// Total number of built-in Macintosh-inspired workspace preset icons.
 pub const WORKSPACE_ICON_COUNT: usize = 64;
@@ -328,13 +328,15 @@ pub fn ui_icon_index(id: &str) -> Option<u8> {
     resolve_ui_icon(id).map(|meta| meta.index)
 }
 
-/// Number of animated agent status states stored in the status icon atlas (excluding `None`).
-pub const STATUS_STATE_COUNT: usize = 5;
+/// Number of status states stored in the 8×8 status icon atlas:
+/// Rows 0..4 = agent (`Working`, `Done`, `Error`, `Blocked`, `Idle`),
+/// Rows 5..7 = terminal runtime (`ShellPrompt`, `ShellRunning`, `HighOutput`).
+pub const STATUS_STATE_COUNT: usize = 8;
 
 /// Number of animation frames per status state.
 pub const STATUS_FRAMES_PER_STATE: usize = 8;
 
-/// Total number of status icon animation frames (`5 * 8 = 40`).
+/// Total number of status icon animation frames (`8 * 8 = 64`).
 pub const STATUS_ICON_FRAME_COUNT: usize = STATUS_STATE_COUNT * STATUS_FRAMES_PER_STATE;
 
 /// Maps a [`TabAgentStatus`] and frame counter to its zero-based index (`0..40`) in the
@@ -350,4 +352,20 @@ pub const fn status_icon_frame_index(status: TabAgentStatus, frame: u8) -> Optio
         TabAgentStatus::Idle => 4,
     };
     Some(row * (STATUS_FRAMES_PER_STATE as u8) + (frame % (STATUS_FRAMES_PER_STATE as u8)))
+}
+
+/// Maps a resolved [`TabStatusIcon`] and frame counter to its zero-based index (`0..64`)
+/// in the `8×8` status icon atlas.
+pub const fn tab_status_icon_frame_index(icon: TabStatusIcon, frame: u8) -> Option<u8> {
+    let row: u8 = match icon {
+        TabStatusIcon::Agent(status) => return status_icon_frame_index(status, frame),
+        TabStatusIcon::ShellPrompt => 5,
+        TabStatusIcon::ShellRunning => 6,
+        TabStatusIcon::HighOutput => 7,
+    };
+    let effective_frame = match icon {
+        TabStatusIcon::ShellPrompt => 0,
+        _ => frame % (STATUS_FRAMES_PER_STATE as u8),
+    };
+    Some(row * (STATUS_FRAMES_PER_STATE as u8) + effective_frame)
 }

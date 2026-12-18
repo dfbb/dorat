@@ -1610,14 +1610,33 @@ impl TabSession {
         pty.foreground_process(recognizes)
     }
 
+    /// Updates the high-output rate threshold (bytes/sec) for this tab's runtime tracker.
+    pub fn set_high_output_threshold(&self, threshold_bytes_per_sec: u64) {
+        self.agent_status_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_high_output_threshold(threshold_bytes_per_sec);
+    }
+
     /// Evaluates a mutation on this tab's [`TabAgentStatusTracker`] off `TabInner` lock,
     /// skipping dormant and closed tabs.
-    pub fn update_agent_status<F>(&self, f: F) -> (TabAgentStatus, TrackerTimerHint)
+    pub fn update_agent_status<F>(
+        &self,
+        f: F,
+    ) -> (
+        TabAgentStatus,
+        dorat_core::workspace::PaneRuntimeStatus,
+        TrackerTimerHint,
+    )
     where
         F: FnOnce(&mut TabAgentStatusTracker, &EvalContext<'_>),
     {
         if self.is_closed() || self.is_dormant() {
-            return (TabAgentStatus::None, TrackerTimerHint::None);
+            return (
+                TabAgentStatus::None,
+                dorat_core::workspace::PaneRuntimeStatus::default(),
+                TrackerTimerHint::None,
+            );
         }
         let now = Instant::now();
         let is_focused = self.has_focused_clients();
@@ -1634,17 +1653,28 @@ impl TabSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         f(&mut tracker, &ctx);
-        (tracker.status(), tracker.timer_hint(now))
+        (
+            tracker.status(),
+            tracker.runtime_status(now),
+            tracker.timer_hint(now),
+        )
     }
 
     /// Resets this tab's [`TabAgentStatusTracker`] (used on `RestartTab`).
-    pub fn reset_agent_status(&self) -> (TabAgentStatus, TrackerTimerHint) {
+    pub fn reset_agent_status(
+        &self,
+    ) -> (
+        TabAgentStatus,
+        dorat_core::workspace::PaneRuntimeStatus,
+        TrackerTimerHint,
+    ) {
         let mut tracker = self
             .agent_status_tracker
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let status = tracker.on_restart_tab();
-        (status, TrackerTimerHint::None)
+        let runtime_status = tracker.runtime_status(Instant::now());
+        (status, runtime_status, TrackerTimerHint::None)
     }
 
     /// Seeds the baseline OS foreground CWD right after PTY spawn so subsequent real `cd` changes

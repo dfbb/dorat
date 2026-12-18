@@ -69,6 +69,7 @@ fn sample_windows_chrome(win_w: f32, win_h: f32, popover: PopoverKind) -> Chrome
             exit_state: TabExitState::Running,
             attention: false,
             agent_status: TabAgentStatus::None,
+            runtime_status: Default::default(),
         },
         TabMeta {
             id: "tab-2".to_string(),
@@ -82,6 +83,7 @@ fn sample_windows_chrome(win_w: f32, win_h: f32, popover: PopoverKind) -> Chrome
             exit_state: TabExitState::Running,
             attention: false,
             agent_status: TabAgentStatus::None,
+            runtime_status: Default::default(),
         },
     ];
     let state = ChromeViewState {
@@ -476,6 +478,7 @@ fn test_min_desktop_window_size_80x25_and_dpi_track_scaling() {
             },
             attention: false,
             agent_status: TabAgentStatus::None,
+            runtime_status: Default::default(),
         }],
         active_tab_id: Some("tab-1".to_string()),
         ..ChromeViewState::default()
@@ -609,6 +612,7 @@ fn test_windows_chrome_icon_only_workspace_and_64_icon_picker_hit_test() {
             exit_state: TabExitState::Running,
             attention: false,
             agent_status: TabAgentStatus::None,
+            runtime_status: Default::default(),
         }],
         active_tab_id: Some("tab-1".to_string()),
         active_modal: ActiveModal::WorkspaceIconPicker {
@@ -772,6 +776,7 @@ fn test_status_icon_atlas_bgra_uv_bounds_and_scene_batching() {
             exit_state: TabExitState::Running,
             attention: false,
             agent_status: TabAgentStatus::Working,
+            runtime_status: Default::default(),
         },
         TabMeta {
             id: "tab-2".to_string(),
@@ -785,6 +790,7 @@ fn test_status_icon_atlas_bgra_uv_bounds_and_scene_batching() {
             exit_state: TabExitState::Running,
             attention: false,
             agent_status: TabAgentStatus::Idle,
+            runtime_status: Default::default(),
         },
     ];
     let chrome = ChromeLayout::compute(

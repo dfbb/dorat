@@ -1667,6 +1667,7 @@ fn test_windows_descendant_selector_prefers_recognized_then_deepest() {
             name: "codex.exe".to_string(),
             script_hint: None,
             is_shell: false,
+            pgid: None,
         }
     );
 
@@ -1682,6 +1683,7 @@ fn test_windows_descendant_selector_prefers_recognized_then_deepest() {
             name: "claude.exe".to_string(),
             script_hint: None,
             is_shell: false,
+            pgid: None,
         }
     );
 
@@ -1698,6 +1700,7 @@ fn test_windows_descendant_selector_prefers_recognized_then_deepest() {
             name: "unknown.exe".to_string(),
             script_hint: None,
             is_shell: false,
+            pgid: None,
         }
     );
 
@@ -1713,6 +1716,7 @@ fn test_windows_descendant_selector_prefers_recognized_then_deepest() {
             name: String::new(),
             script_hint: None,
             is_shell: true,
+            pgid: None,
         }
     );
 
@@ -1744,6 +1748,7 @@ fn test_windows_descendant_selector_prefers_recognized_then_deepest() {
             name: String::new(),
             script_hint: None,
             is_shell: true,
+            pgid: None,
         }
     );
 }
@@ -1777,15 +1782,10 @@ fn test_posix_foreground_process_reports_shell_and_child() {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    assert_eq!(
-        idle_info,
-        Some(ForegroundProcessInfo {
-            name: String::new(),
-            script_hint: None,
-            is_shell: true,
-        }),
-        "expected idle shell to report is_shell=true"
-    );
+    let idle_info = idle_info.expect("expected idle shell to report is_shell=true");
+    assert!(idle_info.is_shell);
+    assert!(idle_info.name.is_empty());
+    assert!(idle_info.pgid.is_some());
 
     // 2. Spawn foreground child `sleep 5` -> reports is_shell=false with "sleep".
     pty.write_all(b"sleep 5\n").expect("write sleep failed");

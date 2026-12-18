@@ -1,10 +1,11 @@
 pub mod dorat_rules;
 pub mod manifest;
 pub mod osc7501;
+pub mod runtime;
 
 use std::time::{Duration, Instant};
 
-use dorat_core::workspace::TabAgentStatus;
+use dorat_core::workspace::{PaneRuntimeStatus, TabAgentStatus};
 use dorat_pty::ForegroundProcessInfo;
 use dorat_vt::{
     ProgramStatusReport, ProgramStatusState, ProgressReportState, SemanticPromptEvent,
@@ -13,6 +14,7 @@ use dorat_vt::{
 
 use self::manifest::{ManifestInput, ManifestState, contains_ascii_ci_bytes};
 use self::osc7501::ProgramStatusStore;
+use self::runtime::PaneRuntimeTracker;
 
 /// Minimum interval between foreground-process / title identity refreshes (~1 Hz).
 pub const IDENTITY_POLL_INTERVAL: Duration = Duration::from_millis(1000);
@@ -29,6 +31,9 @@ pub enum AgentApp {
     Codex,
     ClaudeCode,
     Antigravity,
+    OpenCode,
+    PiAgent,
+    Dsh,
 }
 
 impl AgentApp {
@@ -37,6 +42,9 @@ impl AgentApp {
             Self::Codex => "codex",
             Self::ClaudeCode => "claude_code",
             Self::Antigravity => "agy",
+            Self::OpenCode => "opencode",
+            Self::PiAgent => "piagent",
+            Self::Dsh => "dsh",
         }
     }
 
@@ -66,8 +74,12 @@ impl AgentApp {
             "codex" => Some(Self::Codex),
             "claude" | "claude-code" | "claude_code" => Some(Self::ClaudeCode),
             "agy" | "antigravity" | "antigravity-cli" => Some(Self::Antigravity),
+            "opencode" | "opencode-cli" => Some(Self::OpenCode),
+            "pi" | "piagent" | "pi-agent" | "pi-coding-agent" => Some(Self::PiAgent),
+            "dsh" | "dsh-tui" | "deepseek-harness" | "deepseek-harness-tui" => Some(Self::Dsh),
             _ if stem.starts_with("codex-") => Some(Self::Codex),
             _ if stem.starts_with("claude-") => Some(Self::ClaudeCode),
+            _ if stem.starts_with("opencode-") => Some(Self::OpenCode),
             _ => None,
         }
     }
@@ -226,6 +238,7 @@ impl PresentationState {
 pub struct TabAgentStatusTracker {
     osc_store: ProgramStatusStore,
     presentation: PresentationState,
+    runtime: PaneRuntimeTracker,
 
     // Focus tracking for background -> foreground edge detection.
     was_focused: bool,
@@ -276,6 +289,18 @@ impl TabAgentStatusTracker {
 
     pub fn detected_agent(&self) -> Option<AgentApp> {
         self.agent
+    }
+
+    pub fn runtime(&self) -> &PaneRuntimeTracker {
+        &self.runtime
+    }
+
+    pub fn set_high_output_threshold(&mut self, threshold_bytes_per_sec: u64) {
+        self.runtime.set_high_output_threshold(threshold_bytes_per_sec);
+    }
+
+    pub fn runtime_status(&mut self, now: Instant) -> PaneRuntimeStatus {
+        self.runtime.snapshot(now)
     }
 
     /// Returns the `osc_title` passed to manifest rules after title-ownership filtering.
@@ -350,7 +375,8 @@ impl TabAgentStatusTracker {
 
         let need_identity_timer = self.agent.is_some()
             || (osc_active && !self.program_exited_to_shell)
-            || self.pending_identity_check;
+            || self.pending_identity_check
+            || self.runtime.shell_state() == dorat_core::workspace::ShellState::Running;
         if need_identity_timer {
             let delay = match self.last_identity_check {
                 Some(last) => {
@@ -359,6 +385,10 @@ impl TabAgentStatusTracker {
                 None => IDENTITY_POLL_INTERVAL,
             };
             consider(delay);
+        }
+
+        if let Some(rate_delay) = self.runtime.timer_hint() {
+            consider(rate_delay);
         }
 
         match earliest {
@@ -502,11 +532,14 @@ impl TabAgentStatusTracker {
             return self.status();
         }
 
+        self.runtime.on_semantic_prompt(ev);
+
         match ev.kind {
             SemanticPromptKind::PromptStart => {
                 if ev.prompt_kind == SemanticPromptPromptKind::Primary {
                     self.handle_returned_to_shell();
                     self.had_agent_in_turn = false;
+                    self.pending_identity_check = true;
                 }
             }
             SemanticPromptKind::OutputStart => {
@@ -606,9 +639,20 @@ impl TabAgentStatusTracker {
 
     /// Called on every non-empty PTY output chunk (independent of whether `TerminalEvent`s fired).
     pub fn note_pty_output(&mut self, ctx: &EvalContext<'_>) -> TabAgentStatus {
+        self.note_pty_output_bytes(0, ctx)
+    }
+
+    /// Called on every non-empty PTY output chunk with its raw byte length.
+    pub fn note_pty_output_bytes(
+        &mut self,
+        byte_len: usize,
+        ctx: &EvalContext<'_>,
+    ) -> TabAgentStatus {
         if self.root_pty_exited_abnormal {
             return self.status();
         }
+
+        self.runtime.record_pty_output(ctx.now, byte_len);
 
         let identity_due = self.identity_refresh_due(ctx.now);
 
@@ -644,7 +688,8 @@ impl TabAgentStatusTracker {
         let osc_active = self.is_osc_active();
         let wants_identity = self.agent.is_some()
             || (osc_active && !self.program_exited_to_shell)
-            || self.pending_identity_check;
+            || self.pending_identity_check
+            || self.runtime.shell_state() == dorat_core::workspace::ShellState::Running;
         if wants_identity && self.identity_refresh_due(ctx.now) {
             self.refresh_identity(ctx, true);
         }
@@ -730,6 +775,7 @@ impl TabAgentStatusTracker {
         self.program_exited_to_shell = true;
         self.presentation.clear_all();
 
+        self.runtime.on_root_pty_exit();
         self.root_pty_exited_abnormal = !is_clean_zero;
         self.status()
     }
@@ -737,8 +783,10 @@ impl TabAgentStatusTracker {
     /// Resets all tracker state on `RestartTab`.
     pub fn on_restart_tab(&mut self) -> TabAgentStatus {
         let was_focused = self.was_focused;
+        let threshold = self.runtime.high_output_threshold();
         *self = Self::default();
         self.was_focused = was_focused;
+        self.runtime.set_high_output_threshold(threshold);
         self.status()
     }
 
@@ -805,6 +853,7 @@ impl TabAgentStatusTracker {
         self.pending_identity_check = false;
 
         let fg = (ctx.probe_foreground)(&AgentApp::recognizes_process_name);
+        self.runtime.update_foreground(fg.as_ref());
 
         if let Some(ref info) = fg {
             if info.is_shell {
@@ -1157,6 +1206,26 @@ fn detect_agent_from_title(title: &str) -> Option<AgentApp> {
     if trimmed.eq_ignore_ascii_case("agy") || contains_ascii_ci_bytes(trimmed, "antigravity") {
         return Some(AgentApp::Antigravity);
     }
+    if contains_ascii_ci_bytes(trimmed, "opencode") {
+        return Some(AgentApp::OpenCode);
+    }
+    if trimmed.eq_ignore_ascii_case("pi")
+        || trimmed.starts_with("π ")
+        || trimmed.starts_with("π -")
+        || trimmed.starts_with("pi - ")
+        || trimmed.starts_with("pi: ")
+        || contains_ascii_ci_bytes(trimmed, "pi-coding-agent")
+        || contains_ascii_ci_bytes(trimmed, "piagent")
+    {
+        return Some(AgentApp::PiAgent);
+    }
+    if trimmed.eq_ignore_ascii_case("dsh")
+        || contains_ascii_ci_bytes(trimmed, "dsh-tui")
+        || contains_ascii_ci_bytes(trimmed, "deepseek-harness")
+        || title.contains('🐋')
+    {
+        return Some(AgentApp::Dsh);
+    }
     None
 }
 
@@ -1170,6 +1239,8 @@ fn title_keeps_agent(app: AgentApp, title: &str) -> bool {
                 || title_has_codex_spinner(title)
                 || contains_ascii_ci_bytes(title, "action required")
         }
-        AgentApp::Antigravity => detect_agent_from_title(title) == Some(AgentApp::Antigravity),
+        AgentApp::Antigravity | AgentApp::OpenCode | AgentApp::PiAgent | AgentApp::Dsh => {
+            detect_agent_from_title(title) == Some(app)
+        }
     }
 }

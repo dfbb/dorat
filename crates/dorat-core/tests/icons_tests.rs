@@ -99,9 +99,9 @@ fn test_random_workspace_icon_selection_avoids_excluded_and_handles_full_set() {
 
 #[test]
 fn test_status_icon_frame_index_mapping() {
-    assert_eq!(STATUS_STATE_COUNT, 5);
+    assert_eq!(STATUS_STATE_COUNT, 8);
     assert_eq!(STATUS_FRAMES_PER_STATE, 8);
-    assert_eq!(STATUS_ICON_FRAME_COUNT, 40);
+    assert_eq!(STATUS_ICON_FRAME_COUNT, 64);
 
     for frame in 0..16u8 {
         assert_eq!(status_icon_frame_index(TabAgentStatus::None, frame), None);

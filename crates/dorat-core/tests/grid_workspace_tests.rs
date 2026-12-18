@@ -746,6 +746,7 @@ fn test_empty_tab_title_after_agent_exit_restores_fallback_title() {
         exit_state: TabExitState::Running,
         attention: false,
         agent_status: TabAgentStatus::None,
+        runtime_status: Default::default(),
         cols: 80,
         rows: 25,
     };
@@ -850,6 +851,7 @@ fn test_display_title_strips_duplicate_agent_spinner_and_emoji_prefixes() {
         exit_state: TabExitState::Running,
         attention: false,
         agent_status: TabAgentStatus::Working,
+        runtime_status: Default::default(),
         cols: 80,
         rows: 25,
     };

@@ -8,7 +8,7 @@ use flate2::write::DeflateEncoder;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::workspace::{TabAgentStatus, TabId, TabMeta, Workspace, WorkspaceId};
+use crate::workspace::{PaneRuntimeStatus, TabAgentStatus, TabId, TabMeta, Workspace, WorkspaceId};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
@@ -946,6 +946,8 @@ pub enum ServerControl {
     TabStatus {
         tab_id: TabId,
         status: TabAgentStatus,
+        #[serde(default)]
+        runtime_status: PaneRuntimeStatus,
     },
     DesktopNotification {
         tab_id: TabId,

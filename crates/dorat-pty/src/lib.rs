@@ -84,7 +84,7 @@ pub enum PtyOutputMsg {
 }
 
 /// Snapshot of the foreground process currently attached to a PTY.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ForegroundProcessInfo {
     /// Short process name (basename or executable name), empty when unreadable.
     pub name: String,
@@ -93,6 +93,8 @@ pub struct ForegroundProcessInfo {
     pub script_hint: Option<String>,
     /// `true` when the tab's root shell itself is in the foreground (no active child).
     pub is_shell: bool,
+    /// Foreground process group ID (`tcgetpgrp` / `e_tpgid`) when available on Unix.
+    pub pgid: Option<u32>,
 }
 
 /// Thread-safe handle owning a spawned native PTY session.
@@ -436,6 +438,7 @@ pub fn select_windows_descendant(
             name: String::new(),
             script_hint: None,
             is_shell: true,
+            pgid: None,
         };
     }
 
@@ -476,6 +479,7 @@ pub fn select_windows_descendant(
                     name: exe.to_string(),
                     script_hint: None,
                     is_shell: false,
+                    pgid: None,
                 };
             }
             if deepest.is_none_or(|(best_depth, _)| depth > best_depth) {
@@ -492,12 +496,14 @@ pub fn select_windows_descendant(
             name: exe.to_string(),
             script_hint: None,
             is_shell: false,
+            pgid: None,
         }
     } else {
         ForegroundProcessInfo {
             name: String::new(),
             script_hint: None,
             is_shell: true,
+            pgid: None,
         }
     }
 }

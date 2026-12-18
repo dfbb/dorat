@@ -55,7 +55,7 @@ use crate::modals::{
 };
 use crate::render_scene::{
     STATUS_ANIM_FAST_STEP_MS, SceneFrame, SceneRenderOpts, build_scene_with_opts,
-    status_anim_frame_at_elapsed, status_anim_step_ms,
+    tab_status_anim_frame_at_elapsed, tab_status_anim_step_ms,
 };
 use crate::runtime::ClientAction;
 use crate::text_field::TextFieldState;
@@ -658,7 +658,10 @@ impl WindowSessionView {
             if renaming_id == Some(tab.id.as_str()) {
                 continue;
             }
-            if let Some(step) = status_anim_step_ms(tab.agent_status) {
+            if let Some(icon) =
+                dorat_core::workspace::TabStatusIcon::resolve(tab.agent_status, &tab.runtime_status)
+                && let Some(step) = tab_status_anim_step_ms(icon)
+            {
                 min_step = Some(match min_step {
                     Some(cur) => cur.min(step),
                     None => step,
@@ -722,7 +725,10 @@ impl WindowSessionView {
             if renaming_id == Some(tab.id.as_str()) {
                 continue;
             }
-            if let Some(frame_idx) = status_anim_frame_at_elapsed(tab.agent_status, elapsed_ms) {
+            if let Some(icon) =
+                dorat_core::workspace::TabStatusIcon::resolve(tab.agent_status, &tab.runtime_status)
+                && let Some(frame_idx) = tab_status_anim_frame_at_elapsed(icon, elapsed_ms)
+            {
                 has_any = true;
                 for b in (idx as u32).to_le_bytes() {
                     hash ^= u64::from(b);
@@ -1602,11 +1608,16 @@ impl WindowSessionView {
                 self.mark_dirty();
                 effects.actions.push(ClientAction::Redraw);
             }
-            ServerControl::TabStatus { tab_id, status } => {
+            ServerControl::TabStatus {
+                tab_id,
+                status,
+                runtime_status,
+            } => {
                 if let Some(tab) = self.tabs.get_mut(&tab_id)
-                    && tab.agent_status != status
+                    && (tab.agent_status != status || tab.runtime_status != runtime_status)
                 {
                     tab.agent_status = status;
+                    tab.runtime_status = runtime_status;
                     self.mark_dirty();
                     effects.actions.push(ClientAction::Redraw);
                 }

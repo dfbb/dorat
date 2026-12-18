@@ -31,6 +31,7 @@ pub const MIN_MINIMUM_CONTRAST: f32 = 1.0;
 pub const MAX_MINIMUM_CONTRAST: f32 = 21.0;
 pub const DEFAULT_SCROLLBACK_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_SCROLLBACK_MAX_BYTES: usize = 1024 * 1024 * 1024;
+pub const DEFAULT_HIGH_OUTPUT_THRESHOLD_BYTES_PER_SEC: u64 = 50 * 1024;
 pub const DEFAULT_REMOTE_BIND_ADDR: &str = "127.0.0.1";
 pub const DEFAULT_REMOTE_PORT: u16 = 31577;
 
@@ -146,6 +147,8 @@ pub struct Config {
     #[serde(default = "default_minimum_contrast")]
     pub minimum_contrast: f32,
     pub scrollback_max_bytes: usize,
+    #[serde(default = "default_high_output_threshold_bytes_per_sec")]
+    pub high_output_threshold_bytes_per_sec: u64,
     pub shell: Option<String>,
     pub history: HistoryConfig,
     pub content: ContentConfig,
@@ -172,6 +175,7 @@ impl Default for Config {
             opacity: DEFAULT_OPACITY,
             minimum_contrast: DEFAULT_MINIMUM_CONTRAST,
             scrollback_max_bytes: DEFAULT_SCROLLBACK_MAX_BYTES,
+            high_output_threshold_bytes_per_sec: DEFAULT_HIGH_OUTPUT_THRESHOLD_BYTES_PER_SEC,
             shell: None,
             history: HistoryConfig::default(),
             content: ContentConfig::default(),
@@ -250,6 +254,10 @@ pub fn effective_scrollback_max_bytes(cfg: &Config) -> usize {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_high_output_threshold_bytes_per_sec() -> u64 {
+    DEFAULT_HIGH_OUTPUT_THRESHOLD_BYTES_PER_SEC
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -528,6 +536,21 @@ pub fn parse_config_lenient(text: &str) -> (Config, Vec<ConfigWarning>) {
                     format!("must be an integer between 0 and {MAX_SCROLLBACK_MAX_BYTES}"),
                 ),
                 None => push_warn(&mut warnings, "scrollback_max_bytes", "expected an integer"),
+            },
+            "high_output_threshold_bytes_per_sec" => match val.as_integer() {
+                Some(n) if n > 0 => {
+                    cfg.high_output_threshold_bytes_per_sec = n as u64;
+                }
+                Some(_) => push_warn(
+                    &mut warnings,
+                    "high_output_threshold_bytes_per_sec",
+                    "must be a positive integer",
+                ),
+                None => push_warn(
+                    &mut warnings,
+                    "high_output_threshold_bytes_per_sec",
+                    "expected an integer",
+                ),
             },
             "shell" => match val.as_str() {
                 Some(s) => {

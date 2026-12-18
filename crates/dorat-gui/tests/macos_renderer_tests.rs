@@ -157,6 +157,7 @@ fn test_coretext_atlas_and_metal_iosurface_offscreen_render() {
             cwd: None,
             attention: false,
             agent_status: TabAgentStatus::None,
+            runtime_status: Default::default(),
             exit_state: TabExitState::Running,
             cols: 80,
             rows: 25,

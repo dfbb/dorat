@@ -52,6 +52,7 @@ fn make_tab(id: &str, ws_id: &str, title: &str) -> TabMeta {
         exit_state: TabExitState::Running,
         attention: false,
         agent_status: TabAgentStatus::None,
+        runtime_status: Default::default(),
         cols: 80,
         rows: 25,
     }
@@ -320,7 +321,7 @@ fn test_topbar_exact_control_order_and_hit_testing() {
         ..ChromeViewState::default()
     };
 
-    // ── macOS exact order: [●●●] [<ws-icon>] [⚙] [Tab 1 ×] [Tab 2 ×] [drag gap] [WorkspaceName] [+] ──
+    // ── macOS exact order: [●●●] [<ws-icon>] [⚙] [Tab 1 ×] [Tab 2 ×] [drag gap] [+] ──
     let mac = ChromeLayout::compute(PlatformChrome::MacOs, 1200.0, 800.0, &state);
     let tl = mac.traffic_lights_rect.expect("macOS traffic lights rect");
     assert!(mac.caption_min.is_none());
@@ -337,9 +338,6 @@ fn test_topbar_exact_control_order_and_hit_testing() {
     assert!(mac.tabs[0].rect.right() <= mac.tabs[1].rect.x);
     assert!(mac.tabs[1].rect.right() <= mac.drag_gap_rect.x + 0.01);
     assert!(mac.drag_gap_rect.w > 50.0, "expected generous WindowDrag gap");
-    let mac_ws = mac.workspace_title_rect.expect("macOS workspace title rect");
-    assert!(mac.drag_gap_rect.right() <= mac_ws.x + 0.01);
-    assert!(mac_ws.right() <= mac.new_tab_button.rect.x + 0.01);
     assert!(mac.drag_gap_rect.right() <= mac.new_tab_button.rect.x + 0.01);
 
     let center = |r: dorat_client::RectF| (r.x + r.w * 0.5, r.y + r.h * 0.5);
@@ -364,7 +362,7 @@ fn test_topbar_exact_control_order_and_hit_testing() {
     let (x, y) = center(mac.terminal_viewport);
     assert_eq!(mac.hit_test(x, y), HitTarget::Terminal);
 
-    // ── Windows exact order: [<ws-icon>] [⚙] [Tab 1 ×] [Tab 2 ×] [drag gap] [WorkspaceName] [+] [—][□][×] ──
+    // ── Windows exact order: [<ws-icon>] [⚙] [Tab 1 ×] [Tab 2 ×] [drag gap] [+] [—][□][×] ──
     let win = ChromeLayout::compute(PlatformChrome::Windows, 1200.0, 800.0, &state);
     assert!(win.traffic_lights_rect.is_none());
     let c_min = win.caption_min.as_ref().expect("caption min");
@@ -376,9 +374,6 @@ fn test_topbar_exact_control_order_and_hit_testing() {
     assert!(win.settings_button.rect.right() <= win.tabs[0].rect.x);
     assert!(win.tabs[0].rect.right() <= win.tabs[1].rect.x);
     assert!(win.tabs[1].rect.right() <= win.drag_gap_rect.x + 0.01);
-    let win_ws = win.workspace_title_rect.expect("Windows workspace title rect");
-    assert!(win.drag_gap_rect.right() <= win_ws.x + 0.01);
-    assert!(win_ws.right() <= win.new_tab_button.rect.x + 0.01);
     assert!(win.drag_gap_rect.right() <= win.new_tab_button.rect.x + 0.01);
     assert!(win.new_tab_button.rect.right() <= c_min.rect.x);
     assert!(c_min.rect.right() <= c_max.rect.x + 0.01);

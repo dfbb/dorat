@@ -66,6 +66,40 @@ fn has_agy_working_signal(lines: &Lines<'_>) -> bool {
     bottom12.lines().any(|line| spinner.is_match(line))
 }
 
+fn has_generic_tui_working_signal(lines: &Lines<'_>) -> bool {
+    let bottom4 = bottom_non_empty_lines(lines, 4);
+    if contains_ascii_ci_bytes(bottom4, "esc to interrupt")
+        || contains_ascii_ci_bytes(bottom4, "esc to abort")
+        || contains_ascii_ci_bytes(bottom4, "esc to cancel")
+        || contains_ascii_ci_bytes(bottom4, "ctrl+c to cancel")
+        || contains_ascii_ci_bytes(bottom4, "working...")
+    {
+        return true;
+    }
+    let bottom12 = bottom_non_empty_lines(lines, 12);
+    let spinner = agy_spinner_regex();
+    bottom12.lines().any(|line| spinner.is_match(line))
+}
+
+fn has_prompt_box_near_bottom(lines: &Lines<'_>) -> bool {
+    let after_rule = after_last_horizontal_rule(lines);
+    if contains_ascii_ci_bytes(after_rule, "goodbye")
+        || contains_ascii_ci_bytes(after_rule, "session ended")
+        || after_rule.lines().filter(|l| !l.trim().is_empty()).count() > 4
+    {
+        return false;
+    }
+    let bottom10 = bottom_non_empty_lines(lines, 10);
+    let has_rule = bottom10
+        .lines()
+        .any(|l| l.contains("───") || l.contains("╰─") || l.contains("╭─"));
+    let has_prompt = bottom10.lines().any(|l| {
+        let t = l.trim_start();
+        t.starts_with('>') || t.starts_with('❯') || t.starts_with("│ >") || t.starts_with("│ ❯")
+    });
+    has_rule && has_prompt
+}
+
 /// Pure Rust post-classifier extending the verbatim `herdr` v3 manifests with
 /// high-precision visible-idle cues (without editing any upstream TOML).
 pub fn supplement_visible_idle(
@@ -104,6 +138,32 @@ pub fn supplement_visible_idle(
             let progress_idle = raw_res.matched_rule.as_deref() == Some("osc_progress_idle")
                 || osc_progress.trim_start().starts_with("4;0");
             progress_idle && !has_claude_active_spinner(&lines)
+        }
+        AgentApp::OpenCode => {
+            if has_generic_tui_working_signal(&lines) {
+                return false;
+            }
+            let bottom6 = bottom_non_empty_lines(&lines, 6);
+            contains_ascii_ci_bytes(bottom6, "ask anything")
+                || contains_ascii_ci_bytes(bottom6, "ctrl+p")
+        }
+        AgentApp::PiAgent => {
+            if has_generic_tui_working_signal(&lines) {
+                return false;
+            }
+            let bottom4 = bottom_non_empty_lines(&lines, 4);
+            contains_ascii_ci_bytes(bottom4, "ctrl+l")
+                || contains_ascii_ci_bytes(bottom4, "ctrl+p")
+                || osc_progress.trim_start().starts_with("4;0")
+        }
+        AgentApp::Dsh => {
+            if has_generic_tui_working_signal(&lines) {
+                return false;
+            }
+            let bottom4 = bottom_non_empty_lines(&lines, 4);
+            contains_ascii_ci_bytes(bottom4, "ctrl+q")
+                || contains_ascii_ci_bytes(bottom4, "followup")
+                || contains_ascii_ci_bytes(bottom4, "tok/s")
         }
     }
 }
@@ -147,6 +207,17 @@ pub fn detect_active_bottom_error(app: AgentApp, screen: &str) -> bool {
             bottom4.lines().any(|line| {
                 contains_ascii_ci_bytes(line, "fatal error:")
                     || contains_ascii_ci_bytes(line, "authentication required")
+            })
+        }
+        AgentApp::OpenCode | AgentApp::PiAgent | AgentApp::Dsh => {
+            if has_generic_tui_working_signal(&lines) {
+                return false;
+            }
+            bottom4.lines().any(|line| {
+                contains_ascii_ci_bytes(line, "fatal error:")
+                    || contains_ascii_ci_bytes(line, "api error:")
+                    || contains_ascii_ci_bytes(line, "provider error:")
+                    || contains_ascii_ci_bytes(line, "authentication failed")
             })
         }
     }
@@ -258,6 +329,51 @@ pub fn screen_shows_live_agent_ui(app: AgentApp, screen: &str) -> bool {
                     && contains_ascii_ci_bytes(bottom8, "tab complete"))
                 || contains_ascii_ci_bytes(bottom8, "esc to cancel")
                 || contains_ascii_ci_bytes(bottom8, "shift+tab")
+                || contains_ascii_ci_bytes(bottom8, "type your message")
+                || contains_ascii_ci_bytes(bottom8, "/ for commands")
+                || has_prompt_box_near_bottom(&lines)
+        }
+        AgentApp::OpenCode => {
+            if let Some(ref res) = screen_only
+                && res.matched_rule.is_some()
+            {
+                return true;
+            }
+            contains_ascii_ci_bytes(bottom8, "ask anything")
+                || contains_ascii_ci_bytes(bottom8, "ctrl+p")
+                || contains_ascii_ci_bytes(bottom8, "tab agents")
+                || contains_ascii_ci_bytes(bottom8, "esc to interrupt")
+                || contains_ascii_ci_bytes(bottom8, "allow once")
+                || contains_ascii_ci_bytes(bottom8, "allow always")
+                || has_prompt_box_near_bottom(&lines)
+        }
+        AgentApp::PiAgent => {
+            if let Some(ref res) = screen_only
+                && res.matched_rule.is_some()
+            {
+                return true;
+            }
+            contains_ascii_ci_bytes(bottom8, "ctrl+l")
+                || contains_ascii_ci_bytes(bottom8, "ctrl+p")
+                || contains_ascii_ci_bytes(bottom8, "esc to abort")
+                || contains_ascii_ci_bytes(bottom8, "esc to cancel")
+                || contains_ascii_ci_bytes(bottom8, "working...")
+                || has_prompt_box_near_bottom(&lines)
+        }
+        AgentApp::Dsh => {
+            if let Some(ref res) = screen_only
+                && res.matched_rule.is_some()
+            {
+                return true;
+            }
+            contains_ascii_ci_bytes(bottom8, "ctrl+q")
+                || contains_ascii_ci_bytes(bottom8, "followup")
+                || contains_ascii_ci_bytes(bottom8, "tok/s")
+                || contains_ascii_ci_bytes(bottom8, "ttft")
+                || contains_ascii_ci_bytes(bottom8, "ctrl+c to cancel")
+                || contains_ascii_ci_bytes(bottom8, "esc to cancel")
+                || norm_screen.contains('🐋')
+                || has_prompt_box_near_bottom(&lines)
         }
     }
 }

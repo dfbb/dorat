@@ -463,7 +463,7 @@ pub fn resolve_windows_default_shell() -> String {
 /// exist on disk. macOS ships Apple Bash 3.2, where `history -a` is a silent
 /// no-op when `$HISTFILE` was missing or empty at startup, so Bash < 4 falls
 /// back to `history -w` against the tab's isolated `HISTFILE`.
-pub const BASH_HISTORY_FLUSH_CMD: &str = r#"if [ -n "${HISTFILE:-}" ] && [ -d "${HISTFILE%/*}" ]; then if [ "${BASH_VERSINFO[0]:-4}" -ge 4 ]; then history -a; else history -w; fi; fi"#;
+pub const BASH_HISTORY_FLUSH_CMD: &str = r#"__dorat_ec=$?; if [ -n "${HISTFILE:-}" ] && [ -d "${HISTFILE%/*}" ]; then if [ "${BASH_VERSINFO[0]:-4}" -ge 4 ]; then history -a; else history -w; fi; fi; if [ "${__dorat_osc133_init:-0}" = "1" ]; then printf '\033]133;D;%s\007' "$__dorat_ec"; fi; __dorat_osc133_init=1; printf '\033]133;A\007'; if [ "${BASH_VERSINFO[0]:-0}" -ge 5 ] || { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -ge 4 ]; }; then case "${PS0:-}" in *"]133;C"*) ;; *) PS0="${PS0:-}"'\[\033]133;C\007\]' ;; esac; fi"#;
 
 /// Appends the Bash history flush hook to `PROMPT_COMMAND` while preserving any
 /// existing commands and avoiding duplicate `history -a` entries.
@@ -687,6 +687,7 @@ pub fn build_powershell_init_script(
                [Console]::Write(('{0}]7;{1}{2}' -f [char]27, $__dorat_uri, [char]7)) \
              } \
            }; \
+           [Console]::Write(('{0}]133;A{1}' -f [char]27, [char]7)); \
            $__dorat_out \
          }",
     );
@@ -872,6 +873,25 @@ if [[ -o login && -n "${DORAT_ZDOTDIR:-}" ]]; then
   ZDOTDIR="$DORAT_ZDOTDIR"
 else
   unset DORAT_ZDOTDIR DORAT_ORIG_ZDOTDIR DORAT_HAD_ZDOTDIR
+fi
+__dorat_osc133_cmd_running=0
+__dorat_osc133_precmd() {
+  local __dorat_ec=$?
+  if [[ "$__dorat_osc133_cmd_running" == "1" ]]; then
+    printf '\e]133;D;%s\a' "$__dorat_ec"
+    __dorat_osc133_cmd_running=0
+  fi
+  printf '\e]133;A\a'
+}
+__dorat_osc133_preexec() {
+  __dorat_osc133_cmd_running=1
+  printf '\e]133;C\a'
+}
+if [[ -z "${precmd_functions[(r)__dorat_osc133_precmd]:-}" ]]; then
+  precmd_functions+=(__dorat_osc133_precmd)
+fi
+if [[ -z "${preexec_functions[(r)__dorat_osc133_preexec]:-}" ]]; then
+  preexec_functions+=(__dorat_osc133_preexec)
 fi
 "#;
 

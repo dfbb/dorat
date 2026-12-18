@@ -45,6 +45,54 @@ pub enum TabAgentStatus {
     Error,
 }
 
+/// Shell prompt / command execution state tracked from OSC 133 (`FTCS` / Semantic Prompt).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellState {
+    #[default]
+    Unknown,
+    Prompt,
+    Running,
+}
+
+/// Per-pane runtime status combining OSC 133 shell state, foreground process info,
+/// 1-second output rate, high-output flag, and last command exit code.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaneRuntimeStatus {
+    pub shell_state: ShellState,
+    pub foreground_process: Option<String>,
+    pub foreground_pgid: Option<u32>,
+    pub output_bytes_per_sec: u64,
+    pub high_output: bool,
+    pub last_exit_code: Option<i32>,
+}
+
+/// Effective tab status icon after applying priority (`Agent > HighOutput > ShellRunning > ShellPrompt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TabStatusIcon {
+    Agent(TabAgentStatus),
+    HighOutput,
+    ShellRunning,
+    ShellPrompt,
+}
+
+impl TabStatusIcon {
+    /// Resolves the highest-priority tab status icon for `agent_status` + `runtime_status`.
+    pub fn resolve(agent_status: TabAgentStatus, runtime: &PaneRuntimeStatus) -> Option<Self> {
+        if agent_status != TabAgentStatus::None {
+            return Some(Self::Agent(agent_status));
+        }
+        if runtime.high_output {
+            return Some(Self::HighOutput);
+        }
+        match runtime.shell_state {
+            ShellState::Running => Some(Self::ShellRunning),
+            ShellState::Prompt | ShellState::Unknown => Some(Self::ShellPrompt),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabMeta {
     pub id: TabId,
@@ -58,6 +106,8 @@ pub struct TabMeta {
     pub attention: bool,
     #[serde(default)]
     pub agent_status: TabAgentStatus,
+    #[serde(default)]
+    pub runtime_status: PaneRuntimeStatus,
     #[serde(default = "default_tab_cols")]
     pub cols: u16,
     #[serde(default = "default_tab_rows")]
@@ -692,6 +742,7 @@ impl WorkspaceStore {
             exit_state: TabExitState::Running,
             attention: false,
             agent_status: TabAgentStatus::None,
+            runtime_status: PaneRuntimeStatus::default(),
             cols: MIN_COLS,
             rows: MIN_ROWS,
         };
@@ -820,6 +871,7 @@ impl WorkspaceStore {
             exit_state: TabExitState::Running,
             attention: false,
             agent_status: TabAgentStatus::None,
+            runtime_status: PaneRuntimeStatus::default(),
             cols: MIN_COLS,
             rows: MIN_ROWS,
         };
@@ -987,6 +1039,26 @@ impl WorkspaceStore {
             return Ok(false);
         }
         tab.agent_status = status;
+        Ok(true)
+    }
+
+    /// Updates a tab's transient [`TabAgentStatus`] and [`PaneRuntimeStatus`].
+    /// Returns `Ok(true)` iff either field changed.
+    pub fn set_tab_status(
+        &mut self,
+        tab_id: &str,
+        agent_status: TabAgentStatus,
+        runtime_status: PaneRuntimeStatus,
+    ) -> Result<bool, StoreError> {
+        let tab = self
+            .tabs
+            .get_mut(tab_id)
+            .ok_or_else(|| StoreError::TabNotFound(tab_id.to_string()))?;
+        if tab.agent_status == agent_status && tab.runtime_status == runtime_status {
+            return Ok(false);
+        }
+        tab.agent_status = agent_status;
+        tab.runtime_status = runtime_status;
         Ok(true)
     }
 
@@ -1210,6 +1282,7 @@ impl WorkspaceStore {
                     exit_state: TabExitState::Running,
                     attention: false,
                     agent_status: TabAgentStatus::None,
+                    runtime_status: PaneRuntimeStatus::default(),
                     cols,
                     rows,
                 };

@@ -19,6 +19,7 @@ fn fg_proc(name: &str, script_hint: Option<&str>, is_shell: bool) -> ForegroundP
         name: name.to_string(),
         script_hint: script_hint.map(str::to_string),
         is_shell,
+        pgid: None,
     }
 }
 
@@ -62,7 +63,14 @@ fn with_ctx<R>(
 
 #[test]
 fn test_all_three_bundled_manifests_compile_with_regex_lite() {
-    for app in [AgentApp::Codex, AgentApp::ClaudeCode, AgentApp::Antigravity] {
+    for app in [
+        AgentApp::Codex,
+        AgentApp::ClaudeCode,
+        AgentApp::Antigravity,
+        AgentApp::OpenCode,
+        AgentApp::PiAgent,
+        AgentApp::Dsh,
+    ] {
         let manifest = bundled_manifest(app)
             .unwrap_or_else(|e| panic!("bundled manifest for {app:?} failed to compile: {e}"));
         assert!(
@@ -1382,4 +1390,303 @@ fn test_local_subshell_agent_exit_from_idle_stops_bubbling() {
         assert_eq!(tracker.detected_agent(), None);
         assert_eq!(tracker.timer_hint(ctx.now), TrackerTimerHint::None);
     });
+}
+
+#[test]
+fn test_pane_runtime_osc133_state_machine_and_split_reads() {
+    use dorat_core::workspace::ShellState;
+    use dorat_vt::{Terminal, TerminalConfig, TerminalEvent};
+
+    let t0 = Instant::now();
+    let mut tracker = TabAgentStatusTracker::new();
+    let rt0 = tracker.runtime_status(t0);
+    assert_eq!(rt0.shell_state, ShellState::Unknown);
+    assert_eq!(rt0.last_exit_code, None);
+
+    // Feed OSC 133 A, B, C, D split across multiple PTY reads into dorat_vt::Terminal.
+    let collected = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let collected_cb = collected.clone();
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 80,
+            rows: 24,
+            enable_write_pty: true,
+            ..TerminalConfig::default()
+        },
+        Some(Box::new(move |ev| {
+            if let TerminalEvent::SemanticPrompt(sem) = ev {
+                collected_cb.lock().unwrap().push(sem);
+            }
+        })),
+    )
+    .expect("create terminal");
+
+    let chunks: &[&[u8]] = &[
+        b"\x1b]133;",
+        b"A\x07$ ",
+        b"\x1b]133;B\x07",
+        b"ls -la\r\n",
+        b"\x1b]133;",
+        b"C\x07",
+        b"file1\r\n",
+        b"\x1b]133;D;",
+        b"42\x07",
+    ];
+
+    let mut seen_states = Vec::new();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let now = t0 + Duration::from_millis((idx as u64 + 1) * 20);
+        term.vt_write(chunk);
+        let events: Vec<_> = collected.lock().unwrap().drain(..).collect();
+        with_ctx(now, true, Some(fg_proc("", None, true)), "", |ctx| {
+            for sem in events {
+                tracker.on_semantic_prompt(sem, ctx);
+                let rt = tracker.runtime_status(now);
+                seen_states.push((rt.shell_state, rt.last_exit_code));
+            }
+        });
+    }
+
+    assert_eq!(
+        seen_states,
+        vec![
+            (ShellState::Prompt, None),
+            (ShellState::Prompt, None),
+            (ShellState::Running, None),
+            (ShellState::Unknown, Some(42)),
+        ]
+    );
+}
+
+#[test]
+fn test_pane_runtime_output_rate_high_output_and_foreground_auxiliary() {
+    use dorat_core::config::DEFAULT_HIGH_OUTPUT_THRESHOLD_BYTES_PER_SEC;
+    use dorat_core::workspace::ShellState;
+
+    let t0 = Instant::now();
+    let mut tracker = TabAgentStatusTracker::new();
+    assert_eq!(
+        tracker.runtime().high_output_threshold(),
+        DEFAULT_HIGH_OUTPUT_THRESHOLD_BYTES_PER_SEC
+    );
+
+    // 1. Enter shell prompt (OSC 133 A) and set foreground process (auxiliary).
+    let mut fg_with_pgid = fg_proc("cargo", None, false);
+    fg_with_pgid.pgid = Some(43210);
+    with_ctx(t0, true, Some(fg_with_pgid.clone()), "", |ctx| {
+        tracker.on_semantic_prompt(sem_prompt(SemanticPromptKind::PromptStart, None), ctx);
+        // 30 KB/s < 50 KB/s default threshold -> high_output = false
+        tracker.note_pty_output_bytes(30 * 1024, ctx);
+    });
+    let rt1 = tracker.runtime_status(t0);
+    assert_eq!(rt1.shell_state, ShellState::Prompt);
+    assert_eq!(rt1.foreground_process.as_deref(), Some("cargo"));
+    assert_eq!(rt1.foreground_pgid, Some(43210));
+    assert_eq!(rt1.output_bytes_per_sec, 30 * 1024);
+    assert!(!rt1.high_output);
+    assert_eq!(
+        tracker.timer_hint(t0),
+        TrackerTimerHint::After(Duration::from_millis(250))
+    );
+
+    // 2. Another 25 KB within 1s pushes total to 55 KB/s >= 50 KB/s -> high_output = true,
+    //    coexisting independently with shell_state = Prompt.
+    let t1 = t0 + Duration::from_millis(200);
+    with_ctx(t1, true, Some(fg_with_pgid), "", |ctx| {
+        tracker.note_pty_output_bytes(25 * 1024, ctx);
+    });
+    let rt2 = tracker.runtime_status(t1);
+    assert_eq!(rt2.shell_state, ShellState::Prompt);
+    assert_eq!(rt2.output_bytes_per_sec, 55 * 1024);
+    assert!(rt2.high_output);
+
+    // 3. Configurable threshold: raising threshold to 64 KB/s clears high_output without losing bytes.
+    tracker.set_high_output_threshold(64 * 1024);
+    assert!(!tracker.runtime_status(t1).high_output);
+
+    // 4. After 1.05s from t1, all samples expire -> output_bytes_per_sec = 0, high_output = false.
+    let t2 = t1 + Duration::from_millis(1050);
+    let rt3 = tracker.runtime_status(t2);
+    assert_eq!(rt3.output_bytes_per_sec, 0);
+    assert!(!rt3.high_output);
+}
+
+#[test]
+fn runtime_tracker_treats_lima_and_ssh_entry_as_prompt_unless_remote_osc133_runs() {
+    use dorat_core::workspace::ShellState;
+    let mut tracker = TabAgentStatusTracker::new();
+    let t0 = Instant::now();
+
+    // Local shell starts `limactl shell`: local preexec emits OSC 133;C -> Running.
+    with_ctx(t0, true, Some(fg_proc("", None, true)), "", |ctx| {
+        tracker.on_semantic_prompt(sem_prompt(SemanticPromptKind::PromptStart, None), ctx);
+        tracker.on_semantic_prompt(sem_prompt(SemanticPromptKind::OutputStart, None), ctx);
+    });
+    assert_eq!(tracker.runtime_status(t0).shell_state, ShellState::Running);
+
+    // Foreground process transitions to `limactl` -> enters remote shell prompt (green).
+    let mut lima_fg = fg_proc("limactl", None, false);
+    lima_fg.pgid = Some(9001);
+    let t1 = t0 + Duration::from_secs(1);
+    with_ctx(t1, true, Some(lima_fg.clone()), "", |ctx| {
+        tracker.note_pty_output_bytes(128, ctx);
+    });
+    assert_eq!(tracker.runtime_status(t1).shell_state, ShellState::Prompt);
+
+    // If the remote shell itself emits OSC 133;C, subsequent polls for the same `limactl` pgid
+    // must preserve `Running` (yellow) rather than resetting back to `Prompt`.
+    let t2 = t1 + Duration::from_secs(1);
+    with_ctx(t2, true, Some(lima_fg.clone()), "", |ctx| {
+        tracker.on_semantic_prompt(sem_prompt(SemanticPromptKind::OutputStart, None), ctx);
+        tracker.note_pty_output_bytes(64, ctx);
+    });
+    assert_eq!(tracker.runtime_status(t2).shell_state, ShellState::Running);
+
+    // Returning to local shell and then entering `ssh` also transitions Running -> Prompt.
+    let t3 = t2 + Duration::from_secs(1);
+    with_ctx(t3, true, Some(fg_proc("", None, true)), "", |ctx| {
+        tracker.on_semantic_prompt(sem_prompt(SemanticPromptKind::PromptStart, None), ctx);
+        tracker.on_semantic_prompt(sem_prompt(SemanticPromptKind::OutputStart, None), ctx);
+    });
+    assert_eq!(tracker.runtime_status(t3).shell_state, ShellState::Running);
+
+    let mut ssh_fg = fg_proc("ssh", None, false);
+    ssh_fg.pgid = Some(9002);
+    let t4 = t3 + Duration::from_secs(1);
+    with_ctx(t4, true, Some(ssh_fg), "", |ctx| {
+        tracker.note_pty_output_bytes(128, ctx);
+    });
+    assert_eq!(tracker.runtime_status(t4).shell_state, ShellState::Prompt);
+}
+
+#[test]
+fn agy_idle_in_lima_shell_keeps_idle_status_with_prompt_box_or_statusline() {
+    let mut tracker = TabAgentStatusTracker::new();
+    let t0 = Instant::now();
+    let lima_fg = Some(fg_proc("limactl", None, false));
+    let agy_idle_screen = "\
+────────────────────────────────────────
+> Type your message or @path/to/file
+────────────────────────────────────────
+  5h 12%  7d 34%  gemini-3.5-pro
+";
+
+    with_ctx(t0, true, lima_fg.clone(), agy_idle_screen, |ctx| {
+        tracker.on_program_status(
+            ProgramStatusReport {
+                app: "agy".to_string(),
+                ..osc_report("", ProgramStatusState::Idle)
+            },
+            ctx,
+        );
+    });
+    assert_eq!(tracker.status(), TabAgentStatus::Idle);
+
+    for step in 1..=5 {
+        let tn = t0 + Duration::from_secs(step);
+        with_ctx(tn, true, lima_fg.clone(), agy_idle_screen, |ctx| {
+            tracker.on_timer_tick(ctx);
+        });
+        assert_eq!(
+            tracker.status(),
+            TabAgentStatus::Idle,
+            "agy Idle must not be released to None/green monitor at tick {step}"
+        );
+    }
+}
+
+#[test]
+fn opencode_piagent_and_dsh_detection_and_lima_idle_liveness() {
+    assert_eq!(AgentApp::from_process_name("opencode"), Some(AgentApp::OpenCode));
+    assert_eq!(AgentApp::from_process_name("pi"), Some(AgentApp::PiAgent));
+    assert_eq!(
+        AgentApp::from_process_name("pi-coding-agent"),
+        Some(AgentApp::PiAgent)
+    );
+    assert_eq!(AgentApp::from_process_name("dsh-tui"), Some(AgentApp::Dsh));
+
+    let t0 = Instant::now();
+
+    // 1. OpenCode: working spinner -> idle "Ask anything" / "ctrl+p" in ssh/lima.
+    let mut oc = TabAgentStatusTracker::new();
+    let ssh_fg = Some(fg_proc("ssh", None, false));
+    with_ctx(
+        t0,
+        true,
+        Some(fg_proc("opencode", None, false)),
+        "⠋ Thinking...\nesc to interrupt",
+        |ctx| {
+            assert_eq!(oc.note_pty_output(ctx), TabAgentStatus::Working);
+        },
+    );
+    let oc_idle_screen = "┃ Ask anything...\n  ctrl+p commands  tab agents";
+    let t1 = t0 + Duration::from_secs(1);
+    with_ctx(t1, false, ssh_fg.clone(), oc_idle_screen, |ctx| {
+        oc.note_pty_output(ctx);
+    });
+    with_ctx(
+        t1 + Duration::from_millis(500),
+        false,
+        ssh_fg.clone(),
+        oc_idle_screen,
+        |ctx| {
+            assert_eq!(oc.on_timer_tick(ctx), TabAgentStatus::Done);
+        },
+    );
+    with_ctx(t1 + Duration::from_secs(1), true, ssh_fg.clone(), oc_idle_screen, |ctx| {
+        assert_eq!(oc.on_focus_changed(true, ctx), TabAgentStatus::Idle);
+    });
+    for tick in 1..=4 {
+        with_ctx(
+            t1 + Duration::from_secs(1 + tick),
+            true,
+            ssh_fg.clone(),
+            oc_idle_screen,
+            |ctx| {
+                assert_eq!(oc.on_timer_tick(ctx), TabAgentStatus::Idle);
+            },
+        );
+    }
+
+    // 2. PiAgent: blocked confirm prompt & idle footer in lima shell.
+    let mut pi = TabAgentStatusTracker::new();
+    with_ctx(
+        t0,
+        true,
+        Some(fg_proc("pi", None, false)),
+        "Confirm tool execution?\nenter confirm  esc cancel",
+        |ctx| {
+            assert_eq!(pi.note_pty_output(ctx), TabAgentStatus::Blocked);
+        },
+    );
+    let pi_idle_screen = "────────────────────────────────────────\n> \n────────────────────────────────────────\nclaude-sonnet  $0.12  ctrl+l model";
+    with_ctx(t1, true, ssh_fg.clone(), pi_idle_screen, |ctx| {
+        pi.note_pty_output(ctx);
+        assert_eq!(pi.status(), TabAgentStatus::Idle);
+    });
+
+    // 3. DSH (dsh-tui): OSC 7501 + whale/ctrl+q idle liveness in lima shell.
+    let mut dsh = TabAgentStatusTracker::new();
+    let dsh_idle_screen = "🐋 CodeWhale\n────────────────────────────────────────\n> \n────────────────────────────────────────\nctrl+q fold  tok/s 42.1  followup";
+    with_ctx(t0, true, ssh_fg.clone(), dsh_idle_screen, |ctx| {
+        dsh.on_program_status(
+            ProgramStatusReport {
+                app: "dsh-tui".to_string(),
+                ..osc_report("", ProgramStatusState::Idle)
+            },
+            ctx,
+        );
+        assert_eq!(dsh.status(), TabAgentStatus::Idle);
+    });
+    for tick in 1..=4 {
+        with_ctx(
+            t0 + Duration::from_secs(tick),
+            true,
+            ssh_fg.clone(),
+            dsh_idle_screen,
+            |ctx| {
+                assert_eq!(dsh.on_timer_tick(ctx), TabAgentStatus::Idle);
+            },
+        );
+    }
 }

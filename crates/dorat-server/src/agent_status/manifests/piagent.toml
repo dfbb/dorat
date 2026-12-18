@@ -1,0 +1,60 @@
+id = "piagent"
+version = "2026.12.18.1"
+min_engine_version = 1
+updated_at = "2026-12-18T00:00:00Z"
+aliases = ["pi", "pi-agent", "pi-coding-agent"]
+
+[[rules]]
+id = "confirm_prompt"
+state = "blocked"
+priority = 300
+region = "bottom_non_empty_lines(6)"
+visible_blocker = true
+any = [
+  { contains = ["confirm", "enter"] },
+  { contains = ["permission", "allow"] },
+  { contains = ["select", "esc"] },
+  { contains = ["y/n"] },
+]
+
+[[rules]]
+id = "osc_progress_working"
+state = "working"
+priority = 120
+region = "osc_progress"
+regex = ['^4;[13]']
+
+[[rules]]
+id = "working_footer"
+state = "working"
+priority = 110
+region = "bottom_non_empty_lines(4)"
+visible_working = true
+any = [
+  { contains = ["esc to abort"] },
+  { contains = ["esc to cancel"] },
+  { contains = ["working..."] },
+]
+
+[[rules]]
+id = "spinner_working"
+state = "working"
+priority = 100
+region = "bottom_non_empty_lines(12)"
+visible_working = true
+line_regex = ['^\s*[\u2801-\u28FF]+\s+\S']
+
+[[rules]]
+id = "osc_progress_idle"
+state = "idle"
+priority = 90
+region = "osc_progress"
+regex = ['^4;0(?:$|;)']
+
+[[rules]]
+id = "footer_idle"
+state = "idle"
+priority = 80
+region = "bottom_non_empty_lines(4)"
+visible_idle = true
+regex = ['(?i)(?:ctrl\+[lp]|\$\d+\.\d+)']

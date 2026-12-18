@@ -24,6 +24,9 @@ pub const MAX_SCREEN_LINES: usize = 1024;
 pub const CODEX_MANIFEST_TOML: &str = include_str!("manifests/codex.toml");
 pub const CLAUDE_MANIFEST_TOML: &str = include_str!("manifests/claude.toml");
 pub const ANTIGRAVITY_MANIFEST_TOML: &str = include_str!("manifests/antigravity.toml");
+pub const OPENCODE_MANIFEST_TOML: &str = include_str!("manifests/opencode.toml");
+pub const PIAGENT_MANIFEST_TOML: &str = include_str!("manifests/piagent.toml");
+pub const DSH_MANIFEST_TOML: &str = include_str!("manifests/dsh.toml");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -971,6 +974,9 @@ pub fn region_of(input: ManifestInput<'_>, spec: &str) -> Option<String> {
 static CODEX_MANIFEST: OnceLock<Result<Manifest, ManifestError>> = OnceLock::new();
 static CLAUDE_MANIFEST: OnceLock<Result<Manifest, ManifestError>> = OnceLock::new();
 static ANTIGRAVITY_MANIFEST: OnceLock<Result<Manifest, ManifestError>> = OnceLock::new();
+static OPENCODE_MANIFEST: OnceLock<Result<Manifest, ManifestError>> = OnceLock::new();
+static PIAGENT_MANIFEST: OnceLock<Result<Manifest, ManifestError>> = OnceLock::new();
+static DSH_MANIFEST: OnceLock<Result<Manifest, ManifestError>> = OnceLock::new();
 
 /// Returns the cached compiled bundled manifest for `app`.
 pub fn bundled_manifest(app: AgentApp) -> Result<&'static Manifest, &'static ManifestError> {
@@ -980,6 +986,13 @@ pub fn bundled_manifest(app: AgentApp) -> Result<&'static Manifest, &'static Man
         AgentApp::Antigravity => {
             ANTIGRAVITY_MANIFEST.get_or_init(|| parse_manifest(ANTIGRAVITY_MANIFEST_TOML))
         }
+        AgentApp::OpenCode => {
+            OPENCODE_MANIFEST.get_or_init(|| parse_manifest(OPENCODE_MANIFEST_TOML))
+        }
+        AgentApp::PiAgent => {
+            PIAGENT_MANIFEST.get_or_init(|| parse_manifest(PIAGENT_MANIFEST_TOML))
+        }
+        AgentApp::Dsh => DSH_MANIFEST.get_or_init(|| parse_manifest(DSH_MANIFEST_TOML)),
     };
     cell.as_ref()
 }

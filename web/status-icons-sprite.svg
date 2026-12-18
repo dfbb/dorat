@@ -528,6 +528,126 @@
       <stop offset="100%" stop-color="#94A3D8" />
     </linearGradient>
   
+    <linearGradient id="s40_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399" />
+      <stop offset="100%" stop-color="#059669" />
+    </linearGradient>
+  
+    <linearGradient id="s41_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399" />
+      <stop offset="100%" stop-color="#059669" />
+    </linearGradient>
+  
+    <linearGradient id="s42_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399" />
+      <stop offset="100%" stop-color="#059669" />
+    </linearGradient>
+  
+    <linearGradient id="s43_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399" />
+      <stop offset="100%" stop-color="#059669" />
+    </linearGradient>
+  
+    <linearGradient id="s44_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399" />
+      <stop offset="100%" stop-color="#059669" />
+    </linearGradient>
+  
+    <linearGradient id="s45_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399" />
+      <stop offset="100%" stop-color="#059669" />
+    </linearGradient>
+  
+    <linearGradient id="s46_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399" />
+      <stop offset="100%" stop-color="#059669" />
+    </linearGradient>
+  
+    <linearGradient id="s47_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399" />
+      <stop offset="100%" stop-color="#059669" />
+    </linearGradient>
+  
+    <linearGradient id="s48_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FEF08A" />
+      <stop offset="100%" stop-color="#FACC15" />
+    </linearGradient>
+  
+    <linearGradient id="s49_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="100%" stop-color="#EAB308" />
+    </linearGradient>
+  
+    <linearGradient id="s50_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FACC15" />
+      <stop offset="100%" stop-color="#CA8A04" />
+    </linearGradient>
+  
+    <linearGradient id="s51_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#CA8A04" />
+      <stop offset="100%" stop-color="#A16207" />
+    </linearGradient>
+  
+    <linearGradient id="s52_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#A16207" />
+      <stop offset="100%" stop-color="#854D0E" />
+    </linearGradient>
+  
+    <linearGradient id="s53_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#CA8A04" />
+      <stop offset="100%" stop-color="#A16207" />
+    </linearGradient>
+  
+    <linearGradient id="s54_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FACC15" />
+      <stop offset="100%" stop-color="#CA8A04" />
+    </linearGradient>
+  
+    <linearGradient id="s55_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="100%" stop-color="#EAB308" />
+    </linearGradient>
+  
+    <linearGradient id="s56_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F87171" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+  
+    <linearGradient id="s57_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F87171" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+  
+    <linearGradient id="s58_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#C084FC" />
+      <stop offset="100%" stop-color="#9333EA" />
+    </linearGradient>
+  
+    <linearGradient id="s59_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#C084FC" />
+      <stop offset="100%" stop-color="#9333EA" />
+    </linearGradient>
+  
+    <linearGradient id="s60_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F87171" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+  
+    <linearGradient id="s61_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F87171" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+  
+    <linearGradient id="s62_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#C084FC" />
+      <stop offset="100%" stop-color="#9333EA" />
+    </linearGradient>
+  
+    <linearGradient id="s63_scr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#C084FC" />
+      <stop offset="100%" stop-color="#9333EA" />
+    </linearGradient>
+  
   </defs>
   <symbol id="status-icon-working-0" viewBox="0 0 32 32">
     <circle cx="16" cy="16" r="11.4" fill="none" stroke="#FFFFFF" stroke-width="2.8" />
@@ -1380,6 +1500,342 @@
     <circle cx="7.1" cy="25.3" r="2.55" fill="url(#s39_cloud)" stroke="#1E2430" stroke-width="1.3" />
     <circle cx="6.33" cy="24.54" r="0.76" fill="#FFFFFF" opacity="0.90" />
   </g>
+
+  </symbol>
+  <symbol id="status-icon-term_prompt-0" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s40_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#ECFDF5" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#ECFDF5" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_prompt-1" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s41_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#ECFDF5" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#ECFDF5" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_prompt-2" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s42_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#ECFDF5" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#ECFDF5" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_prompt-3" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s43_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#ECFDF5" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#ECFDF5" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_prompt-4" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s44_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#ECFDF5" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#ECFDF5" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_prompt-5" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s45_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#ECFDF5" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#ECFDF5" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_prompt-6" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s46_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#ECFDF5" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#ECFDF5" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_prompt-7" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s47_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#ECFDF5" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#ECFDF5" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_running-0" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s48_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#713F12" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#713F12" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_running-1" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s49_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#713F12" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#713F12" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_running-2" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s50_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#422006" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#422006" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_running-3" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s51_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#FEF9C3" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#FEF9C3" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_running-4" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s52_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#FEF08A" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#FEF08A" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_running-5" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s53_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#FEF9C3" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#FEF9C3" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_running-6" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s54_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#422006" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#422006" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_running-7" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s55_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#713F12" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#713F12" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_high-0" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s56_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#FEF2F2" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#FEF2F2" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_high-1" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s57_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#FEF2F2" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#FEF2F2" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_high-2" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s58_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#FAF5FF" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#FAF5FF" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_high-3" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s59_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#FAF5FF" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#FAF5FF" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_high-4" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s60_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#FEF2F2" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#FEF2F2" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_high-5" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s61_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#FEF2F2" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#FEF2F2" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_high-6" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s62_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#FAF5FF" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#FAF5FF" stroke-width="2.1" stroke-linecap="round" />
+
+  </symbol>
+  <symbol id="status-icon-term_high-7" viewBox="0 0 32 32">
+    <rect x="12.5" y="22.5" width="7" height="3.2" fill="#9E988E" stroke="#1E2430" stroke-width="1.6" stroke-linejoin="round" />
+  
+    <rect x="8.0" y="25.2" width="16" height="3.3" rx="1.4" fill="#D6D0C4" stroke="#1E2430" stroke-width="1.7" stroke-linejoin="round" />
+  
+    <rect x="3.2" y="3.5" width="25.6" height="19.5" rx="3.0" fill="#E4DFD3" stroke="#1E2430" stroke-width="1.8" stroke-linejoin="round" />
+  
+    <rect x="6.2" y="6.2" width="19.6" height="13.8" rx="2.0" fill="url(#s63_scr)" stroke="#1E2430" stroke-width="1.7" />
+  
+    <path d="M 9.2 10.4 L 12.6 13.0 L 9.2 15.6" fill="none" stroke="#FAF5FF" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  
+    <line x1="14.2" y1="15.8" x2="19.8" y2="15.8" stroke="#FAF5FF" stroke-width="2.1" stroke-linecap="round" />
 
   </symbol>
 </svg>

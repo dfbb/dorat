@@ -401,11 +401,13 @@ impl PosixPty {
             pgid
         };
 
+        let pgid_u32 = u32::try_from(pgid).ok();
         if pgid == self.child_pid {
             return Some(ForegroundProcessInfo {
                 name: String::new(),
                 script_hint: None,
                 is_shell: true,
+                pgid: pgid_u32,
             });
         }
 
@@ -420,6 +422,7 @@ impl PosixPty {
             name,
             script_hint,
             is_shell: false,
+            pgid: pgid_u32,
         })
     }
 }

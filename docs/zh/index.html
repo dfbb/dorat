@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Dorat — 专为 Coding Agent 打造的极速 Rust GPU 终端</title>
+  <meta name="description" content="单文件约 10 MB 的极速原生 Rust GPU 终端，内嵌 JetBrains Mono 与 Powerline 矢量绘制，原生支持 6 大 Coding Agent 状态检测与一键远程访问。" />
+  <link rel="stylesheet" href="../styles.css" />
+</head>
+<body>
+  <div class="wrap">
+    <nav>
+      <a class="brand" href="./">Dorat</a>
+      <div class="nav-links">
+        <a href="#features">核心特性</a>
+        <a href="#download">下载</a>
+        <a href="https://github.com/dfbb/dorat">GitHub</a>
+        <a href="../">English</a>
+      </div>
+    </nav>
+
+    <header class="hero">
+      <div class="pill">单文件约 10 MB · Metal &amp; DirectX 11 · 零 Electron</div>
+      <h1>专为 Coding Agent 打造的极速原生 GPU 终端</h1>
+      <p class="subtitle">
+        基于 <code>libghostty-vt</code> 用 Rust 从零打造，内嵌 <strong>JetBrains Mono</strong>
+        与程序化 <strong>Powerline</strong> 矢量字形，支持实时 Tab 状态动画与一键 Cloudflare Quick Tunnel 远程接入。
+      </p>
+      <div class="cta-row">
+        <a class="btn primary" href="https://github.com/dfbb/dorat/releases/latest/download/dorat-macos-aarch64.zip">
+          下载 macOS 版 (Apple Silicon)
+        </a>
+        <a class="btn" href="https://github.com/dfbb/dorat/releases/latest/download/dorat-windows-x64.zip">
+          下载 Windows 版 (x64)
+        </a>
+      </div>
+      <div class="release-meta">
+        <span id="release-version">最新 Release</span> ·
+        <a href="https://github.com/dfbb/dorat/releases/latest">更新说明</a> ·
+        <a href="https://github.com/dfbb/dorat/releases/latest/download/SHA256SUMS.txt">SHA256 校验</a>
+      </div>
+    </header>
+
+    <section class="highlights">
+      <div class="card">
+        <h3>约 10 MB 单可执行文件</h3>
+        <p>无 Electron、无 Chromium、无内置 WebView，秒开启动与极低内存占用。</p>
+      </div>
+      <div class="card">
+        <h3>内嵌编程字体与 Powerline</h3>
+        <p>内置 JetBrains Mono 与程序化光栅化的 Powerline、制表符、块元素与 Braille 符号。</p>
+      </div>
+      <div class="card">
+        <h3>支持 6 大 Coding Agent</h3>
+        <p>开箱识别 Codex、Claude Code、Antigravity (agy)、OpenCode、PiAgent 与 DSH。</p>
+      </div>
+      <div class="card">
+        <h3>原生 GPU 硬件加速</h3>
+        <p>macOS Metal 与 Windows DirectX 11 渲染管线，像素对齐网格与光标拆分连字。</p>
+      </div>
+    </section>
+
+    <main id="features">
+      <section class="feature">
+        <h2>1. Tab 图标动画与 Coding Agent 状态适配</h2>
+        <p>
+          结合 OSC 7501、OSC 9;4、OSC 133、tcgetpgrp 与屏幕规则，实时以动画图标展示 Working、Blocked、
+          Done、Error、Idle 与终端执行态，在本地与 ssh / limactl 中同样准确。
+        </p>
+        <img class="demo-img" src="../assets/tab-agent-status.webp" alt="Tab 图标动画与 Coding Agent 状态识别" />
+      </section>
+
+      <section class="feature">
+        <h2>2. 一键远程访问与自动重连</h2>
+        <p>
+          单个开关同时启动 127.0.0.1 本地监听与 Cloudflare Quick Tunnel，实时展示连接进度、访问密码与
+          Web / Dorat 客户端自动重连状态。
+        </p>
+        <img class="demo-img" src="../assets/remote-auto-connect.webp" alt="一键开启 Remote Access 与 Cloudflare Quick Tunnel" />
+      </section>
+
+      <section class="feature">
+        <h2>3. 多 Workspace 工作区与 64 个内置图标</h2>
+        <p>
+          通过 64 图标选择器创建与切换工作区，每个工作区保持独立的 tab 组、目录继承与历史记录。
+        </p>
+        <img class="demo-img" src="../assets/workspaces.webp" alt="Workspace 多工作区管理" />
+      </section>
+
+      <section class="feature">
+        <h2>4. 兼容 Ghostty 主题生态</h2>
+        <p>
+          内置 Ghostty 暗色与亮色主题库，一键切换即可让终端画布与原生窗口栏同步换肤。
+        </p>
+        <img class="demo-img" src="../assets/themes.webp" alt="兼容 Ghostty 的主题浏览器" />
+      </section>
+
+      <section id="download" class="download-box">
+        <h2>下载最新版本</h2>
+        <p style="color: var(--muted);">
+          来自 <a href="https://github.com/dfbb/dorat/releases/latest">github.com/dfbb/dorat/releases/latest</a> 的预编译包。
+        </p>
+        <div class="download-grid">
+          <a class="dl-card" href="https://github.com/dfbb/dorat/releases/latest/download/dorat-macos-aarch64.zip">
+            <strong>macOS (Apple Silicon)</strong>
+            <span>dorat-macos-aarch64.zip · macOS 15+</span>
+          </a>
+          <a class="dl-card" href="https://github.com/dfbb/dorat/releases/latest/download/dorat-windows-x64.zip">
+            <strong>Windows (x64)</strong>
+            <span>dorat-windows-x64.zip · Windows 10+</span>
+          </a>
+          <a class="dl-card" href="https://github.com/dfbb/dorat/releases/latest/download/SHA256SUMS.txt">
+            <strong>校验文件</strong>
+            <span>SHA256SUMS.txt</span>
+          </a>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <span>Dorat · Built in Rust</span>
+      <span><a href="https://github.com/dfbb/dorat">GitHub</a> · <a href="../">English</a></span>
+    </footer>
+  </div>
+
+  <script>
+    fetch('https://api.github.com/repos/dfbb/dorat/releases/latest')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((rel) => {
+        if (!rel || !rel.tag_name) return;
+        const verEl = document.getElementById('release-version');
+        if (verEl) verEl.textContent = '最新版本：' + rel.tag_name;
+      })
+      .catch(() => {});
+  </script>
+</body>
+</html>

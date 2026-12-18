@@ -1,0 +1,70 @@
+id = "opencode"
+version = "2026.12.18.1"
+min_engine_version = 1
+updated_at = "2026-12-18T00:00:00Z"
+aliases = ["opencode-cli"]
+
+[[rules]]
+id = "permission_prompt"
+state = "blocked"
+priority = 300
+region = "bottom_non_empty_lines(8)"
+visible_blocker = true
+contains = ["permission"]
+any = [
+  { contains = ["allow once"] },
+  { contains = ["allow always"] },
+  { contains = ["deny"] },
+  { contains = ["reject"] },
+]
+
+[[rules]]
+id = "question_prompt"
+state = "blocked"
+priority = 290
+region = "bottom_non_empty_lines(6)"
+visible_blocker = true
+any = [
+  { contains = ["enter to select", "esc"] },
+  { contains = ["navigate", "esc to dismiss"] },
+]
+
+[[rules]]
+id = "osc_progress_working"
+state = "working"
+priority = 120
+region = "osc_progress"
+regex = ['^4;[13]']
+
+[[rules]]
+id = "esc_interrupt_working"
+state = "working"
+priority = 110
+region = "bottom_non_empty_lines(3)"
+visible_working = true
+any = [
+  { contains = ["esc to interrupt"] },
+  { contains = ["esc interrupt"] },
+  { contains = ["ctrl+c to cancel"] },
+  { contains = ["ctrl+c cancel"] },
+]
+
+[[rules]]
+id = "spinner_working"
+state = "working"
+priority = 100
+region = "bottom_non_empty_lines(12)"
+visible_working = true
+line_regex = ['^\s*[\u2801-\u28FF]+\s+\S']
+
+[[rules]]
+id = "prompt_idle"
+state = "idle"
+priority = 80
+region = "bottom_non_empty_lines(6)"
+visible_idle = true
+any = [
+  { contains = ["ask anything"] },
+  { contains = ["ctrl+p commands"] },
+  { contains = ["ctrl+p"] },
+]

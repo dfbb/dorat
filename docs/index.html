@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Dorat — Native Rust GPU Terminal for Coding Agents</title>
+  <meta name="description" content="A blazing-fast, single ~10 MB Rust GPU terminal built for coding agents and remote workflows, with embedded JetBrains Mono and Powerline glyphs." />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="wrap">
+    <nav>
+      <a class="brand" href="./">Dorat</a>
+      <div class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#download">Download</a>
+        <a href="https://github.com/dfbb/dorat">GitHub</a>
+        <a href="zh/">简体中文</a>
+      </div>
+    </nav>
+
+    <header class="hero">
+      <div class="pill">Single ~10 MB Rust Binary · Metal &amp; DirectX 11 · Zero Electron</div>
+      <h1>The Native GPU Terminal Built for Coding Agents</h1>
+      <p class="subtitle">
+        Engineered from scratch in Rust on top of <code>libghostty-vt</code>, with embedded
+        <strong>JetBrains Mono</strong>, procedural <strong>Powerline</strong> glyphs, live agent
+        tab animations, and one-click Cloudflare Quick Tunnel remote access.
+      </p>
+      <div class="cta-row">
+        <a class="btn primary" href="https://github.com/dfbb/dorat/releases/latest/download/dorat-macos-aarch64.zip">
+          Download for macOS (Apple Silicon)
+        </a>
+        <a class="btn" href="https://github.com/dfbb/dorat/releases/latest/download/dorat-windows-x64.zip">
+          Download for Windows (x64)
+        </a>
+      </div>
+      <div class="release-meta">
+        <span id="release-version">Latest Release</span> ·
+        <a href="https://github.com/dfbb/dorat/releases/latest">Release Notes</a> ·
+        <a href="https://github.com/dfbb/dorat/releases/latest/download/SHA256SUMS.txt">SHA256SUMS</a>
+      </div>
+    </header>
+
+    <section class="highlights">
+      <div class="card">
+        <h3>~10 MB Single Binary</h3>
+        <p>No Electron, Chromium, or embedded WebView. Instant startup and tiny memory footprint.</p>
+      </div>
+      <div class="card">
+        <h3>Embedded Fonts &amp; Powerline</h3>
+        <p>Built-in JetBrains Mono plus procedural Powerline, Box Drawing, Block, and Braille sprites.</p>
+      </div>
+      <div class="card">
+        <h3>6 Coding Agents</h3>
+        <p>Out-of-the-box detection for Codex, Claude Code, Antigravity (agy), OpenCode, PiAgent, and DSH.</p>
+      </div>
+      <div class="card">
+        <h3>Native GPU Rendering</h3>
+        <p>Metal on macOS 15+ and DirectX 11 on Windows 10+ with pixel-snapped grid alignment.</p>
+      </div>
+    </section>
+
+    <main id="features">
+      <section class="feature">
+        <h2>1. Animated Tab Icons &amp; Coding Agent Status</h2>
+        <p>
+          Every tab shows live animated status icons (Working, Blocked, Done, Error, Idle, ShellPrompt,
+          ShellRunning, HighOutput) via OSC 7501, OSC 9;4, OSC 133, tcgetpgrp, and screen rules—both
+          locally and inside ssh or limactl shells.
+        </p>
+        <img class="demo-img" src="assets/tab-agent-status.webp" alt="Animated tab icons and coding agent status" />
+      </section>
+
+      <section class="feature">
+        <h2>2. One-Click Remote Access &amp; Auto-Reconnect</h2>
+        <p>
+          A single toggle starts both the local 127.0.0.1 listener and a Cloudflare Quick Tunnel
+          simultaneously, with live progress, generated passcode, and instant Web/Dorat reconnection.
+        </p>
+        <img class="demo-img" src="assets/remote-auto-connect.webp" alt="One-click Remote Access with Cloudflare Quick Tunnel" />
+      </section>
+
+      <section class="feature">
+        <h2>3. Workspaces with 64 Built-In Icons</h2>
+        <p>
+          Isolate projects into dedicated workspaces with a 64-icon picker, independent tab groups,
+          working-directory inheritance, and persistent shell history.
+        </p>
+        <img class="demo-img" src="assets/workspaces.webp" alt="Workspaces and 64-icon picker" />
+      </section>
+
+      <section class="feature">
+        <h2>4. Ghostty-Compatible Themes</h2>
+        <p>
+          Switch across bundled Ghostty dark and light themes with instant re-theming of both the
+          terminal grid and native window chrome.
+        </p>
+        <img class="demo-img" src="assets/themes.webp" alt="Ghostty-compatible Theme Browser" />
+      </section>
+
+      <section id="download" class="download-box">
+        <h2>Download Latest Release</h2>
+        <p id="release-detail" style="color: var(--muted);">
+          Prebuilt release archives from <a href="https://github.com/dfbb/dorat/releases/latest">github.com/dfbb/dorat/releases/latest</a>.
+        </p>
+        <div class="download-grid">
+          <a class="dl-card" href="https://github.com/dfbb/dorat/releases/latest/download/dorat-macos-aarch64.zip">
+            <strong>macOS (Apple Silicon)</strong>
+            <span>dorat-macos-aarch64.zip · macOS 15+</span>
+          </a>
+          <a class="dl-card" href="https://github.com/dfbb/dorat/releases/latest/download/dorat-windows-x64.zip">
+            <strong>Windows (x64)</strong>
+            <span>dorat-windows-x64.zip · Windows 10+</span>
+          </a>
+          <a class="dl-card" href="https://github.com/dfbb/dorat/releases/latest/download/SHA256SUMS.txt">
+            <strong>Checksums</strong>
+            <span>SHA256SUMS.txt</span>
+          </a>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <span>Dorat · Built in Rust</span>
+      <span><a href="https://github.com/dfbb/dorat">GitHub</a> · <a href="zh/">简体中文</a></span>
+    </footer>
+  </div>
+
+  <script>
+    fetch('https://api.github.com/repos/dfbb/dorat/releases/latest')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((rel) => {
+        if (!rel || !rel.tag_name) return;
+        const verEl = document.getElementById('release-version');
+        if (verEl) verEl.textContent = 'Latest Release: ' + rel.tag_name;
+      })
+      .catch(() => {});
+  </script>
+</body>
+</html>

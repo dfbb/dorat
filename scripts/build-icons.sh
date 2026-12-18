@@ -466,7 +466,7 @@ sheet.save(preview_out)
 print(f"Wrote UI icon QA contact sheet: {preview_out}")
 PY
 
-echo "[6/7] Validating & rasterizing 40 animated status icons -> 512x512 premultiplied BGRA zlib atlas + Web sprite..."
+echo "[6/7] Validating & rasterizing 64 animated status icons -> 512x512 premultiplied BGRA zlib atlas + Web sprite..."
 STATUS_PNG_DIR="${TMP_DIR}/status64"
 mkdir -p "${STATUS_PNG_DIR}"
 
@@ -478,7 +478,7 @@ import sys
 import xml.etree.ElementTree as ET
 
 status_dir, sprite_out = sys.argv[1:3]
-STATUS_STATES = ["working", "done", "error", "blocked", "idle"]
+STATUS_STATES = ["working", "done", "error", "blocked", "idle", "term_prompt", "term_running", "term_high"]
 FRAMES_PER_STATE = 8
 FORBIDDEN = ("text", "tspan", "filter", "feDropShadow", "image", "script")
 
@@ -565,10 +565,10 @@ sprite = (
 )
 with open(sprite_out, "w", encoding="utf-8") as f:
     f.write(sprite)
-print(f"Validated 40 status SVGs ({len(all_ids)} unique defs IDs); wrote {sprite_out} ({len(sprite)} bytes)")
+print(f"Validated 64 status SVGs ({len(all_ids)} unique defs IDs); wrote {sprite_out} ({len(sprite)} bytes)")
 PY
 
-for svg in "${STATUS_DIR}"/[0-3][0-9]-*.svg; do
+for svg in "${STATUS_DIR}"/[0-6][0-9]-*.svg; do
   base="$(basename "${svg}" .svg)"
   rsvg-convert -w 64 -h 64 "${svg}" -o "${STATUS_PNG_DIR}/${base}.png"
 done
@@ -580,7 +580,7 @@ import zlib
 from PIL import Image
 
 status_png_dir, atlas_out, preview_out = sys.argv[1:4]
-STATUS_STATES = ["working", "done", "error", "blocked", "idle"]
+STATUS_STATES = ["working", "done", "error", "blocked", "idle", "term_prompt", "term_running", "term_high"]
 FRAMES_PER_STATE = 8
 
 expected_pngs = [
@@ -588,7 +588,7 @@ expected_pngs = [
     for row, state in enumerate(STATUS_STATES)
     for frame in range(FRAMES_PER_STATE)
 ]
-assert len(expected_pngs) == 40
+assert len(expected_pngs) == 64
 for p in expected_pngs:
     assert os.path.isfile(p), f"Missing rasterized status icon: {p}"
 
@@ -623,8 +623,7 @@ for idx, path in enumerate(expected_pngs):
             bgra[o + 2] = pr
             bgra[o + 3] = a
 
-# Verify rows 5..7 remain strictly zeroed transparent
-assert all(b == 0 for b in bgra[5 * TILE * ATLAS_DIM * 4:]), "Rows 5..7 of status atlas must be zeroed transparent"
+# All 8 rows (64 tiles) are populated in the 8x8 atlas.
 
 compressed = zlib.compress(bytes(bgra), level=9)
 with open(atlas_out, "wb") as f:

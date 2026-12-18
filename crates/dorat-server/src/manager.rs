@@ -2900,8 +2900,8 @@ impl ServerManager {
         tab.clear_dormant();
         let new_gen = tab.next_pty_gen();
         self.abort_tab_status_watchdog(tab_id);
-        let (reset_status, reset_hint) = tab.reset_agent_status();
-        self.commit_tab_agent_status(tab_id, reset_status, reset_hint);
+        let (reset_status, reset_runtime, reset_hint) = tab.reset_agent_status();
+        self.commit_tab_agent_status(tab_id, reset_status, reset_runtime, reset_hint);
         if let Some(old_consumer) = self
             .tab_consumers
             .lock()
@@ -2944,9 +2944,9 @@ impl ServerManager {
         let Some(tab) = self.tab_session(tab_id) else {
             return false;
         };
-        let had_bytes = !bytes.is_empty();
+        let output_bytes = bytes.len();
         let events = tab.process_pty_output(bytes);
-        self.dispatch_terminal_events_with_output(tab_id, events, had_bytes);
+        self.dispatch_terminal_events_with_output(tab_id, events, output_bytes);
         true
     }
 
@@ -3111,9 +3111,9 @@ impl ServerManager {
                                     Err(_) => break,
                                 }
                             }
-                            let had_bytes = !bytes.is_empty();
+                            let output_bytes = bytes.len();
                             let events = tab_ref.process_pty_output(bytes);
-                            mgr_ref.dispatch_terminal_events_with_output(&tab_id, events, had_bytes);
+                            mgr_ref.dispatch_terminal_events_with_output(&tab_id, events, output_bytes);
                             if let Some(status) = deferred_exit {
                                 if !tab_ref.is_closed() && tab_ref.current_pty_gen() == pty_gen {
                                     mgr_ref.handle_tab_process_exit(&tab_id, status);
@@ -3155,10 +3155,12 @@ impl ServerManager {
                                         Err(_) => break,
                                     }
                                 }
-                                let had_bytes = !bytes.is_empty();
+                                let output_bytes = bytes.len();
                                 let events = tab_ref.process_pty_output(bytes);
                                 mgr_ref.dispatch_terminal_events_with_output(
-                                    &tab_id, events, had_bytes,
+                                    &tab_id,
+                                    events,
+                                    output_bytes,
                                 );
                                 if let Some(status) = deferred_exit {
                                     if !tab_ref.is_closed() && tab_ref.current_pty_gen() == pty_gen {
@@ -3215,10 +3217,10 @@ impl ServerManager {
                     if let Some(old_pty) = tab.replace_pty(None) {
                         teardown_ptys_async(vec![old_pty]);
                     }
-                    let (agent_status, hint) = tab.update_agent_status(|tracker, ctx| {
+                    let (agent_status, runtime_status, hint) = tab.update_agent_status(|tracker, ctx| {
                         tracker.on_root_pty_exit(false, ctx);
                     });
-                    self.commit_tab_agent_status(tab_id, agent_status, hint);
+                    self.commit_tab_agent_status(tab_id, agent_status, runtime_status, hint);
                 }
                 self.broadcast_control(&ServerControl::TabExited {
                     tab_id: tab_id.to_string(),
@@ -3235,16 +3237,16 @@ impl ServerManager {
     }
 
     fn dispatch_terminal_events(&self, tab_id: &str, events: Vec<TerminalEvent>) {
-        self.dispatch_terminal_events_with_output(tab_id, events, false);
+        self.dispatch_terminal_events_with_output(tab_id, events, 0);
     }
 
     fn dispatch_terminal_events_with_output(
         &self,
         tab_id: &str,
         events: Vec<TerminalEvent>,
-        had_pty_output: bool,
+        output_bytes: usize,
     ) {
-        if events.is_empty() && !had_pty_output {
+        if events.is_empty() && output_bytes == 0 {
             return;
         }
         let mut state_dirty = false;
@@ -3346,10 +3348,16 @@ impl ServerManager {
             }
         }
 
-        if (!status_events.is_empty() || had_pty_output)
+        if (!status_events.is_empty() || output_bytes > 0)
             && let Some(tab) = self.tab_session(tab_id)
         {
-            let (status, hint) = tab.update_agent_status(|tracker, ctx| {
+            let threshold = self
+                .config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .high_output_threshold_bytes_per_sec;
+            let (status, runtime_status, hint) = tab.update_agent_status(|tracker, ctx| {
+                tracker.set_high_output_threshold(threshold);
                 for sev in status_events {
                     match sev {
                         StatusInputEvent::TitleChanged(raw_title) => {
@@ -3366,11 +3374,11 @@ impl ServerManager {
                         }
                     }
                 }
-                if had_pty_output {
-                    tracker.note_pty_output(ctx);
+                if output_bytes > 0 {
+                    tracker.note_pty_output_bytes(output_bytes, ctx);
                 }
             });
-            self.commit_tab_agent_status(tab_id, status, hint);
+            self.commit_tab_agent_status(tab_id, status, runtime_status, hint);
         }
 
         if let Some(title) = pending_osc_title {
@@ -3406,10 +3414,10 @@ impl ServerManager {
         let Some(tab) = self.tab_session(tab_id) else {
             return;
         };
-        let (status, hint) = tab.update_agent_status(|tracker, ctx| {
+        let (status, runtime_status, hint) = tab.update_agent_status(|tracker, ctx| {
             tracker.on_focus_changed(ctx.is_focused, ctx);
         });
-        self.commit_tab_agent_status(tab_id, status, hint);
+        self.commit_tab_agent_status(tab_id, status, runtime_status, hint);
     }
 
     fn notify_tab_pty_input(&self, tab_id: &str, data: &[u8]) {
@@ -3419,10 +3427,10 @@ impl ServerManager {
         let Some(tab) = self.tab_session(tab_id) else {
             return;
         };
-        let (status, hint) = tab.update_agent_status(|tracker, ctx| {
+        let (status, runtime_status, hint) = tab.update_agent_status(|tracker, ctx| {
             tracker.on_pty_input(data, ctx);
         });
-        self.commit_tab_agent_status(tab_id, status, hint);
+        self.commit_tab_agent_status(tab_id, status, runtime_status, hint);
     }
 
     fn run_tab_status_timer_tick(&self, tab_id: &str) {
@@ -3432,22 +3440,31 @@ impl ServerManager {
         let Some(tab) = self.tab_session(tab_id) else {
             return;
         };
-        let (status, hint) = tab.update_agent_status(|tracker, ctx| {
+        let (status, runtime_status, hint) = tab.update_agent_status(|tracker, ctx| {
             tracker.on_timer_tick(ctx);
         });
-        self.commit_tab_agent_status(tab_id, status, hint);
+        self.commit_tab_agent_status(tab_id, status, runtime_status, hint);
     }
 
-    fn commit_tab_agent_status(&self, tab_id: &str, status: TabAgentStatus, hint: TrackerTimerHint) {
+    fn commit_tab_agent_status(
+        &self,
+        tab_id: &str,
+        status: TabAgentStatus,
+        runtime_status: dorat_core::workspace::PaneRuntimeStatus,
+        hint: TrackerTimerHint,
+    ) {
         self.reconcile_status_watchdog(tab_id, hint);
         let changed = {
             let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-            store.set_tab_agent_status(tab_id, status).unwrap_or(false)
+            store
+                .set_tab_status(tab_id, status, runtime_status.clone())
+                .unwrap_or(false)
         };
         if changed {
             self.broadcast_control(&ServerControl::TabStatus {
                 tab_id: tab_id.to_string(),
                 status,
+                runtime_status,
             });
         }
     }

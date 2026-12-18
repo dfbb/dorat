@@ -47,6 +47,7 @@ fn make_tab(id: &str, ws_id: &str, title: &str) -> TabMeta {
         exit_state: TabExitState::Running,
         attention: false,
         agent_status: TabAgentStatus::None,
+        runtime_status: Default::default(),
         cols: 80,
         rows: 25,
     }
@@ -2070,6 +2071,7 @@ fn test_tab_status_updates_scene_icon_and_replaces_attention_dot() {
             WireFrame::server_control(&ServerControl::TabStatus {
                 tab_id: "t1".to_string(),
                 status: TabAgentStatus::Working,
+                runtime_status: Default::default(),
             })
             .unwrap(),
         )
@@ -2083,6 +2085,7 @@ fn test_tab_status_updates_scene_icon_and_replaces_attention_dot() {
             WireFrame::server_control(&ServerControl::TabStatus {
                 tab_id: "t1".to_string(),
                 status: TabAgentStatus::Working,
+                runtime_status: Default::default(),
             })
             .unwrap(),
         )
@@ -2121,6 +2124,7 @@ fn test_tab_status_updates_scene_icon_and_replaces_attention_dot() {
         WireFrame::server_control(&ServerControl::TabStatus {
             tab_id: "t1".to_string(),
             status: TabAgentStatus::None,
+            runtime_status: Default::default(),
         })
         .unwrap(),
     )
@@ -2243,6 +2247,7 @@ fn test_demand_only_animation_interval_and_render_key_invalidation() {
         WireFrame::server_control(&ServerControl::TabStatus {
             tab_id: "t3".to_string(),
             status: TabAgentStatus::Working,
+            runtime_status: Default::default(),
         })
         .unwrap(),
     )
@@ -2260,6 +2265,7 @@ fn test_demand_only_animation_interval_and_render_key_invalidation() {
         WireFrame::server_control(&ServerControl::TabStatus {
             tab_id: "t1".to_string(),
             status: TabAgentStatus::Idle,
+            runtime_status: Default::default(),
         })
         .unwrap(),
     )
@@ -2298,6 +2304,7 @@ fn test_demand_only_animation_interval_and_render_key_invalidation() {
             WireFrame::server_control(&ServerControl::TabStatus {
                 tab_id: "t2".to_string(),
                 status: fast_status,
+                runtime_status: Default::default(),
             })
             .unwrap(),
         )
@@ -2308,6 +2315,7 @@ fn test_demand_only_animation_interval_and_render_key_invalidation() {
         WireFrame::server_control(&ServerControl::TabStatus {
             tab_id: "t2".to_string(),
             status: TabAgentStatus::Working,
+            runtime_status: Default::default(),
         })
         .unwrap(),
     )
@@ -3755,16 +3763,9 @@ fn test_workspace_popover_omits_tab_count_and_topbar_renders_far_right_workspace
     assert_eq!(ws2_btn.label, DEFAULT_WORKSPACE_NAME);
     assert!(!ws2_btn.label.contains("(2)"));
 
-    // 2. macOS right controls: `[WorkspaceName] [+]` with `[+]` right-aligned to win_w - 8.0,
-    //    workspace title 4pt left of `[+]`, and WindowDrag hit test on workspace title.
-    assert_eq!(mac.workspace_title_text, "Backend");
-    let mac_ws = mac
-        .workspace_title_rect
-        .expect("macOS workspace_title_rect present");
+    // 2. macOS right controls: `[+]` right-aligned to win_w - 8.0, and drag_gap_rect adjacent to `[+]`.
     assert!((mac.new_tab_button.rect.right() - (1200.0 - 8.0)).abs() < 0.01);
-    assert!(mac_ws.w <= 1200.0 * 0.28 + 0.01);
-    assert!((mac.new_tab_button.rect.x - mac_ws.right() - 4.0).abs() < 0.01);
-    assert!((mac.drag_gap_rect.right() - mac_ws.x).abs() < 0.01);
+    assert!((mac.drag_gap_rect.right() - mac.new_tab_button.rect.x).abs() < 0.01);
     assert_eq!(mac.new_tab_button.rect.w, mac.settings_button.rect.w);
     assert_eq!(mac.new_tab_button.rect.h, mac.settings_button.rect.h);
     let mac_no_pop = ChromeLayout::compute(
@@ -3777,10 +3778,6 @@ fn test_workspace_popover_omits_tab_count_and_topbar_renders_far_right_workspace
         },
     );
     assert_eq!(
-        mac_no_pop.hit_test(mac_ws.x + mac_ws.w * 0.5, mac_ws.y + mac_ws.h * 0.5),
-        HitTarget::WindowDrag
-    );
-    assert_eq!(
         mac_no_pop.hit_test(
             mac_no_pop.new_tab_button.rect.x + mac_no_pop.new_tab_button.rect.w * 0.5,
             mac_no_pop.new_tab_button.rect.y + mac_no_pop.new_tab_button.rect.h * 0.5,
@@ -3788,7 +3785,7 @@ fn test_workspace_popover_omits_tab_count_and_topbar_renders_far_right_workspace
         HitTarget::NewTabButton
     );
 
-    // 3. Windows right controls: `[WorkspaceName] [+] [—][□][×]` with `[+]` right-aligned at cap_x0 - 8.0.
+    // 3. Windows right controls: `[+] [—][□][×]` with `[+]` right-aligned at cap_x0 - 8.0.
     let win_state = ChromeViewState {
         popover: PopoverKind::None,
         is_macos: false,
@@ -3796,16 +3793,8 @@ fn test_workspace_popover_omits_tab_count_and_topbar_renders_far_right_workspace
     };
     let win = ChromeLayout::compute(PlatformChrome::Windows, 1200.0, 800.0, &win_state);
     let c_min = win.caption_min.as_ref().expect("Windows caption_min");
-    let win_ws = win
-        .workspace_title_rect
-        .expect("Windows workspace_title_rect present");
     assert!((win.new_tab_button.rect.right() - (c_min.rect.x - 8.0)).abs() < 0.01);
-    assert!((win.new_tab_button.rect.x - win_ws.right() - 4.0).abs() < 0.01);
-    assert!((win.drag_gap_rect.right() - win_ws.x).abs() < 0.01);
-    assert_eq!(
-        win.hit_test(win_ws.x + win_ws.w * 0.5, win_ws.y + win_ws.h * 0.5),
-        HitTarget::WindowDrag
-    );
+    assert!((win.drag_gap_rect.right() - win.new_tab_button.rect.x).abs() < 0.01);
     assert_eq!(
         win.hit_test(
             win.new_tab_button.rect.x + win.new_tab_button.rect.w * 0.5,
@@ -3814,7 +3803,7 @@ fn test_workspace_popover_omits_tab_count_and_topbar_renders_far_right_workspace
         HitTarget::NewTabButton
     );
 
-    // 3b. Many tabs never overlap workspace_title_rect or new_tab_button.
+    // 3b. Many tabs never overlap new_tab_button.
     let many_tabs: Vec<_> = (0..12)
         .map(|i| make_tab(&format!("mt-{i}"), "ws1", &format!("tab-{i}")))
         .collect();
@@ -3824,23 +3813,16 @@ fn test_workspace_popover_omits_tab_count_and_topbar_renders_far_right_workspace
         ..state.clone()
     };
     let many_mac = ChromeLayout::compute(PlatformChrome::MacOs, 1000.0, 700.0, &many_state);
-    let many_ws = many_mac
-        .workspace_title_rect
-        .expect("workspace_title_rect present with many tabs");
     for tab in &many_mac.tabs {
         assert!(
-            tab.rect.right() <= many_ws.x - 5.9,
-            "tab right ({}) must stay clear of workspace_title_rect.x ({})",
+            tab.rect.right() <= many_mac.new_tab_button.rect.x - 5.9,
+            "tab right ({}) must stay clear of new_tab_button.x ({})",
             tab.rect.right(),
-            many_ws.x
+            many_mac.new_tab_button.rect.x
         );
     }
 
-    // 4. Ultra-narrow window (< 28pt remaining) omits workspace_title_rect cleanly.
-    let narrow = ChromeLayout::compute(PlatformChrome::MacOs, 150.0, 200.0, &win_state);
-    assert!(narrow.workspace_title_rect.is_none());
-
-    // 5. Scene renders workspace title using UI font, target_height_pt = topbar_h - 2, and fg_muted color.
+    // 4. Scene renders no workspace title glyphs in topbar, and icons render at expected size.
     let theme = resolve_theme_spec(&cfg.theme, true, &[]);
     let palette = derive_chrome_palette(&theme);
     let scene = build_scene_with_opts(
@@ -3856,23 +3838,13 @@ fn test_workspace_popover_omits_tab_count_and_topbar_renders_far_right_workspace
         0,
         dorat_client::SceneRenderOpts::default(),
     );
-    let expected_target_h = (mac_no_pop.topbar_rect.h - 2.0).max(12.0);
+    let unexpected_target_h = (mac_no_pop.topbar_rect.h - 2.0).max(12.0);
     let ws_glyphs: Vec<_> = scene
         .overlay_glyphs
         .iter()
-        .filter(|g| g.target_height_pt == Some(expected_target_h))
+        .filter(|g| g.target_height_pt == Some(unexpected_target_h))
         .collect();
-    assert_eq!(ws_glyphs.len(), "Backend".len());
-    for g in &ws_glyphs {
-        assert!(g.use_ui_font);
-        assert_eq!(g.color, palette.fg_muted.to_f32_rgba(1.0));
-        assert!(g.x >= mac_ws.x - 0.5 && g.x < mac_ws.right());
-    }
-    let dx = ws_glyphs[1].x - ws_glyphs[0].x;
-    assert!(
-        dx > 12.0,
-        "workspace title horizontal advance must scale with target_height_pt / ui_cell_h, got {dx}"
-    );
+    assert!(ws_glyphs.is_empty(), "workspace title must not be rendered in tab bar");
 
     // 6. Topbar settings, tab close, and new-tab icons render at identical size (18x18pt).
     let settings_icon = scene
@@ -4294,4 +4266,168 @@ fn test_ui_font_settings_controls_and_32pt_adaptive_layout() {
         (8.0, 16.0),
     );
     assert_eq!(h.runtime.current_config().ui_font_size, DEFAULT_UI_FONT_SIZE);
+}
+
+#[test]
+fn test_tab_crt_monitor_status_icons_and_agent_priority() {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use dorat_client::WindowSessionView;
+    use dorat_core::icons::tab_status_icon_frame_index;
+    use dorat_core::protocol::WireFrame;
+    use dorat_core::workspace::{PaneRuntimeStatus, ShellState, TabStatusIcon};
+
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    let epoch = view.anim_epoch();
+
+    let ws = make_workspace("ws1", Some("Work"), &["t1"]);
+    let mut tab = make_tab("t1", "ws1", "zsh");
+    tab.runtime_status = PaneRuntimeStatus {
+        shell_state: ShellState::Prompt,
+        foreground_process: Some("zsh".into()),
+        foreground_pgid: Some(1234),
+        output_bytes_per_sec: 0,
+        high_output: false,
+        last_exit_code: Some(0),
+    };
+    let snap = ServerControl::StateSnapshot {
+        workspaces: vec![ws],
+        tabs: vec![tab],
+        tab_sizes: BTreeMap::new(),
+        active_workspace_id: Some("ws1".to_string()),
+    };
+    view.handle_server_frame(WireFrame::server_control(&snap).unwrap())
+        .unwrap();
+
+    // 0. Default / Unknown shell_state -> static green CRT monitor (ShellPrompt).
+    assert_eq!(
+        TabStatusIcon::resolve(TabAgentStatus::None, &PaneRuntimeStatus::default()),
+        Some(TabStatusIcon::ShellPrompt)
+    );
+
+    // 1. ShellPrompt -> static green CRT monitor (row 5, frame 40), zero animation timer.
+    assert_eq!(view.active_animation_interval_ms(), None);
+    let scene_prompt = view
+        .build_scene_at(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None, epoch)
+        .unwrap();
+    let prompt_icon = scene_prompt
+        .overlay_icons
+        .iter()
+        .find(|i| i.atlas == IconAtlasKind::Status)
+        .expect("CRT prompt icon");
+    assert_eq!(
+        prompt_icon.icon_index,
+        tab_status_icon_frame_index(TabStatusIcon::ShellPrompt, 0).unwrap()
+    );
+    assert!((prompt_icon.h - 20.0).abs() < 0.01);
+
+    // 2. ShellRunning -> light/dark yellow cycling CRT monitor (row 6, frames 48..55), 125ms step.
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::TabStatus {
+            tab_id: "t1".to_string(),
+            status: TabAgentStatus::None,
+            runtime_status: PaneRuntimeStatus {
+                shell_state: ShellState::Running,
+                foreground_process: Some("cargo".into()),
+                foreground_pgid: Some(2345),
+                output_bytes_per_sec: 1024,
+                high_output: false,
+                last_exit_code: Some(0),
+            },
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(view.active_animation_interval_ms(), Some(125));
+    let scene_run = view
+        .build_scene_at(
+            PlatformChrome::MacOs,
+            1024.0,
+            720.0,
+            8.0,
+            16.0,
+            None,
+            epoch + Duration::from_millis(125),
+        )
+        .unwrap();
+    let run_icon = scene_run
+        .overlay_icons
+        .iter()
+        .find(|i| i.atlas == IconAtlasKind::Status)
+        .expect("CRT running icon");
+    assert_eq!(
+        run_icon.icon_index,
+        tab_status_icon_frame_index(TabStatusIcon::ShellRunning, 1).unwrap()
+    );
+
+    // 3. HighOutput -> red/purple alternating blink CRT monitor (row 7, frames 56..63), overrides ShellRunning.
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::TabStatus {
+            tab_id: "t1".to_string(),
+            status: TabAgentStatus::None,
+            runtime_status: PaneRuntimeStatus {
+                shell_state: ShellState::Running,
+                foreground_process: Some("yes".into()),
+                foreground_pgid: Some(3456),
+                output_bytes_per_sec: 100 * 1024,
+                high_output: true,
+                last_exit_code: Some(0),
+            },
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(view.active_animation_interval_ms(), Some(125));
+    let scene_high = view
+        .build_scene_at(
+            PlatformChrome::MacOs,
+            1024.0,
+            720.0,
+            8.0,
+            16.0,
+            None,
+            epoch + Duration::from_millis(250),
+        )
+        .unwrap();
+    let high_icon = scene_high
+        .overlay_icons
+        .iter()
+        .find(|i| i.atlas == IconAtlasKind::Status)
+        .expect("CRT high-output icon");
+    assert_eq!(
+        high_icon.icon_index,
+        tab_status_icon_frame_index(TabStatusIcon::HighOutput, 2).unwrap()
+    );
+
+    // 4. Coding agent status has higher priority than HighOutput / ShellRunning / ShellPrompt.
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::TabStatus {
+            tab_id: "t1".to_string(),
+            status: TabAgentStatus::Working,
+            runtime_status: PaneRuntimeStatus {
+                shell_state: ShellState::Running,
+                foreground_process: Some("codex".into()),
+                foreground_pgid: Some(4567),
+                output_bytes_per_sec: 100 * 1024,
+                high_output: true,
+                last_exit_code: Some(0),
+            },
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let scene_agent = view
+        .build_scene_at(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None, epoch)
+        .unwrap();
+    let agent_icon = scene_agent
+        .overlay_icons
+        .iter()
+        .find(|i| i.atlas == IconAtlasKind::Status)
+        .expect("agent icon");
+    assert_eq!(
+        agent_icon.icon_index,
+        tab_status_icon_frame_index(TabStatusIcon::Agent(TabAgentStatus::Working), 0).unwrap()
+    );
+    assert!((agent_icon.h - prompt_icon.h).abs() < 0.01);
 }

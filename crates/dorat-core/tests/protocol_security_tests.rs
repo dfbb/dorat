@@ -995,6 +995,7 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
                 exit_state: TabExitState::Running,
                 attention: false,
                 agent_status: TabAgentStatus::None,
+                runtime_status: Default::default(),
                 cols: 120,
                 rows: 36,
             }],
@@ -1163,6 +1164,7 @@ fn test_tab_status_control_frame_and_backward_compat_tab_meta() {
         let msg = ServerControl::TabStatus {
             tab_id: "tab-1".to_string(),
             status,
+            runtime_status: Default::default(),
         };
         let frame = WireFrame::server_control(&msg).unwrap();
         let encoded = encode_frame(&frame);

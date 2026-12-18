@@ -4,12 +4,14 @@
 
 use dorat_core::config::{DEFAULT_MINIMUM_CONTRAST, DEFAULT_UI_FONT_SIZE};
 use dorat_core::grid::{MIN_COLS, MIN_ROWS, ViewportTransform};
-use dorat_core::icons::{STATUS_FRAMES_PER_STATE, UiIconId, status_icon_frame_index};
+use dorat_core::icons::{
+    STATUS_FRAMES_PER_STATE, UiIconId, status_icon_frame_index, tab_status_icon_frame_index,
+};
 use dorat_core::theme::{
     ChromePalette, GhosttyTheme, SelectionColor, ensure_minimum_contrast, is_nerd_font_symbol,
     no_min_contrast_char,
 };
-use dorat_core::workspace::TabAgentStatus;
+use dorat_core::workspace::{TabAgentStatus, TabStatusIcon};
 use dorat_core::Rgb;
 use dorat_vt::{CursorStyle, RenderFrame, UnderlineStyle};
 use smallvec::SmallVec;
@@ -50,6 +52,26 @@ pub const fn status_anim_frame_at_elapsed(status: TabAgentStatus, elapsed_ms: u6
     };
     let frame = ((elapsed_ms / step_ms) % (STATUS_FRAMES_PER_STATE as u64)) as u8;
     status_icon_frame_index(status, frame)
+}
+
+/// Returns the per-frame step duration (ms) for a resolved [`TabStatusIcon`], or `None` when static.
+#[inline]
+pub const fn tab_status_anim_step_ms(icon: TabStatusIcon) -> Option<u64> {
+    match icon {
+        TabStatusIcon::Agent(status) => status_anim_step_ms(status),
+        TabStatusIcon::HighOutput | TabStatusIcon::ShellRunning => Some(STATUS_ANIM_FAST_STEP_MS),
+        TabStatusIcon::ShellPrompt => None,
+    }
+}
+
+/// Computes the `0..64` status atlas frame index for a resolved [`TabStatusIcon`] at `elapsed_ms`.
+#[inline]
+pub const fn tab_status_anim_frame_at_elapsed(icon: TabStatusIcon, elapsed_ms: u64) -> Option<u8> {
+    let frame = match tab_status_anim_step_ms(icon) {
+        Some(step_ms) => ((elapsed_ms / step_ms) % (STATUS_FRAMES_PER_STATE as u64)) as u8,
+        None => 0,
+    };
+    tab_status_icon_frame_index(icon, frame)
 }
 
 /// Identifies which GPU icon atlas an [`IconInstance`] samples from.
@@ -1460,8 +1482,8 @@ fn emit_chrome(
         }
 
         let mut text_x = tab.rect.x + 8.0;
-        if let Some(frame_idx) =
-            status_anim_frame_at_elapsed(tab.agent_status, status_anim_elapsed_ms)
+        if let Some(frame_idx) = TabStatusIcon::resolve(tab.agent_status, &tab.runtime_status)
+            .and_then(|icon| tab_status_anim_frame_at_elapsed(icon, status_anim_elapsed_ms))
         {
             // Match the 20x20 pt workspace icon size in the 26pt tab/topbar row.
             let max_icon_sz = 20.0_f32.min((tab.rect.h - 4.0).max(0.0));
@@ -1537,31 +1559,6 @@ fn emit_chrome(
                 atlas: IconAtlasKind::Ui,
             });
         }
-    }
-
-    // Full-height workspace name immediately left of `+` (same color as inactive tab text: `palette.fg_muted`).
-    if let Some(ws_rect) = chrome.workspace_title_rect
-        && !chrome.workspace_title_text.is_empty()
-        && ws_rect.w > 2.0
-    {
-        let target_h = (chrome.topbar_rect.h - 2.0).max(12.0);
-        let y = ws_rect.y + ((ws_rect.h - target_h) * 0.5).max(0.0);
-        let height_scale = target_h / ui.cell_h.max(1.0);
-        let base_adv = ui.cell_w * height_scale;
-        let text_w = measure_ui_text_width(&chrome.workspace_title_text, base_adv);
-        let start_x = (ws_rect.right() - text_w).max(ws_rect.x);
-        let avail_w = (ws_rect.right() - start_x).max(0.0);
-        emit_ui_text_with_height(
-            &chrome.workspace_title_text,
-            start_x,
-            y,
-            avail_w,
-            palette.fg_muted.to_f32_rgba(1.0),
-            false,
-            base_adv,
-            target_h,
-            overlay_glyphs,
-        );
     }
 
     emit_topbar_atlas_button(
@@ -2869,49 +2866,6 @@ fn emit_ui_text(
     out: &mut Vec<GlyphRequest>,
 ) {
     emit_scrolled_ui_text(text, x, y, max_w, 0.0, color, bold, logical_scale, ui, true, out);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_ui_text_with_height(
-    text: &str,
-    x: f32,
-    y: f32,
-    max_w: f32,
-    color: [f32; 4],
-    bold: bool,
-    base_advance: f32,
-    target_height_pt: f32,
-    out: &mut Vec<GlyphRequest>,
-) {
-    if max_w <= 2.0 || text.is_empty() {
-        return;
-    }
-    let advance = base_advance.max(1.0);
-    let mut cx = x;
-    let limit = x + max_w;
-    for ch in text.chars() {
-        let span = if is_wide_ui_char(ch) { 2u8 } else { 1u8 };
-        let w = advance * ui_char_width_factor(ch);
-        if cx + w > limit + 0.5 {
-            break;
-        }
-        if ch != ' ' {
-            let mut g = SmallVec::new();
-            g.push(ch);
-            out.push(GlyphRequest::ui_text(
-                cx,
-                y,
-                g,
-                span,
-                color,
-                bold,
-                false,
-                1.0,
-                Some(target_height_pt),
-            ));
-        }
-        cx += w;
-    }
 }
 
 /// Emits sample code lines for the Terminal FontBrowser live-preview panel through the
