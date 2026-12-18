@@ -283,6 +283,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::KeyActionFontSizeReset => "Schriftgröße zurücksetzen",
         StrKey::KeyActionScrollPageUp => "Seite hoch",
         StrKey::KeyActionScrollPageDown => "Seite runter",
+        StrKey::KeyActionResetTerminal => "Terminal zurücksetzen",
         StrKey::KeyActionSelectTab1 => "Tab 1 wählen",
         StrKey::KeyActionSelectTab2 => "Tab 2 wählen",
         StrKey::KeyActionSelectTab3 => "Tab 3 wählen",

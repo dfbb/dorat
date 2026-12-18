@@ -283,6 +283,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::KeyActionFontSizeReset => "Сбросить шрифт",
         StrKey::KeyActionScrollPageUp => "Страница вверх",
         StrKey::KeyActionScrollPageDown => "Страница вниз",
+        StrKey::KeyActionResetTerminal => "Сбросить терминал",
         StrKey::KeyActionSelectTab1 => "Вкладка 1",
         StrKey::KeyActionSelectTab2 => "Вкладка 2",
         StrKey::KeyActionSelectTab3 => "Вкладка 3",

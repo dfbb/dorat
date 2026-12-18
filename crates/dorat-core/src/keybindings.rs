@@ -5,7 +5,7 @@ use serde::de::{MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// All 24 configurable shortcut actions across macOS and Windows.
+/// All 25 configurable shortcut actions across macOS and Windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyActionId {
@@ -24,6 +24,7 @@ pub enum KeyActionId {
     FontSizeReset,
     ScrollPageUp,
     ScrollPageDown,
+    ResetTerminal,
     #[serde(rename = "select_tab_1")]
     SelectTab1,
     #[serde(rename = "select_tab_2")]
@@ -45,8 +46,8 @@ pub enum KeyActionId {
 }
 
 impl KeyActionId {
-    /// All 24 keybinding actions in canonical UI / `config.toml` order.
-    pub const ALL: [KeyActionId; 24] = [
+    /// All 25 keybinding actions in canonical UI / `config.toml` order.
+    pub const ALL: [KeyActionId; 25] = [
         Self::QuitGui,
         Self::QuitStopServer,
         Self::NewWindow,
@@ -62,6 +63,7 @@ impl KeyActionId {
         Self::FontSizeReset,
         Self::ScrollPageUp,
         Self::ScrollPageDown,
+        Self::ResetTerminal,
         Self::SelectTab1,
         Self::SelectTab2,
         Self::SelectTab3,
@@ -91,6 +93,7 @@ impl KeyActionId {
             Self::FontSizeReset => "font_size_reset",
             Self::ScrollPageUp => "scroll_page_up",
             Self::ScrollPageDown => "scroll_page_down",
+            Self::ResetTerminal => "reset_terminal",
             Self::SelectTab1 => "select_tab_1",
             Self::SelectTab2 => "select_tab_2",
             Self::SelectTab3 => "select_tab_3",
@@ -121,6 +124,7 @@ impl KeyActionId {
             "font_size_reset" => Some(Self::FontSizeReset),
             "scroll_page_up" => Some(Self::ScrollPageUp),
             "scroll_page_down" => Some(Self::ScrollPageDown),
+            "reset_terminal" => Some(Self::ResetTerminal),
             "select_tab_1" => Some(Self::SelectTab1),
             "select_tab_2" => Some(Self::SelectTab2),
             "select_tab_3" => Some(Self::SelectTab3),
@@ -152,6 +156,7 @@ impl KeyActionId {
             Self::FontSizeReset => "Reset Font Size",
             Self::ScrollPageUp => "Scroll Page Up",
             Self::ScrollPageDown => "Scroll Page Down",
+            Self::ResetTerminal => "Reset Terminal",
             Self::SelectTab1 => "Select Tab 1",
             Self::SelectTab2 => "Select Tab 2",
             Self::SelectTab3 => "Select Tab 3",
@@ -183,6 +188,7 @@ impl KeyActionId {
             Self::FontSizeReset => StrKey::KeyActionFontSizeReset,
             Self::ScrollPageUp => StrKey::KeyActionScrollPageUp,
             Self::ScrollPageDown => StrKey::KeyActionScrollPageDown,
+            Self::ResetTerminal => StrKey::KeyActionResetTerminal,
             Self::SelectTab1 => StrKey::KeyActionSelectTab1,
             Self::SelectTab2 => StrKey::KeyActionSelectTab2,
             Self::SelectTab3 => StrKey::KeyActionSelectTab3,
@@ -682,7 +688,7 @@ fn apply_modifier_token(mods: &mut KeyMods, token: &str) -> Result<(), String> {
     }
 }
 
-/// Complete map of all 24 configurable keybinding actions.
+/// Complete map of all 25 configurable keybinding actions.
 ///
 /// - Omitted TOML keys fall back to platform defaults (`platform_defaults(cfg!(target_os = "macos"))`).
 /// - Explicit `""` in TOML represents `None` (permanently unbound) and stays `None` across reloads.
@@ -698,7 +704,7 @@ impl Default for KeybindingsConfig {
 }
 
 impl KeybindingsConfig {
-    /// Returns the full 24-action default keybinding table for macOS (`is_macos == true`)
+    /// Returns the full 25-action default keybinding table for macOS (`is_macos == true`)
     /// or Windows/Linux (`is_macos == false`).
     pub fn platform_defaults(is_macos: bool) -> Self {
         let mut bindings = BTreeMap::new();
@@ -711,6 +717,7 @@ impl KeybindingsConfig {
     /// Returns the platform default binding for a single action.
     pub const fn default_binding_for(action: KeyActionId, is_macos: bool) -> Option<KeyBinding> {
         let cmd = KeyMods::SUPER;
+        let cmd_alt = KeyMods::new(false, true, false, true);
         let cmd_shift = KeyMods::new(false, false, true, true);
         let ctrl = KeyMods::CTRL;
         let ctrl_shift = KeyMods::new(true, false, true, false);
@@ -734,6 +741,7 @@ impl KeybindingsConfig {
                 KeyActionId::FontSizeReset => Some(KeyBinding::new(cmd, KeyCode::Char('0'))),
                 KeyActionId::ScrollPageUp => Some(KeyBinding::new(shift, KeyCode::PageUp)),
                 KeyActionId::ScrollPageDown => Some(KeyBinding::new(shift, KeyCode::PageDown)),
+                KeyActionId::ResetTerminal => Some(KeyBinding::new(cmd_alt, KeyCode::Char('r'))),
                 KeyActionId::SelectTab1 => Some(KeyBinding::new(cmd, KeyCode::Char('1'))),
                 KeyActionId::SelectTab2 => Some(KeyBinding::new(cmd, KeyCode::Char('2'))),
                 KeyActionId::SelectTab3 => Some(KeyBinding::new(cmd, KeyCode::Char('3'))),
@@ -765,6 +773,7 @@ impl KeybindingsConfig {
                 KeyActionId::FontSizeReset => Some(KeyBinding::new(ctrl, KeyCode::Char('0'))),
                 KeyActionId::ScrollPageUp => Some(KeyBinding::new(shift, KeyCode::PageUp)),
                 KeyActionId::ScrollPageDown => Some(KeyBinding::new(shift, KeyCode::PageDown)),
+                KeyActionId::ResetTerminal => Some(KeyBinding::new(ctrl_shift, KeyCode::Char('r'))),
                 KeyActionId::SelectTab1 => Some(KeyBinding::new(ctrl, KeyCode::Char('1'))),
                 KeyActionId::SelectTab2 => Some(KeyBinding::new(ctrl, KeyCode::Char('2'))),
                 KeyActionId::SelectTab3 => Some(KeyBinding::new(ctrl, KeyCode::Char('3'))),
@@ -794,12 +803,12 @@ impl KeybindingsConfig {
             .insert(action, Self::default_binding_for(action, is_macos));
     }
 
-    /// Resets all 24 actions to platform defaults.
+    /// Resets all 25 actions to platform defaults.
     pub fn reset_all(&mut self, is_macos: bool) {
         *self = Self::platform_defaults(is_macos);
     }
 
-    /// Iterates over all 24 actions in canonical `KeyActionId::ALL` order.
+    /// Iterates over all 25 actions in canonical `KeyActionId::ALL` order.
     pub fn iter(&self) -> impl Iterator<Item = (KeyActionId, Option<KeyBinding>)> + '_ {
         KeyActionId::ALL
             .into_iter()

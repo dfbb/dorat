@@ -187,6 +187,50 @@ fn test_key_encoder_never_enables_win32_input_mode() {
 }
 
 #[test]
+fn test_kitty_keyboard_and_modify_other_keys_reset_restores_legacy_ctrl() {
+    let encode_ctrl_a = |term: &Terminal| -> Vec<u8> {
+        let mut enc = KeyEncoder::new().expect("encoder");
+        enc.sync_from_terminal(term);
+        enc.encode(&KeyInput {
+            action: KeyAction::Press,
+            key: ghostty_vt_sys::GHOSTTY_KEY_A,
+            mods: Mods(Mods::CTRL),
+            consumed_mods: Mods::default(),
+            composing: false,
+            utf8: String::new(),
+            unshifted_codepoint: 'a' as u32,
+        })
+    };
+
+    let mut term = Terminal::new(TerminalConfig::default(), None).expect("term");
+    assert_eq!(encode_ctrl_a(&term), b"\x01");
+
+    // Nested Kitty pushes + direct CSI = + modifyOtherKeys + KAM on primary,
+    // plus nested Kitty pushes on alternate screen.
+    term.vt_write(b"\x1b[=1u\x1b[>1u\x1b[>1u\x1b[>4;2m\x1b[2h");
+    assert_eq!(encode_ctrl_a(&term), b"\x1b[97;5u");
+    term.vt_write(b"\x1b[?1049h\x1b[>1u\x1b[>1u");
+    assert_eq!(encode_ctrl_a(&term), b"\x1b[97;5u");
+
+    // Drain alt-screen stack BEFORE leaving, then drain primary + modifyOtherKeys + KAM.
+    term.vt_write(b"\x1b[<99u\x1b[?1049l\x1b[<99u\x1b[>4m\x1b[2l");
+    assert_eq!(encode_ctrl_a(&term), b"\x01");
+    assert!(!term.is_mode_enabled(2, true));
+
+    // Re-entering alt-screen must also have a clean Kitty stack.
+    term.vt_write(b"\x1b[?1049h");
+    assert_eq!(encode_ctrl_a(&term), b"\x01");
+
+    // Stuck mid-CSI on alt-screen with Kitty enabled -> CAN + RIS resets everything.
+    term.vt_write(b"\x1b[>1u\x1b[>4;2m\x1b[1;2");
+    assert!(!term.is_vt_ground());
+    term.vt_write(b"\x18\x1bc");
+    assert!(term.is_vt_ground());
+    assert!(!term.is_alt_screen());
+    assert_eq!(encode_ctrl_a(&term), b"\x01");
+}
+
+#[test]
 fn test_render_state_graphemes_and_default_theme_preserves_dynamic_osc() {
     let mut term = Terminal::new(TerminalConfig::default(), None).expect("term");
     let palette = default_palette_256();

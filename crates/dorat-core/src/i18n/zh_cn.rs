@@ -283,6 +283,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::KeyActionFontSizeReset => "重置字号",
         StrKey::KeyActionScrollPageUp => "向上翻页",
         StrKey::KeyActionScrollPageDown => "向下翻页",
+        StrKey::KeyActionResetTerminal => "重置终端",
         StrKey::KeyActionSelectTab1 => "切换到标签页 1",
         StrKey::KeyActionSelectTab2 => "切换到标签页 2",
         StrKey::KeyActionSelectTab3 => "切换到标签页 3",

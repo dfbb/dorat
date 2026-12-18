@@ -6347,3 +6347,219 @@ async fn test_clear_history_cache_does_not_reappend_seeded_user_history_on_close
     );
     mgr.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_reset_terminal_resets_stuck_modes_and_broadcasts_ris() {
+    let tmp = TempDirGuard::new("reset-terminal-broadcast");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+
+    let mgr = ServerManager::new(opts).expect("create server manager");
+    let (cid1, mut out1) = mgr.register_client(true, None);
+    let (cid2, mut out2) = mgr.register_client(true, None);
+    for cid in [cid1, cid2] {
+        mgr.process_client_control(
+            cid,
+            ClientControl::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_kind: ClientKind::LocalDesktop,
+                vt_build_id: Some(vt_build_id().to_string()),
+                supports_snapshot: true,
+                dark: Some(true),
+                supports_compression: false,
+                initial_attach_size: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let _ = drain_available_frames(&mut out1);
+    let _ = drain_available_frames(&mut out2);
+
+    let (_, tabs, _) = mgr.workspaces_snapshot();
+    let tab_id = tabs[0].id.clone();
+    for cid in [cid1, cid2] {
+        mgr.process_client_control(
+            cid,
+            ClientControl::AttachTab {
+                tab_id: tab_id.clone(),
+                last_seq: None,
+                prefer_snapshot: false,
+                cols: None,
+                rows: None,
+                cell_w_px: None,
+                cell_h_px: None,
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let _ = drain_available_frames(&mut out1);
+    let _ = drain_available_frames(&mut out2);
+
+    // Put terminal in alt-screen with mouse tracking, KAM, Kitty keyboard, modifyOtherKeys,
+    // and an incomplete CSI sequence.
+    mgr.inject_tab_output(
+        &tab_id,
+        b"\x1b[?1049h\x1b[?1000h\x1b[2h\x1b[>1u\x1b[>4;2m\x1b[1;2".to_vec(),
+    );
+    let tab = mgr.tab_session(&tab_id).unwrap();
+    assert!(tab.is_alt_screen());
+    assert!(tab.is_mouse_tracking_enabled());
+    assert!(tab.is_mode_enabled(2, true));
+    assert!(!tab.is_vt_ground());
+    let _ = drain_available_frames(&mut out1);
+    let _ = drain_available_frames(&mut out2);
+
+    mgr.process_client_control(
+        cid1,
+        ClientControl::ResetTerminal {
+            tab_id: tab_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(!tab.is_alt_screen());
+    assert!(!tab.is_mouse_tracking_enabled());
+    assert!(!tab.is_mode_enabled(2, true));
+    assert!(tab.is_vt_ground());
+
+    for (label, out) in [("client1", &mut out1), ("client2", &mut out2)] {
+        let frames = drain_available_frames(out);
+        let saw_ris = frames.iter().any(|f| {
+            matches!(
+                f,
+                WireFrame::PtyOutput { tab_id: tid, data, .. }
+                    if tid == &tab_id && data.as_ref() == b"\x18\x1bc"
+            )
+        });
+        assert!(saw_ris, "{label} must receive CAN+RIS reset broadcast");
+    }
+
+    // Unknown tab returns tab_not_found error.
+    mgr.process_client_control(
+        cid1,
+        ClientControl::ResetTerminal {
+            tab_id: "nonexistent-tab".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    let ctrls = extract_controls(&drain_available_frames(&mut out1));
+    assert!(ctrls.iter().any(|c| matches!(
+        c,
+        ServerControl::Error { code, .. } if code == "tab_not_found"
+    )));
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_wal_restore_clears_nested_kitty_keyboard_and_modify_other_keys() {
+    let tmp = TempDirGuard::new("wal-restore-kitty-reset");
+    let opts = tmp.opts();
+    std::fs::write(
+        &opts.config_path,
+        "shell = \"/bin/sh\"\n\n[history]\nenabled = true\n",
+    )
+    .unwrap();
+
+    let tab_id;
+    {
+        let mgr1 = ServerManager::new(opts.clone()).expect("mgr1");
+        let (cid1, mut out1) = mgr1.register_client(true, None);
+        mgr1.process_client_control(
+            cid1,
+            ClientControl::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_kind: ClientKind::LocalDesktop,
+                vt_build_id: Some(vt_build_id().to_string()),
+                supports_snapshot: true,
+                dark: Some(true),
+                supports_compression: false,
+                initial_attach_size: None,
+            },
+        )
+        .await
+        .unwrap();
+        let _ = drain_available_frames(&mut out1);
+        tab_id = mgr1.workspaces_snapshot().1[0].id.clone();
+
+        mgr1.inject_tab_output(
+            &tab_id,
+            b"\x1b[=1u\x1b[>1u\x1b[>1u\x1b[>4;2m\x1b[2h\x1b[?1049h\x1b[>1u\x1b[>1u".to_vec(),
+        );
+        mgr1.flush_history().await;
+        mgr1.terminate_without_compaction();
+    }
+
+    let mgr2 = ServerManager::new(opts).expect("mgr2");
+    let (cid2, mut out2) = mgr2.register_client(true, None);
+    mgr2.process_client_control(
+        cid2,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut out2);
+    mgr2.process_client_control(
+        cid2,
+        ClientControl::AttachTab {
+            tab_id: tab_id.clone(),
+            last_seq: None,
+            prefer_snapshot: true,
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let tab2 = mgr2.tab_session(&tab_id).unwrap();
+    assert!(!tab2.is_alt_screen());
+    assert!(!tab2.is_mode_enabled(2, true));
+
+    let frames = drain_available_frames(&mut out2);
+    let ready_data = frames
+        .into_iter()
+        .find_map(|f| match f {
+            WireFrame::SnapshotChunk {
+                phase: SnapshotPhase::Ready,
+                data,
+                ..
+            } => Some(data),
+            _ => None,
+        })
+        .expect("expected SnapshotPhase::Ready");
+    let restore =
+        SnapshotRestore::from_ready_chunk(&ready_data, true, CONTINUATION_MAX_BYTES).unwrap();
+    let mut term = restore.into_terminal();
+    let replay = dorat_vt::format_vt_replay(&term, 100, false, false).unwrap();
+    let replay_str = String::from_utf8_lossy(&replay);
+    assert!(
+        !replay_str.contains("\x1b[=") && !replay_str.contains("\x1b[>4;2m"),
+        "primary screen must have clean Kitty/modifyOtherKeys state after WAL restore; got: {replay_str:?}"
+    );
+
+    // Re-entering alt-screen must also have a clean Kitty stack.
+    term.vt_write(b"\x1b[?1049h");
+    let alt_replay = dorat_vt::format_vt_replay(&term, 100, false, false).unwrap();
+    let alt_replay_str = String::from_utf8_lossy(&alt_replay);
+    assert!(
+        !alt_replay_str.contains("\x1b[="),
+        "alt screen must have clean Kitty stack after WAL restore; got: {alt_replay_str:?}"
+    );
+    mgr2.shutdown();
+}

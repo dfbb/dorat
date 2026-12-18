@@ -283,6 +283,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::KeyActionFontSizeReset => "글꼴 크기 재설정",
         StrKey::KeyActionScrollPageUp => "페이지 위로 스크롤",
         StrKey::KeyActionScrollPageDown => "페이지 아래로 스크롤",
+        StrKey::KeyActionResetTerminal => "터미널 재설정",
         StrKey::KeyActionSelectTab1 => "탭 1 선택",
         StrKey::KeyActionSelectTab2 => "탭 2 선택",
         StrKey::KeyActionSelectTab3 => "탭 3 선택",

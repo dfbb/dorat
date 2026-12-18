@@ -636,6 +636,18 @@ fn rebuild_native_menus(
         true,
         mtm,
     );
+    view_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_bound_menu_item(
+        &view_menu,
+        t(lang, KeyActionId::ResetTerminal.str_key()),
+        sel!(resetTerminal:),
+        KeyActionId::ResetTerminal,
+        keybindings,
+        Some(target),
+        0,
+        true,
+        mtm,
+    );
     view_item.setSubmenu(Some(&view_menu));
     main_menu.addItem(&view_item);
 
@@ -2773,6 +2785,16 @@ define_class!(
         #[unsafe(method(scrollPageDown:))]
         fn scroll_page_down(&self, _sender: Option<&AnyObject>) {
             scroll_active_terminal_page(1);
+        }
+
+        #[unsafe(method(resetTerminal:))]
+        fn reset_terminal(&self, _sender: Option<&AnyObject>) {
+            if let Some(rt) = active_runtime()
+                && !rt.is_recording_shortcut()
+                && !rt.has_open_modal()
+            {
+                rt.reset_active_terminal();
+            }
         }
 
         #[unsafe(method(minimizeWindow:))]

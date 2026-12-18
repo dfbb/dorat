@@ -283,6 +283,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::KeyActionFontSizeReset => "Taille par défaut",
         StrKey::KeyActionScrollPageUp => "Page précédente",
         StrKey::KeyActionScrollPageDown => "Page suivante",
+        StrKey::KeyActionResetTerminal => "Réinitialiser le terminal",
         StrKey::KeyActionSelectTab1 => "Onglet 1",
         StrKey::KeyActionSelectTab2 => "Onglet 2",
         StrKey::KeyActionSelectTab3 => "Onglet 3",

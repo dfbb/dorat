@@ -1476,7 +1476,10 @@ impl TabSession {
 
         // CRITICAL alt-screen cursor order:
         // 1. Exit alternate screen FIRST so the primary screen & its cursor are active.
+        //    Drain the alternate screen's independent 8-slot Kitty keyboard stack before leaving
+        //    (Ghostty `switchScreen` preserves per-screen `FlagStack` state across transitions).
         if inner.terminal.is_alt_screen() {
+            inner.terminal.vt_write(b"\x1b[<99u");
             if inner.terminal.is_mode_enabled(1049, false) {
                 inner.terminal.vt_write(b"\x1b[?1049l\x1b[?1047l\x1b[?47l");
             } else {
@@ -1486,8 +1489,10 @@ impl TabSession {
         // 2. Read primary-screen cursor position (0-indexed) BEFORE DECSTBM (\x1b[r) homes it.
         let (cx, cy) = inner.terminal.cursor_position();
         // 3. Feed full TUI mode reset sequence.
+        //    `\x1b[<99u` drains Ghostty's entire 8-slot Kitty keyboard `FlagStack` (and clears
+        //    `CSI =` flags), `\x1b[>4m` clears `modifyOtherKeys`, and `\x1b[2l` clears KAM.
         inner.terminal.vt_write(
-            b"\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[?2026l\x1b[<u\x1b(B\x0f\x1b[r\x1b[?25h\x1b[0m",
+            b"\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[?2026l\x1b[<99u\x1b[>4m\x1b[2l\x1b(B\x0f\x1b[r\x1b[?25h\x1b[0m",
         );
         // 4. Restore primary-screen cursor via 1-indexed CUP so new shell prompts do not overwrite row 0.
         let cup = format!("\x1b[{};{}H", usize::from(cy) + 1, usize::from(cx) + 1);

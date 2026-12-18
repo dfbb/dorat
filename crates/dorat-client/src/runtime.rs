@@ -2485,7 +2485,7 @@ impl ClientRuntime {
                 return (true, view.dirty_gen() != before);
             }
 
-            // 6. Global configurable keybindings (24 actions).
+            // 6. Global configurable keybindings (25 actions).
             if let Some(action) = view.local_config.keybindings.match_binding(mods, key) {
                 let handled = self.dispatch_keybinding_action(
                     view,
@@ -2821,6 +2821,16 @@ impl ClientRuntime {
                 let _ = view.on_scroll(rows.saturating_sub(1).max(1) as isize);
                 true
             }
+            KeyActionId::ResetTerminal => {
+                if let Some(tab_id) = view.viewed_tab_id.clone()
+                    && let Ok(f) =
+                        WireFrame::client_control(&ClientControl::ResetTerminal { tab_id })
+                {
+                    outbound.push(f);
+                    view.mark_dirty();
+                }
+                true
+            }
             other => {
                 if let Some(idx) = other.tab_index() {
                     if let Some(tab_id) = view.viewed_workspace_tabs().get(idx).map(|t| t.id.clone())
@@ -3089,6 +3099,18 @@ impl ClientRuntime {
             enqueue_create_tab(&view, view_px, cell_px, &mut outbound);
         }
         self.enqueue_outbound(outbound);
+    }
+
+    pub fn reset_active_terminal(&self) {
+        let tab_id = {
+            let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+            view.viewed_tab_id.clone()
+        };
+        if let Some(tab_id) = tab_id
+            && let Ok(f) = WireFrame::client_control(&ClientControl::ResetTerminal { tab_id })
+        {
+            let _ = self.outbound_tx.send(f);
+        }
     }
 
     pub fn close_active_tab(&self) {

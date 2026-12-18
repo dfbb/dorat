@@ -902,6 +902,9 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
         ClientControl::RestartTab {
             tab_id: "tab-1".to_string(),
         },
+        ClientControl::ResetTerminal {
+            tab_id: "tab-1".to_string(),
+        },
         ClientControl::AttachTab {
             tab_id: "tab-1".to_string(),
             last_seq: Some(42),

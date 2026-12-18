@@ -2219,6 +2219,9 @@ impl ServerManager {
             ClientControl::RestartTab { tab_id } => {
                 self.handle_restart_tab(client_id, &tab_id);
             }
+            ClientControl::ResetTerminal { tab_id } => {
+                self.handle_reset_terminal(client_id, &tab_id);
+            }
             ClientControl::AttachTab {
                 tab_id,
                 last_seq,
@@ -2867,6 +2870,18 @@ impl ServerManager {
         let ack = ServerControl::Pong { nonce: 0 };
         sender.close_with_frame(WireFrame::server_control(&ack).ok());
         self.shutdown();
+    }
+
+    fn handle_reset_terminal(self: &Arc<Self>, client_id: u64, tab_id: &str) {
+        let Some(tab) = self.tab_session(tab_id) else {
+            self.send_error_to(client_id, "tab_not_found", format!("tab not found: {tab_id}"));
+            return;
+        };
+        // Abort any incomplete escape/CSI/OSC sequence (CAN 0x18), then emit RIS (`\x1bc`) so
+        // libghostty-vt executes `fullReset()` (matching Ghostty's `.reset` action) on the server
+        // and broadcasts the exact bytes to all subscribed clients via `WireFrame::PtyOutput`.
+        let events = tab.process_pty_output(b"\x18\x1bc".to_vec());
+        self.dispatch_terminal_events(tab_id, events);
     }
 
     fn handle_restart_tab(self: &Arc<Self>, client_id: u64, tab_id: &str) {

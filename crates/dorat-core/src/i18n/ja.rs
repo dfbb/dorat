@@ -283,6 +283,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::KeyActionFontSizeReset => "フォントサイズをリセット",
         StrKey::KeyActionScrollPageUp => "上にスクロール",
         StrKey::KeyActionScrollPageDown => "下にスクロール",
+        StrKey::KeyActionResetTerminal => "ターミナルをリセット",
         StrKey::KeyActionSelectTab1 => "タブ 1 を選択",
         StrKey::KeyActionSelectTab2 => "タブ 2 を選択",
         StrKey::KeyActionSelectTab3 => "タブ 3 を選択",

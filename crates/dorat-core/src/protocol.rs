@@ -843,6 +843,9 @@ pub enum ClientControl {
     RestartTab {
         tab_id: TabId,
     },
+    ResetTerminal {
+        tab_id: TabId,
+    },
     AttachTab {
         tab_id: TabId,
         #[serde(default)]

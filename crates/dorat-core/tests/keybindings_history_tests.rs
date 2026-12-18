@@ -275,16 +275,17 @@ new_tab = 42
 }
 
 #[test]
-fn test_keybindings_24_actions_platform_defaults_equivalents_conflicts_and_toml_serde() {
-    assert_eq!(KeyActionId::ALL.len(), 24);
+fn test_keybindings_25_actions_platform_defaults_equivalents_conflicts_and_toml_serde() {
+    assert_eq!(KeyActionId::ALL.len(), 25);
     let keys: HashSet<&str> = KeyActionId::ALL.iter().map(|a| a.toml_key()).collect();
-    assert_eq!(keys.len(), 24);
+    assert_eq!(keys.len(), 25);
     for action in KeyActionId::ALL {
         assert_eq!(KeyActionId::from_toml_key(action.toml_key()), Some(action));
     }
     assert_eq!(KeyActionId::SelectTab1.toml_key(), "select_tab_1");
     assert_eq!(KeyActionId::SelectTab9.toml_key(), "select_tab_9");
     assert_eq!(KeyActionId::MinimizeWindow.toml_key(), "minimize_window");
+    assert_eq!(KeyActionId::ResetTerminal.toml_key(), "reset_terminal");
 
     // macOS defaults
     let mac = KeybindingsConfig::platform_defaults(true);
@@ -315,6 +316,13 @@ fn test_keybindings_24_actions_platform_defaults_equivalents_conflicts_and_toml_
         mac.get(KeyActionId::SelectTab9),
         Some(KeyBinding::new(KeyMods::SUPER, KeyCode::Char('9')))
     );
+    assert_eq!(
+        mac.get(KeyActionId::ResetTerminal),
+        Some(KeyBinding::new(
+            KeyMods::new(false, true, false, true),
+            KeyCode::Char('r')
+        ))
+    );
 
     // Windows defaults
     let win = KeybindingsConfig::platform_defaults(false);
@@ -344,6 +352,13 @@ fn test_keybindings_24_actions_platform_defaults_equivalents_conflicts_and_toml_
     assert_eq!(
         win.get(KeyActionId::ScrollPageDown),
         Some(KeyBinding::new(KeyMods::SHIFT, KeyCode::PageDown))
+    );
+    assert_eq!(
+        win.get(KeyActionId::ResetTerminal),
+        Some(KeyBinding::new(
+            KeyMods::new(true, false, true, false),
+            KeyCode::Char('r')
+        ))
     );
 
     // Parse & display formatting (including Cmd++, aliases, and "" unbound)
