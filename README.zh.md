@@ -4,7 +4,7 @@
 
 **专为 Coding Agent 与远程开发打造的极速原生 GPU 终端（Rust 从零编写）**
 
-单文件约 10 MB · 零 Electron · Metal & DirectX 11 · 内嵌 JetBrains Mono 与 Powerline 矢量绘制
+单文件不到 6 MB · 零 Electron · Metal & DirectX 11 · 内嵌 JetBrains Mono 与 Powerline 矢量绘制
 
 [项目主页](https://dfbb.github.io/dorat/zh/) · [最新 Release 下载](https://github.com/dfbb/dorat/releases/latest) · [English](README.md)
 
@@ -16,7 +16,7 @@
 
 现代终端要么背负沉重的浏览器运行时，要么在同时跑多个 AI Agent 时完全不知道后台哪个标签页完成了、卡住了还是在等你授权。**Dorat** 基于 `libghostty-vt`（`vt-1.1.0`）、macOS Metal 与 Windows DirectX 11 用 Rust 原生打造，兼顾极速响应、锐利排版与实时的 Coding Agent 状态感知。
 
-- **单 Rust 可执行文件（约 10 MB）** — 无 Electron、无 Chromium、无内置 WebView，拒绝臃肿的 AI 聊天侧边栏和文件树。
+- **单 Rust 可执行文件（不到 6 MB）** — 无 Electron、无 Chromium、无内置 WebView，拒绝臃肿的 AI 聊天侧边栏和文件树。
 - **开箱即用的编程字体与 Powerline** — 内嵌 `JetBrains Mono`（Regular & Bold），并以 Ghostty 风格的程序化矢量光栅化绘制 Powerline（`U+E0A0–E0D7`）、Box Drawing、Block Elements 与 Braille 微调/旋转符号，无需折腾外部字体。
 - **原生 GPU 硬件加速** — macOS Metal 与 Windows DirectX 11 渲染管线，支持像素对齐网格与光标拆分连字。
 - **开箱支持 6 大 Coding Agent** — 自动识别 **Codex**、**Claude Code**、**Antigravity (`agy`)**、**OpenCode**、**PiAgent** 与 **DSH (`dsh-tui`)**，本地与 `ssh` / `limactl` 远程环境中同样有效。

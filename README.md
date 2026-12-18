@@ -4,7 +4,7 @@
 
 **A blazing-fast, native GPU terminal built in Rust for coding agents and remote workflows.**
 
-Single ~10 MB executable · Zero Electron · Metal & DirectX 11 · Embedded JetBrains Mono & Powerline
+Single < 6 MB executable · Zero Electron · Metal & DirectX 11 · Embedded JetBrains Mono & Powerline
 
 [Homepage](https://dfbb.github.io/dorat/) · [Latest Releases](https://github.com/dfbb/dorat/releases/latest) · [简体中文](README.zh.md)
 
@@ -16,7 +16,7 @@ Single ~10 MB executable · Zero Electron · Metal & DirectX 11 · Embedded JetB
 
 Most modern terminals either ship a heavy browser runtime or leave you guessing which background tab finished, stalled, or is waiting for approval. **Dorat** is engineered from scratch in Rust on top of `libghostty-vt` (`vt-1.1.0`), Metal (macOS), and DirectX 11 (Windows) to deliver instant startup, razor-sharp typography, and real-time coding agent telemetry.
 
-- **Single ~10 MB Rust Binary** — No Electron, no Chromium, no embedded WebView, no bloated AI chat sidebar or file tree.
+- **Single < 6 MB Rust Binary** — No Electron, no Chromium, no embedded WebView, no bloated AI chat sidebar or file tree.
 - **Built-in Typography & Powerline** — Ships with embedded `JetBrains Mono` (Regular & Bold) plus Ghostty-style procedural sprite rasterization for Powerline (`U+E0A0–E0D7`), Box Drawing, Block Elements, and Braille spinners—zero external font setup required.
 - **Native GPU Acceleration** — Dedicated Metal renderer on macOS and DirectX 11 on Windows with device-pixel grid snapping and cursor-split operator ligatures.
 - **6 Coding Agents Supported Out of the Box** — Automatic state detection for **Codex**, **Claude Code**, **Antigravity (`agy`)**, **OpenCode**, **PiAgent**, and **DSH (`dsh-tui`)**, both locally and inside `ssh` / `limactl` shells.
