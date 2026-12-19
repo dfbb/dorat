@@ -1,0 +1,646 @@
+# --- Rootshell task detection manifest (MIT) ---
+# All 16 built-in long-running tasks and interactive prompts across 5 toggleable families:
+# prompts, tests, builds, infra, transfers.
+# Every rule and progress region MUST be live-anchored (enforced at compile time).
+
+version = 1
+
+# ============================================================================
+# Family: prompts (interactive password / confirmation / passphrase prompts)
+# ============================================================================
+
+[[tasks]]
+id = "prompt"
+family = "prompts"
+display_name = "Terminal"
+
+[[tasks.rules]]
+id = "sudo_password"
+state = "blocked"
+priority = 100
+region = "bottom_non_empty_lines(1)"
+visible_blocker = true
+contains = ["password"]
+line_regex = ['(?i)^(\[sudo\] )?password( for [^:]{1,64})?:\s*$']
+
+[[tasks.rules]]
+id = "ssh_hostkey"
+state = "blocked"
+priority = 100
+region = "bottom_non_empty_lines(1)"
+visible_blocker = true
+contains = ["continue connecting"]
+line_regex = ['(?i)^are you sure you want to continue connecting \(yes/no(/\[fingerprint\])?\)\?\s*$']
+
+[[tasks.rules]]
+id = "ssh_passphrase"
+state = "blocked"
+priority = 95
+region = "bottom_non_empty_lines(1)"
+visible_blocker = true
+contains = ["passphrase"]
+line_regex = ['''(?i)^enter passphrase for (key )?'?[^:]+:\s*$''']
+
+[[tasks.rules]]
+id = "git_credential"
+state = "blocked"
+priority = 95
+region = "bottom_non_empty_lines(1)"
+visible_blocker = true
+contains = ["for '"]
+line_regex = ['''(?i)^(username|password) for '[^']+':\s*$''']
+
+[[tasks.rules]]
+id = "apt_confirm"
+state = "blocked"
+priority = 90
+region = "bottom_non_empty_lines(1)"
+visible_blocker = true
+contains = ["do you want to continue"]
+line_regex = ['(?i)^do you want to continue\? \[y/n\]\s*$']
+
+[[tasks.rules]]
+id = "generic_yn"
+state = "blocked"
+priority = 10
+region = "bottom_non_empty_lines(1)"
+visible_blocker = true
+any = [
+  { contains = ["y/n"] },
+  { contains = ["yes/no"] },
+]
+line_regex = ['(?i)\S.*[\[(](y/n|yes/no|y/n/a)[\])][?:]?\s*$']
+
+# ============================================================================
+# Family: tests
+# ============================================================================
+
+[[tasks]]
+id = "pytest"
+family = "tests"
+display_name = "pytest"
+[tasks.progress]
+regex = '\[\s*(\d+)%\]'
+region = "bottom_non_empty_lines(2)"
+
+[[tasks.rules]]
+id = "summary_failed"
+state = "failed"
+priority = 120
+region = "bottom_non_empty_lines(4)"
+contains = ["failed", " in "]
+line_regex = ['^=+ .*\d+ (failed|error)[s,]?.* in \d+(\.\d+)?s.* =+$']
+
+[[tasks.rules]]
+id = "summary_passed"
+state = "done"
+priority = 110
+region = "bottom_non_empty_lines(4)"
+contains = ["passed", " in "]
+line_regex = ['^=+ \d+ passed[^=]* in \d+(\.\d+)?s.* =+$']
+
+[[tasks.rules]]
+id = "streaming"
+state = "working"
+priority = 90
+region = "bottom_non_empty_lines(1)"
+visible_working = true
+contains = ["%]"]
+line_regex = ['^\S+\.py(::\S+)?\s+.*\[\s*\d+%\]\s*$']
+not = [
+  { line_regex = ['^=+ .* in \d+(\.\d+)?s.* =+$'] },
+]
+
+[[tasks.rules]]
+id = "session_start"
+state = "working"
+priority = 80
+region = "bottom_non_empty_lines(6)"
+visible_working = true
+contains = ["test session starts"]
+line_regex = ['^=+ test session starts =+$']
+not = [
+  { line_regex = ['^=+ .* in \d+(\.\d+)?s.* =+$'] },
+]
+
+[[tasks]]
+id = "jest"
+family = "tests"
+display_name = "Jest"
+
+[[tasks.rules]]
+id = "summary_failed"
+state = "failed"
+priority = 120
+region = "bottom_non_empty_lines(6)"
+contains = ["tests:", "failed"]
+line_regex = ['^Tests:\s+.*\d+ failed.*\d+ total$']
+
+[[tasks.rules]]
+id = "summary_passed"
+state = "done"
+priority = 110
+region = "bottom_non_empty_lines(6)"
+contains = ["tests:", "total"]
+line_regex = ['^Tests:\s+.*\d+ total$']
+
+[[tasks.rules]]
+id = "running"
+state = "working"
+priority = 90
+region = "bottom_non_empty_lines(1)"
+visible_working = true
+contains = ["runs "]
+line_regex = ['^\s*RUNS\s+\S+']
+not = [
+  { contains = ["tests:"] },
+]
+
+[[tasks.rules]]
+id = "streaming"
+state = "working"
+priority = 85
+region = "bottom_non_empty_lines(1)"
+visible_working = true
+any = [
+  { contains = ["pass "] },
+  { contains = ["fail "] },
+]
+line_regex = ['^\s*(PASS|FAIL)\s+\S+\.(test|spec)\.\S+']
+not = [
+  { contains = ["tests:"] },
+]
+
+[[tasks]]
+id = "gotest"
+family = "tests"
+display_name = "go test"
+
+[[tasks.rules]]
+id = "summary_failed"
+state = "failed"
+priority = 120
+region = "bottom_non_empty_lines(4)"
+contains = ["fail"]
+line_regex = ['^FAIL(\s+\S+\s+[\d.]+s)?\s*$']
+
+[[tasks.rules]]
+id = "summary_passed"
+state = "done"
+priority = 110
+region = "bottom_non_empty_lines(4)"
+contains = ["ok "]
+line_regex = ['^ok\s+\S+\s+([\d.]+s|\(cached\))$']
+
+[[tasks.rules]]
+id = "running"
+state = "working"
+priority = 90
+region = "bottom_non_empty_lines(1)"
+visible_working = true
+contains = ["=== run"]
+line_regex = ['^=== RUN\s+\S+$']
+not = [
+  { line_regex = ['^(FAIL|ok)\s'] },
+]
+
+[[tasks]]
+id = "swifttest"
+family = "tests"
+display_name = "swift test"
+
+[[tasks.rules]]
+id = "summary_failed"
+state = "failed"
+priority = 120
+region = "bottom_non_empty_lines(4)"
+contains = ["executed", "failure"]
+line_regex = ['^\s*Executed \d+ tests?, with [1-9]\d* failures?']
+
+[[tasks.rules]]
+id = "summary_passed"
+state = "done"
+priority = 110
+region = "bottom_non_empty_lines(4)"
+contains = ["executed", "with 0 failures"]
+line_regex = ['^\s*Executed \d+ tests?, with 0 failures']
+
+[[tasks.rules]]
+id = "running"
+state = "working"
+priority = 90
+region = "bottom_non_empty_lines(1)"
+visible_working = true
+contains = ["test case"]
+line_regex = ['''^Test Case '.+' (started|passed|failed)''']
+not = [
+  { contains = ["executed"] },
+]
+
+[[tasks]]
+id = "cargotest"
+family = "tests"
+display_name = "cargo test"
+
+[[tasks.rules]]
+id = "result_failed"
+state = "failed"
+priority = 120
+region = "bottom_non_empty_lines(4)"
+contains = ["test result: failed"]
+line_regex = ['^test result: FAILED\. \d+ passed; \d+ failed']
+
+[[tasks.rules]]
+id = "result_ok"
+state = "done"
+priority = 110
+region = "bottom_non_empty_lines(4)"
+contains = ["test result: ok"]
+line_regex = ['^test result: ok\. \d+ passed']
+
+[[tasks.rules]]
+id = "streaming"
+state = "working"
+priority = 90
+region = "bottom_non_empty_lines(1)"
+visible_working = true
+contains = ["test "]
+line_regex = ['^test \S+ \.\.\. (ok|FAILED|ignored)$']
+not = [
+  { contains = ["test result:"] },
+]
+
+# ============================================================================
+# Family: builds
+# ============================================================================
+
+[[tasks]]
+id = "cargo"
+family = "builds"
+display_name = "Cargo"
+[tasks.progress]
+regex = '\] (\d+)/(\d+)'
+region = "bottom_non_empty_lines(2)"
+
+[[tasks.rules]]
+id = "compile_error"
+state = "failed"
+priority = 120
+region = "bottom_non_empty_lines(6)"
+contains = ["error"]
+line_regex = ['^error(\[E\d+\])?: .+$']
+
+[[tasks.rules]]
+id = "finished"
+state = "done"
+priority = 110
+region = "bottom_non_empty_lines(4)"
+contains = ["finished"]
+line_regex = ['^\s*Finished .* in ([\d.]+s|\d+m [\d.]+s)$']
+
+[[tasks.rules]]
+id = "compiling"
+state = "working"
+priority = 90
+region = "bottom_non_empty_lines(1)"
+visible_working = true
+any = [
+  { contains = ["compiling "] },
+  { contains = ["checking "] },
+  { contains = ["downloading "] },
+  { contains = ["building ["] },
+]
+line_regex = ['^\s*(Compiling|Checking|Downloading|Building) .+$']
+not = [
+  { line_regex = ['^\s*Finished .* in '] },
+]
+
+[[tasks]]
+id = "ninja"
+family = "builds"
+display_name = "Ninja"
+[tasks.progress]
+regex = '^\[(\d+)/(\d+)\]'
+region = "bottom_non_empty_lines(2)"
+
+[[tasks.rules]]
+id = "build_stopped"
+state = "failed"
+priority = 120
+region = "bottom_non_empty_lines(6)"
+contains = ["ninja: build stopped"]
+line_regex = ['^ninja: build stopped.*$']
+
+[[tasks.rules]]
+id = "step_failed"
+state = "failed"
+priority = 115
+region = "bottom_non_empty_lines(6)"
+contains = ["failed: "]
+line_regex = ['^FAILED: .+$']
+
+[[tasks.rules]]
+id = "stepping"
+state = "working"
+priority = 90
+region = "bottom_non_empty_lines(1)"
+visible_working = true
+contains = ["["]
+line_regex = ['^\[\d+/\d+\] \S+']
+not = [
+  { contains = ["ninja: build stopped"] },
+]
+
+[[tasks]]
+id = "xcodebuild"
+family = "builds"
+display_name = "xcodebuild"
+
+[[tasks.rules]]
+id = "build_failed"
+state = "failed"
+priority = 120
+region = "bottom_non_empty_lines(4)"
+contains = ["failed **"]
+line_regex = ['^\*\* (BUILD|TEST|ARCHIVE|CLEAN) FAILED \*\*$']
+
+[[tasks.rules]]
+id = "build_succeeded"
+state = "done"
+priority = 110
+region = "bottom_non_empty_lines(4)"
+contains = ["succeeded **"]
+line_regex = ['^\*\* (BUILD|TEST|ARCHIVE|CLEAN) SUCCEEDED \*\*$']
+
+[[tasks.rules]]
+id = "compiling"
+state = "working"
+priority = 90
+region = "bottom_non_empty_lines(3)"
+visible_working = true
+any = [
+  { contains = ["compileswift"] },
+  { contains = ["compilec "] },
+  { contains = ["swiftdriver"] },
+  { contains = ["codesign "] },
+  { contains = ["linking "] },
+  { contains = ["processinfoplistfile"] },
+]
+line_regex = ['^(CompileSwift|CompileC|SwiftDriver|Ld|CodeSign|Linking|ProcessInfoPlistFile|CompileAssetCatalog)\b']
+not = [
+  { contains = ["succeeded **"] },
+  { contains = ["failed **"] },
+]
+
+# ============================================================================
+# Family: infra
+# ============================================================================
+
+[[tasks]]
+id = "terraform"
+family = "infra"
+display_name = "Terraform"
+
+[[tasks.rules]]
+id = "error"
+state = "failed"
+priority = 120
+region = "bottom_non_empty_lines(6)"
+contains = ["error:"]
+line_regex = ['^[│╷]? ?Error: .+$']
+
+[[tasks.rules]]
+id = "apply_complete"
+state = "done"
+priority = 110
+region = "bottom_non_empty_lines(4)"
+any = [
+  { contains = ["apply complete!"] },
+  { contains = ["destroy complete!"] },
+]
+line_regex = ['^(Apply|Destroy) complete! Resources: \d+ (added|destroyed)']
+
+[[tasks.rules]]
+id = "plan_complete"
+state = "done"
+priority = 105
+region = "bottom_non_empty_lines(4)"
+contains = ["plan:"]
+line_regex = ['^Plan: \d+ to add, \d+ to change, \d+ to destroy\.$']
+
+[[tasks.rules]]
+id = "enter_value"
+state = "blocked"
+priority = 100
+region = "bottom_non_empty_lines(1)"
+visible_blocker = true
+contains = ["enter a value"]
+line_regex = ['^\s*Enter a value:\s*$']
+
+[[tasks.rules]]
+id = "working"
+state = "working"
+priority = 90
+region = "bottom_non_empty_lines(1)"
+visible_working = true
+any = [
+  { contains = ["refreshing state"] },
+  { contains = ["still creating"] },
+  { contains = ["still modifying"] },
+  { contains = ["still destroying"] },
+  { contains = ["creating..."] },
+  { contains = ["modifying..."] },
+  { contains = ["destroying..."] },
+]
+line_regex = ['(: (Creating|Modifying|Destroying|Reading)\.\.\.|Still (creating|modifying|destroying)\.\.\.|Refreshing state\.\.\.)']
+not = [
+  { contains = ["complete! resources:"] },
+]
+
+[[tasks]]
+id = "kubectl"
+family = "infra"
+display_name = "kubectl"
+
+[[tasks.rules]]
+id = "rolled_out"
+state = "done"
+priority = 110
+region = "bottom_non_empty_lines(4)"
+contains = ["successfully rolled out"]
+line_regex = ['successfully rolled out$']
+
+[[tasks.rules]]
+id = "waiting"
+state = "working"
+priority = 90
+region = "bottom_non_empty_lines(1)"
+visible_working = true
+contains = ["waiting for"]
+line_regex = ['^Waiting for (deployment|.*rollout)']
+not = [
+  { contains = ["successfully rolled out"] },
+]
+
+[[tasks]]
+id = "docker"
+family = "infra"
+display_name = "Docker"
+
+[[tasks.rules]]
+id = "build_error"
+state = "failed"
+priority = 120
+region = "bottom_non_empty_lines(6)"
+any = [
+  { contains = ["error: failed to"] },
+  { contains = ["non-zero code"] },
+]
+line_regex = ['(^ERROR: failed to (solve|build)|returned a non-zero code: \d+)']
+
+[[tasks.rules]]
+id = "image_written"
+state = "done"
+priority = 110
+region = "bottom_non_empty_lines(4)"
+any = [
+  { contains = ["writing image sha256:"] },
+  { contains = ["successfully built"] },
+  { contains = ["successfully tagged"] },
+]
+line_regex = ['(writing image sha256:|^Successfully (built|tagged) \S+)']
+
+[[tasks.rules]]
+id = "building"
+state = "working"
+priority = 90
+region = "bottom_non_empty_lines(3)"
+visible_working = true
+any = [
+  { line_regex = ['^#\d+ (\[|DONE|CACHED|extracting|sha256:)'] },
+  { line_regex = ['^Step \d+/\d+ : .+$'] },
+]
+not = [
+  { contains = ["writing image sha256:"] },
+  { contains = ["successfully built"] },
+  { contains = ["successfully tagged"] },
+  { contains = ["error: failed to"] },
+]
+
+# ============================================================================
+# Family: transfers
+# ============================================================================
+
+[[tasks]]
+id = "rsync"
+family = "transfers"
+display_name = "rsync"
+[tasks.progress]
+regex = '\s(\d+)%\s'
+region = "bottom_non_empty_lines(2)"
+
+[[tasks.rules]]
+id = "error"
+state = "failed"
+priority = 120
+region = "bottom_non_empty_lines(6)"
+contains = ["rsync error:"]
+line_regex = ['^rsync error: .+$']
+
+[[tasks.rules]]
+id = "totals"
+state = "done"
+priority = 110
+region = "bottom_non_empty_lines(4)"
+contains = ["sent ", "received "]
+line_regex = ['^sent [\d,.]+ bytes\s+received [\d,.]+ bytes\s+[\d,.]+ bytes/sec$']
+
+[[tasks.rules]]
+id = "progress"
+state = "working"
+priority = 90
+region = "bottom_non_empty_lines(1)"
+visible_working = true
+contains = ["%"]
+line_regex = ['^\s*[\d,.]+[KMG]?\s+\d+%\s+[\d.]+[kKMG]?B/s\s+[\d:]+']
+not = [
+  { contains = ["rsync error:"] },
+]
+
+[[tasks]]
+id = "wget"
+family = "transfers"
+display_name = "wget"
+[tasks.progress]
+regex = '\s(\d+)%\['
+region = "bottom_non_empty_lines(2)"
+
+[[tasks.rules]]
+id = "error"
+state = "failed"
+priority = 120
+region = "bottom_non_empty_lines(4)"
+contains = ["wget: "]
+line_regex = ['^wget: .+$']
+
+[[tasks.rules]]
+id = "saved"
+state = "done"
+priority = 110
+region = "bottom_non_empty_lines(4)"
+contains = ["saved ["]
+line_regex = ['saved \[[\d/]+\]$']
+
+[[tasks.rules]]
+id = "progress"
+state = "working"
+priority = 90
+region = "bottom_non_empty_lines(1)"
+visible_working = true
+contains = ["%["]
+line_regex = ['\d+%\[.*\]\s+[\d.,]+[KMG]?\s+[\d.]+[KMG]?B/s']
+not = [
+  { contains = ["saved ["] },
+]
+
+[[tasks]]
+id = "curl"
+family = "transfers"
+display_name = "curl"
+
+[[tasks.rules]]
+id = "error"
+state = "failed"
+priority = 120
+region = "bottom_non_empty_lines(4)"
+contains = ["curl: ("]
+line_regex = ['^curl: \(\d+\) .+$']
+
+[[tasks.rules]]
+id = "meter"
+state = "working"
+priority = 90
+region = "bottom_non_empty_lines(1)"
+visible_working = true
+contains = [":"]
+line_regex = ['^\s*\d{1,3}\s+[\d.]+[kKMGT]?\s+\d{1,3}\s+[\d.]+[kKMGT]?\s+\d+\s+\d+\s+[\d.]+[kKMGT]?\s+[\d.]+[kKMGT]?\s+[\d:-]+\s+[\d:-]+\s+[\d:-]+']
+not = [
+  { contains = ["curl: ("] },
+]
+
+[[tasks]]
+id = "scp"
+family = "transfers"
+display_name = "scp"
+[tasks.progress]
+regex = '\s(\d+)%\s'
+region = "bottom_non_empty_lines(2)"
+
+[[tasks.rules]]
+id = "progress"
+state = "working"
+priority = 90
+region = "bottom_non_empty_lines(1)"
+visible_working = true
+contains = ["eta"]
+line_regex = ['\s\d+%\s+[\d.]+[KMG]?B?\s+[\d.]+[KMG]?B/s\s+([\d:]+|--:--)( ETA)?']

@@ -1,0 +1,98 @@
+# --- Rootshell local rules (MIT) ---
+id = "omp"
+version = "2026.12.19.1"
+min_engine_version = 1
+updated_at = "2026-12-19T00:00:00Z"
+aliases = ["oh-my-pi"]
+
+[[rules]]
+id = "osc_title_blocked"
+state = "blocked"
+priority = 1100
+region = "osc_title"
+visible_blocker = true
+regex = ['^\s*\u{03C0}\s*!']
+
+[[rules]]
+id = "osc_title_working"
+state = "working"
+priority = 1050
+region = "osc_title"
+visible_working = true
+regex = ['^\s*\u{03C0}\s*[\u{2800}-\u{28FF}]']
+
+[[rules]]
+id = "tool_approval_blocked"
+state = "blocked"
+priority = 500
+region = "bottom_non_empty_lines(12)"
+visible_blocker = true
+contains = ["allow tool:"]
+any = [
+  { regex = ['(?im)^\s*(?:[│┃|]\s*)?❯\s*approve\b'] },
+  { contains = ["approve", "deny"] },
+]
+
+[[rules]]
+id = "plan_review_blocked"
+state = "blocked"
+priority = 500
+region = "bottom_non_empty_lines(12)"
+visible_blocker = true
+contains = ["plan mode - next step", "approve and execute"]
+
+[[rules]]
+id = "selection_blocker"
+state = "blocked"
+priority = 300
+region = "bottom_non_empty_lines(12)"
+visible_blocker = true
+any = [
+  { contains = ["enter select", "esc cancel"] },
+  { contains = ["enter toggle", "esc cancel"] },
+  { contains = ["⏎ confirm", "esc cancel"] },
+  { contains = ["enter confirm", "esc skip"] },
+  { contains = ["enter assign roles", "esc close"] },
+  { contains = ["smol", "fallbacks:"] },
+  { contains = ["⦸ off", "⟳ auto"] },
+]
+
+[[rules]]
+id = "spinner_working"
+state = "working"
+priority = 100
+region = "bottom_non_empty_lines(8)"
+visible_working = true
+any = [
+  { line_regex = ['^\s*[\u{2800}-\u{28FF}]\s+\S.*(?:⟦esc⟧|⟨esc⟩|\[esc\])\s*$'] },
+  { line_regex = ['^\s*[|/\\-]\s+\S.*(?:⟦esc⟧|⟨esc⟩|\[esc\])\s*$'] },
+  { line_regex = ['^\s*[\u{2800}-\u{28FF}|/\\-]\s+\S.*\(esc to cancel\)\s*$'] },
+]
+
+[[rules]]
+id = "status_bar_idle"
+state = "idle"
+priority = 80
+region = "bottom_non_empty_lines(12)"
+visible_idle = true
+any = [
+  { line_regex = ['^\s*[╭┌+][\u{2500}\-]{2,}.*?(?:\d+(?:\.\d+)?%/\d+(?:\.\d+)?\s*[kmbKMB]?|\d+(?:\.\d+)?\s*[kmbKMB]?/\?)'] },
+  { line_regex = ['^\s*\u{2570}\u{2500}\s.{2,}\u{2500}\u{256F}\s*$'] },
+  { line_regex = ['^\s*\+-\s.{2,}-\+\s*$'] },
+]
+not = [
+  { contains = ["⟦esc⟧"] },
+  { contains = ["⟨esc⟩"] },
+  { contains = ["[esc]"] },
+  { contains = ["(esc to cancel)"] },
+  { contains = ["resume this session with omp"] },
+  { contains = ["closing session"] },
+]
+
+[[rules]]
+id = "osc_title_idle"
+state = "idle"
+priority = 70
+region = "osc_title"
+visible_idle = true
+regex = ['^\s*\u{03C0}\s*[>:]']

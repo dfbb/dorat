@@ -961,6 +961,12 @@ pub enum ServerControl {
         tab_id: TabId,
         title: String,
         body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtitle: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slot_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<String>,
     },
     ClipboardWrite {
         tab_id: TabId,

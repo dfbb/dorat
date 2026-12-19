@@ -24,9 +24,10 @@ use dorat_gui::icons_atlas::{
 };
 use dorat_gui::win_chrome::{
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON,
-    HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, SHADERS_HLSL, WinRect,
-    classify_nc_hit_test, compute_cleartype_gamma_ratios, compute_maximize_client_rect,
-    vk_to_ghostty_key, win32_vk_to_key_code,
+    HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, SHADERS_HLSL, WINDOWS_TOAST_GROUP,
+    WinRect, build_toast_xml, classify_nc_hit_test, compute_cleartype_gamma_ratios,
+    compute_maximize_client_rect, escape_toast_xml, vk_to_ghostty_key, win32_vk_to_key_code,
+    windows_toast_tag,
 };
 use dorat_gui::window_state::{
     MonitorWorkArea, WINDOW_CASCADE_STEP, clamp_geometry_to_monitors, validate_external_url,
@@ -1447,4 +1448,65 @@ fn test_windows_all_fonts_and_height_targeted_ui_atlas_warp() {
     ui_atlas.clear_all(&ui_font).expect("clear_all should succeed");
     assert!(ui_atlas.get_cached(&['W'], false, false).is_none());
     assert!(ui_atlas.get_cached_at_height(&['W'], false, false, 44).is_none());
+}
+
+#[test]
+fn test_windows_toast_tag_bounded_16_chars_and_xml_escaped() {
+    assert_eq!(WINDOWS_TOAST_GROUP, "dorat");
+
+    let uuid = "550e8400-e29b-41d4-a716-446655440000";
+    let agent_slot = format!("a:{uuid}");
+    let task_slot = format!("t:{uuid}");
+    let manual_slot = format!("m:{uuid}");
+    let other_slot = "a:660e8400-e29b-41d4-a716-446655440001";
+    let long_slot = format!("custom:{}", "x".repeat(256));
+
+    let tag_a = windows_toast_tag(&agent_slot);
+    let tag_t = windows_toast_tag(&task_slot);
+    let tag_m = windows_toast_tag(&manual_slot);
+    let tag_other = windows_toast_tag(other_slot);
+    let tag_long = windows_toast_tag(&long_slot);
+
+    for tag in [&tag_a, &tag_t, &tag_m, &tag_other, &tag_long] {
+        assert!(
+            !tag.is_empty() && tag.len() <= 16 && tag.is_ascii(),
+            "toast tag `{tag}` must be non-empty ASCII and <= 16 bytes"
+        );
+    }
+
+    // Deterministic across repeated calls.
+    assert_eq!(tag_a, windows_toast_tag(&agent_slot));
+    assert_eq!(tag_t, windows_toast_tag(&task_slot));
+
+    // Distinguishes prefixes and distinct slot IDs.
+    assert!(tag_a.starts_with("a_"));
+    assert!(tag_t.starts_with("t_"));
+    assert!(tag_m.starts_with("m_"));
+    assert!(tag_long.starts_with("n_"));
+    assert_ne!(tag_a, tag_t);
+    assert_ne!(tag_a, tag_m);
+    assert_ne!(tag_t, tag_m);
+    assert_ne!(tag_a, tag_other);
+
+    // Strict XML escaping and control-character stripping.
+    let raw = "A & B <tag attr=\"x\" 'y'>\0\x07\x1b\nok";
+    let escaped = escape_toast_xml(raw);
+    assert_eq!(
+        escaped,
+        "A &amp; B &lt;tag attr=&quot;x&quot; &apos;y&apos;&gt;\nok"
+    );
+
+    let xml = build_toast_xml(
+        "Claude <Code> & Co",
+        Some("  Repo \"main\"  "),
+        "Run 'cargo test' > all",
+    );
+    assert!(xml.contains("<binding template=\"ToastGeneric\">"));
+    assert!(xml.contains("<text>Claude &lt;Code&gt; &amp; Co</text>"));
+    assert!(xml.contains("<text>Repo &quot;main&quot;</text>"));
+    assert!(xml.contains("<text>Run &apos;cargo test&apos; &gt; all</text>"));
+
+    // Blank subtitle omits the middle <text> node.
+    let xml_no_sub = build_toast_xml("Title", Some("   "), "Body");
+    assert_eq!(xml_no_sub.matches("<text>").count(), 2);
 }

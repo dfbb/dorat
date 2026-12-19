@@ -271,6 +271,48 @@ fn runtime_flag_takes_value(runtime: RuntimeKind, arg: &str) -> bool {
     }
 }
 
+fn path_parent_and_basename(path: &str) -> Option<(&str, &str)> {
+    let split = path.rfind(['/', '\\'])?;
+    let parent = path[..split].trim_end_matches(['/', '\\']);
+    let basename = &path[split + 1..];
+    (!parent.is_empty() && !basename.is_empty()).then_some((parent, basename))
+}
+
+fn bundled_cursor_or_copilot_hint(runtime_path: &str, script_path: &str) -> Option<String> {
+    if let (Some((rt_parent, _)), Some((sc_parent, sc_name))) = (
+        path_parent_and_basename(runtime_path),
+        path_parent_and_basename(script_path),
+    ) && sc_name.eq_ignore_ascii_case("index.js")
+        && rt_parent.eq_ignore_ascii_case(sc_parent)
+    {
+        let mut tail = rt_parent
+            .rsplit(['/', '\\'])
+            .filter(|component| !component.is_empty());
+        if let (Some(version), Some(versions), Some(package)) =
+            (tail.next(), tail.next(), tail.next())
+            && package.eq_ignore_ascii_case("cursor-agent")
+            && versions.eq_ignore_ascii_case("versions")
+            && !version.trim().is_empty()
+        {
+            return Some("cursor-agent".to_string());
+        }
+    }
+
+    let components: Vec<&str> = script_path
+        .split(['/', '\\'])
+        .filter(|c| !c.is_empty())
+        .collect();
+    for window in components.windows(3) {
+        if window[0].eq_ignore_ascii_case("node_modules")
+            && window[1].eq_ignore_ascii_case("@github")
+            && window[2].eq_ignore_ascii_case("copilot")
+        {
+            return Some("copilot".to_string());
+        }
+    }
+    None
+}
+
 fn normalize_script_token(token: &str) -> Option<String> {
     let base = path_basename(token).trim();
     if base.is_empty() {
@@ -327,7 +369,14 @@ pub fn extract_runtime_script_hint(argv: &[&str]) -> Option<String> {
         }
 
         if arg == "--" {
-            return argv.get(i + 1).and_then(|s| normalize_script_token(s));
+            return argv.get(i + 1).and_then(|s| {
+                if runtime == RuntimeKind::Node
+                    && let Some(bundled) = bundled_cursor_or_copilot_hint(first, s)
+                {
+                    return Some(bundled);
+                }
+                normalize_script_token(s)
+            });
         }
 
         if matches!(arg, "-e" | "--eval" | "-p" | "--print" | "-c")
@@ -372,6 +421,12 @@ pub fn extract_runtime_script_hint(argv: &[&str]) -> Option<String> {
             if runtime == RuntimeKind::Deno && arg == "eval" {
                 return None;
             }
+        }
+
+        if runtime == RuntimeKind::Node
+            && let Some(bundled) = bundled_cursor_or_copilot_hint(first, arg)
+        {
+            return Some(bundled);
         }
 
         return normalize_script_token(arg);

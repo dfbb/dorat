@@ -4,9 +4,9 @@ use regex_lite::Regex;
 
 use super::AgentApp;
 use super::manifest::{
-    Lines, ManifestInput, ManifestResult, ManifestState, after_last_horizontal_rule,
-    bottom_non_empty_lines, contains_ascii_ci_bytes, current_codex_prompt_index, detect,
-    normalize_input_text,
+    Lines, ManifestResult, ManifestState, PreprocessedScreen, after_last_horizontal_rule,
+    bottom_non_empty_lines, contains_ascii_ci_bytes, current_codex_prompt_index,
+    detect_preprocessed,
 };
 
 fn codex_reconnect_failed_regex() -> &'static Regex {
@@ -81,6 +81,68 @@ fn has_generic_tui_working_signal(lines: &Lines<'_>) -> bool {
     bottom12.lines().any(|line| spinner.is_match(line))
 }
 
+fn cursor_working_regexes() -> &'static [Regex; 2] {
+    static RES: OnceLock<[Regex; 2]> = OnceLock::new();
+    RES.get_or_init(|| {
+        [
+            Regex::new(r"(?i)\b[1-9][0-9]*\s+background\s+tasks?\b")
+                .expect("valid cursor background tasks regex"),
+            Regex::new(r"^\s*(?:⬡|⬢|[\u{2800}-\u{28FF}]+)\s+[A-Za-z\u{00C0}-\u{024F}]+\w*ing\b")
+                .expect("valid cursor spinner regex"),
+        ]
+    })
+}
+
+fn has_cursor_working_signal(lines: &Lines<'_>) -> bool {
+    let bottom6 = bottom_non_empty_lines(lines, 6);
+    if contains_ascii_ci_bytes(bottom6, "ctrl+c to stop") {
+        return true;
+    }
+    let bottom8 = bottom_non_empty_lines(lines, 8);
+    let [bg_re, spinner_re] = cursor_working_regexes();
+    let bottom5 = bottom_non_empty_lines(lines, 5);
+    bottom5.lines().any(|line| bg_re.is_match(line))
+        || bottom8.lines().any(|line| spinner_re.is_match(line))
+}
+
+fn copilot_working_regexes() -> &'static [Regex; 2] {
+    static RES: OnceLock<[Regex; 2]> = OnceLock::new();
+    RES.get_or_init(|| {
+        [
+            Regex::new(
+                r"(?i)^\s*(?:[a-z][a-z0-9 -]{0,20}\s*·\s*)*[◎◉●○\u{2801}-\u{28FF}]\s+Waiting for background agents(?:\s|·|$)",
+            )
+            .expect("valid copilot background agents regex"),
+            Regex::new(
+                r"(?im)^[ \t]*(?:[a-z][a-z0-9 -]{0,20}[ \t]*·[ \t]*)*[◎◉●○\u{2801}-\u{28FF}][ \t]+\S[^\r\n]*?(?:[ \t(]+|\r?\n[ \t]*(?:·[ \t]*)?(?:\d+(?:\.\d+)? [KMG]?i?B[ \t]+)?\(?)(?:ctrl\+c|esc esc)[ \t]+interrupt\b",
+            )
+            .expect("valid copilot interrupt footer regex"),
+        ]
+    })
+}
+
+fn has_copilot_working_signal(lines: &Lines<'_>) -> bool {
+    let bottom10 = bottom_non_empty_lines(lines, 10);
+    if contains_ascii_ci_bytes(bottom10, "esc to cancel")
+        || contains_ascii_ci_bytes(bottom10, "esc cancel")
+        || contains_ascii_ci_bytes(bottom10, "esc again to cancel")
+        || contains_ascii_ci_bytes(bottom10, "esc interrupt")
+    {
+        return true;
+    }
+    let bottom14 = bottom_non_empty_lines(lines, 14);
+    let [bg_re, interrupt_re] = copilot_working_regexes();
+    bottom14.lines().any(|line| bg_re.is_match(line)) || interrupt_re.is_match(bottom14)
+}
+
+fn has_omp_working_signal(lines: &Lines<'_>) -> bool {
+    let bottom8 = bottom_non_empty_lines(lines, 8);
+    contains_ascii_ci_bytes(bottom8, "⟦esc⟧")
+        || contains_ascii_ci_bytes(bottom8, "⟨esc⟩")
+        || contains_ascii_ci_bytes(bottom8, "[esc]")
+        || contains_ascii_ci_bytes(bottom8, "(esc to cancel)")
+}
+
 fn has_prompt_box_near_bottom(lines: &Lines<'_>) -> bool {
     let after_rule = after_last_horizontal_rule(lines);
     if contains_ascii_ci_bytes(after_rule, "goodbye")
@@ -100,11 +162,20 @@ fn has_prompt_box_near_bottom(lines: &Lines<'_>) -> bool {
     has_rule && has_prompt
 }
 
-/// Pure Rust post-classifier extending the verbatim `herdr` v3 manifests with
-/// high-precision visible-idle cues (without editing any upstream TOML).
+/// Pure Rust post-classifier extending the manifests with high-precision visible-idle cues.
 pub fn supplement_visible_idle(
     app: AgentApp,
     screen: &str,
+    osc_progress: &str,
+    raw_res: &ManifestResult,
+) -> bool {
+    let preprocessed = PreprocessedScreen::from_raw(screen, false);
+    supplement_visible_idle_preprocessed(app, &preprocessed, osc_progress, raw_res)
+}
+
+pub(crate) fn supplement_visible_idle_preprocessed(
+    app: AgentApp,
+    screen: &PreprocessedScreen,
     osc_progress: &str,
     raw_res: &ManifestResult,
 ) -> bool {
@@ -115,8 +186,7 @@ pub fn supplement_visible_idle(
         return true;
     }
 
-    let norm_screen = normalize_input_text(screen);
-    let lines = Lines::collect(&norm_screen);
+    let lines = screen.collect_lines();
 
     match app {
         AgentApp::Codex => {
@@ -165,6 +235,45 @@ pub fn supplement_visible_idle(
                 || contains_ascii_ci_bytes(bottom4, "followup")
                 || contains_ascii_ci_bytes(bottom4, "tok/s")
         }
+        AgentApp::Cursor => {
+            if has_cursor_working_signal(&lines) {
+                return false;
+            }
+            let bottom6 = bottom_non_empty_lines(&lines, 6);
+            contains_ascii_ci_bytes(bottom6, "plan, search, build anything")
+                || contains_ascii_ci_bytes(bottom6, "add a follow-up")
+                || contains_ascii_ci_bytes(bottom6, "/commands")
+                || contains_ascii_ci_bytes(bottom6, "/ commands")
+                || contains_ascii_ci_bytes(bottom6, "shift+tab")
+                || osc_progress.trim_start().starts_with("4;0")
+                || has_prompt_box_near_bottom(&lines)
+        }
+        AgentApp::Copilot => {
+            if has_copilot_working_signal(&lines) {
+                return false;
+            }
+            let bottom6 = bottom_non_empty_lines(&lines, 6);
+            contains_ascii_ci_bytes(bottom6, "type @ to mention")
+                || contains_ascii_ci_bytes(bottom6, "describe a task")
+                || contains_ascii_ci_bytes(bottom6, "enter to send")
+                || contains_ascii_ci_bytes(bottom6, "shift+tab")
+                || contains_ascii_ci_bytes(bottom6, "? for shortcuts")
+                || contains_ascii_ci_bytes(bottom6, "/help")
+                || osc_progress.trim_start().starts_with("4;0")
+                || has_prompt_box_near_bottom(&lines)
+        }
+        AgentApp::Omp => {
+            if has_omp_working_signal(&lines) {
+                return false;
+            }
+            let bottom12 = bottom_non_empty_lines(&lines, 12);
+            if contains_ascii_ci_bytes(bottom12, "resume this session with omp")
+                || contains_ascii_ci_bytes(bottom12, "closing session")
+            {
+                return false;
+            }
+            osc_progress.trim_start().starts_with("4;0") || has_prompt_box_near_bottom(&lines)
+        }
     }
 }
 
@@ -174,8 +283,15 @@ pub fn supplement_visible_idle(
 /// Callers must only invoke this when the manifest did not match `Working`, `Blocked`,
 /// or `skip_state_update`.
 pub fn detect_active_bottom_error(app: AgentApp, screen: &str) -> bool {
-    let norm_screen = normalize_input_text(screen);
-    let lines = Lines::collect(&norm_screen);
+    let preprocessed = PreprocessedScreen::from_raw(screen, false);
+    detect_active_bottom_error_preprocessed(app, &preprocessed)
+}
+
+pub(crate) fn detect_active_bottom_error_preprocessed(
+    app: AgentApp,
+    screen: &PreprocessedScreen,
+) -> bool {
+    let lines = screen.collect_lines();
     let bottom4 = bottom_non_empty_lines(&lines, 4);
     if bottom4.is_empty() {
         return false;
@@ -220,6 +336,42 @@ pub fn detect_active_bottom_error(app: AgentApp, screen: &str) -> bool {
                     || contains_ascii_ci_bytes(line, "authentication failed")
             })
         }
+        AgentApp::Cursor => {
+            if has_cursor_working_signal(&lines) {
+                return false;
+            }
+            bottom4.lines().any(|line| {
+                contains_ascii_ci_bytes(line, "fatal error:")
+                    || contains_ascii_ci_bytes(line, "api error:")
+                    || contains_ascii_ci_bytes(line, "authentication failed")
+                    || contains_ascii_ci_bytes(line, "authentication required")
+                    || contains_ascii_ci_bytes(line, "cursor agent error:")
+            })
+        }
+        AgentApp::Copilot => {
+            if has_copilot_working_signal(&lines) {
+                return false;
+            }
+            bottom4.lines().any(|line| {
+                contains_ascii_ci_bytes(line, "fatal error:")
+                    || contains_ascii_ci_bytes(line, "api error:")
+                    || contains_ascii_ci_bytes(line, "authentication failed")
+                    || contains_ascii_ci_bytes(line, "authentication required")
+                    || contains_ascii_ci_bytes(line, "not logged in")
+                    || contains_ascii_ci_bytes(line, "copilot error:")
+            })
+        }
+        AgentApp::Omp => {
+            if has_omp_working_signal(&lines) {
+                return false;
+            }
+            bottom4.lines().any(|line| {
+                contains_ascii_ci_bytes(line, "fatal error:")
+                    || contains_ascii_ci_bytes(line, "api error:")
+                    || contains_ascii_ci_bytes(line, "provider error:")
+                    || contains_ascii_ci_bytes(line, "authentication failed")
+            })
+        }
     }
 }
 
@@ -231,23 +383,24 @@ pub fn detect_active_bottom_error(app: AgentApp, screen: &str) -> bool {
 /// `Idle` coding agent without an `OSC 0` reset or `OSC 133` / `OSC 7501 state=clear`
 /// cleanly stops the bubbling animation.
 pub fn screen_shows_live_agent_ui(app: AgentApp, screen: &str) -> bool {
-    let norm_screen = normalize_input_text(screen);
-    if norm_screen.trim().is_empty() {
+    let preprocessed = PreprocessedScreen::from_raw(screen, false);
+    screen_shows_live_agent_ui_preprocessed(app, &preprocessed)
+}
+
+pub(crate) fn screen_shows_live_agent_ui_preprocessed(
+    app: AgentApp,
+    screen: &PreprocessedScreen,
+) -> bool {
+    if screen.text.trim().is_empty() {
         return false;
     }
-    let lines = Lines::collect(&norm_screen);
+    let lines = screen.collect_lines();
     let bottom8 = bottom_non_empty_lines(&lines, 8);
 
     // Evaluate screen-only manifest rules (`osc_title` and `osc_progress` intentionally empty).
-    let screen_only = detect(
-        app,
-        ManifestInput {
-            screen,
-            osc_title: "",
-            osc_progress: "",
-        },
-    )
-    .ok();
+    let screen_only = detect_preprocessed(app, screen, "", "")
+        .ok()
+        .map(|(s, _)| s);
 
     match app {
         AgentApp::ClaudeCode => {
@@ -372,7 +525,58 @@ pub fn screen_shows_live_agent_ui(app: AgentApp, screen: &str) -> bool {
                 || contains_ascii_ci_bytes(bottom8, "ttft")
                 || contains_ascii_ci_bytes(bottom8, "ctrl+c to cancel")
                 || contains_ascii_ci_bytes(bottom8, "esc to cancel")
-                || norm_screen.contains('🐋')
+                || screen.text.contains('🐋')
+                || has_prompt_box_near_bottom(&lines)
+        }
+        AgentApp::Cursor => {
+            if let Some(ref res) = screen_only
+                && res.matched_rule.is_some()
+            {
+                return true;
+            }
+            contains_ascii_ci_bytes(bottom8, "plan, search, build anything")
+                || contains_ascii_ci_bytes(bottom8, "add a follow-up")
+                || contains_ascii_ci_bytes(bottom8, "ctrl+c to stop")
+                || contains_ascii_ci_bytes(bottom8, "waiting for approval")
+                || contains_ascii_ci_bytes(bottom8, "proceed (y)")
+                || contains_ascii_ci_bytes(bottom8, "/commands")
+                || contains_ascii_ci_bytes(bottom8, "/ commands")
+                || contains_ascii_ci_bytes(bottom8, "shift+tab")
+                || has_prompt_box_near_bottom(&lines)
+        }
+        AgentApp::Copilot => {
+            if let Some(ref res) = screen_only
+                && res.matched_rule.is_some()
+            {
+                return true;
+            }
+            contains_ascii_ci_bytes(bottom8, "type @ to mention")
+                || contains_ascii_ci_bytes(bottom8, "describe a task")
+                || contains_ascii_ci_bytes(bottom8, "enter to send")
+                || contains_ascii_ci_bytes(bottom8, "shift+tab")
+                || contains_ascii_ci_bytes(bottom8, "? for shortcuts")
+                || contains_ascii_ci_bytes(bottom8, "/help")
+                || contains_ascii_ci_bytes(bottom8, "esc to cancel")
+                || contains_ascii_ci_bytes(bottom8, "esc again to cancel")
+                || has_prompt_box_near_bottom(&lines)
+        }
+        AgentApp::Omp => {
+            let bottom12 = bottom_non_empty_lines(&lines, 12);
+            if contains_ascii_ci_bytes(bottom12, "resume this session with omp")
+                || contains_ascii_ci_bytes(bottom12, "closing session")
+            {
+                return false;
+            }
+            if let Some(ref res) = screen_only
+                && res.matched_rule.is_some()
+            {
+                return true;
+            }
+            contains_ascii_ci_bytes(bottom12, "allow tool:")
+                || contains_ascii_ci_bytes(bottom12, "plan mode - next step")
+                || contains_ascii_ci_bytes(bottom8, "⟦esc⟧")
+                || contains_ascii_ci_bytes(bottom8, "⟨esc⟩")
+                || contains_ascii_ci_bytes(bottom8, "[esc]")
                 || has_prompt_box_near_bottom(&lines)
         }
     }

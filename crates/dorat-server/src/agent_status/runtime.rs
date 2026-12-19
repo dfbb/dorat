@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use dorat_core::config::DEFAULT_HIGH_OUTPUT_THRESHOLD_BYTES_PER_SEC;
-use dorat_core::workspace::{PaneRuntimeStatus, ShellState};
+use dorat_core::workspace::{PaneRuntimeStatus, ShellState, TaskState};
 use dorat_pty::ForegroundProcessInfo;
 use dorat_vt::{SemanticPromptEvent, SemanticPromptKind};
 
@@ -41,6 +41,7 @@ pub struct PaneRuntimeTracker {
     last_exit_code: Option<i32>,
     foreground_process: Option<String>,
     foreground_pgid: Option<u32>,
+    foreground_is_child: bool,
     remote_shell_session: Option<RemoteShellSession>,
     output_samples: VecDeque<(Instant, usize)>,
     high_output_threshold_bytes_per_sec: u64,
@@ -59,6 +60,7 @@ impl PaneRuntimeTracker {
             last_exit_code: None,
             foreground_process: None,
             foreground_pgid: None,
+            foreground_is_child: false,
             remote_shell_session: None,
             output_samples: VecDeque::new(),
             high_output_threshold_bytes_per_sec: high_output_threshold_bytes_per_sec.max(1),
@@ -118,10 +120,12 @@ impl PaneRuntimeTracker {
         let Some(info) = fg else {
             self.foreground_process = None;
             self.foreground_pgid = None;
+            self.foreground_is_child = false;
             self.remote_shell_session = None;
             return;
         };
         self.foreground_pgid = info.pgid;
+        self.foreground_is_child = !info.is_shell;
         let trimmed = info.name.trim();
         self.foreground_process = if trimmed.is_empty() {
             None
@@ -150,6 +154,7 @@ impl PaneRuntimeTracker {
         self.shell_state = ShellState::Unknown;
         self.foreground_process = None;
         self.foreground_pgid = None;
+        self.foreground_is_child = false;
         self.remote_shell_session = None;
         self.output_samples.clear();
     }
@@ -160,6 +165,7 @@ impl PaneRuntimeTracker {
         self.last_exit_code = None;
         self.foreground_process = None;
         self.foreground_pgid = None;
+        self.foreground_is_child = false;
         self.remote_shell_session = None;
         self.output_samples.clear();
     }
@@ -177,9 +183,14 @@ impl PaneRuntimeTracker {
             shell_state: self.shell_state,
             foreground_process: self.foreground_process.clone(),
             foreground_pgid: self.foreground_pgid,
+            foreground_is_child: self.foreground_is_child,
             output_bytes_per_sec,
             high_output,
             last_exit_code: self.last_exit_code,
+            active_agent_name: None,
+            task_state: TaskState::None,
+            task_name: None,
+            task_progress: None,
         }
     }
 

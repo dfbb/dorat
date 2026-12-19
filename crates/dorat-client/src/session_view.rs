@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dorat_core::config::{
-    Config, UrlClickMode, effective_scrollback_max_bytes, order_available_fonts,
+    Config, NotificationPolicy, UrlClickMode, effective_scrollback_max_bytes,
+    order_available_fonts,
 };
 use dorat_core::grid::{
     MIN_COLS, MIN_ROWS, ViewportTransform, compute_desktop_target_grid, compute_viewport_transform,
@@ -32,7 +33,9 @@ use dorat_core::security::MIN_REMOTE_PASSWORD_LEN;
 use dorat_core::theme::{
     ChromePalette, GhosttyTheme, derive_chrome_palette, list_available_themes, resolve_theme_spec,
 };
-use dorat_core::workspace::{TabExitState, TabId, TabMeta, Workspace, WorkspaceId};
+use dorat_core::workspace::{
+    TabAgentStatus, TabExitState, TabId, TabMeta, TaskState, Workspace, WorkspaceId,
+};
 use dorat_vt::{
     KeyAction, KeyEncoder, KeyInput, Mods, MouseAction, MouseButton, MouseEncoder, MouseInput,
     RenderFrame, RenderState, SelectionGranularity, SnapshotRestore, Terminal, TerminalConfig,
@@ -390,6 +393,8 @@ pub struct WindowSessionView {
     pub ssh_popover_scroll_offset: usize,
 
     hovered_target: Option<HitTarget>,
+    delivered_notification_slots: HashMap<TabId, Vec<String>>,
+    pending_actions: Vec<ClientAction>,
     ui_metrics_measured_for_size: Option<f32>,
     extra_theme_dirs: Vec<PathBuf>,
     state_dir: PathBuf,
@@ -514,6 +519,8 @@ impl WindowSessionView {
             ssh_popover_selected_index: 0,
             ssh_popover_scroll_offset: 0,
             hovered_target: None,
+            delivered_notification_slots: HashMap::new(),
+            pending_actions: Vec::new(),
             ui_metrics_measured_for_size: None,
             extra_theme_dirs: Vec::new(),
             state_dir: dorat_core::state_dir(),
@@ -689,6 +696,89 @@ impl WindowSessionView {
             }
         }
         min_step
+    }
+
+    pub fn drain_pending_actions(&mut self) -> Vec<ClientAction> {
+        std::mem::take(&mut self.pending_actions)
+    }
+
+    fn record_delivered_notification_slot(&mut self, tab_id: &str, slot_id: &str) {
+        let slots = self
+            .delivered_notification_slots
+            .entry(tab_id.to_string())
+            .or_default();
+        if !slots.iter().any(|s| s == slot_id) {
+            slots.push(slot_id.to_string());
+        }
+    }
+
+    fn withdraw_tab_notification_slots(
+        &mut self,
+        tab_id: &str,
+        actions: &mut Vec<ClientAction>,
+    ) {
+        if let Some(slots) = self.delivered_notification_slots.remove(tab_id)
+            && !slots.is_empty()
+        {
+            actions.push(ClientAction::WithdrawNotifications(slots));
+        }
+    }
+
+    fn withdraw_tab_notification_slots_prefix(
+        &mut self,
+        tab_id: &str,
+        prefix: &str,
+        actions: &mut Vec<ClientAction>,
+    ) {
+        let mut withdrawn = Vec::new();
+        if let Some(slots) = self.delivered_notification_slots.get_mut(tab_id) {
+            let mut i = 0;
+            while i < slots.len() {
+                if slots[i].starts_with(prefix) {
+                    withdrawn.push(slots.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            if slots.is_empty() {
+                self.delivered_notification_slots.remove(tab_id);
+            }
+        }
+        if !withdrawn.is_empty() {
+            actions.push(ClientAction::WithdrawNotifications(withdrawn));
+        }
+    }
+
+    fn withdraw_all_notification_slots_prefix(
+        &mut self,
+        prefix: &str,
+        actions: &mut Vec<ClientAction>,
+    ) {
+        let mut withdrawn = Vec::new();
+        self.delivered_notification_slots.retain(|_, slots| {
+            let mut i = 0;
+            while i < slots.len() {
+                if slots[i].starts_with(prefix) {
+                    withdrawn.push(slots.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            !slots.is_empty()
+        });
+        if !withdrawn.is_empty() {
+            actions.push(ClientAction::WithdrawNotifications(withdrawn));
+        }
+    }
+
+    fn withdraw_all_notification_slots(&mut self, actions: &mut Vec<ClientAction>) {
+        let mut withdrawn = Vec::new();
+        for (_, slots) in self.delivered_notification_slots.drain() {
+            withdrawn.extend(slots);
+        }
+        if !withdrawn.is_empty() {
+            actions.push(ClientAction::WithdrawNotifications(withdrawn));
+        }
     }
 
     /// Returns milliseconds remaining until the next active modal countdown tick at `now`,
@@ -1189,6 +1279,9 @@ impl WindowSessionView {
         self.pending_auto_attached_tab_id = None;
         self.last_sent_resize = None;
         self.sync_hold = SyncOutputHold::None;
+        let mut withdrawn = Vec::new();
+        self.withdraw_all_notification_slots(&mut withdrawn);
+        self.pending_actions.extend(withdrawn);
         for replica in self.replicas.values_mut() {
             replica.local_echo.reset_to_probing();
         }
@@ -1517,6 +1610,17 @@ impl WindowSessionView {
                 self.tabs = tabs.into_iter().map(|t| (t.id.clone(), t)).collect();
                 self.tab_sizes = tab_sizes;
 
+                // Withdraw notification slots for any tabs that disappeared from server state.
+                let stale_slot_tabs: Vec<TabId> = self
+                    .delivered_notification_slots
+                    .keys()
+                    .filter(|tid| !self.tabs.contains_key(*tid))
+                    .cloned()
+                    .collect();
+                for tid in stale_slot_tabs {
+                    self.withdraw_tab_notification_slots(&tid, &mut effects.actions);
+                }
+
                 if let Some(picker_ws) = self.icon_picker_workspace.as_deref()
                     && !self.workspaces.iter().any(|w| w.id == picker_ws)
                 {
@@ -1732,6 +1836,7 @@ impl WindowSessionView {
                 auto_closed,
             } => {
                 if auto_closed {
+                    self.withdraw_tab_notification_slots(&tab_id, &mut effects.actions);
                     self.replicas.remove(&tab_id);
                     self.remove_from_lru(&tab_id);
                     self.tabs.remove(&tab_id);
@@ -1756,6 +1861,8 @@ impl WindowSessionView {
                 }
                 if attention {
                     effects.actions.push(ClientAction::Bell);
+                } else {
+                    self.withdraw_tab_notification_slots(&tab_id, &mut effects.actions);
                 }
                 self.mark_dirty();
                 effects.actions.push(ClientAction::Redraw);
@@ -1765,6 +1872,26 @@ impl WindowSessionView {
                 status,
                 runtime_status,
             } => {
+                if !matches!(
+                    status,
+                    TabAgentStatus::Blocked | TabAgentStatus::Done | TabAgentStatus::Error
+                ) {
+                    self.withdraw_tab_notification_slots_prefix(
+                        &tab_id,
+                        "dorat-agent-",
+                        &mut effects.actions,
+                    );
+                }
+                if !matches!(
+                    runtime_status.task_state,
+                    TaskState::Blocked | TaskState::Done | TaskState::Error
+                ) {
+                    self.withdraw_tab_notification_slots_prefix(
+                        &tab_id,
+                        "dorat-task-",
+                        &mut effects.actions,
+                    );
+                }
                 if let Some(tab) = self.tabs.get_mut(&tab_id)
                     && (tab.agent_status != status || tab.runtime_status != runtime_status)
                 {
@@ -1775,11 +1902,23 @@ impl WindowSessionView {
                 }
             }
             ServerControl::DesktopNotification {
-                tab_id: _,
+                tab_id,
                 title,
                 body,
+                subtitle,
+                slot_id,
+                category: _,
             } => {
-                effects.actions.push(ClientAction::Notify { title, body });
+                if let Some(ref slot) = slot_id {
+                    self.record_delivered_notification_slot(&tab_id, slot);
+                }
+                effects.actions.push(ClientAction::Notify {
+                    tab_id,
+                    title,
+                    subtitle,
+                    body,
+                    slot_id,
+                });
             }
             ServerControl::ClipboardWrite { tab_id: _, text } => {
                 effects.actions.push(ClientAction::CopyClipboard(text));
@@ -2222,6 +2361,13 @@ impl WindowSessionView {
         cell_px: (f32, f32),
     ) -> Vec<WireFrame> {
         self.focused = focused;
+        if focused
+            && let Some(tab_id) = self.viewed_tab_id.clone()
+        {
+            let mut withdrawn = Vec::new();
+            self.withdraw_tab_notification_slots(&tab_id, &mut withdrawn);
+            self.pending_actions.extend(withdrawn);
+        }
         if self.font_preview.is_none() {
             self.last_view_px = view_px;
             self.last_cell_px = cell_px;
@@ -2277,6 +2423,9 @@ impl WindowSessionView {
         self.url_mouse_down = None;
         self.suppressed_url_mouse_down = false;
         self.context_menu = None;
+        let mut withdrawn = Vec::new();
+        self.withdraw_tab_notification_slots(&tab_id, &mut withdrawn);
+        self.pending_actions.extend(withdrawn);
         self.mark_dirty();
 
         if let Some(meta) = self.tabs.get_mut(&tab_id) {
@@ -3322,6 +3471,14 @@ impl WindowSessionView {
                 replica.local_echo.reset_to_probing();
             }
         }
+        let mut withdrawn = Vec::new();
+        if self.local_config.notifications.agent_policy == NotificationPolicy::Off {
+            self.withdraw_all_notification_slots_prefix("dorat-agent-", &mut withdrawn);
+        }
+        if self.local_config.notifications.task_policy == NotificationPolicy::Off {
+            self.withdraw_all_notification_slots_prefix("dorat-task-", &mut withdrawn);
+        }
+        self.pending_actions.extend(withdrawn);
         self.clamp_ssh_popover_state();
         self.reapply_local_theme();
     }
@@ -3352,6 +3509,14 @@ impl WindowSessionView {
             if !self.is_remote || new_eff_sb != old_eff_sb {
                 self.scrollback_max_bytes = new_eff_sb;
             }
+            let mut withdrawn = Vec::new();
+            if self.local_config.notifications.agent_policy == NotificationPolicy::Off {
+                self.withdraw_all_notification_slots_prefix("dorat-agent-", &mut withdrawn);
+            }
+            if self.local_config.notifications.task_policy == NotificationPolicy::Off {
+                self.withdraw_all_notification_slots_prefix("dorat-task-", &mut withdrawn);
+            }
+            self.pending_actions.extend(withdrawn);
             self.resolved_theme = new_theme;
             self.chrome_palette = derive_chrome_palette(&self.resolved_theme);
             self.available_themes = new_available;
@@ -3843,6 +4008,7 @@ impl WindowSessionView {
         self.icon_picker_workspace = None;
         self.pending_stop_server_confirm = false;
         self.new_tab_press = None;
+        self.withdraw_all_notification_slots(&mut effects.actions);
         self.clear_url_hover_into(&mut effects.actions);
         self.clear_pending_remember_choice();
         self.allow_edit_url_on_fail = false;
@@ -4126,6 +4292,9 @@ impl WindowSessionView {
         self.hovered_url = None;
         self.url_mouse_down = None;
         self.suppressed_url_mouse_down = false;
+        let mut withdrawn = Vec::new();
+        self.withdraw_all_notification_slots(&mut withdrawn);
+        self.pending_actions.extend(withdrawn);
     }
 
     /// Opens [`ActiveModal::RemoteLogin`], pre-filling either the active failed-login draft

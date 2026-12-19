@@ -32,7 +32,7 @@ use objc2_app_kit::{
     NSAppearanceCustomization, NSApplication, NSApplicationActivationPolicy,
     NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSBeep, NSColor,
     NSCursor, NSEvent, NSEventModifierFlags, NSEventType, NSImage, NSMenu, NSMenuItem,
-    NSPasteboard, NSPasteboardTypeString, NSRequestUserAttentionType, NSScreen, NSTextInputClient,
+    NSPasteboard, NSPasteboardTypeString, NSScreen, NSTextInputClient,
     NSTrackingRectTag, NSView, NSWindow, NSWindowDelegate, NSWindowOcclusionState,
     NSWindowStyleMask, NSWindowTitleVisibility,
 };
@@ -45,6 +45,7 @@ use objc2_quartz_core::CALayer;
 
 use crate::icons_atlas::{app_icon_png_for_workspace, resolve_workspace_app_icon_index};
 use crate::macos::metal::MetalRenderer;
+use crate::macos::notifications::MacNotificationCenter;
 use crate::single_instance::{
     SingleInstanceBindError, SingleInstanceCmd, SingleInstanceServer, try_notify_existing_gui,
 };
@@ -157,6 +158,7 @@ struct AppState {
     app_quitting_confirmed: bool,
     launch_error: Option<GuiError>,
     menu_handler: Option<Retained<DoratMenuHandler>>,
+    notification_center: Option<MacNotificationCenter>,
     _app_delegate: Option<Retained<DoratAppDelegate>>,
     _single_instance: Option<SingleInstanceServer>,
 }
@@ -262,6 +264,10 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
         mtm,
     );
 
+    let notification_center = MacNotificationCenter::new(Arc::new(|tab_id| {
+        focus_tab_from_notification(tab_id);
+    }));
+
     APP_STATE.with(|cell| {
         *cell.borrow_mut() = Some(AppState {
             opts,
@@ -282,6 +288,7 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
             app_quitting_confirmed: false,
             launch_error: None,
             menu_handler: Some(menu_handler),
+            notification_center: Some(notification_center),
             _app_delegate: Some(app_delegate),
             _single_instance: Some(single_instance),
         });
@@ -296,6 +303,7 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
     // Cleanly tear down remaining window runtimes and single-instance socket if AppKit returns.
     let launch_error = APP_STATE.with(|cell| {
         if let Some(mut state) = cell.borrow_mut().take() {
+            state.notification_center.take();
             state._single_instance.take();
             for (_, entry) in state.windows.drain() {
                 entry.runtime.close();
@@ -1703,6 +1711,33 @@ fn detect_dark_appearance(view: &NSView) -> bool {
     name.contains("Dark")
 }
 
+fn focus_tab_from_notification(tab_id: TabId) {
+    let target = with_app_state(|state| {
+        let wid = state
+            .active_window_id
+            .filter(|id| state.windows.contains_key(id))
+            .or_else(|| state.windows.keys().next().copied())?;
+        let entry = state.windows.get_mut(&wid)?;
+        entry.is_visible = true;
+        let (vp, cell) = entry_viewport_and_cell(entry);
+        Some((entry.window.clone(), Arc::clone(&entry.runtime), vp, cell))
+    })
+    .flatten();
+
+    if let Some((window, rt, vp, cell)) = target {
+        if window.isMiniaturized() {
+            window.deminiaturize(None);
+        }
+        window.makeKeyAndOrderFront(None);
+        if let Some(mtm) = MainThreadMarker::new() {
+            let app = NSApplication::sharedApplication(mtm);
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        }
+        rt.handle_hit_target(HitTarget::Tab(tab_id), vp, cell);
+    }
+}
+
 fn process_window_wake(window_id: u64) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -1720,6 +1755,17 @@ fn process_window_wake(window_id: u64) {
         return;
     };
 
+    enum NotifyOp {
+        Deliver {
+            tab_id: TabId,
+            title: String,
+            subtitle: Option<String>,
+            body: String,
+            slot_id: Option<String>,
+        },
+        Withdraw(Vec<String>),
+    }
+
     let mut open_windows = 0usize;
     let mut close_this = false;
     let mut minimize_this = false;
@@ -1727,7 +1773,7 @@ fn process_window_wake(window_id: u64) {
     let mut open_config_paths: Vec<PathBuf> = Vec::new();
     let mut open_external_urls: Vec<String> = Vec::new();
     let mut copy_texts: Vec<String> = Vec::new();
-    let mut notifications: Vec<(String, String)> = Vec::new();
+    let mut notify_ops: Vec<NotifyOp> = Vec::new();
     let mut request_font_list = false;
     let mut request_all_font_list = false;
     let mut font_preview_update: Option<Option<String>> = None;
@@ -1747,8 +1793,25 @@ fn process_window_wake(window_id: u64) {
             ClientAction::Redraw => {}
             ClientAction::OpenNewWindow => open_windows += 1,
             ClientAction::CopyClipboard(text) => copy_texts.push(text),
-            ClientAction::Notify { title, body } => {
-                notifications.push((title, body));
+            ClientAction::Notify {
+                tab_id,
+                title,
+                subtitle,
+                body,
+                slot_id,
+            } => {
+                notify_ops.push(NotifyOp::Deliver {
+                    tab_id,
+                    title,
+                    subtitle,
+                    body,
+                    slot_id,
+                });
+            }
+            ClientAction::WithdrawNotifications(slot_ids) => {
+                if !slot_ids.is_empty() {
+                    notify_ops.push(NotifyOp::Withdraw(slot_ids));
+                }
             }
             ClientAction::Bell => ring_bell = true,
             ClientAction::OpenConfigFile(path) => open_config_paths.push(path),
@@ -1776,8 +1839,34 @@ fn process_window_wake(window_id: u64) {
     for text in copy_texts {
         write_clipboard(&text);
     }
-    for (title, body) in notifications {
-        deliver_macos_notification(mtm, &title, &body);
+    if !notify_ops.is_empty() {
+        with_app_state(|state| {
+            if let Some(center) = state.notification_center.as_ref() {
+                for op in notify_ops {
+                    match op {
+                        NotifyOp::Deliver {
+                            tab_id,
+                            title,
+                            subtitle,
+                            body,
+                            slot_id,
+                        } => {
+                            center.deliver(
+                                mtm,
+                                &tab_id,
+                                &title,
+                                subtitle.as_deref(),
+                                &body,
+                                slot_id.as_deref(),
+                            );
+                        }
+                        NotifyOp::Withdraw(slot_ids) => {
+                            center.withdraw(&slot_ids);
+                        }
+                    }
+                }
+            }
+        });
     }
     if ring_bell {
         NSBeep();
@@ -2419,50 +2508,6 @@ fn read_clipboard() -> Option<String> {
     Some(ns.to_string())
 }
 
-fn sanitize_notification_text(s: &str, fallback: &str) -> String {
-    let cleaned: String = s
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(256)
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        fallback.to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn deliver_macos_notification(mtm: MainThreadMarker, title: &str, body: &str) {
-    let safe_title = sanitize_notification_text(title, "dorat");
-    let safe_body = sanitize_notification_text(body, "Terminal activity");
-    tracing::info!(title = %safe_title, body = %safe_body, "terminal desktop notification");
-
-    let app = NSApplication::sharedApplication(mtm);
-    if !app.isActive() {
-        app.requestUserAttention(NSRequestUserAttentionType::InformationalRequest);
-    }
-
-    // Pass strings strictly via argv (never script interpolation) so arbitrary terminal output
-    // cannot inject AppleScript and bare CLI binaries never crash UNUserNotificationCenter.
-    let _ = Command::new("/usr/bin/osascript")
-        .args([
-            "-e",
-            "on run argv",
-            "-e",
-            "display notification (item 2 of argv) with title (item 1 of argv)",
-            "-e",
-            "end run",
-            "--",
-            &safe_title,
-            &safe_body,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-}
-
 // ---------------------------------------------------------------------------
 // DoratAppDelegate (NSApplicationDelegate)
 // ---------------------------------------------------------------------------
@@ -2578,6 +2623,7 @@ define_class!(
         fn will_terminate(&self, _notification: &NSNotification) {
             save_all_window_geometries();
             with_app_state(|state| {
+                state.notification_center.take();
                 state._single_instance.take();
                 for (_, entry) in state.windows.drain() {
                     entry.runtime.close();

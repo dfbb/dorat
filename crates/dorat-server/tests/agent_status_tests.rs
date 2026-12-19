@@ -70,6 +70,9 @@ fn test_all_three_bundled_manifests_compile_with_regex_lite() {
         AgentApp::OpenCode,
         AgentApp::PiAgent,
         AgentApp::Dsh,
+        AgentApp::Cursor,
+        AgentApp::Copilot,
+        AgentApp::Omp,
     ] {
         let manifest = bundled_manifest(app)
             .unwrap_or_else(|e| panic!("bundled manifest for {app:?} failed to compile: {e}"));
@@ -488,19 +491,21 @@ fn test_osc7501_precedence_root_only_clear_and_trailing_idle_latch() {
         assert!(tracker.osc_store().get("sub2").is_some());
         assert!(tracker.is_osc_active());
 
-        // Empty-id Clear releases osc_active and immediately falls back to screen detection
-        // while Codex is still running (`› ` -> Idle), matching WispTerm `screen_detect.zig:117-122`.
+        // Empty-id Clear releases osc_active and enforces OSC 7501 anti-resurrection:
+        // because Codex already proved it speaks OSC 7501 on this pane, residual screen
+        // frames cannot resurrect it via screen-manifest fallback after Clear.
         let t_clear = t0 + Duration::from_millis(200);
         with_ctx(t_clear, false, codex_fg.clone(), idle_screen, |ctx_after| {
             assert_eq!(
                 tracker.on_program_status(osc_report("", ProgramStatusState::Clear), ctx_after),
-                TabAgentStatus::Idle
+                TabAgentStatus::None
             );
             assert!(!tracker.is_osc_active());
             assert!(tracker.osc_store().is_empty());
+            assert!(tracker.osc_store().has_reported_agent(AgentApp::Codex));
         });
 
-        // Empty-id Clear after returning to shell drops cleanly to None.
+        // Empty-id Clear after returning to shell remains cleanly None.
         let t_shell = t0 + Duration::from_millis(400);
         with_ctx(t_shell, false, shell_fg.clone(), "$ ", |ctx_shell| {
             assert_eq!(
@@ -1205,10 +1210,19 @@ fn test_ssh_osc7501_idle_clear_stops_bubbling_even_with_stale_title() {
             },
         );
 
-        // Relaunching the agent with a fresh OSC 0 title (even identical text) re-detects it.
+        // Under OSC 7501 anti-resurrection, a replayed/stale OSC 0 title alone must NOT
+        // resurrect an agent that already reported via OSC 7501; a fresh OSC 7501 report
+        // cleanly re-activates it instead.
         let t3 = t2 + Duration::from_secs(2);
         with_ctx(t3, true, ssh_fg.clone(), live_screen, |ctx| {
-            assert_eq!(tracker.on_title_changed(osc_title, ctx), TabAgentStatus::Idle);
+            assert_eq!(tracker.on_title_changed(osc_title, ctx), TabAgentStatus::None);
+            assert_eq!(tracker.detected_agent(), None);
+            let mut relaunch = osc_report("", ProgramStatusState::Idle);
+            relaunch.app = app_name.to_string();
+            assert_eq!(
+                tracker.on_program_status(relaunch, ctx),
+                TabAgentStatus::Idle
+            );
             assert_eq!(tracker.detected_agent(), Some(expected_app));
         });
     }
@@ -1689,4 +1703,1498 @@ fn opencode_piagent_and_dsh_detection_and_lima_idle_liveness() {
             },
         );
     }
+}
+
+#[test]
+fn cursor_and_copilot_detection_and_remote_liveness() {
+    assert_eq!(AgentApp::from_process_name("cursor"), Some(AgentApp::Cursor));
+    assert_eq!(
+        AgentApp::from_process_name("cursor-agent"),
+        Some(AgentApp::Cursor)
+    );
+    assert_eq!(
+        AgentApp::from_process_name("cursor-agent.cmd"),
+        Some(AgentApp::Cursor)
+    );
+    assert_eq!(
+        AgentApp::from_process_name("copilot"),
+        Some(AgentApp::Copilot)
+    );
+    assert_eq!(
+        AgentApp::from_process_name("github-copilot"),
+        Some(AgentApp::Copilot)
+    );
+    assert_eq!(AgentApp::from_process_name("ghcs"), Some(AgentApp::Copilot));
+
+    let t0 = Instant::now();
+    let ssh_fg = Some(fg_proc("ssh", None, false));
+
+    // 1. Cursor CLI: spinner/ctrl+c working -> write_file approval blocked -> idle debounce -> Done -> SSH Idle liveness -> error.
+    let mut cursor = TabAgentStatusTracker::new();
+    let cursor_fg = Some(fg_proc("node", Some("cursor-agent"), false));
+    with_ctx(
+        t0,
+        true,
+        cursor_fg.clone(),
+        "⬡ Planning changes...\nctrl+c to stop",
+        |ctx| {
+            assert_eq!(cursor.note_pty_output(ctx), TabAgentStatus::Working);
+            assert_eq!(cursor.detected_agent(), Some(AgentApp::Cursor));
+        },
+    );
+    let t1 = t0 + Duration::from_millis(300);
+    with_ctx(
+        t1,
+        true,
+        cursor_fg.clone(),
+        "Write to this file?\nProceed (y)  Reject & propose changes  Esc or n or p",
+        |ctx| {
+            assert_eq!(cursor.note_pty_output(ctx), TabAgentStatus::Blocked);
+        },
+    );
+    let t2 = t1 + Duration::from_millis(300);
+    with_ctx(
+        t2,
+        false,
+        cursor_fg.clone(),
+        "⠋ Applying edits\n2 background tasks",
+        |ctx| {
+            assert_eq!(cursor.note_pty_output(ctx), TabAgentStatus::Working);
+        },
+    );
+    let cursor_idle = "────────────────────────────────────────\n> Add a follow-up\n────────────────────────────────────────\n/commands  Shift+Tab mode";
+    let t3 = t2 + Duration::from_millis(300);
+    with_ctx(t3, false, ssh_fg.clone(), cursor_idle, |ctx| {
+        assert_eq!(cursor.note_pty_output(ctx), TabAgentStatus::Working);
+    });
+    with_ctx(
+        t3 + Duration::from_millis(500),
+        false,
+        ssh_fg.clone(),
+        cursor_idle,
+        |ctx| {
+            assert_eq!(cursor.on_timer_tick(ctx), TabAgentStatus::Done);
+        },
+    );
+    with_ctx(
+        t3 + Duration::from_secs(1),
+        true,
+        ssh_fg.clone(),
+        cursor_idle,
+        |ctx| {
+            assert_eq!(cursor.on_focus_changed(true, ctx), TabAgentStatus::Idle);
+        },
+    );
+    for tick in 1..=4 {
+        with_ctx(
+            t3 + Duration::from_secs(1 + tick),
+            true,
+            ssh_fg.clone(),
+            cursor_idle,
+            |ctx| {
+                assert_eq!(cursor.on_timer_tick(ctx), TabAgentStatus::Idle);
+            },
+        );
+    }
+    with_ctx(
+        t3 + Duration::from_secs(6),
+        true,
+        cursor_fg,
+        "API Error: rate limit exceeded\n",
+        |ctx| {
+            assert_eq!(cursor.note_pty_output(ctx), TabAgentStatus::Error);
+        },
+    );
+
+    // Cursor title detection inside SSH/remote shell.
+    let mut cursor_remote = TabAgentStatusTracker::new();
+    with_ctx(t0, true, ssh_fg.clone(), cursor_idle, |ctx| {
+        assert_eq!(
+            cursor_remote.on_title_changed("Cursor Agent — dorat", ctx),
+            TabAgentStatus::Idle
+        );
+        assert_eq!(cursor_remote.detected_agent(), Some(AgentApp::Cursor));
+    });
+
+    // 2. GitHub Copilot CLI: working footer -> selection blocker -> idle debounce -> Done -> SSH Idle liveness -> error.
+    let mut copilot = TabAgentStatusTracker::new();
+    let copilot_fg = Some(fg_proc("copilot", None, false));
+    with_ctx(
+        t0,
+        true,
+        copilot_fg.clone(),
+        "◎ Running tests (ctrl+c interrupt)\nEsc to cancel",
+        |ctx| {
+            assert_eq!(copilot.note_pty_output(ctx), TabAgentStatus::Working);
+            assert_eq!(copilot.detected_agent(), Some(AgentApp::Copilot));
+        },
+    );
+    with_ctx(
+        t1,
+        true,
+        copilot_fg.clone(),
+        "Allow running shell command?\nEnter to select · Esc to cancel",
+        |ctx| {
+            assert_eq!(copilot.note_pty_output(ctx), TabAgentStatus::Blocked);
+        },
+    );
+    with_ctx(
+        t2,
+        false,
+        copilot_fg.clone(),
+        "◉ Waiting for background agents · 1 running",
+        |ctx| {
+            assert_eq!(copilot.note_pty_output(ctx), TabAgentStatus::Working);
+        },
+    );
+    let copilot_idle = "────────────────────────────────────────\n❯ Type @ to mention files\n────────────────────────────────────────\nShift+Tab cycle mode  Enter to send";
+    with_ctx(t3, false, ssh_fg.clone(), copilot_idle, |ctx| {
+        assert_eq!(copilot.note_pty_output(ctx), TabAgentStatus::Working);
+    });
+    with_ctx(
+        t3 + Duration::from_millis(500),
+        false,
+        ssh_fg.clone(),
+        copilot_idle,
+        |ctx| {
+            assert_eq!(copilot.on_timer_tick(ctx), TabAgentStatus::Done);
+        },
+    );
+    with_ctx(
+        t3 + Duration::from_secs(1),
+        true,
+        ssh_fg.clone(),
+        copilot_idle,
+        |ctx| {
+            assert_eq!(copilot.on_focus_changed(true, ctx), TabAgentStatus::Idle);
+        },
+    );
+    for tick in 1..=4 {
+        with_ctx(
+            t3 + Duration::from_secs(1 + tick),
+            true,
+            ssh_fg.clone(),
+            copilot_idle,
+            |ctx| {
+                assert_eq!(copilot.on_timer_tick(ctx), TabAgentStatus::Idle);
+            },
+        );
+    }
+    with_ctx(
+        t3 + Duration::from_secs(6),
+        true,
+        copilot_fg,
+        "Authentication failed: please run copilot login\n",
+        |ctx| {
+            assert_eq!(copilot.note_pty_output(ctx), TabAgentStatus::Error);
+        },
+    );
+
+    // Copilot title detection inside SSH/remote shell.
+    let mut copilot_remote = TabAgentStatusTracker::new();
+    with_ctx(t0, true, ssh_fg, copilot_idle, |ctx| {
+        assert_eq!(
+            copilot_remote.on_title_changed("GitHub Copilot", ctx),
+            TabAgentStatus::Idle
+        );
+        assert_eq!(copilot_remote.detected_agent(), Some(AgentApp::Copilot));
+    });
+}
+
+
+// ============================================================================
+// Track 2 & Track 4/#23 Wave 1 Tests:
+// Multiplexer preprocessing, 9 manifests, prompt summary, notifications,
+// task detection, OSC 7501 anti-resurrection, foreground_is_child, active_agent_name.
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn with_pctx<R>(
+    now: Instant,
+    is_focused: bool,
+    fg: Option<ForegroundProcessInfo>,
+    screen: &str,
+    alt_screen: bool,
+    cols: usize,
+    f: impl FnOnce(&dorat_server::agent_status::PerceptionContext<'_>) -> R,
+) -> R {
+    let probe = |_: &dyn Fn(&str) -> bool| fg.clone();
+    let read = || Some(screen.to_string());
+    let is_alt = || alt_screen;
+    let get_cols = || cols;
+    let ctx = dorat_server::agent_status::PerceptionContext {
+        now,
+        is_focused,
+        probe_foreground: &probe,
+        read_screen: &read,
+        is_alt_screen: &is_alt,
+        screen_cols: &get_cols,
+    };
+    f(&ctx)
+}
+
+#[test]
+fn test_strip_pane_border_skips_ascii_pipe_and_strips_single_layer() {
+    use dorat_server::agent_status::manifest::{PreprocessedScreen, strip_pane_border};
+
+    // 1. ASCII '|' Markdown table must NEVER be stripped.
+    let markdown = [
+        "| Col A | Col B |",
+        "| ----- | ----- |",
+        "| 1     | 2     |",
+        "| 3     | 4     |",
+        "| 5     | 6     |",
+        "| 7     | 8     |",
+    ];
+    let (out_md, changed_md) = strip_pane_border(&markdown);
+    assert!(!changed_md, "ASCII '|' must never be stripped");
+    assert_eq!(out_md, markdown);
+
+    // 2. Zellij left+right '│' frame strips strictly ONE outer layer, preserving inner box.
+    let zellij = [
+        "╭────────────────────────╮",
+        "│  ╭──────────────────╮  │",
+        "│  │ Inner dialog     │  │",
+        "│  │ 1. Yes           │  │",
+        "│  │ 2. No            │  │",
+        "│  ╰──────────────────╯  │",
+        "│ ❯                      │",
+        "╰────────────────────────╯",
+    ];
+    let (out_z, changed_z) = strip_pane_border(&zellij);
+    assert!(changed_z);
+    assert!(
+        out_z[2].contains("│ Inner dialog     │"),
+        "nested inner box must survive single-layer peel: {:?}",
+        out_z[2]
+    );
+    assert!(
+        out_z[6].trim() == "❯",
+        "outer left+right borders stripped cleanly: {:?}",
+        out_z[6]
+    );
+
+    // 3. herdr sidebar layout: divider at column 10 strips sidebar text and exposes right pane.
+    let herdr = [
+        "1 claude  │ ──────────────────",
+        "2 codex   │ ❯ hello",
+        "3 shell   │ ──────────────────",
+        "          │ ? for shortcuts",
+        "          │ ready",
+        "          │ idle",
+    ];
+    let (out_h, changed_h) = strip_pane_border(&herdr);
+    assert!(changed_h);
+    assert_eq!(out_h[1].trim(), "❯ hello");
+
+    // 4. Heavy '┃' and double '║' tmux borders work identically and mark had_multiplexer_chrome.
+    let heavy_raw = "┃ line 1 ┃\n┃ line 2 ┃\n┃ line 3 ┃\n┃ line 4 ┃\n┃ ❯      ┃\n";
+    let pre = PreprocessedScreen::from_raw(heavy_raw, true);
+    assert!(pre.had_multiplexer_chrome);
+    assert!(
+        !pre.alt_screen_is_agent_owned(),
+        "multiplexer chrome means alt-screen is owned by mux, not agent"
+    );
+    assert!(pre.text.contains("❯"));
+}
+
+#[test]
+fn test_blank_tmux_status_bar_preserves_line_indices() {
+    use dorat_server::agent_status::manifest::{PreprocessedScreen, blank_tmux_status_bar};
+
+    // Bottom tmux status bar.
+    let mut bottom_lines = vec![
+        "line 0".to_string(),
+        "line 1".to_string(),
+        "[0] 0:opencode* \"✳ Claude Code\" 14:32 19-Dec-26".to_string(),
+    ];
+    assert!(blank_tmux_status_bar(&mut bottom_lines));
+    assert_eq!(bottom_lines.len(), 3, "line count must not shrink");
+    assert_eq!(bottom_lines[0], "line 0");
+    assert_eq!(bottom_lines[2], "");
+
+    // Top tmux status bar (`status-position top`).
+    let mut top_lines = vec![
+        "[dev] 0:zsh- 1:codex* \"host\" 09:05 19-Dec-26".to_string(),
+        "actual content".to_string(),
+    ];
+    assert!(blank_tmux_status_bar(&mut top_lines));
+    assert_eq!(top_lines.len(), 2);
+    assert_eq!(top_lines[0], "");
+    assert_eq!(top_lines[1], "actual content");
+
+    // PreprocessedScreen reports had_multiplexer_chrome and !alt_screen_is_agent_owned.
+    let raw = "actual content\n[0] 0:opencode* \"host\" 14:32 19-Dec-26\n";
+    let pre = PreprocessedScreen::from_raw(raw, true);
+    assert!(pre.had_multiplexer_chrome);
+    assert!(!pre.alt_screen_is_agent_owned());
+    assert!(!pre.text.contains("opencode"));
+    assert_eq!(pre.text.lines().count(), 2);
+}
+
+#[test]
+fn test_new_prompt_box_regions_and_is_live_anchored() {
+    use dorat_server::agent_status::manifest::Region;
+
+    // 1. Exhaustive is_live_anchored truth table.
+    for live in [
+        Region::AfterLastPromptMarker,
+        Region::CurrentPromptBlockMarker,
+        Region::AfterCurrentPromptBlockMarker,
+        Region::PromptBoxBody,
+        Region::LastNonEmptyAbovePromptBox,
+        Region::LastBlockAbovePromptBox,
+        Region::AfterLastHorizontalRule,
+        Region::BottomLines(5),
+        Region::BottomNonEmptyLines(10),
+        Region::BottomNonEmptyLinesAbovePromptBox(10),
+    ] {
+        assert!(live.is_live_anchored(), "{live:?} should be live-anchored");
+    }
+    for non_live in [
+        Region::WholeRecent,
+        Region::OscTitle,
+        Region::OscProgress,
+        Region::BeforeCurrentPromptMarker,
+        Region::AbovePromptBox,
+        Region::WholeRecentWithoutCurrentPromptMarker,
+        Region::TopNonEmptyLines(20),
+    ] {
+        assert!(
+            !non_live.is_live_anchored(),
+            "{non_live:?} must NOT be live-anchored"
+        );
+    }
+
+    // 2. last_block_above_prompt_box preserves hanging wrapped continuations.
+    let wrapped = concat!(
+        "  older entry line\n",
+        "  ✻ Waiting for 2 background\n",
+        "    agents to finish\n",
+        "────────────────────\n",
+        "❯ \n",
+        "────────────────────\n",
+        "? for shortcuts\n",
+    );
+    let input = ManifestInput {
+        screen: wrapped,
+        osc_title: "",
+        osc_progress: "",
+    };
+    let last_block = region_of(input, "last_block_above_prompt_box").expect("last_block");
+    assert!(last_block.contains("Waiting for 2 background"));
+    assert!(last_block.contains("agents to finish"));
+    assert!(!last_block.contains("older entry line"));
+
+    // 3. bottom_non_empty_lines_above_prompt_box(2) counts from prompt box upward and degrades cleanly.
+    let above2 =
+        region_of(input, "bottom_non_empty_lines_above_prompt_box(2)").expect("above2");
+    assert!(above2.contains("Waiting for 2 background"));
+    assert!(above2.contains("agents to finish"));
+    assert!(!above2.contains("? for shortcuts"));
+
+    let no_box = ManifestInput {
+        screen: "row 1\nrow 2\nrow 3\n",
+        osc_title: "",
+        osc_progress: "",
+    };
+    let degraded = region_of(no_box, "bottom_non_empty_lines_above_prompt_box(2)").expect("deg");
+    assert!(degraded.contains("row 2"));
+    assert!(degraded.contains("row 3"));
+    assert!(!degraded.contains("row 1"));
+}
+
+#[test]
+fn test_all_9_bundled_manifests_compile_and_rootshell_local_rules_match() {
+    for app in [
+        AgentApp::Codex,
+        AgentApp::ClaudeCode,
+        AgentApp::Antigravity,
+        AgentApp::OpenCode,
+        AgentApp::PiAgent,
+        AgentApp::Dsh,
+        AgentApp::Cursor,
+        AgentApp::Copilot,
+        AgentApp::Omp,
+    ] {
+        let m = bundled_manifest(app).unwrap_or_else(|e| panic!("{app:?} failed: {e}"));
+        assert!(!m.rules.is_empty());
+    }
+
+    // Claude *_local rules: background_agents_working_local & spinner_tokens_working_local.
+    let claude_bg = "\
+✻ Waiting for 3 background
+  agents to finish
+────────────────────
+❯ 
+────────────────────
+? for shortcuts
+";
+    let res = detect(
+        AgentApp::ClaudeCode,
+        ManifestInput {
+            screen: claude_bg,
+            osc_title: "",
+            osc_progress: "",
+        },
+    )
+    .unwrap();
+    assert_eq!(res.state, ManifestState::Working);
+    assert_eq!(
+        res.matched_rule.as_deref(),
+        Some("background_agents_working_local")
+    );
+
+    // Codex *_local rules: clipped_approval_blocker_local & live_composer_idle_local.
+    let codex_clipped = "Would you like to run `rm -rf build`?\nPress enter to confirm\n";
+    let res = detect(
+        AgentApp::Codex,
+        ManifestInput {
+            screen: codex_clipped,
+            osc_title: "",
+            osc_progress: "",
+        },
+    )
+    .unwrap();
+    assert_eq!(res.state, ManifestState::Blocked);
+    assert_eq!(
+        res.matched_rule.as_deref(),
+        Some("clipped_approval_blocker_local")
+    );
+
+    let codex_idle = "› \ngpt-5.4 high · context 42% used\n";
+    let res = detect(
+        AgentApp::Codex,
+        ManifestInput {
+            screen: codex_idle,
+            osc_title: "",
+            osc_progress: "",
+        },
+    )
+    .unwrap();
+    assert_eq!(res.state, ManifestState::Idle);
+    assert!(res.visible_idle);
+
+    // Antigravity *_local rule: approval_tray_blocked_local.
+    let agy_tray = "Action Required\n  y/n approve/reject\n";
+    let res = detect(
+        AgentApp::Antigravity,
+        ManifestInput {
+            screen: agy_tray,
+            osc_title: "",
+            osc_progress: "",
+        },
+    )
+    .unwrap();
+    assert_eq!(res.state, ManifestState::Blocked);
+    assert_eq!(
+        res.matched_rule.as_deref(),
+        Some("approval_tray_blocked_local")
+    );
+
+    // Cursor *_local rule: question_dialog_blocked_local.
+    let cursor_q = "Choose target:\nSpace select · Enter next/submit\n";
+    let res = detect(
+        AgentApp::Cursor,
+        ManifestInput {
+            screen: cursor_q,
+            osc_title: "",
+            osc_progress: "",
+        },
+    )
+    .unwrap();
+    assert_eq!(res.state, ManifestState::Blocked);
+    assert_eq!(
+        res.matched_rule.as_deref(),
+        Some("question_dialog_blocked_local")
+    );
+
+    // Copilot *_local rule: number_picker_blocked_local.
+    let copilot_pick = "Select action:\nConfirm with number keys\n";
+    let res = detect(
+        AgentApp::Copilot,
+        ManifestInput {
+            screen: copilot_pick,
+            osc_title: "",
+            osc_progress: "",
+        },
+    )
+    .unwrap();
+    assert_eq!(res.state, ManifestState::Blocked);
+    assert_eq!(
+        res.matched_rule.as_deref(),
+        Some("number_picker_blocked_local")
+    );
+
+    // OpenCode *_local rule: progress_bar_working & composer_idle_local.
+    let oc_bar = "■■■■⬝⬝\n";
+    let res = detect(
+        AgentApp::OpenCode,
+        ManifestInput {
+            screen: oc_bar,
+            osc_title: "",
+            osc_progress: "",
+        },
+    )
+    .unwrap();
+    assert_eq!(res.state, ManifestState::Working);
+
+    let oc_idle = "╹▀▀▀▀▀▀▀▀▀▀▀▀\n";
+    let res = detect(
+        AgentApp::OpenCode,
+        ManifestInput {
+            screen: oc_idle,
+            osc_title: "",
+            osc_progress: "",
+        },
+    )
+    .unwrap();
+    assert_eq!(res.state, ManifestState::Idle);
+    assert!(res.visible_idle);
+
+    // Oh My Pi (`omp.toml`): tool_approval_blocked, spinner_working, status_bar_idle.
+    let omp_block = "Allow tool: bash\n❯ Approve\n  Deny\n";
+    let res = detect(
+        AgentApp::Omp,
+        ManifestInput {
+            screen: omp_block,
+            osc_title: "",
+            osc_progress: "",
+        },
+    )
+    .unwrap();
+    assert_eq!(res.state, ManifestState::Blocked);
+    assert_eq!(res.matched_rule.as_deref(), Some("tool_approval_blocked"));
+
+    let omp_work = "⠋ Running tests ⟦esc⟧\n";
+    let res = detect(
+        AgentApp::Omp,
+        ManifestInput {
+            screen: omp_work,
+            osc_title: "",
+            osc_progress: "",
+        },
+    )
+    .unwrap();
+    assert_eq!(res.state, ManifestState::Working);
+
+    let omp_idle = "╭─────── 12.5%/200k ───────╮\n╰─ ready ─╯\n";
+    let res = detect(
+        AgentApp::Omp,
+        ManifestInput {
+            screen: omp_idle,
+            osc_title: "",
+            osc_progress: "",
+        },
+    )
+    .unwrap();
+    assert_eq!(res.state, ManifestState::Idle);
+    assert!(res.visible_idle);
+}
+
+#[test]
+fn test_copilot_stale_cancel_hint_in_scrollback_stays_idle() {
+    // Historical "Esc to cancel" > 10 non-empty lines above the bottom must NOT trigger Working.
+    let mut lines = vec!["Esc to cancel".to_string()];
+    for i in 1..=12 {
+        lines.push(format!("completed output line {i}"));
+    }
+    lines.push("❯ ".to_string());
+    lines.push("Shift+Tab switch mode".to_string());
+    let screen = lines.join("\n");
+
+    let res = detect(
+        AgentApp::Copilot,
+        ManifestInput {
+            screen: &screen,
+            osc_title: "",
+            osc_progress: "",
+        },
+    )
+    .unwrap();
+    assert_eq!(res.state, ManifestState::Idle);
+    assert!(res.visible_idle);
+    assert_eq!(res.matched_rule.as_deref(), Some("composer_idle_local"));
+}
+
+#[test]
+fn test_prompt_summary_question_wrap_heading_chrome_and_truncation() {
+    use dorat_server::agent_status::prompt_summary::{
+        PROMPT_SUMMARY_MAX_CHARS, extract_prompt_summary, extract_task_prompt_summary,
+    };
+
+    // 1. Question-first + soft-wrap joining when cols > 0; no join when cols == 0.
+    let wrapped = [
+        "Some earlier output.",
+        "Do you want to approve network access to",
+        "api.example.com on port 443?",
+        "❯ 1. Yes",
+        "  2. No",
+        "Enter to select · Esc to cancel",
+        "4m 30s · ↓ 58.2k tokens",
+    ];
+    let joined = extract_prompt_summary(&wrapped, 60).expect("wrapped question");
+    assert_eq!(
+        joined,
+        "Do you want to approve network access to api.example.com on port 443?"
+    );
+    let unjoined = extract_prompt_summary(&wrapped, 0).expect("tail only when cols=0");
+    assert_eq!(unjoined, "api.example.com on port 443?");
+
+    // 2. Option heading fallback stops at horizontal rule.
+    let heading_lines = [
+        "Transcript prose above the rule",
+        "──────────────────────────────────",
+        "Action required (1 left)",
+        "❯ 1. Approve once",
+        "  2. Deny",
+        "Esc to cancel",
+    ];
+    let heading = extract_prompt_summary(&heading_lines, 80).expect("heading");
+    assert_eq!(heading, "Action required (1 left)");
+
+    // 3. Key-hint chrome does NOT falsely drop "Do you want to approve ...?".
+    let approve_q = ["Do you want to approve network access?", "❯ 1. Yes"];
+    assert_eq!(
+        extract_prompt_summary(&approve_q, 80).as_deref(),
+        Some("Do you want to approve network access?")
+    );
+
+    // 4. Truncates > 140 chars at word boundary with '…'.
+    let long_q = format!("{}?", "word ".repeat(40).trim());
+    let truncated = extract_prompt_summary(&[long_q.as_str()], 0).expect("truncated");
+    assert!(truncated.ends_with('…'));
+    assert!(truncated.chars().count() <= PROMPT_SUMMARY_MAX_CHARS + 1);
+
+    // 5. Task prompt summary handles non-question CLI prompts.
+    assert_eq!(
+        extract_task_prompt_summary("│ [sudo] password for alice: │").as_deref(),
+        Some("[sudo] password for alice:")
+    );
+}
+
+#[test]
+fn test_notification_content_no_repetition_across_title_subtitle_body() {
+    use dorat_core::i18n::Language;
+    use dorat_server::agent_status::notification_content::{
+        NotificationContext, compose_notification, informational_key,
+    };
+    use dorat_server::agent_status::notifications::AttentionCategory;
+
+    assert_eq!(informational_key("✳ Claude Code", "Claude Code"), "");
+
+    // Blocked prioritizes prompt_summary and skips redundant tab/osc titles containing only the name.
+    let ctx_blocked = NotificationContext {
+        status: TabAgentStatus::Blocked,
+        category: AttentionCategory::Agent,
+        name: "Claude Code",
+        cwd_leaf: Some("dorat"),
+        tab_display_title: Some("✳ Claude Code"),
+        raw_osc_title: Some("✳ Claude Code"),
+        prompt_summary: Some("Do you want to proceed?"),
+        duration: None,
+        exit_code: None,
+    };
+    let payload = compose_notification(&ctx_blocked, Language::En);
+    assert_eq!(payload.title, "Claude Code needs input");
+    assert_eq!(payload.subtitle.as_deref(), Some("dorat"));
+    assert_eq!(payload.body, "Do you want to proceed?");
+
+    // Done prioritizes duration_line and supports localized templates (e.g. ZhCn).
+    let ctx_done = NotificationContext {
+        status: TabAgentStatus::Done,
+        category: AttentionCategory::Agent,
+        name: "Codex",
+        cwd_leaf: Some("dorat"),
+        tab_display_title: Some("Codex"),
+        raw_osc_title: Some("Codex"),
+        prompt_summary: None,
+        duration: Some(Duration::from_secs(75)),
+        exit_code: Some(0),
+    };
+    let done_en = compose_notification(&ctx_done, Language::En);
+    assert_eq!(done_en.title, "Codex finished");
+    assert_eq!(done_en.subtitle.as_deref(), Some("dorat"));
+    assert!(done_en.body.contains("1m 15s"), "body={}", done_en.body);
+
+    let done_zh = compose_notification(&ctx_done, Language::ZhCn);
+    assert!(done_zh.title.contains("Codex"));
+    assert!(done_zh.body.contains("1m 15s"));
+
+    // Error with non-zero exit code includes exit code in title.
+    let ctx_err = NotificationContext {
+        status: TabAgentStatus::Error,
+        category: AttentionCategory::Task,
+        name: "Cargo",
+        cwd_leaf: Some("dorat"),
+        tab_display_title: None,
+        raw_osc_title: None,
+        prompt_summary: None,
+        duration: None,
+        exit_code: Some(101),
+    };
+    let err_en = compose_notification(&ctx_err, Language::En);
+    assert!(err_en.title.contains("Cargo"));
+    assert!(err_en.title.contains("101"));
+    assert!(!err_en.body.is_empty());
+}
+
+#[test]
+fn test_notification_router_policy_fifo32_discovery_guard_and_focus_suppress() {
+    use dorat_core::config::{NotificationPolicy, NotificationsConfig};
+    use dorat_core::i18n::Language;
+    use dorat_server::agent_status::notification_content::NotificationContext;
+    use dorat_server::agent_status::notifications::{
+        AttentionCategory, EVENT_DEDUP_CAPACITY, NotificationRouter, SemanticAttentionEvent,
+        slot_id,
+    };
+
+    assert_eq!(slot_id("t1", AttentionCategory::Agent), "dorat-agent-t1");
+    assert_eq!(slot_id("t1", AttentionCategory::Task), "dorat-task-t1");
+
+    let mut router = NotificationRouter::new();
+    let cfg_blocked = NotificationsConfig {
+        agent_policy: NotificationPolicy::BlockedOnly,
+        task_policy: NotificationPolicy::BlockedOnly,
+        include_prompt_summary: true,
+    };
+    let agent_ctx = NotificationContext {
+        status: TabAgentStatus::Blocked,
+        category: AttentionCategory::Agent,
+        name: "Claude Code",
+        cwd_leaf: Some("dorat"),
+        tab_display_title: None,
+        raw_osc_title: None,
+        prompt_summary: Some("Run cargo test?"),
+        duration: None,
+        exit_code: None,
+    };
+
+    // 1. Discovery Guard suppresses first-sighting (Agent, Blocked).
+    let ev1 = SemanticAttentionEvent {
+        id: 1,
+        category: AttentionCategory::Agent,
+        status: TabAgentStatus::Blocked,
+    };
+    assert!(
+        router
+            .on_transition("t1", Some(ev1), false, &cfg_blocked, &agent_ctx, Language::En)
+            .is_none(),
+        "discovery guard must suppress initial (Agent, Blocked)"
+    );
+
+    // 2. Subsequent distinct Blocked events deliver with ZERO time cooldown.
+    let ev2 = SemanticAttentionEvent {
+        id: 2,
+        category: AttentionCategory::Agent,
+        status: TabAgentStatus::Blocked,
+    };
+    let d2 = router
+        .on_transition("t1", Some(ev2), false, &cfg_blocked, &agent_ctx, Language::En)
+        .expect("ev2 delivers");
+    assert_eq!(d2.slot_id, "dorat-agent-t1");
+    assert_eq!(d2.payload.body, "Run cargo test?");
+
+    let ev3 = SemanticAttentionEvent {
+        id: 3,
+        category: AttentionCategory::Agent,
+        status: TabAgentStatus::Blocked,
+    };
+    assert!(
+        router
+            .on_transition("t1", Some(ev3), false, &cfg_blocked, &agent_ctx, Language::En)
+            .is_some(),
+        "second immediate distinct event must NOT be hidden by a cooldown"
+    );
+
+    // 3. Replaying ev2 after ev3 is rejected by FIFO-32 dedup.
+    assert!(
+        router
+            .on_transition("t1", Some(ev2), false, &cfg_blocked, &agent_ctx, Language::En)
+            .is_none(),
+        "duplicate event ID must be deduplicated"
+    );
+
+    // 4. Pushing > 32 distinct IDs evicts the oldest ID (ev2).
+    for id in 4..(4 + EVENT_DEDUP_CAPACITY as u64 + 2) {
+        let ev = SemanticAttentionEvent {
+            id,
+            category: AttentionCategory::Agent,
+            status: TabAgentStatus::Blocked,
+        };
+        assert!(
+            router
+                .on_transition("t1", Some(ev), false, &cfg_blocked, &agent_ctx, Language::En)
+                .is_some()
+        );
+    }
+    assert!(
+        router
+            .on_transition("t1", Some(ev2), false, &cfg_blocked, &agent_ctx, Language::En)
+            .is_some(),
+        "ev2 evicted after > 32 newer IDs"
+    );
+
+    // 5. BlockedOnly suppresses Done; BlockedAndDone delivers Done; Off suppresses all.
+    let done_ev = SemanticAttentionEvent {
+        id: 200,
+        category: AttentionCategory::Agent,
+        status: TabAgentStatus::Done,
+    };
+    assert!(
+        router
+            .on_transition("t1", Some(done_ev), false, &cfg_blocked, &agent_ctx, Language::En)
+            .is_none()
+    );
+    let cfg_all = NotificationsConfig {
+        agent_policy: NotificationPolicy::BlockedAndDone,
+        task_policy: NotificationPolicy::BlockedOnly,
+        include_prompt_summary: false,
+    };
+    let done_ev2 = SemanticAttentionEvent {
+        id: 201,
+        category: AttentionCategory::Agent,
+        status: TabAgentStatus::Done,
+    };
+    assert!(
+        router
+            .on_transition("t1", Some(done_ev2), false, &cfg_all, &agent_ctx, Language::En)
+            .is_some()
+    );
+
+    // 6. Focus suppression swallows delivery and still marks event ID handled.
+    let focused_ev = SemanticAttentionEvent {
+        id: 202,
+        category: AttentionCategory::Agent,
+        status: TabAgentStatus::Blocked,
+    };
+    assert!(
+        router
+            .on_transition("t1", Some(focused_ev), true, &cfg_blocked, &agent_ctx, Language::En)
+            .is_none()
+    );
+    // Unfocusing and re-presenting the same event ID still does NOT deliver.
+    assert!(
+        router
+            .on_transition("t1", Some(focused_ev), false, &cfg_blocked, &agent_ctx, Language::En)
+            .is_none()
+    );
+
+    // 7. Discovery Guard exception: FIRST (Task, Blocked) delivers immediately.
+    let task_ctx = NotificationContext {
+        status: TabAgentStatus::Blocked,
+        category: AttentionCategory::Task,
+        name: "Terminal",
+        cwd_leaf: Some("dorat"),
+        tab_display_title: None,
+        raw_osc_title: None,
+        prompt_summary: Some("[sudo] password for alice:"),
+        duration: None,
+        exit_code: None,
+    };
+    let task_ev = SemanticAttentionEvent {
+        id: 300,
+        category: AttentionCategory::Task,
+        status: TabAgentStatus::Blocked,
+    };
+    let td = router
+        .on_transition("t1", Some(task_ev), false, &cfg_blocked, &task_ctx, Language::En)
+        .expect("first (Task, Blocked) bypasses discovery guard");
+    assert_eq!(td.slot_id, "dorat-task-t1");
+    assert_eq!(td.payload.body, "[sudo] password for alice:");
+}
+
+#[test]
+fn test_task_manifest_compiles_and_rejects_non_live_anchored_region() {
+    use dorat_server::agent_status::task_manifests::{bundled_task_manifest, parse_task_manifest};
+
+    let manifest = bundled_task_manifest();
+    assert_eq!(manifest.tasks.len(), 16, "expected 16 built-in tasks");
+    for task in &manifest.tasks {
+        for rule in &task.rules {
+            assert!(
+                rule.region.is_live_anchored(),
+                "task `{}` rule `{}` must be live-anchored",
+                task.id,
+                rule.id
+            );
+        }
+        if let Some(ref prog) = task.progress {
+            assert!(
+                prog.region.is_live_anchored(),
+                "task `{}` progress must be live-anchored",
+                task.id
+            );
+        }
+    }
+
+    // Invalid manifest with `whole_recent` MUST fail compile-time validation.
+    let bad_toml = r#"
+version = 1
+[[tasks]]
+id = "bad"
+family = "builds"
+display_name = "Bad"
+[[tasks.rules]]
+id = "bad_rule"
+state = "working"
+priority = 10
+region = "whole_recent"
+contains = ["building"]
+"#;
+    assert!(
+        parse_task_manifest(bad_toml).is_err(),
+        "non-live-anchored task rule must be rejected at parse time"
+    );
+}
+
+#[test]
+fn test_task_prompt_two_scan_confirm_schedules_trailing_watchdog_and_notifies_on_first_commit() {
+    use dorat_core::config::{NotificationPolicy, NotificationsConfig};
+    use dorat_core::i18n::Language;
+    use dorat_core::workspace::TaskState;
+    use dorat_server::agent_status::TASK_CONFIRM_WATCHDOG_DELAY;
+    use dorat_server::agent_status::notification_content::NotificationContext;
+    use dorat_server::agent_status::notifications::{AttentionCategory, NotificationRouter};
+
+    let mut tracker = TabAgentStatusTracker::new();
+    let mut router = NotificationRouter::new();
+    let t0 = Instant::now();
+    let sudo_fg = Some(fg_proc("sudo", None, false));
+    let prompt_screen = "[sudo] password for alice:\n";
+
+    // Scan 1: silent prompt appears -> does NOT commit yet, but schedules 300ms trailing watchdog.
+    with_pctx(t0, false, sudo_fg.clone(), prompt_screen, false, 80, |ctx| {
+        tracker.note_pty_output(ctx);
+    });
+    assert_eq!(tracker.runtime_status(t0).task_state, TaskState::None);
+    assert!(tracker.task_semantic_event().is_none());
+    assert_eq!(
+        tracker.timer_hint(t0),
+        TrackerTimerHint::After(TASK_CONFIRM_WATCHDOG_DELAY)
+    );
+
+    // Scan 2 at +300ms with identical bottom line -> commits TaskState::Blocked!
+    let t1 = t0 + TASK_CONFIRM_WATCHDOG_DELAY;
+    with_pctx(t1, false, sudo_fg, prompt_screen, false, 80, |ctx| {
+        tracker.on_timer_tick(ctx);
+    });
+    let rt = tracker.runtime_status(t1);
+    assert_eq!(rt.task_state, TaskState::Blocked);
+    assert_eq!(rt.task_name.as_deref(), Some("Terminal"));
+    assert_eq!(
+        tracker.prompt_summary(),
+        Some("[sudo] password for alice:")
+    );
+
+    // Discovery Guard lets first (Task, Blocked) notify immediately.
+    let task_ev = tracker.task_semantic_event().expect("task blocked event");
+    let cfg = NotificationsConfig {
+        agent_policy: NotificationPolicy::BlockedOnly,
+        task_policy: NotificationPolicy::BlockedOnly,
+        include_prompt_summary: true,
+    };
+    let nctx = NotificationContext {
+        status: TabAgentStatus::Blocked,
+        category: AttentionCategory::Task,
+        name: tracker.active_display_name().unwrap_or("Terminal"),
+        cwd_leaf: Some("dorat"),
+        tab_display_title: None,
+        raw_osc_title: None,
+        prompt_summary: tracker.prompt_summary(),
+        duration: None,
+        exit_code: None,
+    };
+    let decision = router
+        .on_transition("tab-1", Some(task_ev), false, &cfg, &nctx, Language::En)
+        .expect("first Task Blocked must deliver notification");
+    assert_eq!(decision.slot_id, "dorat-task-tab-1");
+    assert_eq!(decision.payload.body, "[sudo] password for alice:");
+
+    // Scrolling log output that changes bottom line must NOT falsely commit Blocked.
+    let mut scrolling = TabAgentStatusTracker::new();
+    with_pctx(t0, false, None, "line 1 password:\n", false, 80, |ctx| {
+        scrolling.note_pty_output(ctx);
+    });
+    with_pctx(
+        t0 + Duration::from_millis(300),
+        false,
+        None,
+        "line 2 password:\n",
+        false,
+        80,
+        |ctx| {
+            scrolling.note_pty_output(ctx);
+        },
+    );
+    assert_eq!(
+        scrolling.runtime_status(t0 + Duration::from_millis(300)).task_state,
+        TaskState::None
+    );
+}
+
+#[test]
+fn test_task_prompt_overlay_preserves_held_build_name_and_10pct_progress_buckets() {
+    use dorat_core::config::TaskDetectionConfig;
+    use dorat_core::workspace::TaskState;
+    use dorat_server::agent_status::manifest::PreprocessedScreen;
+    use dorat_server::agent_status::task_manifests::bundled_task_manifest;
+    use dorat_server::agent_status::task_tracker::TaskAttentionTracker;
+
+    let manifest = bundled_task_manifest();
+    let cargo = manifest.task_by_id("cargo").expect("cargo entry");
+
+    // 10%-bucketed progress & overflow protection.
+    let s1 = PreprocessedScreen::from_raw("   Building [===>     ] 12/45: dorat-core\n", false);
+    assert_eq!(manifest.extract_progress(cargo, &s1).as_deref(), Some("20%"));
+
+    let s2 = PreprocessedScreen::from_raw("   Building [=====>   ] 23/45: dorat-server\n", false);
+    assert_eq!(manifest.extract_progress(cargo, &s2).as_deref(), Some("50%"));
+
+    let overflow = PreprocessedScreen::from_raw(
+        "   Building [========] 999999999999/999999999999: evil\n",
+        false,
+    );
+    assert_eq!(manifest.extract_progress(cargo, &overflow), None);
+
+    // Prompt overlay on active Cargo build keeps display name "Cargo".
+    let mut tt = TaskAttentionTracker::new();
+    let cfg = TaskDetectionConfig::default();
+    let mut seq = 0u64;
+    let t0 = Instant::now();
+
+    tt.observe_screen(&s1, &cfg, false, t0, &mut seq);
+    let snap = tt.snapshot();
+    assert_eq!(snap.state, TaskState::Working);
+    assert_eq!(snap.name.as_deref(), Some("Cargo"));
+    assert_eq!(snap.progress.as_deref(), Some("20%"));
+
+    let yn = PreprocessedScreen::from_raw("Proceed with installation? [y/N]\n", false);
+    tt.observe_screen(&yn, &cfg, false, t0 + Duration::from_millis(150), &mut seq);
+    assert_eq!(tt.snapshot().state, TaskState::Working);
+    tt.observe_screen(&yn, &cfg, false, t0 + Duration::from_millis(450), &mut seq);
+    let snap_blocked = tt.snapshot();
+    assert_eq!(snap_blocked.state, TaskState::Blocked);
+    assert_eq!(
+        snap_blocked.name.as_deref(),
+        Some("Cargo"),
+        "prompt overlay must preserve held build task name"
+    );
+}
+
+#[test]
+fn test_task_osc133_fusion_and_alt_screen_gating_and_no_match_decay() {
+    use dorat_core::config::TaskDetectionConfig;
+    use dorat_core::workspace::TaskState;
+    use dorat_server::agent_status::manifest::PreprocessedScreen;
+    use dorat_server::agent_status::task_tracker::TaskAttentionTracker;
+
+    let cfg = TaskDetectionConfig::default();
+    let mut seq = 0u64;
+    let t0 = Instant::now();
+
+    // 1. Agent-owned alt-screen (e.g. vim) blocks new task adoption.
+    let mut tt_alt = TaskAttentionTracker::new();
+    let vim_screen = PreprocessedScreen::from_raw("   Compiling fake v0.1.0\n", true);
+    assert!(vim_screen.alt_screen_is_agent_owned());
+    tt_alt.observe_screen(&vim_screen, &cfg, false, t0, &mut seq);
+    assert_eq!(tt_alt.snapshot().state, TaskState::None);
+
+    // 2. Inside tmux (had_multiplexer_chrome == true), alt-screen does NOT block task detection.
+    let tmux_cargo = "\
+┃ line 1
+┃ line 2
+┃ line 3
+┃ line 4
+┃    Compiling dorat-server v0.1.0
+";
+    let tmux_pre = PreprocessedScreen::from_raw(tmux_cargo, true);
+    assert!(tmux_pre.had_multiplexer_chrome);
+    assert!(!tmux_pre.alt_screen_is_agent_owned());
+    tt_alt.observe_screen(&tmux_pre, &cfg, false, t0, &mut seq);
+    assert_eq!(tt_alt.snapshot().state, TaskState::Working);
+    assert_eq!(tt_alt.snapshot().name.as_deref(), Some("Cargo"));
+
+    // 3. OSC 133 CommandEnd(1) immediately finalizes to Error when unfocused.
+    tt_alt.finalize_osc133(Some(1), false, t0 + Duration::from_secs(5), &mut seq);
+    let snap_err = tt_alt.snapshot();
+    assert_eq!(snap_err.state, TaskState::Error);
+    assert_eq!(snap_err.name.as_deref(), Some("Cargo"));
+
+    // Focused CommandEnd(0) does NOT hang an unseen Done.
+    let mut tt_ok = TaskAttentionTracker::new();
+    let cargo_plain = PreprocessedScreen::from_raw("   Compiling dorat-core v0.1.0\n", false);
+    tt_ok.observe_screen(&cargo_plain, &cfg, true, t0, &mut seq);
+    tt_ok.finalize_osc133(Some(0), true, t0 + Duration::from_secs(2), &mut seq);
+    assert_eq!(tt_ok.snapshot().state, TaskState::None);
+
+    // 4. 3 consecutive no-match scans clear live task silently.
+    let mut tt_decay = TaskAttentionTracker::new();
+    tt_decay.observe_screen(&cargo_plain, &cfg, false, t0, &mut seq);
+    assert_eq!(tt_decay.snapshot().state, TaskState::Working);
+    let shell = PreprocessedScreen::from_raw("$ \n", false);
+    tt_decay.observe_screen(&shell, &cfg, false, t0 + Duration::from_millis(300), &mut seq);
+    assert_eq!(tt_decay.snapshot().state, TaskState::Working);
+    tt_decay.observe_screen(&shell, &cfg, false, t0 + Duration::from_millis(600), &mut seq);
+    assert_eq!(tt_decay.snapshot().state, TaskState::Working);
+    tt_decay.observe_screen(&shell, &cfg, false, t0 + Duration::from_millis(900), &mut seq);
+    assert_eq!(tt_decay.snapshot().state, TaskState::None);
+}
+
+#[test]
+fn test_live_anchored_blocker_overrides_spinning_osc_title_while_whole_recent_does_not() {
+    let mut tracker = TabAgentStatusTracker::new();
+    let t0 = Instant::now();
+    let claude_fg = Some(fg_proc("claude", None, false));
+
+    // Spinning OSC title + historical answered bash_permission_prompt (whole_recent, > 14 rows
+    // above bottom so live-anchored bottom_non_empty_lines(14) rules do NOT match) -> Working!
+    let mut stale_lines = vec![
+        "Bash command".to_string(),
+        "Do you want to proceed?".to_string(),
+        "❯ 1. Yes".to_string(),
+        "  2. No".to_string(),
+    ];
+    for i in 1..=16 {
+        stale_lines.push(format!("Running build output line {i}"));
+    }
+    let stale_history_screen = stale_lines.join("\n");
+    with_pctx(t0, false, claude_fg.clone(), &stale_history_screen, false, 80, |ctx| {
+        tracker.on_title_changed("⠋ Working on task", ctx);
+        assert_eq!(
+            tracker.note_pty_output(ctx),
+            TabAgentStatus::Working,
+            "stale whole_recent approval prose must NOT override spinning osc_title_working"
+        );
+    });
+
+    // Live-anchored dialog_blocked_local at bottom while OSC title is STILL spinning -> Blocked!
+    let live_blocked_screen = "\
+──────────────────────────────────
+Do you want to run `cargo test`?
+❯ 1. Yes
+  2. No
+Enter to select · Esc to cancel
+";
+    let t1 = t0 + Duration::from_millis(200);
+    with_pctx(t1, false, claude_fg, live_blocked_screen, false, 80, |ctx| {
+        assert_eq!(
+            tracker.note_pty_output(ctx),
+            TabAgentStatus::Blocked,
+            "live-anchored visible blocker must defeat spinning osc_title_working"
+        );
+    });
+    assert_eq!(
+        tracker.prompt_summary(),
+        Some("Do you want to run `cargo test`?")
+    );
+}
+
+#[test]
+fn test_osc7501_reported_agent_anti_resurrection_and_stale_idle_3scan_release() {
+    let t0 = Instant::now();
+    let ssh_fg = Some(fg_proc("ssh", None, false));
+    let codex_screen = "OpenAI Codex\n› \ngpt-5.4 high · context 10% used\n";
+
+    // Part A: Anti-resurrection across Clear, while a different agent still detects normally.
+    let mut tracker = TabAgentStatusTracker::new();
+    with_pctx(t0, false, ssh_fg.clone(), codex_screen, false, 80, |ctx| {
+        tracker.on_title_changed("codex", ctx);
+        assert_eq!(
+            tracker.on_program_status(osc_report("", ProgramStatusState::Working), ctx),
+            TabAgentStatus::Working
+        );
+        assert!(tracker.osc_store().has_reported_agent(AgentApp::Codex));
+    });
+
+    // Clear exits Codex; stale Codex screen + title must NOT resurrect Codex.
+    let t1 = t0 + Duration::from_secs(2);
+    with_pctx(t1, false, ssh_fg.clone(), codex_screen, false, 80, |ctx| {
+        assert_eq!(
+            tracker.on_program_status(osc_report("", ProgramStatusState::Clear), ctx),
+            TabAgentStatus::None
+        );
+        assert!(tracker.osc_store().has_reported_agent(AgentApp::Codex));
+    });
+    let t2 = t1 + Duration::from_secs(2);
+    with_pctx(t2, false, ssh_fg.clone(), codex_screen, false, 80, |ctx| {
+        assert_eq!(tracker.on_title_changed("codex", ctx), TabAgentStatus::None);
+        assert_eq!(tracker.note_pty_output(ctx), TabAgentStatus::None);
+    });
+
+    // Launching a DIFFERENT non-OSC-7501 agent (Claude Code) still detects normally!
+    let t3 = t2 + Duration::from_secs(2);
+    let claude_screen = "──────────\n❯ \n──────────\n? for shortcuts\n";
+    with_pctx(t3, false, ssh_fg.clone(), claude_screen, false, 80, |ctx| {
+        assert_eq!(
+            tracker.on_title_changed("✳ Claude Code", ctx),
+            TabAgentStatus::Idle
+        );
+        assert_eq!(tracker.detected_agent(), Some(AgentApp::ClaudeCode));
+    });
+
+    // Part B: 3-scan stale OSC 7501 Idle release preserves latched unread Done, never drops Working/Blocked.
+    let mut stale = TabAgentStatusTracker::new();
+    with_pctx(t0, false, ssh_fg.clone(), codex_screen, false, 80, |ctx| {
+        stale.on_program_status(osc_report("", ProgramStatusState::Working), ctx);
+        stale.on_program_status(osc_report("", ProgramStatusState::Done), ctx);
+        assert_eq!(
+            stale.on_program_status(osc_report("", ProgramStatusState::Idle), ctx),
+            TabAgentStatus::Done
+        );
+    });
+    for s in 1..=3u64 {
+        with_pctx(
+            t0 + Duration::from_secs(s),
+            false,
+            ssh_fg.clone(),
+            "user@host:~$ \n",
+            false,
+            80,
+            |ctx| {
+                assert_eq!(
+                    stale.on_timer_tick(ctx),
+                    TabAgentStatus::Done,
+                    "stale OSC Idle release must preserve latched unread Done"
+                );
+            },
+        );
+    }
+    assert!(
+        !stale.is_osc_active(),
+        "transient OSC Idle record must be released after 3 absent scans"
+    );
+
+    // Working/Blocked OSC 7501 must NEVER be mistakenly released by 3-scan idle release.
+    let mut working = TabAgentStatusTracker::new();
+    with_pctx(t0, false, ssh_fg.clone(), "", false, 80, |ctx| {
+        working.on_program_status(osc_report("", ProgramStatusState::Working), ctx);
+    });
+    for s in 1..=5u64 {
+        with_pctx(
+            t0 + Duration::from_secs(s),
+            false,
+            ssh_fg.clone(),
+            "user@host:~$ \n",
+            false,
+            80,
+            |ctx| {
+                assert_eq!(working.on_timer_tick(ctx), TabAgentStatus::Working);
+            },
+        );
+    }
+    assert!(working.is_osc_active());
+}
+
+#[test]
+fn test_omp_vs_piagent_title_disambiguation_and_agent_task_mutual_exclusion() {
+    use dorat_core::workspace::TaskState;
+
+    let t0 = Instant::now();
+    let ssh_fg = Some(fg_proc("ssh", None, false));
+
+    // Omp titles (`π!`, `π>`, `π:`, `π⠋`) resolve to AgentApp::Omp ("Oh My Pi").
+    for omp_title in ["π! approval", "π> session", "π: repo", "π⠋ thinking"] {
+        let mut t = TabAgentStatusTracker::new();
+        with_pctx(t0, false, ssh_fg.clone(), "", false, 80, |ctx| {
+            t.on_title_changed(omp_title, ctx);
+        });
+        assert_eq!(
+            t.detected_agent(),
+            Some(AgentApp::Omp),
+            "{omp_title:?} must resolve to AgentApp::Omp"
+        );
+        assert_eq!(t.active_agent_display_name(), Some("Oh My Pi"));
+    }
+
+    // PiAgent titles (`π - repo`, `pi - repo`) resolve to AgentApp::PiAgent ("Pi Agent").
+    for pi_title in ["π - repo", "pi - repo", "pi: repo"] {
+        let mut t = TabAgentStatusTracker::new();
+        with_pctx(t0, false, ssh_fg.clone(), "", false, 80, |ctx| {
+            t.on_title_changed(pi_title, ctx);
+        });
+        assert_eq!(
+            t.detected_agent(),
+            Some(AgentApp::PiAgent),
+            "{pi_title:?} must resolve to AgentApp::PiAgent"
+        );
+        assert_eq!(t.active_agent_display_name(), Some("Pi Agent"));
+    }
+
+    // Strict Agent > Task mutual exclusion: adopting an Agent immediately clears Task state.
+    let mut tracker = TabAgentStatusTracker::new();
+    with_pctx(
+        t0,
+        false,
+        Some(fg_proc("cargo", None, false)),
+        "   Compiling dorat-server v0.1.0\n",
+        false,
+        80,
+        |ctx| {
+            tracker.note_pty_output(ctx);
+        },
+    );
+    assert_eq!(tracker.runtime_status(t0).task_state, TaskState::Working);
+
+    let t1 = t0 + Duration::from_secs(2);
+    with_pctx(
+        t1,
+        false,
+        Some(fg_proc("omp", None, false)),
+        "⠋ Thinking ⟦esc⟧\n",
+        false,
+        80,
+        |ctx| {
+            assert_eq!(tracker.note_pty_output(ctx), TabAgentStatus::Working);
+        },
+    );
+    let rt = tracker.runtime_status(t1);
+    assert_eq!(rt.active_agent_name.as_deref(), Some("Oh My Pi"));
+    assert_eq!(
+        rt.task_state,
+        TaskState::None,
+        "task state must be strictly cleared when a Coding Agent is active"
+    );
+    assert_eq!(rt.task_name, None);
+}
+
+#[test]
+fn test_pane_runtime_foreground_is_child_distinguishes_shell_and_ssh() {
+    use dorat_core::workspace::ShellState;
+
+    let t0 = Instant::now();
+    let mut tracker = TabAgentStatusTracker::new();
+
+    // Idle root shell (`is_shell: true`) -> foreground_is_child == false.
+    with_ctx(t0, true, Some(fg_proc("zsh", None, true)), "$ ", |ctx| {
+        tracker.on_semantic_prompt(sem_prompt(SemanticPromptKind::PromptStart, None), ctx);
+        tracker.note_pty_output(ctx);
+    });
+    let rt_shell = tracker.runtime_status(t0);
+    assert_eq!(rt_shell.foreground_process.as_deref(), Some("zsh"));
+    assert!(!rt_shell.foreground_is_child);
+    assert_eq!(rt_shell.active_agent_name, None);
+
+    // SSH child (`is_shell: false`) -> foreground_is_child == true AND shell_state == Prompt.
+    let t1 = t0 + Duration::from_secs(2);
+    with_ctx(t1, true, Some(fg_proc("ssh", None, false)), "", |ctx| {
+        tracker.note_pty_output(ctx);
+    });
+    let rt_ssh = tracker.runtime_status(t1);
+    assert_eq!(rt_ssh.foreground_process.as_deref(), Some("ssh"));
+    assert!(rt_ssh.foreground_is_child);
+    assert_eq!(rt_ssh.shell_state, ShellState::Prompt);
+
+    // Root PTY exit clears foreground_is_child back to false.
+    let t2 = t1 + Duration::from_secs(1);
+    with_ctx(t2, true, None, "", |ctx| {
+        tracker.on_root_pty_exit(true, ctx);
+    });
+    let rt_exit = tracker.runtime_status(t2);
+    assert!(!rt_exit.foreground_is_child);
+    assert_eq!(rt_exit.foreground_process, None);
+}
+
+#[test]
+fn test_root_shell_to_child_prompt_within_1s_and_return_without_osc133d_and_provisional_finalize() {
+    use dorat_core::workspace::TaskState;
+
+    let t0 = Instant::now();
+    let mut tracker = TabAgentStatusTracker::new();
+
+    // 1. Interactive shell echoes characters while root shell is in foreground (confirmed_root_shell = true).
+    with_pctx(t0, false, Some(fg_proc("zsh", None, true)), "$ sudo apt update", false, 80, |ctx| {
+        tracker.note_pty_output(ctx);
+    });
+    assert_eq!(tracker.timer_hint(t0), TrackerTimerHint::None, "plain root shell must have zero timers");
+
+    // 2. < 1s later, user presses Enter (without OSC 133): child `sudo` spawns and prints prompt once.
+    let t_prompt = t0 + Duration::from_millis(200);
+    with_pctx(
+        t_prompt,
+        false,
+        Some(fg_proc("sudo", None, false)),
+        "[sudo] password for alice:",
+        false,
+        80,
+        |ctx| {
+            tracker.note_pty_output(ctx);
+        },
+    );
+    // Pending identity check fires at t0 + 1s; refresh_identity flips confirmed_root_shell -> false
+    // and sets pending_task_rescan = true so the first task scan runs immediately on that tick!
+    let t_id = t0 + Duration::from_millis(1050);
+    with_pctx(
+        t_id,
+        false,
+        Some(fg_proc("sudo", None, false)),
+        "[sudo] password for alice:",
+        false,
+        80,
+        |ctx| {
+            tracker.on_timer_tick(ctx);
+        },
+    );
+    // Provisional 1-scan prompt must arm the 300ms confirmation timer and must NOT be committed yet.
+    assert_eq!(tracker.runtime_status(t_id).task_state, TaskState::None);
+    assert_eq!(tracker.timer_hint(t_id), TrackerTimerHint::After(Duration::from_millis(300)));
+
+    // 3. Before 2nd confirmation scan, an OSC 133;D (CommandEnd) must drop the uncommitted
+    //    provisional prompt WITHOUT latching a false Done/Error badge!
+    let mut prov_tracker = TabAgentStatusTracker::new();
+    with_pctx(
+        t0,
+        false,
+        Some(fg_proc("sudo", None, false)),
+        "[sudo] password for alice:",
+        false,
+        80,
+        |ctx| {
+            prov_tracker.note_pty_output(ctx);
+        },
+    );
+    assert_eq!(prov_tracker.runtime_status(t0).task_state, TaskState::None);
+    with_pctx(
+        t0 + Duration::from_millis(50),
+        false,
+        Some(fg_proc("zsh", None, true)),
+        "$ ",
+        false,
+        80,
+        |ctx| {
+            prov_tracker.on_semantic_prompt(sem_prompt(SemanticPromptKind::CommandEnd, Some(1)), ctx);
+        },
+    );
+    assert_eq!(
+        prov_tracker.runtime_status(t0 + Duration::from_millis(50)).task_state,
+        TaskState::None,
+        "OSC 133;D must not latch false Done/Error for an uncommitted 1-scan provisional prompt"
+    );
+
+    // 4. On the original tracker, 300ms later the 2nd scan commits TaskState::Blocked.
+    let t_confirm = t_id + Duration::from_millis(350);
+    with_pctx(
+        t_confirm,
+        false,
+        Some(fg_proc("sudo", None, false)),
+        "[sudo] password for alice:",
+        false,
+        80,
+        |ctx| {
+            tracker.on_timer_tick(ctx);
+        },
+    );
+    assert_eq!(tracker.runtime_status(t_confirm).task_state, TaskState::Blocked);
+
+    // 5. User presses Ctrl+C returning directly to root shell WITHOUT OSC 133;D:
+    //    handle_returned_to_shell must immediately clear TaskState::Blocked instead of freezing it!
+    let t_ctrlc = t_confirm + Duration::from_secs(2);
+    with_pctx(t_ctrlc, false, Some(fg_proc("zsh", None, true)), "$ ", false, 80, |ctx| {
+        tracker.note_pty_output(ctx);
+    });
+    assert_eq!(
+        tracker.runtime_status(t_ctrlc).task_state,
+        TaskState::None,
+        "returning to root shell without OSC 133;D must clear live TaskState::Blocked"
+    );
 }

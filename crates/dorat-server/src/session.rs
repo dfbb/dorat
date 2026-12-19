@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use dorat_core::config::DEFAULT_HISTORY_SCREEN_MAX_LINES;
+use dorat_core::config::{DEFAULT_HISTORY_SCREEN_MAX_LINES, TaskDetectionConfig};
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
 use dorat_core::history_format::{
     WalFrameKind, decode_pty_output_wal_payload, decode_resize_wal_payload, read_checkpoint_file,
@@ -17,14 +17,15 @@ use dorat_core::protocol::{
 };
 use dorat_core::ring::{SeqEventRing, SeqPayload};
 use dorat_core::theme::GhosttyTheme;
-use dorat_core::workspace::{TabAgentStatus, TabId};
+use dorat_core::workspace::{PaneRuntimeStatus, TabAgentStatus, TabId};
 use dorat_pty::{ForegroundProcessInfo, PtyHandle, PtySize};
 use dorat_vt::{
     FramedSnapshot, SnapshotError, Terminal, TerminalConfig, TerminalEvent, ThemeColors, VtError,
 };
 use tokio::sync::{Notify, mpsc};
 
-use crate::agent_status::{EvalContext, TabAgentStatusTracker, TrackerTimerHint};
+use crate::agent_status::notifications::SemanticAttentionEvent;
+use crate::agent_status::{PerceptionContext, TabAgentStatusTracker, TrackerTimerHint};
 use crate::history::{CaptureOutcome, CapturedCheckpoint, HistoryWriter};
 
 /// Maximum queued high-priority live frames per client connection before backpressure shedding/eviction.
@@ -1082,6 +1083,43 @@ struct TabInner {
     pending_history_dir: Option<PathBuf>,
 }
 
+/// Snapshot returned after mutating a tab's [`TabAgentStatusTracker`], carrying fused
+/// runtime status, watchdog timer hint, and Track 2 notification routing metadata.
+#[derive(Debug, Clone)]
+pub struct TabStatusUpdate {
+    pub status: TabAgentStatus,
+    pub runtime_status: PaneRuntimeStatus,
+    pub timer_hint: TrackerTimerHint,
+    pub is_focused: bool,
+    pub agent_event: Option<SemanticAttentionEvent>,
+    pub task_event: Option<SemanticAttentionEvent>,
+    pub prompt_summary: Option<String>,
+    pub active_agent_name: Option<String>,
+    pub active_task_name: Option<String>,
+    pub raw_osc_title: Option<String>,
+    pub duration: Option<Duration>,
+    pub exit_code: Option<i32>,
+}
+
+impl TabStatusUpdate {
+    fn inactive() -> Self {
+        Self {
+            status: TabAgentStatus::None,
+            runtime_status: PaneRuntimeStatus::default(),
+            timer_hint: TrackerTimerHint::None,
+            is_focused: false,
+            agent_event: None,
+            task_event: None,
+            prompt_summary: None,
+            active_agent_name: None,
+            active_task_name: None,
+            raw_osc_title: None,
+            duration: None,
+            exit_code: None,
+        }
+    }
+}
+
 /// Authoritative server-side terminal session owning a `libghostty-vt` `Terminal`,
 /// sequenced event ring, subscriber registry, and deadlock-free per-tab PTY writer queue.
 pub struct TabSession {
@@ -1624,6 +1662,23 @@ impl TabSession {
             .set_high_output_threshold(threshold_bytes_per_sec);
     }
 
+    /// Propagates Track 2 task detection & prompt summary config alongside the high-output
+    /// rate threshold to this tab's [`TabAgentStatusTracker`].
+    pub fn apply_perception_config(
+        &self,
+        threshold_bytes_per_sec: u64,
+        task_config: TaskDetectionConfig,
+        include_prompt_summary: bool,
+    ) {
+        let mut tracker = self
+            .agent_status_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tracker.set_high_output_threshold(threshold_bytes_per_sec);
+        tracker.set_task_config(task_config);
+        tracker.set_include_prompt_summary(include_prompt_summary);
+    }
+
     /// Registers a single-shot initial command bound to `pty_gen` for OSC 133;A / fallback injection.
     pub fn set_pending_initial_command(&self, pty_gen: u64, command: String) {
         *self
@@ -1668,63 +1723,84 @@ impl TabSession {
         self.launched_with_initial_command.load(Ordering::Acquire)
     }
 
-    /// Evaluates a mutation on this tab's [`TabAgentStatusTracker`] off `TabInner` lock,
-    /// skipping dormant and closed tabs.
-    pub fn update_agent_status<F>(
-        &self,
-        f: F,
-    ) -> (
-        TabAgentStatus,
-        dorat_core::workspace::PaneRuntimeStatus,
-        TrackerTimerHint,
-    )
+    fn snapshot_tracker_update(
+        tracker: &mut TabAgentStatusTracker,
+        now: Instant,
+        is_focused: bool,
+    ) -> TabStatusUpdate {
+        let status = tracker.status();
+        let runtime_status = tracker.runtime_status(now);
+        let timer_hint = tracker.timer_hint(now);
+        let agent_event = tracker.agent_semantic_event();
+        let task_event = tracker.task_semantic_event();
+        let prompt_summary = tracker.prompt_summary().map(str::to_string);
+        let active_agent_name = tracker.active_agent_display_name().map(str::to_string);
+        let active_task_name = tracker.active_task_display_name().map(str::to_string);
+        let raw_title = tracker.raw_osc_title().trim();
+        let raw_osc_title = if raw_title.is_empty() {
+            None
+        } else {
+            Some(raw_title.to_string())
+        };
+        let duration = tracker.last_duration();
+        let exit_code = tracker.last_exit_code();
+        TabStatusUpdate {
+            status,
+            runtime_status,
+            timer_hint,
+            is_focused,
+            agent_event,
+            task_event,
+            prompt_summary,
+            active_agent_name,
+            active_task_name,
+            raw_osc_title,
+            duration,
+            exit_code,
+        }
+    }
+
+    /// Evaluates a mutation on this tab's [`TabAgentStatusTracker`] off `TabInner` lock using
+    /// lazy [`PerceptionContext`] probes (Blueprint P2-1), skipping dormant and closed tabs.
+    pub fn update_agent_status<F>(&self, f: F) -> TabStatusUpdate
     where
-        F: FnOnce(&mut TabAgentStatusTracker, &EvalContext<'_>),
+        F: FnOnce(&mut TabAgentStatusTracker, &PerceptionContext<'_>),
     {
         if self.is_closed() || self.is_dormant() {
-            return (
-                TabAgentStatus::None,
-                dorat_core::workspace::PaneRuntimeStatus::default(),
-                TrackerTimerHint::None,
-            );
+            return TabStatusUpdate::inactive();
         }
         let now = Instant::now();
         let is_focused = self.has_focused_clients();
         let probe_fg = |recognizes: &dyn Fn(&str) -> bool| self.foreground_process(recognizes);
         let read_screen = || self.viewport_plain_text().ok();
-        let ctx = EvalContext {
+        let is_alt_screen = || self.is_alt_screen();
+        let screen_cols = || usize::from(self.size().cols);
+        let ctx = PerceptionContext {
             now,
             is_focused,
             probe_foreground: &probe_fg,
             read_screen: &read_screen,
+            is_alt_screen: &is_alt_screen,
+            screen_cols: &screen_cols,
         };
         let mut tracker = self
             .agent_status_tracker
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         f(&mut tracker, &ctx);
-        (
-            tracker.status(),
-            tracker.runtime_status(now),
-            tracker.timer_hint(now),
-        )
+        Self::snapshot_tracker_update(&mut tracker, now, is_focused)
     }
 
     /// Resets this tab's [`TabAgentStatusTracker`] (used on `RestartTab`).
-    pub fn reset_agent_status(
-        &self,
-    ) -> (
-        TabAgentStatus,
-        dorat_core::workspace::PaneRuntimeStatus,
-        TrackerTimerHint,
-    ) {
+    pub fn reset_agent_status(&self) -> TabStatusUpdate {
+        let now = Instant::now();
+        let is_focused = self.has_focused_clients();
         let mut tracker = self
             .agent_status_tracker
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let status = tracker.on_restart_tab();
-        let runtime_status = tracker.runtime_status(Instant::now());
-        (status, runtime_status, TrackerTimerHint::None)
+        let _ = tracker.on_restart_tab();
+        Self::snapshot_tracker_update(&mut tracker, now, is_focused)
     }
 
     /// Seeds the baseline OS foreground CWD right after PTY spawn so subsequent real `cd` changes

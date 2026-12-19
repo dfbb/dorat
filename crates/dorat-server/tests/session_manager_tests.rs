@@ -6946,3 +6946,174 @@ async fn create_workspace_applies_custom_title_and_initial_command() {
     assert_eq!(written, b"echo ws-ssh\r");
     mgr.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_server_manager_tiered_agent_and_task_notifications_with_prompt_summary_and_slot_id() {
+    let tmp = TempDirGuard::new("t2-notify-routing");
+    let opts = tmp.opts();
+    std::fs::write(
+        &opts.config_path,
+        concat!(
+            "shell = \"/bin/sh\"\n",
+            "language = \"en\"\n",
+            "[notifications]\n",
+            "agent_policy = \"blocked_only\"\n",
+            "task_policy = \"blocked_only\"\n",
+            "include_prompt_summary = true\n",
+        ),
+    )
+    .unwrap();
+    let mgr = ServerManager::new(opts.clone()).expect("mgr");
+
+    let (cid, mut out) = mgr.register_client(true, None);
+    send_local_hello(&mgr, cid, &mut out).await;
+    let tab_id = mgr.workspaces_snapshot().1[0].id.clone();
+
+    // 1. Seed Working state first (passes Discovery Guard), and verify active_agent_name flows.
+    mgr.inject_tab_output(
+        &tab_id,
+        b"\x1b]7501;state=working:app=claude:id=c1\x07".to_vec(),
+    );
+    let ctrls = extract_controls(&drain_available_frames(&mut out));
+    assert!(
+        ctrls.iter().any(|c| matches!(
+            c,
+            ServerControl::TabStatus {
+                tab_id: tid,
+                status: TabAgentStatus::Working,
+                runtime_status,
+            } if tid == &tab_id && runtime_status.active_agent_name.as_deref() == Some("Claude Code")
+        )),
+        "TabStatus must carry active_agent_name='Claude Code'; got {ctrls:?}"
+    );
+    assert!(
+        !ctrls
+            .iter()
+            .any(|c| matches!(c, ServerControl::DesktopNotification { .. })),
+        "Working must not emit DesktopNotification"
+    );
+
+    // 2. Write approval prompt question to screen + transition to Blocked while unfocused.
+    mgr.inject_tab_output(
+        &tab_id,
+        b"Do you want to run cargo test now?\r\n\x1b]7501;state=blocked:app=claude:id=c1\x07"
+            .to_vec(),
+    );
+    let ctrls = extract_controls(&drain_available_frames(&mut out));
+    let expected_slot = format!("dorat-agent-{tab_id}");
+    let notif = ctrls
+        .iter()
+        .find_map(|c| match c {
+            ServerControl::DesktopNotification {
+                tab_id: tid,
+                title,
+                body,
+                slot_id,
+                category,
+                ..
+            } if tid == &tab_id => Some((title.clone(), body.clone(), slot_id.clone(), category.clone())),
+            _ => None,
+        })
+        .expect("Blocked transition must emit DesktopNotification");
+    assert!(
+        notif.0.contains("Claude Code"),
+        "title must name Claude Code, got {:?}",
+        notif.0
+    );
+    assert!(
+        notif.1.contains("Do you want to run cargo test now?"),
+        "body must include extracted prompt summary, got {:?}",
+        notif.1
+    );
+    assert_eq!(notif.2.as_deref(), Some(expected_slot.as_str()));
+    assert_eq!(notif.3.as_deref(), Some("agent"));
+    assert!(ctrls.iter().any(|c| matches!(
+        c,
+        ServerControl::TabAttention { tab_id: tid, attention: true } if tid == &tab_id
+    )));
+
+    // 3. Under BlockedOnly, Done must NOT emit DesktopNotification.
+    mgr.inject_tab_output(
+        &tab_id,
+        b"\x1b]7501;state=done:app=claude:id=c1\x07".to_vec(),
+    );
+    let ctrls = extract_controls(&drain_available_frames(&mut out));
+    assert!(
+        !ctrls
+            .iter()
+            .any(|c| matches!(c, ServerControl::DesktopNotification { .. })),
+        "BlockedOnly must suppress Done notifications"
+    );
+
+    // 4. Hot-reload to BlockedAndDone -> next Working -> Done emits DesktopNotification.
+    std::fs::write(
+        &opts.config_path,
+        concat!(
+            "shell = \"/bin/sh\"\n",
+            "language = \"en\"\n",
+            "[notifications]\n",
+            "agent_policy = \"blocked_and_done\"\n",
+            "task_policy = \"blocked_only\"\n",
+            "include_prompt_summary = true\n",
+        ),
+    )
+    .unwrap();
+    mgr.reload_config().await;
+    mgr.inject_tab_output(
+        &tab_id,
+        b"\x1b]7501;state=working:app=claude:id=c1\x07".to_vec(),
+    );
+    let _ = drain_available_frames(&mut out);
+    mgr.inject_tab_output(
+        &tab_id,
+        b"\x1b]7501;state=done:app=claude:id=c1\x07".to_vec(),
+    );
+    let ctrls = extract_controls(&drain_available_frames(&mut out));
+    assert!(
+        ctrls.iter().any(|c| matches!(
+            c,
+            ServerControl::DesktopNotification {
+                tab_id: tid,
+                slot_id: Some(slot),
+                category: Some(cat),
+                ..
+            } if tid == &tab_id && slot == &expected_slot && cat == "agent"
+        )),
+        "BlockedAndDone must deliver Done DesktopNotification with agent slot_id"
+    );
+
+    // 5. Focus client on tab -> clears attention and suppresses subsequent Blocked notifications.
+    mgr.process_client_control(
+        cid,
+        ClientControl::SetFocus {
+            tab_id: Some(tab_id.clone()),
+            focused: true,
+        },
+    )
+    .await
+    .unwrap();
+    let ctrls = extract_controls(&drain_available_frames(&mut out));
+    assert!(ctrls.iter().any(|c| matches!(
+        c,
+        ServerControl::TabAttention { tab_id: tid, attention: false } if tid == &tab_id
+    )));
+
+    mgr.inject_tab_output(
+        &tab_id,
+        b"\x1b]7501;state=working:app=claude:id=c1\x07".to_vec(),
+    );
+    let _ = drain_available_frames(&mut out);
+    mgr.inject_tab_output(
+        &tab_id,
+        b"\x1b]7501;state=blocked:app=claude:id=c1\x07".to_vec(),
+    );
+    let ctrls = extract_controls(&drain_available_frames(&mut out));
+    assert!(
+        !ctrls
+            .iter()
+            .any(|c| matches!(c, ServerControl::DesktopNotification { .. })),
+        "focused tab must suppress DesktopNotification"
+    );
+
+    mgr.shutdown();
+}

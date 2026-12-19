@@ -1210,3 +1210,70 @@ fn test_create_tab_after_inserts_adjacent_to_source_tab() {
         Err(StoreError::WorkspaceNotFound("missing-ws".into()))
     );
 }
+
+#[test]
+fn test_pane_runtime_task_state_serde_backward_compat_and_icon_priority() {
+    use dorat_core::workspace::{PaneRuntimeStatus, ShellState, TabAgentStatus, TabStatusIcon, TaskState};
+
+    // Legacy JSON without new fields deserializes cleanly.
+    let legacy_json = r#"{
+        "shell_state": "prompt",
+        "foreground_process": "zsh",
+        "foreground_pgid": 123,
+        "output_bytes_per_sec": 0,
+        "high_output": false,
+        "last_exit_code": 0
+    }"#;
+    let rt: PaneRuntimeStatus = serde_json::from_str(legacy_json).unwrap();
+    assert!(!rt.foreground_is_child);
+    assert_eq!(rt.active_agent_name, None);
+    assert_eq!(rt.task_state, TaskState::None);
+    assert_eq!(rt.task_name, None);
+    assert_eq!(rt.task_progress, None);
+
+    // Icon priority: Agent > Task(Blocked) > Task(Error) > Task(Done) > HighOutput > Task(Working)|ShellRunning > ShellPrompt.
+    let mut r = PaneRuntimeStatus {
+        shell_state: ShellState::Prompt,
+        high_output: true,
+        task_state: TaskState::Blocked,
+        ..Default::default()
+    };
+    assert_eq!(
+        TabStatusIcon::resolve(TabAgentStatus::Working, &r),
+        Some(TabStatusIcon::Agent(TabAgentStatus::Working))
+    );
+    assert_eq!(
+        TabStatusIcon::resolve(TabAgentStatus::None, &r),
+        Some(TabStatusIcon::Agent(TabAgentStatus::Blocked))
+    );
+
+    r.task_state = TaskState::Error;
+    assert_eq!(
+        TabStatusIcon::resolve(TabAgentStatus::None, &r),
+        Some(TabStatusIcon::Agent(TabAgentStatus::Error))
+    );
+
+    r.task_state = TaskState::Done;
+    assert_eq!(
+        TabStatusIcon::resolve(TabAgentStatus::None, &r),
+        Some(TabStatusIcon::Agent(TabAgentStatus::Done))
+    );
+
+    r.task_state = TaskState::Working;
+    assert_eq!(
+        TabStatusIcon::resolve(TabAgentStatus::None, &r),
+        Some(TabStatusIcon::HighOutput)
+    );
+
+    r.high_output = false;
+    assert_eq!(
+        TabStatusIcon::resolve(TabAgentStatus::None, &r),
+        Some(TabStatusIcon::ShellRunning)
+    );
+
+    r.task_state = TaskState::None;
+    assert_eq!(
+        TabStatusIcon::resolve(TabAgentStatus::None, &r),
+        Some(TabStatusIcon::ShellPrompt)
+    );
+}

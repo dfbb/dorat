@@ -1523,6 +1523,34 @@ fn test_extract_runtime_script_hint_parses_node_and_python_wrappers() {
         extract_runtime_script_hint(&["deno", "run", "--allow-all", "/opt/bin/claude.ts"]),
         Some("claude".to_string())
     );
+    assert_eq!(
+        extract_runtime_script_hint(&[
+            r"C:\Users\user\AppData\Local\cursor-agent\versions\2026.08.11-e8db854\node.exe",
+            r"C:\Users\user\AppData\Local\cursor-agent\versions\2026.08.11-e8db854\index.js",
+        ]),
+        Some("cursor-agent".to_string())
+    );
+    assert_eq!(
+        extract_runtime_script_hint(&[
+            "/Users/dev/.local/share/cursor-agent/versions/2026.08.11/node",
+            "/Users/dev/.local/share/cursor-agent/versions/2026.08.11/index.js",
+        ]),
+        Some("cursor-agent".to_string())
+    );
+    assert_eq!(
+        extract_runtime_script_hint(&[
+            r"C:\Program Files\nodejs\node.exe",
+            r"C:\workspace\cursor-agent\versions\test\index.js",
+        ]),
+        Some("index".to_string())
+    );
+    assert_eq!(
+        extract_runtime_script_hint(&[
+            "/opt/homebrew/bin/node",
+            "/opt/homebrew/lib/node_modules/@github/copilot/index.js",
+        ]),
+        Some("copilot".to_string())
+    );
 
     // Bare REPL, inline scripts, and non-runtime binaries return None.
     assert_eq!(extract_runtime_script_hint(&[]), None);

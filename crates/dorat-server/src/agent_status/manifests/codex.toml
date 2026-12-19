@@ -127,3 +127,87 @@ not = [
   { regex = ['(?:^| )[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏](?: |$)'] },
   { contains = ["Action Required"] },
 ]
+
+# --- Rootshell local rules (MIT) ---
+
+[[rules]]
+id = "screen_working_local"
+state = "working"
+priority = 660
+region = "bottom_non_empty_lines(6)"
+visible_working = true
+line_regex = ['^\s*[•◦]\s+.*\((?:\d+h )?(?:\d+m )?\d+s • esc to interrupt\)']
+
+[[rules]]
+id = "live_composer_idle_local"
+state = "idle"
+priority = 650
+region = "bottom_non_empty_lines(6)"
+visible_idle = true
+line_regex = ['^\s*›(?: |$)']
+any = [
+  { line_regex = ['(?i)^\s*gpt-\S+ (minimal|low|medium|high|xhigh|default) ·'] },
+  { line_regex = ['(?i)^\s*\S+ [a-z][a-z-]* · .*\bcontext\s+\d+%\s+used\b'] },
+]
+not = [
+  { contains = ["[y/n]"] },
+  { contains = ["yes (y)"] },
+]
+
+[[rules]]
+id = "live_interactive_blocker_local"
+state = "blocked"
+priority = 1200
+region = "after_last_prompt_marker"
+visible_blocker = true
+any = [
+  { regex = ['(?is)\bpress\s+enter\s+to\s+confirm\s+or\s+esc\s+to\s+cancel\b'] },
+  { regex = ['(?is)\benter\s+to\s+submit\s+(?:answer|all)\b'] },
+  { regex = ['(?is)\benter\s+to\s+submit(?:\s+(?:answer|all))?\b.*\besc\s+to\s+cancel\b'] },
+]
+
+[[rules]]
+id = "clipped_approval_blocker_local"
+state = "blocked"
+priority = 1200
+region = "bottom_non_empty_lines(20)"
+visible_blocker = true
+regex = ['(?is)\bpress\s+enter\s+to\s+confirm\b']
+any = [
+  { regex = ['(?is)\bwould\s+you\s+like\s+to\s+run\b'] },
+  { regex = ['(?is)\bwould\s+you\s+like\s+to\s+make\b'] },
+  { regex = ['(?is)\bwould\s+you\s+like\s+to\s+grant\b'] },
+  { regex = ['(?is)\bdo\s+you\s+want\s+to\s+approve\b'] },
+  { regex = ['(?is)\bneeds\s+your\b'] },
+]
+
+[[rules]]
+id = "confirmation_blocker_local"
+state = "blocked"
+priority = 1200
+region = "bottom_non_empty_lines(12)"
+visible_blocker = true
+regex = ['(?is)\bpress\s+enter\s+to\s+confirm\b']
+any = [
+  { regex = ['(?is)\bimplement\s+this\s+plan\?'] },
+  { regex = ['(?is)\bsubmit\s+with\s+unanswered\s+questions\?'] },
+]
+
+[[rules]]
+id = "selection_menu_open_local"
+state = "unknown"
+priority = 1190
+region = "after_last_prompt_marker"
+skip_state_update = true
+regex = ['(?is)\bpress\s+enter\s+to\s+confirm\b']
+
+[[rules]]
+id = "pending_thread_approval_local"
+state = "blocked"
+priority = 1200
+region = "bottom_non_empty_lines(12)"
+visible_blocker = true
+regex = [
+  '(?is)\bapproval\s+needed\s+in\b',
+  '(?is)/agent\s+to\b',
+]

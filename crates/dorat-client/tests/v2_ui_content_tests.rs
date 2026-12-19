@@ -4290,6 +4290,7 @@ fn test_tab_crt_monitor_status_icons_and_agent_priority() {
         output_bytes_per_sec: 0,
         high_output: false,
         last_exit_code: Some(0),
+        ..PaneRuntimeStatus::default()
     };
     let snap = ServerControl::StateSnapshot {
         workspaces: vec![ws],
@@ -4334,6 +4335,7 @@ fn test_tab_crt_monitor_status_icons_and_agent_priority() {
                 output_bytes_per_sec: 1024,
                 high_output: false,
                 last_exit_code: Some(0),
+                ..PaneRuntimeStatus::default()
             },
         })
         .unwrap(),
@@ -4373,6 +4375,7 @@ fn test_tab_crt_monitor_status_icons_and_agent_priority() {
                 output_bytes_per_sec: 100 * 1024,
                 high_output: true,
                 last_exit_code: Some(0),
+                ..PaneRuntimeStatus::default()
             },
         })
         .unwrap(),
@@ -4412,6 +4415,7 @@ fn test_tab_crt_monitor_status_icons_and_agent_priority() {
                 output_bytes_per_sec: 100 * 1024,
                 high_output: true,
                 last_exit_code: Some(0),
+                ..PaneRuntimeStatus::default()
             },
         })
         .unwrap(),

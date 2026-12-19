@@ -1408,3 +1408,65 @@ fn ssh_hosts_update_in_place_preserves_comments_and_clears_empty() {
     assert!(warns_empty.is_empty());
     assert!(reloaded_empty.ssh_hosts.is_empty());
 }
+
+#[test]
+fn test_notifications_and_tasks_config_lenient_parse_and_patch() {
+    use dorat_core::config::{NotificationPolicy, TaskFamily};
+
+    let def = Config::default();
+    assert_eq!(def.notifications.agent_policy, NotificationPolicy::BlockedOnly);
+    assert_eq!(def.notifications.task_policy, NotificationPolicy::BlockedOnly);
+    assert!(def.notifications.include_prompt_summary);
+    assert!(def.tasks.enabled);
+    for fam in TaskFamily::ALL {
+        assert!(def.tasks.is_family_enabled(fam));
+    }
+
+    let bad_toml = r#"
+[notifications]
+agent_policy = "invalid_policy"
+task_policy = "blocked_and_done"
+include_prompt_summary = "nope"
+
+[tasks]
+enabled = true
+tests = false
+infra = "invalid"
+"#;
+    let (cfg, warnings) = parse_config_lenient(bad_toml);
+    assert_eq!(cfg.notifications.agent_policy, NotificationPolicy::BlockedOnly);
+    assert_eq!(cfg.notifications.task_policy, NotificationPolicy::BlockedAndDone);
+    assert!(cfg.notifications.include_prompt_summary);
+    assert!(cfg.tasks.enabled);
+    assert!(!cfg.tasks.is_family_enabled(TaskFamily::Tests));
+    assert!(cfg.tasks.is_family_enabled(TaskFamily::Infra));
+    assert!(warnings.iter().any(|w| w.key == "notifications.agent_policy"));
+    assert!(warnings.iter().any(|w| w.key == "notifications.include_prompt_summary"));
+    assert!(warnings.iter().any(|w| w.key == "tasks.infra"));
+
+    let tmp = TempDir::new("notify-tasks");
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(&cfg_path, "# keep comment\n").unwrap();
+    update_config_in_place_batch(
+        &cfg_path,
+        &Config::default(),
+        &[
+            ConfigPatch::AgentNotificationPolicy(NotificationPolicy::Off),
+            ConfigPatch::TaskNotificationPolicy(NotificationPolicy::BlockedAndDone),
+            ConfigPatch::IncludePromptSummary(false),
+            ConfigPatch::TaskDetectionEnabled(false),
+            ConfigPatch::TaskFamilyEnabled(TaskFamily::Builds, false),
+        ],
+    )
+    .unwrap();
+    let raw = fs::read_to_string(&cfg_path).unwrap();
+    assert!(raw.contains("# keep comment"));
+    let (loaded, warns) = load_config_lenient(&cfg_path);
+    assert!(warns.is_empty(), "unexpected warnings: {warns:?}");
+    assert_eq!(loaded.notifications.agent_policy, NotificationPolicy::Off);
+    assert_eq!(loaded.notifications.task_policy, NotificationPolicy::BlockedAndDone);
+    assert!(!loaded.notifications.include_prompt_summary);
+    assert!(!loaded.tasks.enabled);
+    assert!(!loaded.tasks.is_family_enabled(TaskFamily::Builds));
+    assert!(loaded.tasks.is_family_enabled(TaskFamily::Prompts));
+}

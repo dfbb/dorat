@@ -82,6 +82,7 @@ use crate::win_chrome::{
 use crate::window_state::{MonitorWorkArea, clamp_geometry_to_monitors, open_external_url};
 use crate::windows::d3d11::{D3d11Renderer, PresentOutcome};
 use crate::windows::font::{enumerate_all_fonts, enumerate_monospace_fonts};
+use crate::windows::notifications;
 use crate::{GuiEndpoint, GuiError, GuiLaunchOpts};
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("DoratMainWindowClass");
@@ -792,6 +793,16 @@ fn enforce_min_window_size_if_needed(hwnd: HWND) {
     }
 }
 
+enum NotificationOp {
+    Deliver {
+        title: String,
+        subtitle: Option<String>,
+        body: String,
+        slot_id: Option<String>,
+    },
+    Withdraw(Vec<String>),
+}
+
 #[derive(Default)]
 struct WakeDeferred {
     open_new_window: bool,
@@ -803,7 +814,7 @@ struct WakeDeferred {
     request_all_font_list: bool,
     cursor_update: Option<bool>,
     bell: bool,
-    flash_if_unfocused: bool,
+    notification_ops: Vec<NotificationOp>,
     clipboard_texts: Vec<String>,
     open_paths: Vec<PathBuf>,
     external_urls: Vec<String>,
@@ -1698,9 +1709,27 @@ impl WindowState {
                 ClientAction::Bell => {
                     deferred.bell = true;
                 }
-                ClientAction::Notify { title, body } => {
-                    tracing::info!(%title, %body, "desktop notification");
-                    deferred.flash_if_unfocused = true;
+                ClientAction::Notify {
+                    tab_id: _,
+                    title,
+                    subtitle,
+                    body,
+                    slot_id,
+                } => {
+                    tracing::info!(%title, %body, slot_id = ?slot_id, "desktop notification");
+                    deferred.notification_ops.push(NotificationOp::Deliver {
+                        title,
+                        subtitle,
+                        body,
+                        slot_id,
+                    });
+                }
+                ClientAction::WithdrawNotifications(slots) => {
+                    if !slots.is_empty() {
+                        deferred
+                            .notification_ops
+                            .push(NotificationOp::Withdraw(slots));
+                    }
                 }
                 ClientAction::ConfigChanged(cfg) => {
                     new_config = Some(cfg);
@@ -2869,8 +2898,26 @@ fn dispatch_wake(hwnd: HWND) {
     if deferred.bell {
         system_bell();
     }
-    if deferred.flash_if_unfocused {
-        flash_window_if_unfocused(hwnd);
+    for op in deferred.notification_ops {
+        match op {
+            NotificationOp::Deliver {
+                title,
+                subtitle,
+                body,
+                slot_id,
+            } => {
+                notifications::deliver_notification(
+                    hwnd,
+                    &title,
+                    subtitle.as_deref(),
+                    &body,
+                    slot_id.as_deref(),
+                );
+            }
+            NotificationOp::Withdraw(slots) => {
+                notifications::withdraw_notifications(hwnd, &slots);
+            }
+        }
     }
     if deferred.park_remote {
         let rt = unsafe { with_state_ref(hwnd, |state| state.runtime.clone()).flatten() };
@@ -3492,6 +3539,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => {
             kill_window_timers(hwnd);
+            notifications::cleanup_window_notifications(hwnd);
             let _ = PRIMARY_WINDOW_HWND.compare_exchange(
                 hwnd.0 as isize,
                 0,
@@ -3828,21 +3876,4 @@ fn open_path_in_shell(hwnd: HWND, path: &Path) {
     let _ = std::process::Command::new("cmd")
         .args(["/C", "start", "", &path_str])
         .spawn();
-}
-
-/// Flashes the taskbar button when a notification arrives while this window is unfocused.
-fn flash_window_if_unfocused(hwnd: HWND) {
-    unsafe {
-        if GetForegroundWindow() == hwnd {
-            return;
-        }
-        let info = FLASHWINFO {
-            cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
-            hwnd,
-            dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
-            uCount: 3,
-            dwTimeout: 0,
-        };
-        let _ = FlashWindowEx(&info);
-    }
 }

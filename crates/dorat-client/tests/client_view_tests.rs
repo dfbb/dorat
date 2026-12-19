@@ -6826,3 +6826,123 @@ fn new_tab_long_press_state_machine_and_zero_idle_timers() {
     assert!(!view.cancel_new_tab_press());
     assert!(view.new_tab_press.is_none());
 }
+
+#[test]
+fn test_notification_slot_tracked_and_withdrawn_on_focus_tab_switch_status_clear_and_policy_off() {
+    use dorat_core::config::NotificationPolicy;
+    use dorat_core::workspace::{PaneRuntimeStatus, TaskState};
+
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &["t1", "t2"])],
+            tabs: vec![make_tab("t1", "ws1", "codex"), make_tab("t2", "ws1", "build")],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. Deliver agent + task notification slots for t2.
+    let eff1 = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::DesktopNotification {
+                tab_id: "t2".to_string(),
+                title: "Codex needs input".to_string(),
+                body: "Approve?".to_string(),
+                subtitle: Some("build".to_string()),
+                slot_id: Some("dorat-agent-t2".to_string()),
+                category: Some("agent".to_string()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(eff1.actions.contains(&ClientAction::Notify {
+        tab_id: "t2".to_string(),
+        title: "Codex needs input".to_string(),
+        subtitle: Some("build".to_string()),
+        body: "Approve?".to_string(),
+        slot_id: Some("dorat-agent-t2".to_string()),
+    }));
+
+    let _ = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::DesktopNotification {
+                tab_id: "t2".to_string(),
+                title: "Build done".to_string(),
+                body: "cargo test".to_string(),
+                subtitle: None,
+                slot_id: Some("dorat-task-t2".to_string()),
+                category: Some("task".to_string()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+    // 2. TabStatus clearing agent status withdraws only agent slot, keeping task slot.
+    let eff_clear_agent = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::TabStatus {
+                tab_id: "t2".to_string(),
+                status: TabAgentStatus::Working,
+                runtime_status: PaneRuntimeStatus {
+                    task_state: TaskState::Done,
+                    ..PaneRuntimeStatus::default()
+                },
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(eff_clear_agent.actions.contains(&ClientAction::WithdrawNotifications(vec![
+        "dorat-agent-t2".to_string()
+    ])));
+
+    // 3. Switching to t2 withdraws remaining task slot via pending_actions.
+    let _ = view.select_tab("t2".to_string(), (800.0, 600.0), (8.0, 16.0));
+    let pending = view.drain_pending_actions();
+    assert!(pending.contains(&ClientAction::WithdrawNotifications(vec![
+        "dorat-task-t2".to_string()
+    ])));
+
+    // 4. Focusing window withdraws viewed tab slot; turning agent_policy Off withdraws all agent slots.
+    let _ = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::DesktopNotification {
+                tab_id: "t2".to_string(),
+                title: "Waiting".to_string(),
+                body: "Press y".to_string(),
+                subtitle: None,
+                slot_id: Some("dorat-agent-t2".to_string()),
+                category: Some("agent".to_string()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let _ = view.on_focus_change(true, (800.0, 600.0), (8.0, 16.0));
+    let focus_pending = view.drain_pending_actions();
+    assert!(focus_pending.contains(&ClientAction::WithdrawNotifications(vec![
+        "dorat-agent-t2".to_string()
+    ])));
+
+    let _ = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::DesktopNotification {
+                tab_id: "t1".to_string(),
+                title: "Agent".to_string(),
+                body: "Done".to_string(),
+                subtitle: None,
+                slot_id: Some("dorat-agent-t1".to_string()),
+                category: Some("agent".to_string()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let mut cfg = view.local_config.clone();
+    cfg.notifications.agent_policy = NotificationPolicy::Off;
+    view.update_local_config(cfg);
+    let cfg_pending = view.drain_pending_actions();
+    assert!(cfg_pending.contains(&ClientAction::WithdrawNotifications(vec![
+        "dorat-agent-t1".to_string()
+    ])));
+}

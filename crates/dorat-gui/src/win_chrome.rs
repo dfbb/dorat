@@ -7,6 +7,7 @@
 
 use dorat_client::{ChromeLayout, HitTarget};
 use dorat_core::keybindings::KeyCode;
+use sha2::{Digest, Sha256};
 
 // ---- Win32 WM_NCHITTEST return codes (winuser.h) ----
 
@@ -309,6 +310,78 @@ pub fn win32_vk_to_key_code(vk: u32) -> Option<KeyCode> {
 
         _ => None,
     }
+}
+
+// ---- Track 2: Windows WinRT Toast Tag & XML Escaping Pure Helpers ----
+
+/// WinRT toast group identifier shared across delivery and withdrawal.
+pub const WINDOWS_TOAST_GROUP: &str = "dorat";
+
+/// Explicit AppUserModelID used by unpackaged desktop runs for WinRT toast delivery/history.
+pub const WINDOWS_APP_USER_MODEL_ID: &str = "Dorat.Terminal";
+
+/// Maps an arbitrary notification `slot_id` (such as `"a:<uuid>"`, `"t:<uuid>"`, or `"m:<id>"`)
+/// to a deterministic ASCII tag strictly bounded to `<= 16` characters as required by WinRT
+/// `ToastNotification::SetTag`.
+///
+/// Preserves a 1-character prefix (`a` / `t` / `m` / `n`) followed by `_` and 14 lowercase hex
+/// characters of SHA-256 over the full `slot_id` (always 16 ASCII bytes).
+pub fn windows_toast_tag(slot_id: &str) -> String {
+    let prefix = if slot_id.starts_with("a:") {
+        'a'
+    } else if slot_id.starts_with("t:") {
+        't'
+    } else if slot_id.starts_with("m:") {
+        'm'
+    } else {
+        'n'
+    };
+    let digest = Sha256::digest(slot_id.as_bytes());
+    format!(
+        "{prefix}_{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6]
+    )
+}
+
+/// Strictly escapes text for insertion into XML 1.0 `<text>` nodes (`&`, `<`, `>`, `"`, `'`)
+/// and strips XML 1.0 illegal control characters (`NUL`, `ESC`, `BEL`, etc.) so malformed
+/// terminal output can never break `XmlDocument::LoadXml`.
+pub fn escape_toast_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' | '\n' | '\r' => out.push(ch),
+            c if c < '\u{0020}' || c == '\u{FFFE}' || c == '\u{FFFF}' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Builds a strictly escaped WinRT `ToastGeneric` XML document for notification delivery.
+pub fn build_toast_xml(title: &str, subtitle: Option<&str>, body: &str) -> String {
+    let mut xml = String::from(
+        r#"<toast><visual><binding template="ToastGeneric"><text>"#,
+    );
+    xml.push_str(&escape_toast_xml(title));
+    xml.push_str("</text>");
+    if let Some(sub) = subtitle.map(str::trim).filter(|s| !s.is_empty()) {
+        xml.push_str("<text>");
+        xml.push_str(&escape_toast_xml(sub));
+        xml.push_str("</text>");
+    }
+    if !body.is_empty() {
+        xml.push_str("<text>");
+        xml.push_str(&escape_toast_xml(body));
+        xml.push_str("</text>");
+    }
+    xml.push_str("</binding></visual></toast>");
+    xml
 }
 
 #[cfg(test)]

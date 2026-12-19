@@ -24,6 +24,9 @@ import {
     formatWorkspaceLabel,
     copyTextToClipboard,
     performCreateTab,
+    normalizeTaskState,
+    resolveTabStatusIcon,
+    createDesktopNotificationManager,
 } from "../js/app.js";
 import { createTerminalPane } from "../js/terminal.js";
 
@@ -308,7 +311,7 @@ function createMockTabStripDom() {
     };
 }
 
-test("status icon helpers, sprite loader, and all 40 symbols in web/status-icons-sprite.svg match", async () => {
+test("status icon helpers, sprite loader, and all 64 symbols in web/status-icons-sprite.svg match", async () => {
     assert.deepEqual(STATUS_STATES, ["working", "done", "error", "blocked", "idle"]);
     assert.equal(STATUS_FRAMES_PER_STATE, 8);
 
@@ -342,12 +345,25 @@ test("status icon helpers, sprite loader, and all 40 symbols in web/status-icons
         spriteSrc.matchAll(/<symbol\s+id="([^"]+)"\s+viewBox="0 0 32 32">/g),
         (m) => m[1],
     );
-    assert.equal(symbolMatches.length, 40, "web/status-icons-sprite.svg must contain all 40 status symbols");
+    const terminalRuntimeStates = ["term_prompt", "term_running", "term_high"];
+    const expectedTotalSymbols =
+        (STATUS_STATES.length + terminalRuntimeStates.length) * STATUS_FRAMES_PER_STATE;
+    assert.equal(
+        symbolMatches.length,
+        expectedTotalSymbols,
+        `web/status-icons-sprite.svg must contain all ${expectedTotalSymbols} status symbols`,
+    );
     const symbolSet = new Set(symbolMatches);
-    assert.equal(symbolSet.size, 40);
+    assert.equal(symbolSet.size, expectedTotalSymbols);
     for (const st of STATUS_STATES) {
         for (let frame = 0; frame < STATUS_FRAMES_PER_STATE; frame++) {
             const expectedId = statusSymbolId(st, frame);
+            assert.ok(symbolSet.has(expectedId), `missing symbol ${expectedId} in web/status-icons-sprite.svg`);
+        }
+    }
+    for (const termState of terminalRuntimeStates) {
+        for (let frame = 0; frame < STATUS_FRAMES_PER_STATE; frame++) {
+            const expectedId = `status-icon-${termState}-${frame}`;
             assert.ok(symbolSet.has(expectedId), `missing symbol ${expectedId} in web/status-icons-sprite.svg`);
         }
     }
@@ -1116,3 +1132,171 @@ test("copyTextToClipboard HTTP fallback restores terminal focus only when termin
     assert.equal(ok2, true);
     assert.equal(restoreCount, 1);
 });
+
+test("resolveTabStatusIcon and applyTabStatusMessage handle runtime_status.task_state strictly below agent_status", () => {
+    // Active agent_status always wins over runtime_status.task_state
+    assert.equal(
+        resolveTabStatusIcon({
+            agent_status: "idle",
+            runtime_status: { task_state: "blocked" },
+        }),
+        "idle",
+    );
+    assert.equal(
+        resolveTabStatusIcon({
+            agent_status: "working",
+            runtime_status: { task_state: "error" },
+        }),
+        "working",
+    );
+
+    // When agent_status is "none", runtime_status.task_state resolves blocked/error/done/working
+    for (const ts of ["blocked", "error", "done", "working"]) {
+        assert.equal(
+            resolveTabStatusIcon({
+                agent_status: "none",
+                runtime_status: { task_state: ts },
+            }),
+            ts,
+        );
+    }
+    assert.equal(
+        resolveTabStatusIcon({
+            agent_status: "none",
+            runtime_status: { task_state: "none" },
+        }),
+        "none",
+    );
+
+    // applyTabStatusMessage updates runtime_status and triggers tab strip render + animation timer
+    const timers = createFakeTimerHarness(1000);
+    const { doc, tabListEl, newTabBtnEl, fitBtnEl } = createMockTabStripDom();
+    const state = createInitialViewState();
+    reconcileStateSnapshot(state, {
+        workspaces: [
+            { id: "ws-1", name: "Main", tab_ids: ["tab-1"], last_active_tab_id: "tab-1" },
+        ],
+        tabs: [
+            { id: "tab-1", workspace_id: "ws-1", title: "cargo test", agent_status: "none" },
+        ],
+        active_workspace_id: "ws-1",
+    });
+
+    const controller = createTabStripController({
+        state,
+        tabListEl,
+        newTabBtnEl,
+        fitBtnEl,
+        doc,
+        now: timers.now,
+        setTimeoutImpl: timers.setTimeoutImpl,
+        clearTimeoutImpl: timers.clearTimeoutImpl,
+    });
+    controller.renderTabStrip();
+    assert.equal(tabListEl.children[0].querySelector(".tab-status-icon"), null);
+    assert.equal(controller.isStatusAnimTimerArmed(), false);
+
+    const res = controller.applyTabStatus({
+        type: "tab_status",
+        tab_id: "tab-1",
+        status: "none",
+        runtime_status: { task_state: "blocked", task_name: "sudo" },
+    });
+    assert.equal(res.changed, true);
+    assert.equal(res.resolvedStatus, "blocked");
+    const icon = tabListEl.children[0].querySelector(".tab-status-icon");
+    assert.ok(icon);
+    assert.equal(icon.getAttribute("data-status-state"), "blocked");
+    assert.equal(controller.isStatusAnimTimerArmed(), true);
+
+    controller.dispose();
+});
+
+test("createDesktopNotificationManager overwrites slots by tag, includes subtitle, and closes on withdrawForTab", () => {
+    const created = [];
+    class FakeNotification {
+        static permission = "granted";
+        constructor(title, options) {
+            this.title = title;
+            this.options = options;
+            this.closed = false;
+            this.onclick = null;
+            this.onclose = null;
+            created.push(this);
+        }
+        close() {
+            this.closed = true;
+            this.onclose?.();
+        }
+    }
+
+    let hidden = false;
+    let viewedTabId = "tab-1";
+    const selected = [];
+    const manager = createDesktopNotificationManager({
+        NotificationImpl: FakeNotification,
+        getViewedTabId: () => viewedTabId,
+        isDocumentHidden: () => hidden,
+        onSelectTab: (id) => selected.push(id),
+        onFocusWindow: () => {},
+    });
+
+    // Focused active tab when visible -> suppressed
+    assert.equal(
+        manager.deliver({
+            tab_id: "tab-1",
+            title: "Claude Code",
+            subtitle: "Needs approval",
+            body: "Run rm -rf?",
+            slot_id: "agent:tab-1",
+        }),
+        null,
+    );
+    assert.equal(created.length, 0);
+
+    // Background tab when visible -> delivered with tag = slot_id and subtitle + body
+    const n1 = manager.deliver({
+        tab_id: "tab-2",
+        title: "Claude Code",
+        subtitle: "Needs input",
+        body: "Approve tool call?",
+        slot_id: "agent:tab-2",
+    });
+    assert.ok(n1);
+    assert.equal(n1.title, "Claude Code");
+    assert.equal(n1.options.tag, "agent:tab-2");
+    assert.equal(n1.options.body, "Needs input\nApprove tool call?");
+    assert.equal(manager.getActiveCount(), 1);
+
+    // Subsequent notification for same slot_id overwrites same slot key
+    const n2 = manager.deliver({
+        tab_id: "tab-2",
+        title: "Claude Code",
+        body: "Finished",
+        slot_id: "agent:tab-2",
+    });
+    assert.ok(n2);
+    assert.equal(n2.options.tag, "agent:tab-2");
+    assert.equal(n2.options.body, "Finished");
+    assert.equal(manager.getActiveCount(), 1);
+
+    // Switching to tab-2 withdraws its notifications via .close()
+    assert.equal(manager.withdrawForTab("tab-2"), 1);
+    assert.equal(n2.closed, true);
+    assert.equal(manager.getActiveCount(), 0);
+
+    // Hidden document delivers even for viewedTabId, and focus regain withdraws it
+    hidden = true;
+    const n3 = manager.deliver({
+        tab_id: "tab-1",
+        title: "cargo test",
+        subtitle: "Tests failed",
+        body: "2 failed",
+        slot_id: "task:tab-1",
+    });
+    assert.ok(n3);
+    assert.equal(n3.options.tag, "task:tab-1");
+    assert.equal(manager.withdrawForTab("tab-1"), 1);
+    assert.equal(n3.closed, true);
+});
+

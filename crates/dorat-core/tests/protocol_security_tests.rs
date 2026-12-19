@@ -1028,6 +1028,9 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
             tab_id: "tab-1".to_string(),
             title: "Build done".to_string(),
             body: "All green".to_string(),
+            subtitle: None,
+            slot_id: None,
+            category: None,
         },
         ServerControl::ClipboardWrite {
             tab_id: "tab-1".to_string(),
@@ -1999,4 +2002,39 @@ fn create_tab_and_workspace_ssh_fields_roundtrip_and_backward_compat() {
             ..
         }
     ));
+}
+
+#[test]
+fn test_desktop_notification_optional_fields_backward_compat() {
+    assert_eq!(PROTOCOL_VERSION, 1);
+
+    let legacy = r#"{"type":"desktop_notification","tab_id":"t1","title":"T","body":"B"}"#;
+    let parsed: ServerControl = serde_json::from_str(legacy).unwrap();
+    assert_eq!(
+        parsed,
+        ServerControl::DesktopNotification {
+            tab_id: "t1".to_string(),
+            title: "T".to_string(),
+            body: "B".to_string(),
+            subtitle: None,
+            slot_id: None,
+            category: None,
+        }
+    );
+    let reserialized = serde_json::to_string(&parsed).unwrap();
+    assert!(!reserialized.contains("subtitle"));
+    assert!(!reserialized.contains("slot_id"));
+    assert!(!reserialized.contains("category"));
+
+    let rich = ServerControl::DesktopNotification {
+        tab_id: "t1".to_string(),
+        title: "Claude Code needs input".to_string(),
+        body: "Approve tool call?".to_string(),
+        subtitle: Some("dorat".to_string()),
+        slot_id: Some("dorat-agent-t1".to_string()),
+        category: Some("agent".to_string()),
+    };
+    let roundtrip: ServerControl =
+        serde_json::from_str(&serde_json::to_string(&rich).unwrap()).unwrap();
+    assert_eq!(roundtrip, rich);
 }

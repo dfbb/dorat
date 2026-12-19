@@ -259,12 +259,171 @@ export function sanitizeTabDisplayTitle(raw, stripLeadingEmoji = false) {
     return cur;
 }
 
+const TASK_STATE_SET = new Set(["working", "blocked", "done", "error"]);
+
+/**
+ * Normalize a raw `PaneRuntimeStatus.task_state` wire string to one of
+ * `working | blocked | done | error`, or `"none"`.
+ */
+export function normalizeTaskState(raw) {
+    if (typeof raw === "string") {
+        const normalized = raw.trim().toLowerCase();
+        if (TASK_STATE_SET.has(normalized)) {
+            return normalized;
+        }
+    }
+    return "none";
+}
+
+/**
+ * Resolve the effective animated status icon state for a tab, matching Rust
+ * `TabStatusIcon::resolve` priority:
+ * `agent_status != "none"` (highest) > `runtime_status.task_state` (`blocked` / `error` / `done` / `working`) > `"none"`.
+ */
+export function resolveTabStatusIcon(tab) {
+    const agentStatus = normalizeTabAgentStatus(tab?.agent_status);
+    if (agentStatus !== "none") {
+        return agentStatus;
+    }
+    const taskState = normalizeTaskState(tab?.runtime_status?.task_state);
+    if (taskState !== "none") {
+        return taskState;
+    }
+    return "none";
+}
+
+/**
+ * Manage Web `Notification` instances with slot overwrite via `tag: slot_id` and
+ * automatic `.close()` withdrawal on tab switch, focus regain, or status clear.
+ */
+export function createDesktopNotificationManager({
+    NotificationImpl = () => globalThis.Notification,
+    getViewedTabId = () => null,
+    isDocumentHidden = () => Boolean(globalThis.document?.hidden),
+    onSelectTab = null,
+    onFocusWindow = () => globalThis.focus?.(),
+} = {}) {
+    const activeBySlot = new Map();
+
+    function resolveNotificationCtor() {
+        if (typeof NotificationImpl === "function" && "permission" in NotificationImpl) {
+            return NotificationImpl;
+        }
+        if (typeof NotificationImpl === "function") {
+            return NotificationImpl();
+        }
+        return null;
+    }
+
+    function withdrawSlot(slotKey) {
+        const entry = activeBySlot.get(slotKey);
+        if (!entry) {
+            return false;
+        }
+        activeBySlot.delete(slotKey);
+        try {
+            entry.notification?.close?.();
+        } catch {
+            // Ignore browser Notification.close() errors.
+        }
+        return true;
+    }
+
+    function deliver(msg) {
+        if (!msg || typeof msg !== "object") {
+            return null;
+        }
+        const NotifCtor = resolveNotificationCtor();
+        if (typeof NotifCtor !== "function" || NotifCtor.permission !== "granted") {
+            return null;
+        }
+        const tabId = typeof msg.tab_id === "string" && msg.tab_id ? msg.tab_id : null;
+        const hidden = Boolean(isDocumentHidden?.());
+        const isBackgroundTab = Boolean(tabId && tabId !== getViewedTabId?.());
+        if (!hidden && !isBackgroundTab) {
+            return null;
+        }
+
+        const slotKey =
+            typeof msg.slot_id === "string" && msg.slot_id.trim()
+                ? msg.slot_id.trim()
+                : (tabId || "dorat");
+        const subtitle = typeof msg.subtitle === "string" ? msg.subtitle.trim() : "";
+        const rawBody = typeof msg.body === "string" ? msg.body.trim() : "";
+        const body = subtitle && rawBody ? `${subtitle}\n${rawBody}` : subtitle || rawBody;
+        const title = typeof msg.title === "string" && msg.title.trim() ? msg.title.trim() : "dorat";
+
+        const notification = new NotifCtor(title, {
+            body,
+            tag: slotKey,
+        });
+        const entry = { slotKey, tabId, notification };
+        activeBySlot.set(slotKey, entry);
+
+        notification.onclick = () => {
+            onFocusWindow?.();
+            if (tabId) {
+                onSelectTab?.(tabId);
+            }
+            withdrawSlot(slotKey);
+        };
+        notification.onclose = () => {
+            if (activeBySlot.get(slotKey)?.notification === notification) {
+                activeBySlot.delete(slotKey);
+            }
+        };
+        return notification;
+    }
+
+    function withdrawForTab(tabId) {
+        if (!tabId) {
+            return 0;
+        }
+        let closed = 0;
+        for (const [slotKey, entry] of Array.from(activeBySlot.entries())) {
+            if (entry.tabId === tabId || slotKey === tabId) {
+                if (withdrawSlot(slotKey)) {
+                    closed += 1;
+                }
+            }
+        }
+        return closed;
+    }
+
+    function withdrawAll() {
+        let closed = 0;
+        for (const slotKey of Array.from(activeBySlot.keys())) {
+            if (withdrawSlot(slotKey)) {
+                closed += 1;
+            }
+        }
+        return closed;
+    }
+
+    return {
+        deliver,
+        withdrawSlot,
+        withdrawForTab,
+        withdrawAll,
+        getActiveCount: () => activeBySlot.size,
+        getActiveTabIds: () => {
+            const ids = new Set();
+            for (const entry of activeBySlot.values()) {
+                if (entry.tabId) {
+                    ids.add(entry.tabId);
+                }
+            }
+            return Array.from(ids);
+        },
+    };
+}
+
 export function formatTabTitle(tab, index = 0) {
     if (tab?.custom_title && tab.custom_title.trim()) {
         return tab.custom_title.trim();
     }
     if (tab?.title && tab.title.trim()) {
-        const hasStatus = normalizeTabAgentStatus(tab?.agent_status) !== "none";
+        const hasStatus = resolveTabStatusIcon(tab) !== "none";
         const cleaned = sanitizeTabDisplayTitle(tab.title, hasStatus);
         return cleaned || tab.title.trim();
     }
@@ -537,29 +696,36 @@ export function computeContextMenuPosition(clientX, clientY, menuW, menuH, viewW
 
 /**
  * Apply an incoming `tab_status` control message to `targetState.tabsById`,
- * normalizing `status` to one of the 5 active agent states or `"none"`.
+ * normalizing `status` to one of the 5 active agent states or `"none"`, and
+ * updating `runtime_status` (including `task_state`) when provided.
  */
 export function applyTabStatusMessage(targetState, msg) {
     if (!msg?.tab_id || !targetState?.tabsById) {
-        return { changed: false, tab: null, status: "none" };
+        return { changed: false, tab: null, status: "none", resolvedStatus: "none" };
     }
     const tab = targetState.tabsById.get(msg.tab_id);
     if (!tab) {
-        return { changed: false, tab: null, status: "none" };
+        return { changed: false, tab: null, status: "none", resolvedStatus: "none" };
     }
     const prevStatus = normalizeTabAgentStatus(tab.agent_status);
+    const prevResolved = resolveTabStatusIcon(tab);
     const nextStatus = normalizeTabAgentStatus(msg.status);
     tab.agent_status = nextStatus;
+    if (msg.runtime_status && typeof msg.runtime_status === "object") {
+        tab.runtime_status = { ...msg.runtime_status };
+    }
+    const nextResolved = resolveTabStatusIcon(tab);
     return {
-        changed: prevStatus !== nextStatus,
+        changed: prevStatus !== nextStatus || prevResolved !== nextResolved,
         tab,
         status: nextStatus,
+        resolvedStatus: nextResolved,
     };
 }
 
 /**
  * Compute the demand-only animation interval (ms) for visible tabs in the currently
- * viewed workspace: `125` if any visible tab is `working|done|error|blocked`,
+ * viewed workspace: `125` if any visible tab resolves to `working|done|error|blocked`,
  * `250` if only `idle` is visible, or `null` when no visible tab needs animation.
  */
 export function computeActiveStatusAnimIntervalMs(targetState) {
@@ -568,7 +734,7 @@ export function computeActiveStatusAnimIntervalMs(targetState) {
     let hasIdle = false;
     for (const tabId of tabIds) {
         const tab = targetState.tabsById?.get(tabId);
-        const step = statusStepMs(tab?.agent_status);
+        const step = statusStepMs(resolveTabStatusIcon(tab));
         if (step === 125) {
             return 125;
         }
@@ -828,7 +994,7 @@ export function createTabStripController({
         for (let i = 0; i < tabIds.length; i++) {
             const tabId = tabIds[i];
             const tab = state.tabsById.get(tabId);
-            const status = normalizeTabAgentStatus(tab?.agent_status);
+            const status = resolveTabStatusIcon(tab);
             const isActive = state.viewedTabId === tabId;
             const isExited = tab?.exit_state?.kind === "exited_abnormal";
             const hasAttention = Boolean(tab?.attention) && !isActive;
@@ -1389,6 +1555,13 @@ function initApp() {
     let wsClient = null;
     let terminalPane = null;
     let keypad = null;
+
+    const notificationManager = createDesktopNotificationManager({
+        getViewedTabId: () => state.viewedTabId,
+        isDocumentHidden: () => Boolean(document.hidden),
+        onSelectTab: (tabId) => selectTab(tabId),
+        onFocusWindow: () => globalThis.focus?.(),
+    });
 
     function isAnyModalOpen() {
         return Boolean(
@@ -2060,6 +2233,7 @@ function initApp() {
             if (tab) {
                 tab.attention = false;
             }
+            notificationManager.withdrawForTab(candidateTab);
         }
         renderAllChrome();
         syncTerminalAttachment();
@@ -2078,6 +2252,7 @@ function initApp() {
         state.viewedWorkspaceId = tab.workspace_id;
         state.viewedTabId = tabId;
         tab.attention = false;
+        notificationManager.withdrawForTab(tabId);
         renderAllChrome();
         syncTerminalAttachment();
         if (!globalThis.matchMedia?.("(pointer: coarse)")?.matches) {
@@ -2092,9 +2267,15 @@ function initApp() {
         reconcileStateSnapshot(state, msg);
 
         for (const tab of state.tabsById.values()) {
-            if (normalizeTabAgentStatus(tab.agent_status) !== "none") {
+            if (resolveTabStatusIcon(tab) !== "none") {
                 ensureStatusIconSpriteLoaded().catch(() => {});
                 break;
+            }
+        }
+
+        for (const notifTabId of notificationManager.getActiveTabIds()) {
+            if (!state.tabsById.has(notifTabId)) {
+                notificationManager.withdrawForTab(notifTabId);
             }
         }
 
@@ -2170,12 +2351,23 @@ function initApp() {
                     tab.attention = Boolean(msg.attention);
                     renderTabStrip();
                 }
+                if (!msg.attention && msg.tab_id) {
+                    notificationManager.withdrawForTab(msg.tab_id);
+                }
                 break;
             }
             case "tab_status": {
                 const res = applyTabStatus(msg);
-                if (res.changed && res.status !== "none") {
+                if (res.changed && res.resolvedStatus !== "none") {
                     ensureStatusIconSpriteLoaded().catch(() => {});
+                }
+                if (
+                    msg.tab_id &&
+                    res.resolvedStatus !== "blocked" &&
+                    res.resolvedStatus !== "done" &&
+                    res.resolvedStatus !== "error"
+                ) {
+                    notificationManager.withdrawForTab(msg.tab_id);
                 }
                 break;
             }
@@ -2185,21 +2377,7 @@ function initApp() {
                     tab.attention = true;
                     renderTabStrip();
                 }
-                if (
-                    document.hidden &&
-                    typeof globalThis.Notification === "function" &&
-                    globalThis.Notification.permission === "granted"
-                ) {
-                    const n = new globalThis.Notification(msg.title || "dorat", {
-                        body: msg.body || "",
-                    });
-                    n.onclick = () => {
-                        globalThis.focus?.();
-                        if (msg.tab_id) {
-                            selectTab(msg.tab_id);
-                        }
-                    };
-                }
+                notificationManager.deliver(msg);
                 break;
             }
             case "clipboard_write": {
@@ -2411,6 +2589,7 @@ function initApp() {
         const fresh = createInitialViewState();
         Object.assign(state, fresh);
 
+        notificationManager.withdrawAll();
         wsClient?.disconnect();
         terminalPane?.resetSessionState();
         closeContextMenu();
@@ -2769,6 +2948,18 @@ function initApp() {
             } else if (state.popoverOpen) {
                 closeWorkspacePopover({ restoreFocus: true });
             }
+        }
+    });
+
+    document.addEventListener("visibilitychange", () => {
+        if (!document.hidden && state.viewedTabId) {
+            notificationManager.withdrawForTab(state.viewedTabId);
+        }
+    });
+
+    globalThis.addEventListener("focus", () => {
+        if (state.viewedTabId) {
+            notificationManager.withdrawForTab(state.viewedTabId);
         }
     });
 

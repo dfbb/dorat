@@ -73,7 +73,14 @@ pub enum ClientAction {
     Redraw,
     OpenNewWindow,
     CopyClipboard(String),
-    Notify { title: String, body: String },
+    Notify {
+        tab_id: TabId,
+        title: String,
+        subtitle: Option<String>,
+        body: String,
+        slot_id: Option<String>,
+    },
+    WithdrawNotifications(Vec<String>),
     Bell,
     OpenConfigFile(PathBuf),
     CloseWindow,
@@ -107,11 +114,23 @@ impl fmt::Debug for ClientAction {
                 .debug_tuple("CopyClipboard")
                 .field(&"[REDACTED]")
                 .finish(),
-            Self::Notify { title, body } => f
+            Self::Notify {
+                tab_id,
+                title,
+                subtitle,
+                body,
+                slot_id,
+            } => f
                 .debug_struct("Notify")
+                .field("tab_id", tab_id)
                 .field("title", title)
+                .field("subtitle", subtitle)
                 .field("body", body)
+                .field("slot_id", slot_id)
                 .finish(),
+            Self::WithdrawNotifications(slots) => {
+                f.debug_tuple("WithdrawNotifications").field(slots).finish()
+            }
             Self::Bell => f.write_str("Bell"),
             Self::OpenConfigFile(path) => f.debug_tuple("OpenConfigFile").field(path).finish(),
             Self::CloseWindow => f.write_str("CloseWindow"),
@@ -244,15 +263,22 @@ struct RuntimeShared {
 
 impl RuntimeShared {
     fn with_view_mut<R>(&self, f: impl FnOnce(&mut WindowSessionView) -> R) -> R {
-        let mut view = self.view.lock().unwrap_or_else(|e| e.into_inner());
-        let poll_before = view.needs_remote_rtt_poll();
-        let echo_before = view.local_echo_expiry_deadline().is_some();
-        let res = f(&mut view);
-        self.dirty_gen.store(view.dirty_gen(), Ordering::SeqCst);
-        if view.needs_remote_rtt_poll() != poll_before
-            || view.local_echo_expiry_deadline().is_some() != echo_before
-        {
-            self.rtt_poll_notify.notify_one();
+        let (res, pending) = {
+            let mut view = self.view.lock().unwrap_or_else(|e| e.into_inner());
+            let poll_before = view.needs_remote_rtt_poll();
+            let echo_before = view.local_echo_expiry_deadline().is_some();
+            let res = f(&mut view);
+            let pending = view.drain_pending_actions();
+            self.dirty_gen.store(view.dirty_gen(), Ordering::SeqCst);
+            if view.needs_remote_rtt_poll() != poll_before
+                || view.local_echo_expiry_deadline().is_some() != echo_before
+            {
+                self.rtt_poll_notify.notify_one();
+            }
+            (res, pending)
+        };
+        if !pending.is_empty() {
+            self.push_actions(pending);
         }
         res
     }
@@ -1810,6 +1836,45 @@ impl ClientRuntime {
                         set_settings_notice(view, t(lang, StrKey::SettingsSshDeletedNotice));
                     }
                 }
+            }
+            // Track 2: Notifications & Task Detection
+            ModalAction::SetAgentNotificationPolicy(policy) => {
+                self.persist_and_apply_config_patch(
+                    view,
+                    ConfigPatch::AgentNotificationPolicy(policy),
+                    actions,
+                );
+            }
+            ModalAction::SetTaskNotificationPolicy(policy) => {
+                self.persist_and_apply_config_patch(
+                    view,
+                    ConfigPatch::TaskNotificationPolicy(policy),
+                    actions,
+                );
+            }
+            ModalAction::ToggleIncludePromptSummary => {
+                let next = !view.local_config.notifications.include_prompt_summary;
+                self.persist_and_apply_config_patch(
+                    view,
+                    ConfigPatch::IncludePromptSummary(next),
+                    actions,
+                );
+            }
+            ModalAction::ToggleTaskDetectionEnabled => {
+                let next = !view.local_config.tasks.enabled;
+                self.persist_and_apply_config_patch(
+                    view,
+                    ConfigPatch::TaskDetectionEnabled(next),
+                    actions,
+                );
+            }
+            ModalAction::ToggleTaskFamily(family) => {
+                let next = !view.local_config.tasks.is_family_enabled(family);
+                self.persist_and_apply_config_patch(
+                    view,
+                    ConfigPatch::TaskFamilyEnabled(family, next),
+                    actions,
+                );
             }
         }
     }
@@ -3784,6 +3849,11 @@ fn apply_config_patch_in_memory(cfg: &mut Config, patch: ConfigPatch, is_macos: 
         ConfigPatch::HistoryShellMaxEntries(e) => {
             cfg.history.shell_max_entries = e.min(MAX_HISTORY_SHELL_MAX_ENTRIES);
         }
+        ConfigPatch::AgentNotificationPolicy(p) => cfg.notifications.agent_policy = p,
+        ConfigPatch::TaskNotificationPolicy(p) => cfg.notifications.task_policy = p,
+        ConfigPatch::IncludePromptSummary(b) => cfg.notifications.include_prompt_summary = b,
+        ConfigPatch::TaskDetectionEnabled(b) => cfg.tasks.enabled = b,
+        ConfigPatch::TaskFamilyEnabled(fam, b) => cfg.tasks.set_family_enabled(fam, b),
         ConfigPatch::SearchUrlTemplate(t) => cfg.content.search_url_template = t,
         ConfigPatch::UrlClickMode(m) => cfg.content.url_click_mode = m,
         ConfigPatch::RemoteEnabled(en) => cfg.remote.enabled = en,

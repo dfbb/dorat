@@ -1,6 +1,6 @@
 id = "claude"
 version = "2026.10.11.1"
-min_engine_version = 2
+min_engine_version = 4
 updated_at = "2026-10-11T00:00:00Z"
 aliases = ["claude-code"]
 
@@ -240,3 +240,85 @@ state = "idle"
 priority = 250
 region = "osc_progress"
 regex = ['^4;0']
+
+# --- Rootshell local rules (MIT) ---
+
+[[rules]]
+id = "dialog_blocked_local"
+state = "blocked"
+priority = 970
+region = "bottom_non_empty_lines(14)"
+visible_blocker = true
+any = [
+  { contains = ["do you want to"], regex = ['(?im)^\s*❯\s*\d+\.\s'] },
+  { contains = ["would you like to"], regex = ['(?im)^\s*❯\s*\d+\.\s'] },
+  { contains = ["shift+tab to approve"] },
+  { contains = ["esc to cancel", "tab to amend"] },
+  { contains = ["ready to submit your answers?"], any = [
+    { contains = ["review your answers"] },
+    { contains = ["submit answers"] },
+  ] },
+]
+
+[[rules]]
+id = "question_form_blocked_local"
+state = "blocked"
+priority = 972
+region = "bottom_non_empty_lines(12)"
+visible_blocker = true
+contains = ["enter to select"]
+any = [
+  { contains = ["chat about this"] },
+  { contains = ["to add notes"] },
+  { contains = ["to switch questions"] },
+]
+
+[[rules]]
+id = "background_agents_working_local"
+state = "working"
+priority = 962
+region = "last_block_above_prompt_box"
+visible_working = true
+line_regex = ['(?i)^\s*[·✢✳✶✻✽]\s+waiting for \d']
+
+[[rules]]
+id = "spinner_tokens_working_local"
+state = "working"
+priority = 960
+region = "bottom_non_empty_lines_above_prompt_box(10)"
+visible_working = true
+line_regex = ['\((?:\d+h )?(?:\d+m )?\d+s ·[^)]*tokens']
+
+[[rules]]
+id = "spinner_footer_working_local"
+state = "working"
+priority = 955
+region = "bottom_non_empty_lines_above_prompt_box(10)"
+visible_working = true
+contains = ["esc to interrupt"]
+
+[[rules]]
+id = "spinner_glyph_working_local"
+state = "working"
+priority = 958
+region = "bottom_non_empty_lines_above_prompt_box(10)"
+visible_working = true
+any = [
+  { line_regex = ['^\s*[·✢✳✶✻✽]\s+\S.*\((?:\d+h )?(?:\d+m )?\d+s'] },
+  { line_regex = ['^\s*[·✢✳✶✻✽]\s+\S.*…'] },
+]
+
+[[rules]]
+id = "input_box_idle_local"
+state = "idle"
+priority = 951
+region = "bottom_non_empty_lines(14)"
+visible_idle = true
+line_regex = ['^\s*[│┃]\s*>(\s|$)']
+not = [
+  { contains = ["enter to select"] },
+  { contains = ["esc to cancel"] },
+  { contains = ["tab/arrow keys"] },
+  { contains = ["arrow keys to navigate"] },
+  { contains = ["↑/↓ to navigate"] },
+]

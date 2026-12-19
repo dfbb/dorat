@@ -83,6 +83,148 @@ pub fn validate_and_normalize_ssh_host(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationPolicy {
+    Off,
+    #[default]
+    BlockedOnly,
+    BlockedAndDone,
+}
+
+impl NotificationPolicy {
+    pub const ALL: [Self; 3] = [Self::Off, Self::BlockedOnly, Self::BlockedAndDone];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::BlockedOnly => "blocked_only",
+            Self::BlockedAndDone => "blocked_and_done",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "blocked_only" => Some(Self::BlockedOnly),
+            "blocked_and_done" => Some(Self::BlockedAndDone),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationsConfig {
+    pub agent_policy: NotificationPolicy,
+    pub task_policy: NotificationPolicy,
+    #[serde(default = "default_true")]
+    pub include_prompt_summary: bool,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            agent_policy: NotificationPolicy::BlockedOnly,
+            task_policy: NotificationPolicy::BlockedOnly,
+            include_prompt_summary: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskFamily {
+    Prompts,
+    Tests,
+    Builds,
+    Infra,
+    Transfers,
+}
+
+impl TaskFamily {
+    pub const ALL: [Self; 5] = [
+        Self::Prompts,
+        Self::Tests,
+        Self::Builds,
+        Self::Infra,
+        Self::Transfers,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Prompts => "prompts",
+            Self::Tests => "tests",
+            Self::Builds => "builds",
+            Self::Infra => "infra",
+            Self::Transfers => "transfers",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "prompts" => Some(Self::Prompts),
+            "tests" => Some(Self::Tests),
+            "builds" => Some(Self::Builds),
+            "infra" => Some(Self::Infra),
+            "transfers" => Some(Self::Transfers),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskDetectionConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub prompts: bool,
+    #[serde(default = "default_true")]
+    pub tests: bool,
+    #[serde(default = "default_true")]
+    pub builds: bool,
+    #[serde(default = "default_true")]
+    pub infra: bool,
+    #[serde(default = "default_true")]
+    pub transfers: bool,
+}
+
+impl Default for TaskDetectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            prompts: true,
+            tests: true,
+            builds: true,
+            infra: true,
+            transfers: true,
+        }
+    }
+}
+
+impl TaskDetectionConfig {
+    pub const fn is_family_enabled(&self, family: TaskFamily) -> bool {
+        match family {
+            TaskFamily::Prompts => self.prompts,
+            TaskFamily::Tests => self.tests,
+            TaskFamily::Builds => self.builds,
+            TaskFamily::Infra => self.infra,
+            TaskFamily::Transfers => self.transfers,
+        }
+    }
+
+    pub fn set_family_enabled(&mut self, family: TaskFamily, enabled: bool) {
+        match family {
+            TaskFamily::Prompts => self.prompts = enabled,
+            TaskFamily::Tests => self.tests = enabled,
+            TaskFamily::Builds => self.builds = enabled,
+            TaskFamily::Infra => self.infra = enabled,
+            TaskFamily::Transfers => self.transfers = enabled,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HistoryConfig {
@@ -191,6 +333,10 @@ pub struct Config {
     pub high_output_threshold_bytes_per_sec: u64,
     pub shell: Option<String>,
     pub history: HistoryConfig,
+    #[serde(default)]
+    pub notifications: NotificationsConfig,
+    #[serde(default)]
+    pub tasks: TaskDetectionConfig,
     pub content: ContentConfig,
     pub remote: RemoteConfig,
     pub keybindings: KeybindingsConfig,
@@ -220,6 +366,8 @@ impl Default for Config {
             high_output_threshold_bytes_per_sec: DEFAULT_HIGH_OUTPUT_THRESHOLD_BYTES_PER_SEC,
             shell: None,
             history: HistoryConfig::default(),
+            notifications: NotificationsConfig::default(),
+            tasks: TaskDetectionConfig::default(),
             content: ContentConfig::default(),
             remote: RemoteConfig::default(),
             keybindings: KeybindingsConfig::default(),
@@ -362,6 +510,11 @@ pub enum ConfigPatch {
     HistoryEnabled(bool),
     HistoryScreenMaxLines(usize),
     HistoryShellMaxEntries(usize),
+    AgentNotificationPolicy(NotificationPolicy),
+    TaskNotificationPolicy(NotificationPolicy),
+    IncludePromptSummary(bool),
+    TaskDetectionEnabled(bool),
+    TaskFamilyEnabled(TaskFamily, bool),
     SearchUrlTemplate(String),
     UrlClickMode(UrlClickMode),
     RemoteEnabled(bool),
@@ -393,6 +546,23 @@ impl fmt::Debug for ConfigPatch {
             Self::HistoryShellMaxEntries(v) => {
                 f.debug_tuple("HistoryShellMaxEntries").field(v).finish()
             }
+            Self::AgentNotificationPolicy(v) => {
+                f.debug_tuple("AgentNotificationPolicy").field(v).finish()
+            }
+            Self::TaskNotificationPolicy(v) => {
+                f.debug_tuple("TaskNotificationPolicy").field(v).finish()
+            }
+            Self::IncludePromptSummary(v) => {
+                f.debug_tuple("IncludePromptSummary").field(v).finish()
+            }
+            Self::TaskDetectionEnabled(v) => {
+                f.debug_tuple("TaskDetectionEnabled").field(v).finish()
+            }
+            Self::TaskFamilyEnabled(fam, en) => f
+                .debug_tuple("TaskFamilyEnabled")
+                .field(fam)
+                .field(en)
+                .finish(),
             Self::SearchUrlTemplate(v) => f.debug_tuple("SearchUrlTemplate").field(v).finish(),
             Self::UrlClickMode(v) => f.debug_tuple("UrlClickMode").field(v).finish(),
             Self::RemoteEnabled(v) => f.debug_tuple("RemoteEnabled").field(v).finish(),
@@ -614,6 +784,26 @@ pub fn parse_config_lenient(text: &str) -> (Config, Vec<ConfigWarning>) {
                 }
                 None => push_warn(&mut warnings, "history", "expected a [history] table"),
             },
+            "notifications" => match val.as_table() {
+                Some(notifications_table) => {
+                    parse_notifications_lenient(
+                        notifications_table,
+                        &mut cfg.notifications,
+                        &mut warnings,
+                    );
+                }
+                None => push_warn(
+                    &mut warnings,
+                    "notifications",
+                    "expected a [notifications] table",
+                ),
+            },
+            "tasks" => match val.as_table() {
+                Some(tasks_table) => {
+                    parse_tasks_lenient(tasks_table, &mut cfg.tasks, &mut warnings);
+                }
+                None => push_warn(&mut warnings, "tasks", "expected a [tasks] table"),
+            },
             "content" => match val.as_table() {
                 Some(content_table) => {
                     parse_content_lenient(content_table, &mut cfg.content, &mut warnings);
@@ -686,6 +876,92 @@ fn parse_history_lenient(
             unknown => push_warn(
                 warnings,
                 format!("history.{unknown}"),
+                "unknown configuration key (ignored)",
+            ),
+        }
+    }
+}
+
+fn parse_notifications_lenient(
+    table: &toml::Table,
+    notifications: &mut NotificationsConfig,
+    warnings: &mut Vec<ConfigWarning>,
+) {
+    for (key, val) in table {
+        match key.as_str() {
+            "agent_policy" => match val.as_str() {
+                Some(s) => match NotificationPolicy::parse(s) {
+                    Some(policy) => notifications.agent_policy = policy,
+                    None => push_warn(
+                        warnings,
+                        "notifications.agent_policy",
+                        "expected 'off', 'blocked_only', or 'blocked_and_done'",
+                    ),
+                },
+                None => push_warn(warnings, "notifications.agent_policy", "expected a string"),
+            },
+            "task_policy" => match val.as_str() {
+                Some(s) => match NotificationPolicy::parse(s) {
+                    Some(policy) => notifications.task_policy = policy,
+                    None => push_warn(
+                        warnings,
+                        "notifications.task_policy",
+                        "expected 'off', 'blocked_only', or 'blocked_and_done'",
+                    ),
+                },
+                None => push_warn(warnings, "notifications.task_policy", "expected a string"),
+            },
+            "include_prompt_summary" => match val.as_bool() {
+                Some(b) => notifications.include_prompt_summary = b,
+                None => push_warn(
+                    warnings,
+                    "notifications.include_prompt_summary",
+                    "expected a boolean",
+                ),
+            },
+            unknown => push_warn(
+                warnings,
+                format!("notifications.{unknown}"),
+                "unknown configuration key (ignored)",
+            ),
+        }
+    }
+}
+
+fn parse_tasks_lenient(
+    table: &toml::Table,
+    tasks: &mut TaskDetectionConfig,
+    warnings: &mut Vec<ConfigWarning>,
+) {
+    for (key, val) in table {
+        match key.as_str() {
+            "enabled" => match val.as_bool() {
+                Some(b) => tasks.enabled = b,
+                None => push_warn(warnings, "tasks.enabled", "expected a boolean"),
+            },
+            "prompts" => match val.as_bool() {
+                Some(b) => tasks.prompts = b,
+                None => push_warn(warnings, "tasks.prompts", "expected a boolean"),
+            },
+            "tests" => match val.as_bool() {
+                Some(b) => tasks.tests = b,
+                None => push_warn(warnings, "tasks.tests", "expected a boolean"),
+            },
+            "builds" => match val.as_bool() {
+                Some(b) => tasks.builds = b,
+                None => push_warn(warnings, "tasks.builds", "expected a boolean"),
+            },
+            "infra" => match val.as_bool() {
+                Some(b) => tasks.infra = b,
+                None => push_warn(warnings, "tasks.infra", "expected a boolean"),
+            },
+            "transfers" => match val.as_bool() {
+                Some(b) => tasks.transfers = b,
+                None => push_warn(warnings, "tasks.transfers", "expected a boolean"),
+            },
+            unknown => push_warn(
+                warnings,
+                format!("tasks.{unknown}"),
                 "unknown configuration key (ignored)",
             ),
         }
@@ -1010,6 +1286,10 @@ fn new_default_document() -> DocumentMut {
 
 [history]
 
+[notifications]
+
+[tasks]
+
 [content]
 
 [remote]
@@ -1098,6 +1378,54 @@ fn materialize_missing_defaults(doc: &mut DocumentMut, defaults: &Config) {
                 .shell_max_entries
                 .min(MAX_HISTORY_SHELL_MAX_ENTRIES) as i64,
         ),
+    );
+
+    // [notifications]
+    insert_section_key_if_missing(
+        doc,
+        "notifications",
+        "agent_policy",
+        EditValue::from(defaults.notifications.agent_policy.as_str()),
+    );
+    insert_section_key_if_missing(
+        doc,
+        "notifications",
+        "task_policy",
+        EditValue::from(defaults.notifications.task_policy.as_str()),
+    );
+    insert_section_key_if_missing(
+        doc,
+        "notifications",
+        "include_prompt_summary",
+        EditValue::from(defaults.notifications.include_prompt_summary),
+    );
+
+    // [tasks]
+    insert_section_key_if_missing(
+        doc,
+        "tasks",
+        "enabled",
+        EditValue::from(defaults.tasks.enabled),
+    );
+    insert_section_key_if_missing(
+        doc,
+        "tasks",
+        "prompts",
+        EditValue::from(defaults.tasks.prompts),
+    );
+    insert_section_key_if_missing(doc, "tasks", "tests", EditValue::from(defaults.tasks.tests));
+    insert_section_key_if_missing(
+        doc,
+        "tasks",
+        "builds",
+        EditValue::from(defaults.tasks.builds),
+    );
+    insert_section_key_if_missing(doc, "tasks", "infra", EditValue::from(defaults.tasks.infra));
+    insert_section_key_if_missing(
+        doc,
+        "tasks",
+        "transfers",
+        EditValue::from(defaults.tasks.transfers),
     );
 
     // [content]
@@ -1327,6 +1655,41 @@ fn apply_patch(doc: &mut DocumentMut, patch: ConfigPatch) {
                 "history",
                 "shell_max_entries",
                 EditValue::from(clamped),
+            );
+        }
+        ConfigPatch::AgentNotificationPolicy(policy) => {
+            set_section_value_preserving_decor(
+                doc,
+                "notifications",
+                "agent_policy",
+                EditValue::from(policy.as_str()),
+            );
+        }
+        ConfigPatch::TaskNotificationPolicy(policy) => {
+            set_section_value_preserving_decor(
+                doc,
+                "notifications",
+                "task_policy",
+                EditValue::from(policy.as_str()),
+            );
+        }
+        ConfigPatch::IncludePromptSummary(include) => {
+            set_section_value_preserving_decor(
+                doc,
+                "notifications",
+                "include_prompt_summary",
+                EditValue::from(include),
+            );
+        }
+        ConfigPatch::TaskDetectionEnabled(enabled) => {
+            set_section_value_preserving_decor(doc, "tasks", "enabled", EditValue::from(enabled));
+        }
+        ConfigPatch::TaskFamilyEnabled(family, enabled) => {
+            set_section_value_preserving_decor(
+                doc,
+                "tasks",
+                family.as_str(),
+                EditValue::from(enabled),
             );
         }
         ConfigPatch::SearchUrlTemplate(tpl) => {

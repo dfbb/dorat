@@ -376,5 +376,39 @@ pub const fn lookup(key: StrKey) -> &'static str {
             "Title and SSH command cannot contain control characters."
         }
         StrKey::SettingsSshValidationTooLong => "Title or SSH command is too long.",
+
+        // Track 2: Coding Agent Perception & Notifications
+        StrKey::SettingsNotificationsCardTitle => "Desktop Notifications",
+        StrKey::SettingsNotifyAgentPolicyLabel => "Coding Agents",
+        StrKey::SettingsNotifyTaskPolicyLabel => "Long-Running Tasks",
+        StrKey::SettingsNotifyPolicyOff => "Off",
+        StrKey::SettingsNotifyPolicyBlockedOnly => "Blocked only",
+        StrKey::SettingsNotifyPolicyBlockedAndDone => "Blocked & Done",
+        StrKey::SettingsNotifyIncludePromptSummary => {
+            "Include prompt / summary text in notifications"
+        }
+        StrKey::SettingsNotifyPolicyHint => {
+            "Notifications are sent only when dorat is unfocused or the tab is inactive."
+        }
+        StrKey::SettingsTaskDetectionCardTitle => "Task Detection",
+        StrKey::SettingsTaskDetectionEnabled => {
+            "Detect long-running commands in non-agent tabs"
+        }
+        StrKey::SettingsTaskFamilyPrompts => "Interactive prompts",
+        StrKey::SettingsTaskFamilyTests => "Tests",
+        StrKey::SettingsTaskFamilyBuilds => "Builds",
+        StrKey::SettingsTaskFamilyInfra => "Infra & containers",
+        StrKey::SettingsTaskFamilyTransfers => "File transfers",
+        StrKey::SettingsTaskDetectionHint => {
+            "Detects interactive prompts, test runs, builds, and transfers in background tabs."
+        }
+        StrKey::NotifyNeedsInputTitle => "{name} needs input",
+        StrKey::NotifyFinishedTitle => "{name} finished",
+        StrKey::NotifyFailedTitle => "{name} failed",
+        StrKey::NotifyFailedExitTitle => "{name} failed (exit {code})",
+        StrKey::NotifyDurationBody => "Completed in {elapsed}",
+        StrKey::NotifyFallbackBlockedBody => "Waiting for your response",
+        StrKey::NotifyFallbackDoneBody => "Task completed",
+        StrKey::NotifyFallbackFailedBody => "Task failed",
     }
 }

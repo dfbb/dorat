@@ -58,3 +58,13 @@ priority = 80
 region = "bottom_non_empty_lines(4)"
 visible_idle = true
 regex = ['(?i)(?:ctrl\+[lp]|\$\d+\.\d+)']
+
+# --- Rootshell local rules (MIT) ---
+
+[[rules]]
+id = "status_bar_idle_local"
+state = "idle"
+priority = 80
+region = "bottom_non_empty_lines(6)"
+visible_idle = true
+line_regex = ['\d+(?:\.\d+)?%/\d+[kmb]?\s+\(\w+\)']

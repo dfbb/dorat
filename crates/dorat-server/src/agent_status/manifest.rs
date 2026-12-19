@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use regex_lite::Regex;
@@ -7,8 +9,8 @@ use thiserror::Error;
 
 use super::AgentApp;
 
-/// Highest `min_engine_version` supported by this `herdr` v3 manifest engine.
-pub const ENGINE_VERSION: u32 = 3;
+/// Highest `min_engine_version` supported by this manifest engine (herdr v3 + v4 prompt-box regions).
+pub const ENGINE_VERSION: u32 = 4;
 const TOP_NON_EMPTY_LINES_ENGINE_VERSION: u32 = 3;
 const MAX_RULES_PER_MANIFEST: usize = 128;
 const MAX_GATE_DEPTH: usize = 8;
@@ -21,12 +23,21 @@ const MAX_TOP_REGION_LINE_COUNT: usize = u16::MAX as usize;
 /// Maximum trailing screen lines considered per evaluation (aligned with `herdr`).
 pub const MAX_SCREEN_LINES: usize = 1024;
 
+/// Vertical rules drawn by multiplexers (`zellij` vertical `│`, `tmux` heavy `┃` / double `║`).
+/// ASCII `'|'` is deliberately omitted so Markdown tables, `git log --graph`, and regexes stay intact.
+const PANE_BORDERS: [char; 3] = ['│', '┃', '║'];
+const PANE_BORDER_MINIMUM_ROWS: usize = 5;
+const PANE_BORDER_CHROME_ALLOWANCE: usize = 4;
+
 pub const CODEX_MANIFEST_TOML: &str = include_str!("manifests/codex.toml");
 pub const CLAUDE_MANIFEST_TOML: &str = include_str!("manifests/claude.toml");
 pub const ANTIGRAVITY_MANIFEST_TOML: &str = include_str!("manifests/antigravity.toml");
 pub const OPENCODE_MANIFEST_TOML: &str = include_str!("manifests/opencode.toml");
 pub const PIAGENT_MANIFEST_TOML: &str = include_str!("manifests/piagent.toml");
 pub const DSH_MANIFEST_TOML: &str = include_str!("manifests/dsh.toml");
+pub const CURSOR_MANIFEST_TOML: &str = include_str!("manifests/cursor.toml");
+pub const COPILOT_MANIFEST_TOML: &str = include_str!("manifests/github-copilot.toml");
+pub const OMP_MANIFEST_TOML: &str = include_str!("manifests/omp.toml");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,11 +59,13 @@ pub enum Region {
     PromptBoxBody,
     AbovePromptBox,
     LastNonEmptyAbovePromptBox,
+    LastBlockAbovePromptBox,
     AfterLastHorizontalRule,
     OscTitle,
     OscProgress,
     BottomLines(usize),
     BottomNonEmptyLines(usize),
+    BottomNonEmptyLinesAbovePromptBox(usize),
     TopNonEmptyLines(usize),
 }
 
@@ -71,6 +84,7 @@ impl Region {
             "prompt_box_body" => Some(Self::PromptBoxBody),
             "above_prompt_box" => Some(Self::AbovePromptBox),
             "last_non_empty_above_prompt_box" => Some(Self::LastNonEmptyAbovePromptBox),
+            "last_block_above_prompt_box" => Some(Self::LastBlockAbovePromptBox),
             "after_last_horizontal_rule" => Some(Self::AfterLastHorizontalRule),
             "osc_title" => Some(Self::OscTitle),
             "osc_progress" => Some(Self::OscProgress),
@@ -79,6 +93,11 @@ impl Region {
                     Some(Self::BottomLines(n))
                 } else if let Some(n) = parse_counted_region(spec, "bottom_non_empty_lines") {
                     Some(Self::BottomNonEmptyLines(n))
+                } else if let Some(n) = parse_positive_bounded_region(
+                    spec,
+                    "bottom_non_empty_lines_above_prompt_box",
+                ) {
+                    Some(Self::BottomNonEmptyLinesAbovePromptBox(n))
                 } else {
                     parse_top_region_count(spec).map(Self::TopNonEmptyLines)
                 }
@@ -88,6 +107,25 @@ impl Region {
 
     pub const fn is_top(self) -> bool {
         matches!(self, Self::TopNonEmptyLines(_))
+    }
+
+    /// Returns `true` when this region only inspects the live tail of the screen
+    /// (bottom-anchored or delimited by live prompt/box/rule chrome), so stale answered
+    /// prompts higher in scrollback cannot falsely match it.
+    pub const fn is_live_anchored(self) -> bool {
+        matches!(
+            self,
+            Self::AfterLastPromptMarker
+                | Self::CurrentPromptBlockMarker
+                | Self::AfterCurrentPromptBlockMarker
+                | Self::PromptBoxBody
+                | Self::LastNonEmptyAbovePromptBox
+                | Self::LastBlockAbovePromptBox
+                | Self::AfterLastHorizontalRule
+                | Self::BottomLines(_)
+                | Self::BottomNonEmptyLines(_)
+                | Self::BottomNonEmptyLinesAbovePromptBox(_)
+        )
     }
 }
 
@@ -101,17 +139,18 @@ fn parse_counted_region(spec: &str, name: &str) -> Option<usize> {
     digits.parse::<usize>().ok()
 }
 
-fn parse_top_region_count(spec: &str) -> Option<usize> {
-    let rest = spec.strip_prefix("top_non_empty_lines")?;
+fn parse_positive_bounded_region(spec: &str, name: &str) -> Option<usize> {
+    let rest = spec.strip_prefix(name)?;
     let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
-    if inner.is_empty()
-        || inner.starts_with('0')
-        || !inner.bytes().all(|b| b.is_ascii_digit())
-    {
+    if inner.is_empty() || inner.starts_with('0') || !inner.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let n = inner.parse::<usize>().ok()?;
-    (n <= MAX_TOP_REGION_LINE_COUNT).then_some(n)
+    (n > 0 && n <= MAX_TOP_REGION_LINE_COUNT).then_some(n)
+}
+
+fn parse_top_region_count(spec: &str) -> Option<usize> {
+    parse_positive_bounded_region(spec, "top_non_empty_lines")
 }
 
 #[derive(Debug, Error)]
@@ -202,19 +241,19 @@ struct RawRule {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawGate {
+pub(crate) struct RawGate {
     #[serde(default)]
-    all: Vec<RawGate>,
+    pub(crate) all: Vec<RawGate>,
     #[serde(default)]
-    any: Vec<RawGate>,
+    pub(crate) any: Vec<RawGate>,
     #[serde(default)]
-    not: Vec<RawGate>,
+    pub(crate) not: Vec<RawGate>,
     #[serde(default)]
-    contains: Vec<String>,
+    pub(crate) contains: Vec<String>,
     #[serde(default)]
-    regex: Vec<String>,
+    pub(crate) regex: Vec<String>,
     #[serde(default)]
-    line_regex: Vec<String>,
+    pub(crate) line_regex: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -260,7 +299,7 @@ pub struct Gate {
 }
 
 impl Gate {
-    fn matches(&self, text: &str) -> bool {
+    pub(crate) fn matches(&self, text: &str) -> bool {
         if !self.contains.iter().all(|n| n.is_in(text)) {
             return false;
         }
@@ -324,6 +363,8 @@ pub struct ManifestResult {
     pub state: ManifestState,
     /// ID of the winning rule, or `None` when the default known-agent idle fallback applied.
     pub matched_rule: Option<String>,
+    /// Region of the winning rule, or `None` when the default idle fallback applied.
+    pub matched_region: Option<Region>,
     pub visible_idle: bool,
     pub visible_blocker: bool,
     pub visible_working: bool,
@@ -347,25 +388,26 @@ pub struct Manifest {
 }
 
 #[derive(Default)]
-struct Complexity {
-    total_gates: usize,
-    total_matchers: usize,
+pub(crate) struct Complexity {
+    pub(crate) total_gates: usize,
+    pub(crate) total_matchers: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum GateKind {
+pub(crate) enum GateKind {
     Positive,
     Negative,
 }
 
-/// Normalizes 4-digit unbraced `\uXXXX` regex escapes into `\u{XXXX}` so every
-/// manifest pattern compiles cleanly under `regex-lite` regardless of syntax version.
+/// Normalizes 4-digit unbraced `\uXXXX` regex escapes into `\u{XXXX}` and maps
+/// `\p{Alphabetic}` to an explicit Latin letter class so every upstream `herdr`
+/// manifest pattern compiles cleanly under `regex-lite`.
 pub(crate) fn normalize_regex_pattern(pattern: &str) -> Cow<'_, str> {
-    if !pattern.contains("\\u") {
+    if !pattern.contains("\\u") && !pattern.contains("\\p{") {
         return Cow::Borrowed(pattern);
     }
     let bytes = pattern.as_bytes();
-    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut out = String::with_capacity(pattern.len() + 16);
     let mut i = 0;
     let mut changed = false;
     while i < bytes.len() {
@@ -385,6 +427,12 @@ pub(crate) fn normalize_regex_pattern(pattern: &str) -> Cow<'_, str> {
                 out.push_str(&pattern[i + 2..i + 6]);
                 out.push('}');
                 i += 6;
+                changed = true;
+                continue;
+            }
+            if next == b'p' && pattern[i..].starts_with("\\p{Alphabetic}") {
+                out.push_str("[A-Za-z\\u{00C0}-\\u{024F}]");
+                i += "\\p{Alphabetic}".len();
                 changed = true;
                 continue;
             }
@@ -526,7 +574,7 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, ManifestError> {
     })
 }
 
-fn compile_gate(
+pub(crate) fn compile_gate(
     raw: RawGate,
     depth: usize,
     complexity: &mut Complexity,
@@ -710,8 +758,153 @@ impl<'a> Lines<'a> {
     }
 }
 
-fn is_blank(line: &str) -> bool {
+pub(crate) fn is_blank(line: &str) -> bool {
     line.trim().is_empty()
+}
+
+fn tmux_status_bar_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^\s*\[[^\]]{0,64}\]\s+\d+:.*\s\d{1,2}:\d{2}\s+\d{1,2}-[A-Za-z]{3}-\d{2}\s*$")
+            .expect("valid tmux status bar regex")
+    })
+}
+
+/// Strips strictly ONE layer of vertical multiplexer pane border (`│`, `┃`, `║`) from `lines`
+/// when a consistent column spans the snapshot (`filled >= 5`, `count >= max(5, filled - 4)`).
+///
+/// ASCII `'|'` is intentionally never stripped so Markdown tables, `git log --graph`, and regex
+/// alternations remain untouched. Ties pick the leftmost column (supporting both Zellij's
+/// left/right frames and herdr's sidebar divider).
+pub fn strip_pane_border(lines: &[&str]) -> (Vec<String>, bool) {
+    let filled: Vec<&str> = lines.iter().copied().filter(|l| !is_blank(l)).collect();
+    if filled.len() < PANE_BORDER_MINIMUM_ROWS {
+        return (lines.iter().map(|s| (*s).to_string()).collect(), false);
+    }
+    let threshold = PANE_BORDER_MINIMUM_ROWS
+        .max(filled.len().saturating_sub(PANE_BORDER_CHROME_ALLOWANCE));
+
+    for border in PANE_BORDERS {
+        let candidates = filled.iter().filter(|l| l.contains(border)).count();
+        if candidates < threshold {
+            continue;
+        }
+        let mut columns: HashMap<usize, usize> = HashMap::new();
+        for line in &filled {
+            for (col, ch) in line.chars().enumerate() {
+                if ch == border {
+                    *columns.entry(col).or_insert(0) += 1;
+                }
+            }
+        }
+        let Some((column, count)) = columns
+            .into_iter()
+            .max_by_key(|&(col, cnt)| (cnt, Reverse(col)))
+        else {
+            continue;
+        };
+        if count < threshold {
+            continue;
+        }
+
+        let stripped = lines
+            .iter()
+            .map(|line| strip_border_at_column(line, border, column))
+            .collect();
+        return (stripped, true);
+    }
+
+    (lines.iter().map(|s| (*s).to_string()).collect(), false)
+}
+
+fn strip_border_at_column(line: &str, border: char, column: usize) -> String {
+    let Some((byte_idx, ch)) = line.char_indices().nth(column) else {
+        return line.to_string();
+    };
+    if ch != border {
+        return line.to_string();
+    }
+    let body = &line[byte_idx + ch.len_utf8()..];
+    let tail = body.trim_end_matches([' ', '\t']);
+    if let Some(without_right) = tail.strip_suffix(border) {
+        without_right.to_string()
+    } else {
+        body.to_string()
+    }
+}
+
+/// Blanks a default-format tmux status bar at the first or last non-empty row in place (`""`),
+/// preserving row indices and `bottom_lines(N)` geometry.
+pub fn blank_tmux_status_bar(lines: &mut [String]) -> bool {
+    let first_idx = lines.iter().position(|l| !is_blank(l));
+    let last_idx = lines.iter().rposition(|l| !is_blank(l));
+    let re = tmux_status_bar_regex();
+    let mut changed = false;
+
+    if let Some(idx) = first_idx
+        && re.is_match(&lines[idx])
+    {
+        lines[idx].clear();
+        changed = true;
+    }
+    if let Some(idx) = last_idx
+        && Some(idx) != first_idx
+        && re.is_match(&lines[idx])
+    {
+        lines[idx].clear();
+        changed = true;
+    }
+
+    changed
+}
+
+/// Normalized, multiplexer-preprocessed screen snapshot shared across agent rules,
+/// dorat heuristics, prompt summary extraction, and task detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreprocessedScreen {
+    pub text: String,
+    pub alt_screen_active: bool,
+    pub had_multiplexer_chrome: bool,
+}
+
+impl PreprocessedScreen {
+    pub fn from_raw(screen: &str, alt_screen_active: bool) -> Self {
+        let norm = normalize_input_text(screen);
+        let raw_lines = Lines::collect(&norm);
+        let line_refs: Vec<&str> = raw_lines.items.iter().map(|l| l.text).collect();
+
+        let (mut stripped, border_changed) = strip_pane_border(&line_refs);
+        let status_changed = blank_tmux_status_bar(&mut stripped);
+        let had_multiplexer_chrome = border_changed || status_changed;
+
+        let text = if !had_multiplexer_chrome {
+            raw_lines.content.to_string()
+        } else {
+            let mut joined = stripped.join("\n");
+            if raw_lines.content.ends_with('\n')
+                || stripped.last().is_some_and(String::is_empty)
+            {
+                joined.push('\n');
+            }
+            joined
+        };
+
+        Self {
+            text,
+            alt_screen_active,
+            had_multiplexer_chrome,
+        }
+    }
+
+    /// Returns `true` only when the alternate screen is active AND no outer multiplexer
+    /// chrome (pane border or tmux status bar) was peeled off this snapshot.
+    pub const fn alt_screen_is_agent_owned(&self) -> bool {
+        self.alt_screen_active && !self.had_multiplexer_chrome
+    }
+
+    pub(crate) fn collect_lines(&self) -> Lines<'_> {
+        Lines::collect(&self.text)
+    }
 }
 
 pub(crate) fn bottom_non_empty_lines<'a>(lines: &Lines<'a>, count: usize) -> &'a str {
@@ -753,7 +946,8 @@ fn top_non_empty_lines<'a>(lines: &Lines<'a>, count: usize) -> &'a str {
 }
 
 fn codex_prompt_line(line: &str) -> bool {
-    line == "›" || line.starts_with("› ")
+    let content = line.trim_start_matches([' ', '\t']);
+    content == "›" || content.starts_with("› ")
 }
 
 fn codex_block_marker_line(line: &str) -> bool {
@@ -811,7 +1005,7 @@ fn after_current_prompt_block_marker<'a>(lines: &Lines<'a>) -> Option<&'a str> {
         .map(|i| lines.from(i))
 }
 
-fn is_horizontal_rule(line: &str) -> bool {
+pub(crate) fn is_horizontal_rule(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return false;
@@ -864,6 +1058,54 @@ fn above_prompt_box<'a>(lines: &Lines<'a>) -> &'a str {
     }
 }
 
+fn line_indent(line: &str) -> usize {
+    line.chars().take_while(|c| c.is_whitespace()).count()
+}
+
+/// Transcript's last entry above the prompt box: from the last non-empty row at the shallowest
+/// indent down to the prompt box border, preserving wrapped/hanging continuations.
+fn last_block_above_prompt_box<'a>(lines: &Lines<'a>) -> &'a str {
+    let end = prompt_box_top_border_index(lines).unwrap_or(lines.len());
+    let slice = &lines.items[..end];
+    let Some(margin) = slice
+        .iter()
+        .filter(|l| !is_blank(l.text))
+        .map(|l| line_indent(l.text))
+        .min()
+    else {
+        return "";
+    };
+    let Some(start) = (0..end)
+        .rev()
+        .find(|&i| !is_blank(lines.items[i].text) && line_indent(lines.items[i].text) == margin)
+    else {
+        return "";
+    };
+    &lines.content[lines.start_of(start)..lines.start_of(end)]
+}
+
+/// Last `count` non-empty lines above the prompt box (degrades to `bottom_non_empty_lines(count)`
+/// when no prompt box is present).
+fn bottom_non_empty_lines_above_prompt_box<'a>(lines: &Lines<'a>, count: usize) -> &'a str {
+    if count == 0 {
+        return "";
+    }
+    let end = prompt_box_top_border_index(lines).unwrap_or(lines.len());
+    let mut remaining = count;
+    let mut start = None;
+    for i in (0..end).rev() {
+        if is_blank(lines.items[i].text) {
+            continue;
+        }
+        start = Some(i);
+        remaining -= 1;
+        if remaining == 0 {
+            break;
+        }
+    }
+    start.map_or("", |s| &lines.content[lines.start_of(s)..lines.start_of(end)])
+}
+
 pub(crate) fn after_last_horizontal_rule<'a>(lines: &Lines<'a>) -> &'a str {
     let mut last_rule_end = 0usize;
     for (i, line) in lines.items.iter().enumerate() {
@@ -882,7 +1124,7 @@ fn last_non_empty_line(content: &str) -> &str {
         .unwrap_or("")
 }
 
-fn region_text<'a>(
+pub(crate) fn region_text<'a>(
     osc_title: &'a str,
     osc_progress: &'a str,
     lines: &Lines<'a>,
@@ -908,66 +1150,102 @@ fn region_text<'a>(
         Region::PromptBoxBody => prompt_box_body(lines).unwrap_or(""),
         Region::AbovePromptBox => above_prompt_box(lines),
         Region::LastNonEmptyAbovePromptBox => last_non_empty_line(above_prompt_box(lines)),
+        Region::LastBlockAbovePromptBox => last_block_above_prompt_box(lines),
         Region::AfterLastHorizontalRule => after_last_horizontal_rule(lines),
         Region::BottomLines(n) => lines.from(lines.len().saturating_sub(n)),
         Region::BottomNonEmptyLines(n) => bottom_non_empty_lines(lines, n),
+        Region::BottomNonEmptyLinesAbovePromptBox(n) => {
+            bottom_non_empty_lines_above_prompt_box(lines, n)
+        }
         Region::TopNonEmptyLines(n) => top_non_empty_lines(lines, n),
     }
 }
 
-impl Manifest {
-    /// Evaluates every rule in file order; the first rule with the highest `priority` wins.
-    /// If no rule matches, returns the known-agent idle fallback (`visible_idle = false`).
-    pub fn evaluate(&self, input: ManifestInput<'_>) -> ManifestResult {
-        let norm_screen = normalize_input_text(input.screen);
-        let norm_title = normalize_input_text(input.osc_title);
-        let norm_progress = normalize_input_text(input.osc_progress);
+fn result_from_rule(winner: Option<&Rule>) -> ManifestResult {
+    let Some(rule) = winner else {
+        return ManifestResult {
+            state: ManifestState::Idle,
+            matched_rule: None,
+            matched_region: None,
+            visible_idle: false,
+            visible_blocker: false,
+            visible_working: false,
+            skip_state_update: false,
+        };
+    };
 
-        let lines = Lines::collect(&norm_screen);
-        let mut winner: Option<&Rule> = None;
+    let state = rule.state.unwrap_or(ManifestState::Unknown);
+    ManifestResult {
+        state,
+        matched_rule: Some(rule.id.clone()),
+        matched_region: Some(rule.region),
+        visible_idle: rule.visible_idle && state == ManifestState::Idle,
+        visible_blocker: rule.visible_blocker && state == ManifestState::Blocked,
+        visible_working: rule.visible_working && state == ManifestState::Working,
+        skip_state_update: rule.skip_state_update,
+    }
+}
+
+impl Manifest {
+    /// Evaluates every rule in file order against a pre-stripped [`PreprocessedScreen`],
+    /// returning `(screen_only_result, full_result)` in a single pass.
+    pub fn evaluate_preprocessed(
+        &self,
+        screen: &PreprocessedScreen,
+        osc_title: &str,
+        osc_progress: &str,
+    ) -> (ManifestResult, ManifestResult) {
+        let norm_title = normalize_input_text(osc_title);
+        let norm_progress = normalize_input_text(osc_progress);
+        let lines = screen.collect_lines();
+
+        let mut best_screen: Option<&Rule> = None;
+        let mut best_full: Option<&Rule> = None;
+
         for rule in &self.rules {
             let text = region_text(&norm_title, &norm_progress, &lines, rule.region);
             if !rule.gate.matches(text) {
                 continue;
             }
-            if let Some(w) = winner
-                && w.priority >= rule.priority
-            {
-                continue;
+            if best_full.is_none_or(|w| w.priority < rule.priority) {
+                best_full = Some(rule);
             }
-            winner = Some(rule);
+            if !matches!(rule.region, Region::OscTitle | Region::OscProgress)
+                && best_screen.is_none_or(|w| w.priority < rule.priority)
+            {
+                best_screen = Some(rule);
+            }
         }
 
-        let Some(rule) = winner else {
-            return ManifestResult {
-                state: ManifestState::Idle,
-                matched_rule: None,
-                visible_idle: false,
-                visible_blocker: false,
-                visible_working: false,
-                skip_state_update: false,
-            };
-        };
+        (result_from_rule(best_screen), result_from_rule(best_full))
+    }
 
-        let state = rule.state.unwrap_or(ManifestState::Unknown);
-        ManifestResult {
-            state,
-            matched_rule: Some(rule.id.clone()),
-            visible_idle: rule.visible_idle && state == ManifestState::Idle,
-            visible_blocker: rule.visible_blocker && state == ManifestState::Blocked,
-            visible_working: rule.visible_working && state == ManifestState::Working,
-            skip_state_update: rule.skip_state_update,
-        }
+    /// Preprocesses `input.screen` (border peel + tmux status bar blanking) and evaluates
+    /// both screen-only and full rules in a single pass.
+    pub fn evaluate_screen_and_full(
+        &self,
+        input: ManifestInput<'_>,
+    ) -> (ManifestResult, ManifestResult, PreprocessedScreen) {
+        let preprocessed = PreprocessedScreen::from_raw(input.screen, false);
+        let (screen_only, full) =
+            self.evaluate_preprocessed(&preprocessed, input.osc_title, input.osc_progress);
+        (screen_only, full, preprocessed)
+    }
+
+    /// Evaluates every rule in file order; the first rule with the highest `priority` wins.
+    /// If no rule matches, returns the known-agent idle fallback (`visible_idle = false`).
+    pub fn evaluate(&self, input: ManifestInput<'_>) -> ManifestResult {
+        self.evaluate_screen_and_full(input).1
     }
 }
 
 /// Extracts a region slice without a manifest (useful for diagnostics and tests).
 pub fn region_of(input: ManifestInput<'_>, spec: &str) -> Option<String> {
     let region = Region::parse(spec)?;
-    let norm_screen = normalize_input_text(input.screen);
+    let preprocessed = PreprocessedScreen::from_raw(input.screen, false);
     let norm_title = normalize_input_text(input.osc_title);
     let norm_progress = normalize_input_text(input.osc_progress);
-    let lines = Lines::collect(&norm_screen);
+    let lines = preprocessed.collect_lines();
     Some(region_text(&norm_title, &norm_progress, &lines, region).to_string())
 }
 
@@ -977,6 +1255,9 @@ static ANTIGRAVITY_MANIFEST: OnceLock<Result<Manifest, ManifestError>> = OnceLoc
 static OPENCODE_MANIFEST: OnceLock<Result<Manifest, ManifestError>> = OnceLock::new();
 static PIAGENT_MANIFEST: OnceLock<Result<Manifest, ManifestError>> = OnceLock::new();
 static DSH_MANIFEST: OnceLock<Result<Manifest, ManifestError>> = OnceLock::new();
+static CURSOR_MANIFEST: OnceLock<Result<Manifest, ManifestError>> = OnceLock::new();
+static COPILOT_MANIFEST: OnceLock<Result<Manifest, ManifestError>> = OnceLock::new();
+static OMP_MANIFEST: OnceLock<Result<Manifest, ManifestError>> = OnceLock::new();
 
 /// Returns the cached compiled bundled manifest for `app`.
 pub fn bundled_manifest(app: AgentApp) -> Result<&'static Manifest, &'static ManifestError> {
@@ -993,14 +1274,37 @@ pub fn bundled_manifest(app: AgentApp) -> Result<&'static Manifest, &'static Man
             PIAGENT_MANIFEST.get_or_init(|| parse_manifest(PIAGENT_MANIFEST_TOML))
         }
         AgentApp::Dsh => DSH_MANIFEST.get_or_init(|| parse_manifest(DSH_MANIFEST_TOML)),
+        AgentApp::Cursor => CURSOR_MANIFEST.get_or_init(|| parse_manifest(CURSOR_MANIFEST_TOML)),
+        AgentApp::Copilot => {
+            COPILOT_MANIFEST.get_or_init(|| parse_manifest(COPILOT_MANIFEST_TOML))
+        }
+        AgentApp::Omp => OMP_MANIFEST.get_or_init(|| parse_manifest(OMP_MANIFEST_TOML)),
     };
     cell.as_ref()
 }
 
-/// Classifies `input` for `app` using its cached bundled `herdr` manifest.
+/// Classifies `input` for `app` using its cached bundled manifest.
 pub fn detect(
     app: AgentApp,
     input: ManifestInput<'_>,
 ) -> Result<ManifestResult, &'static ManifestError> {
     Ok(bundled_manifest(app)?.evaluate(input))
+}
+
+/// Classifies `input` for `app` returning `(screen_only, full, preprocessed_screen)`.
+pub fn detect_screen_and_full(
+    app: AgentApp,
+    input: ManifestInput<'_>,
+) -> Result<(ManifestResult, ManifestResult, PreprocessedScreen), &'static ManifestError> {
+    Ok(bundled_manifest(app)?.evaluate_screen_and_full(input))
+}
+
+/// Classifies a pre-stripped `PreprocessedScreen` for `app` returning `(screen_only, full)`.
+pub fn detect_preprocessed(
+    app: AgentApp,
+    screen: &PreprocessedScreen,
+    osc_title: &str,
+    osc_progress: &str,
+) -> Result<(ManifestResult, ManifestResult), &'static ManifestError> {
+    Ok(bundled_manifest(app)?.evaluate_preprocessed(screen, osc_title, osc_progress))
 }

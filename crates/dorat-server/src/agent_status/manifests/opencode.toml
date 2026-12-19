@@ -68,3 +68,41 @@ any = [
   { contains = ["ctrl+p commands"] },
   { contains = ["ctrl+p"] },
 ]
+
+# --- Rootshell local rules (MIT) ---
+
+[[rules]]
+id = "permission_required"
+state = "blocked"
+priority = 300
+region = "bottom_non_empty_lines(12)"
+visible_blocker = true
+any = [
+  { contains = ["△ Permission required"] },
+  { contains = ["esc dismiss"], all = [
+    { any = [
+      { contains = ["↑↓ select"] },
+      { contains = ["⇆ tab"] },
+    ] },
+  ], any = [
+    { contains = ["enter confirm"] },
+    { contains = ["enter submit"] },
+    { contains = ["enter toggle"] },
+  ] },
+]
+
+[[rules]]
+id = "progress_bar_working"
+state = "working"
+priority = 100
+region = "bottom_non_empty_lines(8)"
+visible_working = true
+regex = ['(■|⬝){4,}']
+
+[[rules]]
+id = "composer_idle_local"
+state = "idle"
+priority = 80
+region = "bottom_non_empty_lines(8)"
+visible_idle = true
+line_regex = ['^\s*╹▀{8,}']

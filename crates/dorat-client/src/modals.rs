@@ -14,8 +14,8 @@ use dorat_core::builtin_themes::{curated_builtin_theme_rank, is_curated_builtin_
 use dorat_core::config::{
     Config, ConfigPatch, MAX_FONT_SIZE, MAX_HISTORY_SCREEN_MAX_LINES,
     MAX_HISTORY_SHELL_MAX_ENTRIES, MAX_OPACITY, MAX_SCROLLBACK_MAX_BYTES, MAX_UI_FONT_SIZE,
-    MIN_FONT_SIZE, MIN_OPACITY, MIN_UI_FONT_SIZE, UrlClickMode, is_bundled_font_name,
-    is_valid_search_url_template,
+    MIN_FONT_SIZE, MIN_OPACITY, MIN_UI_FONT_SIZE, NotificationPolicy, TaskFamily, UrlClickMode,
+    is_bundled_font_name, is_valid_search_url_template,
 };
 use dorat_core::i18n::{Language, LanguagePreference, StrKey, t, tf};
 use dorat_core::icons::{
@@ -751,6 +751,12 @@ pub enum ModalAction {
     CancelEditSshHost,
     EditSshHost(usize),
     DeleteSshHost(usize),
+    // Track 2: Coding Agent Notifications & Task Detection
+    SetAgentNotificationPolicy(NotificationPolicy),
+    SetTaskNotificationPolicy(NotificationPolicy),
+    ToggleIncludePromptSummary,
+    ToggleTaskDetectionEnabled,
+    ToggleTaskFamily(TaskFamily),
     ThemeBrowserFocusSearch,
     ThemeBrowserSetFilter(ThemeFilter),
     ThemeBrowserShowMore,
@@ -1878,6 +1884,197 @@ fn build_settings_modal(
             scroll_cards.push(ModalSectionCard {
                 rect: RectF::new(0.0, card_y, content_w, cy - card_y),
                 title: Some(t(lang, StrKey::SettingsShellBufferCardTitle).to_string()),
+            });
+            cy += 10.0;
+
+            // Card 4: Notifications (Agent policy + Task policy + Include prompt summary)
+            let seg3_w = ((inner_w - 2.0 * gap) / 3.0).max(0.0);
+            let notify_card_y = cy;
+            cy += card_header_h;
+            let policy_opts = [
+                (
+                    NotificationPolicy::Off,
+                    t(lang, StrKey::SettingsNotifyPolicyOff),
+                ),
+                (
+                    NotificationPolicy::BlockedOnly,
+                    t(lang, StrKey::SettingsNotifyPolicyBlockedOnly),
+                ),
+                (
+                    NotificationPolicy::BlockedAndDone,
+                    t(lang, StrKey::SettingsNotifyPolicyBlockedAndDone),
+                ),
+            ];
+            scroll_labels.push(ModalLabelVisual {
+                x: pad,
+                y: cy,
+                max_w: inner_w,
+                text: t(lang, StrKey::SettingsNotifyAgentPolicyLabel).to_string(),
+                bold: true,
+                muted: false,
+                danger: false,
+                scale: 0.85,
+            });
+            cy += sub_label_h;
+            for (i, (pol, label)) in policy_opts.iter().enumerate() {
+                let act = ModalAction::SetAgentNotificationPolicy(*pol);
+                scroll_buttons.push(ModalButtonVisual {
+                    rect: RectF::new(pad + (i as f32) * (seg3_w + gap), cy, seg3_w, row_h),
+                    label: (*label).to_string(),
+                    target: act.clone(),
+                    enabled: true,
+                    active: input.config.notifications.agent_policy == *pol,
+                    hovered: is_modal_hovered(input.hovered_target, &act),
+                    danger: false,
+                    ui_icon: None,
+                    checkbox: None,
+                });
+            }
+            cy += row_h + 8.0;
+            scroll_labels.push(ModalLabelVisual {
+                x: pad,
+                y: cy,
+                max_w: inner_w,
+                text: t(lang, StrKey::SettingsNotifyTaskPolicyLabel).to_string(),
+                bold: true,
+                muted: false,
+                danger: false,
+                scale: 0.85,
+            });
+            cy += sub_label_h;
+            for (i, (pol, label)) in policy_opts.iter().enumerate() {
+                let act = ModalAction::SetTaskNotificationPolicy(*pol);
+                scroll_buttons.push(ModalButtonVisual {
+                    rect: RectF::new(pad + (i as f32) * (seg3_w + gap), cy, seg3_w, row_h),
+                    label: (*label).to_string(),
+                    target: act.clone(),
+                    enabled: true,
+                    active: input.config.notifications.task_policy == *pol,
+                    hovered: is_modal_hovered(input.hovered_target, &act),
+                    danger: false,
+                    ui_icon: None,
+                    checkbox: None,
+                });
+            }
+            cy += row_h + 6.0;
+            let summary_lbl = t(lang, StrKey::SettingsNotifyIncludePromptSummary);
+            let summary_w = measure_checkbox_width_scaled(summary_lbl, inner_w, ui_char_w);
+            scroll_buttons.push(ModalButtonVisual {
+                rect: RectF::new(pad, cy, summary_w, row_h),
+                label: summary_lbl.to_string(),
+                target: ModalAction::ToggleIncludePromptSummary,
+                enabled: true,
+                active: input.config.notifications.include_prompt_summary,
+                hovered: is_modal_hovered(
+                    input.hovered_target,
+                    &ModalAction::ToggleIncludePromptSummary,
+                ),
+                danger: false,
+                ui_icon: None,
+                checkbox: Some(input.config.notifications.include_prompt_summary),
+            });
+            cy += row_h + 4.0;
+            for line in wrap_modal_text_with_advance(
+                t(lang, StrKey::SettingsNotifyPolicyHint),
+                inner_w,
+                0.80,
+                ui_char_w,
+            ) {
+                scroll_labels.push(ModalLabelVisual {
+                    x: pad,
+                    y: cy,
+                    max_w: inner_w,
+                    text: line,
+                    bold: false,
+                    muted: true,
+                    danger: false,
+                    scale: 0.80,
+                });
+                cy += small_line_h;
+            }
+            cy += pad - 2.0;
+            scroll_cards.push(ModalSectionCard {
+                rect: RectF::new(0.0, notify_card_y, content_w, cy - notify_card_y),
+                title: Some(t(lang, StrKey::SettingsNotificationsCardTitle).to_string()),
+            });
+            cy += 10.0;
+
+            // Card 5: Task Detection (master toggle + 5 task family toggles when enabled)
+            let task_card_y = cy;
+            cy += card_header_h;
+            let task_en_lbl = t(lang, StrKey::SettingsTaskDetectionEnabled);
+            let task_en_w = measure_checkbox_width_scaled(task_en_lbl, inner_w, ui_char_w);
+            scroll_buttons.push(ModalButtonVisual {
+                rect: RectF::new(pad, cy, task_en_w, row_h),
+                label: task_en_lbl.to_string(),
+                target: ModalAction::ToggleTaskDetectionEnabled,
+                enabled: true,
+                active: input.config.tasks.enabled,
+                hovered: is_modal_hovered(
+                    input.hovered_target,
+                    &ModalAction::ToggleTaskDetectionEnabled,
+                ),
+                danger: false,
+                ui_icon: None,
+                checkbox: Some(input.config.tasks.enabled),
+            });
+            cy += row_h + 6.0;
+            if input.config.tasks.enabled {
+                let families = [
+                    (TaskFamily::Prompts, t(lang, StrKey::SettingsTaskFamilyPrompts)),
+                    (TaskFamily::Tests, t(lang, StrKey::SettingsTaskFamilyTests)),
+                    (TaskFamily::Builds, t(lang, StrKey::SettingsTaskFamilyBuilds)),
+                    (TaskFamily::Infra, t(lang, StrKey::SettingsTaskFamilyInfra)),
+                    (
+                        TaskFamily::Transfers,
+                        t(lang, StrKey::SettingsTaskFamilyTransfers),
+                    ),
+                ];
+                let col_w = ((inner_w - gap) * 0.5).max(0.0);
+                for (i, (fam, label)) in families.iter().enumerate() {
+                    let col = i % 2;
+                    let row = i / 2;
+                    let fx = pad + (col as f32) * (col_w + gap);
+                    let fy = cy + (row as f32) * (row_h + 4.0);
+                    let enabled = input.config.tasks.is_family_enabled(*fam);
+                    let act = ModalAction::ToggleTaskFamily(*fam);
+                    scroll_buttons.push(ModalButtonVisual {
+                        rect: RectF::new(fx, fy, col_w, row_h),
+                        label: (*label).to_string(),
+                        target: act.clone(),
+                        enabled: true,
+                        active: enabled,
+                        hovered: is_modal_hovered(input.hovered_target, &act),
+                        danger: false,
+                        ui_icon: None,
+                        checkbox: Some(enabled),
+                    });
+                }
+                let grid_rows = families.len().div_ceil(2) as f32;
+                cy += grid_rows * (row_h + 4.0) + 2.0;
+            }
+            for line in wrap_modal_text_with_advance(
+                t(lang, StrKey::SettingsTaskDetectionHint),
+                inner_w,
+                0.80,
+                ui_char_w,
+            ) {
+                scroll_labels.push(ModalLabelVisual {
+                    x: pad,
+                    y: cy,
+                    max_w: inner_w,
+                    text: line,
+                    bold: false,
+                    muted: true,
+                    danger: false,
+                    scale: 0.80,
+                });
+                cy += small_line_h;
+            }
+            cy += pad - 2.0;
+            scroll_cards.push(ModalSectionCard {
+                rect: RectF::new(0.0, task_card_y, content_w, cy - task_card_y),
+                title: Some(t(lang, StrKey::SettingsTaskDetectionCardTitle).to_string()),
             });
             cy += 10.0;
 

@@ -1,7 +1,14 @@
+use std::collections::HashSet;
+
 use dorat_vt::{ProgramStatusReport, ProgramStatusState};
+
+use super::AgentApp;
 
 /// Maximum number of active OSC 7501 records retained per tab (LRU eviction).
 pub const MAX_PROGRAM_STATUS_RECORDS: usize = 256;
+/// Maximum number of unknown (non-built-in) custom OSC 7501 app names retained in
+/// `reported_agent_ids` for pane-lifetime anti-resurrection.
+pub const MAX_UNKNOWN_PROGRAM_STATUS_AGENTS: usize = 64;
 
 /// Per-tab store for authoritative OSC 7501 (`ProgramStatus`) reports.
 ///
@@ -20,13 +27,40 @@ pub const MAX_PROGRAM_STATUS_RECORDS: usize = 256;
 pub struct ProgramStatusStore {
     /// Ordered from least-recently-used (front) to most-recently-used (back).
     records: Vec<ProgramStatusReport>,
+    /// Pane-lifetime set of agent identifiers that have reported via OSC 7501 on this tab.
+    /// Survives `apply(Clear)`, `clear_all()`, and `drop_transient()` so residual screen frames
+    /// or stale titles cannot resurrect an exited OSC 7501 agent; cleared ONLY on `RestartTab`.
+    reported_agent_ids: HashSet<String>,
+    unknown_reported_count: usize,
 }
 
 impl ProgramStatusStore {
     pub fn new() -> Self {
-        Self {
-            records: Vec::new(),
+        Self::default()
+    }
+
+    /// Returns `true` if `app` has previously reported via OSC 7501 during this pane's lifetime.
+    pub fn has_reported_agent(&self, app: AgentApp) -> bool {
+        self.reported_agent_ids.contains(app.label())
+    }
+
+    /// Returns `true` if an app name (built-in or custom) has previously reported via OSC 7501.
+    pub fn has_reported_agent_id(&self, raw_app: &str) -> bool {
+        let trimmed = raw_app.trim();
+        if trimmed.is_empty() {
+            return false;
         }
+        if let Some(app) = AgentApp::from_process_name(trimmed) {
+            return self.has_reported_agent(app);
+        }
+        self.reported_agent_ids
+            .contains(&trimmed.to_ascii_lowercase())
+    }
+
+    /// Clears the pane-lifetime anti-resurrection exclusion set (ONLY called on `RestartTab`).
+    pub fn clear_reported_agents(&mut self) {
+        self.reported_agent_ids.clear();
+        self.unknown_reported_count = 0;
     }
 
     pub fn len(&self) -> usize {
@@ -120,6 +154,34 @@ impl ProgramStatusStore {
             self.records.remove(evict_idx);
         }
         self.records.push(report);
+        let inherited = self
+            .records
+            .last()
+            .and_then(|r| self.inherited_app(r))
+            .map(str::to_string);
+        if let Some(app_raw) = inherited {
+            self.record_reported_agent(&app_raw);
+        }
+    }
+
+    fn record_reported_agent(&mut self, raw_app: &str) {
+        let trimmed = raw_app.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(app) = AgentApp::from_process_name(trimmed) {
+            self.reported_agent_ids.insert(app.label().to_string());
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if self.reported_agent_ids.contains(&lower) {
+            return;
+        }
+        if self.unknown_reported_count < MAX_UNKNOWN_PROGRAM_STATUS_AGENTS
+            && self.reported_agent_ids.insert(lower)
+        {
+            self.unknown_reported_count += 1;
+        }
     }
 
     /// Removes only the root record (`id == ""`), returning `true` if one existed.

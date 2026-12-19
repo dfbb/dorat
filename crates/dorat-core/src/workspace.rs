@@ -55,20 +55,44 @@ pub enum ShellState {
     Running,
 }
 
+/// Long-running task / interactive prompt state detected in a pane when no Coding Agent is active.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    #[default]
+    None,
+    Working,
+    Blocked,
+    Done,
+    Error,
+}
+
 /// Per-pane runtime status combining OSC 133 shell state, foreground process info,
-/// 1-second output rate, high-output flag, and last command exit code.
+/// 1-second output rate, high-output flag, last command exit code, active Coding Agent
+/// display name, and long-running task detection state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PaneRuntimeStatus {
     pub shell_state: ShellState,
     pub foreground_process: Option<String>,
     pub foreground_pgid: Option<u32>,
+    #[serde(default)]
+    pub foreground_is_child: bool,
     pub output_bytes_per_sec: u64,
     pub high_output: bool,
     pub last_exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_agent_name: Option<String>,
+    #[serde(default)]
+    pub task_state: TaskState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_progress: Option<String>,
 }
 
-/// Effective tab status icon after applying priority (`Agent > HighOutput > ShellRunning > ShellPrompt`).
+/// Effective tab status icon after applying priority:
+/// `Agent(!= None) > Task(Blocked) > Task(Error) > Task(Done) > HighOutput > (Task::Working || ShellState::Running) > ShellPrompt`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TabStatusIcon {
     Agent(TabAgentStatus),
@@ -83,13 +107,19 @@ impl TabStatusIcon {
         if agent_status != TabAgentStatus::None {
             return Some(Self::Agent(agent_status));
         }
+        match runtime.task_state {
+            TaskState::Blocked => return Some(Self::Agent(TabAgentStatus::Blocked)),
+            TaskState::Error => return Some(Self::Agent(TabAgentStatus::Error)),
+            TaskState::Done => return Some(Self::Agent(TabAgentStatus::Done)),
+            TaskState::None | TaskState::Working => {}
+        }
         if runtime.high_output {
             return Some(Self::HighOutput);
         }
-        match runtime.shell_state {
-            ShellState::Running => Some(Self::ShellRunning),
-            ShellState::Prompt | ShellState::Unknown => Some(Self::ShellPrompt),
+        if runtime.task_state == TaskState::Working || runtime.shell_state == ShellState::Running {
+            return Some(Self::ShellRunning);
         }
+        Some(Self::ShellPrompt)
     }
 }
 

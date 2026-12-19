@@ -27,8 +27,8 @@ use dorat_core::security::{
 };
 use dorat_core::theme::{resolve_theme_spec, resolve_theme_watch_targets};
 use dorat_core::workspace::{
-    StoreError, TabAgentStatus, TabId, TabMeta, Workspace, WorkspaceId, WorkspaceStore,
-    cwd_display_leaf, parse_osc7_uri_to_local_path,
+    PaneRuntimeStatus, StoreError, TabAgentStatus, TabId, TabMeta, Workspace, WorkspaceId,
+    WorkspaceStore, cwd_display_leaf, parse_osc7_uri_to_local_path,
 };
 use dorat_pty::shell_hook::{ShellKind, detect_shell_kind, resolve_user_shell_history_path};
 use dorat_pty::{PtyHandle, PtyOutputMsg, PtySize, PtySpawnOpts, spawn_pty};
@@ -41,12 +41,14 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex as TokioMutex, Notify, mpsc, watch};
 
 use crate::ServerError;
+use crate::agent_status::notification_content::NotificationContext;
+use crate::agent_status::notifications::{AttentionCategory, NotificationRouter};
 use crate::agent_status::{TrackerTimerHint, is_real_user_pty_input};
 use crate::history::{CaptureCallback, CaptureOutcome, HistoryWriter, StateSaveCallback};
 use crate::http::{RemoteHttpHandle, ServerTunnelOrigin, spawn_remote_http};
 use crate::session::{
     CONTINUATION_MAX_BYTES, ClientOutbound, ClientSender, IDLE_COMPRESS_AFTER,
-    MAX_GLOBAL_SNAPSHOT_BYTES, SnapshotBudget, TabSession, create_client_outbound,
+    MAX_GLOBAL_SNAPSHOT_BYTES, SnapshotBudget, TabSession, TabStatusUpdate, create_client_outbound,
     create_client_outbound_with_limits, ghostty_theme_to_vt,
 };
 
@@ -274,6 +276,7 @@ pub struct ServerManager {
     auth_guard: Arc<AuthGuard>,
     snapshot_budget: Arc<SnapshotBudget>,
     history_writer: HistoryWriter,
+    notification_router: Mutex<NotificationRouter>,
     store: Mutex<WorkspaceStore>,
     active_workspace_id: Mutex<Option<WorkspaceId>>,
     state_version: AtomicU64,
@@ -442,6 +445,7 @@ impl ServerManager {
                 auth_guard,
                 snapshot_budget: SnapshotBudget::new(MAX_GLOBAL_SNAPSHOT_BYTES),
                 history_writer,
+                notification_router: Mutex::new(NotificationRouter::new()),
                 store: Mutex::new(store),
                 active_workspace_id: Mutex::new(active_workspace_id),
                 state_version: AtomicU64::new(if needs_initial_save { 1 } else { 0 }),
@@ -517,6 +521,11 @@ impl ServerManager {
                     Some(mgr.history_writer.clone()),
                 ) {
                     Ok(tab) => {
+                        tab.apply_perception_config(
+                            cfg_snap.high_output_threshold_bytes_per_sec,
+                            cfg_snap.tasks.clone(),
+                            cfg_snap.notifications.include_prompt_summary,
+                        );
                         mgr.tabs
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -917,12 +926,21 @@ impl ServerManager {
             if old_cfg.history.enabled && !new_cfg.history.enabled {
                 tab.discard_pending_history();
             }
+            tab.apply_perception_config(
+                new_cfg.high_output_threshold_bytes_per_sec,
+                new_cfg.tasks.clone(),
+                new_cfg.notifications.include_prompt_summary,
+            );
             if let Err(e) =
                 tab.apply_config_update(&vt_theme, effective_sb, new_cfg.history.screen_max_lines)
             {
                 tracing::debug!(tab_id = %tab.id(), error = %e, "failed to apply theme update to tab");
             }
         }
+        self.notification_router
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_policy_changed(&new_cfg.notifications);
         self.history_writer.update_config(
             new_cfg.history.enabled,
             new_cfg.history.screen_max_lines,
@@ -2932,8 +2950,12 @@ impl ServerManager {
         tab.clear_pending_initial_command();
         let new_gen = tab.next_pty_gen();
         self.abort_tab_status_watchdog(tab_id);
-        let (reset_status, reset_runtime, reset_hint) = tab.reset_agent_status();
-        self.commit_tab_agent_status(tab_id, reset_status, reset_runtime, reset_hint);
+        let reset_update = tab.reset_agent_status();
+        self.commit_tab_agent_status(tab_id, reset_update);
+        self.notification_router
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_tab_removed(tab_id);
         if let Some(old_consumer) = self
             .tab_consumers
             .lock()
@@ -3040,6 +3062,11 @@ impl ServerManager {
             &vt_theme,
             Some(self.history_writer.clone()),
         )?;
+        tab.apply_perception_config(
+            cfg.high_output_threshold_bytes_per_sec,
+            cfg.tasks.clone(),
+            cfg.notifications.include_prompt_summary,
+        );
         let pty_gen = tab.next_pty_gen();
         let has_initial_cmd = if let Some(cmd) = initial_command {
             // Blueprint P1-4: mark sticky flag & arm pending command BEFORE spawning PTY so even
@@ -3319,11 +3346,10 @@ impl ServerManager {
                     if let Some(old_pty) = tab.replace_pty(None) {
                         teardown_ptys_async(vec![old_pty]);
                     }
-                    let (agent_status, runtime_status, hint) =
-                        tab.update_agent_status(|tracker, ctx| {
-                            tracker.on_root_pty_exit(false, ctx);
-                        });
-                    self.commit_tab_agent_status(tab_id, agent_status, runtime_status, hint);
+                    let update = tab.update_agent_status(|tracker, ctx| {
+                        tracker.on_root_pty_exit(false, ctx);
+                    });
+                    self.commit_tab_agent_status(tab_id, update);
                 }
                 self.broadcast_control(&ServerControl::TabExited {
                     tab_id: tab_id.to_string(),
@@ -3432,6 +3458,9 @@ impl ServerManager {
                             tab_id: tab_id.to_string(),
                             title,
                             body: "Terminal bell".to_string(),
+                            subtitle: None,
+                            slot_id: None,
+                            category: None,
                         });
                     }
                 }
@@ -3449,6 +3478,9 @@ impl ServerManager {
                             tab_id: tab_id.to_string(),
                             title,
                             body,
+                            subtitle: None,
+                            slot_id: None,
+                            category: None,
                         });
                     }
                 }
@@ -3469,7 +3501,7 @@ impl ServerManager {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .high_output_threshold_bytes_per_sec;
-            let (status, runtime_status, hint) = tab.update_agent_status(|tracker, ctx| {
+            let update = tab.update_agent_status(|tracker, ctx| {
                 tracker.set_high_output_threshold(threshold);
                 for sev in status_events {
                     match sev {
@@ -3491,7 +3523,7 @@ impl ServerManager {
                     tracker.note_pty_output_bytes(output_bytes, ctx);
                 }
             });
-            self.commit_tab_agent_status(tab_id, status, runtime_status, hint);
+            self.commit_tab_agent_status(tab_id, update);
         }
 
         if let Some(title) = pending_osc_title {
@@ -3527,10 +3559,10 @@ impl ServerManager {
         let Some(tab) = self.tab_session(tab_id) else {
             return;
         };
-        let (status, runtime_status, hint) = tab.update_agent_status(|tracker, ctx| {
+        let update = tab.update_agent_status(|tracker, ctx| {
             tracker.on_focus_changed(ctx.is_focused, ctx);
         });
-        self.commit_tab_agent_status(tab_id, status, runtime_status, hint);
+        self.commit_tab_agent_status(tab_id, update);
     }
 
     fn notify_tab_pty_input(&self, tab_id: &str, data: &[u8]) {
@@ -3540,10 +3572,10 @@ impl ServerManager {
         let Some(tab) = self.tab_session(tab_id) else {
             return;
         };
-        let (status, runtime_status, hint) = tab.update_agent_status(|tracker, ctx| {
+        let update = tab.update_agent_status(|tracker, ctx| {
             tracker.on_pty_input(data, ctx);
         });
-        self.commit_tab_agent_status(tab_id, status, runtime_status, hint);
+        self.commit_tab_agent_status(tab_id, update);
     }
 
     fn run_tab_status_timer_tick(&self, tab_id: &str) {
@@ -3553,32 +3585,116 @@ impl ServerManager {
         let Some(tab) = self.tab_session(tab_id) else {
             return;
         };
-        let (status, runtime_status, hint) = tab.update_agent_status(|tracker, ctx| {
+        let update = tab.update_agent_status(|tracker, ctx| {
             tracker.on_timer_tick(ctx);
         });
-        self.commit_tab_agent_status(tab_id, status, runtime_status, hint);
+        self.commit_tab_agent_status(tab_id, update);
     }
 
-    fn commit_tab_agent_status(
-        &self,
-        tab_id: &str,
-        status: TabAgentStatus,
-        runtime_status: dorat_core::workspace::PaneRuntimeStatus,
-        hint: TrackerTimerHint,
-    ) {
-        self.reconcile_status_watchdog(tab_id, hint);
-        let changed = {
+    fn commit_tab_agent_status(&self, tab_id: &str, update: TabStatusUpdate) {
+        self.reconcile_status_watchdog(tab_id, update.timer_hint);
+        let (should_broadcast, tab_display_title, tab_cwd) = {
             let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-            store
-                .set_tab_status(tab_id, status, runtime_status.clone())
-                .unwrap_or(false)
+            let prev_semantic = store
+                .tab(tab_id)
+                .map(|t| (t.agent_status, t.runtime_status.clone()));
+            let _ = store.set_tab_status(tab_id, update.status, update.runtime_status.clone());
+            let should_broadcast = match prev_semantic {
+                Some((prev_status, prev_runtime)) => {
+                    prev_status != update.status
+                        || !runtime_status_semantically_eq(&prev_runtime, &update.runtime_status)
+                }
+                None => false,
+            };
+            let (title, cwd) = store
+                .tab(tab_id)
+                .map(|t| (Some(t.display_title().to_string()), t.cwd.clone()))
+                .unwrap_or((None, None));
+            (should_broadcast, title, cwd)
         };
-        if changed {
+        if should_broadcast {
             self.broadcast_control(&ServerControl::TabStatus {
                 tab_id: tab_id.to_string(),
-                status,
-                runtime_status,
+                status: update.status,
+                runtime_status: update.runtime_status,
             });
+        }
+
+        // Track 2: route confirmed semantic Agent & Task attention events through NotificationRouter.
+        let (notif_cfg, lang) = {
+            let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+            (cfg.notifications.clone(), cfg.resolved_language())
+        };
+        let cwd_leaf = tab_cwd.as_deref().and_then(cwd_display_leaf);
+        let agent_name = update.active_agent_name.as_deref().unwrap_or("Agent");
+        let task_name = update.active_task_name.as_deref().unwrap_or("Task");
+
+        let agent_ctx = NotificationContext {
+            status: update.agent_event.map_or(TabAgentStatus::None, |e| e.status),
+            category: AttentionCategory::Agent,
+            name: agent_name,
+            cwd_leaf,
+            tab_display_title: tab_display_title.as_deref(),
+            raw_osc_title: update.raw_osc_title.as_deref(),
+            prompt_summary: update.prompt_summary.as_deref(),
+            duration: update.duration,
+            exit_code: update.exit_code,
+        };
+        let task_ctx = NotificationContext {
+            status: update.task_event.map_or(TabAgentStatus::None, |e| e.status),
+            category: AttentionCategory::Task,
+            name: task_name,
+            cwd_leaf,
+            tab_display_title: tab_display_title.as_deref(),
+            raw_osc_title: update.raw_osc_title.as_deref(),
+            prompt_summary: update.prompt_summary.as_deref(),
+            duration: update.duration,
+            exit_code: update.exit_code,
+        };
+
+        let (agent_decision, task_decision) = {
+            let mut router = self
+                .notification_router
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let agent = router.on_transition(
+                tab_id,
+                update.agent_event,
+                update.is_focused,
+                &notif_cfg,
+                &agent_ctx,
+                lang,
+            );
+            let task = router.on_transition(
+                tab_id,
+                update.task_event,
+                update.is_focused,
+                &notif_cfg,
+                &task_ctx,
+                lang,
+            );
+            (agent, task)
+        };
+
+        for decision in [agent_decision, task_decision].into_iter().flatten() {
+            {
+                let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = store.set_tab_attention(tab_id, true);
+            }
+            self.broadcast_control(&ServerControl::TabAttention {
+                tab_id: tab_id.to_string(),
+                attention: true,
+            });
+            if let Some(target) = self.pick_single_notification_target() {
+                target.enqueue_control(&ServerControl::DesktopNotification {
+                    tab_id: decision.tab_id,
+                    title: decision.payload.title,
+                    body: decision.payload.body,
+                    subtitle: decision.payload.subtitle,
+                    slot_id: Some(decision.slot_id),
+                    category: Some(decision.category.as_str().to_string()),
+                });
+            }
         }
     }
 
@@ -3703,6 +3819,10 @@ impl ServerManager {
 
     fn teardown_tab_session(&self, tab_id: &str) {
         self.abort_tab_status_watchdog(tab_id);
+        self.notification_router
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_tab_removed(tab_id);
         self.cleared_watermarks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4180,6 +4300,22 @@ impl ServerManager {
             active_workspace_id,
         });
     }
+}
+
+/// Compares all client-visible semantic fields of [`PaneRuntimeStatus`], ignoring noisy
+/// per-chunk `output_bytes_per_sec` jitter so streaming PTY output only broadcasts `TabStatus`
+/// when `high_output` or another semantic field actually transitions.
+fn runtime_status_semantically_eq(a: &PaneRuntimeStatus, b: &PaneRuntimeStatus) -> bool {
+    a.shell_state == b.shell_state
+        && a.foreground_process == b.foreground_process
+        && a.foreground_pgid == b.foreground_pgid
+        && a.foreground_is_child == b.foreground_is_child
+        && a.high_output == b.high_output
+        && a.last_exit_code == b.last_exit_code
+        && a.active_agent_name == b.active_agent_name
+        && a.task_state == b.task_state
+        && a.task_name == b.task_name
+        && a.task_progress == b.task_progress
 }
 
 fn sanitize_custom_title(raw: Option<String>) -> Option<String> {

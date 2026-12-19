@@ -78,3 +78,47 @@ priority = 100
 region = "bottom_non_empty_lines(12)"
 visible_working = true
 line_regex = ['^\s*[\u2801-\u28FF]+\s+\S']
+
+# --- Rootshell local rules (MIT) ---
+
+[[rules]]
+id = "approval_tray_blocked_local"
+state = "blocked"
+priority = 500
+region = "bottom_non_empty_lines(12)"
+visible_blocker = true
+contains = ["action required"]
+any = [
+  { contains = ["y/n approve/reject"] },
+  { contains = ["shift+a approve all"] },
+  { regex = ['(?im)^\s*›.*\bapprove\b.*\breject\b'] },
+]
+
+[[rules]]
+id = "cancel_hint_working_local"
+state = "working"
+priority = 95
+region = "bottom_non_empty_lines(6)"
+visible_working = true
+contains = ["esc to cancel"]
+not = [
+  { contains = ["? for shortcuts"] },
+  { contains = ["↑/↓ navigate", "tab complete"] },
+]
+
+[[rules]]
+id = "composer_idle_local"
+state = "idle"
+priority = 80
+region = "bottom_non_empty_lines(8)"
+visible_idle = true
+line_regex = ['^\s*>(\s|$)']
+any = [
+  { contains = ["? for shortcuts"] },
+  { contains = ["↑/↓ navigate", "tab complete"] },
+]
+not = [
+  { line_regex = ['^\s*❯'] },
+  { line_regex = ['^\s*›'] },
+  { line_regex = ['^\s*[│┃]\s*>(\s|$)'] },
+]
