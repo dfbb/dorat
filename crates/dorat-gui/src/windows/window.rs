@@ -1215,11 +1215,11 @@ impl WindowState {
     /// Computes the exact logical terminal viewport `(w_dip, h_dip)` consistent with
     /// `ChromeLayout::compute`: subtracts top bar, optional exit banner, top/bottom padding,
     /// and left/right side padding.
-    fn terminal_viewport_dip(&self) -> (f32, f32) {
+    fn terminal_viewport_dip_for_banner(&self, has_exit_banner: bool) -> (f32, f32) {
         let (win_w_dip, win_h_dip) = self.win_size_dip();
         let topbar = TopBarMetrics::for_ui_font_size(self.config.ui_font_size, false);
         let bar_h = topbar.height_pt;
-        let banner_h = if self.has_exit_banner() {
+        let banner_h = if has_exit_banner {
             topbar.exit_banner_h_pt
         } else {
             0.0
@@ -1234,8 +1234,8 @@ impl WindowState {
         (term_w_dip, term_h_dip)
     }
 
-    fn terminal_metrics_px(&self) -> ((f32, f32), (f32, f32)) {
-        let (term_w_dip, term_h_dip) = self.terminal_viewport_dip();
+    fn terminal_metrics_px_for_banner(&self, has_exit_banner: bool) -> ((f32, f32), (f32, f32)) {
+        let (term_w_dip, term_h_dip) = self.terminal_viewport_dip_for_banner(has_exit_banner);
         let view_w_px = (term_w_dip * self.dpi_scale).max(1.0);
         let view_h_px = (term_h_dip * self.dpi_scale).max(1.0);
         let (cell_w_px, cell_h_px) = self
@@ -1247,6 +1247,10 @@ impl WindowState {
             })
             .unwrap_or((8.0 * self.dpi_scale, 16.0 * self.dpi_scale));
         ((view_w_px, view_h_px), (cell_w_px, cell_h_px))
+    }
+
+    fn terminal_metrics_px(&self) -> ((f32, f32), (f32, f32)) {
+        self.terminal_metrics_px_for_banner(self.has_exit_banner())
     }
 
     fn apply_dwm_dark_mode(&self) {
@@ -1617,7 +1621,14 @@ impl WindowState {
         let had_banner = self.has_exit_banner();
         self.last_chrome = prepared.scene.chrome.clone();
         self.last_snapped_grid = prepared.scene.terminal_snapped_grid;
-        let banner_appeared = !had_banner && self.has_exit_banner();
+        let now_banner = self.has_exit_banner();
+        let banner_appeared = !had_banner && now_banner;
+        if had_banner != now_banner && self.font_preview.is_none() {
+            let (view_px, cell_px) = self.terminal_metrics_px();
+            if let Some(rt) = &self.runtime {
+                rt.on_window_resize(view_px, cell_px);
+            }
+        }
         self.update_cursor_anchor_from_scene(&prepared.scene);
 
         if self.renderer.is_none() && !self.rebuild_renderer() {
@@ -2732,10 +2743,15 @@ impl WindowState {
                     return MouseDeferred::None;
                 }
                 if !matches!(target, HitTarget::Terminal) {
-                    if let HitTarget::Tab(ref tid) = target {
+                    let target_banner = if let HitTarget::Tab(ref tid) = target {
                         self.dragging_tab_id = Some(tid.clone());
-                    }
-                    let (view_px, cell_px) = self.terminal_metrics_px();
+                        self.runtime
+                            .as_ref()
+                            .is_some_and(|rt| rt.tab_has_exit_banner(tid))
+                    } else {
+                        self.has_exit_banner()
+                    };
+                    let (view_px, cell_px) = self.terminal_metrics_px_for_banner(target_banner);
                     if let Some(rt) = &self.runtime {
                         rt.handle_hit_target(target, view_px, cell_px);
                     }

@@ -1620,7 +1620,8 @@ fn focus_tab_from_notification(tab_id: TabId) {
         let entry = state.windows.get_mut(&wid)?;
         entry.is_visible = true;
         entry.bypass_next_frame_pace = true;
-        let (vp, cell) = entry_viewport_and_cell(entry);
+        let has_banner = entry.runtime.tab_has_exit_banner(&tab_id);
+        let (vp, cell) = entry_viewport_and_cell_for_banner(entry, has_banner);
         Some((entry.window.clone(), Arc::clone(&entry.runtime), vp, cell))
     })
     .flatten();
@@ -2654,6 +2655,14 @@ fn render_window(window_id: u64, force: bool) {
 
     if let Some((window, cell_w_pt, cell_h_pt, ui_font_size, has_exit_banner)) = min_size_update {
         apply_min_window_size(&window, cell_w_pt, cell_h_pt, ui_font_size, has_exit_banner);
+        with_app_state(|state| {
+            if let Some(entry) = state.windows.get(&window_id)
+                && entry.preview_font_family.is_none()
+            {
+                let (vp, cell) = entry_viewport_and_cell_for_banner(entry, has_exit_banner);
+                entry.runtime.on_window_resize(vp, cell);
+            }
+        });
     }
     if let Some(mtm) = MainThreadMarker::new() {
         sync_application_icon_for_active_window(mtm);
@@ -3238,16 +3247,23 @@ fn scroll_active_terminal_page(direction: isize) {
     });
 }
 
-fn entry_viewport_and_cell(entry: &WindowEntry) -> ((f32, f32), (f32, f32)) {
+fn entry_viewport_and_cell_for_banner(
+    entry: &WindowEntry,
+    has_exit_banner: bool,
+) -> ((f32, f32), (f32, f32)) {
     let bounds = entry.view.bounds();
     let vp = compute_terminal_viewport_pt(
         bounds.size.width as f32,
         bounds.size.height as f32,
         entry.config.ui_font_size,
-        entry_has_exit_banner(entry),
+        has_exit_banner,
     );
     let m = entry.renderer.font_metrics();
     (vp, (m.cell_w_pt(), m.cell_h_pt()))
+}
+
+fn entry_viewport_and_cell(entry: &WindowEntry) -> ((f32, f32), (f32, f32)) {
+    entry_viewport_and_cell_for_banner(entry, entry_has_exit_banner(entry))
 }
 
 // ---------------------------------------------------------------------------
@@ -3981,9 +3997,12 @@ define_class!(
                             if let Some(ws_id) = entry.runtime.active_workspace_id() {
                                 entry.drag_tab = Some((ws_id, tab_id.clone()));
                             }
+                            let target_banner = entry.runtime.tab_has_exit_banner(&tab_id);
+                            let (tab_vp, tab_cell) =
+                                entry_viewport_and_cell_for_banner(entry, target_banner);
                             entry
                                 .runtime
-                                .handle_hit_target(HitTarget::Tab(tab_id), vp_size, cell_pt);
+                                .handle_hit_target(HitTarget::Tab(tab_id), tab_vp, tab_cell);
                         }
                         None
                     }
@@ -4240,7 +4259,7 @@ define_class!(
                 // routing coarse mouse wheels to smooth easing).
                 if entry.config.smooth_scroll && !entry.runtime.is_active_mouse_or_alt_screen() {
                     let dpi_scale = entry.renderer.font_metrics().scale_factor;
-                    let cell_h_px = (cell_pt.1 * dpi_scale).max(1.0);
+                    let cell_h_px = (cell_pt.1 * dpi_scale).round().max(1.0);
                     if precise {
                         entry.scroll_accum_px = 0.0;
                         let delta_px = (dy as f32) * dpi_scale;
