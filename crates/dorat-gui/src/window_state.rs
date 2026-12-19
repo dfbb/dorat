@@ -1,5 +1,8 @@
 //! Platform-agnostic desktop window geometry clamping (for `window.json` restore across
-//! multi-monitor/disconnected-display setups) and safe allowlisted external URL launching.
+//! multi-monitor/disconnected-display setups), safe allowlisted external URL launching, and
+//! safety-gated local file/directory opening.
+
+use std::path::Path;
 
 use dorat_core::history_format::WindowGeometry;
 
@@ -291,6 +294,199 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     }
 }
 
+/// Strategy returned by [`classify_local_open_path`] indicating how a validated local filesystem
+/// target may be opened safely without silently executing untrusted payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalOpenStrategy {
+    /// Open the file or directory with the operating system's default handler.
+    DefaultApp,
+    /// Reveal the item in the OS file manager (e.g. Finder via `/usr/bin/open -R --`) instead of
+    /// directly launching an executable bundle, script, or extensionless `+x` binary.
+    RevealInFileManager,
+}
+
+const WINDOWS_DANGEROUS_EXTENSIONS: &[&str] = &[
+    "exe", "bat", "cmd", "com", "msi", "ps1", "vbs", "vbe", "wsf", "wsh", "scr", "pif", "lnk",
+    "hta", "cpl", "reg", "inf",
+];
+
+const MACOS_REVEAL_ONLY_EXTENSIONS: &[&str] = &[
+    "app", "command", "pkg", "dmg", "workflow", "action", "scpt",
+];
+
+fn path_has_forbidden_control_chars(path: &Path) -> bool {
+    if let Some(s) = path.to_str() {
+        return s
+            .chars()
+            .any(|c| c.is_control() || (c as u32) <= 0x1F || c == '\x7F');
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str()
+            .as_bytes()
+            .iter()
+            .any(|&b| b <= 0x1F || b == 0x7F)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str()
+            .encode_wide()
+            .any(|u| u <= 0x1F || u == 0x7F)
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        false
+    }
+}
+
+fn is_unix_executable_metadata(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn classify_local_open_target(
+    path: &Path,
+    is_file: bool,
+    is_unix_executable: bool,
+) -> Result<LocalOpenStrategy, String> {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if is_file && WINDOWS_DANGEROUS_EXTENSIONS.contains(&lower.as_str()) {
+            return Err(format!(
+                "refusing to execute local file with dangerous extension .{lower}"
+            ));
+        }
+        if MACOS_REVEAL_ONLY_EXTENSIONS.contains(&lower.as_str()) {
+            return Ok(LocalOpenStrategy::RevealInFileManager);
+        }
+        return Ok(LocalOpenStrategy::DefaultApp);
+    }
+
+    if is_file && is_unix_executable {
+        return Ok(LocalOpenStrategy::RevealInFileManager);
+    }
+
+    Ok(LocalOpenStrategy::DefaultApp)
+}
+
+/// Validates that `path` is an existing, absolute, control-character-free local filesystem path
+/// and determines a safe [`LocalOpenStrategy`]:
+/// - Rejects empty paths, relative paths, control characters / NUL bytes, and non-existent paths.
+/// - Rejects Windows executable/script extensions (`.exe`, `.bat`, `.cmd`, `.com`, `.msi`, `.ps1`,
+///   `.vbs`, `.vbe`, `.wsf`, `.wsh`, `.scr`, `.pif`, `.lnk`, `.hta`, `.cpl`, `.reg`, `.inf`).
+/// - Downgrades macOS executable bundles/scripts (`.app`, `.command`, `.pkg`, `.dmg`, `.workflow`,
+///   `.action`, `.scpt`) and extensionless Unix `+x` regular files to
+///   [`LocalOpenStrategy::RevealInFileManager`].
+/// - Permits normal files (`.rs`, `.md`, `.ts`, `.json`, `.png`, `.pdf`, `.txt`, `.toml`, `.sh`,
+///   etc.) and directories via [`LocalOpenStrategy::DefaultApp`].
+pub fn classify_local_open_path(path: &Path) -> Result<LocalOpenStrategy, String> {
+    if path.as_os_str().is_empty() {
+        return Err("local path must not be empty".to_string());
+    }
+    if path_has_forbidden_control_chars(path) {
+        return Err("local path contains forbidden control characters".to_string());
+    }
+    if !path.is_absolute() {
+        return Err("local path must be absolute".to_string());
+    }
+
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("local path does not exist or is inaccessible: {e}"))?;
+    let is_file = meta.is_file();
+    let is_unix_exec = is_unix_executable_metadata(&meta);
+
+    let primary = classify_local_open_target(path, is_file, is_unix_exec)?;
+    if let Ok(canonical) = std::fs::canonicalize(path)
+        && canonical != path
+    {
+        let resolved = classify_local_open_target(&canonical, is_file, is_unix_exec)?;
+        if primary == LocalOpenStrategy::RevealInFileManager
+            || resolved == LocalOpenStrategy::RevealInFileManager
+        {
+            return Ok(LocalOpenStrategy::RevealInFileManager);
+        }
+    }
+    Ok(primary)
+}
+
+/// Validates `path` via [`classify_local_open_path`] and opens (or safely reveals) it using the
+/// native OS API (`/usr/bin/open [--|-R --]` on macOS, Win32 `ShellExecuteW` directly on Windows;
+/// never shells out to `cmd /C start`).
+pub fn open_local_path(path: &Path) -> Result<(), String> {
+    let strategy = classify_local_open_path(path)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::{Command, Stdio};
+
+        let mut cmd = Command::new("/usr/bin/open");
+        if strategy == LocalOpenStrategy::RevealInFileManager {
+            cmd.arg("-R");
+        }
+        let mut child = cmd
+            .arg("--")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to launch /usr/bin/open: {e}"))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::{PCWSTR, w};
+
+        let target = match strategy {
+            LocalOpenStrategy::DefaultApp => path,
+            LocalOpenStrategy::RevealInFileManager => path.parent().unwrap_or(path),
+        };
+        let wide_path: Vec<u16> = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide_path.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        let code = res.0.addr();
+        if code <= 32 {
+            return Err(format!("ShellExecuteW failed with code {code}"));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let _ = strategy;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,5 +627,157 @@ mod tests {
                 "expected open_external_url to reject {bad:?} before OS spawn"
             );
         }
+    }
+
+    struct TempTestDir(std::path::PathBuf);
+
+    impl TempTestDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "dorat-window-state-{label}-{}-{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn test_local_open_path_safety_gate_blocks_windows_executables_and_reveals_macos_bundles() {
+        let tmp = TempTestDir::new("safety-gate");
+
+        // 1. Invalid paths: empty, relative, control chars, non-existent.
+        assert!(classify_local_open_path(Path::new("")).is_err());
+        assert!(classify_local_open_path(Path::new("relative/file.rs")).is_err());
+        assert!(classify_local_open_path(&tmp.path().join("missing.rs")).is_err());
+        assert!(classify_local_open_path(&tmp.path().join("bad\nname.txt")).is_err());
+        assert!(classify_local_open_path(&tmp.path().join("bad\x1bname.txt")).is_err());
+        assert!(classify_local_open_path(&tmp.path().join("bad\x7fname.txt")).is_err());
+        assert!(open_local_path(Path::new("relative/file.rs")).is_err());
+        assert!(open_local_path(&tmp.path().join("missing.rs")).is_err());
+
+        // 2. Normal files (including spaces and .sh scripts) and plain directories -> DefaultApp.
+        let sub_dir = tmp.path().join("nested_dir");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        assert_eq!(
+            classify_local_open_path(&sub_dir).unwrap(),
+            LocalOpenStrategy::DefaultApp
+        );
+
+        for name in [
+            "main.rs",
+            "README.md",
+            "My Report.pdf",
+            "config.toml",
+            "deploy.sh",
+            "Makefile",
+            ".gitignore",
+        ] {
+            let file = tmp.path().join(name);
+            std::fs::write(&file, b"ok").unwrap();
+            assert_eq!(
+                classify_local_open_path(&file).unwrap(),
+                LocalOpenStrategy::DefaultApp,
+                "expected DefaultApp for {name}"
+            );
+        }
+
+        // 3. Windows dangerous executable extensions (case-insensitive) -> Err.
+        for ext in [
+            "exe", "EXE", "bat", "cmd", "com", "msi", "ps1", "vbs", "vbe", "wsf", "wsh", "scr",
+            "pif", "lnk", "hta", "cpl", "reg", "inf",
+        ] {
+            let file = tmp.path().join(format!("payload.{ext}"));
+            std::fs::write(&file, b"binary").unwrap();
+            let err = classify_local_open_path(&file)
+                .expect_err(&format!("expected Err for .{ext}"));
+            assert!(
+                err.contains("refusing to execute"),
+                "unexpected error message for .{ext}: {err}"
+            );
+            assert!(open_local_path(&file).is_err());
+        }
+
+        // 4. macOS dangerous bundles/scripts -> RevealInFileManager.
+        let app_bundle = tmp.path().join("Installer.app");
+        std::fs::create_dir_all(&app_bundle).unwrap();
+        assert_eq!(
+            classify_local_open_path(&app_bundle).unwrap(),
+            LocalOpenStrategy::RevealInFileManager
+        );
+        let workflow_bundle = tmp.path().join("Task.workflow");
+        std::fs::create_dir_all(&workflow_bundle).unwrap();
+        assert_eq!(
+            classify_local_open_path(&workflow_bundle).unwrap(),
+            LocalOpenStrategy::RevealInFileManager
+        );
+        for name in [
+            "run.command",
+            "RUN.COMMAND",
+            "setup.pkg",
+            "archive.dmg",
+            "macro.action",
+            "script.scpt",
+        ] {
+            let file = tmp.path().join(name);
+            std::fs::write(&file, b"payload").unwrap();
+            assert_eq!(
+                classify_local_open_path(&file).unwrap(),
+                LocalOpenStrategy::RevealInFileManager,
+                "expected RevealInFileManager for {name}"
+            );
+        }
+
+        // 5. Pure cross-platform helper covers extensionless +x binary even on non-Unix hosts.
+        assert_eq!(
+            classify_local_open_target(Path::new("/usr/local/bin/tool"), true, true).unwrap(),
+            LocalOpenStrategy::RevealInFileManager
+        );
+        assert_eq!(
+            classify_local_open_target(Path::new("/usr/local/bin/tool"), true, false).unwrap(),
+            LocalOpenStrategy::DefaultApp
+        );
+        assert_eq!(
+            classify_local_open_target(Path::new("/usr/local/bin"), false, true).unwrap(),
+            LocalOpenStrategy::DefaultApp
+        );
+
+        // 6. Real Unix +x extensionless regular file -> RevealInFileManager, while +x .sh stays DefaultApp.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let bin_file = tmp.path().join("compiled_tool");
+            std::fs::write(&bin_file, b"#!/bin/sh\necho hi\n").unwrap();
+            std::fs::set_permissions(&bin_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(
+                classify_local_open_path(&bin_file).unwrap(),
+                LocalOpenStrategy::RevealInFileManager
+            );
+
+            let sh_file = tmp.path().join("editable.sh");
+            std::fs::write(&sh_file, b"#!/bin/sh\necho hi\n").unwrap();
+            std::fs::set_permissions(&sh_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(
+                classify_local_open_path(&sh_file).unwrap(),
+                LocalOpenStrategy::DefaultApp
+            );
+        }
+
+        // 7. Existing external URL allowlist still strictly rejects file://.
+        assert!(validate_external_url("file:///tmp/README.md").is_err());
     }
 }

@@ -789,6 +789,17 @@ impl Terminal {
         (x, y)
     }
 
+    /// Returns the terminal's current working directory reported via OSC 7, or `None` if
+    /// unset or whitespace-only.
+    pub fn pwd(&self) -> Option<String> {
+        let pwd = unsafe { read_terminal_string(self.raw, sys::GHOSTTY_TERMINAL_DATA_PWD) };
+        if pwd.trim().is_empty() {
+            None
+        } else {
+            Some(pwd)
+        }
+    }
+
     /// Reads soft-wrap and hyperlink row flags for a single viewport row.
     pub fn viewport_row_flags(&self, viewport_y: u16) -> Option<RowWrapFlags> {
         let (cols, rows) = self.size();
@@ -1081,6 +1092,137 @@ impl Terminal {
         }
     }
 
+    fn cell_wide_at_point(&self, point: sys::GhosttyPoint) -> Option<sys::GhosttyCellWide> {
+        let grid_ref = self.grid_ref_for_point(point).ok()?;
+        let mut raw_cell: sys::GhosttyCell = 0;
+        if unsafe { sys::ghostty_grid_ref_cell(&grid_ref, &mut raw_cell) } != sys::GHOSTTY_SUCCESS {
+            return None;
+        }
+        let mut wide: sys::GhosttyCellWide = sys::GHOSTTY_CELL_WIDE_NARROW;
+        if unsafe {
+            sys::ghostty_cell_get(
+                raw_cell,
+                sys::GHOSTTY_CELL_DATA_WIDE,
+                (&mut wide as *mut sys::GhosttyCellWide).cast(),
+            )
+        } != sys::GHOSTTY_SUCCESS
+        {
+            return None;
+        }
+        Some(wide)
+    }
+
+    fn wide_head_col(&self, col: u16, row: u16) -> u16 {
+        if col > 0
+            && self.cell_wide_at_point(Self::viewport_point((col, row)))
+                == Some(sys::GHOSTTY_CELL_WIDE_SPACER_TAIL)
+        {
+            col - 1
+        } else {
+            col
+        }
+    }
+
+    fn wide_tail_col(&self, col: u16, row: u16) -> u16 {
+        if let Some(next_col) = col.checked_add(1)
+            && self.cell_wide_at_point(Self::viewport_point((next_col, row)))
+                == Some(sys::GHOSTTY_CELL_WIDE_SPACER_TAIL)
+        {
+            next_col
+        } else {
+            col
+        }
+    }
+
+    fn wide_head_col_screen(&self, col: u16, row: u32) -> u16 {
+        if col > 0
+            && self.cell_wide_at_point(Self::screen_point((col, row)))
+                == Some(sys::GHOSTTY_CELL_WIDE_SPACER_TAIL)
+        {
+            col - 1
+        } else {
+            col
+        }
+    }
+
+    fn wide_tail_col_screen(&self, col: u16, row: u32) -> u16 {
+        if let Some(next_col) = col.checked_add(1)
+            && self.cell_wide_at_point(Self::screen_point((next_col, row)))
+                == Some(sys::GHOSTTY_CELL_WIDE_SPACER_TAIL)
+        {
+            next_col
+        } else {
+            col
+        }
+    }
+
+    fn snap_viewport_selection_endpoints(
+        &self,
+        a: (u16, u16),
+        b: (u16, u16),
+    ) -> ((u16, u16), (u16, u16)) {
+        if (a.1, a.0) <= (b.1, b.0) {
+            (
+                (self.wide_head_col(a.0, a.1), a.1),
+                (self.wide_tail_col(b.0, b.1), b.1),
+            )
+        } else {
+            (
+                (self.wide_tail_col(a.0, a.1), a.1),
+                (self.wide_head_col(b.0, b.1), b.1),
+            )
+        }
+    }
+
+    fn snap_viewport_selection_endpoints_rect(
+        &self,
+        a: (u16, u16),
+        b: (u16, u16),
+    ) -> ((u16, u16), (u16, u16)) {
+        if a.0 <= b.0 {
+            (
+                (self.wide_head_col(a.0, a.1), a.1),
+                (self.wide_tail_col(b.0, b.1), b.1),
+            )
+        } else {
+            (
+                (self.wide_tail_col(a.0, a.1), a.1),
+                (self.wide_head_col(b.0, b.1), b.1),
+            )
+        }
+    }
+
+    fn snap_screen_selection_endpoints(
+        &self,
+        a: (u16, u32),
+        b: (u16, u32),
+        rectangle: bool,
+    ) -> ((u16, u32), (u16, u32)) {
+        if rectangle {
+            if a.0 <= b.0 {
+                (
+                    (self.wide_head_col_screen(a.0, a.1), a.1),
+                    (self.wide_tail_col_screen(b.0, b.1), b.1),
+                )
+            } else {
+                (
+                    (self.wide_tail_col_screen(a.0, a.1), a.1),
+                    (self.wide_head_col_screen(b.0, b.1), b.1),
+                )
+            }
+        } else if (a.1, a.0) <= (b.1, b.0) {
+            (
+                (self.wide_head_col_screen(a.0, a.1), a.1),
+                (self.wide_tail_col_screen(b.0, b.1), b.1),
+            )
+        } else {
+            (
+                (self.wide_tail_col_screen(a.0, a.1), a.1),
+                (self.wide_head_col_screen(b.0, b.1), b.1),
+            )
+        }
+    }
+
     fn set_tracked_anchor_point(&mut self, point: sys::GhosttyPoint) -> Result<(), VtError> {
         let is_alt = self.is_alt_screen();
         if let Some(anchor) = self.selection_anchor.as_mut() {
@@ -1238,7 +1380,8 @@ impl Terminal {
         self.active_selection_raw().ok().flatten().is_some()
     }
 
-    /// Returns `true` if the active terminal selection starts and ends on the exact same cell.
+    /// Returns `true` if the active terminal selection starts and ends on the exact same logical
+    /// cell (including a single wide character spanning `[head, spacer_tail]`).
     pub fn active_selection_is_single_cell(&self) -> bool {
         let Ok(Some(sel)) = self.active_selection_raw() else {
             return false;
@@ -1247,7 +1390,10 @@ impl Terminal {
             self.screen_coord_from_grid_ref(&sel.start),
             self.screen_coord_from_grid_ref(&sel.end),
         ) {
-            (Some(a), Some(b)) => a == b,
+            (Some(a), Some(b)) => {
+                a.1 == b.1
+                    && self.wide_head_col_screen(a.0, a.1) == self.wide_head_col_screen(b.0, b.1)
+            }
             _ => sel.start.node == sel.end.node && sel.start.x == sel.end.x && sel.start.y == sel.end.y,
         }
     }
@@ -1255,7 +1401,8 @@ impl Terminal {
     /// Starts a fresh selection gesture anchored at viewport cell `pos` (tracked across scrollback)
     /// and clears any existing visible selection.
     pub fn begin_selection_viewport(&mut self, pos: (u16, u16)) -> Result<(), VtError> {
-        let p = Self::viewport_point(pos);
+        let snapped = (self.wide_head_col(pos.0, pos.1), pos.1);
+        let p = Self::viewport_point(snapped);
         self.set_tracked_anchor_point(p)?;
         VtError::check(unsafe {
             sys::ghostty_terminal_set(self.raw, sys::GHOSTTY_TERMINAL_OPT_SELECTION, ptr::null())
@@ -1276,15 +1423,24 @@ impl Terminal {
             return Ok(false);
         };
         let end_ref = self.grid_ref_for_point(Self::viewport_point(pos))?;
+        let (Some(anchor_pt), Some(end_pt)) = (
+            self.screen_coord_from_grid_ref(&anchor_ref),
+            self.screen_coord_from_grid_ref(&end_ref),
+        ) else {
+            return Ok(false);
+        };
         if !self.has_selection()
-            && self.screen_coord_from_grid_ref(&anchor_ref)
-                == self.screen_coord_from_grid_ref(&end_ref)
+            && anchor_pt.1 == end_pt.1
+            && self.wide_head_col_screen(anchor_pt.0, anchor_pt.1)
+                == self.wide_head_col_screen(end_pt.0, end_pt.1)
         {
             return Ok(false);
         }
+        let (snapped_start, snapped_end) =
+            self.snap_screen_selection_endpoints(anchor_pt, end_pt, rectangle);
         let sel = sys::GhosttySelection {
-            start: anchor_ref,
-            end: end_ref,
+            start: self.grid_ref_for_point(Self::screen_point(snapped_start))?,
+            end: self.grid_ref_for_point(Self::screen_point(snapped_end))?,
             rectangle,
         };
         self.install_selection(sel)?;
@@ -1325,11 +1481,13 @@ impl Terminal {
             let cols = self.size().0;
             let anchor_pt = choose_shift_click_anchor(start_pt, end_pt, click_pt, cols);
             let rect = cur_sel.rectangle || rectangle;
-            self.set_tracked_anchor_point(Self::screen_point(anchor_pt))?;
+            let (snapped_anchor, snapped_click) =
+                self.snap_screen_selection_endpoints(anchor_pt, click_pt, rect);
+            self.set_tracked_anchor_point(Self::screen_point(snapped_anchor))?;
             let Some(anchor_ref) = self.snapshot_active_anchor() else {
                 return Ok(false);
             };
-            let click_ref = self.grid_ref_for_point(Self::viewport_point(pos))?;
+            let click_ref = self.grid_ref_for_point(Self::screen_point(snapped_click))?;
             self.install_selection(sys::GhosttySelection {
                 start: anchor_ref,
                 end: click_ref,
@@ -1344,12 +1502,18 @@ impl Terminal {
         let Some(anchor_pt) = self.screen_coord_from_grid_ref(&anchor_ref) else {
             return Ok(false);
         };
-        if anchor_pt == click_pt {
+        if anchor_pt.1 == click_pt.1
+            && self.wide_head_col_screen(anchor_pt.0, anchor_pt.1)
+                == self.wide_head_col_screen(click_pt.0, click_pt.1)
+        {
             return Ok(false);
         }
-        let click_ref = self.grid_ref_for_point(Self::viewport_point(pos))?;
+        let (snapped_anchor, snapped_click) =
+            self.snap_screen_selection_endpoints(anchor_pt, click_pt, rectangle);
+        let start_ref = self.grid_ref_for_point(Self::screen_point(snapped_anchor))?;
+        let click_ref = self.grid_ref_for_point(Self::screen_point(snapped_click))?;
         self.install_selection(sys::GhosttySelection {
-            start: anchor_ref,
+            start: start_ref,
             end: click_ref,
             rectangle,
         })?;
@@ -1496,9 +1660,15 @@ impl Terminal {
         anchor: (u16, u16),
         rectangle: bool,
     ) -> Result<(), VtError> {
-        let p_start = Self::viewport_point(start);
-        let p_end = Self::viewport_point(end);
-        let p_anchor = Self::viewport_point(anchor);
+        let (snapped_start, snapped_end) = if rectangle {
+            self.snap_viewport_selection_endpoints_rect(start, end)
+        } else {
+            self.snap_viewport_selection_endpoints(start, end)
+        };
+        let snapped_anchor = (self.wide_head_col(anchor.0, anchor.1), anchor.1);
+        let p_start = Self::viewport_point(snapped_start);
+        let p_end = Self::viewport_point(snapped_end);
+        let p_anchor = Self::viewport_point(snapped_anchor);
         self.set_tracked_anchor_point(p_anchor)?;
         let sel = sys::GhosttySelection {
             start: self.grid_ref_for_point(p_start)?,
@@ -1514,8 +1684,13 @@ impl Terminal {
         end: (u16, u16),
         rectangle: bool,
     ) -> Result<(), VtError> {
-        let p_start = Self::viewport_point(start);
-        let p_end = Self::viewport_point(end);
+        let (snapped_start, snapped_end) = if rectangle {
+            self.snap_viewport_selection_endpoints_rect(start, end)
+        } else {
+            self.snap_viewport_selection_endpoints(start, end)
+        };
+        let p_start = Self::viewport_point(snapped_start);
+        let p_end = Self::viewport_point(snapped_end);
         self.set_tracked_anchor_point(p_start)?;
         let sel = sys::GhosttySelection {
             start: self.grid_ref_for_point(p_start)?,
@@ -1548,7 +1723,8 @@ impl Terminal {
     }
 
     pub fn extract_selection_text(&self, start: (u16, u16), end: (u16, u16)) -> Result<String, VtError> {
-        crate::formatter::format_plain_viewport_selection(self, start, end)
+        let (snapped_start, snapped_end) = self.snap_viewport_selection_endpoints(start, end);
+        crate::formatter::format_plain_viewport_selection(self, snapped_start, snapped_end)
     }
 
     /// Extracts unwrapped, right-trimmed plain text of the live active screen area

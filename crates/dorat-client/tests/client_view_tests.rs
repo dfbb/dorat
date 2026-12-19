@@ -5249,20 +5249,39 @@ fn test_fractional_dpi_adjacent_bg_edges_match() {
             assert_eq!(grid.cell_w_px, 13.0);
         }
 
-        // Adjacent cell bg quads must share exact integer physical-pixel edges.
-        assert_eq!(scene.bg_quads.len(), 4);
-        for pair in scene.bg_quads.windows(2) {
+        // Adjacent cell bg quads must share exact integer physical-pixel edges (hover pill is
+        // emitted as a translucent accent quad after the 4 opaque cell backgrounds).
+        let cell_bg_quads: Vec<_> = scene
+            .bg_quads
+            .iter()
+            .filter(|q| q.color[3] >= 0.99)
+            .collect();
+        assert_eq!(cell_bg_quads.len(), 4);
+        for pair in cell_bg_quads.windows(2) {
             assert_eq!(
                 ((pair[0].x + pair[0].w) * backing_scale).round(),
                 (pair[1].x * backing_scale).round(),
                 "adjacent bg quads drifted at backing_scale={backing_scale}"
             );
         }
+        let hover_pill = scene
+            .bg_quads
+            .iter()
+            .find(|q| q.color[3] < 0.99)
+            .expect("translucent hover highlight bg pill");
+        assert_eq!(
+            (hover_pill.x * backing_scale).round(),
+            grid.origin_x_px + grid.cell_w_px
+        );
+        assert_eq!(
+            ((hover_pill.x + hover_pill.w) * backing_scale).round(),
+            grid.origin_x_px + 4.0 * grid.cell_w_px
+        );
 
-        // URL hover underline shares snapped origin and cell width.
+        // URL hover underline shares snapped origin and cell width in `terminal_overlay_quads`.
         let ul_color = palette.accent.to_f32_rgba(0.95);
         let ul_quad = scene
-            .overlay_quads
+            .terminal_overlay_quads
             .iter()
             .find(|q| q.color == ul_color && q.y >= vp_y - 1.0)
             .expect("URL hover underline quad");
@@ -5275,10 +5294,10 @@ fn test_fractional_dpi_adjacent_bg_edges_match() {
             grid.origin_x_px + 4.0 * grid.cell_w_px
         );
 
-        // Non-block cursor shares snapped origin and cell width.
+        // Non-block cursor shares snapped origin and cell width in `terminal_overlay_quads`.
         let cur_color = Rgb::new(cursor_rgb.r, cursor_rgb.g, cursor_rgb.b).to_f32_rgba(1.0);
         let cur_quad = scene
-            .overlay_quads
+            .terminal_overlay_quads
             .iter()
             .find(|q| q.color == cur_color)
             .expect("underline cursor overlay quad");
@@ -6843,6 +6862,10 @@ fn test_double_click_word_url_triple_click_line_and_drag_selection() {
     assert_eq!(view.copy_selection().as_deref(), Some("alpha"));
 }
 
+// ===========================================================================
+// Wave 2 Unified Tests (Tracks 1, 2, 4/#23, 6, 7)
+// ===========================================================================
+
 #[test]
 fn new_tab_long_press_state_machine_and_zero_idle_timers() {
     use dorat_client::{NEW_TAB_LONG_PRESS_DELAY, PopoverKind};
@@ -7426,4 +7449,223 @@ fn render_key_tracks_scroll_offset_quarter_pixel_buckets() {
     );
     assert_eq!(k0, k_tiny, "0.10px delta stays in same 0.25px bucket");
     assert_ne!(k0, k_step, "0.30px delta advances scroll_offset_q bucket");
+}
+
+#[test]
+fn test_render_scene_hover_bg_double_underline_and_wide_selection_guard() {
+    let theme = resolve_theme_spec("Catppuccin Mocha", true, &[]);
+    let palette = derive_chrome_palette(&theme);
+    let default_fg = dorat_vt::Rgb::new(220, 220, 220);
+    let default_bg = dorat_vt::Rgb::new(24, 24, 32);
+
+    // Row 0: SGR-underlined filename "a.rs" (cols 0..4) + wide CJK char "中" at cols 4..6
+    // with ONLY the wide head cell marked selected=true (tail selected=false) to test guard!
+    let ul_flags = dorat_vt::CellFlags {
+        underline: dorat_vt::UnderlineStyle::Single,
+        ..dorat_vt::CellFlags::default()
+    };
+    let head_sel_flags = dorat_vt::CellFlags {
+        selected: true,
+        ..dorat_vt::CellFlags::default()
+    };
+    let tail_unsel_flags = dorat_vt::CellFlags::default();
+
+    let cells = vec![
+        make_synth_cell(&['a'], 1, default_fg, None, ul_flags),
+        make_synth_cell(&['.'], 1, default_fg, None, ul_flags),
+        make_synth_cell(&['r'], 1, default_fg, None, ul_flags),
+        make_synth_cell(&['s'], 1, default_fg, None, ul_flags),
+        make_synth_cell(&['中'], 2, default_fg, None, head_sel_flags),
+        make_synth_cell(&[], 0, default_fg, None, tail_unsel_flags),
+    ];
+    let frame = make_synth_frame(
+        6,
+        vec![dorat_vt::RenderRow {
+            y: 0,
+            dirty: true,
+            cells,
+        }],
+        hidden_cursor(),
+        default_fg,
+        default_bg,
+    );
+
+    let mut chrome = ChromeLayout::compute(
+        PlatformChrome::MacOs,
+        800.0,
+        600.0,
+        &ChromeViewState::default(),
+    );
+    chrome.hovered_url_spans = vec![CellSpan {
+        row: 0,
+        col_start: 0,
+        col_end: 4,
+    }];
+    chrome.hovered_url_clickable = true;
+
+    let scene = build_scene_with_opts(
+        Some(&frame),
+        chrome,
+        &theme,
+        &palette,
+        10.0,
+        20.0,
+        1.0,
+        true,
+        None,
+        0,
+        SceneRenderOpts::default(),
+    );
+
+    // 1. Wide-char selection guard: BOTH head (col 4) and tail spacer (col 5) must emit full-cell
+    //    selection bg quads (filter by cell height `20.0` to exclude 1px SGR underline quads on cols 0..4).
+    let opaque_bgs: Vec<_> = scene
+        .bg_quads
+        .iter()
+        .filter(|q| (q.color[3] - 1.0).abs() < 1e-4 && (q.h - 20.0).abs() < 1e-4)
+        .collect();
+    assert_eq!(
+        opaque_bgs.len(),
+        2,
+        "defensive wide-char guard must emit selection bg for BOTH head and spacer_tail"
+    );
+    assert!((opaque_bgs[0].x + opaque_bgs[0].w - opaque_bgs[1].x).abs() < 1e-4);
+
+    // 2. Layer 1 hover highlight: translucent accent pill quad in bg_quads covering cols 0..4.
+    let pill = scene
+        .bg_quads
+        .iter()
+        .find(|q| q.color[3] < 0.5 && q.color[3] > 0.1)
+        .expect("hover translucent bg pill");
+    assert!((pill.w - 40.0).abs() < 1e-4);
+
+    // 3. Layer 2 hover foreground boost: hovered glyph color shifted away from plain default_fg.
+    let a_glyph = scene
+        .glyphs
+        .iter()
+        .find(|g| g.grapheme.as_slice() == ['a'])
+        .expect("hovered 'a' glyph");
+    assert_ne!(
+        a_glyph.color,
+        Rgb::new(220, 220, 220).to_f32_rgba(1.0),
+        "hovered link foreground should be boosted toward accent"
+    );
+
+    // 4. Layer 3 double-line accent underline upgrade for already SGR-underlined span!
+    assert_eq!(
+        scene.terminal_overlay_quads.len(),
+        2,
+        "hovering an already SGR-underlined span must emit a 2-line double accent underline"
+    );
+    assert!((scene.terminal_overlay_quads[0].w - 40.0).abs() < 1e-4);
+    assert!((scene.terminal_overlay_quads[1].w - 40.0).abs() < 1e-4);
+    assert!(
+        scene.terminal_overlay_quads[1].y < scene.terminal_overlay_quads[0].y,
+        "second underline must sit above the primary underline"
+    );
+}
+
+#[test]
+fn test_subrow_smooth_scroll_aligns_url_hover_and_selection_hit_test() {
+    let cfg = Config {
+        smooth_scroll: true,
+        ..Config::default()
+    };
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
+            tabs: vec![make_tab("t1", "ws1", "shell")],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Populate 35 lines into a 25-row terminal so scrollback exists; put a URL comfortably inside
+    // the visible viewport (around row 4, well away from row 0).
+    let mut lines = String::new();
+    for i in 0..35 {
+        if i == 15 {
+            lines.push_str("https://dorat.example/subrow-hit\r\n");
+        } else {
+            lines.push_str(&format!("plain-row-{i:02}\r\n"));
+        }
+    }
+    view.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 1,
+        seq: 1,
+        cols: 80,
+        rows: 25,
+        data: Bytes::from(lines),
+    })
+    .unwrap();
+
+    let is_target_url = |m: Option<&dorat_client::ContentMatch>| {
+        matches!(
+            m.map(|cm| &cm.action),
+            Some(dorat_client::ContentAction::OpenUrl { url, .. })
+                if url == "https://dorat.example/subrow-hit"
+        )
+    };
+    let make_motion = |x_px: f32, y_px: f32| MouseInput {
+        action: MouseAction::Motion,
+        button: None,
+        mods: Mods::default(),
+        x_px,
+        y_px,
+        screen_w_px: 640,
+        screen_h_px: 400,
+        cell_w_px: 8,
+        cell_h_px: 16,
+        any_button_pressed: false,
+    };
+
+    // Find which viewport row holds the URL before smooth scroll (cell_h = 16px).
+    let mut url_row = None;
+    for r in 0..25u16 {
+        let _ = view.encode_mouse_with_effects(
+            make_motion(20.0, f32::from(r) * 16.0 + 4.0),
+            (640.0, 400.0),
+            (8.0, 16.0),
+        );
+        if is_target_url(view.hovered_url()) {
+            url_row = Some(r);
+            break;
+        }
+    }
+    let url_row = url_row.expect("URL must be visible on a viewport row");
+    assert!(
+        url_row >= 1,
+        "URL should sit on row >= 1 for clean sub-row shift test"
+    );
+
+    // Shift rendered rows DOWN by +10px via smooth scroll (row `url_row` now renders at
+    // `[url_row*16 + 10, url_row*16 + 26)`). Pointing at `url_row*16 + 22` (which without the
+    // sub-row correction would land in `url_row + 1`!) must STILL hit the URL on `url_row`.
+    assert!(view.on_scroll_px(10.0, 16.0));
+    let _ = view.encode_mouse_with_effects(
+        make_motion(20.0, f32::from(url_row) * 16.0 + 22.0),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    assert!(
+        is_target_url(view.hovered_url()),
+        "hover hit-test must compensate for +10px sub-row smooth scroll shift"
+    );
+
+    // Pointing at `url_row*16 + 4` (above the shifted row, visually over `url_row - 1`) must NOT
+    // hit the URL!
+    let _ = view.encode_mouse_with_effects(
+        make_motion(20.0, f32::from(url_row) * 16.0 + 4.0),
+        (640.0, 400.0),
+        (8.0, 16.0),
+    );
+    assert!(
+        view.hovered_url().is_none(),
+        "hovering above the shifted URL row must hit the visually adjacent row instead"
+    );
 }

@@ -662,6 +662,7 @@ pub fn build_scene_with_opts(
             effective_terminal_preedit,
             opts.minimum_contrast,
             hovered_spans,
+            chrome.hovered_url_clickable,
             &mut bg_quads,
             &mut glyphs,
             &mut terminal_overlay_quads,
@@ -669,38 +670,6 @@ pub fn build_scene_with_opts(
             &mut overlay_glyphs,
         );
         ime_cursor_rect = term_ime;
-    }
-
-    // URL hover 1px accent underline overlays (suppressed while modal is open).
-    if chrome.modal.is_none()
-        && !chrome.hovered_url_spans.is_empty()
-        && tf.cell_w * tf.scale > 0.0
-        && tf.cell_h * tf.scale > 0.0
-    {
-        let s = grid.scale;
-        let base_y_px = grid.origin_y_px + grid.scroll_offset_px;
-        let ul_h_px = (grid.cell_h_px / 14.0).round().max(1.0);
-        let ul_color = palette.accent.to_f32_rgba(0.95);
-        for span in &chrome.hovered_url_spans {
-            if span.col_end <= span.col_start {
-                continue;
-            }
-            let x0_px = grid.origin_x_px + f32::from(span.col_start) * grid.cell_w_px;
-            let y0_px = (base_y_px
-                + (f32::from(span.row) + 1.0) * grid.cell_h_px
-                - ul_h_px
-                - 1.0)
-                .max(base_y_px);
-            let w_px = f32::from(span.col_end - span.col_start) * grid.cell_w_px;
-            terminal_overlay_quads.push(QuadInstance {
-                x: x0_px / s,
-                y: y0_px / s,
-                w: w_px / s,
-                h: ul_h_px / s,
-                color: ul_color,
-                radius: 0.0,
-            });
-        }
     }
 
     let safe_cell_w = if cell_w.is_finite() {
@@ -909,7 +878,6 @@ fn cell_is_hovered(row_y: u16, col: u16, hovered_spans: &[CellSpan]) -> bool {
     hovered_spans.iter().any(|s| s.contains(col, row_y))
 }
 
-#[allow(dead_code)]
 struct TerminalRowEmitCtx<'a> {
     row: &'a dorat_vt::RenderRow,
     row_styles: &'a [PreCursorCellStyle],
@@ -998,6 +966,26 @@ fn emit_single_terminal_cell(
             color: style.eff_bg.to_f32_rgba(1.0),
             radius: 0.0,
         });
+    }
+
+    // Layer 2 of 3-layer link hover highlight: boost foreground toward accent with WCAG contrast.
+    if !style.selected
+        && !(in_cursor && ctx.solid_block_cursor)
+        && cell_is_hovered(ctx.row.y, col, ctx.hovered_spans)
+    {
+        let fg_blend = if ctx.hovered_clickable { 0.45 } else { 0.28 };
+        let bg_blend = if ctx.hovered_clickable { 0.22 } else { 0.14 };
+        let boosted = lerp_rgb(eff_fg, ctx.palette.accent, fg_blend);
+        let exempt_min_contrast = cell
+            .grapheme
+            .first()
+            .is_some_and(|&ch| no_min_contrast_char(ch));
+        eff_fg = if exempt_min_contrast {
+            boosted
+        } else {
+            let approx_bg = lerp_rgb(style.eff_bg, ctx.palette.accent, bg_blend);
+            ensure_minimum_contrast(boosted, approx_bg, ctx.minimum_contrast.max(3.0))
+        };
     }
 
     // Skip spacer tail and invisible cells for decorations / glyphs.
@@ -1144,6 +1132,31 @@ fn emit_terminal_row(
             .map(|c| compute_pre_cursor_style(c, theme, default_bg, minimum_contrast)),
     );
 
+    // Defensive wide-character selection guard: ensure any `(cell_span == 2, cell_span == 0)`
+    // adjacent pair shares identical `selected` styling even on synthetic `RenderFrame`s.
+    let mut wide_idx = 0usize;
+    while wide_idx + 1 < row.cells.len() {
+        if row.cells[wide_idx].cell_span == 2 && row.cells[wide_idx + 1].cell_span == 0 {
+            let combined_selected =
+                row.cells[wide_idx].flags.selected || row.cells[wide_idx + 1].flags.selected;
+            if combined_selected != row_styles[wide_idx].selected {
+                let mut head_cell = row.cells[wide_idx].clone();
+                head_cell.flags.selected = combined_selected;
+                row_styles[wide_idx] =
+                    compute_pre_cursor_style(&head_cell, theme, default_bg, minimum_contrast);
+            }
+            if combined_selected != row_styles[wide_idx + 1].selected {
+                let mut tail_cell = row.cells[wide_idx + 1].clone();
+                tail_cell.flags.selected = combined_selected;
+                row_styles[wide_idx + 1] =
+                    compute_pre_cursor_style(&tail_cell, theme, default_bg, minimum_contrast);
+            }
+            wide_idx += 2;
+        } else {
+            wide_idx += 1;
+        }
+    }
+
     let ctx = TerminalRowEmitCtx {
         row,
         row_styles,
@@ -1263,7 +1276,8 @@ fn emit_terminal_grid(
     cursor_alpha: f32,
     preedit: Option<&str>,
     minimum_contrast: f32,
-    _hovered_spans: &[CellSpan],
+    hovered_spans: &[CellSpan],
+    hovered_clickable: bool,
     bg_quads: &mut Vec<QuadInstance>,
     glyphs: &mut Vec<GlyphRequest>,
     terminal_overlay_quads: &mut Vec<QuadInstance>,
@@ -1367,8 +1381,8 @@ fn emit_terminal_grid(
             cursor_span,
             cursor_end_col,
             minimum_contrast,
-            &[],
-            false,
+            hovered_spans,
+            hovered_clickable,
             &mut row_styles,
             bg_quads,
             glyphs,
@@ -1403,6 +1417,75 @@ fn emit_terminal_grid(
             bg_quads,
             glyphs,
         );
+    }
+
+    // Layers 1 & 3 of 3-layer link hover highlight (emitted after cell backgrounds so opaque
+    // row quads stay contiguous and translucent pills tint both default and explicit cell bgs,
+    // aligned to `base_y_px` and clipped by `terminal_clip_rect`).
+    if !hovered_spans.is_empty() {
+        let pill_alpha = if hovered_clickable { 0.22 } else { 0.14 };
+        let pill_color = palette.accent.to_f32_rgba(pill_alpha);
+        let base_ul_h_px = (grid.cell_h_px / 14.0).round().max(1.0);
+        let ul_h_px = base_ul_h_px + if hovered_clickable { 1.0 } else { 0.0 };
+        let ul_color = palette.accent.to_f32_rgba(0.95);
+        let upper_ul_color = palette
+            .accent
+            .to_f32_rgba(if hovered_clickable { 0.85 } else { 0.70 });
+
+        for span in hovered_spans {
+            if span.col_end <= span.col_start {
+                continue;
+            }
+            let x0_px = grid.origin_x_px + f32::from(span.col_start) * grid.cell_w_px;
+            let row_top_px = base_y_px + f32::from(span.row) * grid.cell_h_px;
+            let w_px = f32::from(span.col_end - span.col_start) * grid.cell_w_px;
+
+            // Layer 1: Accent translucent background pill behind glyphs.
+            bg_quads.push(QuadInstance {
+                x: x0_px / s,
+                y: row_top_px / s,
+                w: w_px / s,
+                h: single_ch,
+                color: pill_color,
+                radius: 2.0,
+            });
+
+            // Layer 3: Thickened accent underline (upgraded to double-line when cells already
+            // carry an SGR underline so underlined file paths visibly light up on hover).
+            let y_main_px = (row_top_px + grid.cell_h_px - ul_h_px - 1.0).max(row_top_px);
+            terminal_overlay_quads.push(QuadInstance {
+                x: x0_px / s,
+                y: y_main_px / s,
+                w: w_px / s,
+                h: ul_h_px / s,
+                color: ul_color,
+                radius: 0.0,
+            });
+
+            let has_sgr_underline = frame
+                .rows_data
+                .get(usize::from(span.row))
+                .filter(|r| r.y == span.row)
+                .or_else(|| frame.rows_data.iter().find(|r| r.y == span.row))
+                .is_some_and(|row| {
+                    let c_start = usize::from(span.col_start).min(row.cells.len());
+                    let c_end = usize::from(span.col_end).min(row.cells.len());
+                    row.cells[c_start..c_end]
+                        .iter()
+                        .any(|c| c.flags.underline != UnderlineStyle::None)
+                });
+            if has_sgr_underline {
+                let y_second_px = (y_main_px - 2.0 * base_ul_h_px).max(row_top_px);
+                terminal_overlay_quads.push(QuadInstance {
+                    x: x0_px / s,
+                    y: y_second_px / s,
+                    w: w_px / s,
+                    h: base_ul_h_px / s,
+                    color: upper_ul_color,
+                    radius: 0.0,
+                });
+            }
+        }
     }
 
     let mut term_ime_rect = if show_cursor {

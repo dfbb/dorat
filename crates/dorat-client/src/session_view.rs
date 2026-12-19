@@ -49,7 +49,8 @@ use crate::chrome::{
     TERMINAL_TOP_PADDING_PT, TopBarMetrics, UiMetrics, max_visible_ssh_hosts,
 };
 use crate::content_processor::{
-    ContentAction, ContentMatch, LogicalLineCache, is_safe_external_url, match_at,
+    ContentAction, ContentMatch, LocalFileContext, LogicalLineCache, is_safe_external_url,
+    match_at_with_context,
 };
 use crate::local_echo::{EchoMode, LocalEchoState, classify_printable_grapheme};
 use crate::modals::{
@@ -85,6 +86,12 @@ pub struct NewTabPressState {
     pub triggered_long_press: bool,
     pub view_px: (f32, f32),
     pub cell_px: (f32, f32),
+}
+
+#[derive(Debug, Clone)]
+enum PendingLinkClick {
+    OpenUrl(String),
+    OpenLocalFile(PathBuf),
 }
 
 #[derive(Debug, Clone)]
@@ -492,10 +499,11 @@ pub struct WindowSessionView {
     sync_hold: SyncOutputHold,
     url_line_cache: LogicalLineCache,
     hovered_url: Option<ContentMatch>,
+    hovered_url_clickable: bool,
     cursor_hand_active: bool,
     last_mouse_cell: Option<(u16, u16)>,
     last_mouse_mods: KeyMods,
-    url_mouse_down: Option<(f32, f32, String)>,
+    url_mouse_down: Option<(f32, f32, PendingLinkClick)>,
     suppressed_url_mouse_down: bool,
     left_click_tracker: LeftClickTracker,
     anim_epoch: Instant,
@@ -630,6 +638,7 @@ impl WindowSessionView {
             sync_hold: SyncOutputHold::None,
             url_line_cache: LogicalLineCache::new(),
             hovered_url: None,
+            hovered_url_clickable: false,
             cursor_hand_active: false,
             last_mouse_cell: None,
             last_mouse_mods: KeyMods::NONE,
@@ -2790,6 +2799,7 @@ impl WindowSessionView {
         self.last_sent_resize = None;
         self.sync_hold = SyncOutputHold::None;
         self.hovered_url = None;
+        self.hovered_url_clickable = false;
         self.url_mouse_down = None;
         self.suppressed_url_mouse_down = false;
         self.context_menu = None;
@@ -2859,6 +2869,7 @@ impl WindowSessionView {
         self.active_popover = PopoverKind::None;
         self.context_menu = None;
         self.hovered_url = None;
+        self.hovered_url_clickable = false;
         self.url_mouse_down = None;
         self.suppressed_url_mouse_down = false;
         self.pending_delete_workspace = None;
@@ -3109,8 +3120,8 @@ impl WindowSessionView {
             is_alt_screen,
             has_selection,
             selecting_drag,
-            _scroll_offset_px,
-            _scroll_cell_h_px,
+            scroll_offset_px,
+            scroll_cell_h_px,
         )) = self.replicas.get(&tab_id).map(|r| {
             let (c, rr) = r.vt.terminal().size();
             (
@@ -3140,6 +3151,29 @@ impl WindowSessionView {
                 cell_px.1,
             )
         };
+        let subrow_shift_y = if scroll_offset_px.is_finite()
+            && scroll_offset_px != 0.0
+            && scroll_cell_h_px > 0.0
+        {
+            (scroll_offset_px.round() / scroll_cell_h_px) * tf.cell_h * tf.scale
+        } else {
+            0.0
+        };
+        let map_point = |x_px: f32, y_px: f32| -> Option<(u16, u16)> {
+            if subrow_shift_y == 0.0 {
+                return inverse_map_point(x_px, y_px, &tf);
+            }
+            if x_px < tf.offset_x
+                || y_px < tf.offset_y
+                || x_px >= tf.offset_x + tf.scaled_w
+                || y_px >= tf.offset_y + tf.scaled_h
+            {
+                return None;
+            }
+            let max_y = (tf.offset_y + tf.scaled_h - 0.01).max(tf.offset_y);
+            let adjusted_y = (y_px - subrow_shift_y).clamp(tf.offset_y, max_y);
+            inverse_map_point(x_px, adjusted_y, &tf)
+        };
 
         let key_mods = KeyMods::from_ghostty_bits(input.mods.0);
         self.last_mouse_mods = key_mods;
@@ -3150,13 +3184,21 @@ impl WindowSessionView {
             match (input.action, input.button) {
                 (MouseAction::Release, Some(MouseButton::Left)) => {
                     self.suppressed_url_mouse_down = false;
-                    if let Some((dx, dy, url)) = self.url_mouse_down.take() {
+                    if let Some((dx, dy, pending)) = self.url_mouse_down.take() {
                         let dist = ((input.x_px - dx).powi(2) + (input.y_px - dy).powi(2)).sqrt();
-                        if dist <= 3.0 && is_safe_external_url(&url) {
-                            effects.actions.push(ClientAction::OpenExternalUrl(url));
+                        if dist <= 3.0 {
+                            match pending {
+                                PendingLinkClick::OpenUrl(url) if is_safe_external_url(&url) => {
+                                    effects.actions.push(ClientAction::OpenExternalUrl(url));
+                                }
+                                PendingLinkClick::OpenLocalFile(path) if !self.is_remote => {
+                                    effects.actions.push(ClientAction::OpenLocalPath(path));
+                                }
+                                _ => {}
+                            }
                         }
                     }
-                    if let Some((col, row)) = inverse_map_point(input.x_px, input.y_px, &tf) {
+                    if let Some((col, row)) = map_point(input.x_px, input.y_px) {
                         self.last_mouse_cell = Some((col, row));
                         self.refresh_url_hover_at(&tab_id, viewport_gen, col, row, &mut effects.actions);
                     } else {
@@ -3220,19 +3262,31 @@ impl WindowSessionView {
                     .actions
                     .push(ClientAction::CopyClipboard(selected_text));
             }
-            if let Some((dx, dy, url)) = self.url_mouse_down.take()
+            if let Some((dx, dy, pending)) = self.url_mouse_down.take()
                 && !had_drag_selection
             {
                 let dist = ((input.x_px - dx).powi(2) + (input.y_px - dy).powi(2)).sqrt();
-                if dist <= 3.0 && is_safe_external_url(&url) {
-                    if let Some(replica) = self.replicas.get_mut(&tab_id) {
-                        replica.vt.terminal_mut().clear_selection_anchor();
+                if dist <= 3.0 {
+                    match pending {
+                        PendingLinkClick::OpenUrl(url) if is_safe_external_url(&url) => {
+                            if let Some(replica) = self.replicas.get_mut(&tab_id) {
+                                replica.vt.terminal_mut().clear_selection_anchor();
+                            }
+                            self.left_click_tracker.reset();
+                            effects.actions.push(ClientAction::OpenExternalUrl(url));
+                        }
+                        PendingLinkClick::OpenLocalFile(path) if !self.is_remote => {
+                            if let Some(replica) = self.replicas.get_mut(&tab_id) {
+                                replica.vt.terminal_mut().clear_selection_anchor();
+                            }
+                            self.left_click_tracker.reset();
+                            effects.actions.push(ClientAction::OpenLocalPath(path));
+                        }
+                        _ => {}
                     }
-                    self.left_click_tracker.reset();
-                    effects.actions.push(ClientAction::OpenExternalUrl(url));
                 }
             }
-            if let Some((col, row)) = inverse_map_point(input.x_px, input.y_px, &tf) {
+            if let Some((col, row)) = map_point(input.x_px, input.y_px) {
                 self.last_mouse_cell = Some((col, row));
                 self.refresh_url_hover_at(&tab_id, viewport_gen, col, row, &mut effects.actions);
             } else {
@@ -3249,7 +3303,7 @@ impl WindowSessionView {
         let mod_held = self.is_url_modifier_held(key_mods);
         let shift_bypass = (input.mods.0 & Mods::SHIFT) != 0;
 
-        let cell = inverse_map_point(input.x_px, input.y_px, &tf).or_else(|| {
+        let cell = map_point(input.x_px, input.y_px).or_else(|| {
             if (selecting_drag && input.action == MouseAction::Motion && input.any_button_pressed)
                 || (is_desktop
                     && shift_bypass
@@ -3260,7 +3314,7 @@ impl WindowSessionView {
                     && input.x_px < view_px.0
                     && input.y_px < view_px.1)
             {
-                clamped_cell_from_point(input.x_px, input.y_px, &tf)
+                clamped_cell_from_point(input.x_px, input.y_px - subrow_shift_y, &tf)
             } else {
                 None
             }
@@ -3299,24 +3353,33 @@ impl WindowSessionView {
             if mod_held {
                 let hit = self.query_url_at(&tab_id, viewport_gen, col, row);
                 if let Some(m) = hit {
-                    self.set_url_hover_state(Some(m.clone()), &mut effects.actions);
+                    self.set_url_hover_state(Some(m.clone()), true, &mut effects.actions);
                     if input.action == MouseAction::Press && input.button == Some(MouseButton::Left)
                     {
                         self.suppressed_url_mouse_down = true;
-                        let ContentAction::OpenUrl { url, .. } = m.action;
-                        self.url_mouse_down = Some((input.x_px, input.y_px, url));
+                        self.url_mouse_down = match m.action {
+                            ContentAction::OpenUrl { url, .. } => {
+                                Some((input.x_px, input.y_px, PendingLinkClick::OpenUrl(url)))
+                            }
+                            ContentAction::OpenLocalFile { path, .. } if !self.is_remote => Some((
+                                input.x_px,
+                                input.y_px,
+                                PendingLinkClick::OpenLocalFile(path),
+                            )),
+                            ContentAction::OpenLocalFile { .. } => None,
+                        };
                         return effects;
                     }
                     if input.action == MouseAction::Motion {
                         return effects;
                     }
                 } else {
-                    self.set_url_hover_state(None, &mut effects.actions);
+                    self.set_url_hover_state(None, false, &mut effects.actions);
                 }
             } else {
                 // Under TUI mouse tracking without Cmd/Ctrl, plain hover & click ALWAYS
                 // pass straight through to the TUI!
-                self.set_url_hover_state(None, &mut effects.actions);
+                self.set_url_hover_state(None, false, &mut effects.actions);
             }
         } else if input.action == MouseAction::Motion && !selecting_drag {
             self.refresh_url_hover_at(&tab_id, viewport_gen, col, row, &mut effects.actions);
@@ -3504,31 +3567,50 @@ impl WindowSessionView {
                 self.url_mouse_down = None;
             } else {
                 let click_mode = self.local_config.content.url_click_mode;
+                let allow_local = !self.is_remote;
                 self.url_mouse_down = self
                     .query_url_at(&tab_id, viewport_gen, col, row)
                     .and_then(|m| {
-                        let ContentAction::OpenUrl {
-                            url,
-                            is_explicit_underline,
-                        } = m.action;
-                        if url_click_allowed(click_mode, is_explicit_underline, mod_held) {
-                            Some((input.x_px, input.y_px, url))
-                        } else {
-                            None
+                        let explicit = m.action.is_explicit_underline();
+                        if !url_click_allowed(click_mode, explicit, mod_held) {
+                            return None;
+                        }
+                        match m.action {
+                            ContentAction::OpenUrl { url, .. } => {
+                                Some((input.x_px, input.y_px, PendingLinkClick::OpenUrl(url)))
+                            }
+                            ContentAction::OpenLocalFile { path, .. } if allow_local => Some((
+                                input.x_px,
+                                input.y_px,
+                                PendingLinkClick::OpenLocalFile(path),
+                            )),
+                            ContentAction::OpenLocalFile { .. } => None,
                         }
                     });
             }
         }
 
         if input.action == MouseAction::Release && input.button == Some(MouseButton::Left) {
-            if let Some((dx, dy, url)) = self.url_mouse_down.take() {
+            if let Some((dx, dy, pending)) = self.url_mouse_down.take() {
                 let dist = ((input.x_px - dx).powi(2) + (input.y_px - dy).powi(2)).sqrt();
-                if dist <= 3.0 && is_safe_external_url(&url) {
-                    if let Some(replica) = self.replicas.get_mut(&tab_id) {
-                        replica.vt.terminal_mut().clear_selection_anchor();
+                if dist <= 3.0 {
+                    match pending {
+                        PendingLinkClick::OpenUrl(url) if is_safe_external_url(&url) => {
+                            if let Some(replica) = self.replicas.get_mut(&tab_id) {
+                                replica.vt.terminal_mut().clear_selection_anchor();
+                            }
+                            self.left_click_tracker.reset();
+                            effects.actions.push(ClientAction::OpenExternalUrl(url));
+                        }
+                        PendingLinkClick::OpenLocalFile(path) if !self.is_remote => {
+                            if let Some(replica) = self.replicas.get_mut(&tab_id) {
+                                replica.vt.terminal_mut().clear_selection_anchor();
+                            }
+                            self.left_click_tracker.reset();
+                            effects.actions.push(ClientAction::OpenLocalPath(path));
+                        }
+                        _ => {}
                     }
-                    self.left_click_tracker.reset();
-                    effects.actions.push(ClientAction::OpenExternalUrl(url));
                 }
             }
             self.refresh_url_hover_at(&tab_id, viewport_gen, col, row, &mut effects.actions);
@@ -3557,14 +3639,34 @@ impl WindowSessionView {
         col: u16,
         row: u16,
     ) -> Option<ContentMatch> {
+        let allow_local_files = !self.is_remote;
+        let meta_cwd = if allow_local_files {
+            self.tabs
+                .get(tab_id)
+                .and_then(|t| t.cwd.as_deref())
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
         let replica = self.replicas.get(tab_id)?;
-        match_at(
+        let effective_cwd = if allow_local_files {
+            meta_cwd.or_else(|| replica.vt.terminal().pwd())
+        } else {
+            None
+        };
+        match_at_with_context(
             replica.vt.terminal(),
             &mut self.url_line_cache,
             tab_id,
             viewport_gen,
             col,
             row,
+            LocalFileContext {
+                cwd: effective_cwd.as_deref(),
+                allow_local_files,
+            },
         )
     }
 
@@ -3577,42 +3679,40 @@ impl WindowSessionView {
         actions: &mut Vec<ClientAction>,
     ) {
         let Some(replica) = self.replicas.get(tab_id) else {
-            self.set_url_hover_state(None, actions);
+            self.set_url_hover_state(None, false, actions);
             return;
         };
         let mouse_tracking = replica.vt.terminal().is_mouse_tracking_enabled();
         let mod_held = self.is_url_modifier_held(self.last_mouse_mods);
         if mouse_tracking && !mod_held {
-            self.set_url_hover_state(None, actions);
+            self.set_url_hover_state(None, false, actions);
             return;
         }
         let click_mode = self.local_config.content.url_click_mode;
-        let matched = self
-            .query_url_at(tab_id, viewport_gen, col, row)
-            .filter(|m| {
-                let ContentAction::OpenUrl {
-                    is_explicit_underline,
-                    ..
-                } = m.action;
-                if mouse_tracking {
-                    mod_held
-                } else {
-                    url_click_allowed(click_mode, is_explicit_underline, mod_held)
-                }
-            });
-        self.set_url_hover_state(matched, actions);
+        let matched = self.query_url_at(tab_id, viewport_gen, col, row);
+        let clickable = matched.as_ref().is_some_and(|m| {
+            let explicit = m.action.is_explicit_underline();
+            if mouse_tracking {
+                mod_held
+            } else {
+                url_click_allowed(click_mode, explicit, mod_held)
+            }
+        });
+        self.set_url_hover_state(matched, clickable, actions);
     }
 
     fn set_url_hover_state(
         &mut self,
         next: Option<ContentMatch>,
+        clickable: bool,
         actions: &mut Vec<ClientAction>,
     ) {
-        let next_hand = next.is_some();
-        let hover_changed = self.hovered_url != next;
+        let next_hand = next.is_some() && clickable;
+        let visual_changed = self.hovered_url != next || self.hovered_url_clickable != next_hand;
         let hand_changed = self.cursor_hand_active != next_hand;
-        if hover_changed {
+        if visual_changed {
             self.hovered_url = next;
+            self.hovered_url_clickable = next_hand;
             self.mark_dirty();
             actions.push(ClientAction::Redraw);
         }
@@ -3625,14 +3725,15 @@ impl WindowSessionView {
     fn clear_url_hover_into(&mut self, actions: &mut Vec<ClientAction>) {
         self.last_mouse_cell = None;
         self.url_mouse_down = None;
-        self.set_url_hover_state(None, actions);
+        self.set_url_hover_state(None, false, actions);
     }
 
     /// Clears stale hovered URL underline and hand cursor when the active tab's viewport content
     /// changes (PTY output, resize, `FormatterSync`, `SnapshotChunk`) without scanning the grid.
     fn clear_active_url_hover_on_content_change(&mut self, actions: &mut Vec<ClientAction>) {
-        if self.hovered_url.is_some() || self.cursor_hand_active {
+        if self.hovered_url.is_some() || self.hovered_url_clickable || self.cursor_hand_active {
             self.hovered_url = None;
+            self.hovered_url_clickable = false;
             self.url_mouse_down = None;
             if self.cursor_hand_active {
                 self.cursor_hand_active = false;
@@ -3801,6 +3902,7 @@ impl WindowSessionView {
         replica.render_dirty = true;
         replica.local_echo.reset_to_probing();
         self.hovered_url = None;
+        self.hovered_url_clickable = false;
         self.left_click_tracker.reset();
         self.mark_dirty();
         true
@@ -3905,6 +4007,7 @@ impl WindowSessionView {
             replica.render_dirty = true;
             replica.local_echo.reset_to_probing();
             self.hovered_url = None;
+            self.hovered_url_clickable = false;
             self.left_click_tracker.reset();
         }
 
@@ -4930,6 +5033,7 @@ impl WindowSessionView {
         self.pending_stop_server_confirm = false;
         self.new_tab_press = None;
         self.hovered_url = None;
+        self.hovered_url_clickable = false;
         self.url_mouse_down = None;
         self.suppressed_url_mouse_down = false;
         self.clear_pending_attachments();
@@ -5253,6 +5357,7 @@ impl WindowSessionView {
                 .as_ref()
                 .map(|m| m.segments.clone())
                 .unwrap_or_default(),
+            hovered_url_clickable: self.hovered_url_clickable,
             power_tier: self.power_tier,
             ssh_popover_selected_index: self.ssh_popover_selected_index,
             ssh_popover_scroll_offset: self.ssh_popover_scroll_offset,

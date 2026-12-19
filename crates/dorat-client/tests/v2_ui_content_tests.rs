@@ -2065,19 +2065,23 @@ fn test_tab_status_updates_scene_icon_and_replaces_attention_dot() {
                 && q.y + q.h <= rect.bottom()
         })
     };
+    let shell_prompt_idx = dorat_core::icons::tab_status_icon_frame_index(
+        dorat_core::workspace::TabStatusIcon::ShellPrompt,
+        0,
+    )
+    .unwrap();
     assert!(
-        has_dot_in(&scene_dot, t1_rect),
-        "attention tab with status None must render 6px dot"
+        !has_dot_in(&scene_dot, t1_rect),
+        "CRT ShellPrompt status icon replaces legacy 6px attention dot"
     );
-    assert!(
-        scene_dot
-            .overlay_icons
-            .iter()
-            .all(|i| i.atlas != IconAtlasKind::Status),
-        "status None must not emit IconAtlasKind::Status icons"
-    );
+    let t1_idle_icon = scene_dot
+        .overlay_icons
+        .iter()
+        .find(|i| i.atlas == IconAtlasKind::Status && i.x >= t1_rect.x && i.x < t1_rect.right())
+        .expect("t1 ShellPrompt status icon");
+    assert_eq!(t1_idle_icon.icon_index, shell_prompt_idx);
 
-    // 2. ServerControl::TabStatus(Working) bumps dirty_gen, emits Redraw, draws status icon,
+    // 2. ServerControl::TabStatus(Working) bumps dirty_gen, emits Redraw, draws Working agent icon,
     //    and suppresses the 6px attention dot.
     let gen_before = view.dirty_gen();
     let effects = view
@@ -2117,23 +2121,26 @@ fn test_tab_status_updates_scene_icon_and_replaces_attention_dot() {
         .find(|t| t.tab_id == "t1")
         .unwrap();
     assert_eq!(t1_chrome.agent_status, TabAgentStatus::Working);
-    let status_icons: Vec<_> = scene_working
+    let t1_working_icon = scene_working
         .overlay_icons
         .iter()
-        .filter(|i| i.atlas == IconAtlasKind::Status)
-        .collect();
-    assert_eq!(status_icons.len(), 1);
+        .find(|i| {
+            i.atlas == IconAtlasKind::Status
+                && i.x >= t1_chrome.rect.x
+                && i.x < t1_chrome.rect.right()
+        })
+        .expect("t1 Working status icon");
     assert_eq!(
-        status_icons[0].icon_index,
+        t1_working_icon.icon_index,
         status_icon_frame_index(TabAgentStatus::Working, 0).unwrap()
     );
-    assert!((status_icons[0].w - 20.0).abs() < 0.01);
+    assert!((t1_working_icon.w - 20.0).abs() < 0.01);
     assert!(
         !has_dot_in(&scene_working, t1_chrome.rect),
         "active status icon must replace the 6px attention dot"
     );
 
-    // 3. Clearing status back to None while attention == true restores the 6px dot.
+    // 3. Clearing status back to None restores the static ShellPrompt CRT icon on t1.
     view.handle_server_frame(
         WireFrame::server_control(&ServerControl::TabStatus {
             tab_id: "t1".to_string(),
@@ -2146,16 +2153,16 @@ fn test_tab_status_updates_scene_icon_and_replaces_attention_dot() {
     let scene_cleared = view
         .build_scene_at(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None, epoch)
         .unwrap();
-    assert!(
-        scene_cleared
-            .overlay_icons
-            .iter()
-            .all(|i| i.atlas != IconAtlasKind::Status)
-    );
-    assert!(
-        has_dot_in(&scene_cleared, t1_chrome.rect),
-        "6px attention dot must reappear once agent_status returns to None"
-    );
+    let t1_cleared_icon = scene_cleared
+        .overlay_icons
+        .iter()
+        .find(|i| {
+            i.atlas == IconAtlasKind::Status
+                && i.x >= t1_chrome.rect.x
+                && i.x < t1_chrome.rect.right()
+        })
+        .expect("t1 ShellPrompt icon after clearing Working");
+    assert_eq!(t1_cleared_icon.icon_index, shell_prompt_idx);
 
     // 4. Narrow tab (< 44pt) compatibility: status icon shrinks & clamps without overlapping close_rect.
     let mut narrow_tab_ids = Vec::new();
@@ -4459,6 +4466,10 @@ fn test_tab_crt_monitor_status_icons_and_agent_priority() {
     assert!((agent_icon.h - prompt_icon.h).abs() < 0.01);
 }
 
+// ===========================================================================
+// Wave 2 Unified UI & Track 7 Content Tests (Tracks 1, 2, 4/#23, 5, 6, 7)
+// ===========================================================================
+
 #[test]
 fn ssh_popover_layout_keyboard_windowing_and_hot_reload_clamp() {
     use dorat_core::config::SshHostConfig;
@@ -4640,57 +4651,6 @@ fn ssh_popover_keyboard_enter_connects_and_settings_ssh_crud_persists() {
 }
 
 #[test]
-fn test_confirm_close_tab_second_shortcut_and_esc_in_runtime() {
-    use dorat_core::workspace::{PaneRuntimeStatus, ShellState};
-
-    let mut busy_tab = make_tab("t1", "ws1", "codex");
-    busy_tab.cwd = Some("/tmp/proj".to_string());
-    busy_tab.agent_status = TabAgentStatus::Working;
-    busy_tab.runtime_status = PaneRuntimeStatus {
-        shell_state: ShellState::Running,
-        foreground_process: Some("cargo".to_string()),
-        foreground_is_child: true,
-        active_agent_name: Some("Codex".to_string()),
-        ..PaneRuntimeStatus::default()
-    };
-
-    let h = MockWsHarness::spawn(
-        "close-guard-keys",
-        Config::default(),
-        vec![make_workspace("ws1", Some("Work"), &["t1"])],
-        vec![busy_tab],
-        b"running...",
-    );
-
-    // 1. First Cmd+W opens ConfirmCloseTab without sending CloseTab.
-    assert!(h.runtime.handle_key_event(KeyMods::SUPER, KeyCode::Char('w'), true));
-    assert!(h.runtime.has_open_modal());
-    std::thread::sleep(Duration::from_millis(50));
-    assert!(
-        !h.received_controls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|c| matches!(c, ClientControl::CloseTab { .. })),
-        "first CloseTab shortcut must guard, not immediately close"
-    );
-
-    // 2. Escape dismisses ConfirmCloseTab cleanly with zero CloseTab sent.
-    assert!(h.runtime.handle_key_event(KeyMods::NONE, KeyCode::Escape, true));
-    assert!(!h.runtime.has_open_modal());
-
-    // 3. Re-open with Cmd+W, then press Cmd+W a SECOND time -> immediately sends CloseTab!
-    assert!(h.runtime.handle_key_event(KeyMods::SUPER, KeyCode::Char('w'), true));
-    assert!(h.runtime.has_open_modal());
-    assert!(h.runtime.handle_key_event(KeyMods::SUPER, KeyCode::Char('w'), true));
-    assert!(!h.runtime.has_open_modal());
-    assert!(h.wait_for_control(|c| matches!(
-        c,
-        ClientControl::CloseTab { tab_id } if tab_id == "t1"
-    )));
-}
-
-#[test]
 fn test_settings_terminal_six_card_order_and_history_encrypt_toggle_persist() {
     use dorat_core::config::{
         ConfirmCloseTabMode, CursorBlinkMode, CursorStyleConfig, NotificationPolicy,
@@ -4820,4 +4780,299 @@ fn test_settings_terminal_six_card_order_and_history_encrypt_toggle_persist() {
     assert!(!cfg.notifications.include_prompt_summary);
     assert!(!cfg.tasks.infra);
     assert!(cfg.history.encrypt_scrollback);
+}
+
+#[test]
+fn test_confirm_close_tab_second_shortcut_and_esc_in_runtime() {
+    use dorat_core::workspace::{PaneRuntimeStatus, ShellState};
+
+    let mut busy_tab = make_tab("t1", "ws1", "codex");
+    busy_tab.cwd = Some("/tmp/proj".to_string());
+    busy_tab.agent_status = TabAgentStatus::Working;
+    busy_tab.runtime_status = PaneRuntimeStatus {
+        shell_state: ShellState::Running,
+        foreground_process: Some("cargo".to_string()),
+        foreground_is_child: true,
+        active_agent_name: Some("Codex".to_string()),
+        ..PaneRuntimeStatus::default()
+    };
+
+    let h = MockWsHarness::spawn(
+        "close-guard-keys",
+        Config::default(),
+        vec![make_workspace("ws1", Some("Work"), &["t1"])],
+        vec![busy_tab],
+        b"running...",
+    );
+
+    // 1. First Cmd+W opens ConfirmCloseTab without sending CloseTab.
+    assert!(h.runtime.handle_key_event(KeyMods::SUPER, KeyCode::Char('w'), true));
+    assert!(h.runtime.has_open_modal());
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !h.received_controls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, ClientControl::CloseTab { .. })),
+        "first CloseTab shortcut must guard, not immediately close"
+    );
+
+    // 2. Escape dismisses ConfirmCloseTab cleanly with zero CloseTab sent.
+    assert!(h.runtime.handle_key_event(KeyMods::NONE, KeyCode::Escape, true));
+    assert!(!h.runtime.has_open_modal());
+
+    // 3. Re-open with Cmd+W, then press Cmd+W a SECOND time -> immediately sends CloseTab!
+    assert!(h.runtime.handle_key_event(KeyMods::SUPER, KeyCode::Char('w'), true));
+    assert!(h.runtime.has_open_modal());
+    assert!(h.runtime.handle_key_event(KeyMods::SUPER, KeyCode::Char('w'), true));
+    assert!(!h.runtime.has_open_modal());
+    assert!(h.wait_for_control(|c| matches!(
+        c,
+        ClientControl::CloseTab { tab_id } if tab_id == "t1"
+    )));
+}
+
+#[test]
+fn test_underlined_relative_file_link_resolves_cwd_strips_line_and_opens_local_path() {
+    use dorat_client::{LocalFileContext, match_at_with_context_and_exists};
+
+    let tmp = std::env::temp_dir().join(format!("dorat-track7-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("src")).unwrap();
+    std::fs::create_dir_all(tmp.join("docs")).unwrap();
+    let rs_file = tmp.join("src/my_module_test.rs");
+    let md_file = tmp.join("docs/My Spec.md");
+    std::fs::write(&rs_file, "fn main() {}\n").unwrap();
+    std::fs::write(&md_file, "# spec\n").unwrap();
+    let cwd_str = tmp.to_string_lossy().into_owned();
+
+    // 1. Unit-level content_processor tests: SGR-underlined relative path with `_` & `:42:8`,
+    //    underlined filename with spaces, whole-sentence underline tokenization fallback,
+    //    non-existent path rejection, and zero FFI/stat on horizontal hover!
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 80,
+            rows: 10,
+            enable_write_pty: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    term.vt_write(b"\x1b[4msrc/my_module_test.rs:42:8\x1b[24m\r\n");
+    term.vt_write(b"\x1b[4mdocs/My Spec.md#L10-L20\x1b[24m\r\n");
+    term.vt_write(b"\x1b[4mEdited src/my_module_test.rs cleanly\x1b[24m\r\n");
+    term.vt_write(b"\x1b[4msrc/does_not_exist.rs\x1b[24m\r\n");
+
+    let mut cache = LogicalLineCache::new();
+    let ctx = LocalFileContext {
+        cwd: Some(&cwd_str),
+        allow_local_files: true,
+    };
+
+    let m0 = match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 5, 0, ctx, |p| {
+        p.exists()
+    })
+    .expect("underlined relative .rs file with :42:8");
+    assert_eq!(
+        m0.action,
+        ContentAction::OpenLocalFile {
+            path: rs_file.clone(),
+            line: Some(42),
+            col: Some(8),
+            is_explicit_underline: true,
+        }
+    );
+    let ffi_after = cache.ffi_reads();
+    let stats_after = cache.stat_checks();
+    let m0_again = match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 10, 0, ctx, |p| {
+        p.exists()
+    });
+    assert_eq!(m0_again, Some(m0));
+    assert_eq!(cache.ffi_reads(), ffi_after, "zero FFI reads on horizontal hover");
+    assert_eq!(cache.stat_checks(), stats_after, "zero stat() checks on horizontal hover");
+
+    let m1 = match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 6, 1, ctx, |p| {
+        p.exists()
+    })
+    .expect("underlined filename with space + #L10-L20");
+    assert_eq!(
+        m1.action,
+        ContentAction::OpenLocalFile {
+            path: md_file.clone(),
+            line: Some(10),
+            col: None,
+            is_explicit_underline: true,
+        }
+    );
+
+    // Whole underlined sentence fallback: "Edited " is not matched, "src/my_module_test.rs" IS matched!
+    assert!(
+        match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 1, 2, ctx, |p| p.exists())
+            .is_none()
+    );
+    let m2 = match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 10, 2, ctx, |p| {
+        p.exists()
+    })
+    .expect("tokenized path inside underlined sentence");
+    assert_eq!(
+        m2.action,
+        ContentAction::OpenLocalFile {
+            path: rs_file.clone(),
+            line: None,
+            col: None,
+            is_explicit_underline: true,
+        }
+    );
+
+    // Non-existent path never matches.
+    assert!(
+        match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 5, 3, ctx, |p| p.exists())
+            .is_none()
+    );
+
+    // 2. End-to-end WindowSessionView click in Smart mode emits ClientAction::OpenLocalPath!
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    let mut tab = make_tab("t1", "ws1", "agent");
+    tab.cwd = Some(cwd_str.clone());
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
+            tabs: vec![tab],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    view.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 1,
+        seq: 1,
+        cols: 80,
+        rows: 10,
+        data: Bytes::from_static(b"\x1b[4msrc/my_module_test.rs:42\x1b[24m\r\nhttps://plain.example.com"),
+    })
+    .unwrap();
+
+    let mk_mouse = |action, button, mods, x_px, y_px, any_btn| MouseInput {
+        action,
+        button,
+        mods,
+        x_px,
+        y_px,
+        screen_w_px: 640,
+        screen_h_px: 160,
+        cell_w_px: 8,
+        cell_h_px: 16,
+        any_button_pressed: any_btn,
+    };
+
+    // Clicking underlined relative file in Smart mode without Cmd opens local path directly!
+    let _ = view.encode_mouse_with_effects(
+        mk_mouse(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 20.0, 4.0, true),
+        (640.0, 160.0),
+        (8.0, 16.0),
+    );
+    let rel = view.encode_mouse_with_effects(
+        mk_mouse(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 20.0, 4.0, false),
+        (640.0, 160.0),
+        (8.0, 16.0),
+    );
+    assert!(
+        rel.actions.contains(&ClientAction::OpenLocalPath(rs_file.clone())),
+        "expected OpenLocalPath for underlined relative file, got: {:?}",
+        rel.actions
+    );
+
+    // 3. Hovering plain URL in Smart mode WITHOUT Cmd still populates hovered_url (visual highlight)
+    //    while keeping cursor_hand_active == false until Cmd is held!
+    let hover_plain = view.encode_mouse_with_effects(
+        mk_mouse(MouseAction::Motion, None, Mods::default(), 20.0, 20.0, false),
+        (640.0, 160.0),
+        (8.0, 16.0),
+    );
+    assert!(
+        view.hovered_url().is_some(),
+        "plain URL must visually highlight on hover even in Smart mode without Cmd"
+    );
+    assert!(
+        !view.cursor_hand_active(),
+        "Smart mode must NOT set hand cursor on plain URL without Cmd"
+    );
+    assert!(!hover_plain.actions.contains(&ClientAction::SetCursorHand(true)));
+    let mod_on = view.on_modifiers_changed(KeyMods::SUPER);
+    assert!(mod_on.contains(&ClientAction::SetCursorHand(true)));
+    assert!(view.cursor_hand_active());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_osc8_file_url_and_remote_session_disables_local_file_open() {
+    use dorat_client::{LocalFileContext, match_at_with_context_and_exists};
+
+    let tmp = std::env::temp_dir().join(format!("dorat-track7-osc8-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let fpath = tmp.join("hello_world.txt");
+    std::fs::write(&fpath, "hi\n").unwrap();
+    let cwd_str = tmp.to_string_lossy().into_owned();
+    let file_uri = format!("file://{}", fpath.to_string_lossy());
+
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 80,
+            rows: 5,
+            enable_write_pty: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    term.vt_write(format!("\x1b]8;;{file_uri}\x1b\\open_me\x1b]8;;\x1b\\\r\n\x1b[4mhello_world.txt\x1b[24m").as_bytes());
+
+    // Local context matches OSC 8 file:// and underlined relative file.
+    let mut cache = LogicalLineCache::new();
+    let local_ctx = LocalFileContext {
+        cwd: Some(&cwd_str),
+        allow_local_files: true,
+    };
+    let hit = match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 2, 0, local_ctx, |p| {
+        p.exists()
+    })
+    .expect("OSC 8 file:// match in local mode");
+    assert_eq!(
+        hit.action,
+        ContentAction::OpenLocalFile {
+            path: fpath.clone(),
+            line: None,
+            col: None,
+            is_explicit_underline: true,
+        }
+    );
+
+    // Remote context (allow_local_files == false) strictly rejects BOTH OSC 8 file:// and local paths!
+    let remote_ctx = LocalFileContext {
+        cwd: Some(&cwd_str),
+        allow_local_files: false,
+    };
+    assert!(
+        match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 2, 0, remote_ctx, |p| {
+            p.exists()
+        })
+        .is_none(),
+        "remote session must never match OSC 8 file://"
+    );
+    assert!(
+        match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 2, 1, remote_ctx, |p| {
+            p.exists()
+        })
+        .is_none(),
+        "remote session must never match local relative files"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

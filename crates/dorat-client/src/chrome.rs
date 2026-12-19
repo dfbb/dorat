@@ -301,6 +301,7 @@ pub struct ChromeViewState {
     pub inline_tab_rename: Option<InlineTabRename>,
     pub context_menu: Option<ContextMenuState>,
     pub hovered_url_spans: Vec<CellSpan>,
+    pub hovered_url_clickable: bool,
     pub power_tier: PowerTier,
     pub ssh_popover_selected_index: usize,
     pub ssh_popover_scroll_offset: usize,
@@ -349,6 +350,7 @@ impl Default for ChromeViewState {
             inline_tab_rename: None,
             context_menu: None,
             hovered_url_spans: Vec::new(),
+            hovered_url_clickable: false,
             power_tier: PowerTier::Full,
             ssh_popover_selected_index: 0,
             ssh_popover_scroll_offset: 0,
@@ -405,6 +407,7 @@ pub struct ChromeLayout {
     pub inline_tab_rename: Option<InlineTabRename>,
     pub context_menu: Option<ContextMenuLayout>,
     pub hovered_url_spans: Vec<CellSpan>,
+    pub hovered_url_clickable: bool,
     pub terminal_viewport: RectF,
 }
 
@@ -897,6 +900,7 @@ impl ChromeLayout {
             inline_tab_rename: state.inline_tab_rename.clone(),
             context_menu,
             hovered_url_spans: state.hovered_url_spans.clone(),
+            hovered_url_clickable: state.hovered_url_clickable,
             terminal_viewport,
         }
     }

@@ -1601,3 +1601,238 @@ fn render_state_overscan_splits_above_below_without_shifting_rows_data() {
     assert!(term.scrollbar().at_bottom());
     assert!(term.is_viewport_active());
 }
+
+#[test]
+fn test_cjk_wide_selection_never_half_selects_ltr_rtl_and_shift_click() {
+    fn assert_row_wide_selection_atomic(row: &RenderRow) {
+        let mut i = 0;
+        while i + 1 < row.cells.len() {
+            if row.cells[i].cell_span == 2 && row.cells[i + 1].cell_span == 0 {
+                assert_eq!(
+                    row.cells[i].flags.selected,
+                    row.cells[i + 1].flags.selected,
+                    "wide glyph head (col {i}) and spacer_tail (col {}) must share selected state",
+                    i + 1
+                );
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn selected_text_from_row(row: &RenderRow) -> String {
+        row.cells
+            .iter()
+            .filter(|c| c.flags.selected && c.cell_span != 0)
+            .flat_map(|c| c.grapheme.iter().copied())
+            .collect()
+    }
+
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 20,
+            rows: 4,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("create terminal");
+    let mut rs = RenderState::new().expect("render state");
+
+    // Layout on row 0: col 0='A', cols 1..=2='中', cols 3..=4='文', col 5='B'.
+    term.vt_write("A中文B".as_bytes());
+
+    let assert_state = |term: &Terminal, rs: &mut RenderState, expected_sel: [bool; 6], expected_text: &str| {
+        let frame = rs.update(term).expect("render state update");
+        for row in &frame.rows_data {
+            assert_row_wide_selection_atomic(row);
+        }
+        if let Some(above) = frame.overscan_above.as_ref() {
+            assert_row_wide_selection_atomic(above);
+        }
+        if let Some(below) = frame.overscan_below.as_ref() {
+            assert_row_wide_selection_atomic(below);
+        }
+        let got_flags: Vec<bool> = frame.rows_data[0].cells[..6]
+            .iter()
+            .map(|c| c.flags.selected)
+            .collect();
+        assert_eq!(got_flags, expected_sel);
+        assert_eq!(selected_text_from_row(&frame.rows_data[0]), expected_text);
+        assert_eq!(
+            term.extract_active_selection_text().unwrap().as_deref(),
+            Some(expected_text)
+        );
+    };
+
+    // 1. LTR drag landing on left half of '中' (col 1) snaps to cover [0..=2] ("A中").
+    term.begin_selection_viewport((0, 0)).unwrap();
+    assert!(term.update_selection_drag_viewport((1, 0), false).unwrap());
+    assert_state(&term, &mut rs, [true, true, true, false, false, false], "A中");
+
+    // Continuing LTR drag to left half of '文' (col 3) snaps to [0..=4] ("A中文").
+    assert!(term.update_selection_drag_viewport((3, 0), false).unwrap());
+    assert_state(&term, &mut rs, [true, true, true, true, true, false], "A中文");
+
+    // 2. RTL drag starting on left half of '文' (col 3) back to right half of '中' (col 2)
+    //    snaps both endpoints cleanly to [1..=4] ("中文").
+    term.begin_selection_viewport((3, 0)).unwrap();
+    assert!(term.update_selection_drag_viewport((2, 0), false).unwrap());
+    assert_state(&term, &mut rs, [false, true, true, true, true, false], "中文");
+
+    // Continuing RTL drag to 'A' (col 0) snaps to [0..=4] ("A中文").
+    assert!(term.update_selection_drag_viewport((0, 0), false).unwrap());
+    assert_state(&term, &mut rs, [true, true, true, true, true, false], "A中文");
+
+    // 3. Shift+Click from anchor 'A' (col 0) landing on left half of '中' (col 1) -> "A中".
+    term.begin_selection_viewport((0, 0)).unwrap();
+    assert!(term.extend_selection_viewport((1, 0), false).unwrap());
+    assert_state(&term, &mut rs, [true, true, true, false, false, false], "A中");
+
+    // Shift+Click extending active selection to left half of '文' (col 3) -> "A中文".
+    assert!(term.extend_selection_viewport((3, 0), false).unwrap());
+    assert_state(&term, &mut rs, [true, true, true, true, true, false], "A中文");
+
+    // 4. Direct viewport range APIs also snap wide endpoints.
+    term.set_selection_viewport((0, 0), (1, 0), false).unwrap();
+    assert_state(&term, &mut rs, [true, true, true, false, false, false], "A中");
+
+    term.select_viewport_range_with_anchor((2, 0), (3, 0), (2, 0), false)
+        .unwrap();
+    assert_state(&term, &mut rs, [false, true, true, true, true, false], "中文");
+
+    // 5. Overscan rows also normalize wide selection pairs when scrolled.
+    let mut scroll_term = Terminal::new(
+        TerminalConfig {
+            cols: 20,
+            rows: 3,
+            scrollback_max_bytes: 64 * 1024,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("scroll terminal");
+    for i in 0..8 {
+        if i > 0 {
+            scroll_term.vt_write(b"\r\n");
+        }
+        scroll_term.vt_write(format!("R{i}中文X").as_bytes());
+    }
+    // Select from row 0 col 0 across row 1 left half of '中' (col 2), then scroll so selected rows appear in overscan.
+    scroll_term.set_selection_viewport((0, 0), (2, 1), false).unwrap();
+    scroll_term.scroll_viewport_delta(-1).unwrap();
+    let mut overscan_rs = RenderState::new().expect("overscan render state");
+    overscan_rs.set_overscan(1, 1).unwrap();
+    let frame = overscan_rs.update(&scroll_term).unwrap();
+    for row in &frame.rows_data {
+        assert_row_wide_selection_atomic(row);
+    }
+    let above = frame.overscan_above.as_ref().expect("overscan_above present");
+    assert_row_wide_selection_atomic(above);
+    let below = frame.overscan_below.as_ref().expect("overscan_below present");
+    assert_row_wide_selection_atomic(below);
+}
+
+#[test]
+fn test_cjk_wide_single_char_click_and_micro_drag_stays_atomic() {
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 20,
+            rows: 4,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("create terminal");
+    let mut rs = RenderState::new().expect("render state");
+
+    // Row 0: col 0='A', cols 1..=2='中', cols 3..=4='文', col 5='B'.
+    // Row 1: col 0=' ', cols 1..=2='中', col 3=' '.
+    term.vt_write("A中文B\r\n 中 ".as_bytes());
+
+    // Clicking left half of '中' (col 1) and micro-dragging to right half (col 2) must not
+    // produce a half-char or premature selection.
+    term.begin_selection_viewport((1, 0)).unwrap();
+    assert!(!term.update_selection_drag_viewport((2, 0), false).unwrap());
+    assert!(!term.has_selection());
+
+    // Symmetrically, clicking right half (col 2) and micro-dragging to left half (col 1) stays clear.
+    term.begin_selection_viewport((2, 0)).unwrap();
+    assert!(!term.update_selection_drag_viewport((1, 0), false).unwrap());
+    assert!(!term.has_selection());
+
+    // Dragging across the character boundary onto '文' (col 3) selects full "中文".
+    assert!(term.update_selection_drag_viewport((3, 0), false).unwrap());
+    assert!(term.has_selection());
+    assert!(!term.active_selection_is_single_cell());
+    assert_eq!(
+        term.extract_active_selection_text().unwrap().as_deref(),
+        Some("中文")
+    );
+
+    // Dragging back onto the anchor wide char '中' keeps both halves selected atomically
+    // and reports active_selection_is_single_cell() == true (matching single narrow-char behavior).
+    assert!(term.update_selection_drag_viewport((2, 0), false).unwrap());
+    assert!(term.active_selection_is_single_cell());
+    assert_eq!(
+        term.extract_active_selection_text().unwrap().as_deref(),
+        Some("中")
+    );
+    let frame = rs.update(&term).unwrap();
+    assert!(frame.rows_data[0].cells[1].flags.selected);
+    assert!(frame.rows_data[0].cells[2].flags.selected);
+    assert!(!frame.rows_data[0].cells[0].flags.selected);
+    assert!(!frame.rows_data[0].cells[3].flags.selected);
+
+    // Double-clicking a standalone single CJK word selects both halves atomically.
+    assert!(term.select_word_viewport((1, 1)).unwrap());
+    assert!(term.active_selection_is_single_cell());
+    assert_eq!(
+        term.extract_active_selection_text().unwrap().as_deref(),
+        Some("中")
+    );
+    let frame = rs.update(&term).unwrap();
+    assert!(frame.rows_data[1].cells[1].flags.selected);
+    assert!(frame.rows_data[1].cells[2].flags.selected);
+}
+
+#[test]
+fn test_terminal_pwd_reads_osc7_cwd() {
+    let mut term = Terminal::new(
+        TerminalConfig {
+            enable_write_pty: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("create terminal");
+
+    assert_eq!(term.pwd(), None);
+
+    term.vt_write(b"\x1b]7;file:///tmp/dorat-test\x07");
+    assert_eq!(term.pwd().as_deref(), Some("file:///tmp/dorat-test"));
+
+    term.vt_write(b"\x1b]7;file://localhost/Users/dev/my_project\x1b\\");
+    assert_eq!(
+        term.pwd().as_deref(),
+        Some("file://localhost/Users/dev/my_project")
+    );
+
+    // Empty OSC 7 clears pwd back to None.
+    term.vt_write(b"\x1b]7;\x07");
+    assert_eq!(term.pwd(), None);
+
+    // Silent replica terminals (enable_write_pty: false) also record OSC 7 pwd.
+    let mut replica = Terminal::new(
+        TerminalConfig {
+            enable_write_pty: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("create silent replica");
+    assert_eq!(replica.pwd(), None);
+    replica.vt_write(b"\x1b]7;file:///var/tmp/replica\x07");
+    assert_eq!(replica.pwd().as_deref(), Some("file:///var/tmp/replica"));
+}

@@ -53,7 +53,9 @@ use crate::macos::power::{MacPowerMonitor, read_system_power_snapshot};
 use crate::single_instance::{
     SingleInstanceBindError, SingleInstanceCmd, SingleInstanceServer, try_notify_existing_gui,
 };
-use crate::window_state::{MonitorWorkArea, clamp_geometry_to_monitors, open_external_url};
+use crate::window_state::{
+    MonitorWorkArea, clamp_geometry_to_monitors, open_external_url, open_local_path,
+};
 use crate::{GuiEndpoint, GuiError, GuiLaunchOpts};
 
 const DEFAULT_WINDOW_W: f64 = 1040.0;
@@ -1913,6 +1915,7 @@ fn process_window_wake(window_id: u64) {
     let mut terminate_app = false;
     let mut open_config_paths: Vec<PathBuf> = Vec::new();
     let mut open_external_urls: Vec<String> = Vec::new();
+    let mut open_local_paths: Vec<PathBuf> = Vec::new();
     let mut copy_texts: Vec<String> = Vec::new();
     let mut notify_ops: Vec<NotifyOp> = Vec::new();
     let mut request_font_list = false;
@@ -1957,6 +1960,7 @@ fn process_window_wake(window_id: u64) {
             ClientAction::Bell => ring_bell = true,
             ClientAction::OpenConfigFile(path) => open_config_paths.push(path),
             ClientAction::OpenExternalUrl(url) => open_external_urls.push(url),
+            ClientAction::OpenLocalPath(path) => open_local_paths.push(path),
             ClientAction::RequestFontList => request_font_list = true,
             ClientAction::RequestAllFontList => request_all_font_list = true,
             ClientAction::SetFontPreview(opt) => font_preview_update = Some(opt),
@@ -2033,6 +2037,11 @@ fn process_window_wake(window_id: u64) {
     for url in open_external_urls {
         if let Err(e) = open_external_url(&url) {
             tracing::warn!(error = %e, url = %url, "failed to open external URL");
+        }
+    }
+    for path in open_local_paths {
+        if let Err(err) = open_local_path(&path) {
+            tracing::warn!(path = %path.display(), error = %err, "failed to open local path");
         }
     }
     if request_font_list {

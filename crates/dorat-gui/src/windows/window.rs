@@ -834,6 +834,7 @@ struct WakeDeferred {
     notification_ops: Vec<NotificationOp>,
     clipboard_texts: Vec<String>,
     open_paths: Vec<PathBuf>,
+    open_local_paths: Vec<PathBuf>,
     external_urls: Vec<String>,
     switch_to_local: bool,
     switch_to_remote: Option<(NormalizedRemoteUrl, String)>,
@@ -1874,6 +1875,9 @@ impl WindowState {
                 }
                 ClientAction::OpenExternalUrl(url) => {
                     deferred.external_urls.push(url);
+                }
+                ClientAction::OpenLocalPath(path) => {
+                    deferred.open_local_paths.push(path);
                 }
                 ClientAction::RequestFontList => {
                     deferred.request_font_list = true;
@@ -3099,6 +3103,11 @@ fn dispatch_wake(hwnd: HWND) {
     for url in deferred.external_urls {
         if let Err(err) = open_external_url(&url) {
             tracing::warn!(url = %url, error = %err, "failed to open external URL");
+        }
+    }
+    for path in deferred.open_local_paths {
+        if let Err(err) = crate::window_state::open_local_path(&path) {
+            tracing::warn!(path = %path.display(), error = %err, "failed to open local path");
         }
     }
     if deferred.request_font_list {

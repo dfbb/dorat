@@ -13,6 +13,7 @@ use dorat_core::icons::{
     STATUS_ICON_FRAME_COUNT, UI_ICON_COUNT, WORKSPACE_ICON_COUNT, status_icon_frame_index,
 };
 use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods, KeybindingsConfig};
+use dorat_core::power::SystemPowerSnapshot;
 use dorat_core::theme::{derive_chrome_palette, resolve_theme_spec};
 use dorat_core::workspace::{TabAgentStatus, TabExitState, TabMeta, Workspace};
 use dorat_gui::icons_atlas::{
@@ -25,9 +26,10 @@ use dorat_gui::icons_atlas::{
 use dorat_gui::win_chrome::{
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON,
     HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, SHADERS_HLSL, WINDOWS_TOAST_GROUP,
-    WinRect, build_toast_xml, clamp_scissor_win_rect, classify_nc_hit_test,
-    compute_cleartype_gamma_ratios, compute_maximize_client_rect, escape_toast_xml,
-    vk_to_ghostty_key, win32_vk_to_key_code, windows_toast_tag,
+    WinRect, WinWheelScrollAction, build_toast_xml, clamp_scissor_win_rect, classify_nc_hit_test,
+    classify_win_wheel_scroll, compute_cleartype_gamma_ratios, compute_maximize_client_rect,
+    escape_toast_xml, snapshot_from_win32_status, vk_to_ghostty_key, win32_vk_to_key_code,
+    windows_toast_tag,
 };
 use dorat_gui::window_state::{
     MonitorWorkArea, WINDOW_CASCADE_STEP, clamp_geometry_to_monitors, validate_external_url,
@@ -1505,6 +1507,117 @@ fn test_windows_toast_tag_bounded_16_chars_and_xml_escaped() {
 }
 
 #[test]
+fn win32_power_status_mapping_covers_ac_battery_unknown_and_saver() {
+    // Battery, saver off -> on_external_power = false, low_power_mode = false.
+    assert_eq!(
+        snapshot_from_win32_status(0, 0, 1),
+        SystemPowerSnapshot {
+            on_external_power: false,
+            low_power_mode: false,
+            thermal_throttle: false,
+        }
+    );
+    // Battery with Battery Saver on -> on_external_power = false, low_power_mode = true.
+    assert_eq!(
+        snapshot_from_win32_status(0, 1, 2),
+        SystemPowerSnapshot {
+            on_external_power: false,
+            low_power_mode: true,
+            thermal_throttle: false,
+        }
+    );
+    // AC online, Battery Saver off -> Full power snapshot.
+    assert_eq!(
+        snapshot_from_win32_status(1, 0, 1),
+        SystemPowerSnapshot {
+            on_external_power: true,
+            low_power_mode: false,
+            thermal_throttle: false,
+        }
+    );
+    // AC online, Battery Saver on -> low_power_mode = true.
+    assert_eq!(
+        snapshot_from_win32_status(1, 1, 1),
+        SystemPowerSnapshot {
+            on_external_power: true,
+            low_power_mode: true,
+            thermal_throttle: false,
+        }
+    );
+    // Unknown AC status (255) -> never spuriously throttles.
+    assert_eq!(
+        snapshot_from_win32_status(255, 0, 255),
+        SystemPowerSnapshot {
+            on_external_power: true,
+            low_power_mode: false,
+            thermal_throttle: false,
+        }
+    );
+    // Desktop / VM with no system battery (`battery_flag = 128`) -> always on external power.
+    assert_eq!(
+        snapshot_from_win32_status(0, 0, 128),
+        SystemPowerSnapshot {
+            on_external_power: true,
+            low_power_mode: false,
+            thermal_throttle: false,
+        }
+    );
+    assert_eq!(
+        snapshot_from_win32_status(1, 0, 128),
+        SystemPowerSnapshot {
+            on_external_power: true,
+            low_power_mode: false,
+            thermal_throttle: false,
+        }
+    );
+}
+
+#[test]
+fn windows_wheel_high_res_vs_notched_classification() {
+    // High-res precision touchpad / wheel (0 < |delta| < 120) -> direct sub-row pixel delta.
+    assert_eq!(
+        classify_win_wheel_scroll(15, true, false, 3, 16.0),
+        WinWheelScrollAction::HighResPx(6.0)
+    );
+    assert_eq!(
+        classify_win_wheel_scroll(-30, true, false, 3, 16.0),
+        WinWheelScrollAction::HighResPx(-12.0)
+    );
+
+    // Standard notched wheel (|delta| >= 120) -> smooth-scroll wheel easing.
+    assert_eq!(
+        classify_win_wheel_scroll(120, true, false, 3, 16.0),
+        WinWheelScrollAction::NotchedSmoothPx(48.0)
+    );
+    assert_eq!(
+        classify_win_wheel_scroll(-120, true, false, 3, 16.0),
+        WinWheelScrollAction::NotchedSmoothPx(-48.0)
+    );
+    assert_eq!(
+        classify_win_wheel_scroll(240, true, false, 3, 16.0),
+        WinWheelScrollAction::NotchedSmoothPx(96.0)
+    );
+
+    // Mouse-tracking / alt-screen, smooth_scroll disabled, or zero delta -> discrete accumulation.
+    assert_eq!(
+        classify_win_wheel_scroll(15, true, true, 3, 16.0),
+        WinWheelScrollAction::DiscreteAccumulate
+    );
+    assert_eq!(
+        classify_win_wheel_scroll(120, true, true, 3, 16.0),
+        WinWheelScrollAction::DiscreteAccumulate
+    );
+    assert_eq!(
+        classify_win_wheel_scroll(15, false, false, 3, 16.0),
+        WinWheelScrollAction::DiscreteAccumulate
+    );
+    assert_eq!(
+        classify_win_wheel_scroll(0, true, false, 3, 16.0),
+        WinWheelScrollAction::DiscreteAccumulate
+    );
+}
+
+#[test]
 fn test_d3d11_scissor_rect_clamping_and_zero_area_skip() {
     // Normal clip at 1.0x DPI.
     assert_eq!(
@@ -1627,4 +1740,100 @@ fn test_windows_ssh_popover_settings_and_new_default_keybindings() {
         0,
     );
     assert!(!scene.overlay_layers.is_empty());
+}
+
+#[test]
+fn test_windows_wave3_tracks_1_to_7_source_integration() {
+    let window_src = include_str!("../src/windows/window.rs");
+    for required in [
+        // Track 1 + P0-2
+        "new_tab_press_captured",
+        "begin_new_tab_press",
+        "update_new_tab_press_hover",
+        "end_new_tab_press",
+        "cancel_new_tab_press",
+        "has_active_new_tab_press",
+        "WM_CANCELMODE",
+        // Track 2
+        "WithdrawNotifications",
+        "notifications::deliver_notification",
+        "notifications::withdraw_notifications",
+        "notifications::cleanup_window_notifications",
+        // Track 3
+        "DragAcceptFiles",
+        "WM_DROPFILES",
+        "HdropGuard",
+        "DragQueryFileW",
+        "DragFinish",
+        "RegisterClipboardFormatW",
+        "read_clipboard_payload",
+        "CloseClipboard",
+        "handle_dropped_files",
+        "handle_pasted_image",
+        "handle_pasted_dib",
+        // Track 6
+        "WM_POWERBROADCAST",
+        "PBT_APMPOWERSTATUSCHANGE",
+        "PBT_APMRESUMEAUTOMATIC",
+        "PBT_APMRESUMESUSPEND",
+        "TIMER_POWER_DEBOUNCE",
+        "TIMER_FRAME_PACE",
+        "bypass_next_frame_pace",
+        "SPI_GETWHEELSCROLLLINES",
+        "classify_win_wheel_scroll",
+        "on_scroll_px",
+        "on_scroll_wheel_smooth",
+        "is_active_mouse_or_alt_screen",
+        "set_power_tier",
+        // Track 7
+        "OpenLocalPath",
+        "open_local_path",
+    ] {
+        assert!(
+            window_src.contains(required),
+            "windows/window.rs missing required Wave 3 integration `{required}`"
+        );
+    }
+
+    let d3d11_src = include_str!("../src/windows/d3d11.rs");
+    for required in [
+        "terminal_clip_rect",
+        "terminal_overlay_quads",
+        "clamp_scissor_win_rect",
+        "RSSetScissorRects",
+    ] {
+        assert!(
+            d3d11_src.contains(required),
+            "windows/d3d11.rs missing required Track 6 scissor integration `{required}`"
+        );
+    }
+
+    let notif_src = include_str!("../src/windows/notifications.rs");
+    for required in [
+        "ToastNotification",
+        "SetTag",
+        "SetGroup",
+        "RemoveGroupedTagWithId",
+        "Shell_NotifyIconW",
+        "FlashWindowEx",
+        "windows_toast_tag",
+        "escape_toast_xml",
+    ] {
+        assert!(
+            notif_src.contains(required),
+            "windows/notifications.rs missing required Track 2 symbol `{required}`"
+        );
+    }
+
+    let power_src = include_str!("../src/windows/power.rs");
+    for required in ["GetSystemPowerStatus", "snapshot_from_win32_status"] {
+        assert!(
+            power_src.contains(required),
+            "windows/power.rs missing required Track 6 symbol `{required}`"
+        );
+    }
+
+    let mod_src = include_str!("../src/windows/mod.rs");
+    assert!(mod_src.contains("pub mod notifications;"));
+    assert!(mod_src.contains("pub mod power;"));
 }

@@ -401,6 +401,8 @@ impl RenderState {
                 });
             }
 
+            normalize_wide_selection_row(&mut cells);
+
             if viewport_y == -1 {
                 overscan_above = Some(RenderRow {
                     y: 0,
@@ -492,5 +494,65 @@ impl RenderState {
         } else {
             SmallVec::new()
         }
+    }
+}
+
+/// Synchronizes `flags.selected` across every `(wide, spacer_tail)` cell pair in a rendered row.
+///
+/// Ghostty's native renderer treats a `.spacer_tail` at column `x` as selected whenever column
+/// `x - 1` falls within the row's selection bounds, whereas Ghostty's C render-state API only
+/// tests `x >= sel[0] && x <= sel[1]`. Running this O(cols) pass over every emitted row
+/// (viewport rows plus overscan rows) guarantees wide glyphs are never half-selected.
+fn normalize_wide_selection_row(cells: &mut [RenderCell]) {
+    let mut i = 0;
+    while i + 1 < cells.len() {
+        if cells[i].cell_span == 2 && cells[i + 1].cell_span == 0 {
+            let selected = cells[i].flags.selected || cells[i + 1].flags.selected;
+            cells[i].flags.selected = selected;
+            cells[i + 1].flags.selected = selected;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_cell(ch: Option<char>, cell_span: u8, selected: bool) -> RenderCell {
+        let mut grapheme = SmallVec::new();
+        if let Some(c) = ch {
+            grapheme.push(c);
+        }
+        RenderCell {
+            grapheme,
+            cell_span,
+            fg: Rgb::new(255, 255, 255),
+            bg: None,
+            underline_color: None,
+            flags: CellFlags {
+                selected,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn normalize_wide_selection_row_syncs_head_and_spacer_tail() {
+        let mut row = vec![
+            mk_cell(Some('A'), 1, true),
+            mk_cell(Some('中'), 2, true),
+            mk_cell(None, 0, false),
+            mk_cell(Some('文'), 2, false),
+            mk_cell(None, 0, true),
+            mk_cell(Some('字'), 2, false),
+            mk_cell(None, 0, false),
+            mk_cell(Some('B'), 1, false),
+        ];
+        normalize_wide_selection_row(&mut row);
+        let sel: Vec<bool> = row.iter().map(|c| c.flags.selected).collect();
+        assert_eq!(sel, vec![true, true, true, true, true, false, false, false]);
     }
 }

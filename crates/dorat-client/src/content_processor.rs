@@ -3,18 +3,25 @@
 //! NEVER invoked during `Terminal::feed()`, `RenderState::update()`, scroll, or
 //! frame drawing. Runs strictly on demand for mouse hover, stationary modifier
 //! changes, and click release, caching the active logical line by
-//! `(tab_id, viewport_gen, logical_start_row)` so repeated horizontal cursor
-//! motion across the same logical line incurs zero VT FFI calls.
+//! `(tab_id, viewport_gen, logical_start_row, cwd, allow_local_files)` so
+//! repeated horizontal cursor motion across the same logical line incurs zero
+//! VT FFI calls and zero filesystem `stat()` calls.
+
+use std::path::{Component, Path, PathBuf};
 
 use dorat_core::config::is_valid_search_url_template;
+use dorat_core::user_home_dir;
 use dorat_vt::Terminal;
 
 /// Maximum number of soft-wrapped viewport rows walked when reconstructing a
-/// logical line for plain-text URL scanning.
+/// logical line for plain-text URL / file-path scanning.
 pub const MAX_SOFT_WRAP_ROWS: usize = 64;
 
 /// Maximum UTF-8 byte length of a selection query passed into search URL templates.
 pub const MAX_SEARCH_QUERY_BYTES: usize = 2048;
+
+/// Maximum UTF-8 byte length of a candidate local file path.
+pub const MAX_LOCAL_FILE_PATH_BYTES: usize = 1024;
 
 /// Action resolved for a matched screen content span.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +32,37 @@ pub enum ContentAction {
         /// carries ANSI SGR underline styling.
         is_explicit_underline: bool,
     },
+    OpenLocalFile {
+        path: PathBuf,
+        line: Option<u32>,
+        col: Option<u32>,
+        /// `true` for OSC 8 `file://` hyperlinks or ANSI SGR-underlined file spans.
+        is_explicit_underline: bool,
+    },
+}
+
+impl ContentAction {
+    pub const fn is_explicit_underline(&self) -> bool {
+        match self {
+            Self::OpenUrl {
+                is_explicit_underline,
+                ..
+            }
+            | Self::OpenLocalFile {
+                is_explicit_underline,
+                ..
+            } => *is_explicit_underline,
+        }
+    }
+}
+
+/// Context controlling local file-path resolution during on-demand content matching.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LocalFileContext<'a> {
+    /// Active tab working directory (e.g. `TabMeta.cwd` or `Terminal::pwd()`).
+    pub cwd: Option<&'a str>,
+    /// Strictly `false` for remote sessions so local filesystem probing and opening are disabled.
+    pub allow_local_files: bool,
 }
 
 /// Half-open column range (`col_start..col_end`) on a single viewport row.
@@ -54,6 +92,8 @@ struct CachedLogicalLine {
     viewport_gen: u64,
     logical_start_row: u16,
     logical_end_row: u16,
+    cwd: Option<String>,
+    allow_local_files: bool,
     matches: Vec<ContentMatch>,
 }
 
@@ -62,16 +102,20 @@ struct CachedOsc8Span {
     tab_id: String,
     viewport_gen: u64,
     logical_start_row: u16,
+    cwd: Option<String>,
+    allow_local_files: bool,
     content_match: ContentMatch,
 }
 
-/// Single-entry cache keyed by `(tab_id, viewport_gen, logical_start_row)` eliminating
-/// repeated VT FFI calls while the pointer moves horizontally along the same logical line.
+/// Single-entry cache keyed by `(tab_id, viewport_gen, logical_start_row, cwd, allow_local_files)`
+/// eliminating repeated VT FFI and filesystem `stat()` calls while the pointer moves
+/// horizontally along the same logical line.
 #[derive(Debug, Default, Clone)]
 pub struct LogicalLineCache {
     osc8_hit: Option<CachedOsc8Span>,
     line: Option<CachedLogicalLine>,
     ffi_reads: u64,
+    stat_checks: u64,
 }
 
 impl LogicalLineCache {
@@ -87,6 +131,11 @@ impl LogicalLineCache {
     /// Total VT FFI reads performed through this cache (exposed for cache-hit unit tests).
     pub fn ffi_reads(&self) -> u64 {
         self.ffi_reads
+    }
+
+    /// Total local-file existence checks performed through this cache (exposed for cache-hit tests).
+    pub fn stat_checks(&self) -> u64 {
+        self.stat_checks
     }
 
     /// Returns the currently cached logical-line key `(tab_id, viewport_gen, logical_start_row)`.
@@ -148,9 +197,268 @@ pub fn build_search_url(template: &str, query: &str) -> Option<String> {
     Some(url)
 }
 
+/// Strips common compiler/editor location suffixes from a file-path token:
+/// - `#L10`, `#L10-L20`, `#L10C5`, `#L10C5-L20C10`
+/// - `:42`, `:42:8`, `:42:8-50`
+/// - `(42)`, `(42, 8)`
+///
+/// Preserves Windows drive prefixes like `C:\path` or `C:/path`.
+pub fn strip_file_location_suffix(raw: &str) -> (&str, Option<u32>, Option<u32>) {
+    // 1. `#L10`, `#L10-L20`, `#L10C5`, `#L10C5-L20C10`
+    if let Some(hash_idx) = raw.rfind('#') {
+        let base = &raw[..hash_idx];
+        let frag = &raw[hash_idx + 1..];
+        if !base.is_empty()
+            && let Some((line, col)) = parse_hash_line_fragment(frag)
+        {
+            return (base, Some(line), col);
+        }
+    }
+
+    // 2. `(42)` or `(42, 8)`
+    if let Some(without_close) = raw.strip_suffix(')')
+        && let Some(open_idx) = without_close.rfind('(')
+    {
+        let base = &without_close[..open_idx];
+        let inner = without_close[open_idx + 1..].trim();
+        if !base.is_empty()
+            && let Some((line, col)) = parse_paren_line_col(inner)
+        {
+            return (base, Some(line), col);
+        }
+    }
+
+    // 3. `:42` or `:42:8` (or `:42:8-50` / `:42-50`)
+    if let Some((base, line, col)) = parse_colon_line_col(raw) {
+        return (base, Some(line), col);
+    }
+
+    (raw, None, None)
+}
+
+fn parse_hash_line_fragment(frag: &str) -> Option<(u32, Option<u32>)> {
+    let first = frag.split('-').next()?;
+    let rest = first.strip_prefix('L').or_else(|| first.strip_prefix('l'))?;
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some(c_idx) = rest.find(['C', 'c']) {
+        let line: u32 = rest[..c_idx].parse().ok()?;
+        let col: u32 = rest[c_idx + 1..].parse().ok()?;
+        Some((line, Some(col)))
+    } else {
+        let line: u32 = rest.parse().ok()?;
+        Some((line, None))
+    }
+}
+
+fn parse_paren_line_col(inner: &str) -> Option<(u32, Option<u32>)> {
+    if let Some((l_str, c_str)) = inner.split_once(',') {
+        let line: u32 = l_str.trim().parse().ok()?;
+        let col: u32 = c_str.trim().parse().ok()?;
+        Some((line, Some(col)))
+    } else {
+        let line: u32 = inner.parse().ok()?;
+        Some((line, None))
+    }
+}
+
+fn parse_colon_line_col(raw: &str) -> Option<(&str, u32, Option<u32>)> {
+    // Strip optional trailing colon (e.g. compiler output `src/foo.rs:42:`).
+    let s = raw.strip_suffix(':').unwrap_or(raw);
+    let last_colon = s.rfind(':')?;
+    // Protect Windows drive letter like `C:`.
+    if last_colon <= 1 && s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    let last_part = &s[last_colon + 1..];
+    let last_num_str = last_part.split('-').next()?;
+    let last_num: u32 = last_num_str.parse().ok()?;
+    let before_last = &s[..last_colon];
+    if before_last.is_empty() {
+        return None;
+    }
+
+    // Check for `:line:col`
+    if let Some(prev_colon) = before_last.rfind(':')
+        && !(prev_colon <= 1
+            && before_last
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic))
+    {
+        let mid_part = &before_last[prev_colon + 1..];
+        let base = &before_last[..prev_colon];
+        if !base.is_empty()
+            && !mid_part.is_empty()
+            && mid_part.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(line) = mid_part.parse::<u32>()
+        {
+            return Some((base, line, Some(last_num)));
+        }
+    }
+
+    Some((before_last, last_num, None))
+}
+
+fn is_windows_drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_candidate_path(candidate: &str, cwd: Option<&str>) -> Option<PathBuf> {
+    if candidate.is_empty()
+        || candidate.len() > MAX_LOCAL_FILE_PATH_BYTES
+        || candidate.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+
+    // Home directory expansion (`~`, `~/...`, `~\...`).
+    if candidate == "~" {
+        return user_home_dir().map(|h| normalize_lexical_path(&h));
+    }
+    if let Some(rest) = candidate
+        .strip_prefix("~/")
+        .or_else(|| candidate.strip_prefix("~\\"))
+    {
+        let home = user_home_dir()?;
+        return Some(normalize_lexical_path(&home.join(rest)));
+    }
+
+    // Absolute paths (native or explicit Unix/Windows drive root).
+    let p = Path::new(candidate);
+    if p.is_absolute() || candidate.starts_with('/') || is_windows_drive_path(candidate) {
+        return Some(normalize_lexical_path(p));
+    }
+
+    // Relative paths MUST resolve against the tab's CWD — never the GUI process's own CWD.
+    let base = cwd.map(str::trim).filter(|c| !c.is_empty())?;
+    let joined = Path::new(base).join(candidate);
+    Some(normalize_lexical_path(&joined))
+}
+
+/// Resolves a raw terminal path token against `cwd` (or `~` / absolute path), strips optional
+/// line/column suffixes, lexically normalizes `.` / `..`, and verifies existence via `exists`.
+pub fn resolve_local_file_path<F>(
+    raw: &str,
+    cwd: Option<&str>,
+    mut exists: F,
+) -> Option<(PathBuf, Option<u32>, Option<u32>)>
+where
+    F: FnMut(&Path) -> bool,
+{
+    if raw.is_empty()
+        || raw.len() > MAX_LOCAL_FILE_PATH_BYTES
+        || raw.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+
+    let (stripped, line, col) = strip_file_location_suffix(raw);
+    if let Some(resolved) = resolve_candidate_path(stripped, cwd)
+        && exists(&resolved)
+    {
+        return Some((resolved, line, col));
+    }
+
+    // Fallback when a literal filename contains `:42` or `(1)` etc.
+    if stripped.len() != raw.len()
+        && let Some(resolved) = resolve_candidate_path(raw, cwd)
+        && exists(&resolved)
+    {
+        return Some((resolved, None, None));
+    }
+
+    None
+}
+
+/// Parses an OSC 8 `file://` URI into a local `PathBuf`, permitting only an empty host or
+/// `localhost` and rejecting control characters / NUL bytes / non-local UNC paths.
+pub fn parse_file_url_to_local_path(uri: &str) -> Option<PathBuf> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_LOCAL_FILE_PATH_BYTES * 3
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let rest = strip_ascii_prefix(trimmed, "file://")?;
+    let slash_idx = rest.find('/')?;
+    let host = &rest[..slash_idx];
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let raw_path = &rest[slash_idx..];
+    // Strip query/fragment if present (e.g. `file:///foo/bar.rs#L10`).
+    let path_only = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
+    let decoded = percent_decode_utf8(path_only)?;
+    if decoded.is_empty()
+        || decoded.len() > MAX_LOCAL_FILE_PATH_BYTES
+        || decoded.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    // Strip leading `/` before a Windows drive letter (`file:///C:/Users/...` -> `C:/Users/...`).
+    let normalized_str = if decoded.starts_with('/') && is_windows_drive_path(&decoded[1..]) {
+        &decoded[1..]
+    } else {
+        decoded.as_str()
+    };
+    Some(normalize_lexical_path(Path::new(normalized_str)))
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_val(bytes[i + 1])?;
+            let lo = hex_val(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Resolves an actionable URL at viewport cell `(col, row)` using O(1) OSC 8 lookup first,
 /// falling back to a bounded (`<= 64`-row) soft-wrapped logical-line linear scan cached by
 /// `(tab_id, viewport_gen, logical_start_row)`.
+///
+/// Legacy wrapper with local file resolution disabled (`LocalFileContext::default()`).
 pub fn match_at(
     term: &Terminal,
     cache: &mut LogicalLineCache,
@@ -159,11 +467,61 @@ pub fn match_at(
     col: u16,
     row: u16,
 ) -> Option<ContentMatch> {
-    // 0. Fast-path cache lookup (ZERO FFI calls on repeated hover along same logical line!)
+    match_at_with_context(
+        term,
+        cache,
+        tab_id,
+        viewport_gen,
+        col,
+        row,
+        LocalFileContext::default(),
+    )
+}
+
+/// Resolves an actionable URL or verified local file path at viewport cell `(col, row)`.
+pub fn match_at_with_context(
+    term: &Terminal,
+    cache: &mut LogicalLineCache,
+    tab_id: &str,
+    viewport_gen: u64,
+    col: u16,
+    row: u16,
+    ctx: LocalFileContext<'_>,
+) -> Option<ContentMatch> {
+    match_at_with_context_and_exists(term, cache, tab_id, viewport_gen, col, row, ctx, |p| {
+        std::fs::metadata(p).is_ok()
+    })
+}
+
+/// Deterministic variant of [`match_at_with_context`] with an injectable filesystem existence
+/// predicate for unit tests.
+#[allow(clippy::too_many_arguments)]
+pub fn match_at_with_context_and_exists<F>(
+    term: &Terminal,
+    cache: &mut LogicalLineCache,
+    tab_id: &str,
+    viewport_gen: u64,
+    col: u16,
+    row: u16,
+    ctx: LocalFileContext<'_>,
+    mut exists: F,
+) -> Option<ContentMatch>
+where
+    F: FnMut(&Path) -> bool,
+{
+    let norm_cwd = ctx.cwd.map(str::trim).filter(|c| !c.is_empty());
+
+    // 0. Fast-path cache lookup (ZERO FFI calls & ZERO stat() calls on repeated hover!)
     if let Some(osc8) = &cache.osc8_hit
         && osc8.tab_id == tab_id
         && osc8.viewport_gen == viewport_gen
-        && osc8.content_match.segments.iter().any(|s| s.contains(col, row))
+        && osc8.cwd.as_deref() == norm_cwd
+        && osc8.allow_local_files == ctx.allow_local_files
+        && osc8
+            .content_match
+            .segments
+            .iter()
+            .any(|s| s.contains(col, row))
     {
         return Some(osc8.content_match.clone());
     }
@@ -171,6 +529,8 @@ pub fn match_at(
     if let Some(line) = &cache.line
         && line.tab_id == tab_id
         && line.viewport_gen == viewport_gen
+        && line.cwd.as_deref() == norm_cwd
+        && line.allow_local_files == ctx.allow_local_files
         && row >= line.logical_start_row
         && row <= line.logical_end_row
     {
@@ -188,22 +548,18 @@ pub fn match_at(
     if row_flags.has_hyperlink {
         cache.ffi_reads = cache.ffi_reads.saturating_add(1);
         if let Some(uri) = term.viewport_cell_hyperlink_uri(col, row)
-            && is_safe_external_url(&uri)
+            && let Some(action) = resolve_osc8_uri(&uri, ctx.allow_local_files, &mut cache.stat_checks, &mut exists)
         {
             let (logical_start_row, segments) =
                 expand_osc8_segments(term, cache, cols, rows, col, row, &uri);
             if !segments.is_empty() {
-                let m = ContentMatch {
-                    action: ContentAction::OpenUrl {
-                        url: uri,
-                        is_explicit_underline: true,
-                    },
-                    segments,
-                };
+                let m = ContentMatch { action, segments };
                 cache.osc8_hit = Some(CachedOsc8Span {
                     tab_id: tab_id.to_string(),
                     viewport_gen,
                     logical_start_row,
+                    cwd: norm_cwd.map(str::to_string),
+                    allow_local_files: ctx.allow_local_files,
                     content_match: m.clone(),
                 });
                 return Some(m);
@@ -264,21 +620,20 @@ pub fn match_at(
     }
 
     if exceeded_cap {
-        // Logical line is STILL wrapped past the 64-row cap: reject plain-text hit and cache empty.
         cache.line = Some(CachedLogicalLine {
             tab_id: tab_id.to_string(),
             viewport_gen,
             logical_start_row: start_row,
             logical_end_row: end_row,
+            cwd: norm_cwd.map(str::to_string),
+            allow_local_files: ctx.allow_local_files,
             matches: Vec::new(),
         });
         return None;
     }
 
-    // 3. Read all rows of the logical line once and scan linearly (zero backtracking).
+    // 3. Read all rows of the logical line once and scan linearly in priority order.
     let mut logical_cells: Vec<LogicalCell> = Vec::with_capacity(row_count * usize::from(cols));
-    let mut osc8_matches: Vec<ContentMatch> = Vec::new();
-
     for r in start_row..=end_row {
         cache.ffi_reads = cache.ffi_reads.saturating_add(1);
         let row_cells = term.viewport_row_cells(r);
@@ -309,17 +664,57 @@ pub fn match_at(
         }
     }
 
-    // Collect any OSC 8 spans inside the cached logical line so subsequent horizontal moves
-    // over OSC 8 links on the same line also hit cache with 0 FFI reads!
-    collect_osc8_matches_in_logical_line(term, cache, &logical_cells, &mut osc8_matches);
+    let mut occupied = vec![false; logical_cells.len()];
+    let mut all_matches: Vec<ContentMatch> = Vec::new();
 
-    // Scan plain-text URLs linearly with balanced delimiter & trailing punctuation trimming.
+    // Priority 1: OSC 8 hyperlinks (`http://`, `https://`, `mailto:`, and local `file://`).
+    collect_osc8_matches_in_logical_line(
+        term,
+        cache,
+        &logical_cells,
+        ctx.allow_local_files,
+        &mut exists,
+        &mut occupied,
+        &mut all_matches,
+    );
+
     let clipped_top = start_row == 0 && start_flags.wrap_continuation;
     let clipped_bottom = end_row + 1 >= rows && end_flags.wrap;
-    let mut plain_matches = scan_plain_urls(&logical_cells, clipped_top, clipped_bottom);
 
-    let mut all_matches = osc8_matches;
-    all_matches.append(&mut plain_matches);
+    // Priority 2: SGR-underlined local file spans (whole-span first, then tokenization fallback).
+    if ctx.allow_local_files {
+        let mut scan = FileScanCtx {
+            cells: &logical_cells,
+            cwd: norm_cwd,
+            stat_checks: &mut cache.stat_checks,
+            exists: &mut exists,
+            occupied: &mut occupied,
+            out: &mut all_matches,
+        };
+        scan_underlined_local_files(&mut scan);
+    }
+
+    // Priority 3: Plain-text URLs (`http://`, `https://`, `mailto:`).
+    scan_plain_urls(
+        &logical_cells,
+        clipped_top,
+        clipped_bottom,
+        &mut occupied,
+        &mut all_matches,
+    );
+
+    // Priority 4: Plain (non-underlined) existing local file paths.
+    if ctx.allow_local_files {
+        let mut scan = FileScanCtx {
+            cells: &logical_cells,
+            cwd: norm_cwd,
+            stat_checks: &mut cache.stat_checks,
+            exists: &mut exists,
+            occupied: &mut occupied,
+            out: &mut all_matches,
+        };
+        scan_plain_local_files(&mut scan);
+    }
 
     let result = find_match_in_slice(&all_matches, col, row);
     cache.line = Some(CachedLogicalLine {
@@ -327,9 +722,40 @@ pub fn match_at(
         viewport_gen,
         logical_start_row: start_row,
         logical_end_row: end_row,
+        cwd: norm_cwd.map(str::to_string),
+        allow_local_files: ctx.allow_local_files,
         matches: all_matches,
     });
     result
+}
+
+fn resolve_osc8_uri<F>(
+    uri: &str,
+    allow_local_files: bool,
+    stat_checks: &mut u64,
+    exists: &mut F,
+) -> Option<ContentAction>
+where
+    F: FnMut(&Path) -> bool,
+{
+    if is_safe_external_url(uri) {
+        return Some(ContentAction::OpenUrl {
+            url: uri.to_string(),
+            is_explicit_underline: true,
+        });
+    }
+    if allow_local_files && let Some(path) = parse_file_url_to_local_path(uri) {
+        *stat_checks = stat_checks.saturating_add(1);
+        if exists(&path) {
+            return Some(ContentAction::OpenLocalFile {
+                path,
+                line: None,
+                col: None,
+                is_explicit_underline: true,
+            });
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -358,7 +784,6 @@ fn expand_osc8_segments(
     row: u16,
     target_uri: &str,
 ) -> (u16, Vec<CellSpan>) {
-    // Expand left along current row (and soft-wrapped previous rows up to MAX_SOFT_WRAP_ROWS).
     let mut left_cells: Vec<(u16, u16)> = Vec::new();
     let mut r = row;
     let mut c = col;
@@ -400,7 +825,6 @@ fn expand_osc8_segments(
     left_cells.reverse();
     left_cells.push((row, col));
 
-    // Expand right along current row (and soft-wrapped next rows up to MAX_SOFT_WRAP_ROWS).
     let mut r = row;
     let mut c = col;
     loop {
@@ -456,12 +880,17 @@ fn expand_osc8_segments(
     (start_row, segments)
 }
 
-fn collect_osc8_matches_in_logical_line(
+fn collect_osc8_matches_in_logical_line<F>(
     term: &Terminal,
     cache: &mut LogicalLineCache,
     cells: &[LogicalCell],
+    allow_local_files: bool,
+    exists: &mut F,
+    occupied: &mut [bool],
     out: &mut Vec<ContentMatch>,
-) {
+) where
+    F: FnMut(&Path) -> bool,
+{
     let mut i = 0usize;
     while i < cells.len() {
         if !cells[i].has_hyperlink {
@@ -482,31 +911,296 @@ fn collect_osc8_matches_in_logical_line(
                 _ => break,
             }
         }
-        if is_safe_external_url(&uri) {
+        if let Some(action) = resolve_osc8_uri(&uri, allow_local_files, &mut cache.stat_checks, exists) {
             let segments = build_cell_spans(&cells[start..i]);
             if !segments.is_empty() {
-                out.push(ContentMatch {
-                    action: ContentAction::OpenUrl {
-                        url: uri,
-                        is_explicit_underline: true,
-                    },
-                    segments,
-                });
+                for occ in &mut occupied[start..i] {
+                    *occ = true;
+                }
+                out.push(ContentMatch { action, segments });
             }
         }
     }
+}
+
+fn trim_wrapped_cell_range(cells: &[LogicalCell], mut start: usize, mut end: usize) -> (usize, usize) {
+    // 1. Trim leading and trailing whitespace / NUL.
+    while start < end && (cells[start].ch.is_whitespace() || cells[start].ch == '\0') {
+        start += 1;
+    }
+    while end > start && (cells[end - 1].ch.is_whitespace() || cells[end - 1].ch == '\0') {
+        end -= 1;
+    }
+
+    // 2. Strip matching paired wrappers (`"..."`, `'...'`, `` `...` ``, `(...)`, `[...]`, `<...>`).
+    loop {
+        if end <= start + 1 {
+            break;
+        }
+        let first = cells[start].ch;
+        let last = cells[end - 1].ch;
+        let paired = matches!(
+            (first, last),
+            ('`', '`')
+                | ('"', '"')
+                | ('\'', '\'')
+                | ('(', ')')
+                | ('[', ']')
+                | ('<', '>')
+        );
+        if paired {
+            start += 1;
+            end -= 1;
+            while start < end && cells[start].ch.is_whitespace() {
+                start += 1;
+            }
+            while end > start && cells[end - 1].ch.is_whitespace() {
+                end -= 1;
+            }
+        } else {
+            break;
+        }
+    }
+
+    // 3. Strip stray leading wrapper chars and trailing sentence punctuation.
+    while start < end && matches!(cells[start].ch, '`' | '"' | '\'' | '(' | '[' | '<') {
+        start += 1;
+    }
+    while end > start {
+        let last = cells[end - 1].ch;
+        match last {
+            ',' | ';' | '!' | '?' | '`' | '"' | '\'' | ']' | '>' => end -= 1,
+            ')' => {
+                // Keep balanced `(...)` (e.g. `foo.rs(42, 8)`), drop unmatched `)`.
+                let (opens, closes) = count_pair(cells, start, end, '(', ')');
+                if closes > opens {
+                    end -= 1;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    (start, end)
+}
+
+fn is_url_scheme_text(s: &str) -> bool {
+    strip_ascii_prefix(s, "https://").is_some()
+        || strip_ascii_prefix(s, "http://").is_some()
+        || strip_ascii_prefix(s, "mailto:").is_some()
+}
+
+fn looks_like_file_path_token(raw: &str) -> bool {
+    if raw.is_empty() || is_url_scheme_text(raw) {
+        return false;
+    }
+    let (base, _, _) = strip_file_location_suffix(raw);
+    if base.is_empty() || base == "." || base == ".." {
+        return false;
+    }
+    if base.contains('/')
+        || base.contains('\\')
+        || base.starts_with("./")
+        || base.starts_with("../")
+        || base.starts_with("~/")
+    {
+        return true;
+    }
+    // Check dotfile (`.gitignore`, `.env`) or filename with 1..=8-char alpha-containing extension.
+    if let Some(dot_idx) = base.rfind('.') {
+        if dot_idx == 0 {
+            let rest = &base[1..];
+            return rest.len() >= 2
+                && rest.len() <= 32
+                && rest.bytes().next().is_some_and(|b| b.is_ascii_alphabetic());
+        }
+        let ext = &base[dot_idx + 1..];
+        return !ext.is_empty()
+            && ext.len() <= 8
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            && ext.bytes().any(|b| b.is_ascii_alphabetic());
+    }
+    false
+}
+
+struct FileScanCtx<'a, F> {
+    cells: &'a [LogicalCell],
+    cwd: Option<&'a str>,
+    stat_checks: &'a mut u64,
+    exists: &'a mut F,
+    occupied: &'a mut [bool],
+    out: &'a mut Vec<ContentMatch>,
+}
+
+fn try_match_file_span<F>(
+    scan: &mut FileScanCtx<'_, F>,
+    start: usize,
+    end: usize,
+    is_explicit_underline: bool,
+) -> bool
+where
+    F: FnMut(&Path) -> bool,
+{
+    if start >= end {
+        return false;
+    }
+    let text: String = scan.cells[start..end].iter().map(|c| c.ch).collect();
+    if is_url_scheme_text(&text) {
+        return false;
+    }
+
+    // Try exact trimmed text first, then without a trailing sentence period `.`.
+    let try_range = |t_end: usize,
+                     cand: &str,
+                     cwd: Option<&str>,
+                     stat_checks: &mut u64,
+                     exists: &mut F|
+     -> Option<(usize, PathBuf, Option<u32>, Option<u32>)> {
+        let mut checked = |p: &Path| {
+            *stat_checks = stat_checks.saturating_add(1);
+            exists(p)
+        };
+        resolve_local_file_path(cand, cwd, &mut checked)
+            .map(|(path, line, col)| (t_end, path, line, col))
+    };
+
+    let matched = try_range(end, &text, scan.cwd, scan.stat_checks, scan.exists).or_else(|| {
+        if text.ends_with('.') && end > start + 1 {
+            let trimmed_dot = text.trim_end_matches('.');
+            let cut = end - (text.len() - trimmed_dot.len());
+            if cut > start && !trimmed_dot.is_empty() {
+                return try_range(cut, trimmed_dot, scan.cwd, scan.stat_checks, scan.exists);
+            }
+        }
+        None
+    });
+
+    if let Some((hit_end, path, line, col)) = matched {
+        let segments = build_cell_spans(&scan.cells[start..hit_end]);
+        if !segments.is_empty() {
+            for occ in &mut scan.occupied[start..hit_end] {
+                *occ = true;
+            }
+            scan.out.push(ContentMatch {
+                action: ContentAction::OpenLocalFile {
+                    path,
+                    line,
+                    col,
+                    is_explicit_underline,
+                },
+                segments,
+            });
+            return true;
+        }
+    }
+    false
+}
+
+fn is_path_token_separator(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch == '\0'
+        || matches!(
+            ch,
+            '"' | '\'' | '`' | '[' | ']' | '{' | '}' | '<' | '>' | '|' | ',' | ';'
+        )
+}
+
+fn tokenize_and_scan_file_paths<F>(
+    scan: &mut FileScanCtx<'_, F>,
+    range_start: usize,
+    range_end: usize,
+    is_explicit_underline: bool,
+) where
+    F: FnMut(&Path) -> bool,
+{
+    let mut i = range_start;
+    while i < range_end {
+        if scan.occupied[i] || is_path_token_separator(scan.cells[i].ch) {
+            i += 1;
+            continue;
+        }
+        let tok_start = i;
+        while i < range_end && !scan.occupied[i] && !is_path_token_separator(scan.cells[i].ch) {
+            i += 1;
+        }
+        let tok_end = i;
+
+        let (t_start, t_end) = trim_wrapped_cell_range(scan.cells, tok_start, tok_end);
+        if t_start >= t_end {
+            continue;
+        }
+        let token_text: String = scan.cells[t_start..t_end].iter().map(|c| c.ch).collect();
+        let candidate_for_heuristic = token_text.trim_end_matches('.');
+        if !looks_like_file_path_token(candidate_for_heuristic) {
+            continue;
+        }
+        let _ = try_match_file_span(scan, t_start, t_end, is_explicit_underline);
+    }
+}
+
+fn scan_underlined_local_files<F>(scan: &mut FileScanCtx<'_, F>)
+where
+    F: FnMut(&Path) -> bool,
+{
+    let len = scan.cells.len();
+    let mut i = 0usize;
+    while i < len {
+        if !scan.cells[i].underlined || scan.occupied[i] {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < len && scan.cells[i].underlined && !scan.occupied[i] {
+            i += 1;
+        }
+        let run_end = i;
+
+        let (t_start, t_end) = trim_wrapped_cell_range(scan.cells, run_start, run_end);
+        if t_start >= t_end {
+            continue;
+        }
+
+        // 1. Whole-span first (supports underlined filenames containing spaces like `My Report.pdf`).
+        let whole_text: String = scan.cells[t_start..t_end].iter().map(|c| c.ch).collect();
+        if is_url_scheme_text(&whole_text) {
+            continue;
+        }
+        if whole_text.len() <= MAX_LOCAL_FILE_PATH_BYTES
+            && try_match_file_span(scan, t_start, t_end, true)
+        {
+            continue;
+        }
+
+        // 2. Tokenization fallback (e.g. an entire underlined sentence containing a relative path).
+        tokenize_and_scan_file_paths(scan, run_start, run_end, true);
+    }
+}
+
+fn scan_plain_local_files<F>(scan: &mut FileScanCtx<'_, F>)
+where
+    F: FnMut(&Path) -> bool,
+{
+    let len = scan.cells.len();
+    tokenize_and_scan_file_paths(scan, 0, len, false);
 }
 
 fn scan_plain_urls(
     cells: &[LogicalCell],
     clipped_top: bool,
     clipped_bottom: bool,
-) -> Vec<ContentMatch> {
-    let mut out = Vec::new();
+    occupied: &mut [bool],
+    out: &mut Vec<ContentMatch>,
+) {
     let len = cells.len();
     let mut i = 0usize;
 
     while i < len {
+        if occupied[i] {
+            i += 1;
+            continue;
+        }
         let Some(scheme_len) = match_scheme_at(cells, i) else {
             i += 1;
             continue;
@@ -517,7 +1211,7 @@ fn scan_plain_urls(
         }
 
         let mut end = i + scheme_len;
-        while end < len && is_url_body_char(cells[end].ch) {
+        while end < len && !occupied[end] && is_url_body_char(cells[end].ch) {
             end += 1;
         }
 
@@ -539,6 +1233,9 @@ fn scan_plain_urls(
             let is_explicit_underline = cells[i..end].iter().all(|c| c.underlined);
             let segments = build_cell_spans(&cells[i..end]);
             if !segments.is_empty() {
+                for occ in &mut occupied[i..end] {
+                    *occ = true;
+                }
                 out.push(ContentMatch {
                     action: ContentAction::OpenUrl {
                         url,
@@ -551,18 +1248,16 @@ fn scan_plain_urls(
 
         i = end;
     }
-
-    out
 }
 
 fn match_scheme_at(cells: &[LogicalCell], start: usize) -> Option<usize> {
     for prefix in ["https://", "http://", "mailto:"] {
         let plen = prefix.len();
         if start + plen <= cells.len()
-            && prefix
-                .bytes()
-                .enumerate()
-                .all(|(k, b)| cells[start + k].ch.is_ascii() && (cells[start + k].ch as u8).eq_ignore_ascii_case(&b))
+            && prefix.bytes().enumerate().all(|(k, b)| {
+                cells[start + k].ch.is_ascii()
+                    && (cells[start + k].ch as u8).eq_ignore_ascii_case(&b)
+            })
         {
             return Some(plen);
         }
@@ -606,7 +1301,13 @@ fn trim_url_end(cells: &[LogicalCell], start: usize, mut end: usize) -> usize {
     end
 }
 
-fn count_pair(cells: &[LogicalCell], start: usize, end: usize, open: char, close: char) -> (usize, usize) {
+fn count_pair(
+    cells: &[LogicalCell],
+    start: usize,
+    end: usize,
+    open: char,
+    close: char,
+) -> (usize, usize) {
     let mut opens = 0usize;
     let mut closes = 0usize;
     for c in &cells[start..end] {
@@ -651,15 +1352,16 @@ fn is_valid_http_rest(rest: &str) -> bool {
     if rest.is_empty() {
         return false;
     }
-    let host_end = rest
-        .find(['/', '?', '#'])
-        .unwrap_or(rest.len());
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..host_end];
     if authority.is_empty() {
         return false;
     }
     // Strip optional userinfo (`user@host`).
-    let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
     let host = if host_port.starts_with('[') {
         host_port
             .find(']')
