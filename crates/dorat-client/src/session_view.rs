@@ -373,6 +373,44 @@ impl TabReplica {
         had
     }
 
+    /// Synchronizes `viewport_scroll_offset` from `libghostty-vt`'s authoritative `scrollbar()`
+    /// and clears/clamps sub-row smooth-scroll offsets whenever a hard scrollback boundary or
+    /// alt-screen/mouse-tracking mode is active.
+    fn sync_viewport_scroll_from_vt(&mut self) -> bool {
+        let term = self.vt.terminal();
+        if term.is_alt_screen() || term.is_mouse_tracking_enabled() {
+            self.viewport_scroll_offset = 0;
+            return self.clear_smooth_scroll();
+        }
+        let sb = term.scrollbar();
+        let max_scroll = sb.total.saturating_sub(sb.len) as usize;
+        let real_offset = max_scroll.saturating_sub(sb.offset as usize);
+        self.viewport_scroll_offset = real_offset;
+        if max_scroll == 0 {
+            return self.clear_smooth_scroll();
+        }
+        let mut changed = false;
+        if self.scroll_offset_px > 0.0 && (sb.at_top() || real_offset >= max_scroll) {
+            self.scroll_offset_px = 0.0;
+            self.scroll_offset_rendered_px = 0.0;
+            if self.smooth_scroll_target_rem_px > 0.0 {
+                self.smooth_scroll_target_rem_px = 0.0;
+                self.smooth_scroll_last_tick = None;
+            }
+            changed = true;
+        }
+        if self.scroll_offset_px < 0.0 && (sb.at_bottom() || real_offset == 0) {
+            self.scroll_offset_px = 0.0;
+            self.scroll_offset_rendered_px = 0.0;
+            if self.smooth_scroll_target_rem_px < 0.0 {
+                self.smooth_scroll_target_rem_px = 0.0;
+                self.smooth_scroll_last_tick = None;
+            }
+            changed = true;
+        }
+        changed
+    }
+
     fn promote_to_live_if_restoring(&mut self) {
         if matches!(self.vt, ReplicaVt::Restoring(_)) {
             let prev = std::mem::replace(&mut self.vt, ReplicaVt::Transitioning);
@@ -413,6 +451,7 @@ pub struct WindowSessionView {
     pub version_skew_notice: bool,
     vt_build_mismatch: bool,
     pub conpty_fallback: bool,
+    pub history_encryption_paused: bool,
     pub remote_listening: Option<String>,
     pub remote_tunnel: RemoteTunnelState,
     pub remote_tunnel_logs: Vec<TunnelLogEntry>,
@@ -467,6 +506,7 @@ pub struct WindowSessionView {
     cursor_blink_epoch: Instant,
     delivered_notification_slots: HashMap<TabId, Vec<String>>,
     pending_actions: Vec<ClientAction>,
+    connection_gen: u64,
     next_attachment_request_id: u64,
     next_attachment_batch_id: u64,
     pending_attachment_batches: HashMap<u64, PendingAttachmentBatch>,
@@ -554,6 +594,7 @@ impl WindowSessionView {
             version_skew_notice: false,
             vt_build_mismatch: false,
             conpty_fallback: false,
+            history_encryption_paused: false,
             remote_listening: None,
             remote_tunnel: RemoteTunnelState::Disabled,
             remote_tunnel_logs: Vec::new(),
@@ -603,6 +644,7 @@ impl WindowSessionView {
             cursor_blink_epoch: Instant::now(),
             delivered_notification_slots: HashMap::new(),
             pending_actions: Vec::new(),
+            connection_gen: 1,
             next_attachment_request_id: 1,
             next_attachment_batch_id: 1,
             pending_attachment_batches: HashMap::new(),
@@ -837,6 +879,12 @@ impl WindowSessionView {
             .as_deref()
             .and_then(|tid| self.replicas.get(tid))
             .map_or(0.0, |r| r.scroll_offset_px)
+    }
+
+    pub fn tab_has_exit_banner(&self, tab_id: &str) -> bool {
+        self.tabs
+            .get(tab_id)
+            .is_some_and(|t| matches!(t.exit_state, TabExitState::ExitedAbnormal { .. }))
     }
 
     pub fn is_active_mouse_or_alt_screen(&self) -> bool {
@@ -1220,11 +1268,28 @@ impl WindowSessionView {
         );
     }
 
+    /// Monotonic connection generation incremented on every disconnect or transport reset,
+    /// allowing async background tasks (e.g. attachment readers) to abort across reconnects.
+    pub fn connection_gen(&self) -> u64 {
+        self.connection_gen
+    }
+
     /// Registers a multi-file remote attachment upload batch, returning `(batch_id, request_ids)`.
     pub fn register_attachment_batch(
         &mut self,
         tab_id: TabId,
         total_slots: usize,
+    ) -> (u64, Vec<u64>) {
+        self.register_attachment_batch_with_error(tab_id, total_slots, None)
+    }
+
+    /// Registers a multi-file remote attachment upload batch with an optional deferred
+    /// pre-validation error so valid items paste BEFORE the error modal opens on settle (P2-03).
+    pub fn register_attachment_batch_with_error(
+        &mut self,
+        tab_id: TabId,
+        total_slots: usize,
+        initial_error: Option<String>,
     ) -> (u64, Vec<u64>) {
         let batch_id = self.next_attachment_batch_id;
         self.next_attachment_batch_id = self.next_attachment_batch_id.saturating_add(1).max(1);
@@ -1243,7 +1308,7 @@ impl WindowSessionView {
                 tab_id,
                 slots: vec![None; total_slots],
                 remaining: total_slots,
-                first_error: None,
+                first_error: initial_error,
             },
         );
         (batch_id, req_ids)
@@ -1495,6 +1560,36 @@ impl WindowSessionView {
         self.replicas.get(tab_id).map(|r| r.local_echo.mode())
     }
 
+    /// Resolves the concrete shell syntax family for `tab_id` using live foreground process,
+    /// server-reported tab shell, configured local shell, and OS fallback (P2-6 & P2-7).
+    pub fn shell_flavor_for_tab(&self, tab_id: &str) -> dorat_core::attachment::ShellFlavor {
+        use dorat_core::attachment::{ShellFlavor, ShellOs};
+        let tab = self.tabs.get(tab_id);
+        let fg = tab.and_then(|t| t.runtime_status.foreground_process.as_deref());
+        let tab_shell = tab.and_then(|t| t.shell.as_deref());
+        let cfg_shell = if self.is_remote {
+            None
+        } else {
+            self.local_config.shell.as_deref()
+        };
+        let fallback_os = if self.is_remote {
+            ShellOs::from_server_os(self.server_os.as_deref())
+        } else {
+            ShellOs::current()
+        };
+        let env_shell = if !self.is_remote && fallback_os == ShellOs::Posix {
+            std::env::var("SHELL").ok()
+        } else {
+            None
+        };
+        ShellFlavor::resolve_for_tab(
+            fg,
+            tab_shell,
+            cfg_shell.or(env_shell.as_deref()),
+            fallback_os,
+        )
+    }
+
     /// Returns the total number of live `dorat_vt::Terminal` replicas held by this window
     /// (always `<= MAX_LIVE_REPLICAS`, i.e. `<= 3`).
     pub fn live_replica_count(&self) -> usize {
@@ -1550,6 +1645,7 @@ impl WindowSessionView {
     /// Called when the underlying transport disconnects before automatic reconnect.
     pub fn on_disconnected(&mut self) {
         self.connected = false;
+        self.connection_gen = self.connection_gen.wrapping_add(1).max(1);
         self.attached_tab_id = None;
         self.pending_auto_attached_tab_id = None;
         self.last_sent_resize = None;
@@ -1633,27 +1729,8 @@ impl WindowSessionView {
                     if seq <= replica.last_seq {
                         return Ok(effects);
                     }
-                    let prev_scrollback = replica.vt.terminal().scrollback_rows();
                     replica.vt.terminal_mut().vt_write(&data);
-                    let new_scrollback = replica.vt.terminal().scrollback_rows();
-                    if replica.viewport_scroll_offset > 0 {
-                        if new_scrollback == 0 {
-                            replica.viewport_scroll_offset = 0;
-                        } else if new_scrollback > prev_scrollback {
-                            replica.viewport_scroll_offset = replica
-                                .viewport_scroll_offset
-                                .saturating_add(new_scrollback - prev_scrollback)
-                                .min(new_scrollback);
-                        } else {
-                            replica.viewport_scroll_offset =
-                                replica.viewport_scroll_offset.min(new_scrollback);
-                        }
-                    }
-                    if replica.vt.terminal().is_alt_screen()
-                        || replica.vt.terminal().is_mouse_tracking_enabled()
-                    {
-                        replica.clear_smooth_scroll();
-                    }
+                    let _ = replica.sync_viewport_scroll_from_vt();
                     replica.last_seq = seq;
                     replica.viewport_gen = replica.viewport_gen.saturating_add(1);
                     replica.render_dirty = true;
@@ -1733,17 +1810,10 @@ impl WindowSessionView {
                     replica.rows = rows;
                     replica.cell_w_px = cell_w_px.max(1);
                     replica.cell_h_px = cell_h_px.max(1);
-                    let new_scrollback = replica.vt.terminal().scrollback_rows();
-                    replica.viewport_scroll_offset =
-                        replica.viewport_scroll_offset.min(new_scrollback);
                     replica.clear_smooth_scroll();
+                    let _ = replica.sync_viewport_scroll_from_vt();
                     if seq > replica.last_seq {
-                        if replica.vt.terminal().is_alt_screen()
-                        || replica.vt.terminal().is_mouse_tracking_enabled()
-                    {
-                        replica.clear_smooth_scroll();
-                    }
-                    replica.last_seq = seq;
+                        replica.last_seq = seq;
                     }
                     replica.viewport_gen = replica.viewport_gen.saturating_add(1);
                     replica.render_dirty = true;
@@ -2039,6 +2109,7 @@ impl WindowSessionView {
                     if let Some(old_id) = prev_tab {
                         if let Some(old_replica) = self.replicas.get_mut(&old_id) {
                             old_replica.local_echo.reset_to_probing();
+                            old_replica.clear_smooth_scroll();
                             self.push_background_lru(old_id, &mut effects.outbound);
                         } else if self.attached_tab_id.as_deref() == Some(old_id.as_str()) {
                             effects.push_control(&ClientControl::DetachTab { tab_id: old_id });
@@ -2048,6 +2119,8 @@ impl WindowSessionView {
                         self.remove_from_lru(new_id);
                         if let Some(new_replica) = self.replicas.get_mut(new_id) {
                             new_replica.local_echo.reset_to_probing();
+                            new_replica.clear_smooth_scroll();
+                            let _ = new_replica.sync_viewport_scroll_from_vt();
                         }
                     }
                     self.refresh_active_sync_hold(Instant::now());
@@ -2266,15 +2339,19 @@ impl WindowSessionView {
             ServerControl::AttachmentUploadFailed {
                 request_id,
                 tab_id: _,
-                code: _,
+                code,
                 message,
             } => {
                 let lang = self.resolved_language();
-                let formatted = tf(
-                    lang,
-                    StrKey::AttachmentUploadFailed,
-                    &[("reason", message.as_str())],
-                );
+                let formatted = if code == "unsafe_shell_path" {
+                    t(lang, StrKey::AttachmentUnsafeShellPath).to_string()
+                } else {
+                    tf(
+                        lang,
+                        StrKey::AttachmentUploadFailed,
+                        &[("reason", message.as_str())],
+                    )
+                };
                 if let Some((batch_id, _slot_idx)) =
                     self.attachment_request_to_batch.remove(&request_id)
                 {
@@ -2370,6 +2447,20 @@ impl WindowSessionView {
                         self.mark_dirty();
                         effects.actions.push(ClientAction::Redraw);
                     }
+                }
+            }
+            ServerControl::HistoryEncryptionStatus { paused } => {
+                if self.history_encryption_paused != paused {
+                    self.history_encryption_paused = paused;
+                    let lang = self.resolved_language();
+                    let warning = t(lang, StrKey::SettingsHistoryEncryptPausedWarning);
+                    if paused {
+                        self.status_message = Some(warning.to_string());
+                    } else if self.status_message.as_deref() == Some(warning) {
+                        self.status_message = None;
+                    }
+                    self.mark_dirty();
+                    effects.actions.push(ClientAction::Redraw);
                 }
             }
             ServerControl::Error { code, message } => {
@@ -2531,6 +2622,7 @@ impl WindowSessionView {
                         replica.promote_to_live_if_restoring();
                         replica.active_sync_id = None;
                     }
+                    let _ = replica.sync_viewport_scroll_from_vt();
                     replica.viewport_gen = replica.viewport_gen.saturating_add(1);
                     replica.render_dirty = true;
                     if self.viewed_tab_id.as_deref() == Some(tab_id.as_str()) {
@@ -2546,6 +2638,7 @@ impl WindowSessionView {
                 {
                     replica.promote_to_live_if_restoring();
                     replica.active_sync_id = None;
+                    let _ = replica.sync_viewport_scroll_from_vt();
                     replica.viewport_gen = replica.viewport_gen.saturating_add(1);
                     replica.render_dirty = true;
                     if self.viewed_tab_id.as_deref() == Some(tab_id.as_str()) {
@@ -2821,6 +2914,7 @@ impl WindowSessionView {
         {
             if let Some(old_replica) = self.replicas.get_mut(&old_id) {
                 old_replica.local_echo.reset_to_probing();
+                old_replica.clear_smooth_scroll();
                 self.push_background_lru(old_id, &mut outbound);
             } else if self.attached_tab_id.as_deref() == Some(old_id.as_str())
                 && let Ok(frame) =
@@ -2831,6 +2925,8 @@ impl WindowSessionView {
         }
         if let Some(new_replica) = self.replicas.get_mut(&tab_id) {
             new_replica.local_echo.reset_to_probing();
+            new_replica.clear_smooth_scroll();
+            let _ = new_replica.sync_viewport_scroll_from_vt();
         }
         self.remove_from_lru(&tab_id);
         self.enforce_replica_cap(&mut outbound);
@@ -3170,8 +3266,13 @@ impl WindowSessionView {
             {
                 return None;
             }
-            let max_y = (tf.offset_y + tf.scaled_h - 0.01).max(tf.offset_y);
-            let adjusted_y = (y_px - subrow_shift_y).clamp(tf.offset_y, max_y);
+            let adjusted_y = y_px - subrow_shift_y;
+            if adjusted_y < tf.offset_y || adjusted_y >= tf.offset_y + tf.scaled_h {
+                // Audit P3-02: pointer is over a scrolled-in overscan strip (outside the main
+                // viewport grid). Return `None` so normal hover/click never hits a link from the
+                // clamped edge row, while drag selection still falls through to clamped extension.
+                return None;
+            }
             inverse_map_point(x_px, adjusted_y, &tf)
         };
 
@@ -3858,6 +3959,7 @@ impl WindowSessionView {
             return false;
         };
         let cleared_smooth = replica.clear_smooth_scroll();
+        let _ = replica.sync_viewport_scroll_from_vt();
         let max_scroll = replica.vt.terminal().scrollback_rows();
         if max_scroll == 0 {
             replica.viewport_scroll_offset = 0;
@@ -3875,7 +3977,6 @@ impl WindowSessionView {
         } else {
             old_offset.saturating_sub(delta_lines as usize)
         };
-        replica.viewport_scroll_offset = new_offset;
         if new_offset == old_offset {
             if cleared_smooth {
                 self.mark_dirty();
@@ -3884,6 +3985,7 @@ impl WindowSessionView {
             return false;
         }
         let _ = replica.vt.terminal_mut().scroll_viewport_delta(delta_lines);
+        let _ = replica.sync_viewport_scroll_from_vt();
         if replica.selecting_drag
             && let Some(cell) = self.last_mouse_cell
             && replica
@@ -3903,6 +4005,7 @@ impl WindowSessionView {
         replica.local_echo.reset_to_probing();
         self.hovered_url = None;
         self.hovered_url_clickable = false;
+        self.url_mouse_down = None;
         self.left_click_tracker.reset();
         self.mark_dirty();
         true
@@ -3926,6 +4029,7 @@ impl WindowSessionView {
             || replica.vt.terminal().is_alt_screen()
             || replica.vt.terminal().is_mouse_tracking_enabled()
         {
+            replica.viewport_scroll_offset = 0;
             if replica.clear_smooth_scroll() {
                 self.mark_dirty();
                 return true;
@@ -3933,17 +4037,18 @@ impl WindowSessionView {
             return false;
         }
 
-        let max_scroll = replica.vt.terminal().scrollback_rows();
-        if max_scroll == 0 {
-            if replica.clear_smooth_scroll() {
-                self.mark_dirty();
-                return true;
-            }
-            return false;
-        }
-
-        replica.viewport_scroll_offset = replica.viewport_scroll_offset.min(max_scroll);
         let mut sb = replica.vt.terminal().scrollbar();
+        let max_scroll = sb.total.saturating_sub(sb.len) as usize;
+        if max_scroll == 0 {
+            replica.viewport_scroll_offset = 0;
+            if replica.clear_smooth_scroll() {
+                self.mark_dirty();
+                return true;
+            }
+            return false;
+        }
+
+        replica.viewport_scroll_offset = max_scroll.saturating_sub(sb.offset as usize);
         let mut offset = replica.scroll_offset_px + delta_px;
         let mut scrolled_rows = false;
 
@@ -3953,11 +4058,11 @@ impl WindowSessionView {
                 break;
             }
             let _ = replica.vt.terminal_mut().scroll_viewport_delta(-1);
-            replica.viewport_scroll_offset =
-                replica.viewport_scroll_offset.saturating_add(1).min(max_scroll);
             offset -= cell_h_px;
             scrolled_rows = true;
             sb = replica.vt.terminal().scrollbar();
+            let cur_max = sb.total.saturating_sub(sb.len) as usize;
+            replica.viewport_scroll_offset = cur_max.saturating_sub(sb.offset as usize);
         }
         while offset <= -cell_h_px {
             if sb.at_bottom() || replica.viewport_scroll_offset == 0 {
@@ -3965,14 +4070,16 @@ impl WindowSessionView {
                 break;
             }
             let _ = replica.vt.terminal_mut().scroll_viewport_delta(1);
-            replica.viewport_scroll_offset = replica.viewport_scroll_offset.saturating_sub(1);
             offset += cell_h_px;
             scrolled_rows = true;
             sb = replica.vt.terminal().scrollbar();
+            let cur_max = sb.total.saturating_sub(sb.len) as usize;
+            replica.viewport_scroll_offset = cur_max.saturating_sub(sb.offset as usize);
         }
 
         // Hard boundary clamp: never overscroll past top or bottom of scrollback.
-        if offset > 0.0 && (sb.at_top() || replica.viewport_scroll_offset >= max_scroll) {
+        let cur_max = sb.total.saturating_sub(sb.len) as usize;
+        if offset > 0.0 && (sb.at_top() || replica.viewport_scroll_offset >= cur_max) {
             offset = 0.0;
         }
         if offset < 0.0 && (sb.at_bottom() || replica.viewport_scroll_offset == 0) {
@@ -4008,6 +4115,7 @@ impl WindowSessionView {
             replica.local_echo.reset_to_probing();
             self.hovered_url = None;
             self.hovered_url_clickable = false;
+            self.url_mouse_down = None;
             self.left_click_tracker.reset();
         }
 
@@ -4017,6 +4125,63 @@ impl WindowSessionView {
             true
         } else {
             false
+        }
+    }
+
+    /// Snaps residual sub-half-pixel float drift onto an exact integer row boundary once a
+    /// discrete mouse-wheel smooth-scroll impulse finishes easing, preventing the viewport from
+    /// resting permanently near `±cell_h_px`.
+    fn finalize_smooth_wheel_boundary_snap(&mut self, tab_id: &str, cell_h_px: f32) -> bool {
+        enum WheelSnap {
+            None,
+            Zero,
+            Step(f32),
+        }
+        let action = {
+            let Some(replica) = self.replicas.get_mut(tab_id) else {
+                return false;
+            };
+            if replica.smooth_scroll_target_rem_px.abs() >= 0.01 {
+                return false;
+            }
+            let off = replica.scroll_offset_px;
+            if off == 0.0 {
+                WheelSnap::None
+            } else if off > 0.0 && (cell_h_px - off) <= 0.5 {
+                WheelSnap::Step(cell_h_px - off)
+            } else if off < 0.0 && (cell_h_px + off) <= 0.5 {
+                WheelSnap::Step(-(cell_h_px + off))
+            } else if off.abs() <= 0.5 {
+                replica.scroll_offset_px = 0.0;
+                replica.scroll_offset_rendered_px = 0.0;
+                WheelSnap::Zero
+            } else {
+                WheelSnap::None
+            }
+        };
+        match action {
+            WheelSnap::None => false,
+            WheelSnap::Zero => {
+                self.mark_dirty();
+                true
+            }
+            WheelSnap::Step(delta) => {
+                let stepped = self.on_scroll_px(delta, cell_h_px);
+                let zeroed = if let Some(replica) = self.replicas.get_mut(tab_id)
+                    && replica.scroll_offset_px != 0.0
+                    && replica.scroll_offset_px.abs() <= 0.5
+                {
+                    replica.scroll_offset_px = 0.0;
+                    replica.scroll_offset_rendered_px = 0.0;
+                    true
+                } else {
+                    false
+                };
+                if zeroed {
+                    self.mark_dirty();
+                }
+                stepped || zeroed
+            }
         }
     }
 
@@ -4040,7 +4205,7 @@ impl WindowSessionView {
         let Some(tab_id) = self.viewed_tab_id.clone() else {
             return false;
         };
-        let initial_step = {
+        let (initial_step, finished) = {
             let Some(replica) = self.replicas.get_mut(&tab_id) else {
                 return false;
             };
@@ -4051,23 +4216,30 @@ impl WindowSessionView {
             let max_backlog = cell_h_px * 30.0;
             let total = (replica.smooth_scroll_target_rem_px + delta_px)
                 .clamp(-max_backlog, max_backlog);
-            let step = if total.abs() <= 0.5 {
+            let raw_step = if total.abs() <= 0.5 {
                 total
             } else {
                 total * 0.25
             };
-            let rem = total - step;
+            let (step, rem) = if (total - raw_step).abs() < 0.5 {
+                (total, 0.0)
+            } else {
+                (raw_step, total - raw_step)
+            };
             replica.smooth_scroll_cell_h_px = cell_h_px;
-            if rem.abs() < 0.5 {
+            if rem == 0.0 {
                 replica.smooth_scroll_target_rem_px = 0.0;
                 replica.smooth_scroll_last_tick = None;
             } else {
                 replica.smooth_scroll_target_rem_px = rem;
                 replica.smooth_scroll_last_tick = Some(now);
             }
-            step
+            (step, rem == 0.0)
         };
-        let changed = self.on_scroll_px(initial_step, cell_h_px);
+        let mut changed = self.on_scroll_px(initial_step, cell_h_px);
+        if finished && self.finalize_smooth_wheel_boundary_snap(&tab_id, cell_h_px) {
+            changed = true;
+        }
         if !changed
             && let Some(replica) = self.replicas.get_mut(&tab_id)
             && replica.scroll_offset_px == 0.0
@@ -4115,25 +4287,32 @@ impl WindowSessionView {
             }
             replica.smooth_scroll_last_tick = Some(now);
             let frac = 1.0 - (-dt_ms / SMOOTH_SCROLL_EASE_HALF_LIFE_MS).exp();
-            let step = if rem.abs() <= 0.5 {
+            let raw_step = if rem.abs() <= 0.5 {
                 rem
             } else {
                 rem * frac.clamp(0.12, 1.0)
             };
-            let next_rem = rem - step;
-            if next_rem.abs() < 0.5 {
+            let (step, next_rem) = if (rem - raw_step).abs() < 0.5 {
+                (rem, 0.0)
+            } else {
+                (raw_step, rem - raw_step)
+            };
+            if next_rem == 0.0 {
                 replica.smooth_scroll_target_rem_px = 0.0;
                 replica.smooth_scroll_last_tick = None;
             } else {
                 replica.smooth_scroll_target_rem_px = next_rem;
             }
-            Some((step, replica.smooth_scroll_cell_h_px.max(1.0)))
+            Some((step, replica.smooth_scroll_cell_h_px.max(1.0), next_rem == 0.0))
         };
 
-        let Some((step, cell_h_px)) = step_info else {
+        let Some((step, cell_h_px, finished)) = step_info else {
             return false;
         };
-        let changed = self.on_scroll_px(step, cell_h_px);
+        let mut changed = self.on_scroll_px(step, cell_h_px);
+        if finished && self.finalize_smooth_wheel_boundary_snap(&tab_id, cell_h_px) {
+            changed = true;
+        }
         if !changed
             && let Some(replica) = self.replicas.get_mut(&tab_id)
             && replica.scroll_offset_px == 0.0
@@ -4997,6 +5176,7 @@ impl WindowSessionView {
 
     fn clear_session_transport_state(&mut self) {
         self.connected = false;
+        self.connection_gen = self.connection_gen.wrapping_add(1).max(1);
         self.client_id = None;
         self.server_version = None;
         self.server_pid = None;
@@ -5241,6 +5421,7 @@ impl WindowSessionView {
                 remote_tunnel_logs: &self.remote_tunnel_logs,
                 connected_clients: self.connected_clients,
                 history_dir_display: &self.history_dir_display,
+                history_encryption_paused: self.history_encryption_paused,
                 config: &self.local_config,
                 resolved_theme_name: &self.resolved_theme.name,
                 status_message: self.status_message.as_deref(),
@@ -5374,6 +5555,7 @@ impl WindowSessionView {
             connected_clients: self.connected_clients,
             version_skew_notice: self.version_skew_notice,
             conpty_fallback: self.conpty_fallback,
+            history_encryption_paused: self.history_encryption_paused,
             theme_name: self.resolved_theme.name.clone(),
             available_themes: self.available_themes.clone(),
             font_family: self.local_config.font_family.clone(),
@@ -5445,29 +5627,61 @@ impl WindowSessionView {
         let chrome = ChromeLayout::compute(platform, win_w, win_h, &chrome_state);
         self.last_terminal_viewport_origin = (chrome.terminal_viewport.x, chrome.terminal_viewport.y);
 
-        let allow_echo =
-            self.is_remote && self.local_config.remote.local_echo && !self.terminal_ime_active;
-        let active_frame = if let Some(tid) = self.viewed_tab_id.clone()
-            && let Some(replica) = self.replicas.get_mut(&tid)
-        {
-            let mut frame = replica.render_frame()?.clone();
-            if allow_echo
-                && replica.viewport_scroll_offset == 0
-                && !replica.vt.terminal().is_alt_screen()
-            {
-                replica.local_echo.apply_to_render_frame(&mut frame);
+        enum ActiveRenderFrame<'a> {
+            Borrowed(&'a RenderFrame),
+            Owned(RenderFrame),
+        }
+        impl ActiveRenderFrame<'_> {
+            fn as_frame(&self) -> &RenderFrame {
+                match self {
+                    Self::Borrowed(f) => f,
+                    Self::Owned(f) => f,
+                }
             }
-            Some(frame)
-        } else {
-            None
-        };
+        }
 
         let elapsed_ms = self.status_anim_elapsed_ms_at(now);
         let cursor_alpha = self.effective_cursor_alpha_at(now);
-        let scroll_offset_px = self.active_scroll_offset_px();
+        let raw_scroll_offset_px = self.active_scroll_offset_px();
         let status_anim_scale = self.power_tier.targets().status_anim_scale;
+        let allow_echo =
+            self.is_remote && self.local_config.remote.local_echo && !self.terminal_ime_active;
+        // Audit P3-03: borrow cached `RenderFrame` directly when local echo has no active overlay
+        // to apply, eliminating full-grid deep clones on breathing-cursor & smooth-scroll frames.
+        let active_frame = if let Some(tid) = self.viewed_tab_id.as_deref()
+            && let Some(replica) = self.replicas.get_mut(tid)
+        {
+            let needs_echo_clone = allow_echo
+                && replica.viewport_scroll_offset == 0
+                && replica.local_echo.has_pending()
+                && !replica.vt.terminal().is_alt_screen();
+            if needs_echo_clone {
+                let mut frame = replica.render_frame()?.clone();
+                replica.local_echo.apply_to_render_frame(&mut frame);
+                Some(ActiveRenderFrame::Owned(frame))
+            } else {
+                Some(ActiveRenderFrame::Borrowed(replica.render_frame()?))
+            }
+        } else {
+            None
+        };
+        // Never shift the terminal grid into an unpopulated overscan strip (prevents top/bottom
+        // blank gaps if scrollback shrank or viewport snapped to active between scroll events).
+        let scroll_offset_px = match active_frame.as_ref().map(ActiveRenderFrame::as_frame) {
+            Some(frame) => {
+                if (raw_scroll_offset_px > 0.0 && frame.overscan_above.is_none())
+                    || (raw_scroll_offset_px < 0.0 && frame.overscan_below.is_none())
+                {
+                    0.0
+                } else {
+                    raw_scroll_offset_px
+                }
+            }
+            None => 0.0,
+        };
+
         let scene = build_scene_with_opts(
-            active_frame.as_ref(),
+            active_frame.as_ref().map(ActiveRenderFrame::as_frame),
             chrome,
             &self.resolved_theme,
             &self.chrome_palette,

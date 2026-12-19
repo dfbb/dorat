@@ -364,6 +364,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentLocalSaveFailed => "Échec de l'enregistrement local de l'image : {reason}",
         StrKey::AttachmentClipboardDecodeFailed => "Impossible de décoder l'image du presse-papiers.",
         StrKey::AttachmentUploadCancelled => "Envoi d'image annulé car la connexion a été fermée.",
+        StrKey::AttachmentUnsafeShellPath => "Impossible d'échapper le chemin en toute sécurité pour ce shell (contient des caractères spéciaux non pris en charge comme % ou des guillemets).",
 
         // Track 4 + #23: Closed Tab Restore & Rich Close Guard
         StrKey::KeyActionReopenClosedTab => "Rouvrir l'onglet fermé",
@@ -387,6 +388,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsHistoryEncryptOn => "Chiffrement de l'historique d'écran : Activé",
         StrKey::SettingsHistoryEncryptOff => "Chiffrement de l'historique d'écran : Désactivé",
         StrKey::SettingsHistoryEncryptHint => "Chiffre l'historique d'écran persisté (instantanés et WAL) avec AES-256-GCM. L'historique du shell n'est pas chiffré.",
+        StrKey::SettingsHistoryEncryptPausedWarning => "Le chiffrement de l'historique d'écran est en pause car le trousseau système est indisponible. L'historique chiffré existant est préservé et l'écriture reprendra automatiquement après déverrouillage.",
 
         // Track 6: Power, Cursor & Smooth Scroll
         StrKey::SettingsCursorCardTitle => "Curseur",

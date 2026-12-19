@@ -1005,6 +1005,7 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
                 initial_title: None,
                 custom_title: None,
                 cwd: Some("/Users/dfbb".to_string()),
+                shell: None,
                 exit_state: TabExitState::Running,
                 attention: false,
                 agent_status: TabAgentStatus::None,

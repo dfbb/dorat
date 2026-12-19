@@ -1060,6 +1060,7 @@ pub struct ModalLayoutInput<'a> {
     pub remote_tunnel_logs: &'a [TunnelLogEntry],
     pub connected_clients: usize,
     pub history_dir_display: &'a str,
+    pub history_encryption_paused: bool,
     pub config: &'a Config,
     pub resolved_theme_name: &'a str,
     pub status_message: Option<&'a str>,
@@ -2442,6 +2443,27 @@ fn build_settings_modal(
                     scale: 0.80,
                 });
                 cy += small_line_h;
+            }
+            if input.history_encryption_paused {
+                cy += 2.0;
+                for line in wrap_modal_text_with_advance(
+                    t(lang, StrKey::SettingsHistoryEncryptPausedWarning),
+                    inner_w,
+                    0.82,
+                    ui_char_w,
+                ) {
+                    scroll_labels.push(ModalLabelVisual {
+                        x: pad,
+                        y: cy,
+                        max_w: inner_w,
+                        text: line,
+                        bold: true,
+                        muted: false,
+                        danger: true,
+                        scale: 0.82,
+                    });
+                    cy += small_line_h;
+                }
             }
             cy += 4.0;
             let max_screen = MAX_HISTORY_SCREEN_MAX_LINES.to_string();

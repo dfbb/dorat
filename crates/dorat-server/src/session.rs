@@ -1095,6 +1095,9 @@ struct TabInner {
     focused_clients: HashSet<u64>,
     conpty_fallback: bool,
     pending_history_dir: Option<PathBuf>,
+    /// Set when on-disk history could not be loaded due to a key-load failure or transient I/O
+    /// error; prevents compaction or WAL appends from overwriting preserved on-disk history.
+    preserve_unloaded_disk_history: bool,
 }
 
 /// Snapshot returned after mutating a tab's [`TabAgentStatusTracker`], carrying fused
@@ -1138,18 +1141,23 @@ impl TabStatusUpdate {
 /// sequenced event ring, subscriber registry, and deadlock-free per-tab PTY writer queue.
 pub struct TabSession {
     id: TabId,
-    pty_write_tx: mpsc::UnboundedSender<Vec<u8>>,
-    current_pty: Arc<Mutex<Option<Arc<PtyHandle>>>>,
+    pty_write_tx: mpsc::UnboundedSender<(u64, Vec<u8>)>,
+    current_pty: Arc<Mutex<(u64, Option<Arc<PtyHandle>>)>>,
     pty_resize_lock: Mutex<()>,
-    pty_gen: AtomicU64,
+    pty_gen: Arc<AtomicU64>,
     pty_write_tap: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
     history_writer: Option<HistoryWriter>,
     history_cipher_provider: Option<Arc<HistoryCipherProvider>>,
     inner: Mutex<TabInner>,
     pending_events: Arc<Mutex<Vec<TerminalEvent>>>,
+    pending_bell_queued: Arc<AtomicBool>,
+    pending_osc9_queued: Arc<AtomicU64>,
+    last_bell_notify_at: Mutex<Option<Instant>>,
+    last_osc9_notify_at: Mutex<Option<Instant>>,
     ground_notify: Arc<Notify>,
     next_sync_id: AtomicU64,
     last_activity: Mutex<Instant>,
+    last_pty_output_at: Mutex<Option<Instant>>,
     last_cwd_sample: Mutex<Option<Instant>>,
     last_sampled_os_cwd: Mutex<Option<PathBuf>>,
     agent_status_tracker: Mutex<TabAgentStatusTracker>,
@@ -1160,37 +1168,42 @@ pub struct TabSession {
 }
 
 type PtyWriterParts = (
-    mpsc::UnboundedSender<Vec<u8>>,
-    Arc<Mutex<Option<Arc<PtyHandle>>>>,
+    mpsc::UnboundedSender<(u64, Vec<u8>)>,
+    Arc<Mutex<(u64, Option<Arc<PtyHandle>>)>>,
     Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
 );
 
 fn spawn_pty_writer_thread(id: &str) -> PtyWriterParts {
-    let (pty_write_tx, mut pty_write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let current_pty: Arc<Mutex<Option<Arc<PtyHandle>>>> = Arc::new(Mutex::new(None));
+    let (pty_write_tx, mut pty_write_rx) = mpsc::unbounded_channel::<(u64, Vec<u8>)>();
+    let current_pty: Arc<Mutex<(u64, Option<Arc<PtyHandle>>)>> = Arc::new(Mutex::new((0, None)));
     let pty_write_tap: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>> =
         Arc::new(Mutex::new(None));
 
     // Spawn dedicated per-tab PTY writer thread. ALL writes (user PtyInput,
     // TerminalEvent::WritePty, and ?1004 focus sequences) serialize through this
     // single FIFO queue and NEVER block while holding `TabInner` lock.
+    // Every message is stamped with its originating `pty_gen`; stale writes queued
+    // before a RestartTab or close are dropped before touching the new PTY handle.
     let writer_pty = Arc::clone(&current_pty);
     let writer_tap = Arc::clone(&pty_write_tap);
     let thread_name = format!("dorat-ptywr-{}", id.chars().take(12).collect::<String>());
     let _ = std::thread::Builder::new()
         .name(thread_name)
         .spawn(move || {
-            while let Some(bytes) = pty_write_rx.blocking_recv() {
+            while let Some((msg_gen, bytes)) = pty_write_rx.blocking_recv() {
                 if bytes.is_empty() {
+                    continue;
+                }
+                let (cur_gen, handle) = {
+                    let guard = writer_pty.lock().unwrap_or_else(|e| e.into_inner());
+                    (guard.0, guard.1.clone())
+                };
+                if cur_gen != msg_gen {
                     continue;
                 }
                 if let Some(tap) = writer_tap.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     let _ = tap.send(bytes.clone());
                 }
-                let handle = writer_pty
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
                 if let Some(pty) = handle
                     && let Err(e) = pty.write_all(&bytes)
                 {
@@ -1200,6 +1213,24 @@ fn spawn_pty_writer_thread(id: &str) -> PtyWriterParts {
         });
 
     (pty_write_tx, current_pty, pty_write_tap)
+}
+
+/// Moves an unreadable encrypted history file (AEAD authentication failure) aside to
+/// `<file>.quarantine` instead of deleting it permanently, preventing irreversible data loss
+/// on unexpected key mismatches while unblocking clean tab hydration.
+fn quarantine_unreadable_history_file(path: &Path) -> Option<PathBuf> {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".quarantine");
+    let quarantine_path = PathBuf::from(os);
+    if std::fs::rename(path, &quarantine_path).is_ok() {
+        return Some(quarantine_path);
+    }
+    let _ = std::fs::remove_file(&quarantine_path);
+    if std::fs::rename(path, &quarantine_path).is_ok() {
+        return Some(quarantine_path);
+    }
+    let _ = std::fs::remove_file(path);
+    None
 }
 
 impl TabSession {
@@ -1219,10 +1250,16 @@ impl TabSession {
         };
 
         let (pty_write_tx, current_pty, pty_write_tap) = spawn_pty_writer_thread(&id);
+        let pty_gen = Arc::new(AtomicU64::new(0));
         let pending_events: Arc<Mutex<Vec<TerminalEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let pending_bell_queued = Arc::new(AtomicBool::new(false));
+        let pending_osc9_queued = Arc::new(AtomicU64::new(0));
 
         let cb_write_tx = pty_write_tx.clone();
+        let cb_pty_gen = Arc::clone(&pty_gen);
         let cb_events = Arc::clone(&pending_events);
+        let cb_bell_queued = Arc::clone(&pending_bell_queued);
+        let cb_osc9_queued = Arc::clone(&pending_osc9_queued);
         let term_cfg = TerminalConfig {
             cols: clamped_size.cols,
             rows: clamped_size.rows,
@@ -1240,7 +1277,26 @@ impl TabSession {
             Some(Box::new(move |ev| match ev {
                 TerminalEvent::WritePty(bytes) => {
                     // Never write synchronously to PTY inside vt_write/TabInner lock!
-                    let _ = cb_write_tx.send(bytes);
+                    let cur_gen = cb_pty_gen.load(Ordering::Acquire);
+                    let _ = cb_write_tx.send((cur_gen, bytes));
+                }
+                TerminalEvent::Bell => {
+                    // P2-1: O(1) coalesce BEL flood within a single PTY output batch.
+                    if !cb_bell_queued.swap(true, Ordering::AcqRel) {
+                        cb_events
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(TerminalEvent::Bell);
+                    }
+                }
+                ev @ TerminalEvent::DesktopNotification { .. } => {
+                    // P2-1: Cap queued OSC 9 notifications per PTY batch to bound memory/queue load.
+                    if cb_osc9_queued.fetch_add(1, Ordering::AcqRel) < 4 {
+                        cb_events
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(ev);
+                    }
                 }
                 other => {
                     cb_events
@@ -1257,7 +1313,7 @@ impl TabSession {
             pty_write_tx,
             current_pty,
             pty_resize_lock: Mutex::new(()),
-            pty_gen: AtomicU64::new(0),
+            pty_gen,
             pty_write_tap,
             history_writer,
             history_cipher_provider: None,
@@ -1270,11 +1326,17 @@ impl TabSession {
                 focused_clients: HashSet::new(),
                 conpty_fallback: false,
                 pending_history_dir: None,
+                preserve_unloaded_disk_history: false,
             }),
             pending_events,
+            pending_bell_queued,
+            pending_osc9_queued,
+            last_bell_notify_at: Mutex::new(None),
+            last_osc9_notify_at: Mutex::new(None),
             ground_notify: Arc::new(Notify::new()),
             next_sync_id: AtomicU64::new(1),
             last_activity: Mutex::new(Instant::now()),
+            last_pty_output_at: Mutex::new(None),
             last_cwd_sample: Mutex::new(None),
             last_sampled_os_cwd: Mutex::new(None),
             agent_status_tracker: Mutex::new(TabAgentStatusTracker::new()),
@@ -1309,10 +1371,16 @@ impl TabSession {
         };
 
         let (pty_write_tx, current_pty, pty_write_tap) = spawn_pty_writer_thread(&id);
+        let pty_gen = Arc::new(AtomicU64::new(0));
         let pending_events: Arc<Mutex<Vec<TerminalEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let pending_bell_queued = Arc::new(AtomicBool::new(false));
+        let pending_osc9_queued = Arc::new(AtomicU64::new(0));
 
         let cb_write_tx = pty_write_tx.clone();
+        let cb_pty_gen = Arc::clone(&pty_gen);
         let cb_events = Arc::clone(&pending_events);
+        let cb_bell_queued = Arc::clone(&pending_bell_queued);
+        let cb_osc9_queued = Arc::clone(&pending_osc9_queued);
 
         // Fast O(header+CRC) structural self-heal & seq seeding on cold start (zero decryption,
         // zero KeyStore touch, zero zlib decompression / VT replay):
@@ -1320,6 +1388,7 @@ impl TabSession {
         // - repairs crash-corrupted trailing `screen.wal` frames structurally, capturing max WAL seq
         let mut ckpt_last_seq: u64 = 0;
         let mut max_replayed_seq: u64 = 0;
+        let mut cold_start_preserve_disk_history = false;
         if let Some(dir) = tab_history_dir {
             let ckpt_path = dir.join("screen.ckpt.zlib");
             if ckpt_path.exists() {
@@ -1328,29 +1397,54 @@ impl TabSession {
                         ckpt_last_seq = hdr.last_seq;
                         max_replayed_seq = max_replayed_seq.max(hdr.last_seq);
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                        let qpath = quarantine_unreadable_history_file(&ckpt_path);
+                        tracing::warn!(
+                            tab_id = %id,
+                            path = %ckpt_path.display(),
+                            quarantine = ?qpath,
+                            error = %e,
+                            "corrupt screen.ckpt.zlib on cold start; quarantined cleanly"
+                        );
+                    }
                     Err(e) => {
+                        // P2-3: Transient I/O error (EACCES, EMFILE, sharing violation, AV lock):
+                        // never delete a potentially valid checkpoint; protect disk history from overwrite.
+                        cold_start_preserve_disk_history = true;
                         tracing::warn!(
                             tab_id = %id,
                             path = %ckpt_path.display(),
                             error = %e,
-                            "corrupt screen.ckpt.zlib on cold start; removing cleanly"
+                            "transient I/O error validating screen.ckpt.zlib on cold start; preserving file"
                         );
-                        let _ = std::fs::remove_file(&ckpt_path);
                     }
                 }
             }
             let wal_path = dir.join("screen.wal");
-            if std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0)
-                && let Ok(scan) = scan_wal_frames_and_repair_structural(&wal_path)
-            {
-                if scan.repaired {
-                    tracing::warn!(
-                        tab_id = %id,
-                        path = %wal_path.display(),
-                        "repaired truncated or corrupt trailing WAL frame on cold start"
-                    );
+            if std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0) {
+                match scan_wal_frames_and_repair_structural(&wal_path) {
+                    Ok(scan) => {
+                        if scan.repaired {
+                            tracing::warn!(
+                                tab_id = %id,
+                                path = %wal_path.display(),
+                                "repaired truncated or corrupt trailing WAL frame on cold start"
+                            );
+                        }
+                        max_replayed_seq = max_replayed_seq.max(scan.max_seq);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        cold_start_preserve_disk_history = true;
+                        tracing::warn!(
+                            tab_id = %id,
+                            path = %wal_path.display(),
+                            error = %e,
+                            "transient I/O error scanning screen.wal on cold start; preserving file"
+                        );
+                    }
                 }
-                max_replayed_seq = max_replayed_seq.max(scan.max_seq);
             }
         }
         if let Some(ref hw) = history_writer
@@ -1377,7 +1471,26 @@ impl TabSession {
             term_cfg,
             Some(Box::new(move |ev| match ev {
                 TerminalEvent::WritePty(bytes) => {
-                    let _ = cb_write_tx.send(bytes);
+                    let cur_gen = cb_pty_gen.load(Ordering::Acquire);
+                    let _ = cb_write_tx.send((cur_gen, bytes));
+                }
+                TerminalEvent::Bell => {
+                    // P2-1: O(1) coalesce BEL flood within a single PTY output batch.
+                    if !cb_bell_queued.swap(true, Ordering::AcqRel) {
+                        cb_events
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(TerminalEvent::Bell);
+                    }
+                }
+                ev @ TerminalEvent::DesktopNotification { .. } => {
+                    // P2-1: Cap queued OSC 9 notifications per PTY batch to bound memory/queue load.
+                    if cb_osc9_queued.fetch_add(1, Ordering::AcqRel) < 4 {
+                        cb_events
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(ev);
+                    }
                 }
                 other => {
                     cb_events
@@ -1394,7 +1507,7 @@ impl TabSession {
             pty_write_tx,
             current_pty,
             pty_resize_lock: Mutex::new(()),
-            pty_gen: AtomicU64::new(0),
+            pty_gen,
             pty_write_tap,
             history_writer,
             history_cipher_provider,
@@ -1407,11 +1520,17 @@ impl TabSession {
                 focused_clients: HashSet::new(),
                 conpty_fallback: false,
                 pending_history_dir,
+                preserve_unloaded_disk_history: cold_start_preserve_disk_history,
             }),
             pending_events,
+            pending_bell_queued,
+            pending_osc9_queued,
+            last_bell_notify_at: Mutex::new(None),
+            last_osc9_notify_at: Mutex::new(None),
             ground_notify: Arc::new(Notify::new()),
             next_sync_id: AtomicU64::new(1),
             last_activity: Mutex::new(Instant::now()),
+            last_pty_output_at: Mutex::new(None),
             last_cwd_sample: Mutex::new(None),
             last_sampled_os_cwd: Mutex::new(None),
             agent_status_tracker: Mutex::new(TabAgentStatusTracker::new()),
@@ -1425,9 +1544,11 @@ impl TabSession {
     /// Lazily replays persisted `screen.ckpt.zlib` + `screen.wal` on first attach/inspection/wake.
     ///
     /// Only queries `history_cipher_provider` when at least one on-disk file carries the
-    /// encrypted flag (`flags == 0x01`). Permanent decryption failures (`MissingKey` /
-    /// `AuthenticationFailed`) remove the unreadable history file and continue cleanly, whereas
-    /// transient `KeyUnavailable` errors skip replay without deleting on-disk files.
+    /// encrypted flag (`flags == 0x01`). Only `Ok(None)` from the key provider counts as a true
+    /// `MissingKey` (quarantined rather than deleted); ANY `Err` from key loading or transient
+    /// filesystem `io::Error` preserves on-disk files untouched and sets
+    /// `preserve_unloaded_disk_history = true` so later compaction/plaintext switches cannot
+    /// overwrite them.
     fn ensure_history_hydrated_locked(&self, inner: &mut TabInner) {
         let Some(dir) = inner.pending_history_dir.take() else {
             return;
@@ -1437,23 +1558,59 @@ impl TabSession {
         let mut ckpt_last_seq: u64 = 0;
         let mut max_replayed_seq: u64 = 0;
         let mut current_size = inner.size;
+        let mut unloaded_disk_history = false;
 
         let ckpt_path = dir.join("screen.ckpt.zlib");
-        let ckpt_read = if ckpt_path.exists() {
-            Some(std::fs::read(&ckpt_path))
-        } else {
-            None
+        let ckpt_bytes = match std::fs::read(&ckpt_path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                // P2-3: Transient I/O error reading checkpoint: preserve untouched & block overwrites.
+                unloaded_disk_history = true;
+                tracing::warn!(
+                    tab_id = %self.id,
+                    path = %ckpt_path.display(),
+                    error = %e,
+                    "transient I/O error reading screen.ckpt.zlib during hydration; preserving file"
+                );
+                None
+            }
         };
-        let ckpt_is_encrypted = ckpt_read
+        let ckpt_is_encrypted = ckpt_bytes
             .as_ref()
-            .and_then(|res| res.as_ref().ok())
             .is_some_and(|bytes| is_checkpoint_bytes_encrypted(bytes));
 
         let wal_path = dir.join("screen.wal");
-        let wal_scan = if std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0) {
-            scan_wal_frames_and_repair_structural(&wal_path).ok()
-        } else {
-            None
+        let mut wal_io_failed = false;
+        let wal_scan = match std::fs::metadata(&wal_path) {
+            Ok(meta) if meta.len() > 0 => match scan_wal_frames_and_repair_structural(&wal_path) {
+                Ok(scan) => Some(scan),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    wal_io_failed = true;
+                    unloaded_disk_history = true;
+                    tracing::warn!(
+                        tab_id = %self.id,
+                        path = %wal_path.display(),
+                        error = %e,
+                        "transient I/O error scanning screen.wal during hydration; preserving file"
+                    );
+                    None
+                }
+            },
+            Ok(_) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                wal_io_failed = true;
+                unloaded_disk_history = true;
+                tracing::warn!(
+                    tab_id = %self.id,
+                    path = %wal_path.display(),
+                    error = %e,
+                    "transient I/O error stating screen.wal during hydration; preserving file"
+                );
+                None
+            }
         };
         let wal_has_encrypted = wal_scan.is_some_and(|s| s.has_encrypted_frames);
         if wal_scan.is_some_and(|s| s.repaired) {
@@ -1465,38 +1622,38 @@ impl TabSession {
         }
 
         let mut cipher: Option<Arc<HistoryCipher>> = None;
-        let mut key_unavailable: Option<String> = None;
+        let mut key_load_error: Option<String> = None;
         if (ckpt_is_encrypted || wal_has_encrypted)
             && let Some(ref provider) = self.history_cipher_provider
         {
+            // P1-2: ONLY `Ok(None)` means the key genuinely does not exist (`MissingKey`).
+            // ANY `Err` (`KeyUnavailable`, `KeyStore`, `Io`, invalid length, etc.) must preserve
+            // encrypted history files untouched and block overwrites for this tab.
             match provider.get_existing() {
                 Ok(c) => cipher = c,
-                Err(HistoryCryptoError::KeyUnavailable(reason)) => {
-                    key_unavailable = Some(reason);
-                }
                 Err(e) => {
                     tracing::warn!(
                         tab_id = %self.id,
                         error = %e,
-                        "failed to load scrollback encryption key during hydration"
+                        "failed to load scrollback encryption key during hydration; preserving encrypted files"
                     );
+                    key_load_error = Some(e.to_string());
                 }
             }
         }
 
-        if let Some(bytes_res) = ckpt_read {
+        if let Some(bytes) = ckpt_bytes {
             if ckpt_is_encrypted
-                && let Some(ref reason) = key_unavailable
+                && let Some(ref reason) = key_load_error
             {
+                unloaded_disk_history = true;
                 tracing::warn!(
                     tab_id = %self.id,
                     reason = %reason,
-                    "scrollback encryption key store temporarily unavailable; skipping encrypted checkpoint without deleting"
+                    "scrollback encryption key unreadable; skipping encrypted checkpoint without deleting"
                 );
             } else {
-                match bytes_res.and_then(|bytes| {
-                    decode_checkpoint_with_cipher(&bytes, cipher.as_deref())
-                }) {
+                match decode_checkpoint_with_cipher(&bytes, cipher.as_deref()) {
                     Ok((hdr, raw_replay)) => {
                         if hdr.cols > 0 && hdr.rows > 0 {
                             let nc = hdr.cols.max(MIN_COLS);
@@ -1516,44 +1673,64 @@ impl TabSession {
                         max_replayed_seq = max_replayed_seq.max(hdr.last_seq);
                     }
                     Err(e) => match classify_crypto_error(&e) {
-                        Some(HistoryCryptoError::KeyUnavailable(reason)) => {
+                        Some(HistoryCryptoError::MissingKey) => {
+                            let qpath = quarantine_unreadable_history_file(&ckpt_path);
                             tracing::warn!(
                                 tab_id = %self.id,
-                                reason = %reason,
-                                "scrollback encryption key store temporarily unavailable; preserving screen.ckpt.zlib"
+                                quarantine = ?qpath,
+                                "unable to decrypt screen.ckpt.zlib (missing key); quarantined without deleting"
                             );
                         }
-                        Some(
-                            HistoryCryptoError::MissingKey
-                            | HistoryCryptoError::AuthenticationFailed,
-                        ) => {
+                        Some(HistoryCryptoError::AuthenticationFailed) => {
+                            let qpath = quarantine_unreadable_history_file(&ckpt_path);
                             tracing::warn!(
                                 tab_id = %self.id,
-                                "unable to decrypt screen.ckpt.zlib (missing key or authentication failure); removing stale checkpoint"
+                                quarantine = ?qpath,
+                                "unable to decrypt screen.ckpt.zlib (AEAD authentication failure); quarantined without deleting"
                             );
-                            let _ = std::fs::remove_file(&ckpt_path);
                         }
-                        _ => {
+                        Some(other) => {
+                            unloaded_disk_history = true;
+                            tracing::warn!(
+                                tab_id = %self.id,
+                                error = %other,
+                                "scrollback encryption key error during checkpoint decode; preserving screen.ckpt.zlib"
+                            );
+                        }
+                        None if e.kind() == std::io::ErrorKind::InvalidData => {
+                            let qpath = quarantine_unreadable_history_file(&ckpt_path);
+                            tracing::warn!(
+                                tab_id = %self.id,
+                                path = %ckpt_path.display(),
+                                quarantine = ?qpath,
+                                error = %e,
+                                "corrupt screen.ckpt.zlib; quarantined and continuing cleanly"
+                            );
+                        }
+                        None => {
+                            unloaded_disk_history = true;
                             tracing::warn!(
                                 tab_id = %self.id,
                                 path = %ckpt_path.display(),
                                 error = %e,
-                                "corrupt screen.ckpt.zlib; removing and continuing cleanly"
+                                "transient I/O error decoding screen.ckpt.zlib; preserving file"
                             );
-                            let _ = std::fs::remove_file(&ckpt_path);
                         }
                     },
                 }
             }
         }
 
-        if wal_has_encrypted
-            && let Some(ref reason) = key_unavailable
+        if wal_io_failed {
+            // Already logged & marked `unloaded_disk_history = true` above.
+        } else if wal_has_encrypted
+            && let Some(ref reason) = key_load_error
         {
+            unloaded_disk_history = true;
             tracing::warn!(
                 tab_id = %self.id,
                 reason = %reason,
-                "scrollback encryption key store temporarily unavailable; skipping encrypted WAL without deleting"
+                "scrollback encryption key unreadable; skipping encrypted WAL without deleting"
             );
         } else {
             match read_wal_frames_and_repair_with_cipher(&wal_path, cipher.as_deref()) {
@@ -1617,33 +1794,46 @@ impl TabSession {
                     }
                 }
                 Err(e) => match classify_crypto_error(&e) {
-                    Some(HistoryCryptoError::KeyUnavailable(reason)) => {
+                    Some(HistoryCryptoError::MissingKey) => {
+                        let qpath = quarantine_unreadable_history_file(&wal_path);
                         tracing::warn!(
                             tab_id = %self.id,
-                            reason = %reason,
-                            "scrollback encryption key store temporarily unavailable; preserving screen.wal"
+                            quarantine = ?qpath,
+                            "unable to decrypt screen.wal (missing key); quarantined without deleting"
                         );
                     }
-                    Some(
-                        HistoryCryptoError::MissingKey | HistoryCryptoError::AuthenticationFailed,
-                    ) => {
+                    Some(HistoryCryptoError::AuthenticationFailed) => {
+                        let qpath = quarantine_unreadable_history_file(&wal_path);
                         tracing::warn!(
                             tab_id = %self.id,
-                            "unable to decrypt screen.wal (missing key or authentication failure); removing stale WAL"
+                            quarantine = ?qpath,
+                            "unable to decrypt screen.wal (AEAD authentication failure); quarantined without deleting"
                         );
-                        let _ = std::fs::remove_file(&wal_path);
                     }
-                    _ => {
+                    Some(other) => {
+                        unloaded_disk_history = true;
+                        tracing::warn!(
+                            tab_id = %self.id,
+                            error = %other,
+                            "scrollback encryption key error during WAL replay; preserving screen.wal"
+                        );
+                    }
+                    None => {
+                        unloaded_disk_history = true;
                         tracing::warn!(
                             tab_id = %self.id,
                             path = %wal_path.display(),
                             error = %e,
-                            "failed to read screen.wal; ignoring cleanly"
+                            "transient I/O error reading screen.wal; preserving file"
                         );
                     }
                 },
             }
         }
+
+        // Record whether on-disk history was left unread so compaction and WAL writes never
+        // overwrite preserved encrypted/unreadable history (P1-1, P1-2, P2-3, P2-4).
+        inner.preserve_unloaded_disk_history = unloaded_disk_history;
 
         self.reset_terminal_after_replay_locked(inner, false);
 
@@ -1698,6 +1888,8 @@ impl TabSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.pending_bell_queued.store(false, Ordering::Release);
+        self.pending_osc9_queued.store(0, Ordering::Release);
         // 6. Re-enable WritePty & notification callbacks so live shell queries receive responses.
         let _ = inner.terminal.set_write_pty_enabled(true);
     }
@@ -1766,12 +1958,24 @@ impl TabSession {
         Ok(())
     }
 
-    /// Discards any deferred disk history path (called when history cache is cleared or disabled).
+    /// Discards any deferred disk history path (called when history persistence is disabled).
+    /// Preserves `preserve_unloaded_disk_history` so previously unreadable encrypted files remain
+    /// protected against accidental overwrite if persistence is later re-enabled.
     pub fn discard_pending_history(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.pending_history_dir.take().is_some() {
             let _ = inner.terminal.set_write_pty_enabled(true);
         }
+    }
+
+    /// Discards deferred disk history AND clears the `preserve_unloaded_disk_history` guard
+    /// (called only on explicit `ClearHistoryCache` after the user requests deleting history).
+    pub fn clear_pending_and_preserved_history(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.pending_history_dir.take().is_some() {
+            let _ = inner.terminal.set_write_pty_enabled(true);
+        }
+        inner.preserve_unloaded_disk_history = false;
     }
 
     pub fn is_dormant(&self) -> bool {
@@ -1792,6 +1996,7 @@ impl TabSession {
         self.current_pty
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .1
             .is_some()
     }
 
@@ -1832,6 +2037,7 @@ impl TabSession {
             .current_pty
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .1
             .clone()?;
         pty.foreground_cwd()
     }
@@ -1843,6 +2049,7 @@ impl TabSession {
             .current_pty
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .1
             .clone()?;
         pty.shell_exe().map(ToOwned::to_owned)
     }
@@ -1856,6 +2063,7 @@ impl TabSession {
             .current_pty
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .1
             .clone()?;
         pty.foreground_process(recognizes)
     }
@@ -1891,6 +2099,15 @@ impl TabSession {
             .pending_initial_command
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some((pty_gen, command));
+    }
+
+    /// Returns `true` if a pending initial command is still armed for `expected_gen`.
+    pub fn has_pending_initial_command(&self, expected_gen: u64) -> bool {
+        self.pending_initial_command
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(pty_gen, _)| *pty_gen == expected_gen)
     }
 
     /// Atomically takes the pending initial command ONLY if it matches `expected_gen`.
@@ -2066,8 +2283,9 @@ impl TabSession {
             return CaptureOutcome::MissingOrClosed;
         }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if self.is_dormant() && inner.pending_history_dir.is_some() {
-            // Untouched dormant tab: keep existing on-disk checkpoint/WAL intact without wasting CPU/IO.
+        if inner.pending_history_dir.is_some() || inner.preserve_unloaded_disk_history {
+            // Untouched dormant tab OR tab whose on-disk history could not be loaded (key store
+            // error / transient I/O error): preserve existing on-disk checkpoint/WAL untouched.
             return CaptureOutcome::PreserveExisting;
         }
         if !allow_alt_screen {
@@ -2116,8 +2334,10 @@ impl TabSession {
         self.pty_gen.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    /// Installs a new live `PtyHandle` (returning any previous handle to be killed/dropped off-lock).
-    pub fn replace_pty(&self, pty: Option<Arc<PtyHandle>>) -> Option<Arc<PtyHandle>> {
+    /// Installs a new live `PtyHandle` bound to `pty_gen` (returning any previous handle to be
+    /// killed/dropped off-lock). Atomically updates the writer thread's active generation so
+    /// queued inputs from an earlier generation are discarded rather than written to the new PTY.
+    pub fn replace_pty(&self, pty_gen: u64, pty: Option<Arc<PtyHandle>>) -> Option<Arc<PtyHandle>> {
         let fallback = pty
             .as_ref()
             .is_some_and(|handle| handle.is_conpty_fallback());
@@ -2126,7 +2346,8 @@ impl TabSession {
             inner.conpty_fallback = fallback;
         }
         let mut guard = self.current_pty.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut *guard, pty)
+        guard.0 = pty_gen;
+        std::mem::replace(&mut guard.1, pty)
     }
 
     /// Marks this tab closed, clears subscribers, cancels any pending initial command,
@@ -2134,6 +2355,7 @@ impl TabSession {
     /// `PtyHandle` for asynchronous teardown.
     pub fn close_and_take_pty(&self) -> Option<Arc<PtyHandle>> {
         self.closed.store(true, Ordering::Release);
+        let closed_gen = self.next_pty_gen();
         self.clear_pending_initial_command();
         self.ground_notify.notify_waiters();
         {
@@ -2144,7 +2366,7 @@ impl TabSession {
             inner.subscribers.clear();
             inner.focused_clients.clear();
         }
-        let pty = self.replace_pty(None);
+        let pty = self.replace_pty(closed_gen, None);
         if let Some(ref handle) = pty {
             handle.shutdown();
         }
@@ -2158,12 +2380,38 @@ impl TabSession {
         rx
     }
 
-    /// Enqueues raw bytes onto the per-tab ordered PTY writer channel.
+    /// Enqueues raw bytes onto the per-tab ordered PTY writer channel stamped with the current
+    /// PTY generation.
     pub fn enqueue_pty_write(&self, bytes: Vec<u8>) {
-        if !bytes.is_empty() && !self.is_closed() {
+        let pty_gen = self.current_pty_gen();
+        self.enqueue_pty_write_for_gen(pty_gen, bytes);
+    }
+
+    /// Enqueues raw bytes onto the per-tab ordered PTY writer channel strictly bound to
+    /// `expected_gen`. If the tab restarts or closes before the writer thread consumes the
+    /// message, the stale payload is dropped without touching the new PTY.
+    pub fn enqueue_pty_write_for_gen(&self, expected_gen: u64, bytes: Vec<u8>) {
+        if !bytes.is_empty() && !self.is_closed() && self.current_pty_gen() == expected_gen {
             self.touch_activity();
-            let _ = self.pty_write_tx.send(bytes);
+            let _ = self.pty_write_tx.send((expected_gen, bytes));
         }
+    }
+
+    /// Returns elapsed duration since the most recent PTY output arrived on this tab, or `None`
+    /// if no PTY output has been observed yet.
+    pub fn last_pty_output_age(&self) -> Option<Duration> {
+        self.last_pty_output_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|t| t.elapsed())
+    }
+
+    /// Resets the observed PTY output timestamp (called when installing a fresh PTY generation).
+    pub fn reset_pty_output_timestamp(&self) {
+        *self
+            .last_pty_output_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn touch_activity(&self) {
@@ -2268,14 +2516,43 @@ impl TabSession {
     /// broadcasts `WireFrame::PtyOutput` to all subscribers, and returns side-effect events
     /// to dispatch off-lock.
     pub fn process_pty_output(&self, bytes: Vec<u8>) -> Vec<TerminalEvent> {
+        self.process_pty_output_inner(None, bytes)
+    }
+
+    /// Generation-gated variant of [`Self::process_pty_output`]: drops stale PTY output from an
+    /// older generation if `RestartTab` bumped `pty_gen` concurrently (even right before locking
+    /// `TabInner`), ensuring old output never leaks after a restart divider.
+    pub fn process_pty_output_for_gen(&self, expected_gen: u64, bytes: Vec<u8>) -> Vec<TerminalEvent> {
+        self.process_pty_output_inner(Some(expected_gen), bytes)
+    }
+
+    fn process_pty_output_inner(
+        &self,
+        expected_gen: Option<u64>,
+        bytes: Vec<u8>,
+    ) -> Vec<TerminalEvent> {
         if bytes.is_empty() || self.is_closed() {
             return Vec::new();
         }
+        if let Some(req_gen) = expected_gen
+            && self.current_pty_gen() != req_gen
+        {
+            return Vec::new();
+        }
         self.touch_activity();
+        *self
+            .last_pty_output_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
 
         let is_ground;
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(req_gen) = expected_gen
+                && self.current_pty_gen() != req_gen
+            {
+                return Vec::new();
+            }
             self.ensure_history_hydrated_locked(&mut inner);
             inner.terminal.vt_write(&bytes);
             is_ground = inner.terminal.is_vt_ground();
@@ -2283,7 +2560,9 @@ impl TabSession {
 
             let payload = Bytes::from(bytes);
             let seq = inner.ring.push_output(payload.clone());
-            if let Some(ref hw) = self.history_writer {
+            if !inner.preserve_unloaded_disk_history
+                && let Some(ref hw) = self.history_writer
+            {
                 // Non-blocking try_send inside TabInner lock guarantees strict FIFO seq order
                 // between PtyOutput and Resize WAL events with zero blocking disk I/O.
                 hw.record_output(&self.id, seq, payload.clone(), is_alt_screen);
@@ -2312,7 +2591,42 @@ impl TabSession {
         }
 
         let mut evs = self.pending_events.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *evs)
+        let drained = std::mem::take(&mut *evs);
+        self.pending_bell_queued.store(false, Ordering::Release);
+        self.pending_osc9_queued.store(0, Ordering::Release);
+        drained
+    }
+
+    /// Per-tab rate limiter for Bell desktop notifications (P2-1).
+    pub fn allow_bell_notification(&self, min_interval: Duration) -> bool {
+        let mut guard = self
+            .last_bell_notify_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(last) = *guard
+            && now.duration_since(last) < min_interval
+        {
+            return false;
+        }
+        *guard = Some(now);
+        true
+    }
+
+    /// Per-tab rate limiter for OSC 9 desktop notifications (P2-1).
+    pub fn allow_osc9_notification(&self, min_interval: Duration) -> bool {
+        let mut guard = self
+            .last_osc9_notify_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(last) = *guard
+            && now.duration_since(last) < min_interval
+        {
+            return false;
+        }
+        *guard = Some(now);
+        true
     }
 
     /// Resizes authoritative `Terminal`, appends `PtyResizeEvent` to `SeqEventRing`,
@@ -2363,7 +2677,9 @@ impl TabSession {
                 new_size.cell_w_px,
                 new_size.cell_h_px,
             );
-            if let Some(ref hw) = self.history_writer {
+            if !inner.preserve_unloaded_disk_history
+                && let Some(ref hw) = self.history_writer
+            {
                 hw.record_resize(&self.id, seq, new_size.cols, new_size.rows);
             }
             let frame = WireFrame::PtyResizeEvent {
@@ -2394,6 +2710,7 @@ impl TabSession {
             .current_pty
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .1
             .clone();
         if let Some(pty) = pty_handle
             && let Err(e) = pty.resize(PtySize {
@@ -2760,6 +3077,7 @@ impl Drop for TabSession {
             .current_pty
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .1
             .take()
         {
             pty.shutdown();

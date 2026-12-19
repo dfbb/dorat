@@ -364,6 +364,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentLocalSaveFailed => "クリップボード画像のローカル保存に失敗しました: {reason}",
         StrKey::AttachmentClipboardDecodeFailed => "クリップボード画像のデコードに失敗しました。",
         StrKey::AttachmentUploadCancelled => "接続が閉じられたため、画像のアップロードがキャンセルされました。",
+        StrKey::AttachmentUnsafeShellPath => "このシェル用にパスを安全にエスケープできません（% や引用符などの未対応の特殊文字が含まれています）。",
 
         // Track 4 + #23: Closed Tab Restore & Rich Close Guard
         StrKey::KeyActionReopenClosedTab => "閉じたタブを開き直す",
@@ -387,6 +388,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsHistoryEncryptOn => "スクロールバックの保存時暗号化: オン",
         StrKey::SettingsHistoryEncryptOff => "スクロールバックの保存時暗号化: オフ",
         StrKey::SettingsHistoryEncryptHint => "永続化された画面スクロールバック（チェックポイントと WAL）を AES-256-GCM で暗号化します。シェル履歴は対象外です。",
+        StrKey::SettingsHistoryEncryptPausedWarning => "システムキーストアが利用できないため、スクロールバックの暗号化書き込みを一時停止しています。既存の暗号化履歴は保持されており、ロック解除後に自動的に再開されます。",
 
         // Track 6: Power, Cursor & Smooth Scroll
         StrKey::SettingsCursorCardTitle => "カーソル",

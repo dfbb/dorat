@@ -255,6 +255,8 @@ pub struct TabMeta {
     pub initial_title: Option<String>,
     pub custom_title: Option<String>,
     pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
     pub exit_state: TabExitState,
     pub attention: bool,
     #[serde(default)]
@@ -892,6 +894,7 @@ impl WorkspaceStore {
             initial_title,
             custom_title: None,
             cwd,
+            shell: None,
             exit_state: TabExitState::Running,
             attention: false,
             agent_status: TabAgentStatus::None,
@@ -1021,6 +1024,7 @@ impl WorkspaceStore {
             initial_title,
             custom_title: None,
             cwd,
+            shell: None,
             exit_state: TabExitState::Running,
             attention: false,
             agent_status: TabAgentStatus::None,
@@ -1452,6 +1456,7 @@ impl WorkspaceStore {
                     initial_title,
                     custom_title: normalize_optional_name(pt.custom_title),
                     cwd: pt.cwd,
+                    shell: None,
                     exit_state: TabExitState::Running,
                     attention: false,
                     agent_status: TabAgentStatus::None,

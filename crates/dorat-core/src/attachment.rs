@@ -19,6 +19,10 @@ pub const MAX_CLIPBOARD_RAW_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_IMAGE_DIMENSION: u32 = 16_384;
 /// Maximum number of dropped files accepted in a single batch.
 pub const MAX_DROP_BATCH_FILES: usize = 16;
+/// Maximum cumulative bytes accepted across a single attachment upload batch (64 MiB).
+/// Strictly below `ATTACHMENT_DIR_MAX_BYTES` (100 MiB) so an in-flight batch can never evict
+/// its own earlier uploaded files during directory budget pruning.
+pub const MAX_ATTACHMENT_BATCH_BYTES: usize = 64 * 1024 * 1024;
 /// Time-to-live for persisted paste attachments before automatic pruning (24 hours).
 pub const ATTACHMENT_TTL_SECS: u64 = 24 * 60 * 60;
 /// Total disk budget for persisted `paste-*` attachments in the paste directory (100 MiB).
@@ -44,6 +48,8 @@ pub enum AttachmentError {
     InvalidDib(String),
     #[error("PNG encoding failed: {0}")]
     PngEncode(String),
+    #[error("path cannot be safely escaped for target shell ({reason}): {path}")]
+    UnsafeShellPath { path: String, reason: String },
     #[error("attachment I/O error: {0}")]
     Io(#[from] io::Error),
 }
@@ -53,6 +59,78 @@ pub enum AttachmentError {
 pub enum ShellOs {
     Posix,
     Windows,
+}
+
+/// Concrete shell syntax family used for shell-accurate path escaping (P2-6 & P2-7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShellFlavor {
+    /// POSIX `sh` / `bash` / `zsh` / `dash` / `ksh` (`'...'` + `$'...'` for controls).
+    Posix,
+    /// `fish` shell (`'...'` escaping `\` and `'`; control bytes outside quotes as `\xHH`).
+    Fish,
+    /// Windows PowerShell (`powershell.exe` / `pwsh.exe`): `'...'` doubling ASCII `'` and
+    /// PowerShell Unicode smart single quotes (`U+2018`..=`U+201B`).
+    PowerShell,
+    /// Windows Command Prompt (`cmd.exe`): `"..."`; rejects `%`, `!`, `"`, and control chars.
+    Cmd,
+}
+
+impl ShellFlavor {
+    pub const fn default_for_os(os: ShellOs) -> Self {
+        match os {
+            ShellOs::Posix => Self::Posix,
+            ShellOs::Windows => Self::PowerShell,
+        }
+    }
+
+    /// Detects an explicit known shell executable or process name (returning `None` for
+    /// non-shell foreground programs such as `claude`, `codex`, `cargo`, or `nvim`).
+    pub fn detect_explicit(shell_spec: &str) -> Option<Self> {
+        let trimmed = shell_spec.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        // Extract argv[0] from command specs like `"C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo`
+        // or `/opt/homebrew/bin/fish -l` or `C:\Windows\System32\cmd.exe /K ...`.
+        let exe_part = if let Some(after_quote) = trimmed.strip_prefix('"') {
+            after_quote.split('"').next().unwrap_or(after_quote)
+        } else if let Some(idx) = trimmed.to_ascii_lowercase().find(".exe") {
+            &trimmed[..idx + 4]
+        } else {
+            trimmed.split_whitespace().next().unwrap_or(trimmed)
+        };
+        let basename = exe_part.rsplit(['/', '\\']).next().unwrap_or(exe_part);
+        let basename = basename.strip_prefix('-').unwrap_or(basename);
+        let lower = basename.to_ascii_lowercase();
+        let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+        match stem {
+            "fish" => Some(Self::Fish),
+            "cmd" | "command" => Some(Self::Cmd),
+            "pwsh" | "pwsh-preview" | "powershell" => Some(Self::PowerShell),
+            "sh" | "bash" | "rbash" | "zsh" | "dash" | "ksh" | "mksh" | "ash" | "tcsh" | "csh" => {
+                Some(Self::Posix)
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves the effective `ShellFlavor` for a tab by checking (in priority order):
+    /// 1. Live foreground process name (if it is itself an explicit shell, e.g. nested `fish` or `cmd`),
+    /// 2. The tab's spawned `shell_exe`,
+    /// 3. Configured/environment fallback shell,
+    /// 4. OS default (`Posix` on Unix, `PowerShell` on Windows).
+    pub fn resolve_for_tab(
+        foreground_process: Option<&str>,
+        tab_shell: Option<&str>,
+        fallback_shell: Option<&str>,
+        fallback_os: ShellOs,
+    ) -> Self {
+        foreground_process
+            .and_then(Self::detect_explicit)
+            .or_else(|| tab_shell.and_then(Self::detect_explicit))
+            .or_else(|| fallback_shell.and_then(Self::detect_explicit))
+            .unwrap_or_else(|| Self::default_for_os(fallback_os))
+    }
 }
 
 impl ShellOs {
@@ -87,7 +165,7 @@ fn is_windows_safe_unquoted_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'\\' | b':' | b'/' | b'-')
 }
 
-/// Escapes a filesystem path for POSIX shells (`sh`/`bash`/`zsh`/`fish`).
+/// Escapes a filesystem path for POSIX Bourne-compatible shells (`sh`/`bash`/`zsh`/`dash`/`ksh`).
 ///
 /// - Strips NUL bytes so they never reach the PTY.
 /// - Safe ASCII paths (`[A-Za-z0-9_./:@+-]`) are returned unquoted.
@@ -146,15 +224,70 @@ pub fn escape_path_for_posix_shell(raw: &str) -> String {
     out
 }
 
-/// Escapes a filesystem path for Windows shells (PowerShell & `cmd.exe`).
+/// Escapes a filesystem path for the `fish` shell (P2-7).
+///
+/// Unlike POSIX Bourne shells, `fish` interprets `\\` and `\'` as escape sequences inside single
+/// quotes and does NOT support `$'...'`. This escaper escapes both `\` and `'` inside `'...'` and
+/// emits ASCII control characters outside quotes using `\xHH` concatenation.
+pub fn escape_path_for_fish(raw: &str) -> String {
+    let cleaned_owned;
+    let s: &str = if raw.contains('\0') {
+        cleaned_owned = raw.replace('\0', "");
+        &cleaned_owned
+    } else {
+        raw
+    };
+
+    if s.is_empty() {
+        return "''".to_string();
+    }
+
+    if s.bytes().all(is_posix_safe_unquoted_byte) {
+        return s.to_string();
+    }
+
+    let mut out = String::with_capacity(s.len() + 4);
+    let mut in_single_quote = false;
+    for ch in s.chars() {
+        let code = ch as u32;
+        if code < 0x20 || code == 0x7f {
+            if in_single_quote {
+                out.push('\'');
+                in_single_quote = false;
+            }
+            use std::fmt::Write as _;
+            let _ = write!(out, "\\x{code:02x}");
+        } else {
+            if !in_single_quote {
+                out.push('\'');
+                in_single_quote = true;
+            }
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '\'' => out.push_str("\\'"),
+                c => out.push(c),
+            }
+        }
+    }
+    if in_single_quote {
+        out.push('\'');
+    }
+    out
+}
+
+fn is_powershell_single_quote(ch: char) -> bool {
+    matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}')
+}
+
+/// Escapes a filesystem path for PowerShell (`powershell.exe` / `pwsh.exe`) (P2-6).
 ///
 /// - Strips NUL and ASCII control characters (`< 0x20`, `0x7F`).
 /// - Safe ASCII paths (`[A-Za-z0-9_.\:/-]`) are returned unquoted.
-/// - Paths containing PowerShell expansion/quoting characters (`$`, `` ` ``, `"`) use
-///   PowerShell single quotes `'...'` with `'` doubled as `''`.
-/// - Other spaced/Unicode paths use `"..."` with trailing-backslash protection so the
-///   closing quote is never escaped.
-pub fn escape_path_for_windows_shell(raw: &str) -> String {
+/// - All other paths use PowerShell single quotes `'...'`, doubling ASCII `'` AND all PowerShell
+///   Unicode smart single-quote delimiters (`U+2018`..=`U+201B`). Inside PowerShell single
+///   quotes, `$`, backticks, `"`, `%VAR%`, `&`, `|`, `;`, trailing `\`, and Unicode smart double
+///   quotes (`U+201C`..=`U+201E`) are strictly literal.
+pub fn escape_path_for_powershell(raw: &str) -> String {
     let cleaned_owned;
     let s: &str = if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
         cleaned_owned = raw
@@ -170,51 +303,123 @@ pub fn escape_path_for_windows_shell(raw: &str) -> String {
     };
 
     if s.is_empty() {
-        return "\"\"".to_string();
+        return "''".to_string();
     }
 
     if s.bytes().all(is_windows_safe_unquoted_byte) {
         return s.to_string();
     }
 
-    if s.contains('$') || s.contains('`') || s.contains('"') {
-        let mut out = String::with_capacity(s.len() + 4);
-        out.push('\'');
-        for ch in s.chars() {
-            if ch == '\'' {
-                out.push_str("''");
-            } else {
-                out.push(ch);
-            }
+    let mut out = String::with_capacity(s.len() + 4);
+    out.push('\'');
+    for ch in s.chars() {
+        if is_powershell_single_quote(ch) {
+            out.push(ch);
+            out.push(ch);
+        } else {
+            out.push(ch);
         }
-        out.push('\'');
-        return out;
+    }
+    out.push('\'');
+    out
+}
+
+/// Escapes a filesystem path for Windows `cmd.exe` (P2-6).
+///
+/// - Rejects characters that `cmd.exe` cannot represent safely inside double quotes without
+///   environment expansion or quote breakout: `%` (`%VAR%` expands inside `"..."`), `!`
+///   (delayed expansion under `cmd /V:ON`), `"` (terminates `"..."` quote toggle), and ASCII
+///   control characters (`< 0x20`, `0x7F`).
+/// - Safe ASCII paths (`[A-Za-z0-9_.\:/-]`) are returned unquoted.
+/// - All other paths (including spaces, `&`, `|`, `^`, `(`, `)`, `$`, `'`, Unicode) are wrapped
+///   in `"..."` with trailing-backslash protection so the closing quote is never escaped.
+pub fn escape_path_for_cmd(raw: &str) -> Result<String, AttachmentError> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(AttachmentError::UnsafeShellPath {
+            path: raw.to_string(),
+            reason: "control characters cannot be safely quoted in cmd.exe".to_string(),
+        });
+    }
+    if raw.is_empty() {
+        return Ok("\"\"".to_string());
+    }
+    if raw.contains('%') {
+        return Err(AttachmentError::UnsafeShellPath {
+            path: raw.to_string(),
+            reason: "'%' triggers environment variable expansion inside quotes in cmd.exe"
+                .to_string(),
+        });
+    }
+    if raw.contains('!') {
+        return Err(AttachmentError::UnsafeShellPath {
+            path: raw.to_string(),
+            reason: "'!' triggers delayed expansion inside quotes in cmd.exe".to_string(),
+        });
+    }
+    if raw.contains('"') {
+        return Err(AttachmentError::UnsafeShellPath {
+            path: raw.to_string(),
+            reason: "'\"' breaks out of double quotes in cmd.exe".to_string(),
+        });
+    }
+    if raw.bytes().all(is_windows_safe_unquoted_byte) {
+        return Ok(raw.to_string());
     }
 
-    // Double-quoted path: protect against trailing backslashes escaping the closing `"`.
-    let trimmed = s.trim_end_matches('\\');
-    let mut out = String::with_capacity(s.len() + 4);
+    let trimmed = raw.trim_end_matches('\\');
+    let mut out = String::with_capacity(raw.len() + 4);
     out.push('"');
     if !trimmed.is_empty() && !trimmed.ends_with(':') {
         out.push_str(trimmed);
     } else {
-        // E.g. weird drive-root or backslash-only with spaces: double trailing backslashes
-        // so Windows argv parsing treats them literally and does not escape the closing quote.
-        let trailing_bs = s.len() - trimmed.len();
+        let trailing_bs = raw.len() - trimmed.len();
         out.push_str(trimmed);
         for _ in 0..(trailing_bs * 2) {
             out.push('\\');
         }
     }
     out.push('"');
-    out
+    Ok(out)
 }
 
-/// Escapes `raw` for the specified shell OS family.
+/// Escapes a filesystem path for Windows PowerShell (legacy OS-only wrapper).
+///
+/// Prefer [`escape_path_for_flavor`] with the tab's resolved [`ShellFlavor`] so `cmd.exe` and
+/// PowerShell use distinct quoting rules.
+pub fn escape_path_for_windows_shell(raw: &str) -> String {
+    escape_path_for_powershell(raw)
+}
+
+/// Escapes `raw` for the specified concrete [`ShellFlavor`].
+pub fn escape_path_for_flavor(raw: &str, flavor: ShellFlavor) -> Result<String, AttachmentError> {
+    match flavor {
+        ShellFlavor::Posix => Ok(escape_path_for_posix_shell(raw)),
+        ShellFlavor::Fish => Ok(escape_path_for_fish(raw)),
+        ShellFlavor::PowerShell => Ok(escape_path_for_powershell(raw)),
+        ShellFlavor::Cmd => escape_path_for_cmd(raw),
+    }
+}
+
+/// Escapes each path for `flavor` and joins them with single ASCII spaces.
+pub fn join_escaped_paths_for_flavor(
+    paths: &[String],
+    flavor: ShellFlavor,
+) -> Result<String, AttachmentError> {
+    let mut out = String::new();
+    for (idx, p) in paths.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push_str(&escape_path_for_flavor(p, flavor)?);
+    }
+    Ok(out)
+}
+
+/// Escapes `raw` for the specified shell OS family (uses default flavor for `os`).
 pub fn escape_shell_path(raw: &str, os: ShellOs) -> String {
     match os {
         ShellOs::Posix => escape_path_for_posix_shell(raw),
-        ShellOs::Windows => escape_path_for_windows_shell(raw),
+        ShellOs::Windows => escape_path_for_powershell(raw),
     }
 }
 

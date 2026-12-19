@@ -318,6 +318,7 @@ pub struct ChromeViewState {
     pub connected_clients: usize,
     pub version_skew_notice: bool,
     pub conpty_fallback: bool,
+    pub history_encryption_paused: bool,
     pub theme_name: String,
     pub available_themes: Vec<String>,
     pub font_family: String,
@@ -367,6 +368,7 @@ impl Default for ChromeViewState {
             connected_clients: 0,
             version_skew_notice: false,
             conpty_fallback: false,
+            history_encryption_paused: false,
             theme_name: "Catppuccin Mocha".to_string(),
             available_themes: Vec::new(),
             font_family: dorat_core::config::default_font_family().to_string(),
@@ -856,6 +858,7 @@ impl ChromeLayout {
             remote_tunnel_logs: &state.remote_tunnel_logs,
             connected_clients: state.connected_clients,
             history_dir_display: &state.history_dir_display,
+            history_encryption_paused: state.history_encryption_paused,
             config: &state.config,
             resolved_theme_name: &state.theme_name,
             status_message: state.status_message.as_deref(),
@@ -1267,6 +1270,9 @@ fn build_settings_popover(
     }
     if state.conpty_fallback {
         notices.push(t(lang, StrKey::ChromeConptyFallback).to_string());
+    }
+    if state.history_encryption_paused {
+        notices.push(t(lang, StrKey::SettingsHistoryEncryptPausedWarning).to_string());
     }
     if state.version_skew_notice {
         notices.push(t(lang, StrKey::ChromeNewerVersionAvailable).to_string());

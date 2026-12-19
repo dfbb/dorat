@@ -364,6 +364,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentLocalSaveFailed => "剪貼簿圖片本機儲存失敗：{reason}",
         StrKey::AttachmentClipboardDecodeFailed => "剪貼簿圖片解碼失敗。",
         StrKey::AttachmentUploadCancelled => "連線已關閉，圖片上傳已取消。",
+        StrKey::AttachmentUnsafeShellPath => "無法為此 Shell 安全跳脫該路徑（包含不支援的特殊字元，例如 % 或引號）。",
 
         // Track 4 + #23: Closed Tab Restore & Rich Close Guard
         StrKey::KeyActionReopenClosedTab => "重新開啟已關閉的分頁",
@@ -387,6 +388,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsHistoryEncryptOn => "靜態加密螢幕捲動歷史：已開啟",
         StrKey::SettingsHistoryEncryptOff => "靜態加密螢幕捲動歷史：已關閉",
         StrKey::SettingsHistoryEncryptHint => "使用 AES-256-GCM 加密持久化的螢幕捲動歷史（檢查點與 WAL）；Shell 指令歷史由 Shell 管理，不參與加密。",
+        StrKey::SettingsHistoryEncryptPausedWarning => "系統金鑰庫暫時無法使用，螢幕捲動歷史的靜態加密寫入已暫停；現有的加密歷史已完整保留，金鑰庫解鎖後將自動恢復寫入。",
 
         // Track 6: Power, Cursor & Smooth Scroll
         StrKey::SettingsCursorCardTitle => "游標",

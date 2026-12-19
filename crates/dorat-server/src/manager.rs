@@ -9,8 +9,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use dorat_core::attachment::{
-    AttachmentError, AttachmentStore, MAX_ATTACHMENT_BYTES, ShellOs, detect_image_format,
-    escape_shell_path,
+    AttachmentError, AttachmentStore, MAX_ATTACHMENT_BYTES, ShellFlavor, ShellOs,
+    detect_image_format, escape_path_for_flavor,
 };
 use dorat_core::config::{
     Config, ConfigWriteError, MAX_SSH_HOST_COMMAND_BYTES, MAX_SSH_HOST_TITLE_CHARS, RemoteConfig,
@@ -298,6 +298,9 @@ pub struct ServerManager {
     snapshot_budget: Arc<SnapshotBudget>,
     history_cipher_provider: Arc<HistoryCipherProvider>,
     history_writer: HistoryWriter,
+    encryption_retry_active: AtomicBool,
+    encryption_retry_initial_backoff: Mutex<Duration>,
+    encryption_retry_notify: Arc<Notify>,
     closed_tabs: Mutex<ClosedLocalTabs>,
     reopen_lock: TokioMutex<()>,
     notification_router: Mutex<NotificationRouter>,
@@ -433,21 +436,11 @@ impl ServerManager {
             opts.state_dir.clone(),
             opts.history_key_store,
         )));
-        // Blueprint P1-1: NEVER touch Keychain or create a keyfile when encrypt_scrollback == false.
-        let initial_write_cipher = if history_enabled && history_encrypt {
-            match history_cipher_provider.get_or_create() {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "failed to initialize scrollback encryption key; falling back to plaintext history"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        // Blueprint P1-1 + Audit P1-02: NEVER touch Keychain or create a keyfile when
+        // encrypt_scrollback == false, and fail-closed (`EncryptionUnavailable`) without
+        // downgrading to plaintext when encrypt_scrollback == true and key init fails.
+        let initial_write_mode =
+            resolve_history_write_mode(history_enabled, history_encrypt, &history_cipher_provider);
 
         let attachment_store = match &opts.attachment_dir {
             Some(dir) => Arc::new(AttachmentStore::new(dir.clone())?),
@@ -483,8 +476,7 @@ impl ServerManager {
 
             let history_writer = HistoryWriter::spawn(
                 history_dir,
-                history_enabled,
-                initial_write_cipher,
+                initial_write_mode,
                 screen_max_lines,
                 capture_fn,
                 Some(state_save_fn),
@@ -502,6 +494,9 @@ impl ServerManager {
                 snapshot_budget: SnapshotBudget::new(MAX_GLOBAL_SNAPSHOT_BYTES),
                 history_cipher_provider,
                 history_writer,
+                encryption_retry_active: AtomicBool::new(false),
+                encryption_retry_initial_backoff: Mutex::new(Duration::from_secs(2)),
+                encryption_retry_notify: Arc::new(Notify::new()),
                 closed_tabs: Mutex::new(ClosedLocalTabs::new()),
                 reopen_lock: TokioMutex::new(()),
                 notification_router: Mutex::new(NotificationRouter::new()),
@@ -608,6 +603,9 @@ impl ServerManager {
             mgr.persist_state_now();
         }
         mgr.history_writer.sweep_orphans_nowait(valid_tab_ids);
+        if mgr.is_history_encryption_paused() {
+            mgr.ensure_history_encryption_retry_task();
+        }
 
         Ok(mgr)
     }
@@ -662,6 +660,11 @@ impl ServerManager {
 
         // 4. Remote HTTP/WS server binding and/or persistent Cloudflare Quick Tunnel.
         self.start_remote_services().await;
+
+        // 5. If scrollback encryption started in fail-closed paused mode, ensure backoff retry runs.
+        if self.is_history_encryption_paused() {
+            self.ensure_history_encryption_retry_task();
+        }
     }
 
     /// Replaces the tunnel spawner callback (used by offline integration tests).
@@ -1004,35 +1007,33 @@ impl ServerManager {
             .unwrap_or_else(|e| e.into_inner())
             .on_policy_changed(&new_cfg.notifications);
 
-        // Track 5: resolve/cache write_cipher BEFORE issuing HistoryCtrlCmd::UpdateConfig.
-        // Never touch KeyStore when encrypt_scrollback == false, and never delete the master key
-        // when flipping true -> false.
-        let next_write_cipher = if new_cfg.history.enabled && new_cfg.history.encrypt_scrollback {
-            match self.history_cipher_provider.get_or_create() {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "failed to initialize scrollback encryption key on config reload; keeping plaintext history"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let encryption_just_enabled = new_cfg.history.enabled
-            && !old_cfg.history.encrypt_scrollback
-            && new_cfg.history.encrypt_scrollback
-            && next_write_cipher.is_some();
-        self.history_writer.update_config(
+        // Track 5 + Audit P1-02: resolve/cache write mode BEFORE issuing HistoryCtrlCmd::UpdateConfig.
+        // Never touch KeyStore when encrypt_scrollback == false, never delete the master key when
+        // flipping true -> false, and fail-closed (`EncryptionUnavailable`) when key init fails.
+        let was_writing_enabled = self.history_writer.is_enabled();
+        let was_encryption_paused = self.history_writer.is_encryption_paused();
+        let next_write_mode = resolve_history_write_mode(
             new_cfg.history.enabled,
-            next_write_cipher,
+            new_cfg.history.encrypt_scrollback,
+            &self.history_cipher_provider,
+        );
+        let now_encryption_paused = next_write_mode.is_encryption_paused();
+        let encryption_just_enabled = matches!(next_write_mode, crate::history::HistoryWriteMode::Encrypted(_))
+            && (!old_cfg.history.encrypt_scrollback || !was_writing_enabled);
+        let writing_just_enabled = !was_writing_enabled && next_write_mode.is_writing_enabled();
+        self.history_writer.update_config(
+            next_write_mode,
             new_cfg.history.screen_max_lines,
             live_tab_ids,
         );
-        if (!old_cfg.history.enabled && new_cfg.history.enabled) || encryption_just_enabled {
+        if writing_just_enabled || encryption_just_enabled {
             self.history_writer.flush().await;
+        }
+        if was_encryption_paused != now_encryption_paused {
+            self.broadcast_history_encryption_status(now_encryption_paused);
+        }
+        if now_encryption_paused {
+            self.ensure_history_encryption_retry_task();
         }
 
         // 2. Keep local HTTP proxy policy locked to None (127.0.0.1 loopback only).
@@ -1433,6 +1434,141 @@ impl ServerManager {
             .len()
     }
 
+    /// Returns `true` when `history.encrypt_scrollback` is enabled but disk history writing is
+    /// currently paused fail-closed because the encryption key store could not be initialized.
+    pub fn is_history_encryption_paused(&self) -> bool {
+        self.history_writer.is_encryption_paused()
+    }
+
+    /// Switches the key-store mode in-process (used in integration tests to verify live
+    /// recovery from key store outage without restarting the server).
+    #[doc(hidden)]
+    pub fn set_history_key_store_mode_for_test(&self, mode: KeyStoreMode) {
+        self.history_cipher_provider.set_key_store_mode(mode);
+    }
+
+    /// Overrides the initial exponential backoff interval for the background key-recovery task
+    /// and nudges any waiting sleeper so deterministic tests do not wait for the default 2s delay.
+    #[doc(hidden)]
+    pub fn set_history_encryption_retry_backoff_for_test(&self, initial: Duration) {
+        *self
+            .encryption_retry_initial_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = initial.max(Duration::from_millis(5));
+        self.encryption_retry_notify.notify_waiters();
+    }
+
+    /// Spawns at most one background exponential-backoff retry task while scrollback encryption
+    /// persistence is fail-closed paused (P2-5). Stops automatically once key initialization
+    /// succeeds, config disables encryption, or the server shuts down.
+    fn ensure_history_encryption_retry_task(&self) {
+        if self.is_shutting_down() || !self.is_history_encryption_paused() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Some(mgr) = self.self_weak.upgrade() else {
+            return;
+        };
+        if self
+            .encryption_retry_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        handle.spawn(async move {
+            struct ActiveGuard(Weak<ServerManager>);
+            impl Drop for ActiveGuard {
+                fn drop(&mut self) {
+                    if let Some(m) = self.0.upgrade() {
+                        m.encryption_retry_active.store(false, Ordering::Release);
+                    }
+                }
+            }
+            let _guard = ActiveGuard(Arc::downgrade(&mgr));
+
+            let mut backoff = *mgr
+                .encryption_retry_initial_backoff
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut max_backoff = Duration::from_secs(30).max(backoff);
+
+            loop {
+                tokio::select! {
+                    _ = mgr.shutdown_notified() => break,
+                    _ = mgr.encryption_retry_notify.notified() => {
+                        backoff = *mgr
+                            .encryption_retry_initial_backoff
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        max_backoff = Duration::from_secs(30).max(backoff);
+                    }
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                if mgr.is_shutting_down() || !mgr.is_history_encryption_paused() {
+                    break;
+                }
+                let cfg_snap = mgr.config();
+                if !cfg_snap.history.enabled || !cfg_snap.history.encrypt_scrollback {
+                    break;
+                }
+
+                let provider = Arc::clone(&mgr.history_cipher_provider);
+                let res = tokio::task::spawn_blocking(move || provider.get_or_create()).await;
+                match res {
+                    Ok(Ok(cipher)) => {
+                        if mgr.is_shutting_down() {
+                            break;
+                        }
+                        let latest_cfg = mgr.config();
+                        if !latest_cfg.history.enabled
+                            || !latest_cfg.history.encrypt_scrollback
+                            || !mgr.is_history_encryption_paused()
+                        {
+                            break;
+                        }
+                        let live_tab_ids: Vec<TabId> = mgr
+                            .tabs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .keys()
+                            .cloned()
+                            .collect();
+                        mgr.history_writer.update_config(
+                            crate::history::HistoryWriteMode::Encrypted(cipher),
+                            latest_cfg.history.screen_max_lines,
+                            live_tab_ids,
+                        );
+                        mgr.history_writer.flush().await;
+                        mgr.broadcast_history_encryption_status(false);
+                        tracing::info!(
+                            "scrollback encryption key store recovered; resumed encrypted disk history persistence"
+                        );
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        tracing::debug!(
+                            error = %e,
+                            next_retry_ms = backoff.as_millis() as u64,
+                            "scrollback encryption key store still unavailable; retrying with backoff"
+                        );
+                        backoff = backoff.saturating_mul(2).min(max_backoff);
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            error = %e,
+                            "scrollback encryption retry task join error"
+                        );
+                        backoff = backoff.saturating_mul(2).min(max_backoff);
+                    }
+                }
+            }
+        });
+    }
+
     /// Overrides the fallback timer delay for `initial_command` injection (deterministic tests).
     #[doc(hidden)]
     pub fn set_initial_command_fallback_delay(&self, delay: Duration) {
@@ -1687,21 +1823,69 @@ impl ServerManager {
         }
     }
 
-    /// Returns current workspaces, ordered tabs, and per-tab grid sizes.
+    /// Returns current workspaces, ordered tabs (enriched with each tab's live shell executable),
+    /// and per-tab grid sizes.
     pub fn workspaces_snapshot(
         &self,
     ) -> (Vec<Workspace>, Vec<TabMeta>, BTreeMap<TabId, TabGridSize>) {
-        let (workspaces, tabs) = {
+        let (workspaces, mut tabs) = {
             let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
             (store.workspaces().to_vec(), store.tabs())
         };
-        let tab_sizes = {
+        let cfg_shell = self
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shell
+            .clone();
+        let (tab_sizes, tab_shells): (BTreeMap<TabId, TabGridSize>, HashMap<TabId, String>) = {
             let map = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
-            map.iter()
-                .map(|(id, sess)| (id.clone(), sess.size()))
-                .collect()
+            let mut sizes = BTreeMap::new();
+            let mut shells = HashMap::new();
+            for (id, sess) in map.iter() {
+                sizes.insert(id.clone(), sess.size());
+                if let Some(exe) = sess.shell_exe() {
+                    shells.insert(id.clone(), exe);
+                }
+            }
+            (sizes, shells)
         };
+        for tab in &mut tabs {
+            if let Some(exe) = tab_shells.get(&tab.id) {
+                tab.shell = Some(exe.clone());
+            } else if tab.shell.is_none() {
+                tab.shell = cfg_shell.clone();
+            }
+        }
         (workspaces, tabs, tab_sizes)
+    }
+
+    /// Resolves the concrete [`ShellFlavor`] running in `tab_id` (P2-6 & P2-7).
+    fn shell_flavor_for_tab(&self, tab_id: &str) -> ShellFlavor {
+        let fg = {
+            let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            store
+                .tab(tab_id)
+                .and_then(|t| t.runtime_status.foreground_process.clone())
+        };
+        let tab_shell = self.tab_session(tab_id).and_then(|t| t.shell_exe());
+        let cfg_shell = self
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shell
+            .clone();
+        let env_shell = if ShellOs::current() == ShellOs::Posix {
+            std::env::var("SHELL").ok()
+        } else {
+            None
+        };
+        ShellFlavor::resolve_for_tab(
+            fg.as_deref(),
+            tab_shell.as_deref(),
+            cfg_shell.as_deref().or(env_shell.as_deref()),
+            ShellOs::current(),
+        )
     }
 
     /// Registers a new client connection (`is_local` MUST come from the authenticated transport).
@@ -1995,6 +2179,11 @@ impl ServerManager {
                     return Ok(());
                 }
                 if let Some(tab) = self.tab_session(&tab_id) {
+                    if !data.is_empty() {
+                        // P2-05: real user input cancels any still-pending delayed initial command
+                        // so delayed SSH quick-connect injection never interleaves with manual typing.
+                        tab.clear_pending_initial_command();
+                    }
                     tab.enqueue_pty_write(data.to_vec());
                     self.notify_tab_pty_input(&tab_id, &data);
                 }
@@ -2596,6 +2785,9 @@ impl ServerManager {
         };
         sender.enqueue_control(&welcome);
         self.send_state_snapshot_to(client_id);
+        if is_local && self.is_history_encryption_paused() {
+            sender.enqueue_control(&ServerControl::HistoryEncryptionStatus { paused: true });
+        }
 
         if let (Some(size), Some(tab_id)) = (initial_attach_size, auto_attached_tab_id) {
             let (cols, rows, cell_w_px, cell_h_px) = if size.cols > 0 && size.rows > 0 {
@@ -3006,7 +3198,7 @@ impl ServerManager {
             .cloned()
             .collect();
         for tab in tabs {
-            tab.discard_pending_history();
+            tab.clear_pending_and_preserved_history();
         }
         let valid_tab_ids: HashSet<String> = {
             let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -3121,7 +3313,7 @@ impl ServerManager {
         {
             old_consumer.abort();
         }
-        if let Some(old_pty) = tab.replace_pty(None) {
+        if let Some(old_pty) = tab.replace_pty(new_gen, None) {
             teardown_ptys_async(vec![old_pty]);
         }
 
@@ -3184,7 +3376,7 @@ impl ServerManager {
         {
             old_consumer.abort();
         }
-        if let Some(old_pty) = tab.replace_pty(None) {
+        if let Some(old_pty) = tab.replace_pty(new_gen, None) {
             teardown_ptys_async(vec![old_pty]);
         }
         self.spawn_pty_for_tab(&tab, new_gen, shell, args, cwd, None)
@@ -3262,11 +3454,47 @@ impl ServerManager {
             .unwrap_or_else(|e| e.into_inner());
         let mgr = Arc::clone(self);
         let tab_ref = Arc::clone(tab);
+        // For production fallback delays (>= 300ms), avoid injecting while a slow login shell is
+        // actively streaming startup output: defer in 100ms increments up to a bounded ceiling
+        // (max 3s) until output settles quiet for >= 200ms (or OSC 133;A / user input fires first).
+        // Short deterministic test delays (< 300ms) fire directly after `delay`.
+        let adaptive_ceiling = if delay >= Duration::from_millis(300) {
+            (delay * 5).min(Duration::from_secs(3))
+        } else {
+            delay
+        };
+        let quiet_window = Duration::from_millis(200);
+        let poll_step = Duration::from_millis(100);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
+                let start = Instant::now();
                 tokio::select! {
                     _ = mgr.shutdown_notified() => return,
                     _ = tokio::time::sleep(delay) => {}
+                }
+                while adaptive_ceiling > delay && start.elapsed() < adaptive_ceiling {
+                    if tab_ref.is_closed()
+                        || tab_ref.current_pty_gen() != pty_gen
+                        || !tab_ref.has_pending_initial_command(pty_gen)
+                    {
+                        return;
+                    }
+                    let still_initializing = match tab_ref.last_pty_output_age() {
+                        Some(age) => age < quiet_window,
+                        None => true,
+                    };
+                    if !still_initializing {
+                        break;
+                    }
+                    let remaining = adaptive_ceiling.saturating_sub(start.elapsed());
+                    let step = poll_step.min(remaining);
+                    if step.is_zero() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = mgr.shutdown_notified() => return,
+                        _ = tokio::time::sleep(step) => {}
+                    }
                 }
                 if !tab_ref.is_closed() && tab_ref.current_pty_gen() == pty_gen {
                     mgr.try_flush_pending_initial_command(&tab_ref, pty_gen);
@@ -3276,7 +3504,30 @@ impl ServerManager {
             let _ = std::thread::Builder::new()
                 .name("dorat-initcmd".to_string())
                 .spawn(move || {
+                    let start = Instant::now();
                     std::thread::sleep(delay);
+                    while adaptive_ceiling > delay && start.elapsed() < adaptive_ceiling {
+                        if mgr.is_shutting_down()
+                            || tab_ref.is_closed()
+                            || tab_ref.current_pty_gen() != pty_gen
+                            || !tab_ref.has_pending_initial_command(pty_gen)
+                        {
+                            return;
+                        }
+                        let still_initializing = match tab_ref.last_pty_output_age() {
+                            Some(age) => age < quiet_window,
+                            None => true,
+                        };
+                        if !still_initializing {
+                            break;
+                        }
+                        let remaining = adaptive_ceiling.saturating_sub(start.elapsed());
+                        let step = poll_step.min(remaining);
+                        if step.is_zero() {
+                            break;
+                        }
+                        std::thread::sleep(step);
+                    }
                     if !mgr.is_shutting_down()
                         && !tab_ref.is_closed()
                         && tab_ref.current_pty_gen() == pty_gen
@@ -3296,7 +3547,7 @@ impl ServerManager {
         };
         let mut payload = cmd.into_bytes();
         payload.push(b'\r');
-        tab.enqueue_pty_write(payload);
+        tab.enqueue_pty_write_for_gen(expected_gen, payload);
         true
     }
 
@@ -3320,7 +3571,9 @@ impl ServerManager {
         };
 
         // Check both live foreground process AND cached PaneRuntimeStatus for remote/multiplexer tools.
-        if let Some(fg) = tab.foreground_process(&|_| true)
+        // Pass `is_remote_or_multiplexer_process` (not `&|_| true`) so Windows BFS specifically
+        // locates remote/multiplexer descendants rather than stopping at the shallowest child.
+        if let Some(fg) = tab.foreground_process(&is_remote_or_multiplexer_process)
             && is_remote_or_multiplexer_process(&fg.name)
         {
             return None;
@@ -3524,8 +3777,9 @@ impl ServerManager {
             stack.len()
         };
 
-        // Blueprint P1-1: persist crash-safe baseline checkpoint (encrypted when encrypt_scrollback == true).
-        if cfg.history.enabled && !entry.scrollback_ckpt.is_empty() {
+        // Blueprint P1-1 + Audit P1-02: persist crash-safe baseline checkpoint ONLY when disk
+        // history writing is actively enabled (never write plaintext while encryption is paused).
+        if self.history_writer.is_enabled() && !entry.scrollback_ckpt.is_empty() {
             self.history_writer.compact_tab(&tab_id, true).await;
         }
 
@@ -3632,16 +3886,31 @@ impl ServerManager {
         match save_res {
             Ok(Ok(saved)) => {
                 let remote_path = saved.path.to_string_lossy().into_owned();
-                let escaped_path = escape_shell_path(&remote_path, ShellOs::current());
-                self.send_control_to(
-                    client_id,
-                    &ServerControl::AttachmentUploaded {
-                        request_id,
-                        tab_id,
-                        remote_path,
-                        escaped_path,
-                    },
-                );
+                let flavor = self.shell_flavor_for_tab(&tab_id);
+                match escape_path_for_flavor(&remote_path, flavor) {
+                    Ok(escaped_path) => {
+                        self.send_control_to(
+                            client_id,
+                            &ServerControl::AttachmentUploaded {
+                                request_id,
+                                tab_id,
+                                remote_path,
+                                escaped_path,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        self.send_control_to(
+                            client_id,
+                            &ServerControl::AttachmentUploadFailed {
+                                request_id,
+                                tab_id,
+                                code: "unsafe_shell_path".to_string(),
+                                message: e.to_string(),
+                            },
+                        );
+                    }
+                }
             }
             Ok(Err(AttachmentError::TooLarge { .. })) => {
                 self.send_control_to(
@@ -3761,8 +4030,9 @@ impl ServerManager {
         // while an unchanged local shell cwd never clobbers OSC 7 updates.
         let initial_os_cwd = baseline_cwd.or_else(|| pty.foreground_cwd());
         tab.reset_os_cwd_baseline(initial_os_cwd);
+        tab.reset_pty_output_timestamp();
 
-        if let Some(old) = tab.replace_pty(Some(pty)) {
+        if let Some(old) = tab.replace_pty(pty_gen, Some(pty)) {
             teardown_ptys_async(vec![old]);
         }
 
@@ -3776,6 +4046,9 @@ impl ServerManager {
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let handle = rt.spawn(async move {
                 while let Some(msg) = out_rx.recv().await {
+                    if tab_ref.is_closed() || tab_ref.current_pty_gen() != pty_gen {
+                        break;
+                    }
                     match msg {
                         PtyOutputMsg::Data(mut bytes) => {
                             let mut deferred_exit = None;
@@ -3791,9 +4064,18 @@ impl ServerManager {
                                     Err(_) => break,
                                 }
                             }
+                            if tab_ref.is_closed() || tab_ref.current_pty_gen() != pty_gen {
+                                break;
+                            }
                             let output_bytes = bytes.len();
-                            let events = tab_ref.process_pty_output(bytes);
-                            mgr_ref.dispatch_terminal_events_with_output(&tab_id, events, output_bytes);
+                            let events = tab_ref.process_pty_output_for_gen(pty_gen, bytes);
+                            if !events.is_empty() || tab_ref.current_pty_gen() == pty_gen {
+                                mgr_ref.dispatch_terminal_events_with_output(
+                                    &tab_id,
+                                    events,
+                                    output_bytes,
+                                );
+                            }
                             if let Some(status) = deferred_exit {
                                 if !tab_ref.is_closed() && tab_ref.current_pty_gen() == pty_gen {
                                     mgr_ref.handle_tab_process_exit(&tab_id, status);
@@ -3820,6 +4102,9 @@ impl ServerManager {
                 .name(format!("dorat-ptyrx-{}", &tab_id[..tab_id.len().min(10)]))
                 .spawn(move || {
                     while let Some(msg) = out_rx.blocking_recv() {
+                        if tab_ref.is_closed() || tab_ref.current_pty_gen() != pty_gen {
+                            break;
+                        }
                         match msg {
                             PtyOutputMsg::Data(mut bytes) => {
                                 let mut deferred_exit = None;
@@ -3835,13 +4120,18 @@ impl ServerManager {
                                         Err(_) => break,
                                     }
                                 }
+                                if tab_ref.is_closed() || tab_ref.current_pty_gen() != pty_gen {
+                                    break;
+                                }
                                 let output_bytes = bytes.len();
-                                let events = tab_ref.process_pty_output(bytes);
-                                mgr_ref.dispatch_terminal_events_with_output(
-                                    &tab_id,
-                                    events,
-                                    output_bytes,
-                                );
+                                let events = tab_ref.process_pty_output_for_gen(pty_gen, bytes);
+                                if !events.is_empty() || tab_ref.current_pty_gen() == pty_gen {
+                                    mgr_ref.dispatch_terminal_events_with_output(
+                                        &tab_id,
+                                        events,
+                                        output_bytes,
+                                    );
+                                }
                                 if let Some(status) = deferred_exit {
                                     if !tab_ref.is_closed() && tab_ref.current_pty_gen() == pty_gen {
                                         mgr_ref.handle_tab_process_exit(&tab_id, status);
@@ -3895,7 +4185,8 @@ impl ServerManager {
                 self.abort_tab_status_watchdog(tab_id);
                 if let Some(tab) = self.tab_session(tab_id) {
                     tab.clear_pending_initial_command();
-                    if let Some(old_pty) = tab.replace_pty(None) {
+                    let exit_gen = tab.next_pty_gen();
+                    if let Some(old_pty) = tab.replace_pty(exit_gen, None) {
                         teardown_ptys_async(vec![old_pty]);
                     }
                     let update = tab.update_agent_status(|tracker, ctx| {
@@ -3935,6 +4226,8 @@ impl ServerManager {
         let mut status_events = Vec::new();
         let mut pending_osc_title: Option<String> = None;
         let mut saw_prompt_start = false;
+        let mut saw_bell = false;
+        const TAB_NOTIFICATION_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
         for ev in events {
             match ev {
@@ -3993,19 +4286,36 @@ impl ServerManager {
                     }
                 }
                 TerminalEvent::Bell => {
-                    let title = {
+                    // P2-1: Coalesce duplicate BEL events within one batch, suppress redundant
+                    // `TabAttention(true)` broadcasts when attention is already set, and rate-limit
+                    // Bell desktop notifications per tab (1/s) to prevent control-queue eviction.
+                    if saw_bell {
+                        continue;
+                    }
+                    saw_bell = true;
+                    let (attention_changed, title) = {
                         let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                        let was_attention = store.tab(tab_id).is_some_and(|t| t.attention);
                         let _ = store.set_tab_attention(tab_id, true);
-                        store
+                        let now_attention = store.tab(tab_id).is_some_and(|t| t.attention);
+                        let title = store
                             .tab(tab_id)
                             .map(|t| t.display_title().to_string())
-                            .unwrap_or_else(|| "Terminal".to_string())
+                            .unwrap_or_else(|| "Terminal".to_string());
+                        (!was_attention && now_attention, title)
                     };
-                    self.broadcast_control(&ServerControl::TabAttention {
-                        tab_id: tab_id.to_string(),
-                        attention: true,
-                    });
-                    if let Some(target) = self.pick_single_notification_target() {
+                    if attention_changed {
+                        self.broadcast_control(&ServerControl::TabAttention {
+                            tab_id: tab_id.to_string(),
+                            attention: true,
+                        });
+                    }
+                    let allow_notify = self
+                        .tab_session(tab_id)
+                        .is_none_or(|tab| tab.allow_bell_notification(TAB_NOTIFICATION_MIN_INTERVAL));
+                    if allow_notify
+                        && let Some(target) = self.pick_single_notification_target()
+                    {
                         target.enqueue_control(&ServerControl::DesktopNotification {
                             tab_id: tab_id.to_string(),
                             title,
@@ -4017,15 +4327,25 @@ impl ServerManager {
                     }
                 }
                 TerminalEvent::DesktopNotification { title, body } => {
-                    {
+                    let attention_changed = {
                         let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                        let was_attention = store.tab(tab_id).is_some_and(|t| t.attention);
                         let _ = store.set_tab_attention(tab_id, true);
+                        let now_attention = store.tab(tab_id).is_some_and(|t| t.attention);
+                        !was_attention && now_attention
+                    };
+                    if attention_changed {
+                        self.broadcast_control(&ServerControl::TabAttention {
+                            tab_id: tab_id.to_string(),
+                            attention: true,
+                        });
                     }
-                    self.broadcast_control(&ServerControl::TabAttention {
-                        tab_id: tab_id.to_string(),
-                        attention: true,
-                    });
-                    if let Some(target) = self.pick_single_notification_target() {
+                    let allow_notify = self
+                        .tab_session(tab_id)
+                        .is_none_or(|tab| tab.allow_osc9_notification(TAB_NOTIFICATION_MIN_INTERVAL));
+                    if allow_notify
+                        && let Some(target) = self.pick_single_notification_target()
+                    {
                         target.enqueue_control(&ServerControl::DesktopNotification {
                             tab_id: tab_id.to_string(),
                             title,
@@ -4831,6 +5151,21 @@ impl ServerManager {
             state: state.clone(),
             logs: logs.to_vec(),
         };
+        let senders: Vec<ClientSender> = self
+            .clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|c| c.hello_done && c.is_local)
+            .map(|c| c.sender.clone())
+            .collect();
+        for sender in senders {
+            sender.enqueue_control(&msg);
+        }
+    }
+
+    fn broadcast_history_encryption_status(&self, paused: bool) {
+        let msg = ServerControl::HistoryEncryptionStatus { paused };
         let senders: Vec<ClientSender> = self
             .clients
             .lock()
@@ -5674,6 +6009,29 @@ fn teardown_ptys_async(ptys: Vec<Arc<PtyHandle>>) {
         let _ = std::thread::Builder::new()
             .name("dorat-pty-kill".to_string())
             .spawn(cleanup);
+    }
+}
+
+fn resolve_history_write_mode(
+    history_enabled: bool,
+    encrypt_scrollback: bool,
+    provider: &HistoryCipherProvider,
+) -> crate::history::HistoryWriteMode {
+    if !history_enabled {
+        return crate::history::HistoryWriteMode::Disabled;
+    }
+    if !encrypt_scrollback {
+        return crate::history::HistoryWriteMode::Plaintext;
+    }
+    match provider.get_or_create() {
+        Ok(c) => crate::history::HistoryWriteMode::Encrypted(c),
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "scrollback encryption enabled but key initialization failed; pausing disk history persistence fail-closed (refusing plaintext fallback)"
+            );
+            crate::history::HistoryWriteMode::EncryptionUnavailable
+        }
     }
 }
 

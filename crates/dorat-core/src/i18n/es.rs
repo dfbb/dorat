@@ -364,6 +364,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentLocalSaveFailed => "Error al guardar la imagen del portapapeles localmente: {reason}",
         StrKey::AttachmentClipboardDecodeFailed => "No se pudo decodificar la imagen del portapapeles.",
         StrKey::AttachmentUploadCancelled => "Se canceló la subida de la imagen porque se cerró la conexión.",
+        StrKey::AttachmentUnsafeShellPath => "No se puede escapar la ruta de forma segura para este shell (contiene caracteres especiales no compatibles como % o comillas).",
 
         // Track 4 + #23: Closed Tab Restore & Rich Close Guard
         StrKey::KeyActionReopenClosedTab => "Reabrir pestaña cerrada",
@@ -387,6 +388,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsHistoryEncryptOn => "Cifrado de historial en reposo: Activado",
         StrKey::SettingsHistoryEncryptOff => "Cifrado de historial en reposo: Desactivado",
         StrKey::SettingsHistoryEncryptHint => "Cifra el historial de pantalla guardado (puntos de control y WAL) con AES-256-GCM. El historial del shell no se cifra.",
+        StrKey::SettingsHistoryEncryptPausedWarning => "El cifrado del historial de pantalla está en pausa porque el almacén de claves del sistema no está disponible. El historial cifrado existente se conserva y la escritura se reanudará automáticamente al desbloquearlo.",
 
         // Track 6: Power, Cursor & Smooth Scroll
         StrKey::SettingsCursorCardTitle => "Cursor",

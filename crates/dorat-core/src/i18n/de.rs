@@ -364,6 +364,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentLocalSaveFailed => "Zwischenablage-Bild konnte lokal nicht gespeichert werden: {reason}",
         StrKey::AttachmentClipboardDecodeFailed => "Zwischenablage-Bild konnte nicht dekodiert werden.",
         StrKey::AttachmentUploadCancelled => "Bild-Upload abgebrochen, da die Verbindung geschlossen wurde.",
+        StrKey::AttachmentUnsafeShellPath => "Der Pfad kann für diese Shell nicht sicher maskiert werden (enthält nicht unterstützte Sonderzeichen wie % oder Anführungszeichen).",
 
         // Track 4 + #23: Closed Tab Restore & Rich Close Guard
         StrKey::KeyActionReopenClosedTab => "Geschlossenen Tab wieder öffnen",
@@ -387,6 +388,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsHistoryEncryptOn => "Scrollback-Verschlüsselung im Ruhezustand: Ein",
         StrKey::SettingsHistoryEncryptOff => "Scrollback-Verschlüsselung im Ruhezustand: Aus",
         StrKey::SettingsHistoryEncryptHint => "Verschlüsselt gespeicherten Bildschirmpuffer (Checkpoint & WAL) mit AES-256-GCM. Der Shell-Befehlsverlauf wird nicht verschlüsselt.",
+        StrKey::SettingsHistoryEncryptPausedWarning => "Die Scrollback-Verschlüsselung ist pausiert, da der System-Schlüsselspeicher nicht verfügbar ist. Bestehende verschlüsselte Verläufe bleiben erhalten und das Schreiben wird nach dem Entsperren automatisch fortgesetzt.",
 
         // Track 6: Power, Cursor & Smooth Scroll
         StrKey::SettingsCursorCardTitle => "Cursor",

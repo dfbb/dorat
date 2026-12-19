@@ -364,6 +364,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentLocalSaveFailed => "剪贴板图片本地保存失败：{reason}",
         StrKey::AttachmentClipboardDecodeFailed => "剪贴板图片解码失败。",
         StrKey::AttachmentUploadCancelled => "连接已断开，图片上传已取消。",
+        StrKey::AttachmentUnsafeShellPath => "当前 Shell 无法安全转义该路径（包含不受支持的特殊字符，如 % 或引号）。",
 
         // Track 4 + #23: Closed Tab Restore & Rich Close Guard
         StrKey::KeyActionReopenClosedTab => "重新打开已关闭的标签页",
@@ -387,6 +388,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsHistoryEncryptOn => "静态加密屏幕滚动历史：已开启",
         StrKey::SettingsHistoryEncryptOff => "静态加密屏幕滚动历史：已关闭",
         StrKey::SettingsHistoryEncryptHint => "使用 AES-256-GCM 加密持久化的屏幕滚动历史（快照与 WAL）；Shell 命令历史由 Shell 管理，不参与加密。",
+        StrKey::SettingsHistoryEncryptPausedWarning => "系统密钥库暂不可用，屏幕滚动历史静态加密写入已暂停；已有加密历史已完整保留，密钥库解锁后将自动恢复写入。",
 
         // Track 6: Power, Cursor & Smooth Scroll
         StrKey::SettingsCursorCardTitle => "光标",

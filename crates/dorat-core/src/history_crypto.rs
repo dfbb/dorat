@@ -175,13 +175,16 @@ impl HistoryCipher {
 /// Key-storage backend selector for `HistoryKeyStore`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KeyStoreMode {
-    /// Production default: macOS Security.framework Keychain (+ `0600` fallback),
+    /// Production default: macOS Security.framework Keychain (+ existing `0600` fallback),
     /// Windows DPAPI (`.scrollback_key.dpapi`), Linux `0600` `.scrollback_key`.
     Platform,
     /// Deterministic test-safe mode: `0600` `.scrollback_key` under `state_dir`
     /// (never touches macOS Keychain or Windows DPAPI).
     #[default]
     FileOnly,
+    /// Deterministic failure-injection mode: always reports `KeyUnavailable` on both load and
+    /// create (simulates locked macOS Keychain / unavailable DPAPI in integration tests).
+    Unavailable,
 }
 
 /// Manages persistence and retrieval of the 32-byte master scrollback encryption key.
@@ -209,6 +212,9 @@ impl HistoryKeyStore {
         match self.mode {
             KeyStoreMode::FileOnly => load_existing_key_file(&self.state_dir),
             KeyStoreMode::Platform => load_existing_key_platform(&self.state_dir),
+            KeyStoreMode::Unavailable => Err(HistoryCryptoError::KeyUnavailable(
+                "configured key store unavailable".to_string(),
+            )),
         }
     }
 
@@ -218,21 +224,29 @@ impl HistoryKeyStore {
         match self.mode {
             KeyStoreMode::FileOnly => load_or_create_key_file(&self.state_dir),
             KeyStoreMode::Platform => load_or_create_key_platform(&self.state_dir),
+            KeyStoreMode::Unavailable => Err(HistoryCryptoError::KeyUnavailable(
+                "configured key store unavailable".to_string(),
+            )),
         }
     }
 }
 
+struct CipherProviderState {
+    key_store: HistoryKeyStore,
+    cached: Option<Arc<HistoryCipher>>,
+}
+
 /// Process-wide lazy & thread-safe `Arc<HistoryCipher>` cache.
 pub struct HistoryCipherProvider {
-    key_store: HistoryKeyStore,
-    cached: Mutex<Option<Arc<HistoryCipher>>>,
+    state: Mutex<CipherProviderState>,
 }
 
 impl fmt::Debug for HistoryCipherProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         f.debug_struct("HistoryCipherProvider")
-            .field("state_dir", &self.key_store.state_dir)
-            .field("mode", &self.key_store.mode)
+            .field("state_dir", &guard.key_store.state_dir)
+            .field("mode", &guard.key_store.mode)
             .finish_non_exhaustive()
     }
 }
@@ -240,42 +254,54 @@ impl fmt::Debug for HistoryCipherProvider {
 impl HistoryCipherProvider {
     pub fn new(key_store: HistoryKeyStore) -> Self {
         Self {
-            key_store,
-            cached: Mutex::new(None),
+            state: Mutex::new(CipherProviderState {
+                key_store,
+                cached: None,
+            }),
         }
     }
 
     /// Returns the cached `Arc<HistoryCipher>`, or loads/creates the master key and caches it.
     pub fn get_or_create(&self) -> Result<Arc<HistoryCipher>, HistoryCryptoError> {
-        let mut guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cipher) = guard.as_ref() {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cipher) = guard.cached.as_ref() {
             return Ok(Arc::clone(cipher));
         }
-        let mut raw = ZeroizingKey::new(self.key_store.load_or_create_key()?);
+        let mut raw = ZeroizingKey::new(guard.key_store.load_or_create_key()?);
         let cipher = Arc::new(HistoryCipher::from_raw_key(raw.as_mut_array())?);
-        *guard = Some(Arc::clone(&cipher));
+        guard.cached = Some(Arc::clone(&cipher));
         Ok(cipher)
     }
 
     /// Returns the cached `Arc<HistoryCipher>`, or loads an existing key without creating one.
     pub fn get_existing(&self) -> Result<Option<Arc<HistoryCipher>>, HistoryCryptoError> {
-        let mut guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cipher) = guard.as_ref() {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cipher) = guard.cached.as_ref() {
             return Ok(Some(Arc::clone(cipher)));
         }
-        let Some(raw_bytes) = self.key_store.load_existing_key()? else {
+        let Some(raw_bytes) = guard.key_store.load_existing_key()? else {
             return Ok(None);
         };
         let mut raw = ZeroizingKey::new(raw_bytes);
         let cipher = Arc::new(HistoryCipher::from_raw_key(raw.as_mut_array())?);
-        *guard = Some(Arc::clone(&cipher));
+        guard.cached = Some(Arc::clone(&cipher));
         Ok(Some(cipher))
     }
 
     /// Clears the in-memory cached cipher (useful in tests to simulate a restart).
     pub fn clear_cache(&self) {
-        let mut guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.cached = None;
+    }
+
+    /// Switches the underlying `KeyStoreMode` and invalidates any cached cipher
+    /// (used in integration tests to simulate in-process key store outage and recovery).
+    pub fn set_key_store_mode(&self, mode: KeyStoreMode) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.key_store.mode != mode {
+            guard.key_store.mode = mode;
+            guard.cached = None;
+        }
     }
 }
 
@@ -499,7 +525,7 @@ mod macos_keychain {
 
     use super::{
         HISTORY_KEY_LEN, HistoryCryptoError, ZeroizingKey, generate_random_key,
-        load_existing_key_file, load_or_create_key_file, zeroize_bytes,
+        load_existing_key_file, zeroize_bytes,
     };
 
     type CFTypeRef = *const c_void;
@@ -790,11 +816,20 @@ mod macos_keychain {
                 }
             }
             KeychainQueryResult::Unavailable(status) => {
+                // Only reuse an ALREADY existing headless 0600 keyfile. NEVER mint a new
+                // random keyfile when Keychain is temporarily locked/unavailable, otherwise a
+                // conflicting key identity gets cached and causes Keychain-encrypted history
+                // to fail AEAD authentication on hydration.
+                if let Ok(Some(key)) = load_existing_key_file(state_dir) {
+                    return Ok(key);
+                }
                 tracing::warn!(
                     status,
-                    "macOS Keychain unavailable; falling back to 0600 scrollback keyfile"
+                    "macOS Keychain unavailable and no existing fallback keyfile; reporting KeyUnavailable"
                 );
-                return load_or_create_key_file(state_dir);
+                return Err(HistoryCryptoError::KeyUnavailable(format!(
+                    "macOS Keychain unavailable (OSStatus {status})"
+                )));
             }
         }
 
@@ -811,15 +846,22 @@ mod macos_keychain {
                 if let KeychainQueryResult::Found(existing) = query_keychain(state_dir)? {
                     return Ok(existing);
                 }
-                load_or_create_key_file(state_dir)
+                Err(HistoryCryptoError::KeyUnavailable(
+                    "macOS Keychain duplicate item could not be retrieved".to_string(),
+                ))
             }
             other => {
                 zeroize_bytes(candidate.as_mut_array());
+                if let Ok(Some(key)) = load_existing_key_file(state_dir) {
+                    return Ok(key);
+                }
                 tracing::warn!(
                     status = other,
-                    "macOS Keychain store failed; falling back to 0600 scrollback keyfile"
+                    "macOS Keychain store failed; reporting KeyUnavailable instead of minting conflicting keyfile"
                 );
-                load_or_create_key_file(state_dir)
+                Err(HistoryCryptoError::KeyUnavailable(format!(
+                    "macOS Keychain store failed (OSStatus {other})"
+                )))
             }
         }
     }
@@ -946,6 +988,27 @@ mod windows_dpapi {
         res
     }
 
+    /// Shared DPAPI unprotect error mapping for both `load_existing` and `load_or_create`:
+    /// any failure on a file with a valid `MAGIC_DPAPI` envelope is mapped to `KeyUnavailable`
+    /// so transient DPAPI failures never get misclassified as missing or corrupt keys.
+    fn map_dpapi_unprotect_result(
+        raw: &[u8],
+        res: Result<[u8; HISTORY_KEY_LEN], HistoryCryptoError>,
+    ) -> Result<[u8; HISTORY_KEY_LEN], HistoryCryptoError> {
+        match res {
+            Ok(key) => Ok(key),
+            Err(e)
+                if raw.len() > MAGIC_DPAPI.len()
+                    && &raw[..MAGIC_DPAPI.len()] == MAGIC_DPAPI =>
+            {
+                Err(HistoryCryptoError::KeyUnavailable(format!(
+                    "DPAPI key temporarily unreadable: {e}"
+                )))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn load_existing_key_platform(
         state_dir: &Path,
     ) -> Result<Option<[u8; HISTORY_KEY_LEN]>, HistoryCryptoError> {
@@ -955,7 +1018,7 @@ mod windows_dpapi {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(HistoryCryptoError::Io(e)),
         };
-        dpapi_unprotect(&raw).map(Some)
+        map_dpapi_unprotect_result(&raw, dpapi_unprotect(&raw)).map(Some)
     }
 
     pub fn load_or_create_key_platform(
@@ -966,10 +1029,12 @@ mod windows_dpapi {
 
         match fs::read(&key_path) {
             Ok(existing) => {
-                if let Ok(key) = dpapi_unprotect(&existing) {
-                    return Ok(key);
+                match map_dpapi_unprotect_result(&existing, dpapi_unprotect(&existing)) {
+                    Ok(key) => return Ok(key),
+                    Err(e @ HistoryCryptoError::KeyUnavailable(_)) => return Err(e),
+                    Err(_) => {}
                 }
-                // Corrupt DPAPI file: atomically replace with a newly protected key.
+                // Corrupt/truncated non-DPAPI file: atomically replace with a newly protected key.
                 let mut key = ZeroizingKey::new(generate_random_key()?);
                 let protected = dpapi_protect(key.as_mut_array())?;
                 write_file_atomic_private(state_dir, SCROLLBACK_DPAPI_KEY_FILE, &protected)?;
@@ -998,7 +1063,7 @@ mod windows_dpapi {
                     }
                     Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                         let raced = fs::read(&key_path)?;
-                        dpapi_unprotect(&raced)
+                        map_dpapi_unprotect_result(&raced, dpapi_unprotect(&raced))
                     }
                     Err(err) => Err(HistoryCryptoError::Io(err)),
                 }

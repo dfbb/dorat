@@ -426,6 +426,9 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentUploadCancelled => {
             "Image upload was cancelled because the connection closed."
         }
+        StrKey::AttachmentUnsafeShellPath => {
+            "Cannot safely escape path for this shell (contains unsupported special characters like % or quotes)."
+        }
 
         // Track 4 + #23: Closed Tab Restore & Rich Close Guard
         StrKey::KeyActionReopenClosedTab => "Reopen Closed Tab",
@@ -452,6 +455,9 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsHistoryEncryptOff => "Encrypt Scrollback at Rest: Off",
         StrKey::SettingsHistoryEncryptHint => {
             "Encrypts persisted screen scrollback (checkpoint & WAL) with AES-256-GCM. Shell command history is managed by your shell and not encrypted."
+        }
+        StrKey::SettingsHistoryEncryptPausedWarning => {
+            "Scrollback encryption is paused because the system key store is unavailable. Existing encrypted history is preserved and writing will resume automatically once unlocked."
         }
 
         // Track 6: Power, Cursor & Smooth Scroll

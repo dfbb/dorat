@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dorat_core::attachment::{
-    AttachmentStore, MAX_ATTACHMENT_BYTES, MAX_CLIPBOARD_RAW_BYTES, MAX_DROP_BATCH_FILES, ShellOs,
-    decode_dib_to_rgba, detect_image_format, encode_rgba_to_png, escape_shell_path,
-    join_escaped_paths,
+    AttachmentStore, MAX_ATTACHMENT_BATCH_BYTES, MAX_ATTACHMENT_BYTES, MAX_CLIPBOARD_RAW_BYTES,
+    MAX_DROP_BATCH_FILES, decode_dib_to_rgba, detect_image_format, encode_rgba_to_png,
+    escape_path_for_flavor, join_escaped_paths_for_flavor,
 };
 use dorat_core::config::{
     Config, ConfigPatch, ConfigWriteError, DEFAULT_FONT_SIZE, DEFAULT_MINIMUM_CONTRAST,
@@ -272,7 +272,15 @@ enum TransportCommand {
 }
 
 /// Non-disconnecting background jobs for file drag-drop and clipboard image/DIB paste (P0-1).
-enum AttachmentJob {
+/// Each job binds `tab_id` and `conn_gen` at UI event capture time (Audit P1-04 / P2-04) so
+/// switching tabs or reconnecting while a prior job is busy can never deliver to the wrong target.
+struct AttachmentJob {
+    tab_id: TabId,
+    conn_gen: u64,
+    payload: AttachmentPayload,
+}
+
+enum AttachmentPayload {
     DroppedFiles { paths: Vec<PathBuf> },
     PastedImage {
         raw_image_bytes: Vec<u8>,
@@ -3789,20 +3797,43 @@ impl ClientRuntime {
 
     // --- Track 3: Non-Blocking Attachment Drop & Clipboard Image Paste API ---
 
+    fn capture_attachment_target(&self) -> Option<(TabId, u64)> {
+        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        if view.is_capturing_input_modal() {
+            return None;
+        }
+        let tab_id = view.viewed_tab_id.clone()?;
+        Some((tab_id, view.connection_gen()))
+    }
+
     pub fn handle_dropped_files(&self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
-        let _ = self.attachment_tx.send(AttachmentJob::DroppedFiles { paths });
+        let Some((tab_id, conn_gen)) = self.capture_attachment_target() else {
+            return;
+        };
+        let _ = self.attachment_tx.send(AttachmentJob {
+            tab_id,
+            conn_gen,
+            payload: AttachmentPayload::DroppedFiles { paths },
+        });
     }
 
     pub fn handle_pasted_image(&self, raw_image_bytes: Vec<u8>, filename_hint: &str) {
         if raw_image_bytes.is_empty() {
             return;
         }
-        let _ = self.attachment_tx.send(AttachmentJob::PastedImage {
-            raw_image_bytes,
-            filename_hint: filename_hint.to_string(),
+        let Some((tab_id, conn_gen)) = self.capture_attachment_target() else {
+            return;
+        };
+        let _ = self.attachment_tx.send(AttachmentJob {
+            tab_id,
+            conn_gen,
+            payload: AttachmentPayload::PastedImage {
+                raw_image_bytes,
+                filename_hint: filename_hint.to_string(),
+            },
         });
     }
 
@@ -3810,9 +3841,14 @@ impl ClientRuntime {
         if dib_bytes.is_empty() {
             return;
         }
-        let _ = self
-            .attachment_tx
-            .send(AttachmentJob::PastedDib { dib_bytes });
+        let Some((tab_id, conn_gen)) = self.capture_attachment_target() else {
+            return;
+        };
+        let _ = self.attachment_tx.send(AttachmentJob {
+            tab_id,
+            conn_gen,
+            payload: AttachmentPayload::PastedDib { dib_bytes },
+        });
     }
 
     /// Overrides the local attachment save directory (intended for isolated integration tests
@@ -3843,6 +3879,11 @@ impl ClientRuntime {
     pub fn is_active_mouse_or_alt_screen(&self) -> bool {
         let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
         view.is_active_mouse_or_alt_screen()
+    }
+
+    pub fn tab_has_exit_banner(&self, tab_id: &str) -> bool {
+        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.tab_has_exit_banner(tab_id)
     }
 
     pub fn on_scroll_px(&self, delta_px: f32, cell_h_px: f32) -> bool {
@@ -4366,20 +4407,26 @@ async fn run_attachment_worker_loop(
             },
         };
 
-        let (is_remote, tab_id_opt, modal_capturing, max_attachment_bytes, lang) = {
+        let AttachmentJob {
+            tab_id,
+            conn_gen,
+            payload,
+        } = job;
+
+        let (still_valid, is_remote, max_attachment_bytes, lang, shell_flavor) = {
             let view = shared.view.lock().unwrap_or_else(|e| e.into_inner());
+            let ok = view.connection_gen() == conn_gen
+                && view.viewed_tab_id.as_deref() == Some(tab_id.as_str())
+                && !view.is_capturing_input_modal();
             (
+                ok,
                 view.is_remote,
-                view.viewed_tab_id.clone(),
-                view.is_capturing_input_modal(),
                 view.max_attachment_bytes,
                 view.resolved_language(),
+                view.shell_flavor_for_tab(&tab_id),
             )
         };
-        let Some(tab_id) = tab_id_opt else {
-            continue;
-        };
-        if modal_capturing {
+        if !still_valid {
             continue;
         }
 
@@ -4390,19 +4437,26 @@ async fn run_attachment_worker_loop(
 
         let show_err = |shared: &Arc<RuntimeShared>, msg: String| {
             let actions = shared.with_view_mut(|view| {
+                if view.connection_gen() != conn_gen
+                    || view.viewed_tab_id.as_deref() != Some(tab_id.as_str())
+                {
+                    return Vec::new();
+                }
                 let mut eff = ViewEffects::default();
                 view.show_attachment_error(msg, &mut eff);
                 eff.actions
             });
-            shared.push_actions(actions);
-            shared.push_action(ClientAction::Redraw);
-            shared.wake();
+            if !actions.is_empty() {
+                shared.push_actions(actions);
+                shared.push_action(ClientAction::Redraw);
+                shared.wake();
+            }
         };
 
         if !is_remote {
             // LOCAL MODE: drop escapes local paths directly; image/DIB paste saves to AttachmentStore.
-            match job {
-                AttachmentJob::DroppedFiles { paths } => {
+            match payload {
+                AttachmentPayload::DroppedFiles { paths } => {
                     let strs: Vec<String> = paths
                         .into_iter()
                         .take(MAX_DROP_BATCH_FILES)
@@ -4412,15 +4466,29 @@ async fn run_attachment_worker_loop(
                     if strs.is_empty() {
                         continue;
                     }
-                    let joined = join_escaped_paths(&strs, ShellOs::current());
-                    let frame = shared.with_view_mut(|view| view.encode_paste_for_tab(&tab_id, &joined));
+                    let joined = match join_escaped_paths_for_flavor(&strs, shell_flavor) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            show_err(
+                                &shared,
+                                t(lang, StrKey::AttachmentUnsafeShellPath).to_string(),
+                            );
+                            continue;
+                        }
+                    };
+                    let frame = shared.with_view_mut(|view| {
+                        if view.connection_gen() != conn_gen {
+                            return None;
+                        }
+                        view.encode_paste_for_tab(&tab_id, &joined)
+                    });
                     if let Some(f) = frame {
                         let _ = outbound_tx.send(f);
                         shared.push_action(ClientAction::Redraw);
                         shared.wake();
                     }
                 }
-                AttachmentJob::PastedImage {
+                AttachmentPayload::PastedImage {
                     raw_image_bytes,
                     filename_hint: _,
                 } => {
@@ -4452,11 +4520,23 @@ async fn run_attachment_worker_loop(
                     .await;
                     match save_res {
                         Ok(Ok(saved)) => {
-                            let escaped = escape_shell_path(
+                            let escaped = match escape_path_for_flavor(
                                 &saved.path.to_string_lossy(),
-                                ShellOs::current(),
-                            );
+                                shell_flavor,
+                            ) {
+                                Ok(s) => s,
+                                Err(_) => {
+                                    show_err(
+                                        &shared,
+                                        t(lang, StrKey::AttachmentUnsafeShellPath).to_string(),
+                                    );
+                                    continue;
+                                }
+                            };
                             let frame = shared.with_view_mut(|view| {
+                                if view.connection_gen() != conn_gen {
+                                    return None;
+                                }
                                 view.encode_paste_for_tab(&tab_id, &escaped)
                             });
                             if let Some(f) = frame {
@@ -4488,7 +4568,7 @@ async fn run_attachment_worker_loop(
                         }
                     }
                 }
-                AttachmentJob::PastedDib { dib_bytes } => {
+                AttachmentPayload::PastedDib { dib_bytes } => {
                     if dib_bytes.len() > MAX_CLIPBOARD_RAW_BYTES {
                         let limit = format_attachment_size_limit(MAX_ATTACHMENT_BYTES);
                         show_err(
@@ -4518,9 +4598,23 @@ async fn run_attachment_worker_loop(
                     .await;
                     match save_res {
                         Ok(Ok(path)) => {
-                            let escaped =
-                                escape_shell_path(&path.to_string_lossy(), ShellOs::current());
+                            let escaped = match escape_path_for_flavor(
+                                &path.to_string_lossy(),
+                                shell_flavor,
+                            ) {
+                                Ok(s) => s,
+                                Err(_) => {
+                                    show_err(
+                                        &shared,
+                                        t(lang, StrKey::AttachmentUnsafeShellPath).to_string(),
+                                    );
+                                    continue;
+                                }
+                            };
                             let frame = shared.with_view_mut(|view| {
+                                if view.connection_gen() != conn_gen {
+                                    return None;
+                                }
                                 view.encode_paste_for_tab(&tab_id, &escaped)
                             });
                             if let Some(f) = frame {
@@ -4579,11 +4673,12 @@ async fn run_attachment_worker_loop(
         };
         let effective_limit = limit.min(MAX_ATTACHMENT_BYTES);
 
-        match job {
-            AttachmentJob::DroppedFiles { paths } => {
+        match payload {
+            AttachmentPayload::DroppedFiles { paths } => {
                 let capped: Vec<PathBuf> = paths.into_iter().take(MAX_DROP_BATCH_FILES).collect();
                 let read_res = tokio::task::spawn_blocking(move || {
                     let mut valid: Vec<(String, Vec<u8>)> = Vec::new();
+                    let mut batch_bytes: usize = 0;
                     let mut first_err: Option<(&'static str, String)> = None;
                     for path in capped {
                         let meta = match std::fs::metadata(&path) {
@@ -4628,12 +4723,21 @@ async fn run_attachment_worker_loop(
                             }
                             continue;
                         };
+                        // Audit P2-02: cap cumulative batch size within server paste dir budget
+                        // so earlier uploaded files in the same batch are never pruned before paste.
+                        if batch_bytes.saturating_add(bytes.len()) > MAX_ATTACHMENT_BATCH_BYTES {
+                            if first_err.is_none() {
+                                first_err = Some(("batch_too_large", String::new()));
+                            }
+                            continue;
+                        }
                         let hint = path
                             .file_name()
                             .and_then(|n| n.to_str())
                             .filter(|s| !s.is_empty())
                             .map(str::to_string)
                             .unwrap_or_else(|| format!("image.{}", fmt.extension()));
+                        batch_bytes = batch_bytes.saturating_add(bytes.len());
                         valid.push((hint, bytes));
                     }
                     (valid, first_err)
@@ -4643,25 +4747,46 @@ async fn run_attachment_worker_loop(
                 let Ok((valid, first_err)) = read_res else {
                     continue;
                 };
-                if let Some((kind, detail)) = first_err {
-                    let msg = match kind {
-                        "too_large" => {
-                            let lim = format_attachment_size_limit(effective_limit);
-                            tf(lang, StrKey::AttachmentTooLarge, &[("limit", lim.as_str())])
-                        }
-                        "unsupported" => t(lang, StrKey::AttachmentUnsupportedType).to_string(),
-                        _ => tf(
-                            lang,
-                            StrKey::AttachmentUploadFailed,
-                            &[("reason", detail.as_str())],
-                        ),
-                    };
-                    show_err(&shared, msg);
+                let formatted_err = first_err.map(|(kind, detail)| match kind {
+                    "too_large" => {
+                        let lim = format_attachment_size_limit(effective_limit);
+                        tf(lang, StrKey::AttachmentTooLarge, &[("limit", lim.as_str())])
+                    }
+                    "batch_too_large" => {
+                        let lim = format_attachment_size_limit(MAX_ATTACHMENT_BATCH_BYTES);
+                        tf(lang, StrKey::AttachmentTooLarge, &[("limit", lim.as_str())])
+                    }
+                    "unsupported" => t(lang, StrKey::AttachmentUnsupportedType).to_string(),
+                    _ => tf(
+                        lang,
+                        StrKey::AttachmentUploadFailed,
+                        &[("reason", detail.as_str())],
+                    ),
+                });
+                if valid.is_empty() {
+                    if let Some(msg) = formatted_err {
+                        show_err(&shared, msg);
+                    }
+                    continue;
                 }
-                if !valid.is_empty() {
-                    let (_batch_id, req_ids) = shared.with_view_mut(|view| {
-                        view.register_attachment_batch(tab_id.clone(), valid.len())
-                    });
+                // Audit P2-03 + P2-04: verify connection generation & target tab after blocking
+                // file reads, and attach `formatted_err` to the batch so successful paths paste
+                // FIRST before any notice modal opens.
+                let maybe_req_ids = shared.with_view_mut(|view| {
+                    if view.connection_gen() != conn_gen
+                        || view.viewed_tab_id.as_deref() != Some(tab_id.as_str())
+                        || view.is_capturing_input_modal()
+                    {
+                        return None;
+                    }
+                    let (_batch_id, req_ids) = view.register_attachment_batch_with_error(
+                        tab_id.clone(),
+                        valid.len(),
+                        formatted_err,
+                    );
+                    Some(req_ids)
+                });
+                if let Some(req_ids) = maybe_req_ids {
                     for (req_id, (hint, bytes)) in req_ids.into_iter().zip(valid) {
                         let _ = outbound_tx.send(WireFrame::AttachmentUpload {
                             request_id: req_id,
@@ -4672,7 +4797,7 @@ async fn run_attachment_worker_loop(
                     }
                 }
             }
-            AttachmentJob::PastedImage {
+            AttachmentPayload::PastedImage {
                 raw_image_bytes,
                 filename_hint,
             } => {
@@ -4696,9 +4821,17 @@ async fn run_attachment_worker_loop(
                 } else {
                     filename_hint
                 };
-                let (_batch_id, req_ids) =
-                    shared.with_view_mut(|view| view.register_attachment_batch(tab_id.clone(), 1));
-                if let Some(req_id) = req_ids.into_iter().next() {
+                let maybe_req_id = shared.with_view_mut(|view| {
+                    if view.connection_gen() != conn_gen
+                        || view.viewed_tab_id.as_deref() != Some(tab_id.as_str())
+                        || view.is_capturing_input_modal()
+                    {
+                        return None;
+                    }
+                    let (_batch_id, req_ids) = view.register_attachment_batch(tab_id.clone(), 1);
+                    req_ids.into_iter().next()
+                });
+                if let Some(req_id) = maybe_req_id {
                     let _ = outbound_tx.send(WireFrame::AttachmentUpload {
                         request_id: req_id,
                         tab_id,
@@ -4707,7 +4840,7 @@ async fn run_attachment_worker_loop(
                     });
                 }
             }
-            AttachmentJob::PastedDib { dib_bytes } => {
+            AttachmentPayload::PastedDib { dib_bytes } => {
                 if dib_bytes.len() > MAX_CLIPBOARD_RAW_BYTES {
                     let lim = format_attachment_size_limit(effective_limit);
                     show_err(
@@ -4731,10 +4864,18 @@ async fn run_attachment_worker_loop(
                             );
                             continue;
                         }
-                        let (_batch_id, req_ids) = shared.with_view_mut(|view| {
-                            view.register_attachment_batch(tab_id.clone(), 1)
+                        let maybe_req_id = shared.with_view_mut(|view| {
+                            if view.connection_gen() != conn_gen
+                                || view.viewed_tab_id.as_deref() != Some(tab_id.as_str())
+                                || view.is_capturing_input_modal()
+                            {
+                                return None;
+                            }
+                            let (_batch_id, req_ids) =
+                                view.register_attachment_batch(tab_id.clone(), 1);
+                            req_ids.into_iter().next()
                         });
-                        if let Some(req_id) = req_ids.into_iter().next() {
+                        if let Some(req_id) = maybe_req_id {
                             let _ = outbound_tx.send(WireFrame::AttachmentUpload {
                                 request_id: req_id,
                                 tab_id,

@@ -364,6 +364,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentLocalSaveFailed => "클립보드 이미지 로컬 저장 실패: {reason}",
         StrKey::AttachmentClipboardDecodeFailed => "클립보드 이미지를 디코딩하지 못했습니다.",
         StrKey::AttachmentUploadCancelled => "연결이 닫혀 이미지 업로드가 취소되었습니다.",
+        StrKey::AttachmentUnsafeShellPath => "이 셸에 맞게 경로를 안전하게 이스케이프할 수 없습니다(% 또는 따옴표와 같이 지원되지 않는 특수 문자가 포함되어 있습니다).",
 
         // Track 4 + #23: Closed Tab Restore & Rich Close Guard
         StrKey::KeyActionReopenClosedTab => "닫은 탭 다시 열기",
@@ -387,6 +388,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsHistoryEncryptOn => "스크롤백 저장 시 암호화: 켜짐",
         StrKey::SettingsHistoryEncryptOff => "스크롤백 저장 시 암호화: 꺼짐",
         StrKey::SettingsHistoryEncryptHint => "저장된 화면 스크롤백(체크포인트 및 WAL)을 AES-256-GCM으로 암호화합니다. 셸 명령 기록은 암호화되지 않습니다.",
+        StrKey::SettingsHistoryEncryptPausedWarning => "시스템 키 저장소를 사용할 수 없어 스크롤백 암호화 쓰기가 일시 중지되었습니다. 기존 암호화 기록은 보존되며 잠금이 해제되면 쓰기가 자동으로 재개됩니다.",
 
         // Track 6: Power, Cursor & Smooth Scroll
         StrKey::SettingsCursorCardTitle => "커서",

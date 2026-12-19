@@ -364,6 +364,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentLocalSaveFailed => "Не удалось сохранить изображение из буфера: {reason}",
         StrKey::AttachmentClipboardDecodeFailed => "Не удалось декодировать изображение из буфера обмена.",
         StrKey::AttachmentUploadCancelled => "Загрузка изображения отменена из-за закрытия соединения.",
+        StrKey::AttachmentUnsafeShellPath => "Невозможно безопасно экранировать путь для этой оболочки (содержит неподдерживаемые спецсимволы, такие как % или кавычки).",
 
         // Track 4 + #23: Closed Tab Restore & Rich Close Guard
         StrKey::KeyActionReopenClosedTab => "Открыть закрытую вкладку",
@@ -387,6 +388,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsHistoryEncryptOn => "Шифрование истории экрана: Вкл",
         StrKey::SettingsHistoryEncryptOff => "Шифрование истории экрана: Выкл",
         StrKey::SettingsHistoryEncryptHint => "Шифрует сохранённую историю экрана (снимки и WAL) с помощью AES-256-GCM. История команд оболочки не шифруется.",
+        StrKey::SettingsHistoryEncryptPausedWarning => "Шифрование истории экрана приостановлено, так как системное хранилище ключей недоступно. Существующая зашифрованная история сохранена, а запись возобновится автоматически после разблокировки.",
 
         // Track 6: Power, Cursor & Smooth Scroll
         StrKey::SettingsCursorCardTitle => "Курсор",

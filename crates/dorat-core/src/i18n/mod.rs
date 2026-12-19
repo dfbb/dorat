@@ -611,6 +611,7 @@ pub enum StrKey {
     AttachmentLocalSaveFailed,
     AttachmentClipboardDecodeFailed,
     AttachmentUploadCancelled,
+    AttachmentUnsafeShellPath,
 
     // Track 4 + #23: Closed Tab Restore & Rich Close Guard (16)
     KeyActionReopenClosedTab,
@@ -634,6 +635,7 @@ pub enum StrKey {
     SettingsHistoryEncryptOn,
     SettingsHistoryEncryptOff,
     SettingsHistoryEncryptHint,
+    SettingsHistoryEncryptPausedWarning,
 
     // Track 6: Power, Cursor & Smooth Scroll (20)
     SettingsCursorCardTitle,
@@ -1005,6 +1007,7 @@ impl StrKey {
         Self::AttachmentLocalSaveFailed,
         Self::AttachmentClipboardDecodeFailed,
         Self::AttachmentUploadCancelled,
+        Self::AttachmentUnsafeShellPath,
         // Track 4 + #23: Closed Tab Restore & Rich Close Guard
         Self::KeyActionReopenClosedTab,
         Self::SettingsConfirmCloseTabLabel,
@@ -1026,6 +1029,7 @@ impl StrKey {
         Self::SettingsHistoryEncryptOn,
         Self::SettingsHistoryEncryptOff,
         Self::SettingsHistoryEncryptHint,
+        Self::SettingsHistoryEncryptPausedWarning,
         // Track 6: Power, Cursor & Smooth Scroll
         Self::SettingsCursorCardTitle,
         Self::SettingsCursorStyleLabel,

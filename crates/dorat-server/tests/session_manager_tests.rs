@@ -859,6 +859,9 @@ async fn test_focus_or_aggregation_gated_by_mode_1004() {
     assert_eq!(ev2, b"\x1b[O");
 
     // Phase 3: Side-effect routing (OSC 52 write, OSC 9 notification, Bell).
+    // Disable mode ?1004 first so focusing tab1 below does not inject `\x1b[I` into `/bin/sh`
+    // (whose line editor rings BEL on unknown CSI sequences, which would pre-set attention=true).
+    mgr.inject_tab_output(&tab1_id, b"\x1b[?1004l".to_vec());
     // Client A focuses tab1; then Client B focuses tab2 (making Client B the single most-recently-focused client!).
     mgr.process_client_control(
         client_a,
@@ -928,17 +931,18 @@ async fn test_focus_or_aggregation_gated_by_mode_1004() {
         "single most-recently-focused client (Client B) must receive tab1's DesktopNotification; got {ctrls_b:?}"
     );
 
-    // Bell on tab1: broadcasts TabAttention to all + unicasts DesktopNotification to single target (Client B).
-    mgr.inject_tab_output(&tab1_id, b"\x07".to_vec());
+    // Bell on tab2 (clean tab without Phase-2 mode-1004 shell BEL): broadcasts TabAttention to
+    // all clients + unicasts DesktopNotification to single most-recently-focused target (Client B).
+    mgr.inject_tab_output(&tab2_id, b"\x07".to_vec());
     let ctrls_a = extract_controls(&drain_available_frames(&mut out_a));
     let ctrls_b = extract_controls(&drain_available_frames(&mut out_b));
     assert!(ctrls_a.iter().any(|c| matches!(
         c,
-        ServerControl::TabAttention { tab_id, attention: true } if tab_id == &tab1_id
+        ServerControl::TabAttention { tab_id, attention: true } if tab_id == &tab2_id
     )));
     assert!(ctrls_b.iter().any(|c| matches!(
         c,
-        ServerControl::TabAttention { tab_id, attention: true } if tab_id == &tab1_id
+        ServerControl::TabAttention { tab_id, attention: true } if tab_id == &tab2_id
     )));
     assert!(
         !ctrls_a
@@ -947,7 +951,7 @@ async fn test_focus_or_aggregation_gated_by_mode_1004() {
     );
     assert!(ctrls_b.iter().any(|c| matches!(
         c,
-        ServerControl::DesktopNotification { tab_id, .. } if tab_id == &tab1_id
+        ServerControl::DesktopNotification { tab_id, .. } if tab_id == &tab2_id
     )));
 
     mgr.shutdown();
@@ -7859,7 +7863,15 @@ async fn test_scrollback_encryption_missing_key_and_tampered_tag_recover_gracefu
         assert!(!text.contains("WILL_LOSE_KEY_9001"));
         assert!(
             !ckpt_path.exists(),
-            "permanently undecryptable ckpt with missing key must be removed cleanly"
+            "undecryptable ckpt with missing key must be moved out of active path"
+        );
+        let missing_quarantine = opts
+            .history_dir
+            .join(&tab_id)
+            .join("screen.ckpt.zlib.quarantine");
+        assert!(
+            missing_quarantine.exists(),
+            "P1-2: missing-key encrypted ckpt must be quarantined instead of deleted permanently"
         );
         // Re-enable encryption, write fresh encrypted output, and shut down cleanly.
         std::fs::write(
@@ -7894,7 +7906,668 @@ async fn test_scrollback_encryption_missing_key_and_tampered_tag_recover_gracefu
     assert!(!text.contains("RECOVERED_AFTER_MISSING_KEY"));
     assert!(
         !ckpt_path.exists(),
-        "tampered encrypted ckpt failing AEAD auth must be removed cleanly"
+        "tampered encrypted ckpt failing AEAD auth must be moved out of active path"
+    );
+    let quarantine_path = opts
+        .history_dir
+        .join(&tab_id)
+        .join("screen.ckpt.zlib.quarantine");
+    assert!(
+        quarantine_path.exists(),
+        "Audit P1-01: AEAD auth failure must quarantine encrypted ckpt instead of deleting permanently"
     );
     mgr3.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_scrollback_encryption_key_unavailable_fail_closed_and_recovers() {
+    use dorat_core::history_crypto::KeyStoreMode;
+
+    let tmp = TempDirGuard::new("p1-01-02-key-unavail");
+    let opts_ok = tmp.opts();
+    std::fs::write(
+        &opts_ok.config_path,
+        "shell = \"/bin/sh\"\n[history]\nenabled = true\nencrypt_scrollback = true\n",
+    )
+    .unwrap();
+
+    // 1. Create encrypted history while key store is healthy.
+    let tab_id;
+    {
+        let mgr1 = ServerManager::new(opts_ok.clone()).expect("mgr1");
+        assert!(!mgr1.is_history_encryption_paused());
+        tab_id = mgr1.workspaces_snapshot().1[0].id.clone();
+        mgr1.inject_tab_output(&tab_id, b"KEEP_ENCRYPTED_SECRET_4242\r\n".to_vec());
+        mgr1.shutdown();
+    }
+    let ckpt_path = opts_ok.history_dir.join(&tab_id).join("screen.ckpt.zlib");
+    let original_ckpt = std::fs::read(&ckpt_path).expect("encrypted ckpt exists");
+    assert!(dorat_core::history_format::is_checkpoint_bytes_encrypted(&original_ckpt));
+
+    // 2. Restart with KeyStoreMode::Unavailable (simulating locked macOS Keychain):
+    //    - P1-02: disk persistence must fail-closed (paused, zero plaintext fallback)
+    //    - P1-01: existing encrypted checkpoint must be preserved untouched on disk!
+    let mut opts_unavail = opts_ok.clone();
+    opts_unavail.history_key_store = KeyStoreMode::Unavailable;
+    {
+        let mgr2 = ServerManager::new(opts_unavail).expect("mgr2");
+        assert!(
+            mgr2.is_history_encryption_paused(),
+            "P1-02: encrypt_scrollback=true with unavailable keystore must pause disk history fail-closed"
+        );
+        // Hydrating while unavailable skips decryption without deleting or quarantining.
+        let text = mgr2
+            .tab_session(&tab_id)
+            .unwrap()
+            .viewport_plain_text()
+            .unwrap();
+        assert!(!text.contains("KEEP_ENCRYPTED_SECRET_4242"));
+        // New output while encryption is paused must NOT overwrite disk with plaintext.
+        mgr2.inject_tab_output(&tab_id, b"MUST_NOT_WRITE_PLAINTEXT_9999\r\n".to_vec());
+        mgr2.shutdown();
+    }
+    let after_unavail_ckpt = std::fs::read(&ckpt_path).expect("original ckpt preserved");
+    assert_eq!(
+        after_unavail_ckpt, original_ckpt,
+        "P1-01 + P1-02: unavailable keystore must neither delete encrypted ckpt nor overwrite with plaintext"
+    );
+    let wal_path = opts_ok.history_dir.join(&tab_id).join("screen.wal");
+    if wal_path.exists() {
+        let wal_bytes = std::fs::read(&wal_path).unwrap();
+        assert!(
+            !wal_bytes
+                .windows(b"MUST_NOT_WRITE_PLAINTEXT_9999".len())
+                .any(|w| w == b"MUST_NOT_WRITE_PLAINTEXT_9999"),
+            "P1-02: paused writer must never leak plaintext into screen.wal"
+        );
+    }
+
+    // 3. Restart once Keychain/keystore recovers: original encrypted history hydrates cleanly!
+    {
+        let mgr3 = ServerManager::new(opts_ok).expect("mgr3");
+        assert!(!mgr3.is_history_encryption_paused());
+        let text = mgr3
+            .tab_session(&tab_id)
+            .unwrap()
+            .viewport_plain_text()
+            .unwrap();
+        assert!(
+            text.contains("KEEP_ENCRYPTED_SECRET_4242"),
+            "P1-01: encrypted history preserved during keystore outage must recover cleanly; got: {text:?}"
+        );
+        mgr3.shutdown();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_pty_generation_isolates_stale_writes_and_output_across_restart() {
+    let tmp = TempDirGuard::new("p1-03-pty-gen");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+    let mgr = ServerManager::new(opts).expect("mgr");
+    let (cid, mut out) = mgr.register_client(true, None);
+    send_local_hello(&mgr, cid, &mut out).await;
+
+    let tab_id = mgr.workspaces_snapshot().1[0].id.clone();
+    let tab = mgr.tab_session(&tab_id).unwrap();
+    let old_gen = tab.current_pty_gen();
+
+    // Restart tab -> bumps generation strictly beyond `old_gen`.
+    mgr.process_client_control(
+        cid,
+        ClientControl::RestartTab {
+            tab_id: tab_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let new_gen = tab.current_pty_gen();
+    assert!(new_gen > old_gen);
+
+    let mut tap = tab.install_pty_write_tap();
+    // Stale old-gen write must be rejected and never reach the new PTY handle or tap.
+    tab.enqueue_pty_write_for_gen(old_gen, b"STALE_OLD_GEN_INPUT\r".to_vec());
+    tab.enqueue_pty_write_for_gen(new_gen, b"FRESH_NEW_GEN_INPUT\r".to_vec());
+
+    let got = tokio::time::timeout(Duration::from_millis(400), tap.recv())
+        .await
+        .expect("fresh write must arrive")
+        .expect("tap open");
+    assert_eq!(got, b"FRESH_NEW_GEN_INPUT\r");
+    assert!(tap.try_recv().is_err(), "stale write must have been dropped");
+
+    // Stale old-gen output must be rejected and never pollute post-restart terminal buffer.
+    let stale_events = tab.process_pty_output_for_gen(old_gen, b"STALE_OLD_OUTPUT_XYZ\r\n".to_vec());
+    assert!(stale_events.is_empty());
+    let text = tab.viewport_plain_text().unwrap();
+    assert!(
+        !text.contains("STALE_OLD_OUTPUT_XYZ"),
+        "stale old-gen output must never appear after restart divider"
+    );
+
+    mgr.shutdown();
+}
+
+#[test]
+fn test_closed_tabs_concurrent_close_and_reopen_pop_matching_removes_by_id() {
+    use dorat_server::closed_tabs::{ClosedLocalTabs, ClosedTabEntry};
+
+    let mut stack = ClosedLocalTabs::new();
+    let make_entry = |title: &str, payload_len: usize| ClosedTabEntry {
+        entry_id: 0,
+        workspace_id: "ws1".to_string(),
+        tab_index: 0,
+        custom_title: Some(title.to_string()),
+        cwd: None,
+        cols: 80,
+        rows: 25,
+        scrollback_ckpt: vec![0xAA; payload_len],
+    };
+
+    let id_a = stack.push(make_entry("Tab A", 128));
+    // Client 1 peeks A before Client 2 closes Tab B on top.
+    let peeked_a = stack.peek().unwrap().entry_id;
+    assert_eq!(peeked_a, id_a);
+
+    let id_b = stack.push(make_entry("Tab B", 256));
+    assert_eq!(stack.len(), 2);
+    assert_eq!(stack.total_bytes(), 384);
+
+    // Client 1 finishes reopening A and calls pop_matching(id_a): must remove A even though B is on top!
+    let popped = stack.pop_matching(id_a).expect("P2-01: must remove reopened entry A by id");
+    assert_eq!(popped.custom_title.as_deref(), Some("Tab A"));
+    assert_eq!(stack.len(), 1);
+    assert_eq!(stack.total_bytes(), 256);
+    assert_eq!(stack.peek().unwrap().entry_id, id_b);
+    assert!(stack.pop_matching(id_a).is_none(), "A must never be reopened twice");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_initial_command_cancelled_when_user_types_before_fallback() {
+    let tmp = TempDirGuard::new("p2-05-user-typing-cancels");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+    let mgr = ServerManager::new(opts).expect("mgr");
+    mgr.set_initial_command_fallback_delay(Duration::from_millis(120));
+
+    let (cid, mut out) = mgr.register_client(true, None);
+    send_local_hello(&mgr, cid, &mut out).await;
+    let ws_id = mgr.workspaces_snapshot().0[0].id.clone();
+
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateTab {
+            workspace_id: ws_id,
+            source_tab_id: None,
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+            custom_title: Some("TypeCancel".to_string()),
+            initial_command: Some("echo should-not-interleave".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    let tab_id = mgr
+        .workspaces_snapshot()
+        .1
+        .into_iter()
+        .find(|t| t.custom_title.as_deref() == Some("TypeCancel"))
+        .unwrap()
+        .id;
+    let tab = mgr.tab_session(&tab_id).unwrap();
+    let mut tap = tab.install_pty_write_tap();
+
+    // User types manually before fallback fires -> cancels pending initial_command.
+    mgr.process_client_frame(
+        cid,
+        WireFrame::PtyInput {
+            tab_id: tab_id.clone(),
+            data: Bytes::from_static(b"ls\r"),
+        },
+    )
+    .await
+    .unwrap();
+
+    let first = tokio::time::timeout(Duration::from_millis(200), tap.recv())
+        .await
+        .expect("manual input arrives")
+        .expect("tap open");
+    assert_eq!(first, b"ls\r");
+
+    // Wait past fallback delay: delayed initial command must NOT fire.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        tap.try_recv().is_err(),
+        "P2-05: user input must cancel pending initial command so it never interleaves"
+    );
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_p1_1_and_p2_4_in_process_encryption_recovery_and_plaintext_switch_preserve_history() {
+    use dorat_core::history_crypto::KeyStoreMode;
+
+    let tmp = TempDirGuard::new("p1-1-p2-4-inproc");
+    let opts_ok = tmp.opts();
+    std::fs::write(
+        &opts_ok.config_path,
+        "shell = \"/bin/sh\"\n[history]\nenabled = true\nencrypt_scrollback = true\n",
+    )
+    .unwrap();
+
+    // 1. Create two tabs (`tab_dormant` and `tab_hydrated`), write encrypted output, and shut down.
+    let (tab_dormant, tab_hydrated);
+    {
+        let mgr1 = ServerManager::new(opts_ok.clone()).expect("mgr1");
+        let (ws_list, tabs, _) = mgr1.workspaces_snapshot();
+        tab_dormant = tabs[0].id.clone();
+        let (cid, mut out) = mgr1.register_client(true, None);
+        send_local_hello(&mgr1, cid, &mut out).await;
+        mgr1.process_client_control(
+            cid,
+            ClientControl::CreateTab {
+                workspace_id: ws_list[0].id.clone(),
+                source_tab_id: None,
+                cwd: None,
+                cols: Some(80),
+                rows: Some(25),
+                cell_w_px: Some(8),
+                cell_h_px: Some(16),
+                custom_title: Some("Hydrated".to_string()),
+                initial_command: None,
+            },
+        )
+        .await
+        .unwrap();
+        tab_hydrated = mgr1
+            .workspaces_snapshot()
+            .1
+            .into_iter()
+            .find(|t| t.custom_title.as_deref() == Some("Hydrated"))
+            .unwrap()
+            .id;
+
+        mgr1.inject_tab_output(&tab_dormant, b"DORMANT_SECRET_1111\r\n".to_vec());
+        mgr1.inject_tab_output(&tab_hydrated, b"HYDRATED_SECRET_2222\r\n".to_vec());
+        mgr1.shutdown();
+    }
+    let dormant_ckpt_path = opts_ok.history_dir.join(&tab_dormant).join("screen.ckpt.zlib");
+    let hydrated_ckpt_path = opts_ok.history_dir.join(&tab_hydrated).join("screen.ckpt.zlib");
+    let orig_dormant_ckpt = std::fs::read(&dormant_ckpt_path).expect("dormant ckpt exists");
+    let orig_hydrated_ckpt = std::fs::read(&hydrated_ckpt_path).expect("hydrated ckpt exists");
+
+    // 2. Restart with KeyStoreMode::Unavailable (paused). Hydrate `tab_hydrated` during outage;
+    //    leave `tab_dormant` untouched. Recover key store IN-PROCESS and call reload_config().
+    let mut opts_unavail = opts_ok.clone();
+    opts_unavail.history_key_store = KeyStoreMode::Unavailable;
+    {
+        let mgr2 = ServerManager::new(opts_unavail.clone()).expect("mgr2");
+        assert!(mgr2.is_history_encryption_paused());
+        let text = mgr2
+            .tab_session(&tab_hydrated)
+            .unwrap()
+            .viewport_plain_text()
+            .unwrap();
+        assert!(!text.contains("HYDRATED_SECRET_2222"));
+
+        // Recover key store in-process and trigger an unrelated config reload.
+        mgr2.set_history_key_store_mode_for_test(KeyStoreMode::FileOnly);
+        mgr2.reload_config().await;
+        assert!(!mgr2.is_history_encryption_paused());
+
+        // Emit new output into `tab_hydrated` and shut down: preserved encrypted disk history
+        // for BOTH dormant and hydrated-during-outage tabs must remain intact!
+        mgr2.inject_tab_output(&tab_hydrated, b"POST_RECOVER_NO_CLOBBER\r\n".to_vec());
+        mgr2.shutdown();
+    }
+    assert_eq!(
+        std::fs::read(&dormant_ckpt_path).expect("dormant ckpt preserved"),
+        orig_dormant_ckpt,
+        "P1-1: in-process recovery reload_config must NOT delete dormant encrypted history"
+    );
+    assert_eq!(
+        std::fs::read(&hydrated_ckpt_path).expect("hydrated ckpt preserved"),
+        orig_hydrated_ckpt,
+        "P1-1: in-process recovery reload_config must NOT overwrite hydrated-during-outage encrypted history"
+    );
+
+    // 3. P1-1 + P2-4: Start unavailable again, hydrate `tab_hydrated`, then switch config to
+    //    plaintext (`encrypt_scrollback = false`) and compact/shutdown -> encrypted checkpoints
+    //    MUST NOT be deleted or overwritten by plaintext!
+    {
+        let mgr3 = ServerManager::new(opts_unavail).expect("mgr3");
+        assert!(mgr3.is_history_encryption_paused());
+        let _ = mgr3
+            .tab_session(&tab_hydrated)
+            .unwrap()
+            .viewport_plain_text()
+            .unwrap();
+        std::fs::write(
+            &opts_ok.config_path,
+            "shell = \"/bin/sh\"\n[history]\nenabled = true\nencrypt_scrollback = false\n",
+        )
+        .unwrap();
+        mgr3.reload_config().await;
+        mgr3.inject_tab_output(&tab_hydrated, b"PLAINTEXT_MUST_NOT_OVERWRITE\r\n".to_vec());
+        mgr3.shutdown();
+    }
+    assert_eq!(
+        std::fs::read(&dormant_ckpt_path).expect("dormant ckpt preserved after plaintext switch"),
+        orig_dormant_ckpt,
+        "P1-1 + P2-4: switching to plaintext while paused must preserve dormant encrypted history"
+    );
+    assert_eq!(
+        std::fs::read(&hydrated_ckpt_path).expect("hydrated ckpt preserved after plaintext switch"),
+        orig_hydrated_ckpt,
+        "P2-4: plaintext compaction must not overwrite unreadable encrypted checkpoint"
+    );
+
+    // 4. Restart with healthy key store: both tabs decrypt and recover their original content!
+    {
+        let mgr4 = ServerManager::new(opts_ok).expect("mgr4");
+        let text_d = mgr4
+            .tab_session(&tab_dormant)
+            .unwrap()
+            .viewport_plain_text()
+            .unwrap();
+        let text_h = mgr4
+            .tab_session(&tab_hydrated)
+            .unwrap()
+            .viewport_plain_text()
+            .unwrap();
+        assert!(text_d.contains("DORMANT_SECRET_1111"), "dormant lost: {text_d:?}");
+        assert!(text_h.contains("HYDRATED_SECRET_2222"), "hydrated lost: {text_h:?}");
+        mgr4.shutdown();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_p1_2_key_error_matrix_preserves_encrypted_history() {
+    use dorat_core::history_crypto::KeyStoreMode;
+
+    let tmp = TempDirGuard::new("p1-2-key-err-matrix");
+    let opts = tmp.opts();
+    std::fs::write(
+        &opts.config_path,
+        "shell = \"/bin/sh\"\n[history]\nenabled = true\nencrypt_scrollback = true\n",
+    )
+    .unwrap();
+
+    let tab_id;
+    {
+        let mgr1 = ServerManager::new(opts.clone()).expect("mgr1");
+        tab_id = mgr1.workspaces_snapshot().1[0].id.clone();
+        mgr1.inject_tab_output(&tab_id, b"MATRIX_SECRET_7777\r\n".to_vec());
+        mgr1.shutdown();
+    }
+    let key_path = opts.state_dir.join(".scrollback_key");
+    let ckpt_path = opts.history_dir.join(&tab_id).join("screen.ckpt.zlib");
+    let valid_key = std::fs::read(&key_path).expect("valid key");
+    let orig_ckpt = std::fs::read(&ckpt_path).expect("valid encrypted ckpt");
+
+    // Disable encrypt_scrollback so startup doesn't overwrite keyfile while hydration runs get_existing().
+    std::fs::write(
+        &opts.config_path,
+        "shell = \"/bin/sh\"\n[history]\nenabled = true\nencrypt_scrollback = false\n",
+    )
+    .unwrap();
+
+    // Case 1: KeyStore error (invalid-length .scrollback_key) -> must preserve encrypted ckpt.
+    std::fs::write(&key_path, b"short-key").unwrap();
+    {
+        let mgr = ServerManager::new(opts.clone()).expect("mgr short key");
+        let _ = mgr.tab_session(&tab_id).unwrap().viewport_plain_text().unwrap();
+        mgr.shutdown();
+    }
+    assert_eq!(
+        std::fs::read(&ckpt_path).expect("ckpt preserved on invalid-length keyfile"),
+        orig_ckpt
+    );
+
+    // Case 2: Io error (.scrollback_key replaced with a directory) -> must preserve encrypted ckpt.
+    std::fs::remove_file(&key_path).unwrap();
+    std::fs::create_dir(&key_path).unwrap();
+    {
+        let mgr = ServerManager::new(opts.clone()).expect("mgr io key err");
+        let _ = mgr.tab_session(&tab_id).unwrap().viewport_plain_text().unwrap();
+        mgr.shutdown();
+    }
+    assert_eq!(
+        std::fs::read(&ckpt_path).expect("ckpt preserved on keyfile Io error"),
+        orig_ckpt
+    );
+    std::fs::remove_dir(&key_path).unwrap();
+
+    // Case 3: KeyUnavailable -> must preserve encrypted ckpt.
+    let mut opts_unavail = opts.clone();
+    opts_unavail.history_key_store = KeyStoreMode::Unavailable;
+    {
+        let mgr = ServerManager::new(opts_unavail).expect("mgr unavail");
+        let _ = mgr.tab_session(&tab_id).unwrap().viewport_plain_text().unwrap();
+        mgr.shutdown();
+    }
+    assert_eq!(
+        std::fs::read(&ckpt_path).expect("ckpt preserved on KeyUnavailable"),
+        orig_ckpt
+    );
+
+    // Restore valid key -> original encrypted history replays cleanly!
+    std::fs::write(&key_path, &valid_key).unwrap();
+    {
+        let mgr_ok = ServerManager::new(opts).expect("mgr ok");
+        let text = mgr_ok
+            .tab_session(&tab_id)
+            .unwrap()
+            .viewport_plain_text()
+            .unwrap();
+        assert!(
+            text.contains("MATRIX_SECRET_7777"),
+            "P1-2: history preserved across key error matrix must replay cleanly; got: {text:?}"
+        );
+        mgr_ok.shutdown();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_p2_3_transient_io_error_preserves_checkpoint_and_recovers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Skip if running as root (chmod 0000 does not block root reads on POSIX).
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let tmp = TempDirGuard::new("p2-3-transient-io");
+    let opts = tmp.opts();
+    std::fs::write(
+        &opts.config_path,
+        "shell = \"/bin/sh\"\n[history]\nenabled = true\nencrypt_scrollback = false\n",
+    )
+    .unwrap();
+
+    let tab_id;
+    {
+        let mgr1 = ServerManager::new(opts.clone()).expect("mgr1");
+        tab_id = mgr1.workspaces_snapshot().1[0].id.clone();
+        mgr1.inject_tab_output(&tab_id, b"TRANSIENT_IO_SURVIVOR_5555\r\n".to_vec());
+        mgr1.shutdown();
+    }
+    let ckpt_path = opts.history_dir.join(&tab_id).join("screen.ckpt.zlib");
+    let orig_ckpt = std::fs::read(&ckpt_path).expect("ckpt exists");
+
+    // Simulate transient EACCES during cold start & hydration.
+    std::fs::set_permissions(&ckpt_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    {
+        let mgr2 = ServerManager::new(opts.clone()).expect("mgr2");
+        let _ = mgr2.tab_session(&tab_id).unwrap().viewport_plain_text().unwrap();
+        mgr2.inject_tab_output(&tab_id, b"MUST_NOT_CLOBBER_CKPT\r\n".to_vec());
+        mgr2.shutdown();
+    }
+
+    // Restore permissions and verify the checkpoint was neither deleted nor overwritten.
+    std::fs::set_permissions(&ckpt_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        std::fs::read(&ckpt_path).expect("ckpt still exists after transient EACCES"),
+        orig_ckpt,
+        "P2-3: transient I/O error must neither delete nor overwrite valid checkpoint"
+    );
+
+    let mgr3 = ServerManager::new(opts).expect("mgr3");
+    let text = mgr3
+        .tab_session(&tab_id)
+        .unwrap()
+        .viewport_plain_text()
+        .unwrap();
+    assert!(
+        text.contains("TRANSIENT_IO_SURVIVOR_5555"),
+        "P2-3: recovered checkpoint must replay cleanly; got: {text:?}"
+    );
+    mgr3.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_p2_5_paused_encryption_auto_recovers_with_backoff_and_notifies_client() {
+    use dorat_core::history_crypto::KeyStoreMode;
+
+    let tmp = TempDirGuard::new("p2-5-backoff-recover");
+    let mut opts = tmp.opts();
+    opts.history_key_store = KeyStoreMode::Unavailable;
+    std::fs::write(
+        &opts.config_path,
+        "shell = \"/bin/sh\"\n[history]\nenabled = true\nencrypt_scrollback = true\n",
+    )
+    .unwrap();
+
+    let mgr = ServerManager::new(opts).expect("mgr paused");
+    assert!(mgr.is_history_encryption_paused());
+
+    // Connecting a local client while paused receives HistoryEncryptionStatus { paused: true }.
+    // Send Hello directly (without `send_local_hello`, which drains initial frames).
+    let (cid, mut out) = mgr.register_client(true, None);
+    mgr.process_client_control(
+        cid,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
+        },
+    )
+    .await
+    .unwrap();
+    let initial_ctrls = extract_controls(&drain_available_frames(&mut out));
+    assert!(
+        initial_ctrls
+            .iter()
+            .any(|c| matches!(c, ServerControl::HistoryEncryptionStatus { paused: true })),
+        "P2-5: local client must receive HistoryEncryptionStatus(paused=true) on Hello; got: {initial_ctrls:?}"
+    );
+
+    // Flip key store back to healthy WITHOUT calling reload_config(), and shorten backoff.
+    mgr.set_history_key_store_mode_for_test(KeyStoreMode::FileOnly);
+    mgr.set_history_encryption_retry_backoff_for_test(Duration::from_millis(15));
+
+    // Wait for background backoff retry to automatically recover and broadcast paused=false.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_resumed = false;
+    while Instant::now() < deadline {
+        for ctrl in extract_controls(&drain_available_frames(&mut out)) {
+            if matches!(ctrl, ServerControl::HistoryEncryptionStatus { paused: false }) {
+                saw_resumed = true;
+            }
+        }
+        if saw_resumed && !mgr.is_history_encryption_paused() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        !mgr.is_history_encryption_paused(),
+        "P2-5: background backoff retry must automatically resume encrypted history persistence"
+    );
+    assert!(
+        saw_resumed,
+        "P2-5: server must broadcast HistoryEncryptionStatus(paused=false) on recovery"
+    );
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_p2_1_bel_and_osc9_flood_keeps_clients_connected_and_bounds_notifications() {
+    let tmp = TempDirGuard::new("p2-1-bel-osc9-flood");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+
+    let mgr = ServerManager::new(opts).expect("mgr");
+    let (cid, mut out) = mgr.register_client(true, None);
+    send_local_hello(&mgr, cid, &mut out).await;
+    let tab_id = mgr.workspaces_snapshot().1[0].id.clone();
+    mgr.process_client_control(
+        cid,
+        ClientControl::SetFocus {
+            tab_id: Some(tab_id.clone()),
+            focused: true,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut out);
+
+    // 1. Single-batch flood of 5,000 BEL bytes (`\x07`): must NOT evict client!
+    mgr.inject_tab_output(&tab_id, vec![0x07u8; 5000]);
+    let bel_ctrls = extract_controls(&drain_available_frames(&mut out));
+    let bel_attns = bel_ctrls
+        .iter()
+        .filter(|c| matches!(c, ServerControl::TabAttention { attention: true, .. }))
+        .count();
+    let bel_notifs = bel_ctrls
+        .iter()
+        .filter(|c| matches!(c, ServerControl::DesktopNotification { .. }))
+        .count();
+    assert_eq!(bel_attns, 1, "P2-1: 5000 BEL flood must emit at most 1 TabAttention(true)");
+    assert_eq!(bel_notifs, 1, "P2-1: 5000 BEL flood must emit at most 1 DesktopNotification");
+
+    // 2. Single-batch flood of 5,000 OSC 9 notifications: must NOT evict client or spam!
+    let mut osc9_flood = Vec::with_capacity(5000 * 12);
+    for _ in 0..5000 {
+        osc9_flood.extend_from_slice(b"\x1b]9;spam\x07");
+    }
+    mgr.inject_tab_output(&tab_id, osc9_flood);
+    let osc9_ctrls = extract_controls(&drain_available_frames(&mut out));
+    let osc9_attns = osc9_ctrls
+        .iter()
+        .filter(|c| matches!(c, ServerControl::TabAttention { attention: true, .. }))
+        .count();
+    let osc9_notifs = osc9_ctrls
+        .iter()
+        .filter(|c| matches!(c, ServerControl::DesktopNotification { .. }))
+        .count();
+    assert_eq!(
+        osc9_attns, 0,
+        "P2-1: already-true attention must not rebroadcast TabAttention(true)"
+    );
+    assert_eq!(
+        osc9_notifs, 1,
+        "P2-1: 5000 OSC 9 flood must be rate-limited to 1 DesktopNotification"
+    );
+
+    // 3. Verify client is still alive & connected by sending a Ping and receiving Pong.
+    mgr.process_client_control(cid, ClientControl::Ping { nonce: 4242 })
+        .await
+        .unwrap();
+    let ping_ctrls = extract_controls(&drain_available_frames(&mut out));
+    assert!(
+        ping_ctrls
+            .iter()
+            .any(|c| matches!(c, ServerControl::Pong { nonce: 4242 })),
+        "P2-1: client must remain online after BEL + OSC 9 floods; got: {ping_ctrls:?}"
+    );
+    mgr.shutdown();
 }

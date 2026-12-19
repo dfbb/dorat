@@ -1080,6 +1080,11 @@ pub enum ServerControl {
         #[serde(default)]
         logs: Vec<TunnelLogEntry>,
     },
+    /// Local-only notification when scrollback disk encryption persistence is fail-closed paused
+    /// due to OS key store unavailability, or has recovered.
+    HistoryEncryptionStatus {
+        paused: bool,
+    },
     Error {
         code: String,
         message: String,

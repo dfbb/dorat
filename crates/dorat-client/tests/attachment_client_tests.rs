@@ -30,6 +30,7 @@ fn make_tab(id: &str, ws_id: &str, title: &str) -> TabMeta {
         initial_title: None,
         custom_title: None,
         cwd: None,
+        shell: None,
         exit_state: TabExitState::Running,
         attention: false,
         agent_status: TabAgentStatus::None,
@@ -572,4 +573,98 @@ fn test_outbound_coalescer_and_partition_isolates_attachment_upload_uncompressed
     assert!(!parts[0].0 && parts[0].1.len() == 1);
     assert!(parts[1].0 && parts[1].1.len() == 1);
     assert!(!parts[2].0 && parts[2].1.len() == 1);
+}
+
+#[test]
+fn test_remote_mixed_drop_pastes_valid_before_error_and_respects_conn_gen_and_batch_cap() {
+    // P2-02: cumulative batch budget strictly fits inside server paste directory budget.
+    assert!(
+        (dorat_core::attachment::MAX_ATTACHMENT_BATCH_BYTES as u64)
+            < dorat_core::attachment::ATTACHMENT_DIR_MAX_BYTES,
+        "MAX_ATTACHMENT_BATCH_BYTES must remain strictly below ATTACHMENT_DIR_MAX_BYTES"
+    );
+
+    // P2-03: registering a mixed batch with a deferred pre-validation error pastes valid paths
+    // FIRST, then opens the error Notice modal (never suppressing the paste!).
+    let mut view = WindowSessionView::new(ClientKind::RemoteDesktop, Config::default(), true, None);
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
+            tabs: vec![make_tab("t1", "ws1", "one")],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    view.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 1,
+        seq: 1,
+        cols: 80,
+        rows: 25,
+        data: Bytes::from_static(b"t1"),
+    })
+    .unwrap();
+
+    let conn_gen_before = view.connection_gen();
+    let (_batch, req_ids) = view.register_attachment_batch_with_error(
+        "t1".to_string(),
+        1,
+        Some("Unsupported file skipped".to_string()),
+    );
+    assert!(
+        !view.is_capturing_input_modal(),
+        "deferred pre-validation error must NOT block paste while upload is in-flight"
+    );
+    let eff = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::AttachmentUploaded {
+                request_id: req_ids[0],
+                tab_id: "t1".to_string(),
+                remote_path: "/tmp/dorat-paste/valid.png".to_string(),
+                escaped_path: "'/tmp/dorat-paste/valid.png'".to_string(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        eff.outbound.len(),
+        1,
+        "P2-03: valid image path MUST paste before Notice modal opens"
+    );
+    assert!(
+        matches!(view.active_modal, ActiveModal::Notice { .. }),
+        "P2-03: deferred pre-validation error must display after successful paste"
+    );
+
+    // P2-04: disconnect bumps connection_gen so any in-flight blocking read aborts across reconnect.
+    view.on_disconnected();
+    assert!(view.connection_gen() > conn_gen_before);
+}
+
+#[test]
+fn test_local_drop_bound_to_originating_tab_when_switched_before_dequeue() {
+    let h = AttachmentTestHarness::spawn("p1-04-tab-bind", true, None, false, false);
+    let valid_png = h.tmp_dir.join("slow.png");
+    let drop_file = h.tmp_dir.join("bound_to_t1.txt");
+    std::fs::write(&valid_png, sample_png_bytes()).unwrap();
+    std::fs::write(&drop_file, b"hello").unwrap();
+
+    // Queue a paste + drop while on t1, then switch to t2 immediately.
+    // Even if the second job is still queued behind the first when the user switches away,
+    // P1-04 ensures the job stays bound to t1 and NEVER pastes into t2!
+    h.runtime.handle_pasted_image(sample_png_bytes(), "p.png");
+    h.runtime.handle_dropped_files(vec![drop_file]);
+    h.runtime.select_tab_index(1);
+
+    std::thread::sleep(Duration::from_millis(250));
+    let inputs = h.pty_inputs.lock().unwrap();
+    for (tid, _) in inputs.iter() {
+        assert_ne!(
+            tid, "t2",
+            "P1-04: attachment job initiated on t1 must NEVER deliver into t2"
+        );
+    }
 }

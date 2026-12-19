@@ -44,6 +44,7 @@ fn make_tab(id: &str, ws_id: &str, title: &str) -> TabMeta {
         initial_title: None,
         custom_title: None,
         cwd: None,
+        shell: None,
         exit_state: TabExitState::Running,
         attention: false,
         agent_status: TabAgentStatus::None,
@@ -5075,4 +5076,150 @@ fn test_osc8_file_url_and_remote_session_disables_local_file_open() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_p1_4_unc_and_device_paths_rejected_with_zero_stat_calls() {
+    use dorat_client::{LocalFileContext, match_at_with_context_and_exists};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 120,
+            rows: 12,
+            ..TerminalConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let lines = [
+        r"\\evil\share\secret.txt",
+        "//evil/share/secret.txt",
+        r"\\?\UNC\evil\share\secret.txt",
+        r"\\.\pipe\malicious",
+        r"/\evil\share\secret.txt",
+        "\x1b[4m\\\\evil\\share\\underlined.rs\x1b[24m",
+        "\x1b[4m//evil/share/underlined.rs\x1b[24m",
+        "\x1b]8;;file:////evil/share/secret.txt\x1b\\osc8_unc1\x1b]8;;\x1b\\",
+        "\x1b]8;;file://localhost//evil/share/secret.txt\x1b\\osc8_unc2\x1b]8;;\x1b\\",
+        "\x1b]8;;file:///%5C%5Cevil%5Cshare%5Csecret.txt\x1b\\osc8_unc3\x1b]8;;\x1b\\",
+    ];
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            term.vt_write(b"\r\n");
+        }
+        term.vt_write(line.as_bytes());
+    }
+
+    let stat_calls = AtomicUsize::new(0);
+    let mut cache = LogicalLineCache::new();
+    let ctx = LocalFileContext {
+        cwd: Some("/tmp"),
+        allow_local_files: true,
+    };
+    for row in 0..(lines.len() as u16) {
+        for col in [0u16, 2, 5, 10] {
+            let hit =
+                match_at_with_context_and_exists(&term, &mut cache, "t-unc", 1, col, row, ctx, |_| {
+                    stat_calls.fetch_add(1, Ordering::SeqCst);
+                    true
+                });
+            assert!(
+                hit.is_none(),
+                "P1-4: UNC/device path on row {row} col {col} must never match; got {hit:?}"
+            );
+        }
+    }
+    assert_eq!(
+        stat_calls.load(Ordering::SeqCst),
+        0,
+        "P1-4: hovering UNC/device/file://// paths must invoke stat() 0 times"
+    );
+    assert_eq!(cache.stat_checks(), 0);
+}
+
+#[test]
+fn test_p2_5_history_encryption_paused_status_surfaces_in_settings_and_popover() {
+    use dorat_client::{
+        ActiveModal, ModalLayoutInput, PlatformChrome, PopoverKind, SettingsCategory,
+        SettingsFields, WindowSessionView, compute_modal_layout,
+    };
+
+    let cfg = Config {
+        language: dorat_core::i18n::LanguagePreference::Fixed(dorat_core::i18n::Language::En),
+        ..Config::default()
+    };
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg.clone(), true, None);
+    let paused_frame =
+        WireFrame::server_control(&ServerControl::HistoryEncryptionStatus { paused: true }).unwrap();
+    view.handle_server_frame(paused_frame).unwrap();
+    assert!(view.history_encryption_paused);
+    assert!(
+        view.status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Scrollback encryption is paused")),
+        "expected paused warning in status_message, got: {:?}",
+        view.status_message
+    );
+
+    // Settings -> History renders the danger warning label beneath the encrypt toggle.
+    let modal = ActiveModal::Settings {
+        category: SettingsCategory::History,
+        scroll_y: 0.0,
+        recording_action: None,
+        pending_conflict: None,
+        fields: Box::new(SettingsFields::from_config(&cfg)),
+        confirm_clear_history: false,
+        confirm_stop_server: false,
+        save_feedback: None,
+    };
+    let layout = compute_modal_layout(&ModalLayoutInput {
+        modal: &modal,
+        win_w: 900.0,
+        win_h: 700.0,
+        is_macos: true,
+        is_remote: false,
+        remote_host_label: None,
+        remote_listening: None,
+        remote_tunnel: &dorat_core::protocol::RemoteTunnelState::Disabled,
+        remote_tunnel_logs: &[],
+        connected_clients: 1,
+        history_dir_display: "~/.dorat/history",
+        history_encryption_paused: view.history_encryption_paused,
+        config: &cfg,
+        resolved_theme_name: "Catppuccin Mocha",
+        status_message: view.status_message.as_deref(),
+        hovered_target: None,
+        ui_char_advance: 7.5,
+        ui_line_height: 20.0,
+        power_tier: dorat_core::power::PowerTier::Full,
+    })
+    .expect("Settings layout");
+    assert!(
+        layout
+            .scroll_labels
+            .iter()
+            .any(|l| l.danger && l.text.contains("paused")),
+        "Settings modal must display danger warning when history_encryption_paused == true"
+    );
+
+    // Settings popover also surfaces the warning notice.
+    view.active_popover = PopoverKind::Settings;
+    let scene = view
+        .build_scene(PlatformChrome::MacOs, 900.0, 700.0, 8.0, 16.0, None)
+        .unwrap();
+    let pop = scene.chrome.popover.expect("settings popover layout");
+    assert!(
+        pop.notices.iter().any(|n| n.contains("paused")),
+        "settings popover must surface paused encryption warning; notices={:?}",
+        pop.notices
+    );
+
+    // Recovery clears paused state and warning status_message.
+    let resumed_frame =
+        WireFrame::server_control(&ServerControl::HistoryEncryptionStatus { paused: false })
+            .unwrap();
+    view.handle_server_frame(resumed_frame).unwrap();
+    assert!(!view.history_encryption_paused);
+    assert!(view.status_message.is_none());
 }

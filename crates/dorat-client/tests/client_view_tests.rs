@@ -49,6 +49,7 @@ fn make_tab(id: &str, ws_id: &str, title: &str) -> TabMeta {
         initial_title: None,
         custom_title: None,
         cwd: None,
+        shell: None,
         exit_state: TabExitState::Running,
         attention: false,
         agent_status: TabAgentStatus::None,
@@ -7134,6 +7135,7 @@ fn test_confirm_close_tab_structured_rows_and_auto_dismiss_when_tab_vanishes() {
         remote_tunnel_logs: &[],
         connected_clients: 1,
         history_dir_display: "~/.dorat/history",
+        history_encryption_paused: false,
         config: &cfg,
         resolved_theme_name: "Catppuccin Mocha",
         status_message: None,
@@ -7667,5 +7669,258 @@ fn test_subrow_smooth_scroll_aligns_url_hover_and_selection_hit_test() {
     assert!(
         view.hovered_url().is_none(),
         "hovering above the shifted URL row must hit the visually adjacent row instead"
+    );
+}
+
+#[test]
+fn test_subrow_overscan_strip_does_not_hit_clamped_row0_url_and_decomposed_grapheme_path() {
+    // 1. P3-02: URL on row 0 shifted DOWN by +10px renders at y=[10, 26). Hovering the top
+    //    overscan strip y=[0, 10) (where row -1 is visually drawn) must NOT falsely hit row 0!
+    let cfg = Config {
+        smooth_scroll: true,
+        ..Config::default()
+    };
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
+            tabs: vec![make_tab("t1", "ws1", "shell")],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let mut lines = String::new();
+    for i in 0..30 {
+        if i == 6 {
+            lines.push_str("https://dorat.example/row0-edge\r\n");
+        } else {
+            lines.push_str(&format!("filler-{i:02}\r\n"));
+        }
+    }
+    view.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 1,
+        seq: 1,
+        cols: 80,
+        rows: 25,
+        data: Bytes::from(lines),
+    })
+    .unwrap();
+
+    let make_motion = |x_px: f32, y_px: f32| MouseInput {
+        action: MouseAction::Motion,
+        button: None,
+        mods: Mods::default(),
+        x_px,
+        y_px,
+        screen_w_px: 640,
+        screen_h_px: 400,
+        cell_w_px: 8,
+        cell_h_px: 16,
+        any_button_pressed: false,
+    };
+
+    // Confirm URL sits on viewport row 0 before smooth scroll.
+    let _ = view.encode_mouse_with_effects(make_motion(20.0, 4.0), (640.0, 400.0), (8.0, 16.0));
+    assert!(matches!(
+        view.hovered_url().map(|m| &m.action),
+        Some(dorat_client::ContentAction::OpenUrl { url, .. })
+            if url == "https://dorat.example/row0-edge"
+    ));
+
+    // Shift down +10px: y=4.0 is now inside the top overscan strip (adjusted_y = -6.0 < 0).
+    assert!(view.on_scroll_px(10.0, 16.0));
+    let _ = view.encode_mouse_with_effects(make_motion(20.0, 4.0), (640.0, 400.0), (8.0, 16.0));
+    assert!(
+        view.hovered_url().is_none(),
+        "P3-02: hovering top overscan strip must NOT falsely hit clamped main-viewport row 0 URL"
+    );
+
+    // Hovering y=14.0 (adjusted_y = 4.0 -> row 0) MUST still hit row 0's URL cleanly!
+    let _ = view.encode_mouse_with_effects(make_motion(20.0, 14.0), (640.0, 400.0), (8.0, 16.0));
+    assert!(matches!(
+        view.hovered_url().map(|m| &m.action),
+        Some(dorat_client::ContentAction::OpenUrl { url, .. })
+            if url == "https://dorat.example/row0-edge"
+    ));
+
+    // 2. P3-01: Decomposed combining-mark grapheme in an underlined relative filename (`cafe\u{0301}.rs`)
+    //    must preserve the combining acute accent through `viewport_row_cells` -> `content_processor`.
+    let tmp = std::env::temp_dir().join(format!(
+        "dorat-p3-01-grapheme-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let decomposed_name = "cafe\u{0301}.rs";
+    let expected_path = tmp.join(decomposed_name);
+    std::fs::write(&expected_path, b"fn main() {}\n").unwrap();
+
+    let mut term = dorat_vt::Terminal::new(
+        dorat_vt::TerminalConfig {
+            cols: 80,
+            rows: 5,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    term.vt_write(format!("\x1b[4m{decomposed_name}\x1b[0m").as_bytes());
+    let row_cells = term.viewport_row_cells(0);
+    assert!(
+        row_cells.iter().any(|c| c.grapheme.as_deref() == Some("e\u{0301}")),
+        "P3-01: viewport_row_cells must extract combining grapheme via ghostty_grid_ref_graphemes"
+    );
+
+    let mut cache = dorat_client::LogicalLineCache::default();
+    let cwd_str = tmp.to_string_lossy().into_owned();
+    let m = dorat_client::match_at_with_context(
+        &term,
+        &mut cache,
+        "t1",
+        1,
+        1,
+        0,
+        dorat_client::LocalFileContext {
+            cwd: Some(&cwd_str),
+            allow_local_files: true,
+        },
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(
+        matches!(
+            m.as_ref().map(|cm| &cm.action),
+            Some(dorat_client::ContentAction::OpenLocalFile { path, .. })
+                if path.file_name().and_then(|n| n.to_str()) == Some(decomposed_name)
+        ),
+        "P3-01: decomposed Unicode filename must resolve intact; got: {m:?}"
+    );
+}
+
+#[test]
+fn smooth_scroll_tab_switch_pty_clear_and_discrete_wheel_never_leave_bottom_gap() {
+    let cfg = Config {
+        smooth_scroll: true,
+        ..Config::default()
+    };
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
+    let mut t2 = make_tab("t2", "ws1", "exited");
+    t2.exit_state = TabExitState::ExitedAbnormal {
+        code: 1,
+        signal: None,
+    };
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &["t1", "t2"])],
+            tabs: vec![make_tab("t1", "ws1", "agy"), t2],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!view.tab_has_exit_banner("t1"));
+    assert!(view.tab_has_exit_banner("t2"));
+
+    let mut lines = String::new();
+    for i in 0..60 {
+        lines.push_str(&format!("agy-line-{i:02}\r\n"));
+    }
+    view.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 1,
+        seq: 1,
+        cols: 80,
+        rows: 25,
+        data: Bytes::from(lines),
+    })
+    .unwrap();
+
+    // 1. Discrete mouse-wheel scroll UP then DOWN by 3 rows must settle cleanly at 0.0px
+    //    (previously tail <0.5px was dropped, leaving scroll_offset_px stuck near -cell_h_px).
+    let cell_h_px = 31.0;
+    let mut now = Instant::now();
+    assert!(view.on_scroll_wheel_smooth(3.0 * cell_h_px, cell_h_px, now));
+    for _ in 0..40 {
+        now += Duration::from_millis(16);
+        let _ = view.tick_smooth_scroll_at(now);
+    }
+    assert!(
+        view.active_scroll_offset_px().abs() < 1e-4,
+        "wheel up easing must settle on integer row; got {}",
+        view.active_scroll_offset_px()
+    );
+    assert!(view.on_scroll_wheel_smooth(-3.0 * cell_h_px, cell_h_px, now));
+    for _ in 0..40 {
+        now += Duration::from_millis(16);
+        let _ = view.tick_smooth_scroll_at(now);
+    }
+    assert!(
+        view.active_scroll_offset_px().abs() < 1e-4,
+        "wheel down easing to bottom must settle at 0.0px; got {}",
+        view.active_scroll_offset_px()
+    );
+
+    // 2. Scroll up 1 row, scroll partially down (-20px), then clear scrollback via CSI 3 J
+    //    (e.g. coding agent TUI redraw): scroll_offset_px must immediately clamp to 0.0px so
+    //    the viewport is never shifted upward leaving a bottom blank gap.
+    assert!(view.on_scroll_px(cell_h_px, cell_h_px));
+    assert!(view.on_scroll_px(-20.0, cell_h_px));
+    assert!((view.active_scroll_offset_px() + 20.0).abs() < 1e-4);
+    view.handle_server_frame(WireFrame::PtyOutput {
+        tab_id: "t1".to_string(),
+        seq: 2,
+        data: Bytes::from_static(b"\x1b[3J"),
+    })
+    .unwrap();
+    assert!(
+        view.active_scroll_offset_px().abs() < 1e-4,
+        "CSI 3 J must clear negative scroll_offset_px; got {}",
+        view.active_scroll_offset_px()
+    );
+    let scene = view
+        .build_scene_at_scaled(
+            PlatformChrome::MacOs,
+            960.0,
+            600.0,
+            2.0,
+            8.0,
+            15.5,
+            None,
+            now,
+        )
+        .unwrap();
+    assert_eq!(scene.terminal_snapped_grid.scroll_offset_px, 0.0);
+
+    // 3. Re-populate scrollback, leave an active wheel impulse mid-flight, switch to t2 and back
+    //    to t1: tab switch must clear stale sub-row offset and frozen easing timers cleanly.
+    let mut more = String::new();
+    for i in 0..50 {
+        more.push_str(&format!("agy-more-{i:02}\r\n"));
+    }
+    view.handle_server_frame(WireFrame::PtyOutput {
+        tab_id: "t1".to_string(),
+        seq: 3,
+        data: Bytes::from(more),
+    })
+    .unwrap();
+    assert!(view.on_scroll_px(cell_h_px, cell_h_px));
+    assert!(view.on_scroll_wheel_smooth(-20.0, cell_h_px, now));
+    assert!(view.active_scroll_offset_px() < 0.0);
+    let _ = view.select_tab("t2".to_string(), (960.0, 600.0), (8.0, 15.5));
+    let _ = view.select_tab("t1".to_string(), (960.0, 600.0), (8.0, 15.5));
+    assert!(
+        view.active_scroll_offset_px().abs() < 1e-4,
+        "switching tabs must clear residual scroll_offset_px; got {}",
+        view.active_scroll_offset_px()
+    );
+    now += Duration::from_secs(60);
+    assert!(
+        !view.tick_smooth_scroll_at(now),
+        "returning to a tab must not jump from a stale frozen wheel easing timer"
     );
 }

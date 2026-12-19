@@ -6,10 +6,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dorat_core::attachment::{
     ATTACHMENT_DIR_MAX_BYTES, ATTACHMENT_TTL_SECS, AttachmentError, AttachmentStore,
-    DEFAULT_MAX_ATTACHMENT_BYTES, ImageFormat, MAX_ATTACHMENT_BYTES, MAX_IMAGE_DIMENSION, ShellOs,
-    decode_dib_to_rgba, detect_image_format, encode_bgra_to_png, encode_rgba_to_png,
-    escape_path_for_posix_shell, escape_path_for_windows_shell, escape_shell_path,
-    format_utc_timestamp, is_supported_image_extension, join_escaped_paths,
+    DEFAULT_MAX_ATTACHMENT_BYTES, ImageFormat, MAX_ATTACHMENT_BYTES, MAX_IMAGE_DIMENSION,
+    ShellFlavor, ShellOs, decode_dib_to_rgba, detect_image_format, encode_bgra_to_png,
+    encode_rgba_to_png, escape_path_for_cmd, escape_path_for_fish, escape_path_for_flavor,
+    escape_path_for_posix_shell, escape_path_for_powershell, escape_path_for_windows_shell,
+    escape_shell_path, format_utc_timestamp, is_supported_image_extension, join_escaped_paths,
+    join_escaped_paths_for_flavor,
 };
 use flate2::Crc;
 use flate2::read::ZlibDecoder;
@@ -91,11 +93,11 @@ fn test_windows_shell_path_escaping() {
     );
     assert_eq!(
         escape_shell_path(r"C:\Program Files\my img.png", ShellOs::Windows),
-        r#""C:\Program Files\my img.png""#
+        r"'C:\Program Files\my img.png'"
     );
     assert_eq!(
         escape_shell_path(r"C:\Users\O'Brien\a.png", ShellOs::Windows),
-        r#""C:\Users\O'Brien\a.png""#
+        r"'C:\Users\O''Brien\a.png'"
     );
     assert_eq!(
         escape_shell_path(r"C:\Users\$env\a.png", ShellOs::Windows),
@@ -109,15 +111,15 @@ fn test_windows_shell_path_escaping() {
         escape_path_for_windows_shell("C:\\Users\\`backtick\\a.png"),
         "'C:\\Users\\`backtick\\a.png'"
     );
-    assert_eq!(escape_path_for_windows_shell(""), "\"\"");
+    assert_eq!(escape_path_for_windows_shell(""), "''");
 
     // Control characters stripped
     let ctrl = escape_path_for_windows_shell("C:\\Users\\a\r\n\0\x1bb.png");
     assert_eq!(ctrl, r"C:\Users\ab.png");
 
-    // Trailing backslash inside double-quoted directory path must not escape closing quote
+    // Trailing backslash inside PowerShell single-quoted path is strictly literal
     let trailing = escape_path_for_windows_shell(r"C:\Program Files\My Folder\");
-    assert_eq!(trailing, r#""C:\Program Files\My Folder""#);
+    assert_eq!(trailing, r"'C:\Program Files\My Folder\'");
     assert!(!trailing.ends_with("\\\""));
 
     assert_eq!(ShellOs::from_server_os(Some("windows")), ShellOs::Windows);
@@ -125,6 +127,160 @@ fn test_windows_shell_path_escaping() {
     assert_eq!(ShellOs::from_server_os(Some("macos")), ShellOs::Posix);
     assert_eq!(ShellOs::from_server_os(Some("linux")), ShellOs::Posix);
     assert_eq!(ShellOs::from_server_os(None), ShellOs::current());
+}
+
+#[test]
+fn test_p2_6_and_p2_7_shell_flavor_powershell_cmd_and_fish_escaping() {
+    // 1. ShellFlavor detection & priority resolution
+    assert_eq!(ShellFlavor::detect_explicit("/opt/homebrew/bin/fish"), Some(ShellFlavor::Fish));
+    assert_eq!(ShellFlavor::detect_explicit("-fish"), Some(ShellFlavor::Fish));
+    assert_eq!(ShellFlavor::detect_explicit(r"C:\Windows\System32\cmd.exe /K"), Some(ShellFlavor::Cmd));
+    assert_eq!(ShellFlavor::detect_explicit("cmd"), Some(ShellFlavor::Cmd));
+    assert_eq!(
+        ShellFlavor::detect_explicit(r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo"#),
+        Some(ShellFlavor::PowerShell)
+    );
+    assert_eq!(ShellFlavor::detect_explicit("powershell.exe"), Some(ShellFlavor::PowerShell));
+    assert_eq!(ShellFlavor::detect_explicit("/bin/zsh"), Some(ShellFlavor::Posix));
+    assert_eq!(ShellFlavor::detect_explicit("claude"), None);
+    // Foreground non-shell falls back to tab_shell; nested shell overrides tab_shell.
+    assert_eq!(
+        ShellFlavor::resolve_for_tab(Some("claude"), Some("/usr/bin/fish"), Some("/bin/zsh"), ShellOs::Posix),
+        ShellFlavor::Fish
+    );
+    assert_eq!(
+        ShellFlavor::resolve_for_tab(Some("cmd.exe"), Some("pwsh.exe"), None, ShellOs::Windows),
+        ShellFlavor::Cmd
+    );
+    assert_eq!(
+        ShellFlavor::resolve_for_tab(Some("fish"), Some("/bin/zsh"), None, ShellOs::Posix),
+        ShellFlavor::Fish
+    );
+
+    // 2. P2-6 PowerShell: doubles ASCII ' AND all Unicode smart single quotes U+2018..=U+201B,
+    //    and keeps U+201C..=U+201E / $ / backticks / & / %VAR% literal inside '...'.
+    assert_eq!(
+        escape_path_for_powershell("C:\\a\u{2018}; calc #.png"),
+        "'C:\\a\u{2018}\u{2018}; calc #.png'"
+    );
+    assert_eq!(
+        escape_path_for_powershell("C:\\a\u{2019}; calc #.png"),
+        "'C:\\a\u{2019}\u{2019}; calc #.png'"
+    );
+    assert_eq!(
+        escape_path_for_powershell("C:\\a\u{201A}\u{201B}.png"),
+        "'C:\\a\u{201A}\u{201A}\u{201B}\u{201B}.png'"
+    );
+    assert_eq!(
+        escape_path_for_powershell("C:\\a\u{201C}; calc\u{201D}.png"),
+        "'C:\\a\u{201C}; calc\u{201D}.png'"
+    );
+    assert_eq!(
+        escape_path_for_powershell(r"C:\tmp\a$&calc&%PATH%.png"),
+        r"'C:\tmp\a$&calc&%PATH%.png'"
+    );
+
+    // 3. P2-6 cmd.exe: safely double-quotes & / $ / spaces / trailing \, rejects % / ! / " / controls.
+    assert_eq!(
+        escape_path_for_cmd(r"C:\tmp\a.png").unwrap(),
+        r"C:\tmp\a.png"
+    );
+    assert_eq!(
+        escape_path_for_cmd(r"C:\tmp\a$&calc&.png").unwrap(),
+        r#""C:\tmp\a$&calc&.png""#
+    );
+    assert_eq!(
+        escape_path_for_cmd(r"C:\Program Files\My Folder\").unwrap(),
+        r#""C:\Program Files\My Folder""#
+    );
+    assert!(matches!(
+        escape_path_for_cmd(r"C:\tmp\a%PATH%.png"),
+        Err(AttachmentError::UnsafeShellPath { .. })
+    ));
+    assert!(matches!(
+        escape_path_for_cmd(r"C:\tmp\a!VAR!.png"),
+        Err(AttachmentError::UnsafeShellPath { .. })
+    ));
+    assert!(matches!(
+        escape_path_for_cmd("C:\\tmp\\a\" & calc.png"),
+        Err(AttachmentError::UnsafeShellPath { .. })
+    ));
+    assert!(matches!(
+        escape_path_for_cmd("C:\\tmp\\a\ncalc.png"),
+        Err(AttachmentError::UnsafeShellPath { .. })
+    ));
+    assert!(join_escaped_paths_for_flavor(
+        &[r"C:\ok.png".to_string(), r"C:\bad%PATH%.png".to_string()],
+        ShellFlavor::Cmd
+    )
+    .is_err());
+
+    // 4. P2-7 fish: escapes both \ and ' inside single quotes, never emits $'...', uses \xHH for controls.
+    assert_eq!(escape_path_for_fish("/tmp/a.png"), "/tmp/a.png");
+    assert_eq!(
+        escape_path_for_fish(r"/tmp/a\'; id #"),
+        r"'/tmp/a\\\'; id #'"
+    );
+    let fish_ctrl = escape_path_for_fish("/tmp/a\nb\\c'd\r\x1b");
+    assert!(!fish_ctrl.contains("$'"), "fish does not support ANSI-C $'...': {fish_ctrl}");
+    assert_eq!(fish_ctrl, r"'/tmp/a'\x0a'b\\c\'d'\x0d\x1b");
+    assert!(!fish_ctrl.bytes().any(|b| b < 0x20 || b == 0x7f));
+    assert_eq!(
+        escape_path_for_flavor(r"/tmp/a\'; id #", ShellFlavor::Fish).unwrap(),
+        r"'/tmp/a\\\'; id #'"
+    );
+
+    // 5. Real shell execution round-trip verification (sh/bash/zsh + fish if installed on host).
+    #[cfg(unix)]
+    {
+        use std::process::Command;
+
+        let posix_samples = [
+            "/tmp/simple.png",
+            "/tmp/with spaces/my file.png",
+            "/tmp/it's $HOME $(echo pwned) `echo pwned` & ; |.png",
+            r"/tmp/a\'; echo pwned #",
+            "/tmp/a\"b\\c\nd\te.png",
+        ];
+        for shell in ["/bin/sh", "bash", "zsh"] {
+            if Command::new(shell).arg("-c").arg("true").output().is_err() {
+                continue;
+            }
+            for raw in posix_samples {
+                if shell == "/bin/sh" && raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    continue;
+                }
+                let escaped = escape_path_for_posix_shell(raw);
+                let out = Command::new(shell)
+                    .arg("-c")
+                    .arg(format!("printf '%s' {escaped}"))
+                    .output()
+                    .expect("run shell");
+                assert!(out.status.success(), "{shell} failed on {escaped}");
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout),
+                    raw,
+                    "{shell} round-trip mismatch for {raw:?} (escaped={escaped})"
+                );
+            }
+        }
+        if Command::new("fish").arg("-c").arg("true").output().is_ok() {
+            for raw in posix_samples {
+                let escaped = escape_path_for_fish(raw);
+                let out = Command::new("fish")
+                    .arg("-c")
+                    .arg(format!("printf '%s' {escaped}"))
+                    .output()
+                    .expect("run fish");
+                assert!(out.status.success(), "fish failed on {escaped}");
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout),
+                    raw,
+                    "fish round-trip mismatch for {raw:?} (escaped={escaped})"
+                );
+            }
+        }
+    }
 }
 
 #[test]
