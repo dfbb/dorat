@@ -364,5 +364,10 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentLocalSaveFailed => "클립보드 이미지 로컬 저장 실패: {reason}",
         StrKey::AttachmentClipboardDecodeFailed => "클립보드 이미지를 디코딩하지 못했습니다.",
         StrKey::AttachmentUploadCancelled => "연결이 닫혀 이미지 업로드가 취소되었습니다.",
+
+        // Track 5: Scrollback Encryption
+        StrKey::SettingsHistoryEncryptOn => "스크롤백 저장 시 암호화: 켜짐",
+        StrKey::SettingsHistoryEncryptOff => "스크롤백 저장 시 암호화: 꺼짐",
+        StrKey::SettingsHistoryEncryptHint => "저장된 화면 스크롤백(체크포인트 및 WAL)을 AES-256-GCM으로 암호화합니다. 셸 명령 기록은 암호화되지 않습니다.",
     }
 }

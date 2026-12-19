@@ -957,3 +957,44 @@ fn test_key_action_id_str_key_matches_english_labels() {
         );
     }
 }
+
+#[test]
+fn test_history_encrypt_scrollback_config_defaults_patch_and_warning() {
+    use dorat_core::config::{
+        Config, ConfigPatch, DEFAULT_HISTORY_ENCRYPT_SCROLLBACK, load_config_lenient,
+        parse_config_lenient, update_config_in_place, update_config_in_place_batch,
+    };
+
+    const {
+        assert!(!DEFAULT_HISTORY_ENCRYPT_SCROLLBACK);
+    }
+    assert!(!Config::default().history.encrypt_scrollback);
+
+    let tmp = TempDir::new("history-encrypt-cfg");
+    let cfg_path = tmp.path().join("config.toml");
+
+    update_config_in_place_batch(&cfg_path, &Config::default(), &[]).unwrap();
+    let raw = fs::read_to_string(&cfg_path).unwrap();
+    assert!(raw.contains("encrypt_scrollback = false"));
+
+    fs::write(
+        &cfg_path,
+        "# history comment\n[history]\nencrypt_scrollback = false # keep\n",
+    )
+    .unwrap();
+    update_config_in_place(&cfg_path, ConfigPatch::HistoryEncryptScrollback(true)).unwrap();
+    let patched = fs::read_to_string(&cfg_path).unwrap();
+    assert!(patched.contains("# history comment"));
+    assert!(patched.contains("# keep"));
+    let (reloaded, warns) = load_config_lenient(&cfg_path);
+    assert!(warns.is_empty());
+    assert!(reloaded.history.encrypt_scrollback);
+
+    let (bad_cfg, bad_warns) = parse_config_lenient("[history]\nencrypt_scrollback = \"yes\"\n");
+    assert!(!bad_cfg.history.encrypt_scrollback);
+    assert!(
+        bad_warns
+            .iter()
+            .any(|w| w.key == "history.encrypt_scrollback")
+    );
+}

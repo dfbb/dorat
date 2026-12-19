@@ -364,5 +364,10 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentLocalSaveFailed => "Error al guardar la imagen del portapapeles localmente: {reason}",
         StrKey::AttachmentClipboardDecodeFailed => "No se pudo decodificar la imagen del portapapeles.",
         StrKey::AttachmentUploadCancelled => "Se canceló la subida de la imagen porque se cerró la conexión.",
+
+        // Track 5: Scrollback Encryption
+        StrKey::SettingsHistoryEncryptOn => "Cifrado de historial en reposo: Activado",
+        StrKey::SettingsHistoryEncryptOff => "Cifrado de historial en reposo: Desactivado",
+        StrKey::SettingsHistoryEncryptHint => "Cifra el historial de pantalla guardado (puntos de control y WAL) con AES-256-GCM. El historial del shell no se cifra.",
     }
 }

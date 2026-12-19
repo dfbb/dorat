@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use dorat_core::config::{
     Config, default_config_path, load_config_lenient, update_config_in_place_batch,
 };
+use dorat_core::history_crypto::KeyStoreMode;
 use dorat_core::ipc_path::history_dir;
 use dorat_core::protocol::{ClientControl, RemoteTunnelState, ServerControl};
 use dorat_core::security::{
@@ -327,6 +328,7 @@ fn main() -> ExitCode {
                 replace_existing: true,
                 replace_all_user_servers: is_default_state_dir,
                 user_history_sync: enable_user_history_sync,
+                history_key_store: KeyStoreMode::Platform,
                 ..ServerOpts::default()
             };
             match rt.block_on(run_server(opts)) {

@@ -720,6 +720,7 @@ pub enum ModalAction {
     FocusSettingsField(SettingsFieldId),
     TogglePasswordReveal,
     ToggleHistoryEnabled,
+    ToggleHistoryEncryptScrollback,
     RequestClearHistoryCache,
     ConfirmClearHistoryCache,
     CancelClearHistoryCache,
@@ -2168,6 +2169,42 @@ fn build_settings_modal(
                 checkbox: None,
             });
             cy += row_h + gap;
+            let encrypt_toggle = ModalAction::ToggleHistoryEncryptScrollback;
+            scroll_buttons.push(ModalButtonVisual {
+                rect: RectF::new(pad, cy, inner_w, row_h),
+                label: if input.config.history.encrypt_scrollback {
+                    t(lang, StrKey::SettingsHistoryEncryptOn).to_string()
+                } else {
+                    t(lang, StrKey::SettingsHistoryEncryptOff).to_string()
+                },
+                target: encrypt_toggle.clone(),
+                enabled: true,
+                active: input.config.history.encrypt_scrollback,
+                hovered: is_modal_hovered(input.hovered_target, &encrypt_toggle),
+                danger: false,
+                ui_icon: None,
+                checkbox: None,
+            });
+            cy += row_h + 4.0;
+            for line in wrap_modal_text_with_advance(
+                t(lang, StrKey::SettingsHistoryEncryptHint),
+                inner_w,
+                0.80,
+                ui_char_w,
+            ) {
+                scroll_labels.push(ModalLabelVisual {
+                    x: pad,
+                    y: cy,
+                    max_w: inner_w,
+                    text: line,
+                    bold: false,
+                    muted: true,
+                    danger: false,
+                    scale: 0.80,
+                });
+                cy += small_line_h;
+            }
+            cy += 4.0;
             let max_screen = MAX_HISTORY_SCREEN_MAX_LINES.to_string();
             let screen_lbl = tf(
                 lang,

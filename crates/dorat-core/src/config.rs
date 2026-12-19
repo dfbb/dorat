@@ -36,6 +36,7 @@ pub const DEFAULT_REMOTE_BIND_ADDR: &str = "127.0.0.1";
 pub const DEFAULT_REMOTE_PORT: u16 = 31577;
 
 pub const DEFAULT_HISTORY_ENABLED: bool = true;
+pub const DEFAULT_HISTORY_ENCRYPT_SCROLLBACK: bool = false;
 pub const DEFAULT_HISTORY_SCREEN_MAX_LINES: usize = 5_000;
 pub const MAX_HISTORY_SCREEN_MAX_LINES: usize = 100_000;
 pub const DEFAULT_HISTORY_SHELL_MAX_ENTRIES: usize = 2_000;
@@ -229,6 +230,8 @@ impl TaskDetectionConfig {
 #[serde(default)]
 pub struct HistoryConfig {
     pub enabled: bool,
+    #[serde(default)]
+    pub encrypt_scrollback: bool,
     pub screen_max_lines: usize,
     pub shell_max_entries: usize,
 }
@@ -237,6 +240,7 @@ impl Default for HistoryConfig {
     fn default() -> Self {
         Self {
             enabled: DEFAULT_HISTORY_ENABLED,
+            encrypt_scrollback: DEFAULT_HISTORY_ENCRYPT_SCROLLBACK,
             screen_max_lines: DEFAULT_HISTORY_SCREEN_MAX_LINES,
             shell_max_entries: DEFAULT_HISTORY_SHELL_MAX_ENTRIES,
         }
@@ -508,6 +512,7 @@ pub enum ConfigPatch {
     ScrollbackMaxBytes(usize),
     Shell(Option<String>),
     HistoryEnabled(bool),
+    HistoryEncryptScrollback(bool),
     HistoryScreenMaxLines(usize),
     HistoryShellMaxEntries(usize),
     AgentNotificationPolicy(NotificationPolicy),
@@ -540,6 +545,9 @@ impl fmt::Debug for ConfigPatch {
             Self::ScrollbackMaxBytes(v) => f.debug_tuple("ScrollbackMaxBytes").field(v).finish(),
             Self::Shell(v) => f.debug_tuple("Shell").field(v).finish(),
             Self::HistoryEnabled(v) => f.debug_tuple("HistoryEnabled").field(v).finish(),
+            Self::HistoryEncryptScrollback(v) => {
+                f.debug_tuple("HistoryEncryptScrollback").field(v).finish()
+            }
             Self::HistoryScreenMaxLines(v) => {
                 f.debug_tuple("HistoryScreenMaxLines").field(v).finish()
             }
@@ -850,6 +858,14 @@ fn parse_history_lenient(
             "enabled" => match val.as_bool() {
                 Some(b) => history.enabled = b,
                 None => push_warn(warnings, "history.enabled", "expected a boolean"),
+            },
+            "encrypt_scrollback" => match val.as_bool() {
+                Some(b) => history.encrypt_scrollback = b,
+                None => push_warn(
+                    warnings,
+                    "history.encrypt_scrollback",
+                    "expected a boolean",
+                ),
             },
             "screen_max_lines" => match val.as_integer() {
                 Some(n) if n >= 0 && (n as u64) <= MAX_HISTORY_SCREEN_MAX_LINES as u64 => {
@@ -1360,6 +1376,12 @@ fn materialize_missing_defaults(doc: &mut DocumentMut, defaults: &Config) {
     insert_section_key_if_missing(
         doc,
         "history",
+        "encrypt_scrollback",
+        EditValue::from(defaults.history.encrypt_scrollback),
+    );
+    insert_section_key_if_missing(
+        doc,
+        "history",
         "screen_max_lines",
         EditValue::from(
             defaults
@@ -1638,6 +1660,14 @@ fn apply_patch(doc: &mut DocumentMut, patch: ConfigPatch) {
         }
         ConfigPatch::HistoryEnabled(enabled) => {
             set_section_value_preserving_decor(doc, "history", "enabled", EditValue::from(enabled));
+        }
+        ConfigPatch::HistoryEncryptScrollback(enabled) => {
+            set_section_value_preserving_decor(
+                doc,
+                "history",
+                "encrypt_scrollback",
+                EditValue::from(enabled),
+            );
         }
         ConfigPatch::HistoryScreenMaxLines(lines) => {
             let clamped = lines.min(MAX_HISTORY_SCREEN_MAX_LINES) as i64;

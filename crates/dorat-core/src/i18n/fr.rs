@@ -364,5 +364,10 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentLocalSaveFailed => "Échec de l'enregistrement local de l'image : {reason}",
         StrKey::AttachmentClipboardDecodeFailed => "Impossible de décoder l'image du presse-papiers.",
         StrKey::AttachmentUploadCancelled => "Envoi d'image annulé car la connexion a été fermée.",
+
+        // Track 5: Scrollback Encryption
+        StrKey::SettingsHistoryEncryptOn => "Chiffrement de l'historique d'écran : Activé",
+        StrKey::SettingsHistoryEncryptOff => "Chiffrement de l'historique d'écran : Désactivé",
+        StrKey::SettingsHistoryEncryptHint => "Chiffre l'historique d'écran persisté (instantanés et WAL) avec AES-256-GCM. L'historique du shell n'est pas chiffré.",
     }
 }

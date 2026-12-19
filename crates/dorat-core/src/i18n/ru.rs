@@ -364,5 +364,10 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentLocalSaveFailed => "Не удалось сохранить изображение из буфера: {reason}",
         StrKey::AttachmentClipboardDecodeFailed => "Не удалось декодировать изображение из буфера обмена.",
         StrKey::AttachmentUploadCancelled => "Загрузка изображения отменена из-за закрытия соединения.",
+
+        // Track 5: Scrollback Encryption
+        StrKey::SettingsHistoryEncryptOn => "Шифрование истории экрана: Вкл",
+        StrKey::SettingsHistoryEncryptOff => "Шифрование истории экрана: Выкл",
+        StrKey::SettingsHistoryEncryptHint => "Шифрует сохранённую историю экрана (снимки и WAL) с помощью AES-256-GCM. История команд оболочки не шифруется.",
     }
 }

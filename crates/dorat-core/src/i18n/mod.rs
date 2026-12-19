@@ -611,6 +611,11 @@ pub enum StrKey {
     AttachmentLocalSaveFailed,
     AttachmentClipboardDecodeFailed,
     AttachmentUploadCancelled,
+
+    // Track 5: Scrollback Encryption (3)
+    SettingsHistoryEncryptOn,
+    SettingsHistoryEncryptOff,
+    SettingsHistoryEncryptHint,
 }
 
 impl StrKey {
@@ -963,6 +968,11 @@ impl StrKey {
         Self::AttachmentLocalSaveFailed,
         Self::AttachmentClipboardDecodeFailed,
         Self::AttachmentUploadCancelled,
+
+        // Track 5: Scrollback Encryption
+        Self::SettingsHistoryEncryptOn,
+        Self::SettingsHistoryEncryptOff,
+        Self::SettingsHistoryEncryptHint,
     ];
 }
 

@@ -7,9 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use dorat_core::history_crypto::HistoryCipher;
 use dorat_core::history_format::{
-    CheckpointHeader, compact_shell_history, encode_pty_output_wal_frame, encode_resize_wal_frame,
-    is_safe_tab_id, write_checkpoint_atomic,
+    CheckpointHeader, compact_shell_history, encode_pty_output_wal_frame_with_cipher,
+    encode_resize_wal_frame_with_cipher, is_safe_tab_id, reencrypt_tab_history_files,
+    write_checkpoint_atomic_with_cipher,
 };
 use dorat_core::workspace::TabId;
 use tokio::sync::{mpsc, oneshot};
@@ -122,6 +124,7 @@ enum HistoryCtrlCmd {
     },
     UpdateConfig {
         enabled: bool,
+        write_cipher: Option<Arc<HistoryCipher>>,
         screen_max_lines: usize,
         live_tab_ids: Vec<TabId>,
     },
@@ -195,6 +198,7 @@ impl HistoryWriter {
     pub fn spawn(
         history_dir: PathBuf,
         enabled: bool,
+        write_cipher: Option<Arc<HistoryCipher>>,
         screen_max_lines: usize,
         capture_fn: CaptureCallback,
         state_save_fn: Option<StateSaveCallback>,
@@ -202,6 +206,7 @@ impl HistoryWriter {
         Self::spawn_with_thresholds(
             history_dir,
             enabled,
+            write_cipher,
             screen_max_lines,
             HistoryThresholds::default(),
             capture_fn,
@@ -213,6 +218,7 @@ impl HistoryWriter {
     pub fn spawn_with_thresholds(
         history_dir: PathBuf,
         enabled: bool,
+        write_cipher: Option<Arc<HistoryCipher>>,
         screen_max_lines: usize,
         thresholds: HistoryThresholds,
         capture_fn: CaptureCallback,
@@ -229,6 +235,7 @@ impl HistoryWriter {
             history_dir: history_dir.clone(),
             thresholds,
             enabled,
+            write_cipher,
             screen_max_lines,
             capture_fn,
             state_save_fn,
@@ -291,14 +298,18 @@ impl HistoryWriter {
         });
     }
 
-    /// Updates `history.enabled` and `history.screen_max_lines` dynamically on config hot-reload.
+    /// Updates `history.enabled`, `write_cipher`, and `history.screen_max_lines` dynamically
+    /// on config hot-reload.
     ///
     /// When flipping `enabled` from `false` to `true`, `live_tab_ids` are rebaselined inside the
     /// worker (stale on-disk `screen.ckpt.zlib`/`screen.wal` removed, `last_ckpt_seq` reset to 0,
-    /// and a fresh primary-screen checkpoint captured) strictly before any new WAL events run.
+    /// and a fresh primary-screen checkpoint captured using the updated `write_cipher`) strictly
+    /// before any new WAL events run. When toggling encryption `false -> true` while enabled,
+    /// live tabs are compacted and dormant/alt-screen tabs are re-encrypted in place.
     pub fn update_config(
         &self,
         enabled: bool,
+        write_cipher: Option<Arc<HistoryCipher>>,
         screen_max_lines: usize,
         live_tab_ids: Vec<TabId>,
     ) {
@@ -307,9 +318,10 @@ impl HistoryWriter {
             .store(screen_max_lines, Ordering::Release);
         if enabled {
             // Queue UpdateConfig BEFORE flipping the atomic so biased `ctrl_rx` always purges
-            // stale files and rebaselines before any newly recorded `data_rx` event is processed.
+            // stale files and rebaselines/reencrypts before any newly recorded `data_rx` event runs.
             let _ = self.inner.ctrl_tx.send(HistoryCtrlCmd::UpdateConfig {
                 enabled: true,
+                write_cipher,
                 screen_max_lines,
                 live_tab_ids,
             });
@@ -319,6 +331,7 @@ impl HistoryWriter {
             self.inner.enabled.store(false, Ordering::Release);
             let _ = self.inner.ctrl_tx.send(HistoryCtrlCmd::UpdateConfig {
                 enabled: false,
+                write_cipher,
                 screen_max_lines,
                 live_tab_ids: Vec::new(),
             });
@@ -556,6 +569,7 @@ struct HistoryWorker {
     history_dir: PathBuf,
     thresholds: HistoryThresholds,
     enabled: bool,
+    write_cipher: Option<Arc<HistoryCipher>>,
     screen_max_lines: usize,
     capture_fn: CaptureCallback,
     state_save_fn: Option<StateSaveCallback>,
@@ -658,12 +672,18 @@ impl HistoryWorker {
             }
             HistoryCtrlCmd::UpdateConfig {
                 enabled,
+                write_cipher,
                 screen_max_lines,
                 live_tab_ids,
             } => {
                 let was_enabled = self.enabled;
+                let was_encrypted = self.write_cipher.is_some();
+                // Always update `write_cipher` BEFORE rebaselining/re-encrypting so fresh
+                // checkpoints written on `enabled: false -> true` are immediately encrypted.
                 self.enabled = enabled;
+                self.write_cipher = write_cipher;
                 self.screen_max_lines = screen_max_lines;
+                let now_encrypted = self.write_cipher.is_some();
                 if !enabled {
                     // Discard any in-flight events queued just before disable, preserve all
                     // files on disk, close open WAL handles, and drop buffered unsaved output.
@@ -678,6 +698,9 @@ impl HistoryWorker {
                     }
                 } else if !was_enabled {
                     self.rebaseline_live_tabs(live_tab_ids);
+                } else if !was_encrypted && now_encrypted {
+                    self.drain_data_channel(data_rx);
+                    self.reencrypt_live_tabs(live_tab_ids);
                 }
                 false
             }
@@ -947,7 +970,12 @@ impl HistoryWorker {
                     return;
                 }
 
-                match encode_resize_wal_frame(seq, cols, rows) {
+                match encode_resize_wal_frame_with_cipher(
+                    seq,
+                    cols,
+                    rows,
+                    self.write_cipher.as_deref(),
+                ) {
                     Ok(frame_bytes) => {
                         self.append_wal_frame_bytes(&tab_id, &frame_bytes);
                     }
@@ -1094,7 +1122,11 @@ impl HistoryWorker {
                 }
                 break;
             }
-            match encode_pty_output_wal_frame(seq, chunk) {
+            match encode_pty_output_wal_frame_with_cipher(
+                seq,
+                chunk,
+                self.write_cipher.as_deref(),
+            ) {
                 Ok(frame_bytes) => {
                     self.append_wal_frame_bytes(tab_id, &frame_bytes);
                 }
@@ -1120,6 +1152,7 @@ impl HistoryWorker {
             let wal_path = tab_dir.join("screen.wal");
             match OpenOptions::new().create(true).append(true).open(&wal_path) {
                 Ok(file) => {
+                    set_private_history_permissions(&wal_path);
                     st.wal_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
                     st.wal_file = Some(file);
                 }
@@ -1201,6 +1234,69 @@ impl HistoryWorker {
         }
     }
 
+    /// Migrates all live and dormant tabs from plaintext to encrypted scrollback when
+    /// `history.encrypt_scrollback` flips `false -> true` while `history.enabled == true`.
+    ///
+    /// Live ground-state primary tabs are compacted directly into fresh encrypted checkpoints;
+    /// dormant (`PreserveExisting`), `AltScreen`, and `NotGround` tabs have their open WAL
+    /// handle closed first and are atomically re-encrypted in place via
+    /// [`reencrypt_tab_history_files`] (leaving `shell_history` untouched).
+    fn reencrypt_live_tabs(&mut self, live_tab_ids: Vec<TabId>) {
+        let Some(cipher) = self.write_cipher.clone() else {
+            return;
+        };
+        let mut tab_ids: HashSet<TabId> = live_tab_ids
+            .into_iter()
+            .filter(|tid| is_safe_tab_id(tid))
+            .collect();
+        for tid in self.tabs.keys() {
+            if is_safe_tab_id(tid) {
+                tab_ids.insert(tid.clone());
+            }
+        }
+
+        for tid in tab_ids {
+            if self.try_compact_tab(&tid, false) {
+                continue;
+            }
+            // Close open WAL handle BEFORE atomic rename/rewrite (prevents Windows sharing errors).
+            if let Some(st) = self.tabs.get_mut(&tid) {
+                st.wal_file = None;
+            }
+            let tab_dir = self.history_dir.join(&tid);
+            if !tab_dir.exists() {
+                continue;
+            }
+            match reencrypt_tab_history_files(&tab_dir, &cipher) {
+                Ok(rewritten) => {
+                    if rewritten {
+                        let ckpt_path = tab_dir.join("screen.ckpt.zlib");
+                        if ckpt_path.exists() {
+                            set_private_history_permissions(&ckpt_path);
+                        }
+                        let wal_path = tab_dir.join("screen.wal");
+                        if wal_path.exists() {
+                            set_private_history_permissions(&wal_path);
+                            if let Ok(meta) = fs::metadata(&wal_path)
+                                && let Some(st) = self.tabs.get_mut(&tid)
+                            {
+                                st.wal_bytes = meta.len();
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        tab_id = %tid,
+                        error = %e,
+                        "failed to re-encrypt tab history files in place; deferring to compaction"
+                    );
+                    self.tabs.entry(tid).or_default().needs_compaction = true;
+                }
+            }
+        }
+    }
+
     /// Flushes the tab's pending coalesced WAL batch BEFORE invoking the snapshot capture
     /// callback (so no WAL frame ever straddles `ckpt.last_seq`), then atomically writes
     /// `screen.ckpt.zlib` and truncates `screen.wal`.
@@ -1239,7 +1335,12 @@ impl HistoryWorker {
                     max_lines: ckpt.max_lines,
                     last_seq: ckpt.last_seq,
                 };
-                if let Err(e) = write_checkpoint_atomic(&ckpt_path, &header, &ckpt.replay) {
+                if let Err(e) = write_checkpoint_atomic_with_cipher(
+                    &ckpt_path,
+                    &header,
+                    &ckpt.replay,
+                    self.write_cipher.as_deref(),
+                ) {
                     tracing::warn!(
                         tab_id = %tab_id,
                         path = %ckpt_path.display(),
@@ -1248,6 +1349,7 @@ impl HistoryWorker {
                     );
                     return false;
                 }
+                set_private_history_permissions(&ckpt_path);
 
                 // Close open WAL handle BEFORE truncating so Windows never hits sharing errors.
                 let st = self.tabs.entry(tab_id.to_string()).or_default();
@@ -1388,7 +1490,9 @@ mod tests {
     use super::*;
     use dorat_core::history_format::{
         WalFrameKind, decode_pty_output_wal_payload, decode_resize_wal_payload,
-        read_checkpoint_file, read_wal_frames_and_repair,
+        is_checkpoint_bytes_encrypted, read_checkpoint_file, read_checkpoint_file_with_cipher,
+        read_wal_frames_and_repair, read_wal_frames_and_repair_with_cipher,
+        write_checkpoint_atomic,
     };
 
     struct TempDir(PathBuf);
@@ -1424,6 +1528,7 @@ mod tests {
         let hw = HistoryWriter::spawn_with_thresholds(
             dir.0.clone(),
             true,
+            None,
             5000,
             HistoryThresholds {
                 coalesce_interval: Duration::from_millis(20),
@@ -1481,6 +1586,7 @@ mod tests {
         let hw = HistoryWriter::spawn_with_thresholds(
             dir.0.clone(),
             true,
+            None,
             5000,
             HistoryThresholds {
                 coalesce_interval: Duration::from_millis(50),
@@ -1528,6 +1634,7 @@ mod tests {
         let hw = HistoryWriter::spawn_with_thresholds(
             dir.0.clone(),
             true,
+            None,
             5000,
             HistoryThresholds {
                 coalesce_interval: Duration::from_millis(10),
@@ -1603,6 +1710,7 @@ mod tests {
         let hw = HistoryWriter::spawn_with_thresholds(
             dir.0.clone(),
             false,
+            None,
             5000,
             HistoryThresholds {
                 coalesce_interval: Duration::from_millis(20),
@@ -1617,7 +1725,7 @@ mod tests {
 
         // Flip false -> true: stale seq=999 ckpt must be replaced with fresh baseline seq=1,
         // while preserving shell_history.
-        hw.update_config(true, 5000, vec![tab_id.to_string()]);
+        hw.update_config(true, None, 5000, vec![tab_id.to_string()]);
         hw.flush().await;
 
         let (hdr1, replay1) = read_checkpoint_file(&tab_dir.join("screen.ckpt.zlib")).unwrap();
@@ -1641,6 +1749,137 @@ mod tests {
         let (hdr2, replay2) = read_checkpoint_file(&tab_dir.join("screen.ckpt.zlib")).unwrap();
         assert_eq!(hdr2.last_seq, 2);
         assert_eq!(replay2, b"FRESH_BASELINE_SEQ_2");
+
+        hw.stop_without_compacting();
+    }
+
+    #[tokio::test]
+    async fn history_writer_encrypts_wal_and_checkpoints_and_reencrypts_on_toggle() {
+        let dir = TempDir::new("encrypt-toggle");
+        let live_id = "550e8400-e29b-41d4-a716-446655440011";
+        let dormant_id = "550e8400-e29b-41d4-a716-446655440012";
+        let dormant_dir = dir.0.join(dormant_id);
+        fs::create_dir_all(&dormant_dir).unwrap();
+
+        // Seed plaintext dormant checkpoint + shell_history.
+        let dormant_hdr = CheckpointHeader {
+            cols: 80,
+            rows: 25,
+            max_lines: 5000,
+            last_seq: 5,
+        };
+        let dormant_marker = b"DORMANT_SECRET_MARKER_7711";
+        write_checkpoint_atomic(
+            &dormant_dir.join("screen.ckpt.zlib"),
+            &dormant_hdr,
+            dormant_marker,
+        )
+        .unwrap();
+        let shell_hist_bytes = b"echo keep-plain-shell-history\n";
+        fs::write(dormant_dir.join("shell_history"), shell_hist_bytes).unwrap();
+
+        let live_id_owned = live_id.to_string();
+        let capture: CaptureCallback = Arc::new(move |tid, max_lines, _| {
+            if tid == live_id_owned {
+                CaptureOutcome::Captured(CapturedCheckpoint {
+                    last_seq: 10,
+                    cols: 80,
+                    rows: 25,
+                    max_lines: max_lines as u32,
+                    replay: b"LIVE_SECRET_MARKER_9922".to_vec(),
+                })
+            } else {
+                CaptureOutcome::PreserveExisting
+            }
+        });
+
+        let hw = HistoryWriter::spawn_with_thresholds(
+            dir.0.clone(),
+            true,
+            None,
+            5000,
+            HistoryThresholds {
+                coalesce_interval: Duration::from_millis(20),
+                coalesce_max_bytes: 32 * 1024,
+                compact_wal_bytes: 1024 * 1024,
+                compact_raw_bytes: 4 * 1024 * 1024,
+                alt_screen_wal_max_bytes: 2 * 1024 * 1024,
+            },
+            capture,
+            None,
+        );
+
+        hw.record_output(live_id, 1, Bytes::from_static(b"PLAIN_WAL_1"), false);
+        hw.flush().await;
+
+        let mut raw_key = [0x42u8; 32];
+        let cipher = Arc::new(HistoryCipher::from_raw_key(&mut raw_key).unwrap());
+
+        // Toggle encryption ON: live tab compacts encrypted, dormant tab re-encrypts in place,
+        // and shell_history stays untouched.
+        hw.update_config(
+            true,
+            Some(Arc::clone(&cipher)),
+            5000,
+            vec![live_id.to_string(), dormant_id.to_string()],
+        );
+        hw.flush().await;
+
+        let live_ckpt_bytes = fs::read(dir.0.join(live_id).join("screen.ckpt.zlib")).unwrap();
+        assert!(is_checkpoint_bytes_encrypted(&live_ckpt_bytes));
+        assert!(
+            !live_ckpt_bytes
+                .windows(b"LIVE_SECRET_MARKER_9922".len())
+                .any(|w| w == b"LIVE_SECRET_MARKER_9922")
+        );
+        let (_, live_replay) = read_checkpoint_file_with_cipher(
+            &dir.0.join(live_id).join("screen.ckpt.zlib"),
+            Some(&cipher),
+        )
+        .unwrap();
+        assert_eq!(live_replay, b"LIVE_SECRET_MARKER_9922");
+
+        let dormant_ckpt_bytes = fs::read(dormant_dir.join("screen.ckpt.zlib")).unwrap();
+        assert!(is_checkpoint_bytes_encrypted(&dormant_ckpt_bytes));
+        assert!(
+            !dormant_ckpt_bytes
+                .windows(dormant_marker.len())
+                .any(|w| w == dormant_marker)
+        );
+        let (_, dormant_replay) = read_checkpoint_file_with_cipher(
+            &dormant_dir.join("screen.ckpt.zlib"),
+            Some(&cipher),
+        )
+        .unwrap();
+        assert_eq!(dormant_replay, dormant_marker);
+        assert_eq!(
+            fs::read(dormant_dir.join("shell_history")).unwrap(),
+            shell_hist_bytes
+        );
+
+        // Write an encrypted WAL frame, then toggle encryption OFF and write a plaintext WAL frame.
+        hw.record_output(live_id, 11, Bytes::from_static(b"ENC_WAL_FRAME_11"), false);
+        hw.flush().await;
+        hw.update_config(true, None, 5000, vec![live_id.to_string()]);
+        hw.record_output(live_id, 12, Bytes::from_static(b"PLAIN_WAL_FRAME_12"), false);
+        hw.flush().await;
+
+        // Mixed encrypted + plaintext WAL frames decode seamlessly when cipher is supplied.
+        let (frames, repaired) = read_wal_frames_and_repair_with_cipher(
+            &dir.0.join(live_id).join("screen.wal"),
+            Some(&cipher),
+        )
+        .unwrap();
+        assert!(!repaired);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(
+            decode_pty_output_wal_payload(&frames[0].payload).unwrap(),
+            b"ENC_WAL_FRAME_11"
+        );
+        assert_eq!(
+            decode_pty_output_wal_payload(&frames[1].payload).unwrap(),
+            b"PLAIN_WAL_FRAME_12"
+        );
 
         hw.stop_without_compacting();
     }

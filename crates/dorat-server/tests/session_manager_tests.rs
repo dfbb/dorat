@@ -7117,3 +7117,259 @@ async fn test_server_manager_tiered_agent_and_task_notifications_with_prompt_sum
 
     mgr.shutdown();
 }
+
+fn ieee_crc32_bytes(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_scrollback_encryption_opt_in_zero_key_touch_by_default() {
+    let tmp = TempDirGuard::new("t5-opt-in-default");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+
+    let tab_id;
+    {
+        let mgr1 = ServerManager::new(opts.clone()).expect("mgr1");
+        tab_id = mgr1.workspaces_snapshot().1[0].id.clone();
+        mgr1.inject_tab_output(&tab_id, b"PLAINTEXT_DEFAULT_5501\r\n".to_vec());
+        mgr1.shutdown();
+    }
+
+    assert!(
+        !opts.state_dir.join(".scrollback_key").exists(),
+        "default encrypt_scrollback = false must never create .scrollback_key"
+    );
+
+    let mgr2 = ServerManager::new(opts.clone()).expect("mgr2");
+    assert!(
+        !opts.state_dir.join(".scrollback_key").exists(),
+        "cold restart with encrypt_scrollback = false must never create .scrollback_key"
+    );
+    let text = mgr2
+        .tab_session(&tab_id)
+        .unwrap()
+        .viewport_plain_text()
+        .unwrap();
+    assert!(text.contains("PLAINTEXT_DEFAULT_5501"));
+    mgr2.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_scrollback_encryption_toggle_on_and_off_across_live_and_dormant_tabs() {
+    let tmp = TempDirGuard::new("t5-toggle-live-dormant");
+    let opts = tmp.opts();
+    std::fs::write(
+        &opts.config_path,
+        "shell = \"/bin/sh\"\n[history]\nenabled = true\nencrypt_scrollback = false\n",
+    )
+    .unwrap();
+
+    let tab_a;
+    let tab_b;
+    {
+        let mgr1 = ServerManager::new(opts.clone()).expect("mgr1");
+        let (cid, mut out) = mgr1.register_client(true, None);
+        send_local_hello(&mgr1, cid, &mut out).await;
+        let ws_id = mgr1.workspaces_snapshot().0[0].id.clone();
+        tab_a = mgr1.workspaces_snapshot().1[0].id.clone();
+        mgr1.process_client_control(
+            cid,
+            ClientControl::CreateTab {
+                workspace_id: ws_id,
+                source_tab_id: None,
+                cwd: None,
+                cols: None,
+                rows: None,
+                cell_w_px: None,
+                cell_h_px: None,
+                custom_title: None,
+                initial_command: None,
+            },
+        )
+        .await
+        .unwrap();
+        tab_b = mgr1
+            .workspaces_snapshot()
+            .1
+            .into_iter()
+            .find(|t| t.id != tab_a)
+            .unwrap()
+            .id;
+
+        mgr1.inject_tab_output(&tab_a, b"LIVE_TAB_A_SECRET_3311\r\n".to_vec());
+        mgr1.inject_tab_output(&tab_b, b"DORMANT_TAB_B_SECRET_3322\r\n".to_vec());
+        mgr1.shutdown();
+    }
+
+    // Seed plain shell_history in tab_b to confirm re-encryption never touches shell_history.
+    let shell_hist_path = opts.history_dir.join(&tab_b).join("shell_history");
+    std::fs::write(&shell_hist_path, b"echo preserve-shell-history\n").unwrap();
+
+    // Restart: both tab_a and tab_b start Dormant. Attach ONLY tab_a so tab_b stays Dormant.
+    {
+        let mgr2 = ServerManager::new(opts.clone()).expect("mgr2");
+        let (cid, mut out) = mgr2.register_client(true, None);
+        send_local_hello(&mgr2, cid, &mut out).await;
+        mgr2.process_client_control(
+            cid,
+            ClientControl::AttachTab {
+                tab_id: tab_a.clone(),
+                last_seq: None,
+                prefer_snapshot: true,
+                cols: None,
+                rows: None,
+                cell_w_px: None,
+                cell_h_px: None,
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!mgr2.tab_session(&tab_a).unwrap().is_dormant());
+        assert!(mgr2.tab_session(&tab_b).unwrap().is_dormant());
+
+        // Hot-reload encrypt_scrollback = true.
+        std::fs::write(
+            &opts.config_path,
+            "shell = \"/bin/sh\"\n[history]\nenabled = true\nencrypt_scrollback = true\n",
+        )
+        .unwrap();
+        mgr2.reload_config().await;
+
+        assert!(opts.state_dir.join(".scrollback_key").exists());
+        for (tid, secret) in [
+            (&tab_a, b"LIVE_TAB_A_SECRET_3311".as_slice()),
+            (&tab_b, b"DORMANT_TAB_B_SECRET_3322".as_slice()),
+        ] {
+            let ckpt_bytes = std::fs::read(opts.history_dir.join(tid).join("screen.ckpt.zlib"))
+                .expect("encrypted ckpt exists");
+            assert!(
+                dorat_core::history_format::is_checkpoint_bytes_encrypted(&ckpt_bytes),
+                "tab {tid} checkpoint must be encrypted"
+            );
+            assert!(
+                !ckpt_bytes.windows(secret.len()).any(|w| w == secret),
+                "tab {tid} ciphertext must not contain plaintext secret"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&shell_hist_path).unwrap(),
+            b"echo preserve-shell-history\n"
+        );
+
+        // Hot-reload back to encrypt_scrollback = false: key must NOT be deleted.
+        std::fs::write(
+            &opts.config_path,
+            "shell = \"/bin/sh\"\n[history]\nenabled = true\nencrypt_scrollback = false\n",
+        )
+        .unwrap();
+        mgr2.reload_config().await;
+        assert!(
+            opts.state_dir.join(".scrollback_key").exists(),
+            "disabling encrypt_scrollback must preserve master key so encrypted dormant tabs remain readable"
+        );
+        // Hydrating dormant encrypted tab_b while encrypt_scrollback == false must still decrypt cleanly!
+        let text_b = mgr2
+            .tab_session(&tab_b)
+            .unwrap()
+            .viewport_plain_text()
+            .unwrap();
+        assert!(text_b.contains("DORMANT_TAB_B_SECRET_3322"));
+        let text_a = mgr2
+            .tab_session(&tab_a)
+            .unwrap()
+            .viewport_plain_text()
+            .unwrap();
+        assert!(text_a.contains("LIVE_TAB_A_SECRET_3311"));
+        mgr2.shutdown();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_scrollback_encryption_missing_key_and_tampered_tag_recover_gracefully() {
+    let tmp = TempDirGuard::new("t5-missing-tampered");
+    let opts = tmp.opts();
+    std::fs::write(
+        &opts.config_path,
+        "shell = \"/bin/sh\"\n[history]\nenabled = true\nencrypt_scrollback = true\n",
+    )
+    .unwrap();
+
+    // Case A: true MissingKey (encrypt_scrollback = false on restart so get_or_create is NOT called,
+    // keyfile deleted -> hydration hits MissingKey and removes stale encrypted checkpoint cleanly).
+    let tab_id;
+    {
+        let mgr1 = ServerManager::new(opts.clone()).expect("mgr1");
+        tab_id = mgr1.workspaces_snapshot().1[0].id.clone();
+        mgr1.inject_tab_output(&tab_id, b"WILL_LOSE_KEY_9001\r\n".to_vec());
+        mgr1.shutdown();
+    }
+    let key_path = opts.state_dir.join(".scrollback_key");
+    let ckpt_path = opts.history_dir.join(&tab_id).join("screen.ckpt.zlib");
+    assert!(key_path.exists() && ckpt_path.exists());
+    std::fs::remove_file(&key_path).unwrap();
+    std::fs::write(
+        &opts.config_path,
+        "shell = \"/bin/sh\"\n[history]\nenabled = true\nencrypt_scrollback = false\n",
+    )
+    .unwrap();
+
+    {
+        let mgr2 = ServerManager::new(opts.clone()).expect("mgr2");
+        assert!(!key_path.exists());
+        let text = mgr2
+            .tab_session(&tab_id)
+            .unwrap()
+            .viewport_plain_text()
+            .unwrap();
+        assert!(!text.contains("WILL_LOSE_KEY_9001"));
+        assert!(
+            !ckpt_path.exists(),
+            "permanently undecryptable ckpt with missing key must be removed cleanly"
+        );
+        // Re-enable encryption, write fresh encrypted output, and shut down cleanly.
+        std::fs::write(
+            &opts.config_path,
+            "shell = \"/bin/sh\"\n[history]\nenabled = true\nencrypt_scrollback = true\n",
+        )
+        .unwrap();
+        mgr2.reload_config().await;
+        mgr2.inject_tab_output(&tab_id, b"RECOVERED_AFTER_MISSING_KEY\r\n".to_vec());
+        mgr2.shutdown();
+    }
+
+    // Case B: tampered AEAD ciphertext/tag with recomputed CRC32 -> AEAD rejects & removes cleanly.
+    assert!(ckpt_path.exists());
+    let mut bytes = std::fs::read(&ckpt_path).unwrap();
+    assert!(bytes.len() > 30);
+    let last_idx = bytes.len() - 1;
+    bytes[last_idx] ^= 0xFF;
+    let mut crc_input = Vec::with_capacity(26 + (bytes.len() - 30));
+    crc_input.extend_from_slice(&bytes[0..26]);
+    crc_input.extend_from_slice(&bytes[30..]);
+    let new_crc = ieee_crc32_bytes(&crc_input);
+    bytes[26..30].copy_from_slice(&new_crc.to_le_bytes());
+    std::fs::write(&ckpt_path, &bytes).unwrap();
+
+    let mgr3 = ServerManager::new(opts.clone()).expect("mgr3");
+    let text = mgr3
+        .tab_session(&tab_id)
+        .unwrap()
+        .viewport_plain_text()
+        .unwrap();
+    assert!(!text.contains("RECOVERED_AFTER_MISSING_KEY"));
+    assert!(
+        !ckpt_path.exists(),
+        "tampered encrypted ckpt failing AEAD auth must be removed cleanly"
+    );
+    mgr3.shutdown();
+}

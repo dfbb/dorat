@@ -364,5 +364,10 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentLocalSaveFailed => "Zwischenablage-Bild konnte lokal nicht gespeichert werden: {reason}",
         StrKey::AttachmentClipboardDecodeFailed => "Zwischenablage-Bild konnte nicht dekodiert werden.",
         StrKey::AttachmentUploadCancelled => "Bild-Upload abgebrochen, da die Verbindung geschlossen wurde.",
+
+        // Track 5: Scrollback Encryption
+        StrKey::SettingsHistoryEncryptOn => "Scrollback-Verschlüsselung im Ruhezustand: Ein",
+        StrKey::SettingsHistoryEncryptOff => "Scrollback-Verschlüsselung im Ruhezustand: Aus",
+        StrKey::SettingsHistoryEncryptHint => "Verschlüsselt gespeicherten Bildschirmpuffer (Checkpoint & WAL) mit AES-256-GCM. Der Shell-Befehlsverlauf wird nicht verschlüsselt.",
     }
 }

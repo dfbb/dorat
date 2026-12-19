@@ -7,9 +7,14 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use dorat_core::config::{DEFAULT_HISTORY_SCREEN_MAX_LINES, TaskDetectionConfig};
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
+use dorat_core::history_crypto::{
+    HistoryCipher, HistoryCipherProvider, HistoryCryptoError, classify_crypto_error,
+};
 use dorat_core::history_format::{
-    WalFrameKind, decode_pty_output_wal_payload, decode_resize_wal_payload, read_checkpoint_file,
-    read_wal_frames_and_repair, validate_checkpoint_file,
+    WalFrameKind, decode_checkpoint_with_cipher,
+    decode_pty_output_wal_payload, decode_resize_wal_payload, is_checkpoint_bytes_encrypted,
+    read_wal_frames_and_repair_with_cipher, scan_wal_frames_and_repair_structural,
+    validate_checkpoint_file,
 };
 use dorat_core::protocol::{
     MAX_FRAME_LEN, ProtocolError, ServerControl, SnapshotPhase, TabGridSize, WireFrame,
@@ -1138,6 +1143,7 @@ pub struct TabSession {
     pty_gen: AtomicU64,
     pty_write_tap: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
     history_writer: Option<HistoryWriter>,
+    history_cipher_provider: Option<Arc<HistoryCipherProvider>>,
     inner: Mutex<TabInner>,
     pending_events: Arc<Mutex<Vec<TerminalEvent>>>,
     ground_notify: Arc<Notify>,
@@ -1253,6 +1259,7 @@ impl TabSession {
             pty_gen: AtomicU64::new(0),
             pty_write_tap,
             history_writer,
+            history_cipher_provider: None,
             inner: Mutex::new(TabInner {
                 terminal,
                 ring: SeqEventRing::new(DEFAULT_EVENT_RING_BYTES),
@@ -1281,7 +1288,8 @@ impl TabSession {
     ///
     /// When `tab_history_dir` is `Some(dir)`, disk history replay (`screen.ckpt.zlib` +
     /// `screen.wal`) is deferred lazily until first attach/inspection/wake so server startup
-    /// stays O(1) regardless of tab count or scrollback size.
+    /// stays O(1) and touches zero encryption key stores regardless of tab count.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_dormant(
         id: TabId,
         size: TabGridSize,
@@ -1290,6 +1298,7 @@ impl TabSession {
         theme: &ThemeColors,
         tab_history_dir: Option<&Path>,
         history_writer: Option<HistoryWriter>,
+        history_cipher_provider: Option<Arc<HistoryCipherProvider>>,
     ) -> Result<Arc<Self>, VtError> {
         let clamped_size = TabGridSize {
             cols: size.cols.max(MIN_COLS),
@@ -1304,9 +1313,10 @@ impl TabSession {
         let cb_write_tx = pty_write_tx.clone();
         let cb_events = Arc::clone(&pending_events);
 
-        // Fast O(header+CRC) self-heal & seq seeding on cold start (zero zlib decompression / VT replay):
-        // - validates & removes corrupt `screen.ckpt.zlib` immediately, capturing `ckpt_last_seq`
-        // - repairs any crash-corrupted trailing `screen.wal` frame immediately, capturing max WAL seq
+        // Fast O(header+CRC) structural self-heal & seq seeding on cold start (zero decryption,
+        // zero KeyStore touch, zero zlib decompression / VT replay):
+        // - validates & removes structurally corrupt `screen.ckpt.zlib`, capturing `ckpt_last_seq`
+        // - repairs crash-corrupted trailing `screen.wal` frames structurally, capturing max WAL seq
         let mut ckpt_last_seq: u64 = 0;
         let mut max_replayed_seq: u64 = 0;
         if let Some(dir) = tab_history_dir {
@@ -1330,18 +1340,16 @@ impl TabSession {
             }
             let wal_path = dir.join("screen.wal");
             if std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0)
-                && let Ok((frames, repaired)) = read_wal_frames_and_repair(&wal_path)
+                && let Ok(scan) = scan_wal_frames_and_repair_structural(&wal_path)
             {
-                if repaired {
+                if scan.repaired {
                     tracing::warn!(
                         tab_id = %id,
                         path = %wal_path.display(),
                         "repaired truncated or corrupt trailing WAL frame on cold start"
                     );
                 }
-                for frame in frames {
-                    max_replayed_seq = max_replayed_seq.max(frame.seq);
-                }
+                max_replayed_seq = max_replayed_seq.max(scan.max_seq);
             }
         }
         if let Some(ref hw) = history_writer
@@ -1388,6 +1396,7 @@ impl TabSession {
             pty_gen: AtomicU64::new(0),
             pty_write_tap,
             history_writer,
+            history_cipher_provider,
             inner: Mutex::new(TabInner {
                 terminal,
                 ring: SeqEventRing::new_with_start_seq(DEFAULT_EVENT_RING_BYTES, max_replayed_seq),
@@ -1413,6 +1422,11 @@ impl TabSession {
     }
 
     /// Lazily replays persisted `screen.ckpt.zlib` + `screen.wal` on first attach/inspection/wake.
+    ///
+    /// Only queries `history_cipher_provider` when at least one on-disk file carries the
+    /// encrypted flag (`flags == 0x01`). Permanent decryption failures (`MissingKey` /
+    /// `AuthenticationFailed`) remove the unreadable history file and continue cleanly, whereas
+    /// transient `KeyUnavailable` errors skip replay without deleting on-disk files.
     fn ensure_history_hydrated_locked(&self, inner: &mut TabInner) {
         let Some(dir) = inner.pending_history_dir.take() else {
             return;
@@ -1424,103 +1438,229 @@ impl TabSession {
         let mut current_size = inner.size;
 
         let ckpt_path = dir.join("screen.ckpt.zlib");
-        if ckpt_path.exists() {
-            match read_checkpoint_file(&ckpt_path) {
-                Ok((hdr, raw_replay)) => {
-                    if hdr.cols > 0 && hdr.rows > 0 {
-                        let nc = hdr.cols.max(MIN_COLS);
-                        let nr = hdr.rows.max(MIN_ROWS);
-                        if (nc, nr) != (current_size.cols, current_size.rows)
-                            && inner
-                                .terminal
-                                .resize(nc, nr, current_size.cell_w_px, current_size.cell_h_px)
-                                .is_ok()
-                        {
-                            current_size.cols = nc;
-                            current_size.rows = nr;
-                        }
-                    }
-                    inner.terminal.vt_write(&raw_replay);
-                    ckpt_last_seq = hdr.last_seq;
-                    max_replayed_seq = max_replayed_seq.max(hdr.last_seq);
+        let ckpt_read = if ckpt_path.exists() {
+            Some(std::fs::read(&ckpt_path))
+        } else {
+            None
+        };
+        let ckpt_is_encrypted = ckpt_read
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .is_some_and(|bytes| is_checkpoint_bytes_encrypted(bytes));
+
+        let wal_path = dir.join("screen.wal");
+        let wal_scan = if std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0) {
+            scan_wal_frames_and_repair_structural(&wal_path).ok()
+        } else {
+            None
+        };
+        let wal_has_encrypted = wal_scan.is_some_and(|s| s.has_encrypted_frames);
+        if wal_scan.is_some_and(|s| s.repaired) {
+            tracing::warn!(
+                tab_id = %self.id,
+                path = %wal_path.display(),
+                "repaired truncated or corrupt trailing WAL frame"
+            );
+        }
+
+        let mut cipher: Option<Arc<HistoryCipher>> = None;
+        let mut key_unavailable: Option<String> = None;
+        if (ckpt_is_encrypted || wal_has_encrypted)
+            && let Some(ref provider) = self.history_cipher_provider
+        {
+            match provider.get_existing() {
+                Ok(c) => cipher = c,
+                Err(HistoryCryptoError::KeyUnavailable(reason)) => {
+                    key_unavailable = Some(reason);
                 }
                 Err(e) => {
                     tracing::warn!(
                         tab_id = %self.id,
-                        path = %ckpt_path.display(),
                         error = %e,
-                        "corrupt screen.ckpt.zlib; removing and continuing cleanly"
+                        "failed to load scrollback encryption key during hydration"
                     );
-                    let _ = std::fs::remove_file(&ckpt_path);
                 }
             }
         }
 
-        let wal_path = dir.join("screen.wal");
-        match read_wal_frames_and_repair(&wal_path) {
-            Ok((frames, repaired)) => {
-                if repaired {
-                    tracing::warn!(
-                        tab_id = %self.id,
-                        path = %wal_path.display(),
-                        "repaired truncated or corrupt trailing WAL frame"
-                    );
-                }
-                for frame in frames {
-                    max_replayed_seq = max_replayed_seq.max(frame.seq);
-                    if frame.seq <= ckpt_last_seq {
-                        continue;
+        if let Some(bytes_res) = ckpt_read {
+            if ckpt_is_encrypted
+                && let Some(ref reason) = key_unavailable
+            {
+                tracing::warn!(
+                    tab_id = %self.id,
+                    reason = %reason,
+                    "scrollback encryption key store temporarily unavailable; skipping encrypted checkpoint without deleting"
+                );
+            } else {
+                match bytes_res.and_then(|bytes| {
+                    decode_checkpoint_with_cipher(&bytes, cipher.as_deref())
+                }) {
+                    Ok((hdr, raw_replay)) => {
+                        if hdr.cols > 0 && hdr.rows > 0 {
+                            let nc = hdr.cols.max(MIN_COLS);
+                            let nr = hdr.rows.max(MIN_ROWS);
+                            if (nc, nr) != (current_size.cols, current_size.rows)
+                                && inner
+                                    .terminal
+                                    .resize(nc, nr, current_size.cell_w_px, current_size.cell_h_px)
+                                    .is_ok()
+                            {
+                                current_size.cols = nc;
+                                current_size.rows = nr;
+                            }
+                        }
+                        inner.terminal.vt_write(&raw_replay);
+                        ckpt_last_seq = hdr.last_seq;
+                        max_replayed_seq = max_replayed_seq.max(hdr.last_seq);
                     }
-                    match frame.kind {
-                        WalFrameKind::PtyOutputZlib => {
-                            match decode_pty_output_wal_payload(&frame.payload) {
-                                Ok(raw) => inner.terminal.vt_write(&raw),
+                    Err(e) => match classify_crypto_error(&e) {
+                        Some(HistoryCryptoError::KeyUnavailable(reason)) => {
+                            tracing::warn!(
+                                tab_id = %self.id,
+                                reason = %reason,
+                                "scrollback encryption key store temporarily unavailable; preserving screen.ckpt.zlib"
+                            );
+                        }
+                        Some(
+                            HistoryCryptoError::MissingKey
+                            | HistoryCryptoError::AuthenticationFailed,
+                        ) => {
+                            tracing::warn!(
+                                tab_id = %self.id,
+                                "unable to decrypt screen.ckpt.zlib (missing key or authentication failure); removing stale checkpoint"
+                            );
+                            let _ = std::fs::remove_file(&ckpt_path);
+                        }
+                        _ => {
+                            tracing::warn!(
+                                tab_id = %self.id,
+                                path = %ckpt_path.display(),
+                                error = %e,
+                                "corrupt screen.ckpt.zlib; removing and continuing cleanly"
+                            );
+                            let _ = std::fs::remove_file(&ckpt_path);
+                        }
+                    },
+                }
+            }
+        }
+
+        if wal_has_encrypted
+            && let Some(ref reason) = key_unavailable
+        {
+            tracing::warn!(
+                tab_id = %self.id,
+                reason = %reason,
+                "scrollback encryption key store temporarily unavailable; skipping encrypted WAL without deleting"
+            );
+        } else {
+            match read_wal_frames_and_repair_with_cipher(&wal_path, cipher.as_deref()) {
+                Ok((frames, repaired)) => {
+                    if repaired {
+                        tracing::warn!(
+                            tab_id = %self.id,
+                            path = %wal_path.display(),
+                            "repaired truncated or corrupt trailing WAL frame"
+                        );
+                    }
+                    for frame in frames {
+                        max_replayed_seq = max_replayed_seq.max(frame.seq);
+                        if frame.seq <= ckpt_last_seq {
+                            continue;
+                        }
+                        match frame.kind {
+                            WalFrameKind::PtyOutputZlib => {
+                                match decode_pty_output_wal_payload(&frame.payload) {
+                                    Ok(raw) => inner.terminal.vt_write(&raw),
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            tab_id = %self.id,
+                                            seq = frame.seq,
+                                            error = %e,
+                                            "corrupt WAL zlib payload; stopping WAL replay"
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                            WalFrameKind::Resize => match decode_resize_wal_payload(&frame.payload)
+                            {
+                                Ok((c, r)) => {
+                                    let nc = c.max(MIN_COLS);
+                                    let nr = r.max(MIN_ROWS);
+                                    if inner
+                                        .terminal
+                                        .resize(
+                                            nc,
+                                            nr,
+                                            current_size.cell_w_px,
+                                            current_size.cell_h_px,
+                                        )
+                                        .is_ok()
+                                    {
+                                        current_size.cols = nc;
+                                        current_size.rows = nr;
+                                    }
+                                }
                                 Err(e) => {
                                     tracing::warn!(
                                         tab_id = %self.id,
                                         seq = frame.seq,
                                         error = %e,
-                                        "corrupt WAL zlib payload; stopping WAL replay"
+                                        "corrupt WAL resize payload; ignoring frame"
                                     );
-                                    break;
                                 }
-                            }
+                            },
                         }
-                        WalFrameKind::Resize => match decode_resize_wal_payload(&frame.payload) {
-                            Ok((c, r)) => {
-                                let nc = c.max(MIN_COLS);
-                                let nr = r.max(MIN_ROWS);
-                                if inner
-                                    .terminal
-                                    .resize(nc, nr, current_size.cell_w_px, current_size.cell_h_px)
-                                    .is_ok()
-                                {
-                                    current_size.cols = nc;
-                                    current_size.rows = nr;
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    tab_id = %self.id,
-                                    seq = frame.seq,
-                                    error = %e,
-                                    "corrupt WAL resize payload; ignoring frame"
-                                );
-                            }
-                        },
                     }
                 }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    tab_id = %self.id,
-                    path = %wal_path.display(),
-                    error = %e,
-                    "failed to read screen.wal; ignoring cleanly"
-                );
+                Err(e) => match classify_crypto_error(&e) {
+                    Some(HistoryCryptoError::KeyUnavailable(reason)) => {
+                        tracing::warn!(
+                            tab_id = %self.id,
+                            reason = %reason,
+                            "scrollback encryption key store temporarily unavailable; preserving screen.wal"
+                        );
+                    }
+                    Some(
+                        HistoryCryptoError::MissingKey | HistoryCryptoError::AuthenticationFailed,
+                    ) => {
+                        tracing::warn!(
+                            tab_id = %self.id,
+                            "unable to decrypt screen.wal (missing key or authentication failure); removing stale WAL"
+                        );
+                        let _ = std::fs::remove_file(&wal_path);
+                    }
+                    _ => {
+                        tracing::warn!(
+                            tab_id = %self.id,
+                            path = %wal_path.display(),
+                            error = %e,
+                            "failed to read screen.wal; ignoring cleanly"
+                        );
+                    }
+                },
             }
         }
 
+        self.reset_terminal_after_replay_locked(inner, false);
+
+        inner.size = current_size;
+        if max_replayed_seq > inner.ring.current_seq() {
+            inner.ring = SeqEventRing::new_with_start_seq(DEFAULT_EVENT_RING_BYTES, max_replayed_seq);
+        }
+        if let Some(ref hw) = self.history_writer
+            && ckpt_last_seq > 0
+        {
+            hw.init_tab_ckpt_seq(&self.id, ckpt_last_seq);
+        }
+    }
+
+    /// Resets TUI modes after silent VT replay (shared between dormant disk hydration and
+    /// closed-tab restore), draining Kitty keyboard stacks, restoring primary cursor position,
+    /// clearing replay side-effect events, and re-enabling `WritePty`.
+    fn reset_terminal_after_replay_locked(&self, inner: &mut TabInner, ensure_fresh_line: bool) {
         // Abort any incomplete escape/CSI/OSC sequence left by a mid-sequence crash.
         if !inner.terminal.is_vt_ground() {
             inner.terminal.vt_write(b"\x18");
@@ -1549,23 +1689,16 @@ impl TabSession {
         // 4. Restore primary-screen cursor via 1-indexed CUP so new shell prompts do not overwrite row 0.
         let cup = format!("\x1b[{};{}H", usize::from(cy) + 1, usize::from(cx) + 1);
         inner.terminal.vt_write(cup.as_bytes());
+        if ensure_fresh_line && cx > 0 {
+            inner.terminal.vt_write(b"\r\n");
+        }
         // 5. Drain any pending events collected during silent replay.
         self.pending_events
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        // 6. Re-enable WritePty & notification callbacks so live shell queries receive responses on wake.
+        // 6. Re-enable WritePty & notification callbacks so live shell queries receive responses.
         let _ = inner.terminal.set_write_pty_enabled(true);
-
-        inner.size = current_size;
-        if max_replayed_seq > inner.ring.current_seq() {
-            inner.ring = SeqEventRing::new_with_start_seq(DEFAULT_EVENT_RING_BYTES, max_replayed_seq);
-        }
-        if let Some(ref hw) = self.history_writer
-            && ckpt_last_seq > 0
-        {
-            hw.init_tab_ckpt_seq(&self.id, ckpt_last_seq);
-        }
     }
 
     /// Discards any deferred disk history path (called when history cache is cleared or disabled).

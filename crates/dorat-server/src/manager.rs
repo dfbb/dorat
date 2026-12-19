@@ -18,6 +18,7 @@ use dorat_core::config::{
     load_config_lenient,
 };
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
+use dorat_core::history_crypto::{HistoryCipherProvider, HistoryKeyStore, KeyStoreMode};
 use dorat_core::history_format::{compact_shell_history, is_safe_tab_id};
 use dorat_core::icons::{
     DEFAULT_WORKSPACE_ICON_ID, normalize_workspace_icon_id, pick_random_workspace_icon_id,
@@ -95,8 +96,6 @@ pub struct ServerOpts {
     pub config_path: PathBuf,
     pub state_dir: PathBuf,
     pub history_dir: PathBuf,
-    /// Optional override for the temporary paste attachment directory (used in tests).
-    pub attachment_dir: Option<PathBuf>,
     /// Install SIGINT/SIGTERM/Ctrl-C handlers in `run_server`. Disable in unit tests.
     pub install_signal_handlers: bool,
     /// Enable `notify` file watching on `config.toml` with 200ms debounce.
@@ -118,6 +117,13 @@ pub struct ServerOpts {
     /// Optional explicit user shell history file path overriding automatic shell path
     /// resolution (primarily for deterministic integration tests).
     pub user_history_override: Option<PathBuf>,
+    /// Key-storage backend mode for scrollback encryption at rest (`[history] encrypt_scrollback`).
+    /// Defaults to `KeyStoreMode::FileOnly` so tests never touch macOS Keychain or Windows DPAPI;
+    /// production `dorat server` (`crates/dorat/src/main.rs`) sets `KeyStoreMode::Platform`.
+    pub history_key_store: KeyStoreMode,
+    /// Optional explicit directory for persisted paste/upload image attachments.
+    /// Defaults to `None` (`<temp_dir>/dorat-paste`); tests MUST set an isolated directory.
+    pub attachment_dir: Option<PathBuf>,
 }
 
 impl Default for ServerOpts {
@@ -126,7 +132,6 @@ impl Default for ServerOpts {
             config_path: default_config_path(),
             state_dir: dorat_core::state_dir(),
             history_dir: dorat_core::ipc_path::history_dir(None),
-            attachment_dir: None,
             install_signal_handlers: true,
             watch_config: true,
             enable_remote_http: true,
@@ -135,6 +140,8 @@ impl Default for ServerOpts {
             replace_all_user_servers: false,
             user_history_sync: false,
             user_history_override: None,
+            history_key_store: KeyStoreMode::FileOnly,
+            attachment_dir: None,
         }
     }
 }
@@ -285,6 +292,7 @@ pub struct ServerManager {
     is_dark: AtomicBool,
     auth_guard: Arc<AuthGuard>,
     snapshot_budget: Arc<SnapshotBudget>,
+    history_cipher_provider: Arc<HistoryCipherProvider>,
     history_writer: HistoryWriter,
     notification_router: Mutex<NotificationRouter>,
     attachment_store: Arc<AttachmentStore>,
@@ -411,8 +419,29 @@ impl ServerManager {
         let restored_tabs: Vec<TabMeta> = store.tabs();
         let valid_tab_ids: HashSet<String> = restored_tabs.iter().map(|t| t.id.clone()).collect();
         let history_enabled = cfg.history.enabled;
+        let history_encrypt = cfg.history.encrypt_scrollback;
         let screen_max_lines = cfg.history.screen_max_lines;
         let history_dir = opts.history_dir.clone();
+
+        let history_cipher_provider = Arc::new(HistoryCipherProvider::new(HistoryKeyStore::new(
+            opts.state_dir.clone(),
+            opts.history_key_store,
+        )));
+        // Blueprint P1-1: NEVER touch Keychain or create a keyfile when encrypt_scrollback == false.
+        let initial_write_cipher = if history_enabled && history_encrypt {
+            match history_cipher_provider.get_or_create() {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "failed to initialize scrollback encryption key; falling back to plaintext history"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         let attachment_store = match &opts.attachment_dir {
             Some(dir) => Arc::new(AttachmentStore::new(dir.clone())?),
@@ -449,6 +478,7 @@ impl ServerManager {
             let history_writer = HistoryWriter::spawn(
                 history_dir,
                 history_enabled,
+                initial_write_cipher,
                 screen_max_lines,
                 capture_fn,
                 Some(state_save_fn),
@@ -464,6 +494,7 @@ impl ServerManager {
                 is_dark: AtomicBool::new(true),
                 auth_guard,
                 snapshot_budget: SnapshotBudget::new(MAX_GLOBAL_SNAPSHOT_BYTES),
+                history_cipher_provider,
                 history_writer,
                 notification_router: Mutex::new(NotificationRouter::new()),
                 attachment_store,
@@ -541,6 +572,7 @@ impl ServerManager {
                     &vt_theme,
                     tab_history_dir.as_deref(),
                     Some(mgr.history_writer.clone()),
+                    Some(Arc::clone(&mgr.history_cipher_provider)),
                 ) {
                     Ok(tab) => {
                         tab.apply_perception_config(
@@ -963,12 +995,35 @@ impl ServerManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .on_policy_changed(&new_cfg.notifications);
+
+        // Track 5: resolve/cache write_cipher BEFORE issuing HistoryCtrlCmd::UpdateConfig.
+        // Never touch KeyStore when encrypt_scrollback == false, and never delete the master key
+        // when flipping true -> false.
+        let next_write_cipher = if new_cfg.history.enabled && new_cfg.history.encrypt_scrollback {
+            match self.history_cipher_provider.get_or_create() {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "failed to initialize scrollback encryption key on config reload; keeping plaintext history"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let encryption_just_enabled = new_cfg.history.enabled
+            && !old_cfg.history.encrypt_scrollback
+            && new_cfg.history.encrypt_scrollback
+            && next_write_cipher.is_some();
         self.history_writer.update_config(
             new_cfg.history.enabled,
+            next_write_cipher,
             new_cfg.history.screen_max_lines,
             live_tab_ids,
         );
-        if !old_cfg.history.enabled && new_cfg.history.enabled {
+        if (!old_cfg.history.enabled && new_cfg.history.enabled) || encryption_just_enabled {
             self.history_writer.flush().await;
         }
 

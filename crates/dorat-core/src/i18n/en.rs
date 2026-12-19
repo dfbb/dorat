@@ -426,5 +426,12 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentUploadCancelled => {
             "Image upload was cancelled because the connection closed."
         }
+
+        // Track 5: Scrollback Encryption
+        StrKey::SettingsHistoryEncryptOn => "Encrypt Scrollback at Rest: On",
+        StrKey::SettingsHistoryEncryptOff => "Encrypt Scrollback at Rest: Off",
+        StrKey::SettingsHistoryEncryptHint => {
+            "Encrypts persisted screen scrollback (checkpoint & WAL) with AES-256-GCM. Shell command history is managed by your shell and not encrypted."
+        }
     }
 }

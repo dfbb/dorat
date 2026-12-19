@@ -8,12 +8,18 @@ use flate2::write::ZlibEncoder;
 use flate2::{Compression, Crc};
 use serde::{Deserialize, Serialize};
 
+use crate::history_crypto::{
+    HISTORY_AEAD_OVERHEAD, HistoryCipher, HistoryCryptoError, crypto_err_to_io,
+};
+
 /// 4-byte magic prefix for `screen.ckpt.zlib` files.
 pub const DCKP_MAGIC: [u8; 4] = *b"DCKP";
 /// 4-byte magic prefix for `screen.wal` frame headers.
 pub const DWAL_MAGIC: [u8; 4] = *b"DWAL";
 /// Binary format version for both `DCKP` checkpoints and `DWAL` frames.
 pub const HISTORY_FORMAT_VERSION: u8 = 1;
+/// Bit flag in `DCKP` `bytes[5]` and `DWAL` `hdr[6]` indicating AES-256-GCM encrypted payload.
+pub const HISTORY_FLAG_ENCRYPTED_AES_256_GCM: u8 = 0x01;
 /// Exact header size in bytes for `screen.ckpt.zlib` (`4+1+1+2+2+4+8+4+4 = 30`).
 pub const DCKP_HEADER_LEN: usize = 30;
 /// Exact frame header size in bytes for `screen.wal` (`4+1+1+2+8+4+4 = 24`).
@@ -109,31 +115,63 @@ fn zlib_decompress_bounded(input: &[u8], max_out: usize) -> io::Result<Vec<u8>> 
     Ok(out)
 }
 
-/// Encodes a primary-screen VT replay payload into a `DCKP` binary checkpoint
+/// Returns `true` if `bytes` begins with a `DCKP` header carrying `HISTORY_FLAG_ENCRYPTED_AES_256_GCM`.
+pub fn is_checkpoint_bytes_encrypted(bytes: &[u8]) -> bool {
+    bytes.len() >= 6
+        && bytes[0..4] == DCKP_MAGIC
+        && (bytes[5] & HISTORY_FLAG_ENCRYPTED_AES_256_GCM) != 0
+}
+
+/// Encodes a primary-screen VT replay payload into a plaintext `DCKP` binary checkpoint
 /// (30-byte header + zlib level-6 payload + IEEE CRC32).
+///
+/// Always encodes with `flags = 0x00` (unencrypted), e.g. for in-memory closed-tab restore.
 pub fn encode_checkpoint(header: &CheckpointHeader, raw_replay: &[u8]) -> io::Result<Vec<u8>> {
+    encode_checkpoint_with_cipher(header, raw_replay, None)
+}
+
+/// Encodes a primary-screen VT replay payload into a `DCKP` binary checkpoint, optionally
+/// encrypting the zlib-compressed payload with AES-256-GCM (`flags = 0x01`, AAD = `&bytes[0..26]`).
+pub fn encode_checkpoint_with_cipher(
+    header: &CheckpointHeader,
+    raw_replay: &[u8],
+    cipher: Option<&HistoryCipher>,
+) -> io::Result<Vec<u8>> {
     let compressed = zlib_compress(raw_replay, Compression::new(6))?;
-    if compressed.len() > MAX_CHECKPOINT_PAYLOAD_BYTES {
+    let (flags, wire_payload_len) = if cipher.is_some() {
+        let len = compressed
+            .len()
+            .checked_add(HISTORY_AEAD_OVERHEAD)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "encrypted checkpoint payload length overflow",
+                )
+            })?;
+        (HISTORY_FLAG_ENCRYPTED_AES_256_GCM, len)
+    } else {
+        (0u8, compressed.len())
+    };
+
+    if wire_payload_len > MAX_CHECKPOINT_PAYLOAD_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "compressed checkpoint payload {} exceeds max {}",
-                compressed.len(),
-                MAX_CHECKPOINT_PAYLOAD_BYTES
+                "compressed checkpoint payload {wire_payload_len} exceeds max {MAX_CHECKPOINT_PAYLOAD_BYTES}"
             ),
         ));
     }
-    let payload_len = u32::try_from(compressed.len()).map_err(|_| {
+    let payload_len = u32::try_from(wire_payload_len).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "checkpoint payload length overflows u32",
         )
     })?;
 
-    let mut out = Vec::with_capacity(DCKP_HEADER_LEN + compressed.len());
+    let mut out = Vec::with_capacity(DCKP_HEADER_LEN + wire_payload_len);
     out.extend_from_slice(&DCKP_MAGIC);
     out.push(HISTORY_FORMAT_VERSION);
-    out.push(0u8); // flags
+    out.push(flags);
     out.extend_from_slice(&header.cols.to_le_bytes());
     out.extend_from_slice(&header.rows.to_le_bytes());
     out.extend_from_slice(&header.max_lines.to_le_bytes());
@@ -141,15 +179,22 @@ pub fn encode_checkpoint(header: &CheckpointHeader, raw_replay: &[u8]) -> io::Re
     out.extend_from_slice(&payload_len.to_le_bytes());
     debug_assert_eq!(out.len(), DCKP_HEADER_LEN - 4);
 
-    let crc = ieee_crc32_parts(&out, &compressed);
+    let payload = if let Some(c) = cipher {
+        let encrypted = c.encrypt_with_aad(&out[0..26], &compressed).map_err(crypto_err_to_io)?;
+        debug_assert_eq!(encrypted.len(), wire_payload_len);
+        encrypted
+    } else {
+        compressed
+    };
+
+    let crc = ieee_crc32_parts(&out[0..26], &payload);
     out.extend_from_slice(&crc.to_le_bytes());
     debug_assert_eq!(out.len(), DCKP_HEADER_LEN);
-    out.extend_from_slice(&compressed);
+    out.extend_from_slice(&payload);
     Ok(out)
 }
 
-/// Decodes and validates a `DCKP` binary checkpoint (header, exact length, CRC32, zlib payload).
-pub fn decode_checkpoint(bytes: &[u8]) -> io::Result<(CheckpointHeader, Vec<u8>)> {
+fn parse_and_validate_checkpoint_envelope(bytes: &[u8]) -> io::Result<(CheckpointHeader, bool)> {
     if bytes.len() < DCKP_HEADER_LEN {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -172,12 +217,16 @@ pub fn decode_checkpoint(bytes: &[u8]) -> io::Result<(CheckpointHeader, Vec<u8>)
             format!("unsupported checkpoint version: {}", bytes[4]),
         ));
     }
-    if bytes[5] != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unsupported checkpoint flags: {}", bytes[5]),
-        ));
-    }
+    let encrypted = match bytes[5] {
+        0 => false,
+        HISTORY_FLAG_ENCRYPTED_AES_256_GCM => true,
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported checkpoint flags: {other}"),
+            ));
+        }
+    };
 
     let cols = u16::from_le_bytes([bytes[6], bytes[7]]);
     let rows = u16::from_le_bytes([bytes[8], bytes[9]]);
@@ -194,93 +243,12 @@ pub fn decode_checkpoint(bytes: &[u8]) -> io::Result<(CheckpointHeader, Vec<u8>)
             format!("checkpoint payload length {payload_len} exceeds limit"),
         ));
     }
-    let expected_total = DCKP_HEADER_LEN
-        .checked_add(payload_len)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "checkpoint length overflow"))?;
-    if bytes.len() != expected_total {
+    if encrypted && payload_len < HISTORY_AEAD_OVERHEAD {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "checkpoint length mismatch: expected {expected_total} bytes, got {}",
-                bytes.len()
+                "encrypted checkpoint payload length {payload_len} shorter than AEAD overhead {HISTORY_AEAD_OVERHEAD}"
             ),
-        ));
-    }
-
-    let payload = &bytes[DCKP_HEADER_LEN..];
-    let computed_crc = ieee_crc32_parts(&bytes[0..26], payload);
-    if computed_crc != stored_crc {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("checkpoint CRC32 mismatch: expected 0x{stored_crc:08x}, got 0x{computed_crc:08x}"),
-        ));
-    }
-
-    let raw_replay = zlib_decompress_bounded(payload, MAX_DECOMPRESSED_HISTORY_BYTES)?;
-    Ok((
-        CheckpointHeader {
-            cols,
-            rows,
-            max_lines,
-            last_seq,
-        },
-        raw_replay,
-    ))
-}
-
-/// Atomically encodes and writes a checkpoint file to `path` via temp file + `sync_all` + `rename`.
-pub fn write_checkpoint_atomic(
-    path: &Path,
-    header: &CheckpointHeader,
-    raw_replay: &[u8],
-) -> io::Result<()> {
-    let encoded = encode_checkpoint(header, raw_replay)?;
-    atomic_write_bytes(path, &encoded)
-}
-
-/// Validates a checkpoint file's header, length, and CRC32 without decompressing its zlib payload.
-pub fn validate_checkpoint_file(path: &Path) -> io::Result<CheckpointHeader> {
-    let bytes = fs::read(path)?;
-    if bytes.len() < DCKP_HEADER_LEN {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "truncated checkpoint header: got {} bytes, expected at least {}",
-                bytes.len(),
-                DCKP_HEADER_LEN
-            ),
-        ));
-    }
-    if bytes[0..4] != DCKP_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid checkpoint magic",
-        ));
-    }
-    if bytes[4] != HISTORY_FORMAT_VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unsupported checkpoint version: {}", bytes[4]),
-        ));
-    }
-    if bytes[5] != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unsupported checkpoint flags: {}", bytes[5]),
-        ));
-    }
-    let cols = u16::from_le_bytes([bytes[6], bytes[7]]);
-    let rows = u16::from_le_bytes([bytes[8], bytes[9]]);
-    let max_lines = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]);
-    let last_seq = u64::from_le_bytes([
-        bytes[14], bytes[15], bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21],
-    ]);
-    let payload_len = u32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]) as usize;
-    let stored_crc = u32::from_le_bytes([bytes[26], bytes[27], bytes[28], bytes[29]]);
-    if payload_len > MAX_CHECKPOINT_PAYLOAD_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("checkpoint payload length {payload_len} exceeds limit"),
         ));
     }
     let expected_total = DCKP_HEADER_LEN
@@ -295,6 +263,7 @@ pub fn validate_checkpoint_file(path: &Path) -> io::Result<CheckpointHeader> {
             ),
         ));
     }
+
     let payload = &bytes[DCKP_HEADER_LEN..];
     let computed_crc = ieee_crc32_parts(&bytes[0..26], payload);
     if computed_crc != stored_crc {
@@ -305,18 +274,87 @@ pub fn validate_checkpoint_file(path: &Path) -> io::Result<CheckpointHeader> {
             ),
         ));
     }
-    Ok(CheckpointHeader {
-        cols,
-        rows,
-        max_lines,
-        last_seq,
-    })
+
+    Ok((
+        CheckpointHeader {
+            cols,
+            rows,
+            max_lines,
+            last_seq,
+        },
+        encrypted,
+    ))
 }
 
-/// Reads and decodes a checkpoint file from `path`.
-pub fn read_checkpoint_file(path: &Path) -> io::Result<(CheckpointHeader, Vec<u8>)> {
+/// Decodes and validates a plaintext `DCKP` binary checkpoint (header, exact length, CRC32, zlib payload).
+pub fn decode_checkpoint(bytes: &[u8]) -> io::Result<(CheckpointHeader, Vec<u8>)> {
+    decode_checkpoint_with_cipher(bytes, None)
+}
+
+/// Decodes and validates a `DCKP` binary checkpoint, transparently decrypting `flags = 0x01`
+/// payloads with `cipher` (using `&bytes[0..26]` as AAD).
+pub fn decode_checkpoint_with_cipher(
+    bytes: &[u8],
+    cipher: Option<&HistoryCipher>,
+) -> io::Result<(CheckpointHeader, Vec<u8>)> {
+    let (header, encrypted) = parse_and_validate_checkpoint_envelope(bytes)?;
+    let payload = &bytes[DCKP_HEADER_LEN..];
+
+    let raw_replay = if encrypted {
+        let Some(c) = cipher else {
+            return Err(crypto_err_to_io(HistoryCryptoError::MissingKey));
+        };
+        let compressed = c
+            .decrypt_with_aad(&bytes[0..26], payload)
+            .map_err(crypto_err_to_io)?;
+        zlib_decompress_bounded(&compressed, MAX_DECOMPRESSED_HISTORY_BYTES)?
+    } else {
+        zlib_decompress_bounded(payload, MAX_DECOMPRESSED_HISTORY_BYTES)?
+    };
+
+    Ok((header, raw_replay))
+}
+
+/// Atomically encodes and writes a plaintext checkpoint file to `path` via temp file + `sync_all` + `rename`.
+pub fn write_checkpoint_atomic(
+    path: &Path,
+    header: &CheckpointHeader,
+    raw_replay: &[u8],
+) -> io::Result<()> {
+    write_checkpoint_atomic_with_cipher(path, header, raw_replay, None)
+}
+
+/// Atomically encodes and writes a checkpoint file to `path`, optionally encrypted with `cipher`.
+pub fn write_checkpoint_atomic_with_cipher(
+    path: &Path,
+    header: &CheckpointHeader,
+    raw_replay: &[u8],
+    cipher: Option<&HistoryCipher>,
+) -> io::Result<()> {
+    let encoded = encode_checkpoint_with_cipher(header, raw_replay, cipher)?;
+    atomic_write_bytes(path, &encoded)
+}
+
+/// Validates a checkpoint file's header, flags (`0x00` or `0x01`), length, and CRC32
+/// without decrypting or decompressing its payload.
+pub fn validate_checkpoint_file(path: &Path) -> io::Result<CheckpointHeader> {
     let bytes = fs::read(path)?;
-    decode_checkpoint(&bytes)
+    let (header, _) = parse_and_validate_checkpoint_envelope(&bytes)?;
+    Ok(header)
+}
+
+/// Reads and decodes a plaintext checkpoint file from `path`.
+pub fn read_checkpoint_file(path: &Path) -> io::Result<(CheckpointHeader, Vec<u8>)> {
+    read_checkpoint_file_with_cipher(path, None)
+}
+
+/// Reads and decodes a checkpoint file from `path`, decrypting with `cipher` when encrypted.
+pub fn read_checkpoint_file_with_cipher(
+    path: &Path,
+    cipher: Option<&HistoryCipher>,
+) -> io::Result<(CheckpointHeader, Vec<u8>)> {
+    let bytes = fs::read(path)?;
+    decode_checkpoint_with_cipher(&bytes, cipher)
 }
 
 /// Discriminant for frames in `screen.wal`.
@@ -350,49 +388,98 @@ pub struct WalFrame {
     pub payload: Vec<u8>,
 }
 
-/// Encodes a `WalFrame` into its 24-byte `DWAL` header + payload bytes.
+/// Encodes a `WalFrame` into its plaintext 24-byte `DWAL` header + payload bytes.
 pub fn encode_wal_frame(frame: &WalFrame) -> io::Result<Vec<u8>> {
-    if frame.payload.len() > MAX_WAL_FRAME_BYTES {
+    encode_wal_frame_with_cipher(frame, None)
+}
+
+/// Encodes a `WalFrame` into its 24-byte `DWAL` header + payload bytes, optionally
+/// encrypting the payload with AES-256-GCM (`hdr[6] = 0x01`, `hdr[7] = 0x00`, AAD = `&hdr[0..20]`).
+pub fn encode_wal_frame_with_cipher(
+    frame: &WalFrame,
+    cipher: Option<&HistoryCipher>,
+) -> io::Result<Vec<u8>> {
+    let (flags, wire_payload_len) = if cipher.is_some() {
+        let len = frame
+            .payload
+            .len()
+            .checked_add(HISTORY_AEAD_OVERHEAD)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "encrypted WAL frame payload length overflow",
+                )
+            })?;
+        (HISTORY_FLAG_ENCRYPTED_AES_256_GCM, len)
+    } else {
+        (0u8, frame.payload.len())
+    };
+
+    if wire_payload_len > MAX_WAL_FRAME_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "WAL frame payload {} exceeds MAX_WAL_FRAME_BYTES ({})",
-                frame.payload.len(),
-                MAX_WAL_FRAME_BYTES
+                "WAL frame payload {wire_payload_len} exceeds MAX_WAL_FRAME_BYTES ({MAX_WAL_FRAME_BYTES})"
             ),
         ));
     }
-    let payload_len = u32::try_from(frame.payload.len()).map_err(|_| {
+    let payload_len = u32::try_from(wire_payload_len).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "WAL frame payload length overflows u32",
         )
     })?;
 
-    let mut out = Vec::with_capacity(DWAL_HEADER_LEN + frame.payload.len());
+    let mut out = Vec::with_capacity(DWAL_HEADER_LEN + wire_payload_len);
     out.extend_from_slice(&DWAL_MAGIC);
     out.push(HISTORY_FORMAT_VERSION);
     out.push(frame.kind as u8);
-    out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    out.push(flags); // hdr[6] = flags
+    out.push(0u8); // hdr[7] = reserved (must remain 0)
     out.extend_from_slice(&frame.seq.to_le_bytes());
     out.extend_from_slice(&payload_len.to_le_bytes());
     debug_assert_eq!(out.len(), DWAL_HEADER_LEN - 4);
 
-    let crc = ieee_crc32_parts(&out, &frame.payload);
-    out.extend_from_slice(&crc.to_le_bytes());
-    debug_assert_eq!(out.len(), DWAL_HEADER_LEN);
-    out.extend_from_slice(&frame.payload);
+    if let Some(c) = cipher {
+        let encrypted = c
+            .encrypt_with_aad(&out[0..20], &frame.payload)
+            .map_err(crypto_err_to_io)?;
+        debug_assert_eq!(encrypted.len(), wire_payload_len);
+        let crc = ieee_crc32_parts(&out[0..20], &encrypted);
+        out.extend_from_slice(&crc.to_le_bytes());
+        debug_assert_eq!(out.len(), DWAL_HEADER_LEN);
+        out.extend_from_slice(&encrypted);
+    } else {
+        let crc = ieee_crc32_parts(&out[0..20], &frame.payload);
+        out.extend_from_slice(&crc.to_le_bytes());
+        debug_assert_eq!(out.len(), DWAL_HEADER_LEN);
+        out.extend_from_slice(&frame.payload);
+    }
+
     Ok(out)
 }
 
-/// Compresses `raw_pty` with zlib level 1 and encodes a `WalFrameKind::PtyOutputZlib` frame.
+/// Compresses `raw_pty` with zlib level 1 and encodes a plaintext `WalFrameKind::PtyOutputZlib` frame.
 pub fn encode_pty_output_wal_frame(seq: u64, raw_pty: &[u8]) -> io::Result<Vec<u8>> {
+    encode_pty_output_wal_frame_with_cipher(seq, raw_pty, None)
+}
+
+/// Compresses `raw_pty` with zlib level 1 and encodes a `WalFrameKind::PtyOutputZlib` frame,
+/// optionally encrypted with `cipher`.
+pub fn encode_pty_output_wal_frame_with_cipher(
+    seq: u64,
+    raw_pty: &[u8],
+    cipher: Option<&HistoryCipher>,
+) -> io::Result<Vec<u8>> {
     let compressed = zlib_compress(raw_pty, Compression::fast())?;
-    encode_wal_frame(&WalFrame {
-        seq,
-        kind: WalFrameKind::PtyOutputZlib,
-        payload: compressed,
-    })
+    encode_wal_frame_with_cipher(
+        &WalFrame {
+            seq,
+            kind: WalFrameKind::PtyOutputZlib,
+            payload: compressed,
+        },
+        cipher,
+    )
 }
 
 /// Decompresses the zlib payload of a `WalFrameKind::PtyOutputZlib` frame.
@@ -400,16 +487,29 @@ pub fn decode_pty_output_wal_payload(payload: &[u8]) -> io::Result<Vec<u8>> {
     zlib_decompress_bounded(payload, MAX_DECOMPRESSED_HISTORY_BYTES)
 }
 
-/// Encodes a `WalFrameKind::Resize` frame with `(cols, rows)` LE payload.
+/// Encodes a plaintext `WalFrameKind::Resize` frame with `(cols, rows)` LE payload.
 pub fn encode_resize_wal_frame(seq: u64, cols: u16, rows: u16) -> io::Result<Vec<u8>> {
+    encode_resize_wal_frame_with_cipher(seq, cols, rows, None)
+}
+
+/// Encodes a `WalFrameKind::Resize` frame with `(cols, rows)` LE payload, optionally encrypted.
+pub fn encode_resize_wal_frame_with_cipher(
+    seq: u64,
+    cols: u16,
+    rows: u16,
+    cipher: Option<&HistoryCipher>,
+) -> io::Result<Vec<u8>> {
     let mut payload = Vec::with_capacity(4);
     payload.extend_from_slice(&cols.to_le_bytes());
     payload.extend_from_slice(&rows.to_le_bytes());
-    encode_wal_frame(&WalFrame {
-        seq,
-        kind: WalFrameKind::Resize,
-        payload,
-    })
+    encode_wal_frame_with_cipher(
+        &WalFrame {
+            seq,
+            kind: WalFrameKind::Resize,
+            payload,
+        },
+        cipher,
+    )
 }
 
 /// Decodes the 4-byte `(cols, rows)` LE payload of a `WalFrameKind::Resize` frame.
@@ -425,13 +525,134 @@ pub fn decode_resize_wal_payload(payload: &[u8]) -> io::Result<(u16, u16)> {
     Ok((cols, rows))
 }
 
-/// Sequentially reads and validates all frames in `screen.wal`.
+/// Result of an O(header + CRC32) structural scan of `screen.wal` (zero decryption / zero KeyStore).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WalStructuralScan {
+    pub max_seq: u64,
+    pub frame_count: usize,
+    pub has_encrypted_frames: bool,
+    pub repaired: bool,
+}
+
+struct ParsedWalSlice<'a> {
+    hdr: &'a [u8],
+    seq: u64,
+    kind: WalFrameKind,
+    encrypted: bool,
+    payload: &'a [u8],
+    frame_len: usize,
+}
+
+fn parse_next_wal_slice(data: &[u8], offset: usize) -> Option<ParsedWalSlice<'_>> {
+    let remaining = data.len() - offset;
+    if remaining < DWAL_HEADER_LEN {
+        return None;
+    }
+    let hdr = &data[offset..offset + DWAL_HEADER_LEN];
+    if hdr[0..4] != DWAL_MAGIC || hdr[4] != HISTORY_FORMAT_VERSION {
+        return None;
+    }
+    let kind = WalFrameKind::try_from(hdr[5]).ok()?;
+    let encrypted = match hdr[6] {
+        0 => false,
+        HISTORY_FLAG_ENCRYPTED_AES_256_GCM => true,
+        _ => return None,
+    };
+    if hdr[7] != 0 {
+        return None;
+    }
+    let seq = u64::from_le_bytes([
+        hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+    ]);
+    let payload_len = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]) as usize;
+    let stored_crc = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+
+    if payload_len > MAX_WAL_FRAME_BYTES {
+        return None;
+    }
+    if encrypted && payload_len < HISTORY_AEAD_OVERHEAD {
+        return None;
+    }
+    let frame_len = DWAL_HEADER_LEN.checked_add(payload_len)?;
+    if remaining < frame_len {
+        return None;
+    }
+
+    let payload = &data[offset + DWAL_HEADER_LEN..offset + frame_len];
+    let computed_crc = ieee_crc32_parts(&hdr[0..20], payload);
+    if computed_crc != stored_crc {
+        return None;
+    }
+
+    Some(ParsedWalSlice {
+        hdr,
+        seq,
+        kind,
+        encrypted,
+        payload,
+        frame_len,
+    })
+}
+
+/// Structurally scans `screen.wal` (header, flags, bounds, CRC32) without decrypting any
+/// encrypted frame or touching any key store, truncating trailing structural corruption in-place.
+pub fn scan_wal_frames_and_repair_structural(path: &Path) -> io::Result<WalStructuralScan> {
+    let data = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(WalStructuralScan::default()),
+        Err(e) => return Err(e),
+    };
+
+    let mut max_seq = 0u64;
+    let mut frame_count = 0usize;
+    let mut has_encrypted_frames = false;
+    let mut offset = 0usize;
+    let mut repaired = false;
+
+    while offset < data.len() {
+        let Some(frame) = parse_next_wal_slice(&data, offset) else {
+            repaired = true;
+            break;
+        };
+        max_seq = max_seq.max(frame.seq);
+        frame_count += 1;
+        has_encrypted_frames |= frame.encrypted;
+        offset += frame.frame_len;
+    }
+
+    if repaired {
+        let file = OpenOptions::new().write(true).open(path)?;
+        file.set_len(offset as u64)?;
+        file.sync_all()?;
+    }
+
+    Ok(WalStructuralScan {
+        max_seq,
+        frame_count,
+        has_encrypted_frames,
+        repaired,
+    })
+}
+
+/// Sequentially reads and validates all plaintext frames in `screen.wal`.
+pub fn read_wal_frames_and_repair(path: &Path) -> io::Result<(Vec<WalFrame>, bool)> {
+    read_wal_frames_and_repair_with_cipher(path, None)
+}
+
+/// Sequentially reads and validates all frames in `screen.wal`, supporting mixed plaintext
+/// (`hdr[6] == 0x00`) and AES-256-GCM encrypted (`hdr[6] == 0x01`) frames.
 ///
 /// - If `path` does not exist, returns `Ok((Vec::new(), false))`.
-/// - On encountering a truncated/corrupt frame (bad magic, version, kind, reserved, length > 4 MiB,
-///   incomplete bytes, or CRC32 mismatch), stops at the last valid frame boundary, truncates the
-///   file in-place via `set_len(last_good_offset)` + `sync_all()`, and returns `(valid_frames, true)`.
-pub fn read_wal_frames_and_repair(path: &Path) -> io::Result<(Vec<WalFrame>, bool)> {
+/// - On structural corruption (bad magic/version/kind/flags/reserved, length > 4 MiB, truncated
+///   frame, or CRC32 mismatch), truncates the file in-place at `last_good_offset` and returns
+///   `(valid_frames, true)`.
+/// - On a structurally valid (valid CRC32) encrypted frame whose key is missing (`MissingKey`)
+///   or whose AEAD authentication fails (`AuthenticationFailed`), returns an `io::Error` wrapping
+///   `HistoryCryptoError` **without** truncating or modifying `path`.
+pub fn read_wal_frames_and_repair_with_cipher(
+    path: &Path,
+    cipher: Option<&HistoryCipher>,
+) -> io::Result<(Vec<WalFrame>, bool)> {
     let data = match fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
@@ -443,57 +664,27 @@ pub fn read_wal_frames_and_repair(path: &Path) -> io::Result<(Vec<WalFrame>, boo
     let mut repaired = false;
 
     while offset < data.len() {
-        let remaining = data.len() - offset;
-        if remaining < DWAL_HEADER_LEN {
-            repaired = true;
-            break;
-        }
-        let hdr = &data[offset..offset + DWAL_HEADER_LEN];
-        if hdr[0..4] != DWAL_MAGIC || hdr[4] != HISTORY_FORMAT_VERSION {
-            repaired = true;
-            break;
-        }
-        let Ok(kind) = WalFrameKind::try_from(hdr[5]) else {
+        let Some(slice) = parse_next_wal_slice(&data, offset) else {
             repaired = true;
             break;
         };
-        let reserved = u16::from_le_bytes([hdr[6], hdr[7]]);
-        if reserved != 0 {
-            repaired = true;
-            break;
-        }
-        let seq = u64::from_le_bytes([
-            hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
-        ]);
-        let payload_len = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]) as usize;
-        let stored_crc = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
 
-        if payload_len > MAX_WAL_FRAME_BYTES {
-            repaired = true;
-            break;
-        }
-        let Some(frame_len) = DWAL_HEADER_LEN.checked_add(payload_len) else {
-            repaired = true;
-            break;
+        let payload = if slice.encrypted {
+            let Some(c) = cipher else {
+                return Err(crypto_err_to_io(HistoryCryptoError::MissingKey));
+            };
+            c.decrypt_with_aad(&slice.hdr[0..20], slice.payload)
+                .map_err(crypto_err_to_io)?
+        } else {
+            slice.payload.to_vec()
         };
-        if remaining < frame_len {
-            repaired = true;
-            break;
-        }
-
-        let payload = &data[offset + DWAL_HEADER_LEN..offset + frame_len];
-        let computed_crc = ieee_crc32_parts(&hdr[0..20], payload);
-        if computed_crc != stored_crc {
-            repaired = true;
-            break;
-        }
 
         frames.push(WalFrame {
-            seq,
-            kind,
-            payload: payload.to_vec(),
+            seq: slice.seq,
+            kind: slice.kind,
+            payload,
         });
-        offset += frame_len;
+        offset += slice.frame_len;
     }
 
     if repaired {
@@ -503,6 +694,62 @@ pub fn read_wal_frames_and_repair(path: &Path) -> io::Result<(Vec<WalFrame>, boo
     }
 
     Ok((frames, repaired))
+}
+
+/// Atomically re-encrypts any plaintext `screen.ckpt.zlib` and `screen.wal` files in `tab_dir`
+/// using `cipher`, skipping files that are already encrypted and never touching `shell_history`.
+///
+/// Returns `Ok(true)` if at least one file was rewritten, or `Ok(false)` if everything was
+/// already encrypted or absent.
+pub fn reencrypt_tab_history_files(tab_dir: &Path, cipher: &HistoryCipher) -> io::Result<bool> {
+    let mut rewritten = false;
+
+    let ckpt_path = tab_dir.join("screen.ckpt.zlib");
+    match fs::read(&ckpt_path) {
+        Ok(bytes) => {
+            if !is_checkpoint_bytes_encrypted(&bytes) {
+                let (header, raw_replay) = decode_checkpoint_with_cipher(&bytes, None)?;
+                write_checkpoint_atomic_with_cipher(&ckpt_path, &header, &raw_replay, Some(cipher))?;
+                rewritten = true;
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    let wal_path = tab_dir.join("screen.wal");
+    match fs::read(&wal_path) {
+        Ok(data) if !data.is_empty() => {
+            let mut offset = 0usize;
+            let mut has_plaintext_frame = false;
+            while offset < data.len() {
+                let Some(slice) = parse_next_wal_slice(&data, offset) else {
+                    break;
+                };
+                if !slice.encrypted {
+                    has_plaintext_frame = true;
+                    break;
+                }
+                offset += slice.frame_len;
+            }
+
+            if has_plaintext_frame {
+                let (frames, _) = read_wal_frames_and_repair_with_cipher(&wal_path, Some(cipher))?;
+                let mut encoded_wal = Vec::new();
+                for frame in &frames {
+                    let encoded = encode_wal_frame_with_cipher(frame, Some(cipher))?;
+                    encoded_wal.extend_from_slice(&encoded);
+                }
+                atomic_write_bytes(&wal_path, &encoded_wal)?;
+                rewritten = true;
+            }
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    Ok(rewritten)
 }
 
 /// Checks whether `entry` starts with a zsh extended history header `: <timestamp>:<elapsed>;`

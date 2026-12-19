@@ -1813,6 +1813,14 @@ impl ClientRuntime {
                 view.replace_active_modal(ActiveModal::None, &mut eff);
                 actions.extend(eff.actions);
             }
+            ModalAction::ToggleHistoryEncryptScrollback => {
+                let next = !view.local_config.history.encrypt_scrollback;
+                self.persist_and_apply_config_patch(
+                    view,
+                    ConfigPatch::HistoryEncryptScrollback(next),
+                    actions,
+                );
+            }
             // Track 1: SSH Quick Connect Settings CRUD
             ModalAction::SaveSshHost => {
                 self.save_ssh_host_from_modal(view, actions);
@@ -3917,6 +3925,7 @@ fn apply_config_patch_in_memory(cfg: &mut Config, patch: ConfigPatch, is_macos: 
         }
         ConfigPatch::Shell(s) => cfg.shell = s,
         ConfigPatch::HistoryEnabled(en) => cfg.history.enabled = en,
+        ConfigPatch::HistoryEncryptScrollback(en) => cfg.history.encrypt_scrollback = en,
         ConfigPatch::HistoryScreenMaxLines(l) => {
             cfg.history.screen_max_lines = l.min(MAX_HISTORY_SCREEN_MAX_LINES);
         }

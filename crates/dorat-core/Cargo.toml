@@ -18,10 +18,8 @@ base64.workspace = true
 getrandom.workspace = true
 ipnet.workspace = true
 flate2.workspace = true
-tokio = { workspace = true }
-
-[target.'cfg(not(windows))'.dependencies]
 ring.workspace = true
+tokio = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

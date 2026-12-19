@@ -364,5 +364,10 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentLocalSaveFailed => "剪贴板图片本地保存失败：{reason}",
         StrKey::AttachmentClipboardDecodeFailed => "剪贴板图片解码失败。",
         StrKey::AttachmentUploadCancelled => "连接已断开，图片上传已取消。",
+
+        // Track 5: Scrollback Encryption
+        StrKey::SettingsHistoryEncryptOn => "静态加密屏幕滚动历史：已开启",
+        StrKey::SettingsHistoryEncryptOff => "静态加密屏幕滚动历史：已关闭",
+        StrKey::SettingsHistoryEncryptHint => "使用 AES-256-GCM 加密持久化的屏幕滚动历史（快照与 WAL）；Shell 命令历史由 Shell 管理，不参与加密。",
     }
 }
