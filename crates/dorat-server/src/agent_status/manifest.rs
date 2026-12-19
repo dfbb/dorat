@@ -772,10 +772,77 @@ fn tmux_status_bar_regex() -> &'static Regex {
 
 /// Strips strictly ONE layer of vertical multiplexer pane border (`│`, `┃`, `║`) from `lines`
 /// when a consistent column spans the snapshot (`filled >= 5`, `count >= max(5, filled - 4)`).
+/// Approximate terminal display column width for a single Unicode scalar (0 for combining/
+/// zero-width/control scalars, 2 for East Asian Wide / Fullwidth CJK & emoji, 1 otherwise).
+pub(crate) fn char_display_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if cp == 0 || ch.is_control() {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x0E31
+            | 0x0E34..=0x0E3A
+            | 0x0E47..=0x0E4E
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0x20D0..=0x20FF
+            | 0x302A..=0x302F
+            | 0x3099..=0x309A
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xFEFF
+            | 0xE0100..=0xE01EF
+    ) {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0x3247
+            | 0x3250..=0x4DBF
+            | 0x4E00..=0xA4CF
+            | 0xA960..=0xA97C
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1F64F
+            | 0x1F680..=0x1F6FF
+            | 0x1F900..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        return 2;
+    }
+    1
+}
+
+/// Terminal display column width of `s`, summing [`char_display_width`] across scalars.
+pub(crate) fn str_display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
 ///
 /// ASCII `'|'` is intentionally never stripped so Markdown tables, `git log --graph`, and regex
-/// alternations remain untouched. Ties pick the leftmost column (supporting both Zellij's
-/// left/right frames and herdr's sidebar divider).
+/// alternations remain untouched. Ties pick the leftmost display column (supporting both Zellij's
+/// left/right frames and herdr's sidebar divider, including rows containing wide CJK text).
 pub fn strip_pane_border(lines: &[&str]) -> (Vec<String>, bool) {
     let filled: Vec<&str> = lines.iter().copied().filter(|l| !is_blank(l)).collect();
     if filled.len() < PANE_BORDER_MINIMUM_ROWS {
@@ -791,10 +858,12 @@ pub fn strip_pane_border(lines: &[&str]) -> (Vec<String>, bool) {
         }
         let mut columns: HashMap<usize, usize> = HashMap::new();
         for line in &filled {
-            for (col, ch) in line.chars().enumerate() {
+            let mut display_col = 0usize;
+            for ch in line.chars() {
                 if ch == border {
-                    *columns.entry(col).or_insert(0) += 1;
+                    *columns.entry(display_col).or_insert(0) += 1;
                 }
+                display_col += char_display_width(ch);
             }
         }
         let Some((column, count)) = columns
@@ -818,12 +887,23 @@ pub fn strip_pane_border(lines: &[&str]) -> (Vec<String>, bool) {
 }
 
 fn strip_border_at_column(line: &str, border: char, column: usize) -> String {
-    let Some((byte_idx, ch)) = line.char_indices().nth(column) else {
+    let mut cur_col = 0usize;
+    let mut found_byte = None;
+    for (byte_idx, ch) in line.char_indices() {
+        if cur_col == column {
+            if ch == border {
+                found_byte = Some((byte_idx, ch));
+            }
+            break;
+        }
+        cur_col += char_display_width(ch);
+        if cur_col > column {
+            break;
+        }
+    }
+    let Some((byte_idx, ch)) = found_byte else {
         return line.to_string();
     };
-    if ch != border {
-        return line.to_string();
-    }
     let body = &line[byte_idx + ch.len_utf8()..];
     let tail = body.trim_end_matches([' ', '\t']);
     if let Some(without_right) = tail.strip_suffix(border) {

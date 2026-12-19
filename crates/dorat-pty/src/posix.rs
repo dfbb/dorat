@@ -403,6 +403,25 @@ impl PosixPty {
 
         let pgid_u32 = u32::try_from(pgid).ok();
         if pgid == self.child_pid {
+            // Check whether the root shell was replaced in-place via `exec <program>` (same
+            // PID/PGID, non-shell executable name). If the executable still looks like a POSIX
+            // shell (or cannot be resolved), report `is_shell = true` as normal.
+            if let Some(name) = posix_process_name(pgid)
+                && !name.is_empty()
+                && !is_known_posix_shell_name(&name)
+            {
+                let script_hint = if crate::is_runtime_wrapper(&name) {
+                    posix_runtime_script_hint(pgid)
+                } else {
+                    None
+                };
+                return Some(ForegroundProcessInfo {
+                    name,
+                    script_hint,
+                    is_shell: false,
+                    pgid: pgid_u32,
+                });
+            }
             return Some(ForegroundProcessInfo {
                 name: String::new(),
                 script_hint: None,
@@ -425,6 +444,35 @@ impl PosixPty {
             pgid: pgid_u32,
         })
     }
+}
+
+fn is_known_posix_shell_name(raw_name: &str) -> bool {
+    let trimmed = raw_name.trim().trim_start_matches('-');
+    let base = trimmed
+        .rsplit('/')
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "ksh"
+            | "ksh93"
+            | "mksh"
+            | "ash"
+            | "tcsh"
+            | "csh"
+            | "nu"
+            | "nushell"
+            | "elvish"
+            | "pwsh"
+            | "ion"
+            | "xonsh"
+            | "login"
+    )
 }
 
 #[cfg(target_os = "macos")]

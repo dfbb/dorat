@@ -715,10 +715,14 @@ impl TabAgentStatusTracker {
         }
 
         let is_root = report.id.is_empty();
+        let incoming_id = report.id.clone();
         let state = report.state;
         let report_app = AgentApp::from_process_name(&report.app);
         let report_message = report.message.clone();
+        let prev_primary = self.osc_store.primary_identity();
         self.osc_store.apply(report);
+        let next_primary = self.osc_store.primary_identity();
+        let primary_changed = next_primary != prev_primary;
 
         if state == ProgramStatusState::Clear {
             if self.osc_store.is_empty() {
@@ -760,12 +764,16 @@ impl TabAgentStatusTracker {
                         self.presentation.on_active_signal();
                     }
                     ProgramStatusState::Done => {
-                        self.presentation.on_terminal_signal(TabAgentStatus::Done);
-                        fresh_terminal = true;
+                        if primary_changed && !self.osc_store.primary_is_dismissed() {
+                            self.presentation.on_terminal_signal(TabAgentStatus::Done);
+                            fresh_terminal = true;
+                        }
                     }
                     ProgramStatusState::Error => {
-                        self.presentation.on_terminal_signal(TabAgentStatus::Error);
-                        fresh_terminal = true;
+                        if primary_changed && !self.osc_store.primary_is_dismissed() {
+                            self.presentation.on_terminal_signal(TabAgentStatus::Error);
+                            fresh_terminal = true;
+                        }
                     }
                     ProgramStatusState::Idle | ProgramStatusState::Clear => {}
                 }
@@ -828,8 +836,17 @@ impl TabAgentStatusTracker {
                     self.osc_progress.clear();
                 }
                 self.presentation.on_active_signal();
-                if self.include_prompt_summary {
-                    let msg_summary = prompt_summary::extract_task_prompt_summary(&report_message);
+                let incoming_is_primary = next_primary
+                    .as_ref()
+                    .is_some_and(|(id, _, _)| id == &incoming_id);
+                if self.include_prompt_summary && (primary_changed || incoming_is_primary) {
+                    let msg_summary = if incoming_is_primary {
+                        prompt_summary::extract_task_prompt_summary(&report_message)
+                    } else {
+                        self.osc_store
+                            .primary_record()
+                            .and_then(|r| prompt_summary::extract_task_prompt_summary(&r.message))
+                    };
                     self.agent_prompt_summary = msg_summary.or_else(|| {
                         let screen = ctx.read_screen()?;
                         let preprocessed = PreprocessedScreen::from_raw(&screen, ctx.is_alt_screen());
@@ -840,14 +857,18 @@ impl TabAgentStatusTracker {
                 }
             }
             ProgramStatusState::Done => {
-                self.agent_prompt_summary = None;
-                self.presentation.on_terminal_signal(TabAgentStatus::Done);
-                fresh_terminal = true;
+                if primary_changed && !self.osc_store.primary_is_dismissed() {
+                    self.agent_prompt_summary = None;
+                    self.presentation.on_terminal_signal(TabAgentStatus::Done);
+                    fresh_terminal = true;
+                }
             }
             ProgramStatusState::Error => {
-                self.agent_prompt_summary = None;
-                self.presentation.on_terminal_signal(TabAgentStatus::Error);
-                fresh_terminal = true;
+                if primary_changed && !self.osc_store.primary_is_dismissed() {
+                    self.agent_prompt_summary = None;
+                    self.presentation.on_terminal_signal(TabAgentStatus::Error);
+                    fresh_terminal = true;
+                }
             }
             ProgramStatusState::Idle => {
                 self.agent_prompt_summary = None;
@@ -1232,11 +1253,9 @@ impl TabAgentStatusTracker {
             if self.program_exited_to_shell {
                 self.osc_store.clear_all();
                 self.presentation.osc_dismissed = false;
-            } else if matches!(
-                self.osc_store.primary_state(),
-                Some(ProgramStatusState::Done | ProgramStatusState::Error)
-            ) {
-                self.presentation.osc_dismissed = true;
+            } else {
+                self.osc_store.dismiss_terminal_records();
+                self.presentation.osc_dismissed = self.osc_store.primary_is_dismissed();
             }
         }
     }

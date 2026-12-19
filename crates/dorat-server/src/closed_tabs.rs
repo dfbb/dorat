@@ -95,16 +95,14 @@ impl ClosedLocalTabs {
         self.entries.back()
     }
 
-    /// Pops and returns the top entry ONLY if its `entry_id` matches, preventing stale or
-    /// concurrent reopen transactions from accidentally popping a different tab.
+    /// Removes and returns the entry matching `entry_id` anywhere in the stack (searching
+    /// newest-first), preventing concurrent close/reopen interleavings from leaving an already
+    /// reopened entry behind when another tab is pushed on top mid-transaction.
     pub fn pop_matching(&mut self, entry_id: u64) -> Option<ClosedTabEntry> {
-        if self.entries.back().is_some_and(|e| e.entry_id == entry_id) {
-            let popped = self.entries.pop_back()?;
-            self.total_bytes = self.total_bytes.saturating_sub(popped.byte_count());
-            Some(popped)
-        } else {
-            None
-        }
+        let idx = self.entries.iter().rposition(|e| e.entry_id == entry_id)?;
+        let popped = self.entries.remove(idx)?;
+        self.total_bytes = self.total_bytes.saturating_sub(popped.byte_count());
+        Some(popped)
     }
 
     pub fn len(&self) -> usize {
@@ -234,25 +232,29 @@ mod tests {
     }
 
     #[test]
-    fn test_pop_matching_rejects_stale_entry_id_and_clear_resets_bytes() {
+    fn test_pop_matching_removes_by_entry_id_and_clear_resets_bytes() {
         let mut stack = ClosedLocalTabs::new();
         let id1 = stack.push(sample_entry(1, 128));
         let id2 = stack.push(sample_entry(2, 256));
         assert_ne!(id1, id2);
         assert_eq!(stack.total_bytes(), 384);
 
-        // Stale id1 does not match top (id2).
-        assert!(stack.pop_matching(id1).is_none());
+        // Nonexistent ID is rejected without disturbing entries or byte count.
+        assert!(stack.pop_matching(u64::MAX).is_none());
         assert_eq!(stack.len(), 2);
         assert_eq!(stack.total_bytes(), 384);
 
-        // Matching id2 pops cleanly.
-        let popped = stack.pop_matching(id2).expect("pop id2");
-        assert_eq!(popped.tab_index, 2);
+        // Audit P2-01: removing an earlier entry by unique ID succeeds even if a newer entry was
+        // pushed concurrently on top, leaving `id2` intact and updating `total_bytes`.
+        let popped1 = stack.pop_matching(id1).expect("remove id1 by unique id");
+        assert_eq!(popped1.tab_index, 1);
         assert_eq!(stack.len(), 1);
-        assert_eq!(stack.total_bytes(), 128);
+        assert_eq!(stack.total_bytes(), 256);
+        assert_eq!(stack.peek().unwrap().entry_id, id2);
+        // Second removal of already-removed id1 returns None (never duplicates reopen).
+        assert!(stack.pop_matching(id1).is_none());
 
-        // Clear empties stack and resets byte accounting.
+        // Clear empties remaining stack and resets byte accounting.
         stack.clear();
         assert!(stack.is_empty());
         assert_eq!(stack.total_bytes(), 0);

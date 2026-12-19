@@ -475,12 +475,36 @@ pub fn parse_macos_procargs2(buf: &[u8]) -> Option<Vec<String>> {
     if args.is_empty() { None } else { Some(args) }
 }
 
+/// Returns `true` for Windows ConPTY / shell background infrastructure helpers that may stay
+/// alive as child processes of an otherwise idle shell and should not trigger active-process
+/// close confirmation unless explicitly matched by `recognizes`.
+pub fn is_windows_shell_helper_process(exe: &str) -> bool {
+    let base = exe
+        .trim()
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(exe)
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "conhost.exe"
+            | "openconsole.exe"
+            | "winpty-agent.exe"
+            | "ssh-agent.exe"
+            | "gpg-agent.exe"
+            | "git-credential-manager.exe"
+            | "pageant.exe"
+    )
+}
+
 /// Breadth-first descendant selector for Windows Toolhelp32 process snapshots.
 ///
 /// Walks descendants of `shell_pid` up to `max_depth = 16` while guarding
 /// against cycles caused by PID reuse. Prefers the first descendant (in BFS
-/// order) matching `recognizes`; otherwise returns the deepest descendant with
-/// `is_shell = false`, or `is_shell = true` when the shell has no descendants.
+/// order) matching `recognizes`; otherwise returns the deepest non-helper
+/// descendant with `is_shell = false`, or `is_shell = true` when the shell has
+/// no active user descendants.
 pub fn select_windows_descendant(
     shell_pid: u32,
     entries: &[(u32, u32, &str)],
@@ -537,7 +561,9 @@ pub fn select_windows_descendant(
                     pgid: None,
                 };
             }
-            if deepest.is_none_or(|(best_depth, _)| depth > best_depth) {
+            if !is_windows_shell_helper_process(exe)
+                && deepest.is_none_or(|(best_depth, _)| depth > best_depth)
+            {
                 deepest = Some((depth, exe));
             }
         }

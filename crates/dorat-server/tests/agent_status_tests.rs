@@ -3198,3 +3198,207 @@ fn test_root_shell_to_child_prompt_within_1s_and_return_without_osc133d_and_prov
         "returning to root shell without OSC 133;D must clear live TaskState::Blocked"
     );
 }
+
+#[test]
+fn test_osc7501_multirecord_child_update_does_not_reemit_done_event() {
+    let t0 = Instant::now();
+    let mut tracker = TabAgentStatusTracker::new();
+
+    // 1. Primary root record transitions Working -> Done (generates one terminal event ID).
+    with_ctx(t0, false, None, "", |ctx| {
+        tracker.on_program_status(osc_report("", ProgramStatusState::Working), ctx);
+    });
+    let t1 = t0 + Duration::from_secs(1);
+    with_ctx(t1, false, None, "", |ctx| {
+        tracker.on_program_status(osc_report("", ProgramStatusState::Done), ctx);
+    });
+    let ev1 = tracker
+        .agent_semantic_event()
+        .expect("Done must allocate a semantic attention event")
+        .id;
+    assert!(ev1 > 0);
+
+    // 2. Low-priority child record reports Idle while root remains Done -> primary unchanged!
+    let t2 = t1 + Duration::from_secs(1);
+    with_ctx(t2, false, None, "", |ctx| {
+        tracker.on_program_status(osc_report("sub/1", ProgramStatusState::Idle), ctx);
+    });
+    assert_eq!(
+        tracker.agent_semantic_event().map(|e| e.id),
+        Some(ev1),
+        "P2-06: low-priority child Idle update must NOT allocate a duplicate Done event ID"
+    );
+
+    // 3. Clearing the low-priority child while root remains Done must also NOT re-emit Done!
+    let t3 = t2 + Duration::from_secs(1);
+    with_ctx(t3, false, None, "", |ctx| {
+        tracker.on_program_status(osc_report("sub/1", ProgramStatusState::Clear), ctx);
+    });
+    assert_eq!(
+        tracker.agent_semantic_event().map(|e| e.id),
+        Some(ev1),
+        "P2-06: clearing low-priority child while primary Done is untouched must NOT re-emit Done"
+    );
+}
+
+#[test]
+fn test_cjk_display_width_pane_border_strip_and_prompt_summary_wrap() {
+    use dorat_server::agent_status::manifest::strip_pane_border;
+    use dorat_server::agent_status::prompt_summary::extract_prompt_summary;
+
+    // 1. Mixed CJK + ASCII left pane before `│` divider at display column 4:
+    //    "中文" = 4 cols, "abcd" = 4 cols, "项目" = 4 cols, "1234" = 4 cols.
+    let lines = [
+        "中文│ Claude Code",
+        "abcd│ Do you want to proceed?",
+        "项目│ 1. Yes",
+        "1234│ 2. No",
+        "终端│ 3. Always allow",
+    ];
+    let (stripped, did_strip) = strip_pane_border(&lines);
+    assert!(
+        did_strip,
+        "P3-01: strip_pane_border must align CJK and ASCII rows by terminal display column"
+    );
+    assert_eq!(stripped[0], " Claude Code");
+    assert_eq!(stripped[1], " Do you want to proceed?");
+
+    // 2. Wrapped Chinese prompt on an 80-col screen: 30 full-width CJK chars = 60 display cols
+    //    (>= 60% of 80 = 48 cols), whereas chars().count() was only 30 (< 48)!
+    let line1 = "请确认是否允许在当前生产工作目录执行以下数据库结构迁移并更新索引配置"; // 32 CJK chars = 64 cols
+    let line2 = "并自动重启服务吗？";
+    let prompt_lines = [line1, line2, "1. Yes", "2. No"];
+    let summary = extract_prompt_summary(&prompt_lines, 80).expect("should extract CJK summary");
+    assert!(
+        summary.contains("数据库结构迁移") && summary.contains("自动重启服务"),
+        "P3-01: wrapped Chinese prompt must join using display width; got: {summary:?}"
+    );
+}
+
+#[test]
+fn test_p2_2_dismissed_osc7501_child_error_does_not_shadow_root_working_or_blocked() {
+    let mut tracker = TabAgentStatusTracker::new();
+    let t0 = Instant::now();
+
+    // 1. Sub-agent `a/b` reports Error (rank 5) while tab is unfocused -> latched Error.
+    with_ctx(t0, false, None, "", |ctx| {
+        tracker.on_program_status(
+            ProgramStatusReport {
+                app: "codex".to_string(),
+                ..osc_report("a/b", ProgramStatusState::Error)
+            },
+            ctx,
+        );
+    });
+    assert_eq!(tracker.status(), TabAgentStatus::Error);
+
+    // 2. User focuses the tab -> dismisses latched Error, projects Idle.
+    let t1 = t0 + Duration::from_secs(1);
+    with_ctx(t1, true, None, "", |ctx| {
+        tracker.on_focus_changed(true, ctx);
+    });
+    assert_eq!(tracker.status(), TabAgentStatus::Idle);
+
+    // 3. User switches away; root `""` reports Working (rank 3) -> MUST NOT be shadowed by dismissed `a/b` Error!
+    let t2 = t1 + Duration::from_secs(1);
+    with_ctx(t2, false, None, "", |ctx| {
+        tracker.on_focus_changed(false, ctx);
+        tracker.on_program_status(
+            ProgramStatusReport {
+                app: "codex".to_string(),
+                ..osc_report("", ProgramStatusState::Working)
+            },
+            ctx,
+        );
+    });
+    assert_eq!(
+        tracker.status(),
+        TabAgentStatus::Working,
+        "P2-2: root Working must not be shadowed by already-dismissed child Error"
+    );
+
+    // 4. Root `""` reports Blocked (rank 4) -> MUST transition to Blocked and emit a fresh Blocked event!
+    let t3 = t2 + Duration::from_secs(1);
+    with_ctx(t3, false, None, "", |ctx| {
+        tracker.on_program_status(
+            ProgramStatusReport {
+                app: "codex".to_string(),
+                message: "Approve running cargo test?".to_string(),
+                ..osc_report("", ProgramStatusState::Blocked)
+            },
+            ctx,
+        );
+    });
+    assert_eq!(
+        tracker.status(),
+        TabAgentStatus::Blocked,
+        "P2-2: root Blocked must surface for approval notifications"
+    );
+    let blocked_ev = tracker
+        .agent_semantic_event()
+        .expect("Blocked transition must produce semantic event");
+    assert_eq!(blocked_ev.status, TabAgentStatus::Blocked);
+
+    // 5. Clearing an active non-root record while only dismissed `a/b` Error remains MUST NOT
+    //    re-latch `a/b` Error! First clear all, establish dismissed `a/b` Error + active `a/c` Working,
+    //    then clear `a/c` only.
+    let t4 = t3 + Duration::from_secs(1);
+    with_ctx(t4, false, None, "", |ctx| {
+        tracker.on_program_status(osc_report("", ProgramStatusState::Clear), ctx);
+    });
+    assert_eq!(tracker.status(), TabAgentStatus::None);
+
+    let t5 = t4 + Duration::from_secs(1);
+    with_ctx(t5, false, None, "", |ctx| {
+        tracker.on_program_status(
+            ProgramStatusReport {
+                app: "codex".to_string(),
+                ..osc_report("a/b", ProgramStatusState::Error)
+            },
+            ctx,
+        );
+    });
+    assert_eq!(tracker.status(), TabAgentStatus::Error);
+    let t6 = t5 + Duration::from_secs(1);
+    with_ctx(t6, true, None, "", |ctx| {
+        tracker.on_focus_changed(true, ctx);
+    });
+    let t7 = t6 + Duration::from_secs(1);
+    with_ctx(t7, false, None, "", |ctx| {
+        tracker.on_focus_changed(false, ctx);
+        tracker.on_program_status(
+            ProgramStatusReport {
+                app: "codex".to_string(),
+                ..osc_report("a/c", ProgramStatusState::Working)
+            },
+            ctx,
+        );
+    });
+    assert_eq!(tracker.status(), TabAgentStatus::Working);
+    let t8 = t7 + Duration::from_secs(1);
+    with_ctx(t8, false, None, "", |ctx| {
+        tracker.on_program_status(osc_report("a/c", ProgramStatusState::Clear), ctx);
+    });
+    assert_eq!(
+        tracker.status(),
+        TabAgentStatus::Idle,
+        "P2-2: clearing active sibling while only dismissed child Error remains must NOT re-latch Error"
+    );
+
+    // 6. A fresh Error revision on `a/b` clears `dismissed` and latches Error again.
+    let t9 = t8 + Duration::from_secs(1);
+    with_ctx(t9, false, None, "", |ctx| {
+        tracker.on_program_status(
+            ProgramStatusReport {
+                app: "codex".to_string(),
+                ..osc_report("a/b", ProgramStatusState::Error)
+            },
+            ctx,
+        );
+    });
+    assert_eq!(
+        tracker.status(),
+        TabAgentStatus::Error,
+        "P2-2: new Error revision on child record must clear dismissed flag and latch Error"
+    );
+}

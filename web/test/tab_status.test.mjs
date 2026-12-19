@@ -1300,6 +1300,50 @@ test("createDesktopNotificationManager overwrites slots by tag, includes subtitl
     assert.equal(n3.options.tag, "task:tab-1");
     assert.equal(manager.withdrawForTab("tab-1"), 1);
     assert.equal(n3.closed, true);
+
+    // P2-07: Visible (hidden=false) but unfocused browser window MUST deliver notifications
+    // even for the currently viewed tab (e.g. browser side-by-side with an editor)!
+    let focused = false;
+    const unfocusedCreated = [];
+    class MockUnfocusedNotification {
+        static permission = "granted";
+        constructor(title, options) {
+            this.title = title;
+            this.options = options;
+            this.closed = false;
+            unfocusedCreated.push(this);
+        }
+        close() {
+            this.closed = true;
+        }
+    }
+    const unfocusedMgr = createDesktopNotificationManager({
+        NotificationImpl: MockUnfocusedNotification,
+        getViewedTabId: () => "tab-1",
+        isDocumentHidden: () => false,
+        isWindowFocused: () => focused,
+    });
+    const nUnfocused = unfocusedMgr.deliver({
+        tab_id: "tab-1",
+        title: "Codex",
+        subtitle: "Needs input",
+        body: "Approve?",
+        slot_id: "agent:tab-1",
+    });
+    assert.ok(nUnfocused, "P2-07: visible unfocused window must deliver active-tab notification");
+    assert.equal(unfocusedCreated.length, 1);
+
+    // Once window regains focus (visible + focused), active-tab notifications are suppressed again.
+    focused = true;
+    assert.equal(
+        unfocusedMgr.deliver({
+            tab_id: "tab-1",
+            title: "Codex",
+            body: "Should be suppressed",
+            slot_id: "agent:tab-1",
+        }),
+        null,
+    );
 });
 
 test("performReopenClosedTab and reconcileStateSnapshot track closed_tab_count and reopened tab switching", () => {

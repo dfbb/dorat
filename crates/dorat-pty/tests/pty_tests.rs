@@ -1779,6 +1779,39 @@ fn test_windows_descendant_selector_prefers_recognized_then_deepest() {
             pgid: None,
         }
     );
+
+    // 8. P2-08: Windows shell infrastructure helpers (conhost.exe, OpenConsole.exe, ssh-agent.exe)
+    //    alone under an idle shell must report is_shell = true (no false close-guard dialog),
+    //    while a real user child beneath them is still detected!
+    let table_idle_helpers = [
+        (100, 4, "pwsh.exe"),
+        (200, 100, "conhost.exe"),
+        (201, 100, "ssh-agent.exe"),
+        (202, 200, "OpenConsole.exe"),
+    ];
+    assert_eq!(
+        select_windows_descendant(100, &table_idle_helpers, &|_| false),
+        ForegroundProcessInfo {
+            name: String::new(),
+            script_hint: None,
+            is_shell: true,
+            pgid: None,
+        }
+    );
+    let table_helper_with_real_child = [
+        (100, 4, "pwsh.exe"),
+        (200, 100, "conhost.exe"),
+        (300, 200, "cargo.exe"),
+    ];
+    assert_eq!(
+        select_windows_descendant(100, &table_helper_with_real_child, &|_| false),
+        ForegroundProcessInfo {
+            name: "cargo.exe".to_string(),
+            script_hint: None,
+            is_shell: false,
+            pgid: None,
+        }
+    );
 }
 
 #[cfg(unix)]

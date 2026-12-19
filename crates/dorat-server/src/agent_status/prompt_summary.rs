@@ -81,7 +81,7 @@ fn joining_wrap(index: usize, window: &[&str], tail: &str, cols: usize) -> Strin
         let Some(previous) = content_text(window[cursor]) else {
             break;
         };
-        if (previous.chars().count() as f64) < wrap_width {
+        if (super::manifest::str_display_width(previous) as f64) < wrap_width {
             break;
         }
         if previous
