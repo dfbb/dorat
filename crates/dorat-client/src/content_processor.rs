@@ -1231,10 +1231,18 @@ where
 
     let matched = try_range(end, &text, scan.cwd, scan.stat_checks, scan.exists).or_else(|| {
         if text.ends_with('.') && end > start + 1 {
-            let trimmed_dot = text.trim_end_matches('.');
-            let cut = end - (text.len() - trimmed_dot.len());
-            if cut > start && !trimmed_dot.is_empty() {
-                return try_range(cut, trimmed_dot, scan.cwd, scan.stat_checks, scan.exists);
+            let mut cut = end;
+            while cut > start
+                && scan.cells[cut - 1].grapheme.is_none()
+                && scan.cells[cut - 1].ch == '.'
+            {
+                cut -= 1;
+            }
+            if cut < end && cut > start {
+                let trimmed_dot = collect_cells_text(&scan.cells[start..cut]);
+                if !trimmed_dot.is_empty() {
+                    return try_range(cut, &trimmed_dot, scan.cwd, scan.stat_checks, scan.exists);
+                }
             }
         }
         None
@@ -1504,8 +1512,15 @@ fn build_cell_spans(slice: &[LogicalCell]) -> Vec<CellSpan> {
 }
 
 fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+    debug_assert!(prefix.is_ascii());
+    let prefix_bytes = prefix.as_bytes();
+    if s.as_bytes()
+        .get(..prefix_bytes.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix_bytes))
+    {
+        // `prefix` is ASCII and matched byte-for-byte, so `prefix_bytes.len()` is guaranteed
+        // to be a UTF-8 char boundary in `s`.
+        Some(&s[prefix_bytes.len()..])
     } else {
         None
     }

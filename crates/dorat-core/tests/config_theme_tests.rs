@@ -627,6 +627,13 @@ fn test_chrome_palette_wcag_exhaustive_grays_and_color_parser() {
     assert_eq!(parse_color("#f_f000000"), None);
     assert_eq!(parse_color("rgb:f_f/0/0"), None);
     assert_eq!(parse_color("nosuchcolor"), None);
+    // Multi-byte UTF-8 strings whose byte lengths match 3/6/9/12 must never panic.
+    assert_eq!(parse_color("#中"), None);
+    assert_eq!(parse_color("#中文"), None);
+    assert_eq!(parse_color("#中文测"), None);
+    assert_eq!(parse_color("#中文测试"), None);
+    assert_eq!(parse_color("中"), None);
+    assert_eq!(parse_color("中文"), None);
 
     // Exhaustive WCAG AA (>= 4.5) check across all 256 gray levels and 8 RGB cube corners
     let mut test_bgs: Vec<Rgb> = (0..=255u8).map(|v| Rgb::new(v, v, v)).collect();

@@ -63,7 +63,12 @@ impl TrustedProxy {
         if trimmed.eq_ignore_ascii_case("cloudflare") {
             return Ok(Self::Cloudflare);
         }
-        if trimmed.len() > 4 && trimmed[..4].eq_ignore_ascii_case("xff:") {
+        if trimmed.len() > 4
+            && trimmed
+                .as_bytes()
+                .get(..4)
+                .is_some_and(|head| head.eq_ignore_ascii_case(b"xff:"))
+        {
             let hops: usize = trimmed[4..]
                 .trim()
                 .parse()

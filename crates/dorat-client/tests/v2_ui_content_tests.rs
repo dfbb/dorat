@@ -5223,3 +5223,142 @@ fn test_p2_5_history_encryption_paused_status_surfaces_in_settings_and_popover()
     assert!(!view.history_encryption_paused);
     assert!(view.status_message.is_none());
 }
+
+#[test]
+fn test_hover_multibyte_utf8_cjk_box_drawing_never_panics() {
+    use dorat_client::content_processor::{
+        ContentAction, LocalFileContext, LogicalLineCache, is_safe_external_url,
+        match_at_with_context_and_exists, parse_file_url_to_local_path, resolve_local_file_path,
+    };
+    use dorat_vt::{Terminal, TerminalConfig};
+    use std::path::Path;
+
+    // 1. Direct regression for strip_ascii_prefix UTF-8 char-boundary panic (byte index 7/8 inside 3-byte char).
+    for sample in [
+        "────────────────────",
+        "中文目录输出路径",
+        "🚀🔥✅🎉✨",
+        "a中文b测试",
+        "file://中文路径/test.rs",
+    ] {
+        assert!(!is_safe_external_url(sample));
+        let _ = parse_file_url_to_local_path(sample);
+        let _ = resolve_local_file_path(sample, Some("/workspace"), |_| false);
+    }
+
+    // 2. Full-grid hover sweep over CJK text, box-drawing dividers, emoji, and mixed file/URL lines.
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 80,
+            rows: 10,
+            enable_write_pty: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let payload = concat!(
+        "────────────────────────────────────────────────────────────────\r\n",
+        "中文状态输出：正在运行编译任务 🚀🔥✅\r\n",
+        "修改文件 \x1b[4msrc/main.rs:42\x1b[24m 与 https://example.com/docs 完成。\r\n",
+        "句尾路径 src/lib.rs. 正常结束\r\n",
+    );
+    term.vt_write(payload.as_bytes());
+
+    let mut cache = LogicalLineCache::new();
+    let ctx = LocalFileContext {
+        cwd: Some("/repo"),
+        allow_local_files: true,
+    };
+    let mut found_file = false;
+    let mut found_url = false;
+    let mut found_trailing_dot_file = false;
+
+    for row in 0..5u16 {
+        for col in 0..80u16 {
+            if let Some(m) = match_at_with_context_and_exists(
+                &term,
+                &mut cache,
+                "utf8-tab",
+                1,
+                col,
+                row,
+                ctx,
+                |p| p == Path::new("/repo/src/main.rs") || p == Path::new("/repo/src/lib.rs"),
+            ) {
+                match m.action {
+                    ContentAction::OpenLocalFile {
+                        ref path,
+                        line: Some(42),
+                        is_explicit_underline: true,
+                        ..
+                    } if path == Path::new("/repo/src/main.rs") => found_file = true,
+                    ContentAction::OpenLocalFile {
+                        ref path,
+                        line: None,
+                        ..
+                    } if path == Path::new("/repo/src/lib.rs") => {
+                        found_trailing_dot_file = true
+                    }
+                    ContentAction::OpenUrl { ref url, .. }
+                        if url == "https://example.com/docs" =>
+                    {
+                        found_url = true
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(found_file, "expected underlined src/main.rs:42 match next to CJK text");
+    assert!(found_url, "expected plain URL match next to CJK text");
+    assert!(
+        found_trailing_dot_file,
+        "expected src/lib.rs. (trailing period trimmed) match next to CJK text"
+    );
+
+    // 3. End-to-end WindowSessionView mouse-move path (same call chain as macOS mouseMoved:).
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    view.is_macos = true;
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", None, &["t1"])],
+            tabs: vec![make_tab("t1", "ws1", "Shell")],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: None,
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    view.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 1,
+        seq: 1,
+        cols: 80,
+        rows: 10,
+        data: Bytes::from(payload.as_bytes().to_vec()),
+    })
+    .unwrap();
+
+    for row in 0..4u16 {
+        for col in (0..60u16).step_by(4) {
+            let _ = view.encode_mouse_with_effects(
+                MouseInput {
+                    action: MouseAction::Motion,
+                    button: None,
+                    mods: Mods::default(),
+                    x_px: f32::from(col) * 8.0 + 2.0,
+                    y_px: f32::from(row) * 16.0 + 4.0,
+                    screen_w_px: 640,
+                    screen_h_px: 160,
+                    cell_w_px: 8,
+                    cell_h_px: 16,
+                    any_button_pressed: false,
+                },
+                (640.0, 160.0),
+                (8.0, 16.0),
+            );
+        }
+    }
+}

@@ -330,6 +330,7 @@ fn test_spoofed_proxy_headers_ignored_from_untrusted_peer() {
     assert!(TrustedProxy::parse("xff:0").is_err());
     assert!(TrustedProxy::parse("xff:abc").is_err());
     assert!(TrustedProxy::parse("bogus").is_err());
+    assert!(TrustedProxy::parse("代理模式").is_err());
 
     // 2. Cloudflare mode: untrusted peer forging CF-Connecting-IP / XFF / XFP is IGNORED
     let cf_guard = AuthGuard::new(valid_pw, TrustedProxy::Cloudflare, vec![cidr]);

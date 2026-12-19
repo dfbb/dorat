@@ -525,7 +525,10 @@ pub(crate) fn format_uuid(bytes: &[u8; 16]) -> String {
 
 fn normalize_hostname(raw: &str) -> Result<String, TunnelError> {
     let mut h = raw.trim();
-    if h.len() >= 8 && h[..8].eq_ignore_ascii_case("https://") {
+    if h.as_bytes()
+        .get(..8)
+        .is_some_and(|head| head.eq_ignore_ascii_case(b"https://"))
+    {
         h = &h[8..];
     }
     h = h.trim_end_matches('/');
@@ -717,5 +720,15 @@ mod tests {
             assert!(err.is_fatal(), "status {fatal_status} must be fatal");
             assert_eq!(err.retry_after(), None);
         }
+    }
+
+    #[test]
+    fn test_normalize_hostname_handles_multibyte_utf8_safely() {
+        assert!(normalize_hostname("中文测试域名.example.com").is_err());
+        assert!(normalize_hostname("────────.example.com").is_err());
+        assert_eq!(
+            normalize_hostname("HTTPS://Foo-Bar.TryCloudflare.com/").unwrap(),
+            "foo-bar.trycloudflare.com"
+        );
     }
 }

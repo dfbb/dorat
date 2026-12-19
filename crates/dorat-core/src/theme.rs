@@ -402,6 +402,9 @@ pub fn parse_color(value: &str) -> Option<Rgb> {
     }
 
     if let Some(hex) = input.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return None;
+        }
         return match hex.len() {
             3 => Some(Rgb::new(
                 parse_hex_channel(&hex[0..1])?,
@@ -431,26 +434,28 @@ pub fn parse_color(value: &str) -> Option<Rgb> {
         return Some(rgb);
     }
 
-    match input.len() {
-        3 => {
-            if let (Some(r), Some(g), Some(b)) = (
-                parse_hex_channel(&input[0..1]),
-                parse_hex_channel(&input[1..2]),
-                parse_hex_channel(&input[2..3]),
-            ) {
-                return Some(Rgb::new(r, g, b));
+    if input.is_ascii() {
+        match input.len() {
+            3 => {
+                if let (Some(r), Some(g), Some(b)) = (
+                    parse_hex_channel(&input[0..1]),
+                    parse_hex_channel(&input[1..2]),
+                    parse_hex_channel(&input[2..3]),
+                ) {
+                    return Some(Rgb::new(r, g, b));
+                }
             }
-        }
-        6 => {
-            if let (Some(r), Some(g), Some(b)) = (
-                parse_hex_channel(&input[0..2]),
-                parse_hex_channel(&input[2..4]),
-                parse_hex_channel(&input[4..6]),
-            ) {
-                return Some(Rgb::new(r, g, b));
+            6 => {
+                if let (Some(r), Some(g), Some(b)) = (
+                    parse_hex_channel(&input[0..2]),
+                    parse_hex_channel(&input[2..4]),
+                    parse_hex_channel(&input[4..6]),
+                ) {
+                    return Some(Rgb::new(r, g, b));
+                }
             }
+            _ => {}
         }
-        _ => {}
     }
 
     if let Some(rest) = input.strip_prefix("rgb:") {

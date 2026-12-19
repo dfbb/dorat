@@ -5957,9 +5957,17 @@ fn extract_absolute_theme_paths(spec: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for part in spec.split(',') {
         let trimmed = part.trim();
-        let candidate = if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("light:") {
+        let candidate = if trimmed
+            .as_bytes()
+            .get(..6)
+            .is_some_and(|h| h.eq_ignore_ascii_case(b"light:"))
+        {
             trimmed[6..].trim()
-        } else if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("dark:") {
+        } else if trimmed
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|h| h.eq_ignore_ascii_case(b"dark:"))
+        {
             trimmed[5..].trim()
         } else {
             trimmed
@@ -6030,5 +6038,27 @@ fn sync_watcher_targets(
         if watcher.watch(&file, RecursiveMode::NonRecursive).is_ok() {
             watched_files.insert(file);
         }
+    }
+}
+
+#[cfg(test)]
+mod theme_path_tests {
+    use super::extract_absolute_theme_paths;
+    use std::path::PathBuf;
+
+    #[test]
+    fn extract_absolute_theme_paths_handles_multibyte_utf8_safely() {
+        #[cfg(windows)]
+        let (spec, expected) = (
+            r"暗黑主题,light:C:\tmp\中文主题,dark:默认主题",
+            PathBuf::from(r"C:\tmp\中文主题"),
+        );
+        #[cfg(not(windows))]
+        let (spec, expected) = (
+            "暗黑主题,light:/tmp/中文主题,dark:默认主题",
+            PathBuf::from("/tmp/中文主题"),
+        );
+        let paths = extract_absolute_theme_paths(spec);
+        assert_eq!(paths, vec![expected]);
     }
 }
