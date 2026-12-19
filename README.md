@@ -23,7 +23,7 @@ Most modern terminals either ship a heavy browser runtime or leave you guessing 
 - **Single < 6 MB Rust Binary** — No Electron, no Chromium, no embedded WebView, no bloated AI chat sidebar or file tree.
 - **Built-in Typography & Powerline** — Ships with embedded `JetBrains Mono` (Regular & Bold) plus Ghostty-style procedural sprite rasterization for Powerline (`U+E0A0–E0D7`), Box Drawing, Block Elements, and Braille spinners—zero external font setup required.
 - **Native GPU Acceleration** — Dedicated Metal renderer on macOS and DirectX 11 on Windows with device-pixel grid snapping and cursor-split operator ligatures.
-- **6 Coding Agents Supported Out of the Box** — Automatic state detection for **Codex**, **Claude Code**, **Antigravity (`agy`)**, **OpenCode**, **PiAgent**, and **DSH (`dsh-tui`)**, both locally and inside `ssh` / `limactl` shells.
+- **9 Coding Agents Supported Out of the Box** — Automatic state detection for **Codex**, **Claude Code**, **Antigravity (`agy`)**, **OpenCode**, **PiAgent**, **DSH (`dsh-tui`)**, **Cursor (`cursor-agent`)**, **Copilot (`copilot`)**, and **Oh My Pi (`omp`)**, both locally and inside `ssh` / `limactl` shells.
 
 ---
 

@@ -23,7 +23,7 @@
 - **单 Rust 可执行文件（不到 6 MB）** — 无 Electron、无 Chromium、无内置 WebView，拒绝臃肿的 AI 聊天侧边栏和文件树。
 - **开箱即用的编程字体与 Powerline** — 内嵌 `JetBrains Mono`（Regular & Bold），并以 Ghostty 风格的程序化矢量光栅化绘制 Powerline（`U+E0A0–E0D7`）、Box Drawing、Block Elements 与 Braille 微调/旋转符号，无需折腾外部字体。
 - **原生 GPU 硬件加速** — macOS Metal 与 Windows DirectX 11 渲染管线，支持像素对齐网格与光标拆分连字。
-- **开箱支持 6 大 Coding Agent** — 自动识别 **Codex**、**Claude Code**、**Antigravity (`agy`)**、**OpenCode**、**PiAgent** 与 **DSH (`dsh-tui`)**，本地与 `ssh` / `limactl` 远程环境中同样有效。
+- **开箱支持 9 大 Coding Agent** — 自动识别 **Codex**、**Claude Code**、**Antigravity (`agy`)**、**OpenCode**、**PiAgent**、**DSH (`dsh-tui`)**、**Cursor (`cursor-agent`)**、**Copilot (`copilot`)** 与 **Oh My Pi (`omp`)**，本地与 `ssh` / `limactl` 远程环境中同样有效。
 
 ---
 
