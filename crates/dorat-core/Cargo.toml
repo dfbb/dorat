@@ -23,6 +23,9 @@ tokio = { workspace = true }
 [target.'cfg(not(windows))'.dependencies]
 ring.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-foundation.workspace = true
 

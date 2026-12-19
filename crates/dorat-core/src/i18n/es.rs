@@ -354,5 +354,15 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::NotifyFallbackBlockedBody => "Esperando tu respuesta",
         StrKey::NotifyFallbackDoneBody => "Tarea completada",
         StrKey::NotifyFallbackFailedBody => "La tarea falló",
+
+        // Track 3: File Drop & Image Paste
+        StrKey::AttachmentErrorTitle => "Error de archivo adjunto",
+        StrKey::AttachmentTooLarge => "El archivo supera el límite de subida de {limit} MiB.",
+        StrKey::AttachmentUnsupportedType => "Solo se pueden subir imágenes PNG, JPEG, WebP y GIF a una sesión remota.",
+        StrKey::AttachmentServerUnsupported => "El servidor remoto no admite la subida de imágenes. Actualiza dorat server.",
+        StrKey::AttachmentUploadFailed => "Error al subir la imagen: {reason}",
+        StrKey::AttachmentLocalSaveFailed => "Error al guardar la imagen del portapapeles localmente: {reason}",
+        StrKey::AttachmentClipboardDecodeFailed => "No se pudo decodificar la imagen del portapapeles.",
+        StrKey::AttachmentUploadCancelled => "Se canceló la subida de la imagen porque se cerró la conexión.",
     }
 }

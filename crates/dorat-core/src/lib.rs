@@ -1,3 +1,4 @@
+pub mod attachment;
 pub mod builtin_themes;
 pub mod config;
 pub mod grid;

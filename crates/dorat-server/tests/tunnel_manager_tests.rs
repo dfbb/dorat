@@ -44,6 +44,7 @@ impl TempDirGuard {
             config_path: self.path.join("config.toml"),
             state_dir: self.path.join("state"),
             history_dir: self.path.join("history"),
+            attachment_dir: Some(self.path.join("paste")),
             install_signal_handlers: false,
             watch_config: false,
             enable_remote_http,

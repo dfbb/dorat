@@ -354,5 +354,15 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::NotifyFallbackBlockedBody => "応答を待っています",
         StrKey::NotifyFallbackDoneBody => "タスクが完了しました",
         StrKey::NotifyFallbackFailedBody => "タスクが失敗しました",
+
+        // Track 3: File Drop & Image Paste
+        StrKey::AttachmentErrorTitle => "添付エラー",
+        StrKey::AttachmentTooLarge => "ファイルが {limit} MiB のアップロード上限を超えています。",
+        StrKey::AttachmentUnsupportedType => "リモートセッションにアップロードできるのは PNG、JPEG、WebP、GIF 画像のみです。",
+        StrKey::AttachmentServerUnsupported => "リモートサーバーは画像アップロードに対応していません。dorat サーバーを更新してください。",
+        StrKey::AttachmentUploadFailed => "画像のアップロードに失敗しました: {reason}",
+        StrKey::AttachmentLocalSaveFailed => "クリップボード画像のローカル保存に失敗しました: {reason}",
+        StrKey::AttachmentClipboardDecodeFailed => "クリップボード画像のデコードに失敗しました。",
+        StrKey::AttachmentUploadCancelled => "接続が閉じられたため、画像のアップロードがキャンセルされました。",
     }
 }

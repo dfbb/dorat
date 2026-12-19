@@ -243,6 +243,7 @@ dependencies = [
  "flate2",
  "getrandom 0.3.4",
  "ipnet",
+ "libc",
  "objc2-foundation",
  "ring",
  "serde",

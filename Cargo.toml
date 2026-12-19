@@ -67,12 +67,12 @@ objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = [
     "NSArray", "NSAutoreleasePool", "NSBundle", "NSData", "NSDictionary", "NSError",
     "NSGeometry", "NSLocale", "NSNotification", "NSObject", "NSRange", "NSRunLoop",
-    "NSString", "NSThread", "NSUserDefaults", "NSValue",
+    "NSString", "NSThread", "NSURL", "NSUserDefaults", "NSValue",
 ] }
 objc2-app-kit = { version = "0.3", features = [
-    "NSApplication", "NSColor", "NSCursor", "NSEvent",
-    "NSGraphicsContext", "NSImage", "NSMenu", "NSMenuItem", "NSPasteboard",
-    "NSResponder", "NSRunningApplication", "NSScreen", "NSTextInputClient",
+    "NSApplication", "NSBitmapImageRep", "NSColor", "NSCursor", "NSDragging", "NSEvent",
+    "NSGraphicsContext", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSPasteboard",
+    "NSPasteboardItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSTextInputClient",
     "NSTextInputContext", "NSView", "NSWindow", "NSWindowTabGroup",
 ] }
 objc2-metal = { version = "0.3", features = [

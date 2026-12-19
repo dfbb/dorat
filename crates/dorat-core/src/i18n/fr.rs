@@ -354,5 +354,15 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::NotifyFallbackBlockedBody => "En attente de votre réponse",
         StrKey::NotifyFallbackDoneBody => "Tâche terminée",
         StrKey::NotifyFallbackFailedBody => "La tâche a échoué",
+
+        // Track 3: File Drop & Image Paste
+        StrKey::AttachmentErrorTitle => "Erreur de pièce jointe",
+        StrKey::AttachmentTooLarge => "Le fichier dépasse la limite d'envoi de {limit} MiB.",
+        StrKey::AttachmentUnsupportedType => "Seules les images PNG, JPEG, WebP et GIF peuvent être envoyées vers une session distante.",
+        StrKey::AttachmentServerUnsupported => "Le serveur distant ne prend pas en charge l'envoi d'images. Veuillez mettre à jour dorat server.",
+        StrKey::AttachmentUploadFailed => "Échec de l'envoi de l'image : {reason}",
+        StrKey::AttachmentLocalSaveFailed => "Échec de l'enregistrement local de l'image : {reason}",
+        StrKey::AttachmentClipboardDecodeFailed => "Impossible de décoder l'image du presse-papiers.",
+        StrKey::AttachmentUploadCancelled => "Envoi d'image annulé car la connexion a été fermée.",
     }
 }

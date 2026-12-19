@@ -354,5 +354,15 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::NotifyFallbackBlockedBody => "응답을 기다리는 중",
         StrKey::NotifyFallbackDoneBody => "작업이 완료되었습니다",
         StrKey::NotifyFallbackFailedBody => "작업이 실패했습니다",
+
+        // Track 3: File Drop & Image Paste
+        StrKey::AttachmentErrorTitle => "첨부 오류",
+        StrKey::AttachmentTooLarge => "파일이 {limit} MiB 업로드 제한을 초과합니다.",
+        StrKey::AttachmentUnsupportedType => "원격 세션에는 PNG, JPEG, WebP, GIF 이미지만 업로드할 수 있습니다.",
+        StrKey::AttachmentServerUnsupported => "원격 서버가 이미지 업로드를 지원하지 않습니다. dorat 서버를 업그레이드하세요.",
+        StrKey::AttachmentUploadFailed => "이미지 업로드 실패: {reason}",
+        StrKey::AttachmentLocalSaveFailed => "클립보드 이미지 로컬 저장 실패: {reason}",
+        StrKey::AttachmentClipboardDecodeFailed => "클립보드 이미지를 디코딩하지 못했습니다.",
+        StrKey::AttachmentUploadCancelled => "연결이 닫혀 이미지 업로드가 취소되었습니다.",
     }
 }

@@ -354,5 +354,15 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::NotifyFallbackBlockedBody => "等待您的响应",
         StrKey::NotifyFallbackDoneBody => "任务已完成",
         StrKey::NotifyFallbackFailedBody => "任务失败",
+
+        // Track 3: File Drop & Image Paste
+        StrKey::AttachmentErrorTitle => "附件错误",
+        StrKey::AttachmentTooLarge => "文件超过 {limit} MiB 上传限制。",
+        StrKey::AttachmentUnsupportedType => "远端会话仅支持上传 PNG、JPEG、WebP 或 GIF 图片。",
+        StrKey::AttachmentServerUnsupported => "远端服务端不支持图片上传，请升级 dorat server。",
+        StrKey::AttachmentUploadFailed => "图片上传失败：{reason}",
+        StrKey::AttachmentLocalSaveFailed => "剪贴板图片本地保存失败：{reason}",
+        StrKey::AttachmentClipboardDecodeFailed => "剪贴板图片解码失败。",
+        StrKey::AttachmentUploadCancelled => "连接已断开，图片上传已取消。",
     }
 }

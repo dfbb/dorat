@@ -354,5 +354,15 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::NotifyFallbackBlockedBody => "Wartet auf Ihre Antwort",
         StrKey::NotifyFallbackDoneBody => "Aufgabe abgeschlossen",
         StrKey::NotifyFallbackFailedBody => "Aufgabe fehlgeschlagen",
+
+        // Track 3: File Drop & Image Paste
+        StrKey::AttachmentErrorTitle => "Anhangsfehler",
+        StrKey::AttachmentTooLarge => "Die Datei überschreitet das Upload-Limit von {limit} MiB.",
+        StrKey::AttachmentUnsupportedType => "Nur PNG-, JPEG-, WebP- und GIF-Bilder können in eine Remote-Sitzung hochgeladen werden.",
+        StrKey::AttachmentServerUnsupported => "Der Remote-Server unterstützt keine Bild-Uploads. Bitte aktualisieren Sie dorat server.",
+        StrKey::AttachmentUploadFailed => "Bild-Upload fehlgeschlagen: {reason}",
+        StrKey::AttachmentLocalSaveFailed => "Zwischenablage-Bild konnte lokal nicht gespeichert werden: {reason}",
+        StrKey::AttachmentClipboardDecodeFailed => "Zwischenablage-Bild konnte nicht dekodiert werden.",
+        StrKey::AttachmentUploadCancelled => "Bild-Upload abgebrochen, da die Verbindung geschlossen wurde.",
     }
 }

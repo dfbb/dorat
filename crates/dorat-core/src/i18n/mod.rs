@@ -601,6 +601,16 @@ pub enum StrKey {
     NotifyFallbackBlockedBody,
     NotifyFallbackDoneBody,
     NotifyFallbackFailedBody,
+
+    // Track 3: File Drop & Image Paste (8)
+    AttachmentErrorTitle,
+    AttachmentTooLarge,
+    AttachmentUnsupportedType,
+    AttachmentServerUnsupported,
+    AttachmentUploadFailed,
+    AttachmentLocalSaveFailed,
+    AttachmentClipboardDecodeFailed,
+    AttachmentUploadCancelled,
 }
 
 impl StrKey {
@@ -943,6 +953,16 @@ impl StrKey {
         Self::NotifyFallbackBlockedBody,
         Self::NotifyFallbackDoneBody,
         Self::NotifyFallbackFailedBody,
+
+        // Track 3: File Drop & Image Paste
+        Self::AttachmentErrorTitle,
+        Self::AttachmentTooLarge,
+        Self::AttachmentUnsupportedType,
+        Self::AttachmentServerUnsupported,
+        Self::AttachmentUploadFailed,
+        Self::AttachmentLocalSaveFailed,
+        Self::AttachmentClipboardDecodeFailed,
+        Self::AttachmentUploadCancelled,
     ];
 }
 

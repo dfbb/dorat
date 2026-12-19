@@ -189,6 +189,16 @@ export const TRANSLATIONS = {
         "keypad.paste_title": "Paste clipboard",
         "keypad.collapse": "Collapse keypad",
         "keypad.show": "Show virtual keypad",
+
+        // Attachments (Track 3)
+        "attachment.too_large": "File exceeds the {limit} MiB upload limit.",
+        "attachment.unsupported_type":
+            "Only PNG, JPEG, WebP, and GIF images can be uploaded to a remote session.",
+        "attachment.server_unsupported":
+            "The remote server does not support image uploads. Please upgrade dorat server.",
+        "attachment.upload_failed": "Failed to upload image: {reason}",
+        "attachment.upload_cancelled": "Image upload was cancelled because the connection closed.",
+        "attachment.drop_hint": "Drop image or text to insert",
     },
     "zh-CN": {
         "common.cancel": "取消",
@@ -323,6 +333,14 @@ export const TRANSLATIONS = {
         "keypad.paste_title": "粘贴剪贴板",
         "keypad.collapse": "收起键盘",
         "keypad.show": "显示虚拟键盘",
+
+        // Attachments (Track 3)
+        "attachment.too_large": "文件超过 {limit} MiB 上传限制。",
+        "attachment.unsupported_type": "远端会话仅支持上传 PNG、JPEG、WebP 或 GIF 图片。",
+        "attachment.server_unsupported": "远端服务端不支持图片上传，请升级 dorat server。",
+        "attachment.upload_failed": "图片上传失败：{reason}",
+        "attachment.upload_cancelled": "连接已断开，图片上传已取消。",
+        "attachment.drop_hint": "松开以上传图片或插入文本",
     },
     "zh-TW": {
         "common.cancel": "取消",
@@ -457,6 +475,14 @@ export const TRANSLATIONS = {
         "keypad.paste_title": "貼上剪貼簿",
         "keypad.collapse": "收合鍵盤",
         "keypad.show": "顯示虛擬鍵盤",
+
+        // Attachments (Track 3)
+        "attachment.too_large": "檔案超過 {limit} MiB 上傳限制。",
+        "attachment.unsupported_type": "遠端工作階段僅支援上傳 PNG、JPEG、WebP 或 GIF 圖片。",
+        "attachment.server_unsupported": "遠端伺服器不支援圖片上傳，請升級 dorat server。",
+        "attachment.upload_failed": "圖片上傳失敗：{reason}",
+        "attachment.upload_cancelled": "連線已關閉，圖片上傳已取消。",
+        "attachment.drop_hint": "放開以上傳圖片或插入文字",
     },
     ja: {
         "common.cancel": "キャンセル",
@@ -591,6 +617,14 @@ export const TRANSLATIONS = {
         "keypad.paste_title": "クリップボードを貼り付け",
         "keypad.collapse": "キーパッドを折りたたむ",
         "keypad.show": "仮想キーパッドを表示",
+
+        // Attachments (Track 3)
+        "attachment.too_large": "ファイルが {limit} MiB のアップロード上限を超えています。",
+        "attachment.unsupported_type": "リモートセッションにアップロードできるのは PNG、JPEG、WebP、GIF 画像のみです。",
+        "attachment.server_unsupported": "リモートサーバーは画像アップロードに対応していません。dorat サーバーを更新してください。",
+        "attachment.upload_failed": "画像のアップロードに失敗しました: {reason}",
+        "attachment.upload_cancelled": "接続が閉じられたため、画像のアップロードがキャンセルされました。",
+        "attachment.drop_hint": "画像またはテキストをドロップして挿入",
     },
     ko: {
         "common.cancel": "취소",
@@ -725,6 +759,14 @@ export const TRANSLATIONS = {
         "keypad.paste_title": "클립보드 붙여넣기",
         "keypad.collapse": "키패드 접기",
         "keypad.show": "가상 키패드 표시",
+
+        // Attachments (Track 3)
+        "attachment.too_large": "파일이 {limit} MiB 업로드 제한을 초과합니다.",
+        "attachment.unsupported_type": "원격 세션에는 PNG, JPEG, WebP, GIF 이미지만 업로드할 수 있습니다.",
+        "attachment.server_unsupported": "원격 서버가 이미지 업로드를 지원하지 않습니다. dorat 서버를 업그레이드하세요.",
+        "attachment.upload_failed": "이미지 업로드 실패: {reason}",
+        "attachment.upload_cancelled": "연결이 닫혀 이미지 업로드가 취소되었습니다.",
+        "attachment.drop_hint": "이미지 또는 텍스트를 놓아 삽입",
     },
     fr: {
         "common.cancel": "Annuler",
@@ -859,6 +901,14 @@ export const TRANSLATIONS = {
         "keypad.paste_title": "Coller le presse-papiers",
         "keypad.collapse": "Réduire le clavier",
         "keypad.show": "Afficher le clavier virtuel",
+
+        // Attachments (Track 3)
+        "attachment.too_large": "Le fichier dépasse la limite d'envoi de {limit} MiB.",
+        "attachment.unsupported_type": "Seules les images PNG, JPEG, WebP et GIF peuvent être envoyées vers une session distante.",
+        "attachment.server_unsupported": "Le serveur distant ne prend pas en charge l'envoi d'images. Veuillez mettre à jour dorat server.",
+        "attachment.upload_failed": "Échec de l'envoi de l'image : {reason}",
+        "attachment.upload_cancelled": "Envoi d'image annulé car la connexion a été fermée.",
+        "attachment.drop_hint": "Déposer une image ou du texte à insérer",
     },
     de: {
         "common.cancel": "Abbrechen",
@@ -993,6 +1043,14 @@ export const TRANSLATIONS = {
         "keypad.paste_title": "Zwischenablage einfügen",
         "keypad.collapse": "Tastatur einklappen",
         "keypad.show": "Virtuelle Tastatur zeigen",
+
+        // Attachments (Track 3)
+        "attachment.too_large": "Die Datei überschreitet das Upload-Limit von {limit} MiB.",
+        "attachment.unsupported_type": "Nur PNG-, JPEG-, WebP- und GIF-Bilder können in eine Remote-Sitzung hochgeladen werden.",
+        "attachment.server_unsupported": "Der Remote-Server unterstützt keine Bild-Uploads. Bitte aktualisieren Sie dorat server.",
+        "attachment.upload_failed": "Bild-Upload fehlgeschlagen: {reason}",
+        "attachment.upload_cancelled": "Bild-Upload abgebrochen, da die Verbindung geschlossen wurde.",
+        "attachment.drop_hint": "Bild oder Text zum Einfügen ablegen",
     },
     es: {
         "common.cancel": "Cancelar",
@@ -1127,6 +1185,14 @@ export const TRANSLATIONS = {
         "keypad.paste_title": "Pegar portapapeles",
         "keypad.collapse": "Contraer teclado",
         "keypad.show": "Mostrar teclado virtual",
+
+        // Attachments (Track 3)
+        "attachment.too_large": "El archivo supera el límite de subida de {limit} MiB.",
+        "attachment.unsupported_type": "Solo se pueden subir imágenes PNG, JPEG, WebP y GIF a una sesión remota.",
+        "attachment.server_unsupported": "El servidor remoto no admite la subida de imágenes. Actualiza dorat server.",
+        "attachment.upload_failed": "Error al subir la imagen: {reason}",
+        "attachment.upload_cancelled": "Se canceló la subida de la imagen porque se cerró la conexión.",
+        "attachment.drop_hint": "Suelta una imagen o texto para insertar",
     },
     ru: {
         "common.cancel": "Отмена",
@@ -1261,6 +1327,14 @@ export const TRANSLATIONS = {
         "keypad.paste_title": "Вставить из буфера",
         "keypad.collapse": "Свернуть клавиатуру",
         "keypad.show": "Показать клавиатуру",
+
+        // Attachments (Track 3)
+        "attachment.too_large": "Файл превышает ограничение загрузки в {limit} МиБ.",
+        "attachment.unsupported_type": "В удалённую сессию можно загружать только изображения PNG, JPEG, WebP и GIF.",
+        "attachment.server_unsupported": "Удалённый сервер не поддерживает загрузку изображений. Обновите dorat server.",
+        "attachment.upload_failed": "Не удалось загрузить изображение: {reason}",
+        "attachment.upload_cancelled": "Загрузка изображения отменена из-за закрытия соединения.",
+        "attachment.drop_hint": "Перетащите изображение или текст для вставки",
     },
 };
 

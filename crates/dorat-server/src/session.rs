@@ -180,6 +180,12 @@ pub(crate) fn approx_frame_bytes(frame: &WireFrame) -> usize {
         WireFrame::PtyResizeEvent { tab_id, .. } => 23 + tab_id.len(),
         WireFrame::SnapshotChunk { tab_id, data, .. } => 20 + tab_id.len() + data.len(),
         WireFrame::FormatterSync { tab_id, data, .. } => 23 + tab_id.len() + data.len(),
+        WireFrame::AttachmentUpload {
+            tab_id,
+            filename_hint,
+            data,
+            ..
+        } => 13 + tab_id.len() + filename_hint.len() + data.len(),
     }
 }
 
@@ -329,7 +335,9 @@ impl ClientSender {
             | WireFrame::PtyResizeEvent { tab_id, .. }
             | WireFrame::SnapshotChunk { tab_id, .. }
             | WireFrame::FormatterSync { tab_id, .. } => Some(tab_id.as_str()),
-            WireFrame::ControlJson(_) | WireFrame::PtyInput { .. } => None,
+            WireFrame::ControlJson(_)
+            | WireFrame::PtyInput { .. }
+            | WireFrame::AttachmentUpload { .. } => None,
         }
     }
 

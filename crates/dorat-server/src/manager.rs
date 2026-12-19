@@ -7,6 +7,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
+use dorat_core::attachment::{
+    AttachmentError, AttachmentStore, MAX_ATTACHMENT_BYTES, ShellOs, detect_image_format,
+    escape_shell_path,
+};
 use dorat_core::config::{
     Config, ConfigWriteError, MAX_SSH_HOST_COMMAND_BYTES, MAX_SSH_HOST_TITLE_CHARS, RemoteConfig,
     default_config_path, effective_scrollback_max_bytes, ensure_remote_password_populated,
@@ -38,7 +43,7 @@ use dorat_vt::{
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Mutex as TokioMutex, Notify, mpsc, watch};
+use tokio::sync::{Mutex as TokioMutex, Notify, Semaphore, mpsc, watch};
 
 use crate::ServerError;
 use crate::agent_status::notification_content::NotificationContext;
@@ -66,6 +71,8 @@ const HISTORY_WATERMARK_FILE: &str = ".history_watermark";
 const MAX_USER_HISTORY_SEED_BYTES: u64 = 4 * 1024 * 1024;
 /// Fallback delay before injecting a tab's `initial_command` if the shell does not emit `OSC 133;A`.
 pub const DEFAULT_INITIAL_COMMAND_FALLBACK_DELAY: Duration = Duration::from_millis(600);
+const MAX_CONCURRENT_ATTACHMENT_UPLOADS: usize = 4;
+const ATTACHMENT_SEMAPHORE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Injectable factory spawning a persistent Cloudflare Quick Tunnel supervisor.
 ///
@@ -88,6 +95,8 @@ pub struct ServerOpts {
     pub config_path: PathBuf,
     pub state_dir: PathBuf,
     pub history_dir: PathBuf,
+    /// Optional override for the temporary paste attachment directory (used in tests).
+    pub attachment_dir: Option<PathBuf>,
     /// Install SIGINT/SIGTERM/Ctrl-C handlers in `run_server`. Disable in unit tests.
     pub install_signal_handlers: bool,
     /// Enable `notify` file watching on `config.toml` with 200ms debounce.
@@ -117,6 +126,7 @@ impl Default for ServerOpts {
             config_path: default_config_path(),
             state_dir: dorat_core::state_dir(),
             history_dir: dorat_core::ipc_path::history_dir(None),
+            attachment_dir: None,
             install_signal_handlers: true,
             watch_config: true,
             enable_remote_http: true,
@@ -277,6 +287,8 @@ pub struct ServerManager {
     snapshot_budget: Arc<SnapshotBudget>,
     history_writer: HistoryWriter,
     notification_router: Mutex<NotificationRouter>,
+    attachment_store: Arc<AttachmentStore>,
+    attachment_semaphore: Arc<Semaphore>,
     store: Mutex<WorkspaceStore>,
     active_workspace_id: Mutex<Option<WorkspaceId>>,
     state_version: AtomicU64,
@@ -402,6 +414,14 @@ impl ServerManager {
         let screen_max_lines = cfg.history.screen_max_lines;
         let history_dir = opts.history_dir.clone();
 
+        let attachment_store = match &opts.attachment_dir {
+            Some(dir) => Arc::new(AttachmentStore::new(dir.clone())?),
+            None => Arc::new(AttachmentStore::with_default_dir()?),
+        };
+        if let Err(e) = attachment_store.prune_stale() {
+            tracing::warn!(error = %e, "failed to prune stale paste attachments on startup");
+        }
+
         let mgr = Arc::new_cyclic(|weak: &Weak<ServerManager>| {
             let weak_capture = Weak::clone(weak);
             let capture_fn: CaptureCallback = Arc::new(move |tab_id, max_lines, allow_alt| {
@@ -446,6 +466,8 @@ impl ServerManager {
                 snapshot_budget: SnapshotBudget::new(MAX_GLOBAL_SNAPSHOT_BYTES),
                 history_writer,
                 notification_router: Mutex::new(NotificationRouter::new()),
+                attachment_store,
+                attachment_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ATTACHMENT_UPLOADS)),
                 store: Mutex::new(store),
                 active_workspace_id: Mutex::new(active_workspace_id),
                 state_version: AtomicU64::new(if needs_initial_save { 1 } else { 0 }),
@@ -1431,7 +1453,10 @@ impl ServerManager {
         // 4. Persist final `state.json` atomically.
         self.persist_state_now();
 
-        // 5. Close tabs and tear down live PTYs off-lock.
+        // 5. Release tracked attachment temp files.
+        self.attachment_store.cleanup_tracked();
+
+        // 6. Close tabs and tear down live PTYs off-lock.
         let ptys: Vec<Arc<PtyHandle>> = {
             let tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
             tabs.values()
@@ -1910,6 +1935,24 @@ impl ServerManager {
                 };
                 self.process_client_control(client_id, ctrl).await
             }
+            WireFrame::AttachmentUpload {
+                request_id,
+                tab_id,
+                filename_hint: _,
+                data,
+            } => {
+                if !self.is_client_hello_done(client_id) {
+                    self.send_error_to(
+                        client_id,
+                        "hello_required",
+                        "must complete Hello handshake before sending AttachmentUpload",
+                    );
+                    return Ok(());
+                }
+                self.handle_attachment_upload(client_id, request_id, tab_id, data)
+                    .await;
+                Ok(())
+            }
             _ => {
                 if !self.is_client_hello_done(client_id) {
                     self.send_error_to(
@@ -1922,7 +1965,7 @@ impl ServerManager {
                 self.send_error_to(
                     client_id,
                     "unexpected_frame",
-                    "client may only send ControlJson or PtyInput frames",
+                    "client may only send ControlJson, PtyInput, or AttachmentUpload frames",
                 );
                 Ok(())
             }
@@ -2443,6 +2486,8 @@ impl ServerManager {
             client_id,
             search_url_template: Some(cfg.content.search_url_template.clone()),
             auto_attached_tab_id: auto_attached_tab_id.clone(),
+            server_os: Some(std::env::consts::OS.to_string()),
+            max_attachment_bytes: Some(MAX_ATTACHMENT_BYTES),
         };
         sender.enqueue_control(&welcome);
         self.send_state_snapshot_to(client_id);
@@ -3141,6 +3186,156 @@ impl ServerManager {
         payload.push(b'\r');
         tab.enqueue_pty_write(payload);
         true
+    }
+
+    async fn handle_attachment_upload(
+        &self,
+        client_id: u64,
+        request_id: u64,
+        tab_id: TabId,
+        data: Bytes,
+    ) {
+        if self.tab_session(&tab_id).is_none() {
+            self.send_control_to(
+                client_id,
+                &ServerControl::AttachmentUploadFailed {
+                    request_id,
+                    tab_id,
+                    code: "invalid_tab".to_string(),
+                    message: "target tab does not exist".to_string(),
+                },
+            );
+            return;
+        }
+        if data.is_empty() {
+            self.send_control_to(
+                client_id,
+                &ServerControl::AttachmentUploadFailed {
+                    request_id,
+                    tab_id,
+                    code: "unsupported_type".to_string(),
+                    message: "attachment payload is empty".to_string(),
+                },
+            );
+            return;
+        }
+        if data.len() > MAX_ATTACHMENT_BYTES {
+            self.send_control_to(
+                client_id,
+                &ServerControl::AttachmentUploadFailed {
+                    request_id,
+                    tab_id,
+                    code: "too_large".to_string(),
+                    message: format!(
+                        "attachment exceeds {} byte upload limit",
+                        MAX_ATTACHMENT_BYTES
+                    ),
+                },
+            );
+            return;
+        }
+        if detect_image_format(&data).is_none() {
+            self.send_control_to(
+                client_id,
+                &ServerControl::AttachmentUploadFailed {
+                    request_id,
+                    tab_id,
+                    code: "unsupported_type".to_string(),
+                    message: "only PNG, JPEG, WebP, and GIF images are supported".to_string(),
+                },
+            );
+            return;
+        }
+
+        let permit = match tokio::time::timeout(
+            ATTACHMENT_SEMAPHORE_TIMEOUT,
+            Arc::clone(&self.attachment_semaphore).acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(p)) => p,
+            _ => {
+                self.send_control_to(
+                    client_id,
+                    &ServerControl::AttachmentUploadFailed {
+                        request_id,
+                        tab_id,
+                        code: "busy".to_string(),
+                        message: "server is busy processing other attachments".to_string(),
+                    },
+                );
+                return;
+            }
+        };
+
+        let store = Arc::clone(&self.attachment_store);
+        let save_res = tokio::task::spawn_blocking(move || store.save_validated_image(&data)).await;
+        drop(permit);
+
+        match save_res {
+            Ok(Ok(saved)) => {
+                let remote_path = saved.path.to_string_lossy().into_owned();
+                let escaped_path = escape_shell_path(&remote_path, ShellOs::current());
+                self.send_control_to(
+                    client_id,
+                    &ServerControl::AttachmentUploaded {
+                        request_id,
+                        tab_id,
+                        remote_path,
+                        escaped_path,
+                    },
+                );
+            }
+            Ok(Err(AttachmentError::TooLarge { .. })) => {
+                self.send_control_to(
+                    client_id,
+                    &ServerControl::AttachmentUploadFailed {
+                        request_id,
+                        tab_id,
+                        code: "too_large".to_string(),
+                        message: format!(
+                            "attachment exceeds {} byte upload limit",
+                            MAX_ATTACHMENT_BYTES
+                        ),
+                    },
+                );
+            }
+            Ok(Err(AttachmentError::UnsupportedFormat | AttachmentError::Empty)) => {
+                self.send_control_to(
+                    client_id,
+                    &ServerControl::AttachmentUploadFailed {
+                        request_id,
+                        tab_id,
+                        code: "unsupported_type".to_string(),
+                        message: "only PNG, JPEG, WebP, and GIF images are supported".to_string(),
+                    },
+                );
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "failed to save uploaded attachment");
+                self.send_control_to(
+                    client_id,
+                    &ServerControl::AttachmentUploadFailed {
+                        request_id,
+                        tab_id,
+                        code: "io_error".to_string(),
+                        message: e.to_string(),
+                    },
+                );
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "attachment save blocking task failed");
+                self.send_control_to(
+                    client_id,
+                    &ServerControl::AttachmentUploadFailed {
+                        request_id,
+                        tab_id,
+                        code: "io_error".to_string(),
+                        message: "internal server error saving attachment".to_string(),
+                    },
+                );
+            }
+        }
     }
 
     fn spawn_pty_for_tab(

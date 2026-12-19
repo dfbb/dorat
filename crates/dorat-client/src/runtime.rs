@@ -10,6 +10,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use dorat_core::attachment::{
+    AttachmentStore, MAX_ATTACHMENT_BYTES, MAX_CLIPBOARD_RAW_BYTES, MAX_DROP_BATCH_FILES, ShellOs,
+    decode_dib_to_rgba, detect_image_format, encode_rgba_to_png, escape_shell_path,
+    join_escaped_paths,
+};
 use dorat_core::config::{
     Config, ConfigPatch, ConfigWriteError, DEFAULT_FONT_SIZE, DEFAULT_MINIMUM_CONTRAST,
     DEFAULT_UI_FONT_SIZE, MAX_FONT_SIZE, MAX_HISTORY_SCREEN_MAX_LINES,
@@ -251,6 +256,16 @@ enum TransportCommand {
     RetryRemote,
 }
 
+/// Non-disconnecting background jobs for file drag-drop and clipboard image/DIB paste (P0-1).
+enum AttachmentJob {
+    DroppedFiles { paths: Vec<PathBuf> },
+    PastedImage {
+        raw_image_bytes: Vec<u8>,
+        filename_hint: String,
+    },
+    PastedDib { dib_bytes: Vec<u8> },
+}
+
 struct RuntimeShared {
     view: Mutex<WindowSessionView>,
     dirty_gen: AtomicU64,
@@ -312,8 +327,10 @@ impl RuntimeShared {
 pub struct ClientRuntime {
     shared: Arc<RuntimeShared>,
     config_path: PathBuf,
+    attachment_dir_override: Arc<Mutex<Option<PathBuf>>>,
     outbound_tx: mpsc::UnboundedSender<WireFrame>,
     cmd_tx: mpsc::UnboundedSender<TransportCommand>,
+    attachment_tx: mpsc::UnboundedSender<AttachmentJob>,
     shutdown_tx: watch::Sender<bool>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -377,7 +394,9 @@ impl ClientRuntime {
 
         let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (attachment_tx, attachment_rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let attachment_dir_override = Arc::new(Mutex::new(None));
 
         // Register filesystem watches synchronously before returning so external edits
         // immediately after `ClientRuntime::spawn` are never missed.
@@ -385,6 +404,7 @@ impl ClientRuntime {
 
         let bg_shared = Arc::clone(&shared);
         let bg_outbound_tx = outbound_tx.clone();
+        let bg_attach_dir = Arc::clone(&attachment_dir_override);
         let handle = std::thread::Builder::new()
             .name("dorat-client-rt".to_string())
             .spawn(move || {
@@ -408,6 +428,18 @@ impl ClientRuntime {
                             watcher_shutdown,
                         ))
                     });
+                    let attachment_handle = {
+                        let att_shared = Arc::clone(&bg_shared);
+                        let att_outbound = bg_outbound_tx.clone();
+                        let att_shutdown = shutdown_rx.clone();
+                        tokio::spawn(run_attachment_worker_loop(
+                            attachment_rx,
+                            att_shared,
+                            att_outbound,
+                            bg_attach_dir,
+                            att_shutdown,
+                        ))
+                    };
                     run_transport_loop(
                         endpoint,
                         initial_remote_login_mode,
@@ -418,6 +450,8 @@ impl ClientRuntime {
                         shutdown_rx,
                     )
                     .await;
+                    attachment_handle.abort();
+                    let _ = attachment_handle.await;
                     if let Some(h) = watcher_handle {
                         h.abort();
                         let _ = h.await;
@@ -429,8 +463,10 @@ impl ClientRuntime {
         Ok(Self {
             shared,
             config_path,
+            attachment_dir_override,
             outbound_tx,
             cmd_tx,
+            attachment_tx,
             shutdown_tx,
             thread: Mutex::new(Some(handle)),
         })
@@ -3591,6 +3627,44 @@ impl ClientRuntime {
         view.new_tab_press.is_some()
     }
 
+    // --- Track 3: Non-Blocking Attachment Drop & Clipboard Image Paste API ---
+
+    pub fn handle_dropped_files(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let _ = self.attachment_tx.send(AttachmentJob::DroppedFiles { paths });
+    }
+
+    pub fn handle_pasted_image(&self, raw_image_bytes: Vec<u8>, filename_hint: &str) {
+        if raw_image_bytes.is_empty() {
+            return;
+        }
+        let _ = self.attachment_tx.send(AttachmentJob::PastedImage {
+            raw_image_bytes,
+            filename_hint: filename_hint.to_string(),
+        });
+    }
+
+    pub fn handle_pasted_dib(&self, dib_bytes: Vec<u8>) {
+        if dib_bytes.is_empty() {
+            return;
+        }
+        let _ = self
+            .attachment_tx
+            .send(AttachmentJob::PastedDib { dib_bytes });
+    }
+
+    /// Overrides the local attachment save directory (intended for isolated integration tests
+    /// so tests never touch host `/tmp/dorat-paste`).
+    pub fn set_attachment_dir_override(&self, dir: Option<PathBuf>) {
+        let mut guard = self
+            .attachment_dir_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = dir;
+    }
+
     pub fn select_tab_index(&self, index: usize) {
         let outbound = self.shared.with_view_mut(|view| {
             let (view_px, cell_px) = view.last_viewport_metrics();
@@ -4003,6 +4077,451 @@ pub fn coalesce_outbound_frames(
         });
     }
     frames
+}
+
+/// Partitions coalesced outbound frames so every [`WireFrame::AttachmentUpload`] is isolated as
+/// a standalone single-frame slice `(true, &[frame])` sent with `allow_compression = false` and
+/// zero batching, while surrounding frames stay grouped as `(false, slice)`.
+pub fn partition_outbound_for_send(frames: &[WireFrame]) -> Vec<(bool, &[WireFrame])> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < frames.len() {
+        if matches!(frames[i], WireFrame::AttachmentUpload { .. }) {
+            if start < i {
+                out.push((false, &frames[start..i]));
+            }
+            out.push((true, &frames[i..=i]));
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < frames.len() {
+        out.push((false, &frames[start..]));
+    }
+    out
+}
+
+fn format_attachment_size_limit(limit_bytes: usize) -> String {
+    if limit_bytes >= 1024 * 1024 && limit_bytes.is_multiple_of(1024 * 1024) {
+        format!("{} MiB", limit_bytes / (1024 * 1024))
+    } else if limit_bytes >= 1024 {
+        format!("{} KiB", limit_bytes / 1024)
+    } else {
+        format!("{limit_bytes} B")
+    }
+}
+
+async fn run_attachment_worker_loop(
+    mut attachment_rx: mpsc::UnboundedReceiver<AttachmentJob>,
+    shared: Arc<RuntimeShared>,
+    outbound_tx: mpsc::UnboundedSender<WireFrame>,
+    attachment_dir_override: Arc<Mutex<Option<PathBuf>>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        let job = tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                continue;
+            }
+            maybe = attachment_rx.recv() => match maybe {
+                Some(j) => j,
+                None => return,
+            },
+        };
+
+        let (is_remote, tab_id_opt, modal_capturing, max_attachment_bytes, lang) = {
+            let view = shared.view.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                view.is_remote,
+                view.viewed_tab_id.clone(),
+                view.is_capturing_input_modal(),
+                view.max_attachment_bytes,
+                view.resolved_language(),
+            )
+        };
+        let Some(tab_id) = tab_id_opt else {
+            continue;
+        };
+        if modal_capturing {
+            continue;
+        }
+
+        let dir_override = attachment_dir_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        let show_err = |shared: &Arc<RuntimeShared>, msg: String| {
+            let actions = shared.with_view_mut(|view| {
+                let mut eff = ViewEffects::default();
+                view.show_attachment_error(msg, &mut eff);
+                eff.actions
+            });
+            shared.push_actions(actions);
+            shared.push_action(ClientAction::Redraw);
+            shared.wake();
+        };
+
+        if !is_remote {
+            // LOCAL MODE: drop escapes local paths directly; image/DIB paste saves to AttachmentStore.
+            match job {
+                AttachmentJob::DroppedFiles { paths } => {
+                    let strs: Vec<String> = paths
+                        .into_iter()
+                        .take(MAX_DROP_BATCH_FILES)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if strs.is_empty() {
+                        continue;
+                    }
+                    let joined = join_escaped_paths(&strs, ShellOs::current());
+                    let frame = shared.with_view_mut(|view| view.encode_paste_for_tab(&tab_id, &joined));
+                    if let Some(f) = frame {
+                        let _ = outbound_tx.send(f);
+                        shared.push_action(ClientAction::Redraw);
+                        shared.wake();
+                    }
+                }
+                AttachmentJob::PastedImage {
+                    raw_image_bytes,
+                    filename_hint: _,
+                } => {
+                    if raw_image_bytes.len() > MAX_ATTACHMENT_BYTES {
+                        let limit = format_attachment_size_limit(MAX_ATTACHMENT_BYTES);
+                        show_err(
+                            &shared,
+                            tf(lang, StrKey::AttachmentTooLarge, &[("limit", limit.as_str())]),
+                        );
+                        continue;
+                    }
+                    if detect_image_format(&raw_image_bytes).is_none() {
+                        show_err(
+                            &shared,
+                            t(lang, StrKey::AttachmentUnsupportedType).to_string(),
+                        );
+                        continue;
+                    }
+                    let save_res = tokio::task::spawn_blocking(move || {
+                        let store = match dir_override {
+                            Some(dir) => AttachmentStore::new(dir),
+                            None => AttachmentStore::with_default_dir(),
+                        }
+                        .map_err(|e| e.to_string())?;
+                        store
+                            .save_validated_image(&raw_image_bytes)
+                            .map_err(|e| e.to_string())
+                    })
+                    .await;
+                    match save_res {
+                        Ok(Ok(saved)) => {
+                            let escaped = escape_shell_path(
+                                &saved.path.to_string_lossy(),
+                                ShellOs::current(),
+                            );
+                            let frame = shared.with_view_mut(|view| {
+                                view.encode_paste_for_tab(&tab_id, &escaped)
+                            });
+                            if let Some(f) = frame {
+                                let _ = outbound_tx.send(f);
+                                shared.push_action(ClientAction::Redraw);
+                                shared.wake();
+                            }
+                        }
+                        Ok(Err(reason)) => {
+                            show_err(
+                                &shared,
+                                tf(
+                                    lang,
+                                    StrKey::AttachmentLocalSaveFailed,
+                                    &[("reason", reason.as_str())],
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            let reason = e.to_string();
+                            show_err(
+                                &shared,
+                                tf(
+                                    lang,
+                                    StrKey::AttachmentLocalSaveFailed,
+                                    &[("reason", reason.as_str())],
+                                ),
+                            );
+                        }
+                    }
+                }
+                AttachmentJob::PastedDib { dib_bytes } => {
+                    if dib_bytes.len() > MAX_CLIPBOARD_RAW_BYTES {
+                        let limit = format_attachment_size_limit(MAX_ATTACHMENT_BYTES);
+                        show_err(
+                            &shared,
+                            tf(lang, StrKey::AttachmentTooLarge, &[("limit", limit.as_str())]),
+                        );
+                        continue;
+                    }
+                    let save_res = tokio::task::spawn_blocking(move || -> Result<PathBuf, (bool, String)> {
+                        let (w, h, rgba) = decode_dib_to_rgba(&dib_bytes)
+                            .map_err(|e| (true, e.to_string()))?;
+                        let png = encode_rgba_to_png(w, h, &rgba)
+                            .map_err(|e| (true, e.to_string()))?;
+                        if png.len() > MAX_ATTACHMENT_BYTES {
+                            return Err((false, "too_large".to_string()));
+                        }
+                        let store = match dir_override {
+                            Some(dir) => AttachmentStore::new(dir),
+                            None => AttachmentStore::with_default_dir(),
+                        }
+                        .map_err(|e| (false, e.to_string()))?;
+                        store
+                            .save_validated_image(&png)
+                            .map(|s| s.path)
+                            .map_err(|e| (false, e.to_string()))
+                    })
+                    .await;
+                    match save_res {
+                        Ok(Ok(path)) => {
+                            let escaped =
+                                escape_shell_path(&path.to_string_lossy(), ShellOs::current());
+                            let frame = shared.with_view_mut(|view| {
+                                view.encode_paste_for_tab(&tab_id, &escaped)
+                            });
+                            if let Some(f) = frame {
+                                let _ = outbound_tx.send(f);
+                                shared.push_action(ClientAction::Redraw);
+                                shared.wake();
+                            }
+                        }
+                        Ok(Err((is_decode, reason))) => {
+                            if is_decode {
+                                show_err(
+                                    &shared,
+                                    t(lang, StrKey::AttachmentClipboardDecodeFailed).to_string(),
+                                );
+                            } else if reason == "too_large" {
+                                let limit = format_attachment_size_limit(MAX_ATTACHMENT_BYTES);
+                                show_err(
+                                    &shared,
+                                    tf(
+                                        lang,
+                                        StrKey::AttachmentTooLarge,
+                                        &[("limit", limit.as_str())],
+                                    ),
+                                );
+                            } else {
+                                show_err(
+                                    &shared,
+                                    tf(
+                                        lang,
+                                        StrKey::AttachmentLocalSaveFailed,
+                                        &[("reason", reason.as_str())],
+                                    ),
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            show_err(
+                                &shared,
+                                t(lang, StrKey::AttachmentClipboardDecodeFailed).to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // REMOTE MODE: strictly verify server capability and upload images via 0x07.
+        // NEVER fall back to inserting local file paths into remote PTY!
+        let Some(limit) = max_attachment_bytes.filter(|&n| n > 0) else {
+            show_err(
+                &shared,
+                t(lang, StrKey::AttachmentServerUnsupported).to_string(),
+            );
+            continue;
+        };
+        let effective_limit = limit.min(MAX_ATTACHMENT_BYTES);
+
+        match job {
+            AttachmentJob::DroppedFiles { paths } => {
+                let capped: Vec<PathBuf> = paths.into_iter().take(MAX_DROP_BATCH_FILES).collect();
+                let read_res = tokio::task::spawn_blocking(move || {
+                    let mut valid: Vec<(String, Vec<u8>)> = Vec::new();
+                    let mut first_err: Option<(&'static str, String)> = None;
+                    for path in capped {
+                        let meta = match std::fs::metadata(&path) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(("io", e.to_string()));
+                                }
+                                continue;
+                            }
+                        };
+                        if !meta.is_file() {
+                            if first_err.is_none() {
+                                first_err = Some(("unsupported", String::new()));
+                            }
+                            continue;
+                        }
+                        if meta.len() > effective_limit as u64 {
+                            if first_err.is_none() {
+                                first_err = Some(("too_large", String::new()));
+                            }
+                            continue;
+                        }
+                        let bytes = match std::fs::read(&path) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(("io", e.to_string()));
+                                }
+                                continue;
+                            }
+                        };
+                        if bytes.len() > effective_limit {
+                            if first_err.is_none() {
+                                first_err = Some(("too_large", String::new()));
+                            }
+                            continue;
+                        }
+                        let Some(fmt) = detect_image_format(&bytes) else {
+                            if first_err.is_none() {
+                                first_err = Some(("unsupported", String::new()));
+                            }
+                            continue;
+                        };
+                        let hint = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("image.{}", fmt.extension()));
+                        valid.push((hint, bytes));
+                    }
+                    (valid, first_err)
+                })
+                .await;
+
+                let Ok((valid, first_err)) = read_res else {
+                    continue;
+                };
+                if let Some((kind, detail)) = first_err {
+                    let msg = match kind {
+                        "too_large" => {
+                            let lim = format_attachment_size_limit(effective_limit);
+                            tf(lang, StrKey::AttachmentTooLarge, &[("limit", lim.as_str())])
+                        }
+                        "unsupported" => t(lang, StrKey::AttachmentUnsupportedType).to_string(),
+                        _ => tf(
+                            lang,
+                            StrKey::AttachmentUploadFailed,
+                            &[("reason", detail.as_str())],
+                        ),
+                    };
+                    show_err(&shared, msg);
+                }
+                if !valid.is_empty() {
+                    let (_batch_id, req_ids) = shared.with_view_mut(|view| {
+                        view.register_attachment_batch(tab_id.clone(), valid.len())
+                    });
+                    for (req_id, (hint, bytes)) in req_ids.into_iter().zip(valid) {
+                        let _ = outbound_tx.send(WireFrame::AttachmentUpload {
+                            request_id: req_id,
+                            tab_id: tab_id.clone(),
+                            filename_hint: hint,
+                            data: Bytes::from(bytes),
+                        });
+                    }
+                }
+            }
+            AttachmentJob::PastedImage {
+                raw_image_bytes,
+                filename_hint,
+            } => {
+                if raw_image_bytes.len() > effective_limit {
+                    let lim = format_attachment_size_limit(effective_limit);
+                    show_err(
+                        &shared,
+                        tf(lang, StrKey::AttachmentTooLarge, &[("limit", lim.as_str())]),
+                    );
+                    continue;
+                }
+                let Some(fmt) = detect_image_format(&raw_image_bytes) else {
+                    show_err(
+                        &shared,
+                        t(lang, StrKey::AttachmentUnsupportedType).to_string(),
+                    );
+                    continue;
+                };
+                let hint = if filename_hint.trim().is_empty() {
+                    format!("clipboard.{}", fmt.extension())
+                } else {
+                    filename_hint
+                };
+                let (_batch_id, req_ids) =
+                    shared.with_view_mut(|view| view.register_attachment_batch(tab_id.clone(), 1));
+                if let Some(req_id) = req_ids.into_iter().next() {
+                    let _ = outbound_tx.send(WireFrame::AttachmentUpload {
+                        request_id: req_id,
+                        tab_id,
+                        filename_hint: hint,
+                        data: Bytes::from(raw_image_bytes),
+                    });
+                }
+            }
+            AttachmentJob::PastedDib { dib_bytes } => {
+                if dib_bytes.len() > MAX_CLIPBOARD_RAW_BYTES {
+                    let lim = format_attachment_size_limit(effective_limit);
+                    show_err(
+                        &shared,
+                        tf(lang, StrKey::AttachmentTooLarge, &[("limit", lim.as_str())]),
+                    );
+                    continue;
+                }
+                let enc_res = tokio::task::spawn_blocking(move || {
+                    let (w, h, rgba) = decode_dib_to_rgba(&dib_bytes)?;
+                    encode_rgba_to_png(w, h, &rgba)
+                })
+                .await;
+                match enc_res {
+                    Ok(Ok(png)) => {
+                        if png.len() > effective_limit {
+                            let lim = format_attachment_size_limit(effective_limit);
+                            show_err(
+                                &shared,
+                                tf(lang, StrKey::AttachmentTooLarge, &[("limit", lim.as_str())]),
+                            );
+                            continue;
+                        }
+                        let (_batch_id, req_ids) = shared.with_view_mut(|view| {
+                            view.register_attachment_batch(tab_id.clone(), 1)
+                        });
+                        if let Some(req_id) = req_ids.into_iter().next() {
+                            let _ = outbound_tx.send(WireFrame::AttachmentUpload {
+                                request_id: req_id,
+                                tab_id,
+                                filename_hint: "clipboard.png".to_string(),
+                                data: Bytes::from(png),
+                            });
+                        }
+                    }
+                    _ => {
+                        show_err(
+                            &shared,
+                            t(lang, StrKey::AttachmentClipboardDecodeFailed).to_string(),
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn recv_next_batch(
@@ -4676,7 +5195,20 @@ async fn run_transport_loop(
                     match outbound {
                         Some(first) => {
                             let batch = coalesce_outbound_frames(first, &mut outbound_rx);
-                            if let Err(e) = tx.send_batch(&batch, allow_compression).await {
+                            let mut send_err = None;
+                            for (is_attachment, slice) in partition_outbound_for_send(&batch) {
+                                let res = if is_attachment {
+                                    // Track 3 / P0-1: AttachmentUpload is NEVER batched and NEVER compressed.
+                                    tx.send(&slice[0]).await
+                                } else {
+                                    tx.send_batch(slice, allow_compression).await
+                                };
+                                if let Err(e) = res {
+                                    send_err = Some(e);
+                                    break;
+                                }
+                            }
+                            if let Some(e) = send_err {
                                 tracing::debug!(error = %e, "transport send error");
                                 break;
                             }

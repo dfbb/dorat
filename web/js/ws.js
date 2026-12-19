@@ -8,12 +8,14 @@
  * - 0x04 PtyResizeEvent: [0x04][tab_id: str][seq: u64 LE][cols: u16 LE][rows: u16 LE][cell_w_px: u32 LE][cell_h_px: u32 LE]
  * - 0x05 SnapshotChunk:  [0x05][tab_id: str][sync_id: u64 LE][snapshot_seq: u64 LE][phase: u8 (0|1|2)][raw_bytes...]
  * - 0x06 FormatterSync:  [0x06][tab_id: str][sync_id: u64 LE][seq: u64 LE][cols: u16 LE][rows: u16 LE][raw_bytes...]
+ * - 0x07 AttachmentUpload: [0x07][request_id: u64 LE][tab_id: str][filename_hint: str][raw_bytes...]
  * - 0x80 CompressedDeflate: [0x80][uncompressed_len: u32 LE][raw_deflate_bytes...]
  * - 0x81 FrameBatch:     [0x81][count: u16 LE]([frame_len: u32 LE][encoded_inner_frame]) * count
  */
 
 export const PROTOCOL_VERSION = 1;
 export const MAX_FRAME_LEN = 16 * 1024 * 1024;
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 export const MAX_WIRE_BATCH_FRAMES = 128;
 
 export const TAG_CONTROL_JSON = 0x01;
@@ -22,8 +24,11 @@ export const TAG_PTY_OUTPUT = 0x03;
 export const TAG_PTY_RESIZE_EVENT = 0x04;
 export const TAG_SNAPSHOT_CHUNK = 0x05;
 export const TAG_FORMATTER_SYNC = 0x06;
+export const TAG_ATTACHMENT_UPLOAD = 0x07;
 export const TAG_COMPRESSED_DEFLATE = 0x80;
 export const TAG_FRAME_BATCH = 0x81;
+
+const HEARTBEAT_BUFFERED_THRESHOLD_BYTES = 256 * 1024;
 
 export const SNAPSHOT_PHASE = Object.freeze({
     READY: 0,
@@ -247,6 +252,31 @@ export function encodeWireFrame(frame) {
             out.set(dataBytes, off);
             return out;
         }
+        case "attachment_upload": {
+            const requestId = toBigU64(frame.request_id, "request_id");
+            const tabBytes = encodeStr(frame.tab_id);
+            const hintBytes = encodeStr(frame.filename_hint ?? "");
+            const dataBytes = toUint8Array(frame.data);
+            const total =
+                1 + 8 + 2 + tabBytes.byteLength + 2 + hintBytes.byteLength + dataBytes.byteLength;
+            assertMaxFrameLen(total);
+            const out = new Uint8Array(total);
+            const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+            let off = 0;
+            out[off++] = TAG_ATTACHMENT_UPLOAD;
+            view.setBigUint64(off, requestId, true);
+            off += 8;
+            view.setUint16(off, tabBytes.byteLength, true);
+            off += 2;
+            out.set(tabBytes, off);
+            off += tabBytes.byteLength;
+            view.setUint16(off, hintBytes.byteLength, true);
+            off += 2;
+            out.set(hintBytes, off);
+            off += hintBytes.byteLength;
+            out.set(dataBytes, off);
+            return out;
+        }
         default:
             throw new Error(`unknown wire frame kind: ${frame.kind}`);
     }
@@ -258,6 +288,16 @@ export function encodeControlFrame(message) {
 
 export function encodePtyInputFrame(tabId, data) {
     return encodeWireFrame({ kind: "pty_input", tab_id: tabId, data: toUint8Array(data) });
+}
+
+export function encodeAttachmentUploadFrame(requestId, tabId, filenameHint, data) {
+    return encodeWireFrame({
+        kind: "attachment_upload",
+        request_id: requestId,
+        tab_id: tabId,
+        filename_hint: filenameHint ?? "",
+        data: toUint8Array(data),
+    });
 }
 
 /**
@@ -384,6 +424,13 @@ export function decodeWireFrame(input) {
             const rows = readU16Le();
             const data = restCopy();
             return { tag, kind: "formatter_sync", tab_id, sync_id, seq, cols, rows, data };
+        }
+        case TAG_ATTACHMENT_UPLOAD: {
+            const request_id = readU64Le();
+            const tab_id = readStr();
+            const filename_hint = readStr();
+            const data = restCopy();
+            return { tag, kind: "attachment_upload", request_id, tab_id, filename_hint, data };
         }
         default:
             throw new Error(`unknown wire frame tag: 0x${tag.toString(16).padStart(2, "0")}`);
@@ -684,6 +731,13 @@ export function createWsClient({
         return sendRaw(encodeControlFrame(message));
     }
 
+    function clearPongTimer() {
+        if (pongTimer !== null) {
+            clearTimeout(pongTimer);
+            pongTimer = null;
+        }
+    }
+
     function sendPtyInput(tabId, data) {
         if (!tabId) {
             return false;
@@ -695,6 +749,17 @@ export function createWsClient({
         return sendRaw(encodePtyInputFrame(tabId, payload));
     }
 
+    function sendAttachmentUpload(requestId, tabId, filenameHint, data) {
+        if (!tabId) {
+            return false;
+        }
+        const payload = toUint8Array(data);
+        if (payload.byteLength === 0) {
+            return false;
+        }
+        return sendRaw(encodeAttachmentUploadFrame(requestId, tabId, filenameHint ?? "", payload));
+    }
+
     function startHeartbeat(sock) {
         clearHeartbeat();
         if (!(pingIntervalMs > 0)) {
@@ -704,11 +769,14 @@ export function createWsClient({
             if (ws !== sock || sock.readyState !== (WebSocketImpl?.OPEN ?? 1)) {
                 return;
             }
+            const bufferedBeforePing = Number(sock.bufferedAmount) || 0;
             pingNonce += 1;
             sendControl({ type: "ping", nonce: pingNonce });
-            if (pongTimer !== null) {
-                clearTimeout(pongTimer);
+            if (bufferedBeforePing > HEARTBEAT_BUFFERED_THRESHOLD_BYTES) {
+                clearPongTimer();
+                return;
             }
+            clearPongTimer();
             pongTimer = setTimeout(() => {
                 pongTimer = null;
                 if (ws === sock) {
@@ -764,13 +832,10 @@ export function createWsClient({
     }
 
     function dispatchWireFrame(frame, isReconnect) {
+        clearPongTimer();
         if (frame.kind === "control") {
             const msg = frame.message;
             if (msg?.type === "pong") {
-                if (pongTimer !== null) {
-                    clearTimeout(pongTimer);
-                    pongTimer = null;
-                }
                 return;
             }
             if (msg?.type === "welcome") {
@@ -999,6 +1064,7 @@ export function createWsClient({
         isConnected: () => status === "connected",
         sendControl,
         sendPtyInput,
+        sendAttachmentUpload,
         attachTab(tabId, { lastSeq = null, preferSnapshot = false } = {}) {
             return sendControl({
                 type: "attach_tab",

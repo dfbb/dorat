@@ -50,7 +50,7 @@ pub use render_scene::{
 };
 pub use runtime::{
     ClientAction, ClientError, ClientRuntime, PreparedScene, REMOTE_INITIAL_CONNECT_TIMEOUT,
-    RenderKey, WorkspaceMenuEntry, coalesce_outbound_frames,
+    RenderKey, WorkspaceMenuEntry, coalesce_outbound_frames, partition_outbound_for_send,
 };
 pub use session_view::{
     ClientViewError, MAX_BACKGROUND_LRU_REPLICAS, MAX_LIVE_REPLICAS, NEW_TAB_LONG_PRESS_DELAY,

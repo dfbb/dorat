@@ -30,16 +30,18 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearanceCustomization, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSBeep, NSColor,
-    NSCursor, NSEvent, NSEventModifierFlags, NSEventType, NSImage, NSMenu, NSMenuItem,
-    NSPasteboard, NSPasteboardTypeString, NSScreen, NSTextInputClient,
+    NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSBeep,
+    NSBitmapImageFileType, NSBitmapImageRep, NSBitmapImageRepPropertyKey, NSColor, NSCursor,
+    NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent, NSEventModifierFlags,
+    NSEventType, NSImage, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeFileURL,
+    NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSScreen, NSTextInputClient,
     NSTrackingRectTag, NSView, NSWindow, NSWindowDelegate, NSWindowOcclusionState,
     NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSData, NSDictionary,
     NSInteger, NSNotification, NSNotFound, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRange,
-    NSRangePointer, NSRect, NSSize, NSString, NSUInteger, NSUserDefaults,
+    NSRangePointer, NSRect, NSSize, NSString, NSUInteger, NSURL, NSUserDefaults,
 };
 use objc2_quartz_core::CALayer;
 
@@ -56,6 +58,7 @@ const DEFAULT_WINDOW_W: f64 = 1040.0;
 const DEFAULT_WINDOW_H: f64 = 680.0;
 const DEFERRED_RETRY_NS: i64 = 8_000_000; // 8ms (~1 frame at 120Hz) one-shot vsync retry when all IOSurfaces are in use
 const GEOMETRY_SAVE_DEBOUNCE_NS: i64 = 300_000_000; // 300ms debounce for window.json persistence
+const MAX_MACOS_PASTEBOARD_IMAGE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB defensive upper bound before runtime size checks
 
 /// Snapshot signature used to rebuild the native macOS menu bar only when inputs change.
 #[derive(Clone, PartialEq, Eq)]
@@ -1266,6 +1269,15 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
     );
     view.setLayer(Some(&layer));
     view.setWantsLayer(true);
+    let dragged_types = unsafe {
+        NSArray::from_slice(&[
+            NSPasteboardTypeFileURL,
+            NSPasteboardTypePNG,
+            NSPasteboardTypeTIFF,
+            NSPasteboardTypeString,
+        ])
+    };
+    view.registerForDraggedTypes(&dragged_types);
 
     window.setContentView(Some(&view));
     apply_min_window_size(
@@ -2508,6 +2520,146 @@ fn read_clipboard() -> Option<String> {
     Some(ns.to_string())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PasteboardReadMode {
+    Drop,
+    Paste,
+}
+
+enum MacPasteboardPayload {
+    Files(Vec<PathBuf>),
+    ImagePng(Vec<u8>),
+    PlainText(String),
+}
+
+fn resolve_file_url_string(url_str: &NSString) -> Option<PathBuf> {
+    let url = NSURL::URLWithString(url_str)?;
+    let resolved = url.filePathURL().unwrap_or(url);
+    let path_ns = resolved.path()?;
+    let path_str = path_ns.to_string();
+    if path_str.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path_str))
+    }
+}
+
+fn extract_file_urls_from_pasteboard(pb: &NSPasteboard) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(items) = pb.pasteboardItems() {
+        for item in items.iter() {
+            if let Some(url_str) = unsafe { item.stringForType(NSPasteboardTypeFileURL) }
+                && let Some(path) = resolve_file_url_string(&url_str)
+            {
+                paths.push(path);
+            }
+        }
+    }
+    if paths.is_empty()
+        && let Some(url_str) = unsafe { pb.stringForType(NSPasteboardTypeFileURL) }
+        && let Some(path) = resolve_file_url_string(&url_str)
+    {
+        paths.push(path);
+    }
+    paths
+}
+
+fn convert_tiff_to_png(tiff_data: &NSData) -> Option<Vec<u8>> {
+    if tiff_data.is_empty() || tiff_data.len() > MAX_MACOS_PASTEBOARD_IMAGE_BYTES {
+        return None;
+    }
+    let rep = NSBitmapImageRep::imageRepWithData(tiff_data)?;
+    let props: Retained<NSDictionary<NSBitmapImageRepPropertyKey, AnyObject>> = NSDictionary::new();
+    let png_data =
+        unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }?;
+    let bytes = png_data.to_vec();
+    if bytes.is_empty() { None } else { Some(bytes) }
+}
+
+fn extract_image_png_from_pasteboard(pb: &NSPasteboard) -> Option<Vec<u8>> {
+    if let Some(png_data) = unsafe { pb.dataForType(NSPasteboardTypePNG) }
+        && !png_data.is_empty()
+        && png_data.len() <= MAX_MACOS_PASTEBOARD_IMAGE_BYTES
+    {
+        return Some(png_data.to_vec());
+    }
+    if let Some(tiff_data) = unsafe { pb.dataForType(NSPasteboardTypeTIFF) } {
+        return convert_tiff_to_png(&tiff_data);
+    }
+    None
+}
+
+fn extract_macos_pasteboard_payload(
+    pb: &NSPasteboard,
+    mode: PasteboardReadMode,
+) -> Option<MacPasteboardPayload> {
+    // Finder Cmd+C and file drags write `NSPasteboardTypeFileURL` alongside a bare filename
+    // `NSPasteboardTypeString`; resolve FileURLs first so Finder file copy/drop stays intact.
+    let files = extract_file_urls_from_pasteboard(pb);
+    if !files.is_empty() {
+        return Some(MacPasteboardPayload::Files(files));
+    }
+
+    match mode {
+        PasteboardReadMode::Paste => {
+            if let Some(ns_text) = unsafe { pb.stringForType(NSPasteboardTypeString) } {
+                let text = ns_text.to_string();
+                if !text.is_empty() {
+                    return Some(MacPasteboardPayload::PlainText(text));
+                }
+            }
+            if let Some(png) = extract_image_png_from_pasteboard(pb) {
+                return Some(MacPasteboardPayload::ImagePng(png));
+            }
+            None
+        }
+        PasteboardReadMode::Drop => {
+            if let Some(png) = extract_image_png_from_pasteboard(pb) {
+                return Some(MacPasteboardPayload::ImagePng(png));
+            }
+            if let Some(ns_text) = unsafe { pb.stringForType(NSPasteboardTypeString) } {
+                let text = ns_text.to_string();
+                if !text.is_empty() {
+                    return Some(MacPasteboardPayload::PlainText(text));
+                }
+            }
+            None
+        }
+    }
+}
+
+fn handle_macos_paste(rt: &ClientRuntime) {
+    if rt.is_recording_shortcut() {
+        return;
+    }
+    if rt.is_capturing_text_input() {
+        if let Some(text) = read_clipboard() {
+            let _ = rt.handle_paste_text(&text);
+        }
+        return;
+    }
+    if rt.has_open_modal() {
+        return;
+    }
+    let pb = NSPasteboard::generalPasteboard();
+    let Some(payload) = extract_macos_pasteboard_payload(&pb, PasteboardReadMode::Paste) else {
+        return;
+    };
+    match payload {
+        MacPasteboardPayload::Files(paths) => {
+            rt.handle_dropped_files(paths);
+        }
+        MacPasteboardPayload::ImagePng(bytes) => {
+            rt.handle_pasted_image(bytes, "clipboard.png");
+        }
+        MacPasteboardPayload::PlainText(text) => {
+            if !rt.handle_paste_text(&text) {
+                rt.send_paste(&text);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // DoratAppDelegate (NSApplicationDelegate)
 // ---------------------------------------------------------------------------
@@ -2796,15 +2948,7 @@ define_class!(
         #[unsafe(method(pasteClipboard:))]
         fn paste_clipboard(&self, _sender: Option<&AnyObject>) {
             if let Some(rt) = active_runtime() {
-                if rt.is_recording_shortcut() {
-                    return;
-                }
-                if let Some(text) = read_clipboard() {
-                    // Always route to focused text field / open modal first; NEVER leak to PTY!
-                    if !rt.handle_paste_text(&text) {
-                        rt.send_paste(&text);
-                    }
-                }
+                handle_macos_paste(&rt);
             }
         }
 
@@ -3326,16 +3470,12 @@ define_class!(
                 return handled;
             }
 
-            // 4. Normal terminal mode: dispatch configured 24 keybindings uniformly through
+            // 4. Normal terminal mode: dispatch configured keybindings uniformly through
             //    ClientRuntime (handles Cmd++ / Cmd+Shift+= / numpad equivalents too).
             if let Some(action) = rt.match_keybinding(key_mods, key_code) {
                 discard_ime_marked_text(wid, self);
                 if action == KeyActionId::Paste {
-                    if let Some(text) = read_clipboard()
-                        && !rt.handle_paste_text(&text)
-                    {
-                        rt.send_paste(&text);
-                    }
+                    handle_macos_paste(&rt);
                     return true;
                 }
                 let handled = rt.handle_key_event(key_mods, key_code, true);
@@ -3469,11 +3609,7 @@ define_class!(
             if !has_marked && let Some(kc) = mapped_key {
                 if let Some(binding_action) = rt.match_keybinding(key_mods, kc) {
                     if binding_action == KeyActionId::Paste {
-                        if let Some(text) = read_clipboard()
-                            && !rt.handle_paste_text(&text)
-                        {
-                            rt.send_paste(&text);
-                        }
+                        handle_macos_paste(&rt);
                         return;
                     }
                     if rt.handle_key_event(key_mods, kc, true) {
@@ -3964,6 +4100,51 @@ define_class!(
         }
     }
 
+    unsafe impl NSDraggingDestination for DoratView {
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            dragging_operation_for_view(self, sender)
+        }
+
+        #[unsafe(method(draggingUpdated:))]
+        fn dragging_updated(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            dragging_operation_for_view(self, sender)
+        }
+
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            let wid = self.ivars().window_id.get();
+            let rt = with_app_state(|state| {
+                let entry = state.windows.get_mut(&wid)?;
+                if entry.runtime.is_recording_shortcut() || entry.runtime.has_open_modal() {
+                    return None;
+                }
+                Some(Arc::clone(&entry.runtime))
+            })
+            .flatten();
+            if let Some(rt) = rt {
+                let pb = sender.draggingPasteboard();
+                match extract_macos_pasteboard_payload(&pb, PasteboardReadMode::Drop) {
+                    Some(MacPasteboardPayload::Files(paths)) => {
+                        rt.handle_dropped_files(paths);
+                        true
+                    }
+                    Some(MacPasteboardPayload::ImagePng(bytes)) => {
+                        rt.handle_pasted_image(bytes, "drop.png");
+                        true
+                    }
+                    Some(MacPasteboardPayload::PlainText(text)) => {
+                        rt.send_paste(&text);
+                        true
+                    }
+                    None => false,
+                }
+            } else {
+                false
+            }
+        }
+    }
+
     unsafe impl NSTextInputClient for DoratView {
         #[unsafe(method(insertText:replacementRange:))]
         unsafe fn insert_text_replacement_range(
@@ -4372,6 +4553,36 @@ impl DoratView {
             );
             entry.runtime.send_mouse(input, (vp.w, vp.h), cell_pt);
         });
+    }
+}
+
+fn dragging_operation_for_view(
+    view: &DoratView,
+    sender: &ProtocolObject<dyn NSDraggingInfo>,
+) -> NSDragOperation {
+    let wid = view.ivars().window_id.get();
+    let allow = with_app_state(|state| {
+        let entry = state.windows.get(&wid)?;
+        Some(!entry.runtime.is_recording_shortcut() && !entry.runtime.has_open_modal())
+    })
+    .flatten()
+    .unwrap_or(false);
+    if !allow {
+        return NSDragOperation::None;
+    }
+    let pb = sender.draggingPasteboard();
+    let accepted = unsafe {
+        NSArray::from_slice(&[
+            NSPasteboardTypeFileURL,
+            NSPasteboardTypePNG,
+            NSPasteboardTypeTIFF,
+            NSPasteboardTypeString,
+        ])
+    };
+    if pb.availableTypeFromArray(&accepted).is_some() {
+        NSDragOperation::Copy
+    } else {
+        NSDragOperation::None
     }
 }
 

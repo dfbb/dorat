@@ -5,7 +5,8 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,6 +17,7 @@ use dorat_client::{
     HitTarget, PlatformChrome, RenderKey, SceneFrame, SnappedGrid, TERMINAL_BOTTOM_PADDING_PT,
     TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics, min_desktop_window_size,
 };
+use dorat_core::attachment::{MAX_CLIPBOARD_RAW_BYTES, MAX_DROP_BATCH_FILES};
 use dorat_core::config::{Config, load_config_lenient};
 use dorat_core::history_format::{WindowGeometry, load_window_geometry, save_window_geometry};
 use dorat_core::i18n::{StrKey, tf};
@@ -33,10 +35,13 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::Ime::{
     CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR,
@@ -47,6 +52,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
     TrackMouseEvent, VK_CAPITAL, VK_CONTROL, VK_LWIN, VK_MENU, VK_NUMLOCK, VK_RWIN, VK_SHIFT,
 };
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT, CreateIconFromResourceEx, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyWindow, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO,
@@ -60,7 +66,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SYSTEM_METRICS_INDEX, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
-    WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
+    WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
     WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
@@ -97,13 +103,17 @@ const TIMER_STATUS_ANIM: usize = 5;
 const WAKE_RETRY_MS: u32 = 16;
 const OCCLUSION_POLL_MS: u32 = 250;
 const SAVE_GEOMETRY_DEBOUNCE_MS: u32 = 500;
+const CF_DIB_FMT: u32 = 8;
 const CF_UNICODETEXT_FMT: u32 = 13;
+const CF_HDROP_FMT: u32 = 15;
+const CF_DIBV5_FMT: u32 = 17;
 const WHEEL_DELTA_I32: i32 = 120;
 const DEFAULT_WIN_W_DIP: f32 = 1040.0;
 const DEFAULT_WIN_H_DIP: f32 = 680.0;
 
 static SINGLE_INSTANCE_QUEUE: OnceLock<Mutex<VecDeque<SingleInstanceCmd>>> = OnceLock::new();
 static PRIMARY_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
+static PNG_CLIPBOARD_FORMAT: OnceLock<u32> = OnceLock::new();
 
 thread_local! {
     static CLASS_REGISTERED: RefCell<bool> = const { RefCell::new(false) };
@@ -826,7 +836,7 @@ struct WakeDeferred {
 enum KeyDeferred {
     None,
     CopyClipboard(String),
-    PasteClipboard,
+    PasteClipboard { text_only: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -1055,6 +1065,10 @@ impl WindowState {
         // Extend 1px DWM frame into client area for native shadow & minimal fused top border.
         extend_dwm_frame_top_1px(hwnd);
         self.apply_dwm_dark_mode();
+        // Enable native OS file drag-and-drop (Track 3: WM_DROPFILES).
+        unsafe {
+            DragAcceptFiles(hwnd, true);
+        }
 
         // Start IPC connection & StateSnapshot sync in parallel with D3D11/DirectWrite init so
         // the very first rendered frame already has workspaces and tabs loaded.
@@ -2271,7 +2285,7 @@ impl WindowState {
             });
             if is_paste {
                 self.suppress_next_char = !is_non_char_terminal_vk(vk);
-                return (true, KeyDeferred::PasteClipboard);
+                return (true, KeyDeferred::PasteClipboard { text_only: true });
             }
 
             let is_copy = key_code.is_some_and(|code| {
@@ -2330,7 +2344,7 @@ impl WindowState {
             match rt.match_keybinding(key_mods, code) {
                 Some(KeyActionId::Paste) => {
                     self.suppress_next_char = !is_non_char_terminal_vk(vk);
-                    return (true, KeyDeferred::PasteClipboard);
+                    return (true, KeyDeferred::PasteClipboard { text_only: false });
                 }
                 Some(KeyActionId::Copy) => {
                     if let Some(text) = rt.handle_copy_request() {
@@ -3326,6 +3340,45 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_CANCELMODE => {
+            unsafe {
+                with_state_mut(hwnd, |state| state.handle_capture_changed());
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_POWERBROADCAST => {
+            let event = wparam.0 as u32;
+            match event {
+                PBT_APMPOWERSTATUSCHANGE => {
+                    unsafe {
+                        with_state_mut(hwnd, |state| state.handle_power_status_change());
+                    }
+                }
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                    unsafe {
+                        with_state_mut(hwnd, |state| state.reconcile_power_immediate());
+                    }
+                }
+                _ => {}
+            }
+            LRESULT(1)
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut c_void);
+            let _guard = HdropGuard(hdrop);
+            let paths = read_hdrop_paths(hdrop);
+            if !paths.is_empty() {
+                unsafe {
+                    with_state_mut(hwnd, |state| {
+                        state.bypass_next_frame_pace = true;
+                        if let Some(rt) = &state.runtime {
+                            rt.handle_dropped_files(paths);
+                        }
+                    });
+                }
+            }
+            LRESULT(0)
+        }
         WM_IME_STARTCOMPOSITION => {
             unsafe {
                 with_state_mut(hwnd, |state| state.handle_ime_start_composition());
@@ -3363,14 +3416,28 @@ unsafe extern "system" fn wnd_proc(
             match deferred {
                 KeyDeferred::None => {}
                 KeyDeferred::CopyClipboard(text) => write_clipboard_text(hwnd, &text),
-                KeyDeferred::PasteClipboard => {
-                    if let Some(text) = read_clipboard_text(hwnd) {
+                KeyDeferred::PasteClipboard { text_only } => {
+                    if let Some(payload) = read_clipboard_payload(hwnd, text_only) {
                         unsafe {
-                            with_state_ref(hwnd, |state| {
-                                if let Some(rt) = &state.runtime
-                                    && !rt.handle_paste_text(&text)
-                                {
-                                    rt.send_paste(&text);
+                            with_state_mut(hwnd, |state| {
+                                state.bypass_next_frame_pace = true;
+                                if let Some(rt) = &state.runtime {
+                                    match payload {
+                                        WinClipboardPayload::Text(text) => {
+                                            if !rt.handle_paste_text(&text) {
+                                                rt.send_paste(&text);
+                                            }
+                                        }
+                                        WinClipboardPayload::Files(paths) => {
+                                            rt.handle_dropped_files(paths);
+                                        }
+                                        WinClipboardPayload::Png(bytes) => {
+                                            rt.handle_pasted_image(bytes, "clipboard.png");
+                                        }
+                                        WinClipboardPayload::Dib(bytes) => {
+                                            rt.handle_pasted_dib(bytes);
+                                        }
+                                    }
                                 }
                             });
                         }
@@ -3772,24 +3839,159 @@ fn write_clipboard_text(hwnd: HWND, text: &str) {
     }
 }
 
-fn read_clipboard_text(hwnd: HWND) -> Option<String> {
+/// RAII guard for `WM_DROPFILES` `HDROP` handles (`DragFinish` guaranteed on drop).
+/// Never use on clipboard `CF_HDROP` handles (which are owned by the clipboard).
+struct HdropGuard(HDROP);
+
+impl Drop for HdropGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                DragFinish(self.0);
+            }
+        }
+    }
+}
+
+fn read_hdrop_paths(hdrop: HDROP) -> Vec<PathBuf> {
+    if hdrop.0.is_null() {
+        return Vec::new();
+    }
+    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) } as usize;
+    let capped = count.min(MAX_DROP_BATCH_FILES);
+    let mut paths = Vec::with_capacity(capped);
+    for idx in 0..capped {
+        let needed = unsafe { DragQueryFileW(hdrop, idx as u32, None) } as usize;
+        if needed == 0 {
+            continue;
+        }
+        let mut buf = vec![0u16; needed + 1];
+        let written = (unsafe { DragQueryFileW(hdrop, idx as u32, Some(&mut buf)) } as usize)
+            .min(buf.len());
+        if written > 0 {
+            paths.push(PathBuf::from(OsString::from_wide(&buf[..written])));
+        }
+    }
+    paths
+}
+
+fn png_clipboard_format() -> u32 {
+    *PNG_CLIPBOARD_FORMAT.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("PNG")) })
+}
+
+fn system_wheel_scroll_lines() -> u32 {
+    let mut lines: u32 = 3;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            Some(&mut lines as *mut u32 as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    if !ok {
+        return 3;
+    }
+    if lines == u32::MAX {
+        // WHEEL_PAGESCROLL: clamp to a bounded multi-line step.
+        10
+    } else {
+        lines.clamp(1, 20)
+    }
+}
+
+enum WinClipboardPayload {
+    Text(String),
+    Files(Vec<PathBuf>),
+    Png(Vec<u8>),
+    Dib(Vec<u8>),
+}
+
+unsafe fn copy_clipboard_hglobal_bytes(format: u32, max_bytes: usize) -> Option<Vec<u8>> {
+    let handle = unsafe { GetClipboardData(format) }.ok()?;
+    let hglobal = windows::Win32::Foundation::HGLOBAL(handle.0);
+    let size = unsafe { GlobalSize(hglobal) };
+    if size == 0 || size > max_bytes {
+        return None;
+    }
+    let ptr = unsafe { GlobalLock(hglobal) } as *const u8;
+    if ptr.is_null() {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, size) }.to_vec();
+    let _ = unsafe { GlobalUnlock(hglobal) };
+    Some(bytes)
+}
+
+/// Copies the highest-priority clipboard payload while the Win32 clipboard is open, and
+/// IMMEDIATELY calls `CloseClipboard()` before returning so PNG/DIB decoding and I/O never
+/// hold the global system clipboard lock.
+fn read_clipboard_payload(hwnd: HWND, text_only: bool) -> Option<WinClipboardPayload> {
+    let png_fmt = if text_only { 0 } else { png_clipboard_format() };
     unsafe {
         OpenClipboard(Some(hwnd)).ok()?;
-        let result = (|| -> Option<String> {
-            let handle = GetClipboardData(CF_UNICODETEXT_FMT).ok()?;
-            let hglobal = windows::Win32::Foundation::HGLOBAL(handle.0);
-            let ptr = GlobalLock(hglobal) as *const u16;
-            if ptr.is_null() {
+        let result = (|| -> Option<WinClipboardPayload> {
+            // 1. Explorer-copied files (`CF_HDROP`, never call `DragFinish` on clipboard handle!).
+            if !text_only
+                && IsClipboardFormatAvailable(CF_HDROP_FMT).is_ok()
+                && let Ok(handle) = GetClipboardData(CF_HDROP_FMT)
+            {
+                let paths = read_hdrop_paths(HDROP(handle.0));
+                if !paths.is_empty() {
+                    return Some(WinClipboardPayload::Files(paths));
+                }
+            }
+
+            // 2. Unicode text (`CF_UNICODETEXT`, always preferred over images when present).
+            if IsClipboardFormatAvailable(CF_UNICODETEXT_FMT).is_ok()
+                && let Ok(handle) = GetClipboardData(CF_UNICODETEXT_FMT)
+            {
+                let hglobal = windows::Win32::Foundation::HGLOBAL(handle.0);
+                let byte_size = GlobalSize(hglobal);
+                let max_u16 = (byte_size / std::mem::size_of::<u16>()).min(4 * 1024 * 1024);
+                let ptr = GlobalLock(hglobal) as *const u16;
+                if !ptr.is_null() {
+                    let mut len = 0usize;
+                    while len < max_u16 && *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr, len);
+                    let text = String::from_utf16_lossy(slice);
+                    let _ = GlobalUnlock(hglobal);
+                    if !text.is_empty() {
+                        return Some(WinClipboardPayload::Text(text));
+                    }
+                }
+            }
+
+            if text_only {
                 return None;
             }
-            let mut len = 0usize;
-            while *ptr.add(len) != 0 && len < 4 * 1024 * 1024 {
-                len += 1;
+
+            // 3. Registered `"PNG"` clipboard image (copied bounded by `MAX_CLIPBOARD_RAW_BYTES`).
+            if png_fmt != 0
+                && IsClipboardFormatAvailable(png_fmt).is_ok()
+                && let Some(bytes) = copy_clipboard_hglobal_bytes(png_fmt, MAX_CLIPBOARD_RAW_BYTES)
+            {
+                return Some(WinClipboardPayload::Png(bytes));
             }
-            let slice = std::slice::from_raw_parts(ptr, len);
-            let text = String::from_utf16_lossy(slice);
-            let _ = GlobalUnlock(hglobal);
-            Some(text)
+
+            // 4. `CF_DIBV5` (preferred for alpha channel), then `CF_DIB` (decoded off UI thread).
+            if IsClipboardFormatAvailable(CF_DIBV5_FMT).is_ok()
+                && let Some(bytes) =
+                    copy_clipboard_hglobal_bytes(CF_DIBV5_FMT, MAX_CLIPBOARD_RAW_BYTES)
+            {
+                return Some(WinClipboardPayload::Dib(bytes));
+            }
+            if IsClipboardFormatAvailable(CF_DIB_FMT).is_ok()
+                && let Some(bytes) =
+                    copy_clipboard_hglobal_bytes(CF_DIB_FMT, MAX_CLIPBOARD_RAW_BYTES)
+            {
+                return Some(WinClipboardPayload::Dib(bytes));
+            }
+
+            None
         })();
         let _ = CloseClipboard();
         result

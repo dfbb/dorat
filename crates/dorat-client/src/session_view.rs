@@ -83,6 +83,14 @@ pub struct NewTabPressState {
     pub cell_px: (f32, f32),
 }
 
+#[derive(Debug, Clone)]
+struct PendingAttachmentBatch {
+    tab_id: TabId,
+    slots: Vec<Option<String>>,
+    remaining: usize,
+    first_error: Option<String>,
+}
+
 #[derive(Debug, Error)]
 pub enum ClientViewError {
     #[error("server protocol version {actual} does not match client version {expected}")]
@@ -357,6 +365,8 @@ pub struct WindowSessionView {
     pub server_version: Option<String>,
     pub server_pid: Option<u32>,
     pub remote_host_label: Option<String>,
+    pub server_os: Option<String>,
+    pub max_attachment_bytes: Option<usize>,
 
     pub resize_pull_scrollback: bool,
     pub scrollback_max_bytes: usize,
@@ -395,6 +405,10 @@ pub struct WindowSessionView {
     hovered_target: Option<HitTarget>,
     delivered_notification_slots: HashMap<TabId, Vec<String>>,
     pending_actions: Vec<ClientAction>,
+    next_attachment_request_id: u64,
+    next_attachment_batch_id: u64,
+    pending_attachment_batches: HashMap<u64, PendingAttachmentBatch>,
+    attachment_request_to_batch: HashMap<u64, (u64, usize)>,
     ui_metrics_measured_for_size: Option<f32>,
     extra_theme_dirs: Vec<PathBuf>,
     state_dir: PathBuf,
@@ -487,6 +501,8 @@ impl WindowSessionView {
             server_version: None,
             server_pid: None,
             remote_host_label,
+            server_os: None,
+            max_attachment_bytes: None,
             resize_pull_scrollback: !cfg!(target_os = "windows"),
             scrollback_max_bytes,
             continuation_max_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
@@ -521,6 +537,10 @@ impl WindowSessionView {
             hovered_target: None,
             delivered_notification_slots: HashMap::new(),
             pending_actions: Vec::new(),
+            next_attachment_request_id: 1,
+            next_attachment_batch_id: 1,
+            pending_attachment_batches: HashMap::new(),
+            attachment_request_to_batch: HashMap::new(),
             ui_metrics_measured_for_size: None,
             extra_theme_dirs: Vec::new(),
             state_dir: dorat_core::state_dir(),
@@ -1001,6 +1021,85 @@ impl WindowSessionView {
         }
     }
 
+    // --- Track 3: Attachment Batch Correlation & Paste Helpers ---
+
+    /// Encodes `text` for pasting into `tab_id` ONLY when `tab_id` is still the active viewed
+    /// tab and no foreground modal is capturing keyboard input.
+    pub fn encode_paste_for_tab(&mut self, tab_id: &str, text: &str) -> Option<WireFrame> {
+        if self.viewed_tab_id.as_deref() != Some(tab_id) || self.is_capturing_input_modal() {
+            return None;
+        }
+        self.encode_paste(text)
+    }
+
+    /// Opens a localized error notice modal for attachment validation/save/upload failures.
+    pub fn show_attachment_error(&mut self, message: String, effects: &mut ViewEffects) {
+        let lang = self.resolved_language();
+        self.replace_active_modal(
+            ActiveModal::Notice {
+                title: t(lang, StrKey::AttachmentErrorTitle).to_string(),
+                message,
+            },
+            effects,
+        );
+    }
+
+    /// Registers a multi-file remote attachment upload batch, returning `(batch_id, request_ids)`.
+    pub fn register_attachment_batch(
+        &mut self,
+        tab_id: TabId,
+        total_slots: usize,
+    ) -> (u64, Vec<u64>) {
+        let batch_id = self.next_attachment_batch_id;
+        self.next_attachment_batch_id = self.next_attachment_batch_id.saturating_add(1).max(1);
+        let mut req_ids = Vec::with_capacity(total_slots);
+        for slot_idx in 0..total_slots {
+            let req_id = self.next_attachment_request_id;
+            self.next_attachment_request_id =
+                self.next_attachment_request_id.saturating_add(1).max(1);
+            self.attachment_request_to_batch
+                .insert(req_id, (batch_id, slot_idx));
+            req_ids.push(req_id);
+        }
+        self.pending_attachment_batches.insert(
+            batch_id,
+            PendingAttachmentBatch {
+                tab_id,
+                slots: vec![None; total_slots],
+                remaining: total_slots,
+                first_error: None,
+            },
+        );
+        (batch_id, req_ids)
+    }
+
+    fn clear_pending_attachments(&mut self) {
+        self.pending_attachment_batches.clear();
+        self.attachment_request_to_batch.clear();
+    }
+
+    fn settle_attachment_batch(
+        &mut self,
+        batch_id: u64,
+        effects: &mut ViewEffects,
+    ) {
+        let Some(batch) = self.pending_attachment_batches.remove(&batch_id) else {
+            return;
+        };
+        let escaped: Vec<String> = batch.slots.into_iter().flatten().collect();
+        if !escaped.is_empty() {
+            let joined = escaped.join(" ");
+            if let Some(frame) = self.encode_paste_for_tab(&batch.tab_id, &joined) {
+                effects.outbound.push(frame);
+            }
+        }
+        if let Some(err_msg) = batch.first_error {
+            self.show_attachment_error(err_msg, effects);
+        }
+        self.mark_dirty();
+        effects.actions.push(ClientAction::Redraw);
+    }
+
     pub fn mark_dirty(&mut self) {
         self.dirty_gen = self.dirty_gen.saturating_add(1);
     }
@@ -1279,6 +1378,7 @@ impl WindowSessionView {
         self.pending_auto_attached_tab_id = None;
         self.last_sent_resize = None;
         self.sync_hold = SyncOutputHold::None;
+        self.clear_pending_attachments();
         let mut withdrawn = Vec::new();
         self.withdraw_all_notification_slots(&mut withdrawn);
         self.pending_actions.extend(withdrawn);
@@ -1487,7 +1587,7 @@ impl WindowSessionView {
             } => {
                 self.handle_formatter_sync(tab_id, sync_id, seq, cols, rows, &data, &mut effects)?;
             }
-            WireFrame::PtyInput { .. } => {}
+            WireFrame::PtyInput { .. } | WireFrame::AttachmentUpload { .. } => {}
         }
 
         Ok(effects)
@@ -1513,6 +1613,8 @@ impl WindowSessionView {
                 client_id,
                 search_url_template: _,
                 auto_attached_tab_id,
+                server_os,
+                max_attachment_bytes,
             } => {
                 if protocol_version != PROTOCOL_VERSION {
                     return Err(ClientViewError::ProtocolVersionMismatch {
@@ -1535,6 +1637,8 @@ impl WindowSessionView {
                 self.client_id = Some(client_id);
                 self.server_version = Some(server_version);
                 self.server_pid = Some(server_pid);
+                self.server_os = server_os;
+                self.max_attachment_bytes = max_attachment_bytes;
                 self.last_server_pid = Some(server_pid);
                 if !server_instance_id.is_empty() {
                     self.last_server_instance_id = Some(server_instance_id);
@@ -1919,6 +2023,62 @@ impl WindowSessionView {
                     body,
                     slot_id,
                 });
+            }
+            ServerControl::AttachmentUploaded {
+                request_id,
+                tab_id,
+                remote_path: _,
+                escaped_path,
+            } => {
+                if let Some((batch_id, slot_idx)) =
+                    self.attachment_request_to_batch.remove(&request_id)
+                {
+                    let ready = if let Some(batch) = self.pending_attachment_batches.get_mut(&batch_id) {
+                        if batch.tab_id == tab_id && slot_idx < batch.slots.len() {
+                            batch.slots[slot_idx] = Some(escaped_path);
+                        }
+                        batch.remaining = batch.remaining.saturating_sub(1);
+                        batch.remaining == 0
+                    } else {
+                        false
+                    };
+                    if ready {
+                        self.settle_attachment_batch(batch_id, effects);
+                    }
+                }
+            }
+            ServerControl::AttachmentUploadFailed {
+                request_id,
+                tab_id: _,
+                code: _,
+                message,
+            } => {
+                let lang = self.resolved_language();
+                let formatted = tf(
+                    lang,
+                    StrKey::AttachmentUploadFailed,
+                    &[("reason", message.as_str())],
+                );
+                if let Some((batch_id, _slot_idx)) =
+                    self.attachment_request_to_batch.remove(&request_id)
+                {
+                    let ready = if let Some(batch) = self.pending_attachment_batches.get_mut(&batch_id) {
+                        if batch.first_error.is_none() {
+                            batch.first_error = Some(formatted);
+                        }
+                        batch.remaining = batch.remaining.saturating_sub(1);
+                        batch.remaining == 0
+                    } else {
+                        false
+                    };
+                    if ready {
+                        self.settle_attachment_batch(batch_id, effects);
+                    }
+                } else {
+                    self.show_attachment_error(formatted, effects);
+                    self.mark_dirty();
+                    effects.actions.push(ClientAction::Redraw);
+                }
             }
             ServerControl::ClipboardWrite { tab_id: _, text } => {
                 effects.actions.push(ClientAction::CopyClipboard(text));
@@ -4008,6 +4168,7 @@ impl WindowSessionView {
         self.icon_picker_workspace = None;
         self.pending_stop_server_confirm = false;
         self.new_tab_press = None;
+        self.clear_pending_attachments();
         self.withdraw_all_notification_slots(&mut effects.actions);
         self.clear_url_hover_into(&mut effects.actions);
         self.clear_pending_remember_choice();
@@ -4260,6 +4421,8 @@ impl WindowSessionView {
         self.client_id = None;
         self.server_version = None;
         self.server_pid = None;
+        self.server_os = None;
+        self.max_attachment_bytes = None;
         self.last_server_pid = None;
         self.last_server_instance_id = None;
         self.first_snapshot_applied = false;
@@ -4292,6 +4455,7 @@ impl WindowSessionView {
         self.hovered_url = None;
         self.url_mouse_down = None;
         self.suppressed_url_mouse_down = false;
+        self.clear_pending_attachments();
         let mut withdrawn = Vec::new();
         self.withdraw_all_notification_slots(&mut withdrawn);
         self.pending_actions.extend(withdrawn);

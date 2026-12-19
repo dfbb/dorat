@@ -410,5 +410,21 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::NotifyFallbackBlockedBody => "Waiting for your response",
         StrKey::NotifyFallbackDoneBody => "Task completed",
         StrKey::NotifyFallbackFailedBody => "Task failed",
+
+        // Track 3: File Drop & Image Paste
+        StrKey::AttachmentErrorTitle => "Attachment Error",
+        StrKey::AttachmentTooLarge => "File exceeds the {limit} MiB upload limit.",
+        StrKey::AttachmentUnsupportedType => {
+            "Only PNG, JPEG, WebP, and GIF images can be uploaded to a remote session."
+        }
+        StrKey::AttachmentServerUnsupported => {
+            "The remote server does not support image uploads. Please upgrade dorat server."
+        }
+        StrKey::AttachmentUploadFailed => "Failed to upload image: {reason}",
+        StrKey::AttachmentLocalSaveFailed => "Failed to save clipboard image locally: {reason}",
+        StrKey::AttachmentClipboardDecodeFailed => "Failed to decode clipboard image.",
+        StrKey::AttachmentUploadCancelled => {
+            "Image upload was cancelled because the connection closed."
+        }
     }
 }

@@ -23,6 +23,7 @@ pub const TAG_PTY_OUTPUT: u8 = 0x03;
 pub const TAG_PTY_RESIZE_EVENT: u8 = 0x04;
 pub const TAG_SNAPSHOT_CHUNK: u8 = 0x05;
 pub const TAG_FORMATTER_SYNC: u8 = 0x06;
+pub const TAG_ATTACHMENT_UPLOAD: u8 = 0x07;
 pub const TAG_COMPRESSED_DEFLATE: u8 = 0x80;
 pub const TAG_FRAME_BATCH: u8 = 0x81;
 
@@ -225,6 +226,13 @@ pub enum WireFrame {
         rows: u16,
         data: Bytes,
     },
+    /// `[0x07][request_id: u64 LE][tab_id: str][filename_hint: str][raw_bytes...]`
+    AttachmentUpload {
+        request_id: u64,
+        tab_id: TabId,
+        filename_hint: String,
+        data: Bytes,
+    },
 }
 
 impl WireFrame {
@@ -333,6 +341,22 @@ fn encode_frame_inner(frame: &WireFrame) -> Result<Bytes, ProtocolError> {
             buf.put_slice(data);
             Ok(buf.freeze())
         }
+        WireFrame::AttachmentUpload {
+            request_id,
+            tab_id,
+            filename_hint,
+            data,
+        } => {
+            let mut buf = BytesMut::with_capacity(
+                1 + 8 + 2 + tab_id.len() + 2 + filename_hint.len() + data.len(),
+            );
+            buf.put_u8(TAG_ATTACHMENT_UPLOAD);
+            buf.put_u64_le(*request_id);
+            put_str(&mut buf, tab_id)?;
+            put_str(&mut buf, filename_hint)?;
+            buf.put_slice(data);
+            Ok(buf.freeze())
+        }
     }
 }
 
@@ -353,6 +377,7 @@ pub fn try_encode_frame(frame: &WireFrame) -> Result<Bytes, ProtocolError> {
 /// - Tag `0x04` (`PtyResizeEvent`): `[0x04][tab_id: str][seq: u64 LE][cols: u16 LE][rows: u16 LE][cell_w_px: u32 LE][cell_h_px: u32 LE]`
 /// - Tag `0x05` (`SnapshotChunk`): `[0x05][tab_id: str][sync_id: u64 LE][snapshot_seq: u64 LE][phase: u8][raw_bytes...]`
 /// - Tag `0x06` (`FormatterSync`): `[0x06][tab_id: str][sync_id: u64 LE][seq: u64 LE][cols: u16 LE][rows: u16 LE][raw_bytes...]`
+/// - Tag `0x07` (`AttachmentUpload`): `[0x07][request_id: u64 LE][tab_id: str][filename_hint: str][raw_bytes...]`
 ///
 /// All integers are Little-Endian; `str` is `u16 LE len` + UTF-8 bytes.
 pub fn encode_frame(frame: &WireFrame) -> Bytes {
@@ -488,6 +513,18 @@ pub fn decode_frame(input: &[u8]) -> Result<WireFrame, ProtocolError> {
                 seq,
                 cols,
                 rows,
+                data,
+            })
+        }
+        TAG_ATTACHMENT_UPLOAD => {
+            let request_id = cur.read_u64_le()?;
+            let tab_id = cur.read_str()?;
+            let filename_hint = cur.read_str()?;
+            let data = Bytes::copy_from_slice(cur.rest());
+            Ok(WireFrame::AttachmentUpload {
+                request_id,
+                tab_id,
+                filename_hint,
                 data,
             })
         }
@@ -922,6 +959,10 @@ pub enum ServerControl {
         search_url_template: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auto_attached_tab_id: Option<TabId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_os: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_attachment_bytes: Option<usize>,
     },
     StateSnapshot {
         workspaces: Vec<Workspace>,
@@ -967,6 +1008,20 @@ pub enum ServerControl {
         slot_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         category: Option<String>,
+    },
+    /// Unicast solely to the client that sent `WireFrame::AttachmentUpload`.
+    AttachmentUploaded {
+        request_id: u64,
+        tab_id: TabId,
+        remote_path: String,
+        escaped_path: String,
+    },
+    /// Unicast solely to the client that sent `WireFrame::AttachmentUpload`.
+    AttachmentUploadFailed {
+        request_id: u64,
+        tab_id: TabId,
+        code: String,
+        message: String,
     },
     ClipboardWrite {
         tab_id: TabId,

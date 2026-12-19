@@ -144,6 +144,8 @@ impl MockWsHarness {
                     client_id: 1,
                     search_url_template: None,
                     auto_attached_tab_id: None,
+                    server_os: None,
+                    max_attachment_bytes: None,
                 })
                 .unwrap();
                 let _ = sink.send(Message::Binary(encode_frame(&welcome))).await;
@@ -2901,6 +2903,8 @@ fn test_settings_remote_login_logout_flip_and_save_on_success_remembered_url() {
                                 client_id: 1,
                                 search_url_template: None,
                                 auto_attached_tab_id: None,
+                                server_os: None,
+                                max_attachment_bytes: None,
                             }).unwrap();
                             let snap = WireFrame::server_control(&ServerControl::StateSnapshot {
                                 workspaces: vec![make_workspace("ws-ok", Some("RemoteOk"), &["t1"])],

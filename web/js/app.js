@@ -293,6 +293,278 @@ export function resolveTabStatusIcon(tab) {
 }
 
 /**
+ * Detect supported image format strictly from magic bytes (PNG, JPEG, WebP, GIF).
+ * Returns `{ ext, mime }` or `null` for unsupported / truncated / non-image payloads.
+ */
+export function detectImageFormat(input) {
+    let bytes;
+    if (input instanceof Uint8Array) {
+        bytes = input;
+    } else if (input instanceof ArrayBuffer) {
+        bytes = new Uint8Array(input);
+    } else if (ArrayBuffer.isView(input)) {
+        bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    } else {
+        return null;
+    }
+    if (bytes.byteLength >= 8) {
+        if (
+            bytes[0] === 0x89 &&
+            bytes[1] === 0x50 &&
+            bytes[2] === 0x4e &&
+            bytes[3] === 0x47 &&
+            bytes[4] === 0x0d &&
+            bytes[5] === 0x0a &&
+            bytes[6] === 0x1a &&
+            bytes[7] === 0x0a
+        ) {
+            return { ext: "png", mime: "image/png" };
+        }
+    }
+    if (bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+        return { ext: "jpg", mime: "image/jpeg" };
+    }
+    if (bytes.byteLength >= 6) {
+        const isGif87 =
+            bytes[0] === 0x47 &&
+            bytes[1] === 0x49 &&
+            bytes[2] === 0x46 &&
+            bytes[3] === 0x38 &&
+            bytes[4] === 0x37 &&
+            bytes[5] === 0x61;
+        const isGif89 =
+            bytes[0] === 0x47 &&
+            bytes[1] === 0x49 &&
+            bytes[2] === 0x46 &&
+            bytes[3] === 0x38 &&
+            bytes[4] === 0x39 &&
+            bytes[5] === 0x61;
+        if (isGif87 || isGif89) {
+            return { ext: "gif", mime: "image/gif" };
+        }
+    }
+    if (bytes.byteLength >= 12) {
+        const isRiff =
+            bytes[0] === 0x52 &&
+            bytes[1] === 0x49 &&
+            bytes[2] === 0x46 &&
+            bytes[3] === 0x46;
+        const isWebp =
+            bytes[8] === 0x57 &&
+            bytes[9] === 0x45 &&
+            bytes[10] === 0x42 &&
+            bytes[11] === 0x50;
+        if (isRiff && isWebp) {
+            return { ext: "webp", mime: "image/webp" };
+        }
+    }
+    return null;
+}
+
+/**
+ * Extract clipboard image files from a `ClipboardEvent.clipboardData`.
+ * Preserves normal text paste priority: returns `[]` whenever `text/plain` is non-empty.
+ */
+export function extractClipboardImageFiles(clipboardData) {
+    if (!clipboardData) {
+        return [];
+    }
+    const plainText =
+        typeof clipboardData.getData === "function"
+            ? clipboardData.getData("text/plain") || ""
+            : "";
+    if (plainText.length > 0) {
+        return [];
+    }
+    const out = [];
+    const seen = new Set();
+    const items = clipboardData.items ? Array.from(clipboardData.items) : [];
+    for (const item of items) {
+        if (!item || item.kind !== "file") {
+            continue;
+        }
+        const itemType = typeof item.type === "string" ? item.type.toLowerCase() : "";
+        const file = typeof item.getAsFile === "function" ? item.getAsFile() : null;
+        if (!file || seen.has(file)) {
+            continue;
+        }
+        const fileType = (typeof file.type === "string" ? file.type : itemType).toLowerCase();
+        if (
+            fileType.startsWith("image/") ||
+            (!fileType && IMAGE_EXT_RE.test(typeof file.name === "string" ? file.name : ""))
+        ) {
+            seen.add(file);
+            out.push(file);
+        }
+    }
+    if (out.length === 0 && clipboardData.files) {
+        for (const file of Array.from(clipboardData.files)) {
+            if (!file || seen.has(file)) {
+                continue;
+            }
+            const fileType = (typeof file.type === "string" ? file.type : "").toLowerCase();
+            if (
+                fileType.startsWith("image/") ||
+                (!fileType && IMAGE_EXT_RE.test(typeof file.name === "string" ? file.name : ""))
+            ) {
+                seen.add(file);
+                out.push(file);
+            }
+        }
+    }
+    return out;
+}
+
+/**
+ * Track ordered multi-image attachment upload batches across out-of-order
+ * `attachment_uploaded` / `attachment_upload_failed` server responses and disconnects.
+ */
+export function createAttachmentBatchTracker({ onComplete, onError, onCancel } = {}) {
+    let nextBatchId = 1;
+    let nextRequestId = 1;
+    const batches = new Map();
+    const requestToSlot = new Map();
+
+    function createBatch(tabId, slotCount) {
+        const count = Math.max(0, Math.floor(Number(slotCount) || 0));
+        if (!tabId || count === 0) {
+            return { batchId: null, requestIds: [] };
+        }
+        const batchId = nextBatchId++;
+        const requestIds = [];
+        for (let i = 0; i < count; i += 1) {
+            const reqId = nextRequestId++;
+            requestIds.push(reqId);
+            requestToSlot.set(reqId, { batchId, slotIndex: i });
+        }
+        batches.set(batchId, {
+            batchId,
+            tabId,
+            requestIds,
+            results: new Array(count).fill(null),
+            settledCount: 0,
+            firstError: null,
+        });
+        return { batchId, requestIds };
+    }
+
+    function finalizeBatchIfReady(batch) {
+        if (batch.settledCount < batch.requestIds.length) {
+            return;
+        }
+        batches.delete(batch.batchId);
+        for (const reqId of batch.requestIds) {
+            requestToSlot.delete(reqId);
+        }
+        const escapedPaths = [];
+        for (const entry of batch.results) {
+            if (entry && entry.ok && entry.escapedPath) {
+                escapedPaths.push(entry.escapedPath);
+            }
+        }
+        if (escapedPaths.length > 0) {
+            onComplete?.({
+                batchId: batch.batchId,
+                tabId: batch.tabId,
+                escapedPaths,
+                text: escapedPaths.join(" "),
+            });
+        }
+        if (batch.firstError) {
+            onError?.(batch.firstError);
+        }
+    }
+
+    function handleUploaded(msg) {
+        const reqId = msg?.request_id;
+        const slot = requestToSlot.get(reqId);
+        if (!slot) {
+            return false;
+        }
+        requestToSlot.delete(reqId);
+        const batch = batches.get(slot.batchId);
+        if (!batch) {
+            return false;
+        }
+        const escapedPath = typeof msg?.escaped_path === "string" ? msg.escaped_path.trim() : "";
+        if (escapedPath) {
+            batch.results[slot.slotIndex] = { ok: true, escapedPath };
+        } else {
+            batch.results[slot.slotIndex] = { ok: false };
+            if (!batch.firstError) {
+                batch.firstError = {
+                    batchId: batch.batchId,
+                    tabId: batch.tabId,
+                    requestId: reqId,
+                    code: "invalid_response",
+                    message: "",
+                };
+            }
+        }
+        batch.settledCount += 1;
+        finalizeBatchIfReady(batch);
+        return true;
+    }
+
+    function handleFailed(msg) {
+        const reqId = msg?.request_id;
+        const slot = requestToSlot.get(reqId);
+        if (!slot) {
+            return false;
+        }
+        requestToSlot.delete(reqId);
+        const batch = batches.get(slot.batchId);
+        if (!batch) {
+            return false;
+        }
+        batch.results[slot.slotIndex] = { ok: false };
+        if (!batch.firstError) {
+            batch.firstError = {
+                batchId: batch.batchId,
+                tabId: batch.tabId,
+                requestId: reqId,
+                code: typeof msg?.code === "string" ? msg.code : "upload_failed",
+                message: typeof msg?.message === "string" ? msg.message : "",
+            };
+        }
+        batch.settledCount += 1;
+        finalizeBatchIfReady(batch);
+        return true;
+    }
+
+    function cancelMatching(predicate, reason) {
+        let cancelledCount = 0;
+        for (const [batchId, batch] of Array.from(batches.entries())) {
+            if (!predicate(batch)) {
+                continue;
+            }
+            batches.delete(batchId);
+            for (const reqId of batch.requestIds) {
+                requestToSlot.delete(reqId);
+            }
+            cancelledCount += 1;
+        }
+        if (cancelledCount > 0) {
+            onCancel?.({ count: cancelledCount, reason });
+        }
+        return cancelledCount;
+    }
+
+    return {
+        createBatch,
+        handleUploaded,
+        handleFailed,
+        cancelForTab(tabId, reason = "tab_switched") {
+            return cancelMatching((batch) => batch.tabId === tabId, reason);
+        },
+        cancelAll(reason = "disconnected") {
+            return cancelMatching(() => true, reason);
+        },
+        hasPending: () => batches.size > 0,
+    };
+}
+
+/**
  * Manage Web `Notification` instances with slot overwrite via `tag: slot_id` and
  * automatic `.close()` withdrawal on tab switch, focus regain, or status clear.
  */
@@ -462,6 +734,8 @@ export function createInitialViewState() {
         pendingNewTabPrevIds: null,
         pendingNewTabWsId: null,
         searchUrlTemplate: DEFAULT_SEARCH_URL_TEMPLATE,
+        serverOs: null,
+        maxAttachmentBytes: 0,
         serverInfo: null,
         popoverOpen: false,
         iconPickerWsId: null,
@@ -1574,6 +1848,145 @@ function initApp() {
         );
     }
 
+    function formatAttachmentErrorMessage(code, message) {
+        if (code === "too_large") {
+            const limitMb = Math.max(
+                1,
+                Math.round((state.maxAttachmentBytes || 10 * 1024 * 1024) / (1024 * 1024)),
+            );
+            return t("attachment.too_large", { limit: limitMb });
+        }
+        if (code === "unsupported_type") {
+            return t("attachment.unsupported_type");
+        }
+        if (code === "server_unsupported") {
+            return t("attachment.server_unsupported");
+        }
+        return t("attachment.upload_failed", { reason: message || code || "upload_failed" });
+    }
+
+    const attachmentTracker = createAttachmentBatchTracker({
+        onComplete({ tabId, text }) {
+            if (!text || tabId !== state.viewedTabId || isAnyModalOpen()) {
+                return;
+            }
+            terminalPane?.paste(`${text} `);
+            if (!globalThis.matchMedia?.("(pointer: coarse)")?.matches) {
+                terminalPane?.focus();
+            }
+        },
+        onError(err) {
+            showErrorBanner(formatAttachmentErrorMessage(err?.code, err?.message));
+        },
+        onCancel({ reason }) {
+            if (reason === "disconnected") {
+                showErrorBanner(t("attachment.upload_cancelled"));
+            }
+        },
+    });
+
+    async function uploadImageFiles(files) {
+        if (!state.sessionActive || !state.viewedTabId || isAnyModalOpen() || !wsClient?.isConnected()) {
+            return;
+        }
+        const list = Array.isArray(files) ? files.slice(0, MAX_DROP_BATCH_FILES) : [];
+        if (list.length === 0) {
+            return;
+        }
+        const maxBytes = Number(state.maxAttachmentBytes) || 0;
+        if (maxBytes <= 0) {
+            showErrorBanner(t("attachment.server_unsupported"));
+            return;
+        }
+
+        const targetTabId = state.viewedTabId;
+        const limitMb = Math.max(1, Math.round(maxBytes / (1024 * 1024)));
+        const validItems = [];
+        let firstValidationError = null;
+
+        for (const file of list) {
+            if (!file) {
+                continue;
+            }
+            if (typeof file.size === "number" && file.size > maxBytes) {
+                if (!firstValidationError) {
+                    firstValidationError = t("attachment.too_large", { limit: limitMb });
+                }
+                continue;
+            }
+            let rawBytes;
+            try {
+                rawBytes = new Uint8Array(await file.arrayBuffer());
+            } catch {
+                if (!firstValidationError) {
+                    firstValidationError = t("attachment.upload_failed", { reason: "read_failed" });
+                }
+                continue;
+            }
+            if (rawBytes.byteLength === 0) {
+                if (!firstValidationError) {
+                    firstValidationError = t("attachment.unsupported_type");
+                }
+                continue;
+            }
+            if (rawBytes.byteLength > maxBytes) {
+                if (!firstValidationError) {
+                    firstValidationError = t("attachment.too_large", { limit: limitMb });
+                }
+                continue;
+            }
+            const fmt = detectImageFormat(rawBytes);
+            if (!fmt) {
+                if (!firstValidationError) {
+                    firstValidationError = t("attachment.unsupported_type");
+                }
+                continue;
+            }
+            const rawName = typeof file.name === "string" && file.name.trim() ? file.name.trim() : "";
+            const filenameHint = rawName || `clipboard.${fmt.ext}`;
+            validItems.push({ bytes: rawBytes, filenameHint });
+        }
+
+        if (validItems.length === 0) {
+            if (firstValidationError) {
+                showErrorBanner(firstValidationError);
+            }
+            return;
+        }
+        if (firstValidationError) {
+            showErrorBanner(firstValidationError);
+        }
+
+        // Bail if tab switched, modal opened, or disconnected while reading blobs.
+        if (
+            targetTabId !== state.viewedTabId ||
+            isAnyModalOpen() ||
+            !wsClient?.isConnected()
+        ) {
+            return;
+        }
+
+        const { requestIds } = attachmentTracker.createBatch(targetTabId, validItems.length);
+        for (let i = 0; i < validItems.length; i += 1) {
+            const reqId = requestIds[i];
+            const item = validItems[i];
+            const sent = wsClient.sendAttachmentUpload(
+                reqId,
+                targetTabId,
+                item.filenameHint,
+                item.bytes,
+            );
+            if (!sent) {
+                attachmentTracker.handleFailed({
+                    request_id: reqId,
+                    tab_id: targetTabId,
+                    code: "send_failed",
+                    message: t("attachment.upload_cancelled"),
+                });
+            }
+        }
+    }
+
     function renderStaticUiIcons() {
         dom.newTabBtn?.replaceChildren(createUiIconSvg("plus", 16));
         dom.settingsBtn?.replaceChildren(createUiIconSvg("settings", 16));
@@ -2228,6 +2641,9 @@ function initApp() {
                 ? ws.last_active_tab_id
                 : tabIds[0]) ?? null;
         state.viewedTabId = candidateTab;
+        if (prevTabId && prevTabId !== candidateTab) {
+            attachmentTracker.cancelForTab(prevTabId, "tab_switched");
+        }
         if (candidateTab) {
             const tab = state.tabsById.get(candidateTab);
             if (tab) {
@@ -2248,6 +2664,10 @@ function initApp() {
         if (state.renamingTabId && state.renamingTabId !== tabId) {
             state.renamingTabId = null;
             state.renamingDraftValue = null;
+        }
+        const prevTabId = state.viewedTabId;
+        if (prevTabId && prevTabId !== tabId) {
+            attachmentTracker.cancelForTab(prevTabId, "tab_switched");
         }
         state.viewedWorkspaceId = tab.workspace_id;
         state.viewedTabId = tabId;
@@ -2278,6 +2698,9 @@ function initApp() {
                 notificationManager.withdrawForTab(notifTabId);
             }
         }
+        if (prevViewedTabId && prevViewedTabId !== state.viewedTabId) {
+            attachmentTracker.cancelForTab(prevViewedTabId, "tab_switched");
+        }
 
         if (prevRenameWsId && !state.renameModalWsId) {
             closeWorkspaceRenameModal();
@@ -2299,6 +2722,14 @@ function initApp() {
             case "welcome": {
                 showErrorBanner("");
                 state.searchUrlTemplate = resolveWelcomeSearchTemplate(msg);
+                state.serverOs =
+                    typeof msg.server_os === "string" && msg.server_os.trim()
+                        ? msg.server_os.trim()
+                        : null;
+                state.maxAttachmentBytes =
+                    Number.isInteger(msg.max_attachment_bytes) && msg.max_attachment_bytes > 0
+                        ? msg.max_attachment_bytes
+                        : 0;
                 state.serverInfo = {
                     serverVersion: msg.server_version ?? "",
                     vtBuildId: msg.vt_build_id ?? "",
@@ -2378,6 +2809,14 @@ function initApp() {
                     renderTabStrip();
                 }
                 notificationManager.deliver(msg);
+                break;
+            }
+            case "attachment_uploaded": {
+                attachmentTracker.handleUploaded(msg);
+                break;
+            }
+            case "attachment_upload_failed": {
+                attachmentTracker.handleFailed(msg);
                 break;
             }
             case "clipboard_write": {
@@ -2539,7 +2978,11 @@ function initApp() {
                 },
                 onStatusChange(status) {
                     updateWsStatusDot(status);
+                    if (status === "disconnected" || status === "reconnecting") {
+                        attachmentTracker.cancelAll("disconnected");
+                    }
                     renderTabStrip();
+                    renderReopenTabButton();
                     renderWorkspacePopover();
                     if (state.settingsModalOpen) {
                         renderSettingsModalContent();
@@ -2589,6 +3032,7 @@ function initApp() {
         const fresh = createInitialViewState();
         Object.assign(state, fresh);
 
+        attachmentTracker.cancelAll("teardown");
         notificationManager.withdrawAll();
         wsClient?.disconnect();
         terminalPane?.resetSessionState();
@@ -2760,6 +3204,87 @@ function initApp() {
             openContextMenu(e.clientX, e.clientY, selectedText);
         } else {
             closeContextMenu();
+        }
+    });
+
+    // Track 3: Capture-phase clipboard image paste on #terminal-stage.
+    // Normal plain-text paste passes straight through to xterm.js untouched.
+    dom.terminalStage.addEventListener(
+        "paste",
+        (e) => {
+            if (!state.sessionActive || !state.viewedTabId || isAnyModalOpen()) {
+                return;
+            }
+            const imageFiles = extractClipboardImageFiles(e.clipboardData);
+            if (imageFiles.length === 0) {
+                return;
+            }
+            e.preventDefault();
+            e.stopPropagation();
+            void uploadImageFiles(imageFiles);
+        },
+        true,
+    );
+
+    // Track 3: Drag-and-drop image upload & plain text drop on #terminal-stage.
+    let dragEnterDepth = 0;
+    function setDropActive(active) {
+        const isActive = Boolean(active);
+        dom.terminalStage.classList.toggle("is-drop-active", isActive);
+        dom.terminalStage.classList.toggle("drop-active", isActive);
+        if (isActive) {
+            dom.terminalStage.dataset.dropHint = t("attachment.drop_hint");
+        } else {
+            delete dom.terminalStage.dataset.dropHint;
+        }
+    }
+
+    dom.terminalStage.addEventListener("dragenter", (e) => {
+        if (!state.sessionActive || !state.viewedTabId || isAnyModalOpen()) {
+            return;
+        }
+        e.preventDefault();
+        dragEnterDepth += 1;
+        setDropActive(true);
+    });
+
+    dom.terminalStage.addEventListener("dragover", (e) => {
+        if (!state.sessionActive || !state.viewedTabId || isAnyModalOpen()) {
+            return;
+        }
+        e.preventDefault();
+        if (e.dataTransfer) {
+            e.dataTransfer.dropEffect = "copy";
+        }
+        setDropActive(true);
+    });
+
+    dom.terminalStage.addEventListener("dragleave", () => {
+        dragEnterDepth = Math.max(0, dragEnterDepth - 1);
+        if (dragEnterDepth === 0) {
+            setDropActive(false);
+        }
+    });
+
+    dom.terminalStage.addEventListener("drop", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dragEnterDepth = 0;
+        setDropActive(false);
+        if (!state.sessionActive || !state.viewedTabId || isAnyModalOpen()) {
+            return;
+        }
+        const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+        if (files.length > 0) {
+            void uploadImageFiles(files);
+            return;
+        }
+        const plainText = e.dataTransfer?.getData?.("text/plain") || "";
+        if (plainText) {
+            terminalPane?.paste(plainText);
+            if (!globalThis.matchMedia?.("(pointer: coarse)")?.matches) {
+                terminalPane?.focus();
+            }
         }
     });
 

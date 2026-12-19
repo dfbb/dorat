@@ -354,5 +354,15 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::NotifyFallbackBlockedBody => "Ожидается ваш ответ",
         StrKey::NotifyFallbackDoneBody => "Задача выполнена",
         StrKey::NotifyFallbackFailedBody => "Задача завершилась с ошибкой",
+
+        // Track 3: File Drop & Image Paste
+        StrKey::AttachmentErrorTitle => "Ошибка вложения",
+        StrKey::AttachmentTooLarge => "Файл превышает ограничение загрузки в {limit} МиБ.",
+        StrKey::AttachmentUnsupportedType => "В удалённую сессию можно загружать только изображения PNG, JPEG, WebP и GIF.",
+        StrKey::AttachmentServerUnsupported => "Удалённый сервер не поддерживает загрузку изображений. Обновите dorat server.",
+        StrKey::AttachmentUploadFailed => "Не удалось загрузить изображение: {reason}",
+        StrKey::AttachmentLocalSaveFailed => "Не удалось сохранить изображение из буфера: {reason}",
+        StrKey::AttachmentClipboardDecodeFailed => "Не удалось декодировать изображение из буфера обмена.",
+        StrKey::AttachmentUploadCancelled => "Загрузка изображения отменена из-за закрытия соединения.",
     }
 }
