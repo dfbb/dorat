@@ -256,6 +256,99 @@ impl ConfirmCloseTabMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerSavingMode {
+    #[default]
+    Auto,
+    Off,
+    Always,
+}
+
+impl PowerSavingMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Off, Self::Always];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::Always => "always",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "off" => Some(Self::Off),
+            "always" => Some(Self::Always),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorStyleConfig {
+    #[default]
+    Block,
+    Bar,
+    Underline,
+    Hollow,
+}
+
+impl CursorStyleConfig {
+    pub const ALL: [Self; 4] = [Self::Block, Self::Bar, Self::Underline, Self::Hollow];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Block => "block",
+            Self::Bar => "bar",
+            Self::Underline => "underline",
+            Self::Hollow => "hollow",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "block" => Some(Self::Block),
+            "bar" => Some(Self::Bar),
+            "underline" => Some(Self::Underline),
+            "hollow" | "block_hollow" => Some(Self::Hollow),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorBlinkMode {
+    #[default]
+    Off,
+    Blink,
+    Breathing,
+}
+
+impl CursorBlinkMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Blink, Self::Breathing];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Blink => "blink",
+            Self::Breathing => "breathing",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "blink" => Some(Self::Blink),
+            "breathing" => Some(Self::Breathing),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HistoryConfig {
@@ -368,6 +461,14 @@ pub struct Config {
     pub shell: Option<String>,
     #[serde(default)]
     pub confirm_close_tab: ConfirmCloseTabMode,
+    #[serde(default)]
+    pub power_saving_mode: PowerSavingMode,
+    #[serde(default)]
+    pub cursor_style: CursorStyleConfig,
+    #[serde(default)]
+    pub cursor_blink: CursorBlinkMode,
+    #[serde(default = "default_true")]
+    pub smooth_scroll: bool,
     pub history: HistoryConfig,
     #[serde(default)]
     pub notifications: NotificationsConfig,
@@ -402,6 +503,10 @@ impl Default for Config {
             high_output_threshold_bytes_per_sec: DEFAULT_HIGH_OUTPUT_THRESHOLD_BYTES_PER_SEC,
             shell: None,
             confirm_close_tab: ConfirmCloseTabMode::default(),
+            power_saving_mode: PowerSavingMode::default(),
+            cursor_style: CursorStyleConfig::default(),
+            cursor_blink: CursorBlinkMode::default(),
+            smooth_scroll: true,
             history: HistoryConfig::default(),
             notifications: NotificationsConfig::default(),
             tasks: TaskDetectionConfig::default(),
@@ -545,6 +650,10 @@ pub enum ConfigPatch {
     ScrollbackMaxBytes(usize),
     Shell(Option<String>),
     ConfirmCloseTab(ConfirmCloseTabMode),
+    PowerSavingMode(PowerSavingMode),
+    CursorStyle(CursorStyleConfig),
+    CursorBlink(CursorBlinkMode),
+    SmoothScroll(bool),
     HistoryEnabled(bool),
     HistoryEncryptScrollback(bool),
     HistoryScreenMaxLines(usize),
@@ -579,6 +688,10 @@ impl fmt::Debug for ConfigPatch {
             Self::ScrollbackMaxBytes(v) => f.debug_tuple("ScrollbackMaxBytes").field(v).finish(),
             Self::Shell(v) => f.debug_tuple("Shell").field(v).finish(),
             Self::ConfirmCloseTab(v) => f.debug_tuple("ConfirmCloseTab").field(v).finish(),
+            Self::PowerSavingMode(v) => f.debug_tuple("PowerSavingMode").field(v).finish(),
+            Self::CursorStyle(v) => f.debug_tuple("CursorStyle").field(v).finish(),
+            Self::CursorBlink(v) => f.debug_tuple("CursorBlink").field(v).finish(),
+            Self::SmoothScroll(v) => f.debug_tuple("SmoothScroll").field(v).finish(),
             Self::HistoryEnabled(v) => f.debug_tuple("HistoryEnabled").field(v).finish(),
             Self::HistoryEncryptScrollback(v) => {
                 f.debug_tuple("HistoryEncryptScrollback").field(v).finish()
@@ -831,6 +944,43 @@ pub fn parse_config_lenient(text: &str) -> (Config, Vec<ConfigWarning>) {
                     ),
                 },
                 None => push_warn(&mut warnings, "confirm_close_tab", "expected a string"),
+            },
+            "power_saving_mode" => match val.as_str() {
+                Some(s) => match PowerSavingMode::parse(s) {
+                    Some(mode) => cfg.power_saving_mode = mode,
+                    None => push_warn(
+                        &mut warnings,
+                        "power_saving_mode",
+                        "expected 'auto', 'off', or 'always'",
+                    ),
+                },
+                None => push_warn(&mut warnings, "power_saving_mode", "expected a string"),
+            },
+            "cursor_style" => match val.as_str() {
+                Some(s) => match CursorStyleConfig::parse(s) {
+                    Some(style) => cfg.cursor_style = style,
+                    None => push_warn(
+                        &mut warnings,
+                        "cursor_style",
+                        "expected 'block', 'bar', 'underline', or 'hollow'",
+                    ),
+                },
+                None => push_warn(&mut warnings, "cursor_style", "expected a string"),
+            },
+            "cursor_blink" => match val.as_str() {
+                Some(s) => match CursorBlinkMode::parse(s) {
+                    Some(mode) => cfg.cursor_blink = mode,
+                    None => push_warn(
+                        &mut warnings,
+                        "cursor_blink",
+                        "expected 'off', 'blink', or 'breathing'",
+                    ),
+                },
+                None => push_warn(&mut warnings, "cursor_blink", "expected a string"),
+            },
+            "smooth_scroll" => match val.as_bool() {
+                Some(b) => cfg.smooth_scroll = b,
+                None => push_warn(&mut warnings, "smooth_scroll", "expected a boolean"),
             },
             "history" => match val.as_table() {
                 Some(history_table) => {
@@ -1416,6 +1566,26 @@ fn materialize_missing_defaults(doc: &mut DocumentMut, defaults: &Config) {
         "confirm_close_tab",
         EditValue::from(defaults.confirm_close_tab.as_str()),
     );
+    insert_root_if_missing(
+        root,
+        "power_saving_mode",
+        EditValue::from(defaults.power_saving_mode.as_str()),
+    );
+    insert_root_if_missing(
+        root,
+        "cursor_style",
+        EditValue::from(defaults.cursor_style.as_str()),
+    );
+    insert_root_if_missing(
+        root,
+        "cursor_blink",
+        EditValue::from(defaults.cursor_blink.as_str()),
+    );
+    insert_root_if_missing(
+        root,
+        "smooth_scroll",
+        EditValue::from(defaults.smooth_scroll),
+    );
 
     // [history]
     insert_section_key_if_missing(
@@ -1714,6 +1884,34 @@ fn apply_patch(doc: &mut DocumentMut, patch: ConfigPatch) {
                 doc.as_table_mut(),
                 "confirm_close_tab",
                 EditValue::from(mode.as_str()),
+            );
+        }
+        ConfigPatch::PowerSavingMode(mode) => {
+            set_table_value_preserving_decor(
+                doc.as_table_mut(),
+                "power_saving_mode",
+                EditValue::from(mode.as_str()),
+            );
+        }
+        ConfigPatch::CursorStyle(style) => {
+            set_table_value_preserving_decor(
+                doc.as_table_mut(),
+                "cursor_style",
+                EditValue::from(style.as_str()),
+            );
+        }
+        ConfigPatch::CursorBlink(mode) => {
+            set_table_value_preserving_decor(
+                doc.as_table_mut(),
+                "cursor_blink",
+                EditValue::from(mode.as_str()),
+            );
+        }
+        ConfigPatch::SmoothScroll(enabled) => {
+            set_table_value_preserving_decor(
+                doc.as_table_mut(),
+                "smooth_scroll",
+                EditValue::from(enabled),
             );
         }
         ConfigPatch::HistoryEnabled(enabled) => {

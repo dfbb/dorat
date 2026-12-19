@@ -387,5 +387,27 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsHistoryEncryptOn => "스크롤백 저장 시 암호화: 켜짐",
         StrKey::SettingsHistoryEncryptOff => "스크롤백 저장 시 암호화: 꺼짐",
         StrKey::SettingsHistoryEncryptHint => "저장된 화면 스크롤백(체크포인트 및 WAL)을 AES-256-GCM으로 암호화합니다. 셸 명령 기록은 암호화되지 않습니다.",
+
+        // Track 6: Power, Cursor & Smooth Scroll
+        StrKey::SettingsCursorCardTitle => "커서",
+        StrKey::SettingsCursorStyleLabel => "기본 스타일",
+        StrKey::SettingsCursorStyleBlock => "블록",
+        StrKey::SettingsCursorStyleBar => "세로 막대",
+        StrKey::SettingsCursorStyleUnderline => "밑줄",
+        StrKey::SettingsCursorStyleHollow => "빈 블록",
+        StrKey::SettingsCursorBlinkLabel => "깜박임 모드",
+        StrKey::SettingsCursorBlinkOff => "끄기",
+        StrKey::SettingsCursorBlinkClassic => "깜박임",
+        StrKey::SettingsCursorBlinkBreathing => "숨쉬기",
+        StrKey::SettingsPerformanceCardTitle => "스크롤 및 전원",
+        StrKey::SettingsSmoothScrollLabel => "부드러운 서브행 스크롤",
+        StrKey::SettingsPowerSavingLabel => "절전 모드",
+        StrKey::SettingsPowerSavingAuto => "자동",
+        StrKey::SettingsPowerSavingOff => "끄기",
+        StrKey::SettingsPowerSavingAlways => "항상",
+        StrKey::SettingsPowerTierActive => "활성 단계: {tier}",
+        StrKey::PowerTierFull => "최고 성능",
+        StrKey::PowerTierReduced => "절전 (60 Hz)",
+        StrKey::PowerTierSaver => "배터리 절약 (30 Hz)",
     }
 }

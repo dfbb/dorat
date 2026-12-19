@@ -387,5 +387,27 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsHistoryEncryptOn => "Chiffrement de l'historique d'écran : Activé",
         StrKey::SettingsHistoryEncryptOff => "Chiffrement de l'historique d'écran : Désactivé",
         StrKey::SettingsHistoryEncryptHint => "Chiffre l'historique d'écran persisté (instantanés et WAL) avec AES-256-GCM. L'historique du shell n'est pas chiffré.",
+
+        // Track 6: Power, Cursor & Smooth Scroll
+        StrKey::SettingsCursorCardTitle => "Curseur",
+        StrKey::SettingsCursorStyleLabel => "Style par défaut",
+        StrKey::SettingsCursorStyleBlock => "Bloc",
+        StrKey::SettingsCursorStyleBar => "Barre",
+        StrKey::SettingsCursorStyleUnderline => "Souligné",
+        StrKey::SettingsCursorStyleHollow => "Bloc creux",
+        StrKey::SettingsCursorBlinkLabel => "Clignotement",
+        StrKey::SettingsCursorBlinkOff => "Désactivé",
+        StrKey::SettingsCursorBlinkClassic => "Classique",
+        StrKey::SettingsCursorBlinkBreathing => "Respiration",
+        StrKey::SettingsPerformanceCardTitle => "Défilement et énergie",
+        StrKey::SettingsSmoothScrollLabel => "Défilement fluide sous-ligne",
+        StrKey::SettingsPowerSavingLabel => "Économie d'énergie",
+        StrKey::SettingsPowerSavingAuto => "Auto",
+        StrKey::SettingsPowerSavingOff => "Désactivée",
+        StrKey::SettingsPowerSavingAlways => "Toujours",
+        StrKey::SettingsPowerTierActive => "Mode actif : {tier}",
+        StrKey::PowerTierFull => "Performances maximales",
+        StrKey::PowerTierReduced => "Réduit (60 Hz)",
+        StrKey::PowerTierSaver => "Économie de batterie",
     }
 }

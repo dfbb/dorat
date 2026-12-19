@@ -1,11 +1,11 @@
 use std::sync::{Arc, Mutex};
 
 use dorat_vt::{
-    KeyAction, KeyEncoder, KeyInput, Mods, ProgramStatusKind, ProgramStatusState,
-    ProgressReportState, RenderDirty, RenderState, Rgb, RowWrapFlags, SelectionGranularity,
-    SemanticPromptEvent, SemanticPromptKind, SemanticPromptPromptKind, SnapshotError,
-    SnapshotRestore, Terminal, TerminalConfig, TerminalEvent, ThemeColors, default_palette_256,
-    vt_build_id,
+    CursorStyle, KeyAction, KeyEncoder, KeyInput, Mods, ProgramStatusKind, ProgramStatusState,
+    ProgressReportState, RenderDirty, RenderRow, RenderState, Rgb, RowWrapFlags,
+    SelectionGranularity, SemanticPromptEvent, SemanticPromptKind, SemanticPromptPromptKind,
+    SnapshotError, SnapshotRestore, Terminal, TerminalConfig, TerminalEvent, TerminalScrollbar,
+    ThemeColors, default_palette_256, vt_build_id,
 };
 
 #[test]
@@ -1381,4 +1381,223 @@ fn test_select_word_and_line_delimiters_cjk_softwrap_and_word_drag() {
         term.extract_active_selection_text().unwrap().as_deref(),
         Some("    indented alpha beta gamma\n\nlast_row_token")
     );
+}
+
+#[test]
+fn test_overscan_scrollbar_and_cursor_abi_constants() {
+    assert_eq!(
+        std::mem::size_of::<ghostty_vt_sys::GhosttyRenderStateOverscan>(),
+        4
+    );
+    assert_eq!(
+        std::mem::size_of::<ghostty_vt_sys::GhosttyTerminalScrollbar>(),
+        24
+    );
+    assert_eq!(
+        ghostty_vt_sys::GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE,
+        23
+    );
+    assert_eq!(
+        ghostty_vt_sys::GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK,
+        24
+    );
+    assert_eq!(ghostty_vt_sys::GHOSTTY_TERMINAL_DATA_SCROLLBAR, 9);
+    assert_eq!(ghostty_vt_sys::GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE, 32);
+    assert_eq!(ghostty_vt_sys::GHOSTTY_RENDER_STATE_OPT_OVERSCAN, 2);
+    assert_eq!(ghostty_vt_sys::GHOSTTY_RENDER_STATE_DATA_OVERSCAN, 20);
+    assert_eq!(ghostty_vt_sys::GHOSTTY_RENDER_STATE_ROW_DATA_VIEWPORT_Y, 6);
+
+    let empty = TerminalScrollbar::default();
+    assert!(empty.at_top());
+    assert!(empty.at_bottom());
+
+    let mid = TerminalScrollbar {
+        total: 100,
+        offset: 40,
+        len: 25,
+    };
+    assert!(!mid.at_top());
+    assert!(!mid.at_bottom());
+
+    let top = TerminalScrollbar {
+        total: 100,
+        offset: 0,
+        len: 25,
+    };
+    assert!(top.at_top());
+    assert!(!top.at_bottom());
+
+    let bottom = TerminalScrollbar {
+        total: 100,
+        offset: 75,
+        len: 25,
+    };
+    assert!(!bottom.at_top());
+    assert!(bottom.at_bottom());
+}
+
+#[test]
+fn default_cursor_style_and_blink_respect_decscusr_override() {
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("create terminal");
+    let mut rs = RenderState::new().expect("render state");
+
+    term.set_default_cursor_style(CursorStyle::Bar)
+        .expect("set default cursor style to Bar");
+    term.set_default_cursor_blink(true)
+        .expect("set default cursor blink to true");
+
+    let frame = rs.update(&term).expect("initial update");
+    assert_eq!(frame.cursor.style, CursorStyle::Bar);
+    assert!(frame.cursor.blinking);
+
+    // Explicit DECSCUSR steady block overrides configured default.
+    term.vt_write(b"\x1b[2 q");
+    let frame = rs.update(&term).expect("after DECSCUSR 2");
+    assert_eq!(frame.cursor.style, CursorStyle::Block);
+    assert!(!frame.cursor.blinking);
+
+    // Changing default style does not clobber explicit DECSCUSR override.
+    term.set_default_cursor_style(CursorStyle::BlockHollow)
+        .expect("set default cursor style to BlockHollow");
+    let frame = rs.update(&term).expect("after changing default style");
+    assert_eq!(frame.cursor.style, CursorStyle::Block);
+    assert!(!frame.cursor.blinking);
+
+    // DECSCUSR reset (CSI 0 q) restores the configured default style and blink.
+    term.vt_write(b"\x1b[0 q");
+    let frame = rs.update(&term).expect("after DECSCUSR 0");
+    assert_eq!(frame.cursor.style, CursorStyle::BlockHollow);
+    assert!(frame.cursor.blinking);
+
+    // Updating default blink while on default state takes effect immediately.
+    term.set_default_cursor_blink(false)
+        .expect("set default cursor blink to false");
+    let frame = rs.update(&term).expect("after disabling default blink");
+    assert_eq!(frame.cursor.style, CursorStyle::BlockHollow);
+    assert!(!frame.cursor.blinking);
+}
+
+#[test]
+fn render_state_overscan_splits_above_below_without_shifting_rows_data() {
+    fn row_text(row: &RenderRow) -> String {
+        row.cells
+            .iter()
+            .flat_map(|c| c.grapheme.iter().copied())
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 80,
+            rows: 5,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("create terminal");
+
+    for i in 0..20 {
+        if i + 1 < 20 {
+            term.vt_write(format!("ROW-{i:02}\r\n").as_bytes());
+        } else {
+            term.vt_write(format!("ROW-{i:02}").as_bytes());
+        }
+    }
+
+    let mut rs = RenderState::new().expect("render state");
+    rs.set_overscan(1, 1).expect("enable overscan (1, 1)");
+
+    // 1. At bottom of scrollback: overscan_above is present, overscan_below is None.
+    let frame = rs.update(&term).expect("update at bottom");
+    assert_eq!(frame.rows_data.len(), 5);
+    for (idx, row) in frame.rows_data.iter().enumerate() {
+        assert_eq!(row.y, idx as u16);
+    }
+    assert_eq!(row_text(&frame.rows_data[0]), "ROW-15");
+    assert_eq!(row_text(&frame.rows_data[4]), "ROW-19");
+    assert_eq!(
+        frame.overscan_above.as_ref().map(row_text).as_deref(),
+        Some("ROW-14")
+    );
+    assert!(frame.overscan_below.is_none());
+
+    let sb_bottom = term.scrollbar();
+    assert_eq!(sb_bottom.total, 20);
+    assert_eq!(sb_bottom.len, 5);
+    assert_eq!(sb_bottom.offset, 15);
+    assert!(sb_bottom.at_bottom());
+    assert!(!sb_bottom.at_top());
+    assert!(term.is_viewport_active());
+
+    // 2. Scrolled into the middle: both overscan_above and overscan_below are populated.
+    term.scroll_viewport_delta(-5).expect("scroll up 5");
+    let frame = rs.update(&term).expect("update in middle");
+    assert_eq!(frame.rows_data.len(), 5);
+    for (idx, row) in frame.rows_data.iter().enumerate() {
+        assert_eq!(row.y, idx as u16);
+    }
+    assert_eq!(row_text(&frame.rows_data[0]), "ROW-10");
+    assert_eq!(row_text(&frame.rows_data[4]), "ROW-14");
+    assert_eq!(
+        frame.overscan_above.as_ref().map(row_text).as_deref(),
+        Some("ROW-09")
+    );
+    assert_eq!(
+        frame.overscan_below.as_ref().map(row_text).as_deref(),
+        Some("ROW-15")
+    );
+
+    let sb_mid = term.scrollbar();
+    assert_eq!(sb_mid.offset, 10);
+    assert!(!sb_mid.at_top());
+    assert!(!sb_mid.at_bottom());
+    assert!(!term.is_viewport_active());
+
+    // 3. Scrolled to the very top: overscan_above is None, overscan_below is present.
+    term.scroll_viewport_delta(-100).expect("scroll to top");
+    let frame = rs.update(&term).expect("update at top");
+    assert_eq!(frame.rows_data.len(), 5);
+    for (idx, row) in frame.rows_data.iter().enumerate() {
+        assert_eq!(row.y, idx as u16);
+    }
+    assert_eq!(row_text(&frame.rows_data[0]), "ROW-00");
+    assert_eq!(row_text(&frame.rows_data[4]), "ROW-04");
+    assert!(frame.overscan_above.is_none());
+    assert_eq!(
+        frame.overscan_below.as_ref().map(row_text).as_deref(),
+        Some("ROW-05")
+    );
+
+    let sb_top = term.scrollbar();
+    assert_eq!(sb_top.offset, 0);
+    assert!(sb_top.at_top());
+    assert!(!sb_top.at_bottom());
+    assert!(!term.is_viewport_active());
+
+    // 4. Disabling overscan restores None for both sides even in the middle.
+    rs.set_overscan(0, 0).expect("disable overscan");
+    term.scroll_viewport_delta(5).expect("scroll down 5");
+    let frame = rs.update(&term).expect("update with overscan disabled");
+    assert_eq!(frame.rows_data.len(), 5);
+    for (idx, row) in frame.rows_data.iter().enumerate() {
+        assert_eq!(row.y, idx as u16);
+    }
+    assert_eq!(row_text(&frame.rows_data[0]), "ROW-05");
+    assert!(frame.overscan_above.is_none());
+    assert!(frame.overscan_below.is_none());
+
+    // 5. Scrolling back to bottom re-activates viewport.
+    term.scroll_viewport_bottom().expect("scroll to bottom");
+    assert!(term.scrollbar().at_bottom());
+    assert!(term.is_viewport_active());
 }

@@ -21,7 +21,8 @@ pub use snapshot::{FramedSnapshot, SnapshotError, SnapshotRestore};
 pub use terminal::{
     ProgramStatusKind, ProgramStatusReport, ProgramStatusState, ProgressReportState, RowWrapFlags,
     SelectionGranularity, SemanticPromptEvent, SemanticPromptKind, SemanticPromptPromptKind,
-    Terminal, TerminalConfig, TerminalEvent, ThemeColors, ViewportCellInfo, VtError,
+    Terminal, TerminalConfig, TerminalEvent, TerminalScrollbar, ThemeColors, ViewportCellInfo,
+    VtError,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

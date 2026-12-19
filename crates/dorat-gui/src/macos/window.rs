@@ -21,6 +21,7 @@ use dorat_core::config::{Config, load_config_lenient};
 use dorat_core::history_format::{WindowGeometry, load_window_geometry, save_window_geometry};
 use dorat_core::i18n::{Language, StrKey, t, tf};
 use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods, KeybindingsConfig};
+use dorat_core::power::{PowerPolicyState, PowerPolicyUpdate};
 use dorat_core::protocol::ClientKind;
 use dorat_core::security::NormalizedRemoteUrl;
 use dorat_core::workspace::{TabId, WorkspaceId};
@@ -48,6 +49,7 @@ use objc2_quartz_core::CALayer;
 use crate::icons_atlas::{app_icon_png_for_workspace, resolve_workspace_app_icon_index};
 use crate::macos::metal::MetalRenderer;
 use crate::macos::notifications::MacNotificationCenter;
+use crate::macos::power::{MacPowerMonitor, read_system_power_snapshot};
 use crate::single_instance::{
     SingleInstanceBindError, SingleInstanceCmd, SingleInstanceServer, try_notify_existing_gui,
 };
@@ -90,6 +92,10 @@ struct WindowEntry {
     sync_hold_timer_scheduled: bool,
     status_anim_deadline: Option<Instant>,
     status_anim_seq: u64,
+    last_present_at: Option<Instant>,
+    frame_pace_deadline: Option<Instant>,
+    frame_pace_seq: u64,
+    bypass_next_frame_pace: bool,
     deferred_retry_scheduled: Arc<AtomicBool>,
     last_has_exit_banner: bool,
     config: Config,
@@ -159,10 +165,13 @@ struct AppState {
     cached_monospace_fonts: Option<Vec<String>>,
     cached_all_fonts: Option<Vec<String>>,
     geometry_save_seq: u64,
+    power_policy: PowerPolicyState,
+    power_debounce_seq: u64,
     app_quitting_confirmed: bool,
     launch_error: Option<GuiError>,
     menu_handler: Option<Retained<DoratMenuHandler>>,
     notification_center: Option<MacNotificationCenter>,
+    _power_monitor: Option<MacPowerMonitor>,
     _app_delegate: Option<Retained<DoratAppDelegate>>,
     _single_instance: Option<SingleInstanceServer>,
 }
@@ -270,6 +279,13 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
         mtm,
     );
 
+    let initial_power_policy = PowerPolicyState::new(
+        initial_config.power_saving_mode,
+        read_system_power_snapshot(),
+    );
+    let power_monitor = MacPowerMonitor::new(Arc::new(|| {
+        handle_power_event(false);
+    }));
     let notification_center = MacNotificationCenter::new(Arc::new(|tab_id| {
         focus_tab_from_notification(tab_id);
     }));
@@ -291,10 +307,13 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
             cached_monospace_fonts: None,
             cached_all_fonts: None,
             geometry_save_seq: 0,
+            power_policy: initial_power_policy,
+            power_debounce_seq: 0,
             app_quitting_confirmed: false,
             launch_error: None,
             menu_handler: Some(menu_handler),
             notification_center: Some(notification_center),
+            _power_monitor: Some(power_monitor),
             _app_delegate: Some(app_delegate),
             _single_instance: Some(single_instance),
         });
@@ -309,6 +328,7 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
     // Cleanly tear down remaining window runtimes and single-instance socket if AppKit returns.
     let launch_error = APP_STATE.with(|cell| {
         if let Some(mut state) = cell.borrow_mut().take() {
+            state._power_monitor.take();
             state.notification_center.take();
             state._single_instance.take();
             for (_, entry) in state.windows.drain() {
@@ -1139,6 +1159,7 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
         history_dir,
         cascade_pt,
         cascade_index,
+        initial_power_tier,
     ) = with_app_state(|state| {
         let id = state.next_window_id;
         state.next_window_id += 1;
@@ -1151,6 +1172,7 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
             state.opts.history_dir.clone(),
             state.cascade_point,
             state.windows.len(),
+            state.power_policy.tier(),
         )
     })
     .ok_or_else(|| GuiError::Platform("AppState not initialized".to_string()))?;
@@ -1313,6 +1335,7 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
 
     let is_dark = detect_dark_appearance(&view);
     runtime.set_appearance(is_dark);
+    runtime.set_power_tier(initial_power_tier);
     runtime.set_ui_font_metrics(ui_metrics.cell_w_pt(), ui_metrics.cell_h_pt());
 
     let bounds = view.bounds();
@@ -1341,6 +1364,10 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
         sync_hold_timer_scheduled: false,
         status_anim_deadline: None,
         status_anim_seq: 0,
+        last_present_at: None,
+        frame_pace_deadline: None,
+        frame_pace_seq: 0,
+        bypass_next_frame_pace: true,
         deferred_retry_scheduled: Arc::new(AtomicBool::new(false)),
         last_has_exit_banner: false,
         config: local_config,
@@ -1504,6 +1531,112 @@ fn reconcile_status_anim_wake(entry: &mut WindowEntry, now: Instant) {
     }
 }
 
+/// Schedules a coalesced one-shot wakeup for continuous frame pacing in `Reduced`/`Saver` tiers.
+fn schedule_frame_pace_wake(entry: &mut WindowEntry, now: Instant, remaining: Duration) {
+    let delay_ns = (remaining.as_nanos() as i64).clamp(1_000_000, 100_000_000);
+    let target_deadline = now + Duration::from_nanos(delay_ns as u64);
+    if let Some(existing) = entry.frame_pace_deadline
+        && existing <= target_deadline
+    {
+        return;
+    }
+    entry.frame_pace_deadline = Some(target_deadline);
+    entry.frame_pace_seq = entry.frame_pace_seq.wrapping_add(1);
+    let seq = entry.frame_pace_seq;
+    let window_id = entry.id;
+    let wake_pending = Arc::clone(&entry.wake_pending);
+    let when = DispatchTime::NOW.time(delay_ns);
+    if DispatchQueue::main()
+        .after(when, move || {
+            let should_wake = with_app_state(|state| {
+                let Some(e) = state.windows.get_mut(&window_id) else {
+                    return false;
+                };
+                if e.frame_pace_seq != seq {
+                    return false;
+                }
+                e.frame_pace_deadline = None;
+                e.is_visible
+            })
+            .unwrap_or(false);
+            if should_wake && !wake_pending.swap(true, Ordering::SeqCst) {
+                process_window_wake(window_id);
+            }
+        })
+        .is_err()
+    {
+        entry.frame_pace_deadline = None;
+    }
+}
+
+fn apply_power_policy_update_locked(state: &mut AppState, upd: PowerPolicyUpdate, now: Instant) {
+    state.power_debounce_seq = state.power_debounce_seq.wrapping_add(1);
+    if let Some(deadline) = upd.debounce_deadline {
+        let seq = state.power_debounce_seq;
+        let remaining = deadline.saturating_duration_since(now);
+        let delay_ns = (remaining.as_nanos() as i64).clamp(1_000_000, 10_000_000_000);
+        let when = DispatchTime::NOW.time(delay_ns);
+        let _ = DispatchQueue::main().after(when, move || {
+            let flush_now = Instant::now();
+            with_app_state(|s| {
+                if s.power_debounce_seq != seq {
+                    return;
+                }
+                let flushed = s.power_policy.flush_debounce(flush_now);
+                apply_power_policy_update_locked(s, flushed, flush_now);
+            });
+        });
+    }
+
+    if upd.tier_changed {
+        for entry in state.windows.values_mut() {
+            entry.runtime.set_power_tier(upd.tier);
+            reconcile_status_anim_wake(entry, now);
+        }
+    }
+}
+
+fn handle_power_event(immediate: bool) {
+    let now = Instant::now();
+    let snap = read_system_power_snapshot();
+    with_app_state(|state| {
+        let upd = if immediate {
+            state.power_policy.apply_immediate(snap)
+        } else {
+            state.power_policy.update_snapshot(snap, now)
+        };
+        apply_power_policy_update_locked(state, upd, now);
+    });
+}
+
+fn focus_tab_from_notification(tab_id: TabId) {
+    let target = with_app_state(|state| {
+        let wid = state
+            .active_window_id
+            .filter(|id| state.windows.contains_key(id))
+            .or_else(|| state.windows.keys().next().copied())?;
+        let entry = state.windows.get_mut(&wid)?;
+        entry.is_visible = true;
+        entry.bypass_next_frame_pace = true;
+        let (vp, cell) = entry_viewport_and_cell(entry);
+        Some((entry.window.clone(), Arc::clone(&entry.runtime), vp, cell))
+    })
+    .flatten();
+
+    if let Some((window, rt, vp, cell)) = target {
+        if window.isMiniaturized() {
+            window.deminiaturize(None);
+        }
+        window.makeKeyAndOrderFront(None);
+        if let Some(mtm) = MainThreadMarker::new() {
+            let app = NSApplication::sharedApplication(mtm);
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        }
+        rt.handle_hit_target(HitTarget::Tab(tab_id), vp, cell);
+    }
+}
+
 /// Schedules an asynchronous main-queue render wakeup for IMK callbacks (`insertText:`,
 /// `setMarkedText:`, `unmarkText`) invoked outside `keyDown:` so Metal/IOSurface work
 /// never blocks an active InputMethodKit Mach port reply.
@@ -1621,23 +1754,27 @@ fn compute_window_visible(window: &NSWindow) -> bool {
 }
 
 fn handle_visibility_event(wid: u64, force_repaint: bool) {
-    let should_wake = with_app_state(|state| {
+    let (should_wake, became_visible) = with_app_state(|state| {
         let Some(entry) = state.windows.get_mut(&wid) else {
-            return false;
+            return (false, false);
         };
         let visible = compute_window_visible(&entry.window);
         let became_visible = visible && !entry.is_visible;
         entry.is_visible = visible;
         if force_repaint || became_visible {
             entry.needs_surface_repaint = true;
+            entry.bypass_next_frame_pace = true;
         }
-        if visible && (became_visible || force_repaint) {
-            return !entry.wake_pending.swap(true, Ordering::SeqCst);
-        }
-        false
+        let wake = visible
+            && (became_visible || force_repaint)
+            && !entry.wake_pending.swap(true, Ordering::SeqCst);
+        (wake, became_visible)
     })
-    .unwrap_or(false);
+    .unwrap_or((false, false));
 
+    if became_visible {
+        handle_power_event(true);
+    }
     if should_wake {
         DispatchQueue::main().exec_async(move || {
             process_window_wake(wid);
@@ -1740,33 +1877,6 @@ fn detect_dark_appearance(view: &NSView) -> bool {
     let appearance = view.effectiveAppearance();
     let name = appearance.name().to_string();
     name.contains("Dark")
-}
-
-fn focus_tab_from_notification(tab_id: TabId) {
-    let target = with_app_state(|state| {
-        let wid = state
-            .active_window_id
-            .filter(|id| state.windows.contains_key(id))
-            .or_else(|| state.windows.keys().next().copied())?;
-        let entry = state.windows.get_mut(&wid)?;
-        entry.is_visible = true;
-        let (vp, cell) = entry_viewport_and_cell(entry);
-        Some((entry.window.clone(), Arc::clone(&entry.runtime), vp, cell))
-    })
-    .flatten();
-
-    if let Some((window, rt, vp, cell)) = target {
-        if window.isMiniaturized() {
-            window.deminiaturize(None);
-        }
-        window.makeKeyAndOrderFront(None);
-        if let Some(mtm) = MainThreadMarker::new() {
-            let app = NSApplication::sharedApplication(mtm);
-            #[allow(deprecated)]
-            app.activateIgnoringOtherApps(true);
-        }
-        rt.handle_hit_target(HitTarget::Tab(tab_id), vp, cell);
-    }
 }
 
 fn process_window_wake(window_id: u64) {
@@ -2316,6 +2426,13 @@ fn apply_config_change(
 
         let should_rebuild_menu = keybindings_changed || language_changed;
         let _ = (menu_handler, allow_stop_server);
+        let power_mode = cfg.power_saving_mode;
+
+        if state.power_policy.mode() != power_mode {
+            let now = Instant::now();
+            let upd = state.power_policy.set_mode(power_mode);
+            apply_power_policy_update_locked(state, upd, now);
+        }
 
         Some((ui_metrics_update, font_resize_info, should_rebuild_menu))
     })
@@ -2399,6 +2516,21 @@ fn render_window(window_id: u64, force: bool) {
             return None;
         }
 
+        let min_interval_ms = entry.runtime.power_tier().targets().min_frame_interval_ms;
+        if min_interval_ms > 0
+            && !force
+            && !entry.bypass_next_frame_pace
+            && let Some(last_at) = entry.last_present_at
+        {
+            let min_interval = Duration::from_millis(min_interval_ms);
+            let elapsed = now.saturating_duration_since(last_at);
+            if elapsed < min_interval {
+                schedule_frame_pace_wake(entry, now, min_interval - elapsed);
+                reconcile_status_anim_wake(entry, now);
+                return None;
+            }
+        }
+
         let force_prepare = entry.needs_surface_repaint;
         let prepared = match entry.runtime.prepare_scene_at(
             PlatformChrome::MacOs,
@@ -2477,6 +2609,9 @@ fn render_window(window_id: u64, force: bool) {
                 entry.submitted_gen = prepared.dirty_gen;
                 entry.submitted_key = Some(prepared.key);
                 entry.needs_surface_repaint = false;
+                entry.last_present_at = Some(now);
+                entry.bypass_next_frame_pace = false;
+                entry.frame_pace_deadline = None;
             }
             Ok(false) => {
                 // All IOSurface slots are currently in-flight or held by WindowServer.
@@ -2735,6 +2870,11 @@ define_class!(
             });
         }
 
+        #[unsafe(method(applicationDidBecomeActive:))]
+        fn did_become_active(&self, _notification: &NSNotification) {
+            handle_power_event(true);
+        }
+
         #[unsafe(method(applicationSupportsSecureRestorableState:))]
         fn supports_secure_restorable_state(&self, _app: &NSApplication) -> bool {
             true
@@ -2794,6 +2934,7 @@ define_class!(
         fn will_terminate(&self, _notification: &NSNotification) {
             save_all_window_geometries();
             with_app_state(|state| {
+                state._power_monitor.take();
                 state.notification_center.take();
                 state._single_instance.take();
                 for (_, entry) in state.windows.drain() {
@@ -3127,6 +3268,7 @@ define_class!(
                     if compute_window_visible(&entry.window) {
                         entry.is_visible = true;
                     }
+                    entry.bypass_next_frame_pace = true;
                     let (vp, _) = entry_viewport_and_cell(entry);
                     let cell = entry.committed_cell_pt_for_min_size();
                     entry.runtime.on_focus_change(true, vp, cell);
@@ -3177,6 +3319,7 @@ define_class!(
             let wid = self.ivars().window_id.get();
             with_app_state(|state| {
                 if let Some(entry) = state.windows.get_mut(&wid) {
+                    entry.bypass_next_frame_pace = true;
                     if entry.preview_font_family.is_some() {
                         entry.preview_resized_dirty = true;
                     } else {
@@ -3429,8 +3572,12 @@ define_class!(
             let Some(key_code) = macos_event_to_key_code(event) else {
                 return false;
             };
-            let rt = with_app_state(|s| s.windows.get(&wid).map(|e| Arc::clone(&e.runtime)))
-                .flatten();
+            let rt = with_app_state(|s| {
+                let e = s.windows.get_mut(&wid)?;
+                e.bypass_next_frame_pace = true;
+                Some(Arc::clone(&e.runtime))
+            })
+            .flatten();
             let Some(rt) = rt else {
                 return false;
             };
@@ -3542,7 +3689,8 @@ define_class!(
             };
 
             let Some((rt, has_marked)) = with_app_state(|s| {
-                let e = s.windows.get(&wid)?;
+                let e = s.windows.get_mut(&wid)?;
+                e.bypass_next_frame_pace = true;
                 Some((Arc::clone(&e.runtime), !e.preedit.is_empty()))
             })
             .flatten() else {
@@ -3761,6 +3909,7 @@ define_class!(
                     };
                 };
                 let had_marked = !entry.preedit.is_empty();
+                entry.bypass_next_frame_pace = true;
                 entry.any_mouse_button_down = true;
                 entry.drag_tab = None;
                 entry.drag_window = None;
@@ -4077,6 +4226,31 @@ define_class!(
                     return;
                 }
 
+                // Track 6: sub-row GPU smooth scrolling on normal scrollback viewports
+                // (bypassing old line-accumulator truncation for precise trackpads and
+                // routing coarse mouse wheels to smooth easing).
+                if entry.config.smooth_scroll && !entry.runtime.is_active_mouse_or_alt_screen() {
+                    let dpi_scale = entry.renderer.font_metrics().scale_factor;
+                    let cell_h_px = (cell_pt.1 * dpi_scale).max(1.0);
+                    if precise {
+                        entry.scroll_accum_px = 0.0;
+                        let delta_px = (dy as f32) * dpi_scale;
+                        if delta_px.abs() > 0.0
+                            && entry.runtime.on_scroll_px(delta_px, cell_h_px)
+                        {
+                            reconcile_status_anim_wake(entry, Instant::now());
+                        }
+                        return;
+                    }
+                    if dy.abs() > 0.001 {
+                        let delta_px = (dy as f32) * 3.0 * cell_h_px;
+                        if entry.runtime.on_scroll_wheel_smooth(delta_px, cell_h_px) {
+                            reconcile_status_anim_wake(entry, Instant::now());
+                        }
+                    }
+                    return;
+                }
+
                 let lines: isize = if precise {
                     entry.scroll_accum_px += dy;
                     let step = f64::from(cell_pt.1).max(8.0);
@@ -4148,6 +4322,7 @@ define_class!(
                 if entry.runtime.is_recording_shortcut() || entry.runtime.has_open_modal() {
                     return None;
                 }
+                entry.bypass_next_frame_pace = true;
                 Some(Arc::clone(&entry.runtime))
             })
             .flatten();
@@ -4188,6 +4363,7 @@ define_class!(
                 let Some(entry) = state.windows.get_mut(&wid) else {
                     return (false, None);
                 };
+                entry.bypass_next_frame_pace = true;
                 entry.preedit.clear();
                 entry.marked_selected = NSRange::new(0, 0);
                 entry.ime_handled_keydown = true;
@@ -4242,6 +4418,7 @@ define_class!(
                 let Some(entry) = state.windows.get_mut(&wid) else {
                     return (false, None);
                 };
+                entry.bypass_next_frame_pace = true;
                 entry.preedit = marked.clone();
                 entry.marked_selected = selected_range;
                 entry.ime_handled_keydown = true;
@@ -4517,12 +4694,14 @@ impl DoratView {
             };
             let was_in_terminal = entry.mouse_in_terminal;
             if action == MouseAction::Release {
+                entry.bypass_next_frame_pace = true;
                 entry.drag_tab = None;
                 entry.last_reorder_target = None;
                 entry.drag_window = None;
                 entry.any_mouse_button_down = false;
                 entry.mouse_in_terminal = false;
             } else if action == MouseAction::Press {
+                entry.bypass_next_frame_pace = true;
                 entry.any_mouse_button_down = button_down_state;
             }
 

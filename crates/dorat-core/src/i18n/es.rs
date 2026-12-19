@@ -387,5 +387,27 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsHistoryEncryptOn => "Cifrado de historial en reposo: Activado",
         StrKey::SettingsHistoryEncryptOff => "Cifrado de historial en reposo: Desactivado",
         StrKey::SettingsHistoryEncryptHint => "Cifra el historial de pantalla guardado (puntos de control y WAL) con AES-256-GCM. El historial del shell no se cifra.",
+
+        // Track 6: Power, Cursor & Smooth Scroll
+        StrKey::SettingsCursorCardTitle => "Cursor",
+        StrKey::SettingsCursorStyleLabel => "Estilo predeterminado",
+        StrKey::SettingsCursorStyleBlock => "Bloque",
+        StrKey::SettingsCursorStyleBar => "Barra",
+        StrKey::SettingsCursorStyleUnderline => "Subrayado",
+        StrKey::SettingsCursorStyleHollow => "Bloque hueco",
+        StrKey::SettingsCursorBlinkLabel => "Parpadeo",
+        StrKey::SettingsCursorBlinkOff => "Desactivado",
+        StrKey::SettingsCursorBlinkClassic => "Clásico",
+        StrKey::SettingsCursorBlinkBreathing => "Respiración",
+        StrKey::SettingsPerformanceCardTitle => "Desplazamiento y energía",
+        StrKey::SettingsSmoothScrollLabel => "Desplazamiento suave sub-fila",
+        StrKey::SettingsPowerSavingLabel => "Ahorro de energía",
+        StrKey::SettingsPowerSavingAuto => "Automático",
+        StrKey::SettingsPowerSavingOff => "Desactivado",
+        StrKey::SettingsPowerSavingAlways => "Siempre",
+        StrKey::SettingsPowerTierActive => "Nivel activo: {tier}",
+        StrKey::PowerTierFull => "Máximo rendimiento",
+        StrKey::PowerTierReduced => "Reducido (60 Hz)",
+        StrKey::PowerTierSaver => "Ahorro de batería",
     }
 }

@@ -4,6 +4,7 @@
 pub mod font;
 pub mod metal;
 pub mod notifications;
+pub mod power;
 pub mod window;
 
 use crate::{GuiError, GuiLaunchOpts};

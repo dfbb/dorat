@@ -387,5 +387,27 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsHistoryEncryptOn => "Scrollback-Verschlüsselung im Ruhezustand: Ein",
         StrKey::SettingsHistoryEncryptOff => "Scrollback-Verschlüsselung im Ruhezustand: Aus",
         StrKey::SettingsHistoryEncryptHint => "Verschlüsselt gespeicherten Bildschirmpuffer (Checkpoint & WAL) mit AES-256-GCM. Der Shell-Befehlsverlauf wird nicht verschlüsselt.",
+
+        // Track 6: Power, Cursor & Smooth Scroll
+        StrKey::SettingsCursorCardTitle => "Cursor",
+        StrKey::SettingsCursorStyleLabel => "Standardstil",
+        StrKey::SettingsCursorStyleBlock => "Block",
+        StrKey::SettingsCursorStyleBar => "Strich",
+        StrKey::SettingsCursorStyleUnderline => "Unterstrich",
+        StrKey::SettingsCursorStyleHollow => "Hohler Block",
+        StrKey::SettingsCursorBlinkLabel => "Blinkmodus",
+        StrKey::SettingsCursorBlinkOff => "Aus",
+        StrKey::SettingsCursorBlinkClassic => "Blinkend",
+        StrKey::SettingsCursorBlinkBreathing => "Atmend",
+        StrKey::SettingsPerformanceCardTitle => "Scrollen & Energie",
+        StrKey::SettingsSmoothScrollLabel => "Sanftes Sub-Zeilen-Scrollen",
+        StrKey::SettingsPowerSavingLabel => "Energiesparmodus",
+        StrKey::SettingsPowerSavingAuto => "Auto",
+        StrKey::SettingsPowerSavingOff => "Aus",
+        StrKey::SettingsPowerSavingAlways => "Immer",
+        StrKey::SettingsPowerTierActive => "Aktive Stufe: {tier}",
+        StrKey::PowerTierFull => "Volle Leistung",
+        StrKey::PowerTierReduced => "Reduziert (60 Hz)",
+        StrKey::PowerTierSaver => "Energiesparer",
     }
 }

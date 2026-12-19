@@ -387,5 +387,27 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsHistoryEncryptOn => "靜態加密螢幕捲動歷史：已開啟",
         StrKey::SettingsHistoryEncryptOff => "靜態加密螢幕捲動歷史：已關閉",
         StrKey::SettingsHistoryEncryptHint => "使用 AES-256-GCM 加密持久化的螢幕捲動歷史（檢查點與 WAL）；Shell 指令歷史由 Shell 管理，不參與加密。",
+
+        // Track 6: Power, Cursor & Smooth Scroll
+        StrKey::SettingsCursorCardTitle => "游標",
+        StrKey::SettingsCursorStyleLabel => "預設樣式",
+        StrKey::SettingsCursorStyleBlock => "方塊",
+        StrKey::SettingsCursorStyleBar => "直線",
+        StrKey::SettingsCursorStyleUnderline => "底線",
+        StrKey::SettingsCursorStyleHollow => "空心框",
+        StrKey::SettingsCursorBlinkLabel => "閃爍模式",
+        StrKey::SettingsCursorBlinkOff => "關閉",
+        StrKey::SettingsCursorBlinkClassic => "經典閃爍",
+        StrKey::SettingsCursorBlinkBreathing => "呼吸",
+        StrKey::SettingsPerformanceCardTitle => "捲動與節能",
+        StrKey::SettingsSmoothScrollLabel => "亞行平滑捲動",
+        StrKey::SettingsPowerSavingLabel => "節能節流",
+        StrKey::SettingsPowerSavingAuto => "自動",
+        StrKey::SettingsPowerSavingOff => "關閉",
+        StrKey::SettingsPowerSavingAlways => "永遠",
+        StrKey::SettingsPowerTierActive => "目前檔位：{tier}",
+        StrKey::PowerTierFull => "全速效能",
+        StrKey::PowerTierReduced => "節能降頻 (60 Hz)",
+        StrKey::PowerTierSaver => "深度省電 (30 Hz)",
     }
 }

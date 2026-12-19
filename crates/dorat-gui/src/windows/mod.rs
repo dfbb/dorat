@@ -6,6 +6,7 @@
 pub mod d3d11;
 pub mod font;
 pub mod notifications;
+pub mod power;
 pub mod window;
 
 use std::sync::Arc;

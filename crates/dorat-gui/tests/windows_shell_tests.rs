@@ -6,7 +6,7 @@ use dorat_client::{
     TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics,
     build_scene_with_status_anim, min_desktop_window_size, snap_terminal_grid,
 };
-use dorat_core::config::Config;
+use dorat_core::config::{Config, SshHostConfig};
 use dorat_core::grid::{MIN_COLS, MIN_ROWS, ViewportTransform};
 use dorat_core::history_format::WindowGeometry;
 use dorat_core::icons::{
@@ -25,9 +25,9 @@ use dorat_gui::icons_atlas::{
 use dorat_gui::win_chrome::{
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON,
     HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, SHADERS_HLSL, WINDOWS_TOAST_GROUP,
-    WinRect, build_toast_xml, classify_nc_hit_test, compute_cleartype_gamma_ratios,
-    compute_maximize_client_rect, escape_toast_xml, vk_to_ghostty_key, win32_vk_to_key_code,
-    windows_toast_tag,
+    WinRect, build_toast_xml, clamp_scissor_win_rect, classify_nc_hit_test,
+    compute_cleartype_gamma_ratios, compute_maximize_client_rect, escape_toast_xml,
+    vk_to_ghostty_key, win32_vk_to_key_code, windows_toast_tag,
 };
 use dorat_gui::window_state::{
     MonitorWorkArea, WINDOW_CASCADE_STEP, clamp_geometry_to_monitors, validate_external_url,
@@ -736,21 +736,14 @@ fn test_status_icon_atlas_bgra_uv_bounds_and_scene_batching() {
         assert!(has_visible_alpha, "status frame {idx} is completely transparent");
     }
 
-    // Rows 5..7 (y = 320..512) must remain completely transparent.
-    for y in (5 * STATUS_ICON_TILE_PX)..STATUS_ICON_ATLAS_DIM {
-        for x in 0..STATUS_ICON_ATLAS_DIM {
-            assert_eq!(
-                bgra[((y * STATUS_ICON_ATLAS_DIM + x) * 4 + 3) as usize],
-                0,
-                "padding row pixel ({x}, {y}) must be transparent"
-            );
-        }
-    }
-
+    // All 8×8 = 64 status atlas tiles (Rows 0..4 agent states + Rows 5..7 runtime states) are active.
+    assert_eq!(STATUS_ICON_FRAME_COUNT, 64);
     assert_eq!(status_icon_uv_px(0), (0.0, 0.0));
     assert_eq!(status_icon_uv_px(7), (448.0, 0.0));
     assert_eq!(status_icon_uv_px(8), (0.0, 64.0));
     assert_eq!(status_icon_uv_px(39), (448.0, 256.0));
+    assert_eq!(status_icon_uv_px(40), (0.0, 320.0));
+    assert_eq!(status_icon_uv_px(63), (448.0, 448.0));
     assert_eq!(status_icon_uv_px(STATUS_ICON_FRAME_COUNT as u8), (0.0, 0.0));
     assert_eq!(status_icon_uv_px(255), (0.0, 0.0));
 
@@ -1509,4 +1502,129 @@ fn test_windows_toast_tag_bounded_16_chars_and_xml_escaped() {
     // Blank subtitle omits the middle <text> node.
     let xml_no_sub = build_toast_xml("Title", Some("   "), "Body");
     assert_eq!(xml_no_sub.matches("<text>").count(), 2);
+}
+
+#[test]
+fn test_d3d11_scissor_rect_clamping_and_zero_area_skip() {
+    // Normal clip at 1.0x DPI.
+    assert_eq!(
+        clamp_scissor_win_rect(RectF::new(4.0, 42.0, 1032.0, 634.0), 1.0, 1040, 680),
+        Some(WinRect::new(4, 42, 1036, 676))
+    );
+    // Fractional 1.5x DPI rounds outward (floor top-left, ceil bottom-right) and clamps to target.
+    assert_eq!(
+        clamp_scissor_win_rect(RectF::new(3.5, 41.5, 100.0, 50.0), 1.5, 1920, 1080),
+        Some(WinRect::new(5, 62, 156, 138))
+    );
+    // Partially out-of-bounds rect clamps strictly inside [0..phys_w, 0..phys_h].
+    assert_eq!(
+        clamp_scissor_win_rect(RectF::new(-10.0, -5.0, 50.0, 40.0), 1.0, 100, 100),
+        Some(WinRect::new(0, 0, 40, 35))
+    );
+    assert_eq!(
+        clamp_scissor_win_rect(RectF::new(80.0, 90.0, 50.0, 50.0), 1.0, 100, 100),
+        Some(WinRect::new(80, 90, 100, 100))
+    );
+    // Zero-area, negative, offscreen, or non-finite rects return None so terminal passes skip safely.
+    assert_eq!(
+        clamp_scissor_win_rect(RectF::new(10.0, 10.0, 0.0, 50.0), 1.0, 100, 100),
+        None
+    );
+    assert_eq!(
+        clamp_scissor_win_rect(RectF::new(10.0, 10.0, 50.0, -1.0), 1.0, 100, 100),
+        None
+    );
+    assert_eq!(
+        clamp_scissor_win_rect(RectF::new(120.0, 10.0, 50.0, 50.0), 1.0, 100, 100),
+        None
+    );
+    assert_eq!(
+        clamp_scissor_win_rect(RectF::new(f32::NAN, 10.0, 50.0, 50.0), 1.0, 100, 100),
+        None
+    );
+    assert_eq!(
+        clamp_scissor_win_rect(RectF::new(10.0, 10.0, 50.0, 50.0), 0.0, 100, 100),
+        None
+    );
+    assert_eq!(
+        clamp_scissor_win_rect(RectF::new(10.0, 10.0, 50.0, 50.0), 1.0, 0, 100),
+        None
+    );
+}
+
+#[test]
+fn test_windows_ssh_popover_settings_and_new_default_keybindings() {
+    // Track 1 & Track 4 Windows default keybindings resolve cleanly via win32_vk_to_key_code.
+    let win_defaults = KeybindingsConfig::platform_defaults(false);
+    assert_eq!(
+        win_defaults.match_binding(
+            KeyMods::new(true, true, true, false),
+            win32_vk_to_key_code(0x54).unwrap() // VK_T -> Ctrl+Alt+Shift+T
+        ),
+        Some(KeyActionId::ReopenClosedTab)
+    );
+    assert_eq!(
+        win_defaults.match_binding(
+            KeyMods::new(true, false, true, false),
+            win32_vk_to_key_code(0x53).unwrap() // VK_S -> Ctrl+Shift+S
+        ),
+        Some(KeyActionId::OpenSshMenu)
+    );
+
+    // PopoverKind::SshHosts & SettingsCategory::Ssh render cleanly and classify as HTCLIENT.
+    let mut cfg = Config::default();
+    cfg.ssh_hosts.push(SshHostConfig {
+        title: "Prod Bastion".to_string(),
+        command: "ssh prod@bastion.example.com".to_string(),
+    });
+    let pop_state = ChromeViewState {
+        config: cfg.clone(),
+        popover: PopoverKind::SshHosts,
+        ..ChromeViewState::default()
+    };
+    let pop_chrome = ChromeLayout::compute(PlatformChrome::Windows, 1040.0, 680.0, &pop_state);
+    let pop = pop_chrome.popover.as_ref().expect("ssh hosts popover");
+    let (px, py) = center(pop.rect);
+    assert_eq!(
+        classify_nc_hit_test(px, py, 1040.0, 680.0, false, 6.0, &pop_chrome),
+        HTCLIENT
+    );
+
+    let ssh_modal_state = ChromeViewState {
+        config: cfg,
+        active_modal: ActiveModal::Settings {
+            category: SettingsCategory::Ssh,
+            scroll_y: 0.0,
+            recording_action: None,
+            pending_conflict: None,
+            fields: Box::new(SettingsFields::from_config(&Config::default())),
+            confirm_clear_history: false,
+            confirm_stop_server: false,
+            save_feedback: None,
+        },
+        ..ChromeViewState::default()
+    };
+    let modal_chrome =
+        ChromeLayout::compute(PlatformChrome::Windows, 1040.0, 680.0, &ssh_modal_state);
+    let modal_layout = modal_chrome.modal.as_ref().expect("ssh settings modal");
+    let (mx, my) = center(modal_layout.modal_rect);
+    assert_eq!(
+        classify_nc_hit_test(mx, my, 1040.0, 680.0, false, 6.0, &modal_chrome),
+        HTCLIENT
+    );
+    let theme = resolve_theme_spec("Catppuccin Mocha", true, &[]);
+    let palette = derive_chrome_palette(&theme);
+    let scene = build_scene_with_status_anim(
+        None,
+        modal_chrome,
+        &theme,
+        &palette,
+        8.0,
+        16.0,
+        1.0,
+        true,
+        None,
+        0,
+    );
+    assert!(!scene.overlay_layers.is_empty());
 }

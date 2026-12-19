@@ -66,7 +66,7 @@ rcgen = "0.13"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = [
     "NSArray", "NSAutoreleasePool", "NSBundle", "NSData", "NSDictionary", "NSError",
-    "NSGeometry", "NSLocale", "NSNotification", "NSObject", "NSRange", "NSRunLoop",
+    "NSGeometry", "NSLocale", "NSNotification", "NSObject", "NSProcessInfo", "NSRange", "NSRunLoop",
     "NSString", "NSThread", "NSURL", "NSUserDefaults", "NSValue",
 ] }
 objc2-app-kit = { version = "0.3", features = [
@@ -83,7 +83,7 @@ objc2-metal = { version = "0.3", features = [
 objc2-quartz-core = { version = "0.3", features = ["CALayer", "CATransaction"] }
 objc2-io-surface = { version = "0.3", features = ["IOSurfaceRef"] }
 objc2-core-foundation = { version = "0.3", features = [
-    "CFArray", "CFAttributedString", "CFBase", "CFData", "CFDictionary", "CFNumber", "CFString",
+    "CFArray", "CFAttributedString", "CFBase", "CFData", "CFDictionary", "CFNumber", "CFRunLoop", "CFString",
 ] }
 objc2-core-graphics = { version = "0.3", features = [
     "CGBitmapContext", "CGColor", "CGColorSpace", "CGContext", "CGFont", "CGGeometry",

@@ -2,11 +2,12 @@
 //! platform-independent quad, glyph, icon, and hardware-scissored `OverlayLayer`
 //! primitives consumed by macOS Metal and Windows D3D11.
 
-use dorat_core::config::{DEFAULT_MINIMUM_CONTRAST, DEFAULT_UI_FONT_SIZE};
+use dorat_core::config::{CursorBlinkMode, DEFAULT_MINIMUM_CONTRAST, DEFAULT_UI_FONT_SIZE};
 use dorat_core::grid::{MIN_COLS, MIN_ROWS, ViewportTransform};
 use dorat_core::icons::{
     STATUS_FRAMES_PER_STATE, UiIconId, status_icon_frame_index, tab_status_icon_frame_index,
 };
+use dorat_core::power::PowerTier;
 use dorat_core::theme::{
     ChromePalette, GhosttyTheme, SelectionColor, ensure_minimum_contrast, is_nerd_font_symbol,
     no_min_contrast_char,
@@ -18,6 +19,7 @@ use smallvec::SmallVec;
 
 use crate::box_drawing::{box_drawing_rects, is_procedural_mask_glyph};
 use crate::chrome::{ChromeButton, ChromeLayout, RectF, UiMetrics};
+use crate::content_processor::CellSpan;
 use crate::modals::{
     ContextMenuLayout, ModalButtonVisual, ModalFontRowVisual, ModalIconTileVisual,
     ModalLabelVisual, ModalLayout, ModalProgressBarVisual, ModalSectionCard, ModalSwatchCardVisual,
@@ -30,6 +32,66 @@ pub const STATUS_ANIM_FAST_STEP_MS: u64 = 125;
 
 /// Animation frame step (ms) for `Idle` status state (`zzz` thought bubble, 4 FPS).
 pub const STATUS_ANIM_IDLE_STEP_MS: u64 = 250;
+
+/// Half-period (ms) for classic square-wave cursor blink (600ms on / 600ms off).
+pub const CURSOR_BLINK_HALF_PERIOD_MS: u64 = 600;
+
+/// Full cycle period (ms) for smooth cosine breathing cursor animation (1.6s).
+pub const CURSOR_BREATHING_PERIOD_MS: u64 = 1_600;
+
+/// Minimum opacity floor for breathing cursor animation at the trough of the cosine wave.
+pub const CURSOR_BREATHING_MIN_ALPHA: f32 = 0.20;
+
+/// Computes the cursor opacity (`0.0..=1.0`) for `mode` under `power_tier` at `elapsed_ms`
+/// since the last blink/typing reset epoch.
+///
+/// - [`CursorBlinkMode::Off`]: always `1.0`.
+/// - [`CursorBlinkMode::Blink`], or [`CursorBlinkMode::Breathing`] on [`PowerTier::Saver`]:
+///   classic 600ms on / 600ms off square wave (`1.0` / `0.0`).
+/// - [`CursorBlinkMode::Breathing`] on `Full` / `Reduced`: smooth cosine wave in
+///   `[CURSOR_BREATHING_MIN_ALPHA, 1.0]` over [`CURSOR_BREATHING_PERIOD_MS`] (1600ms),
+///   starting at `1.0` when `elapsed_ms == 0` and hitting `0.20` at `800ms`.
+#[inline]
+pub fn cursor_alpha_at(mode: CursorBlinkMode, power_tier: PowerTier, elapsed_ms: u64) -> f32 {
+    match mode {
+        CursorBlinkMode::Off => 1.0,
+        CursorBlinkMode::Blink => {
+            if (elapsed_ms / CURSOR_BLINK_HALF_PERIOD_MS).is_multiple_of(2) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CursorBlinkMode::Breathing => {
+            if power_tier.targets().downgrade_breathing_to_blink {
+                if (elapsed_ms / CURSOR_BLINK_HALF_PERIOD_MS).is_multiple_of(2) {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else {
+                let phase = (elapsed_ms % CURSOR_BREATHING_PERIOD_MS) as f32
+                    / CURSOR_BREATHING_PERIOD_MS as f32;
+                let t = 0.5 * (1.0 + (phase * std::f32::consts::TAU).cos());
+                CURSOR_BREATHING_MIN_ALPHA + (1.0 - CURSOR_BREATHING_MIN_ALPHA) * t
+            }
+        }
+    }
+}
+
+/// Returns the timer step interval (ms) for cursor blink/breathing under `power_tier`,
+/// or `None` when blinking is disabled.
+#[inline]
+pub const fn effective_cursor_step_ms(
+    mode: CursorBlinkMode,
+    power_tier: PowerTier,
+) -> Option<u64> {
+    match mode {
+        CursorBlinkMode::Off => None,
+        CursorBlinkMode::Blink => Some(CURSOR_BLINK_HALF_PERIOD_MS),
+        CursorBlinkMode::Breathing => Some(power_tier.targets().cursor_breathing_step_ms),
+    }
+}
 
 /// Returns the per-frame step duration (ms) for a [`TabAgentStatus`], or `None` when static/hidden.
 #[inline]
@@ -57,17 +119,40 @@ pub const fn status_anim_frame_at_elapsed(status: TabAgentStatus, elapsed_ms: u6
 /// Returns the per-frame step duration (ms) for a resolved [`TabStatusIcon`], or `None` when static.
 #[inline]
 pub const fn tab_status_anim_step_ms(icon: TabStatusIcon) -> Option<u64> {
-    match icon {
+    tab_status_anim_step_ms_scaled(icon, 1)
+}
+
+/// Returns the per-frame step duration (ms) for a resolved [`TabStatusIcon`] scaled by `scale`
+/// (clamped to `>= 1`, e.g. `2` under [`PowerTier::Saver`]), or `None` when static.
+#[inline]
+pub const fn tab_status_anim_step_ms_scaled(icon: TabStatusIcon, scale: u64) -> Option<u64> {
+    let eff_scale = if scale == 0 { 1 } else { scale };
+    let base = match icon {
         TabStatusIcon::Agent(status) => status_anim_step_ms(status),
         TabStatusIcon::HighOutput | TabStatusIcon::ShellRunning => Some(STATUS_ANIM_FAST_STEP_MS),
         TabStatusIcon::ShellPrompt => None,
+    };
+    match base {
+        Some(step) => Some(step.saturating_mul(eff_scale)),
+        None => None,
     }
 }
 
 /// Computes the `0..64` status atlas frame index for a resolved [`TabStatusIcon`] at `elapsed_ms`.
 #[inline]
 pub const fn tab_status_anim_frame_at_elapsed(icon: TabStatusIcon, elapsed_ms: u64) -> Option<u8> {
-    let frame = match tab_status_anim_step_ms(icon) {
+    tab_status_anim_frame_at_elapsed_scaled(icon, elapsed_ms, 1)
+}
+
+/// Computes the `0..64` status atlas frame index for a resolved [`TabStatusIcon`] at `elapsed_ms`
+/// with its animation step duration scaled by `scale` (clamped to `>= 1`).
+#[inline]
+pub const fn tab_status_anim_frame_at_elapsed_scaled(
+    icon: TabStatusIcon,
+    elapsed_ms: u64,
+    scale: u64,
+) -> Option<u8> {
+    let frame = match tab_status_anim_step_ms_scaled(icon, scale) {
         Some(step_ms) => ((elapsed_ms / step_ms) % (STATUS_FRAMES_PER_STATE as u64)) as u8,
         None => 0,
     };
@@ -223,6 +308,9 @@ pub struct SnappedGrid {
     pub cell_w_px: f32,
     pub cell_h_px: f32,
     pub scale: f32,
+    /// Vertical sub-row smooth-scroll shift in physical pixels (`> 0` shifts content downward to
+    /// reveal `overscan_above`; `< 0` shifts content upward to reveal `overscan_below`).
+    pub scroll_offset_px: f32,
 }
 
 impl SnappedGrid {
@@ -234,7 +322,9 @@ impl SnappedGrid {
     }
 
     /// Maps a client-relative physical-pixel coordinate `(x_px, y_px)` onto a grid cell
-    /// `(col, row)`, returning `None` when outside `cols × rows` or when grid metrics are invalid.
+    /// `(col, row)`, accounting for [`Self::scroll_offset_px`] and clamping partial overscan
+    /// strips inside the terminal viewport to `0..rows`. Returns `None` when outside the
+    /// terminal grid viewport or when grid metrics are invalid.
     pub fn hit_test_cell_px(
         &self,
         x_px: f32,
@@ -253,12 +343,22 @@ impl SnappedGrid {
         {
             return None;
         }
-        let col_f = ((x_px - self.origin_x_px) / self.cell_w_px).floor();
-        let row_f = ((y_px - self.origin_y_px) / self.cell_h_px).floor();
-        if col_f < 0.0 || row_f < 0.0 || col_f >= f32::from(cols) || row_f >= f32::from(rows) {
+        let max_y_px = self.origin_y_px + f32::from(rows) * self.cell_h_px;
+        if y_px >= max_y_px {
             return None;
         }
-        Some((col_f as u16, row_f as u16))
+        let col_f = ((x_px - self.origin_x_px) / self.cell_w_px).floor();
+        if col_f < 0.0 || col_f >= f32::from(cols) {
+            return None;
+        }
+        let scroll_y = if self.scroll_offset_px.is_finite() {
+            self.scroll_offset_px.round()
+        } else {
+            0.0
+        };
+        let row_f = ((y_px - (self.origin_y_px + scroll_y)) / self.cell_h_px).floor();
+        let clamped_row = row_f.clamp(0.0, f32::from(rows - 1)) as u16;
+        Some((col_f as u16, clamped_row))
     }
 }
 
@@ -279,6 +379,7 @@ pub fn snap_terminal_grid(vp: RectF, tf: &ViewportTransform, backing_scale: f32)
         cell_w_px,
         cell_h_px,
         scale: s,
+        scroll_offset_px: 0.0,
     }
 }
 
@@ -290,6 +391,13 @@ pub struct SceneRenderOpts {
     pub ui_cell_w: f32,
     pub ui_cell_h: f32,
     pub ui_font_size: f32,
+    /// Cursor opacity in `0.0..=1.0` (driven by blink/breathing animation; `1.0` when solid).
+    pub cursor_alpha: f32,
+    /// Vertical sub-row smooth-scroll shift in physical pixels (`> 0` shifts content downward to
+    /// reveal `overscan_above`; `< 0` shifts content upward to reveal `overscan_below`).
+    pub scroll_offset_px: f32,
+    /// Multiplier applied to tab status icon animation step durations (`1` = normal, `2` = Saver).
+    pub status_anim_scale: u64,
 }
 
 impl Default for SceneRenderOpts {
@@ -300,6 +408,9 @@ impl Default for SceneRenderOpts {
             ui_cell_w: 7.5,
             ui_cell_h: 15.5,
             ui_font_size: DEFAULT_UI_FONT_SIZE,
+            cursor_alpha: 1.0,
+            scroll_offset_px: 0.0,
+            status_anim_scale: 1,
         }
     }
 }
@@ -353,6 +464,12 @@ pub struct SceneFrame {
     pub clear_color: [f32; 4],
     pub bg_quads: Vec<QuadInstance>,
     pub glyphs: Vec<GlyphRequest>,
+    /// Terminal-viewport-clipped overlay quads (non-block cursor & hovered URL underlines)
+    /// drawn in Pass 2.5 under [`Self::terminal_clip_rect`].
+    pub terminal_overlay_quads: Vec<QuadInstance>,
+    /// Optional logical-pt hardware scissor rect clipping Pass 1/2/2.5 terminal geometry during
+    /// sub-row smooth scrolling.
+    pub terminal_clip_rect: Option<RectF>,
     pub overlay_quads: Vec<QuadInstance>,
     pub overlay_glyphs: Vec<GlyphRequest>,
     pub overlay_icons: Vec<IconInstance>,
@@ -376,6 +493,17 @@ fn blend_50(fg: Rgb, bg: Rgb) -> Rgb {
         ((u16::from(fg.g) + u16::from(bg.g)) / 2) as u8,
         ((u16::from(fg.b) + u16::from(bg.b)) / 2) as u8,
     )
+}
+
+#[inline]
+fn lerp_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 {
+        (f32::from(x) + (f32::from(y) - f32::from(x)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Rgb::new(mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b))
 }
 
 /// Builds a complete GPU `SceneFrame` for the active terminal grid, cursor, IME preedit,
@@ -464,7 +592,24 @@ pub fn build_scene_with_opts(
         .unwrap_or((MIN_COLS, MIN_ROWS));
     // Desktop clients strictly use 1:1 unscaled cells (scale = 1.0, offset = 0.0).
     let tf = ViewportTransform::unscaled(pty_cols, pty_rows, cell_w, cell_h);
-    let grid = snap_terminal_grid(vp, &tf, opts.backing_scale);
+    let raw_scroll_px = if opts.scroll_offset_px.is_finite() {
+        opts.scroll_offset_px
+    } else {
+        0.0
+    };
+    let mut scroll_y_px = raw_scroll_px.round();
+    if scroll_y_px == 0.0 {
+        scroll_y_px = 0.0;
+    }
+    let cursor_alpha = if opts.cursor_alpha.is_finite() {
+        opts.cursor_alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let status_anim_scale = opts.status_anim_scale.max(1);
+
+    let mut grid = snap_terminal_grid(vp, &tf, opts.backing_scale);
+    grid.scroll_offset_px = scroll_y_px;
 
     let default_bg = render_frame
         .map(|f| vt_to_core_rgb(f.default_bg))
@@ -476,17 +621,30 @@ pub fn build_scene_with_opts(
 
     let mut bg_quads = Vec::with_capacity(256);
     let mut glyphs = Vec::with_capacity(512);
+    let mut terminal_overlay_quads = Vec::with_capacity(8);
     let mut overlay_quads = Vec::with_capacity(64);
     let mut overlay_glyphs = Vec::with_capacity(128);
     let mut overlay_icons = Vec::with_capacity(16);
     let mut overlay_layers: Vec<OverlayLayer> = Vec::new();
     let mut ime_cursor_rect: Option<RectF> = None;
 
+    let terminal_clip_rect = if render_frame.is_some() && scroll_y_px.abs() >= 1.0 {
+        Some(vp)
+    } else {
+        None
+    };
+
     let suppress_terminal_preedit = chrome.modal.is_some() || chrome.inline_tab_rename.is_some();
     let effective_terminal_preedit = if suppress_terminal_preedit {
         None
     } else {
         preedit
+    };
+
+    let hovered_spans: &[CellSpan] = if chrome.modal.is_none() {
+        chrome.hovered_url_spans.as_slice()
+    } else {
+        &[]
     };
 
     if let Some(frame) = render_frame {
@@ -496,13 +654,17 @@ pub fn build_scene_with_opts(
             &tf,
             grid,
             theme,
+            palette,
             default_fg,
             default_bg,
             focused && !suppress_terminal_preedit,
+            cursor_alpha,
             effective_terminal_preedit,
             opts.minimum_contrast,
+            hovered_spans,
             &mut bg_quads,
             &mut glyphs,
+            &mut terminal_overlay_quads,
             &mut overlay_quads,
             &mut overlay_glyphs,
         );
@@ -516,6 +678,7 @@ pub fn build_scene_with_opts(
         && tf.cell_h * tf.scale > 0.0
     {
         let s = grid.scale;
+        let base_y_px = grid.origin_y_px + grid.scroll_offset_px;
         let ul_h_px = (grid.cell_h_px / 14.0).round().max(1.0);
         let ul_color = palette.accent.to_f32_rgba(0.95);
         for span in &chrome.hovered_url_spans {
@@ -523,13 +686,13 @@ pub fn build_scene_with_opts(
                 continue;
             }
             let x0_px = grid.origin_x_px + f32::from(span.col_start) * grid.cell_w_px;
-            let y0_px = (grid.origin_y_px
+            let y0_px = (base_y_px
                 + (f32::from(span.row) + 1.0) * grid.cell_h_px
                 - ul_h_px
                 - 1.0)
-                .max(grid.origin_y_px);
+                .max(base_y_px);
             let w_px = f32::from(span.col_end - span.col_start) * grid.cell_w_px;
-            overlay_quads.push(QuadInstance {
+            terminal_overlay_quads.push(QuadInstance {
                 x: x0_px / s,
                 y: y0_px / s,
                 w: w_px / s,
@@ -572,6 +735,7 @@ pub fn build_scene_with_opts(
         palette,
         ui,
         status_anim_elapsed_ms,
+        status_anim_scale,
         &mut overlay_quads,
         &mut overlay_glyphs,
         &mut overlay_icons,
@@ -601,6 +765,8 @@ pub fn build_scene_with_opts(
         clear_color,
         bg_quads,
         glyphs,
+        terminal_overlay_quads,
+        terminal_clip_rect,
         overlay_quads,
         overlay_glyphs,
         overlay_icons,
@@ -738,20 +904,31 @@ fn compute_pre_cursor_style(
     }
 }
 
+#[inline]
+fn cell_is_hovered(row_y: u16, col: u16, hovered_spans: &[CellSpan]) -> bool {
+    hovered_spans.iter().any(|s| s.contains(col, row_y))
+}
+
+#[allow(dead_code)]
 struct TerminalRowEmitCtx<'a> {
     row: &'a dorat_vt::RenderRow,
     row_styles: &'a [PreCursorCellStyle],
     grid: SnappedGrid,
+    y0_px: f32,
     tf_scale: f32,
+    palette: &'a ChromePalette,
     default_bg: Rgb,
     cursor_rgb: Rgb,
     cursor_text_rgb: Rgb,
+    cursor_alpha: f32,
     cursor_row_active: bool,
     solid_block_cursor: bool,
     cursor_head_col: u16,
     cursor_span: u8,
     cursor_end_col: u16,
     minimum_contrast: f32,
+    hovered_spans: &'a [CellSpan],
+    hovered_clickable: bool,
 }
 
 fn emit_single_terminal_cell(
@@ -765,7 +942,7 @@ fn emit_single_terminal_cell(
     let col = col_idx as u16;
     let s = ctx.grid.scale;
     let x0_px = ctx.grid.origin_x_px + f32::from(col) * ctx.grid.cell_w_px;
-    let y0_px = ctx.grid.origin_y_px + f32::from(ctx.row.y) * ctx.grid.cell_h_px;
+    let y0_px = ctx.y0_px;
     let cx = x0_px / s;
     let cy = y0_px / s;
     let single_cw = ctx.grid.cell_w_px / s;
@@ -784,23 +961,33 @@ fn emit_single_terminal_cell(
         // wide tail spacers never paint over the right half of a wide block cursor.
         if col == ctx.cursor_head_col {
             let cur_w_px = f32::from(ctx.cursor_span) * ctx.grid.cell_w_px;
+            let (eff_bg, mut cand_fg) = if ctx.cursor_alpha >= 0.99 {
+                (ctx.cursor_rgb, ctx.cursor_text_rgb)
+            } else {
+                let bg = lerp_rgb(style.eff_bg, ctx.cursor_rgb, ctx.cursor_alpha);
+                let fg = if ctx.cursor_alpha >= 0.5 {
+                    ctx.cursor_text_rgb
+                } else {
+                    style.eff_fg
+                };
+                (bg, fg)
+            };
             bg_quads.push(QuadInstance {
                 x: cx,
                 y: cy,
                 w: cur_w_px / s,
                 h: single_ch,
-                color: ctx.cursor_rgb.to_f32_rgba(1.0),
+                color: eff_bg.to_f32_rgba(1.0),
                 radius: 0.0,
             });
-            let eff_bg = ctx.cursor_rgb;
-            eff_fg = ctx.cursor_text_rgb;
             let exempt_min_contrast = cell
                 .grapheme
                 .first()
                 .is_some_and(|&ch| no_min_contrast_char(ch));
             if !exempt_min_contrast {
-                eff_fg = ensure_minimum_contrast(eff_fg, eff_bg, ctx.minimum_contrast);
+                cand_fg = ensure_minimum_contrast(cand_fg, eff_bg, ctx.minimum_contrast);
             }
+            eff_fg = cand_fg;
         }
     } else if style.has_explicit_bg && style.eff_bg != ctx.default_bg {
         bg_quads.push(QuadInstance {
@@ -927,19 +1114,159 @@ fn emit_single_terminal_cell(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn emit_terminal_row(
+    row: &dorat_vt::RenderRow,
+    y0_px: f32,
+    grid: SnappedGrid,
+    tf_scale: f32,
+    theme: &GhosttyTheme,
+    palette: &ChromePalette,
+    default_bg: Rgb,
+    cursor_rgb: Rgb,
+    cursor_text_rgb: Rgb,
+    cursor_alpha: f32,
+    cursor_row_active: bool,
+    solid_block_cursor: bool,
+    cursor_head_col: u16,
+    cursor_span: u8,
+    cursor_end_col: u16,
+    minimum_contrast: f32,
+    hovered_spans: &[CellSpan],
+    hovered_clickable: bool,
+    row_styles: &mut Vec<PreCursorCellStyle>,
+    bg_quads: &mut Vec<QuadInstance>,
+    glyphs: &mut Vec<GlyphRequest>,
+) {
+    row_styles.clear();
+    row_styles.extend(
+        row.cells
+            .iter()
+            .map(|c| compute_pre_cursor_style(c, theme, default_bg, minimum_contrast)),
+    );
+
+    let ctx = TerminalRowEmitCtx {
+        row,
+        row_styles,
+        grid,
+        y0_px,
+        tf_scale,
+        palette,
+        default_bg,
+        cursor_rgb,
+        cursor_text_rgb,
+        cursor_alpha,
+        cursor_row_active,
+        solid_block_cursor,
+        cursor_head_col,
+        cursor_span,
+        cursor_end_col,
+        minimum_contrast,
+        hovered_spans,
+        hovered_clickable,
+    };
+
+    let s = grid.scale;
+    let single_cw = grid.cell_w_px / s;
+    let single_ch = grid.cell_h_px / s;
+    let cy = y0_px / s;
+
+    let mut col_idx = 0usize;
+    while col_idx < row.cells.len() {
+        if !is_ligature_candidate(&row.cells[col_idx])
+            || cell_is_hovered(row.y, col_idx as u16, hovered_spans)
+        {
+            emit_single_terminal_cell(&ctx, col_idx, bg_quads, glyphs);
+            col_idx += 1;
+            continue;
+        }
+
+        let start = col_idx;
+        let base_style = row_styles[start];
+        let mut end = start + 1;
+        while end < row.cells.len()
+            && is_ligature_candidate(&row.cells[end])
+            && !cell_is_hovered(row.y, end as u16, hovered_spans)
+            && row_styles[end] == base_style
+        {
+            end += 1;
+        }
+        let run_len = end - start;
+        let cursor_overlaps = cursor_row_active
+            && usize::from(cursor_head_col) < end
+            && usize::from(cursor_end_col) > start;
+
+        if (2..=4).contains(&run_len) && !cursor_overlaps {
+            let mut grapheme: SmallVec<[char; 4]> = SmallVec::new();
+            for idx in start..end {
+                let cell = &row.cells[idx];
+                let style = row_styles[idx];
+                let x0_px = grid.origin_x_px + (idx as f32) * grid.cell_w_px;
+                let cx = x0_px / s;
+                if style.has_explicit_bg && style.eff_bg != default_bg {
+                    bg_quads.push(QuadInstance {
+                        x: cx,
+                        y: cy,
+                        w: single_cw,
+                        h: single_ch,
+                        color: style.eff_bg.to_f32_rgba(1.0),
+                        radius: 0.0,
+                    });
+                }
+                emit_cell_decorations(
+                    cell,
+                    x0_px,
+                    y0_px,
+                    grid.cell_w_px,
+                    grid.cell_h_px,
+                    s,
+                    1,
+                    style.eff_fg,
+                    bg_quads,
+                );
+                grapheme.push(cell.grapheme[0]);
+            }
+            let start_x0_px = grid.origin_x_px + (start as f32) * grid.cell_w_px;
+            glyphs.push(GlyphRequest {
+                x: start_x0_px / s,
+                y: cy,
+                grapheme,
+                cell_span: run_len as u8,
+                color: base_style.eff_fg.to_f32_rgba(1.0),
+                bold: base_style.bold,
+                italic: base_style.italic,
+                scale: tf_scale,
+                kind: GlyphKind::Ligature,
+                draw_constraint_cells: run_len as u8,
+                use_ui_font: false,
+                target_height_pt: None,
+            });
+        } else {
+            for idx in start..end {
+                emit_single_terminal_cell(&ctx, idx, bg_quads, glyphs);
+            }
+        }
+        col_idx = end;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_terminal_grid(
     frame: &RenderFrame,
     vp: RectF,
     tf: &ViewportTransform,
     grid: SnappedGrid,
     theme: &GhosttyTheme,
+    palette: &ChromePalette,
     default_fg: Rgb,
     default_bg: Rgb,
     focused: bool,
+    cursor_alpha: f32,
     preedit: Option<&str>,
     minimum_contrast: f32,
+    _hovered_spans: &[CellSpan],
     bg_quads: &mut Vec<QuadInstance>,
     glyphs: &mut Vec<GlyphRequest>,
+    terminal_overlay_quads: &mut Vec<QuadInstance>,
     overlay_quads: &mut Vec<QuadInstance>,
     overlay_glyphs: &mut Vec<GlyphRequest>,
 ) -> Option<RectF> {
@@ -948,6 +1275,10 @@ fn emit_terminal_grid(
     }
 
     let s = grid.scale;
+    // `grid.scroll_offset_px` is already rounded once to an integer physical pixel offset in
+    // `build_scene_with_opts`; adding it once here keeps overscan_above (virtual row -1),
+    // rows_data (0..rows), overscan_below (virtual row rows), and cursor overlays 100% seam-free.
+    let base_y_px = grid.origin_y_px + grid.scroll_offset_px;
     let cursor = frame.cursor;
     let show_cursor = cursor.visible
         && cursor.viewport_visible
@@ -959,7 +1290,10 @@ fn emit_terminal_grid(
         .or(theme.cursor_color)
         .unwrap_or(default_fg);
     let cursor_text_rgb = theme.cursor_text.unwrap_or(default_bg);
-    let solid_block_cursor = show_cursor && focused && cursor.style == CursorStyle::Block;
+    // Unfocused windows always render a static full-alpha hollow block cursor.
+    let effective_cursor_alpha = if focused { cursor_alpha } else { 1.0 };
+    let solid_block_cursor =
+        show_cursor && focused && cursor.style == CursorStyle::Block && effective_cursor_alpha > 0.01;
 
     let cursor_head_col = if cursor.wide_tail && cursor.col > 0 {
         cursor.col - 1
@@ -983,135 +1317,120 @@ fn emit_terminal_grid(
     let single_cw = grid.cell_w_px / s;
     let single_ch = grid.cell_h_px / s;
 
-    for row in &frame.rows_data {
-        row_styles.clear();
-        row_styles.extend(
-            row.cells
-                .iter()
-                .map(|c| compute_pre_cursor_style(c, theme, default_bg, minimum_contrast)),
-        );
-
-        let cursor_row_active = show_cursor && cursor.row == row.y;
-        let ctx = TerminalRowEmitCtx {
-            row,
-            row_styles: &row_styles,
+    // Overscan row above viewport (virtual row -1) revealed when content shifts downward (`> 0`).
+    if grid.scroll_offset_px > 0.0
+        && let Some(above) = &frame.overscan_above
+    {
+        let y0_px = base_y_px - grid.cell_h_px;
+        emit_terminal_row(
+            above,
+            y0_px,
             grid,
-            tf_scale: tf.scale,
+            tf.scale,
+            theme,
+            palette,
             default_bg,
             cursor_rgb,
             cursor_text_rgb,
+            effective_cursor_alpha,
+            false,
+            false,
+            cursor_head_col,
+            cursor_span,
+            cursor_end_col,
+            minimum_contrast,
+            &[],
+            false,
+            &mut row_styles,
+            bg_quads,
+            glyphs,
+        );
+    }
+
+    for row in &frame.rows_data {
+        let y0_px = base_y_px + f32::from(row.y) * grid.cell_h_px;
+        let cursor_row_active = show_cursor && cursor.row == row.y;
+        emit_terminal_row(
+            row,
+            y0_px,
+            grid,
+            tf.scale,
+            theme,
+            palette,
+            default_bg,
+            cursor_rgb,
+            cursor_text_rgb,
+            effective_cursor_alpha,
             cursor_row_active,
             solid_block_cursor,
             cursor_head_col,
             cursor_span,
             cursor_end_col,
             minimum_contrast,
-        };
+            &[],
+            false,
+            &mut row_styles,
+            bg_quads,
+            glyphs,
+        );
+    }
 
-        let y0_px = grid.origin_y_px + f32::from(row.y) * grid.cell_h_px;
-        let cy = y0_px / s;
-
-        let mut col_idx = 0usize;
-        while col_idx < row.cells.len() {
-            if !is_ligature_candidate(&row.cells[col_idx]) {
-                emit_single_terminal_cell(&ctx, col_idx, bg_quads, glyphs);
-                col_idx += 1;
-                continue;
-            }
-
-            let start = col_idx;
-            let base_style = row_styles[start];
-            let mut end = start + 1;
-            while end < row.cells.len()
-                && is_ligature_candidate(&row.cells[end])
-                && row_styles[end] == base_style
-            {
-                end += 1;
-            }
-            let run_len = end - start;
-            let cursor_overlaps = cursor_row_active
-                && usize::from(cursor_head_col) < end
-                && usize::from(cursor_end_col) > start;
-
-            if (2..=4).contains(&run_len) && !cursor_overlaps {
-                let mut grapheme: SmallVec<[char; 4]> = SmallVec::new();
-                for idx in start..end {
-                    let cell = &row.cells[idx];
-                    let style = row_styles[idx];
-                    let x0_px = grid.origin_x_px + (idx as f32) * grid.cell_w_px;
-                    let cx = x0_px / s;
-                    if style.has_explicit_bg && style.eff_bg != default_bg {
-                        bg_quads.push(QuadInstance {
-                            x: cx,
-                            y: cy,
-                            w: single_cw,
-                            h: single_ch,
-                            color: style.eff_bg.to_f32_rgba(1.0),
-                            radius: 0.0,
-                        });
-                    }
-                    emit_cell_decorations(
-                        cell,
-                        x0_px,
-                        y0_px,
-                        grid.cell_w_px,
-                        grid.cell_h_px,
-                        s,
-                        1,
-                        style.eff_fg,
-                        bg_quads,
-                    );
-                    grapheme.push(cell.grapheme[0]);
-                }
-                let start_x0_px = grid.origin_x_px + (start as f32) * grid.cell_w_px;
-                glyphs.push(GlyphRequest {
-                    x: start_x0_px / s,
-                    y: cy,
-                    grapheme,
-                    cell_span: run_len as u8,
-                    color: base_style.eff_fg.to_f32_rgba(1.0),
-                    bold: base_style.bold,
-                    italic: base_style.italic,
-                    scale: tf.scale,
-                    kind: GlyphKind::Ligature,
-                    draw_constraint_cells: run_len as u8,
-                    use_ui_font: false,
-                    target_height_pt: None,
-                });
-            } else {
-                for idx in start..end {
-                    emit_single_terminal_cell(&ctx, idx, bg_quads, glyphs);
-                }
-            }
-            col_idx = end;
-        }
+    // Overscan row below viewport (virtual row `rows`) revealed when content shifts upward (`< 0`).
+    if grid.scroll_offset_px < 0.0
+        && let Some(below) = &frame.overscan_below
+    {
+        let y0_px = base_y_px + f32::from(frame.rows) * grid.cell_h_px;
+        emit_terminal_row(
+            below,
+            y0_px,
+            grid,
+            tf.scale,
+            theme,
+            palette,
+            default_bg,
+            cursor_rgb,
+            cursor_text_rgb,
+            effective_cursor_alpha,
+            false,
+            false,
+            cursor_head_col,
+            cursor_span,
+            cursor_end_col,
+            minimum_contrast,
+            &[],
+            false,
+            &mut row_styles,
+            bg_quads,
+            glyphs,
+        );
     }
 
     let mut term_ime_rect = if show_cursor {
         Some(RectF::new(
             (grid.origin_x_px + f32::from(cursor_head_col) * grid.cell_w_px) / s,
-            (grid.origin_y_px + f32::from(cursor.row) * grid.cell_h_px) / s,
+            (base_y_px + f32::from(cursor.row) * grid.cell_h_px) / s,
             single_cw,
             single_ch,
         ))
     } else {
         Some(RectF::new(
             grid.origin_x_px / s,
-            grid.origin_y_px / s,
+            base_y_px / s,
             single_cw,
             single_ch,
         ))
     };
 
-    // Non-block or unfocused cursor overlays (Bar / Underline / Hollow Block).
-    if show_cursor && !solid_block_cursor {
+    // Non-block or unfocused cursor overlays (Bar / Underline / Hollow Block), drawn in Pass 2.5
+    // under `terminal_clip_rect` so smooth-scrolled cursors never bleed into the TopBar.
+    if show_cursor && !solid_block_cursor && effective_cursor_alpha > 0.01 {
         let cx_px = grid.origin_x_px + f32::from(cursor_head_col) * grid.cell_w_px;
-        let cy_px = grid.origin_y_px + f32::from(cursor.row) * grid.cell_h_px;
+        let cy_px = base_y_px + f32::from(cursor.row) * grid.cell_h_px;
         let cur_w_px = grid.cell_w_px * f32::from(cursor_span);
         let cx = cx_px / s;
         let cy = cy_px / s;
         let cur_w = cur_w_px / s;
-        let color = cursor_rgb.to_f32_rgba(1.0);
+        let color = cursor_rgb.to_f32_rgba(effective_cursor_alpha);
         let stroke_px = (tf.scale * s).round().max(1.0);
         let stroke = stroke_px / s;
 
@@ -1123,7 +1442,7 @@ fn emit_terminal_grid(
 
         match effective_style {
             CursorStyle::BlockHollow | CursorStyle::Block => {
-                overlay_quads.push(QuadInstance {
+                terminal_overlay_quads.push(QuadInstance {
                     x: cx,
                     y: cy,
                     w: cur_w,
@@ -1131,7 +1450,7 @@ fn emit_terminal_grid(
                     color,
                     radius: 0.0,
                 });
-                overlay_quads.push(QuadInstance {
+                terminal_overlay_quads.push(QuadInstance {
                     x: cx,
                     y: (cy_px + (grid.cell_h_px - stroke_px).max(0.0)) / s,
                     w: cur_w,
@@ -1139,7 +1458,7 @@ fn emit_terminal_grid(
                     color,
                     radius: 0.0,
                 });
-                overlay_quads.push(QuadInstance {
+                terminal_overlay_quads.push(QuadInstance {
                     x: cx,
                     y: cy,
                     w: stroke,
@@ -1147,7 +1466,7 @@ fn emit_terminal_grid(
                     color,
                     radius: 0.0,
                 });
-                overlay_quads.push(QuadInstance {
+                terminal_overlay_quads.push(QuadInstance {
                     x: (cx_px + (cur_w_px - stroke_px).max(0.0)) / s,
                     y: cy,
                     w: stroke,
@@ -1158,7 +1477,7 @@ fn emit_terminal_grid(
             }
             CursorStyle::Bar => {
                 let bar_w_px = (2.0 * tf.scale * s).round().max(1.0);
-                overlay_quads.push(QuadInstance {
+                terminal_overlay_quads.push(QuadInstance {
                     x: cx,
                     y: cy,
                     w: bar_w_px / s,
@@ -1169,7 +1488,7 @@ fn emit_terminal_grid(
             }
             CursorStyle::Underline => {
                 let ul_h_px = (2.0 * tf.scale * s).round().max(1.0);
-                overlay_quads.push(QuadInstance {
+                terminal_overlay_quads.push(QuadInstance {
                     x: cx,
                     y: (cy_px + (grid.cell_h_px - ul_h_px).max(0.0)) / s,
                     w: cur_w,
@@ -1195,7 +1514,7 @@ fn emit_terminal_grid(
         let vp_right_px = (vp.right() * s).round();
         let max_x_px = (vp_right_px - box_w_px).max(grid.origin_x_px);
         let px_px = (grid.origin_x_px + f32::from(base_col) * grid.cell_w_px).min(max_x_px);
-        let py_px = grid.origin_y_px + f32::from(base_row) * grid.cell_h_px;
+        let py_px = base_y_px + f32::from(base_row) * grid.cell_h_px;
         let px = px_px / s;
         let py = py_px / s;
         let box_w = box_w_px / s;
@@ -1380,6 +1699,7 @@ fn emit_chrome(
     palette: &ChromePalette,
     ui: UiRenderMetrics,
     status_anim_elapsed_ms: u64,
+    status_anim_scale: u64,
     overlay_quads: &mut Vec<QuadInstance>,
     overlay_glyphs: &mut Vec<GlyphRequest>,
     overlay_icons: &mut Vec<IconInstance>,
@@ -1483,7 +1803,13 @@ fn emit_chrome(
 
         let mut text_x = tab.rect.x + 8.0;
         if let Some(frame_idx) = TabStatusIcon::resolve(tab.agent_status, &tab.runtime_status)
-            .and_then(|icon| tab_status_anim_frame_at_elapsed(icon, status_anim_elapsed_ms))
+            .and_then(|icon| {
+                tab_status_anim_frame_at_elapsed_scaled(
+                    icon,
+                    status_anim_elapsed_ms,
+                    status_anim_scale,
+                )
+            })
         {
             // Match the 20x20 pt workspace icon size in the 26pt tab/topbar row.
             let max_icon_sz = 20.0_f32.min((tab.rect.h - 4.0).max(0.0));
@@ -2959,5 +3285,349 @@ fn emit_scrolled_ui_text(
             ));
         }
         cx += w;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chrome::{ChromeLayout, ChromeViewState, PlatformChrome};
+    use crate::content_processor::CellSpan;
+    use dorat_core::theme::{derive_chrome_palette, resolve_theme_spec};
+    use dorat_vt::{CellFlags, CursorRenderState, RenderCell, RenderDirty, RenderRow, Rgb as VtRgb};
+
+    fn make_row(y: u16, ch: char, fg: VtRgb, bg: Option<VtRgb>) -> RenderRow {
+        RenderRow {
+            y,
+            dirty: true,
+            cells: vec![RenderCell {
+                grapheme: SmallVec::from_slice(&[ch]),
+                cell_span: 1,
+                fg,
+                bg,
+                underline_color: None,
+                flags: CellFlags::default(),
+            }],
+        }
+    }
+
+    fn base_cursor(style: CursorStyle, visible: bool) -> CursorRenderState {
+        CursorRenderState {
+            visible,
+            viewport_visible: visible,
+            col: 0,
+            row: 0,
+            wide_tail: false,
+            style,
+            blinking: true,
+            password_input: false,
+        }
+    }
+
+    #[test]
+    fn cursor_alpha_and_step_ms_match_spec() {
+        assert_eq!(cursor_alpha_at(CursorBlinkMode::Off, PowerTier::Full, 0), 1.0);
+        assert_eq!(cursor_alpha_at(CursorBlinkMode::Off, PowerTier::Saver, 600), 1.0);
+
+        assert_eq!(cursor_alpha_at(CursorBlinkMode::Blink, PowerTier::Full, 0), 1.0);
+        assert_eq!(cursor_alpha_at(CursorBlinkMode::Blink, PowerTier::Full, 599), 1.0);
+        assert_eq!(cursor_alpha_at(CursorBlinkMode::Blink, PowerTier::Full, 600), 0.0);
+        assert_eq!(cursor_alpha_at(CursorBlinkMode::Blink, PowerTier::Full, 1200), 1.0);
+
+        assert!((cursor_alpha_at(CursorBlinkMode::Breathing, PowerTier::Full, 0) - 1.0).abs() < 1e-5);
+        assert!(
+            (cursor_alpha_at(CursorBlinkMode::Breathing, PowerTier::Full, 800)
+                - CURSOR_BREATHING_MIN_ALPHA)
+                .abs()
+                < 1e-5
+        );
+        assert!(
+            (cursor_alpha_at(CursorBlinkMode::Breathing, PowerTier::Full, 1600) - 1.0).abs() < 1e-5
+        );
+        assert!(
+            (cursor_alpha_at(CursorBlinkMode::Breathing, PowerTier::Reduced, 800)
+                - CURSOR_BREATHING_MIN_ALPHA)
+                .abs()
+                < 1e-5
+        );
+
+        // PowerTier::Saver downgrades Breathing to classic 600ms Blink (1.0 / 0.0).
+        assert_eq!(
+            cursor_alpha_at(CursorBlinkMode::Breathing, PowerTier::Saver, 0),
+            1.0
+        );
+        assert_eq!(
+            cursor_alpha_at(CursorBlinkMode::Breathing, PowerTier::Saver, 600),
+            0.0
+        );
+        assert_eq!(
+            cursor_alpha_at(CursorBlinkMode::Breathing, PowerTier::Saver, 1200),
+            1.0
+        );
+
+        assert_eq!(effective_cursor_step_ms(CursorBlinkMode::Off, PowerTier::Full), None);
+        assert_eq!(
+            effective_cursor_step_ms(CursorBlinkMode::Blink, PowerTier::Full),
+            Some(CURSOR_BLINK_HALF_PERIOD_MS)
+        );
+        assert_eq!(
+            effective_cursor_step_ms(CursorBlinkMode::Breathing, PowerTier::Full),
+            Some(33)
+        );
+        assert_eq!(
+            effective_cursor_step_ms(CursorBlinkMode::Breathing, PowerTier::Reduced),
+            Some(50)
+        );
+        assert_eq!(
+            effective_cursor_step_ms(CursorBlinkMode::Breathing, PowerTier::Saver),
+            Some(CURSOR_BLINK_HALF_PERIOD_MS)
+        );
+    }
+
+    #[test]
+    fn tab_status_anim_scaled_doubles_step_and_guards_zero() {
+        let working = TabStatusIcon::Agent(TabAgentStatus::Working);
+        let idle = TabStatusIcon::Agent(TabAgentStatus::Idle);
+        assert_eq!(tab_status_anim_step_ms(working), Some(125));
+        assert_eq!(tab_status_anim_step_ms_scaled(working, 2), Some(250));
+        assert_eq!(tab_status_anim_step_ms_scaled(working, 0), Some(125));
+        assert_eq!(tab_status_anim_step_ms_scaled(idle, 2), Some(500));
+        assert_eq!(tab_status_anim_step_ms_scaled(TabStatusIcon::ShellPrompt, 2), None);
+
+        // At 125ms, scale=1 advances to frame 1 while scale=2 stays on frame 0.
+        assert_ne!(
+            tab_status_anim_frame_at_elapsed_scaled(working, 125, 1),
+            tab_status_anim_frame_at_elapsed_scaled(working, 125, 2)
+        );
+        assert_eq!(
+            tab_status_anim_frame_at_elapsed_scaled(working, 250, 2),
+            tab_status_anim_frame_at_elapsed_scaled(working, 125, 1)
+        );
+    }
+
+    #[test]
+    fn snapped_grid_hit_test_accounts_for_scroll_offset_and_clamps_overscan() {
+        let mut grid = SnappedGrid {
+            origin_x_px: 10.0,
+            origin_y_px: 40.0,
+            cell_w_px: 10.0,
+            cell_h_px: 20.0,
+            scale: 1.0,
+            scroll_offset_px: 8.0,
+        };
+        // Outside viewport bounds always returns None.
+        assert_eq!(grid.hit_test_cell_px(15.0, 39.9, 4, 5), None);
+        assert_eq!(grid.hit_test_cell_px(15.0, 140.0, 4, 5), None);
+        // Inside overscan_above strip [40, 48) clamps to row 0.
+        assert_eq!(grid.hit_test_cell_px(15.0, 44.0, 4, 5), Some((0, 0)));
+        // Row 0 spans [48, 68), row 1 starts at 68.
+        assert_eq!(grid.hit_test_cell_px(15.0, 67.9, 4, 5), Some((0, 0)));
+        assert_eq!(grid.hit_test_cell_px(15.0, 68.0, 4, 5), Some((0, 1)));
+
+        // Negative scroll shifts content up: row 0 spans [32, 52), overscan_below [132, 140).
+        grid.scroll_offset_px = -8.0;
+        assert_eq!(grid.hit_test_cell_px(15.0, 51.9, 4, 5), Some((0, 0)));
+        assert_eq!(grid.hit_test_cell_px(15.0, 52.0, 4, 5), Some((0, 1)));
+        assert_eq!(grid.hit_test_cell_px(15.0, 136.0, 4, 5), Some((0, 4)));
+    }
+
+    #[test]
+    fn smooth_scroll_emits_overscan_clip_rect_and_terminal_overlays() {
+        let theme = resolve_theme_spec("Catppuccin Mocha", true, &[]);
+        let palette = derive_chrome_palette(&theme);
+        let fg = VtRgb::new(220, 220, 220);
+        let bg = VtRgb::new(20, 20, 28);
+        let frame = RenderFrame {
+            cols: 1,
+            rows: 2,
+            dirty: RenderDirty::Full,
+            cursor: base_cursor(CursorStyle::Bar, true),
+            default_fg: fg,
+            default_bg: bg,
+            cursor_color: Some(VtRgb::new(0, 220, 120)),
+            rows_data: vec![
+                make_row(0, 'A', fg, Some(VtRgb::new(40, 40, 50))),
+                make_row(1, 'B', fg, Some(VtRgb::new(50, 50, 60))),
+            ],
+            overscan_above: Some(make_row(0, 'T', fg, Some(VtRgb::new(30, 30, 40)))),
+            overscan_below: Some(make_row(2, 'Z', fg, Some(VtRgb::new(60, 60, 70)))),
+        };
+        let mut chrome = ChromeLayout::compute(
+            PlatformChrome::MacOs,
+            800.0,
+            600.0,
+            &ChromeViewState::default(),
+        );
+        chrome.hovered_url_spans = vec![CellSpan {
+            row: 0,
+            col_start: 0,
+            col_end: 1,
+        }];
+
+        // Positive scroll (+8px): overscan_above rendered at virtual row -1, terminal_clip_rect set.
+        let scene_pos = build_scene_with_opts(
+            Some(&frame),
+            chrome.clone(),
+            &theme,
+            &palette,
+            10.0,
+            20.0,
+            1.0,
+            true,
+            None,
+            0,
+            SceneRenderOpts {
+                scroll_offset_px: 8.0,
+                ..SceneRenderOpts::default()
+            },
+        );
+        assert_eq!(scene_pos.terminal_clip_rect, Some(chrome.terminal_viewport));
+        assert_eq!(scene_pos.terminal_snapped_grid.scroll_offset_px, 8.0);
+        let chars_pos: Vec<char> = scene_pos.glyphs.iter().map(|g| g.grapheme[0]).collect();
+        assert_eq!(chars_pos, vec!['T', 'A', 'B']);
+        // Seam check: overscan_above bottom == row 0 top.
+        assert!((scene_pos.bg_quads[0].y + scene_pos.bg_quads[0].h - scene_pos.bg_quads[1].y).abs() < 1e-4);
+        // Non-block Bar cursor + URL underline both reside in `terminal_overlay_quads`.
+        assert_eq!(scene_pos.terminal_overlay_quads.len(), 2);
+
+        // Negative scroll (-8px): overscan_below rendered at virtual row `rows` (2).
+        let scene_neg = build_scene_with_opts(
+            Some(&frame),
+            chrome.clone(),
+            &theme,
+            &palette,
+            10.0,
+            20.0,
+            1.0,
+            true,
+            None,
+            0,
+            SceneRenderOpts {
+                scroll_offset_px: -8.0,
+                ..SceneRenderOpts::default()
+            },
+        );
+        assert_eq!(scene_neg.terminal_clip_rect, Some(chrome.terminal_viewport));
+        let chars_neg: Vec<char> = scene_neg.glyphs.iter().map(|g| g.grapheme[0]).collect();
+        assert_eq!(chars_neg, vec!['A', 'B', 'Z']);
+        assert!((scene_neg.bg_quads[1].y + scene_neg.bg_quads[1].h - scene_neg.bg_quads[2].y).abs() < 1e-4);
+
+        // Zero scroll: no scissor clip and no overscan rows emitted.
+        let scene_zero = build_scene_with_opts(
+            Some(&frame),
+            chrome,
+            &theme,
+            &palette,
+            10.0,
+            20.0,
+            1.0,
+            true,
+            None,
+            0,
+            SceneRenderOpts::default(),
+        );
+        assert_eq!(scene_zero.terminal_clip_rect, None);
+        let chars_zero: Vec<char> = scene_zero.glyphs.iter().map(|g| g.grapheme[0]).collect();
+        assert_eq!(chars_zero, vec!['A', 'B']);
+    }
+
+    #[test]
+    fn block_cursor_alpha_breathing_hide_and_unfocused_hollow() {
+        let mut theme = resolve_theme_spec("Catppuccin Mocha", true, &[]);
+        theme.cursor_color = Some(Rgb::new(200, 200, 200));
+        theme.cursor_text = Some(Rgb::new(190, 190, 190));
+        let palette = derive_chrome_palette(&theme);
+        let fg = VtRgb::new(220, 220, 220);
+        let bg = VtRgb::new(20, 20, 20);
+        let frame = RenderFrame {
+            cols: 1,
+            rows: 1,
+            dirty: RenderDirty::Full,
+            cursor: base_cursor(CursorStyle::Block, true),
+            default_fg: fg,
+            default_bg: bg,
+            cursor_color: None,
+            rows_data: vec![make_row(0, 'X', fg, None)],
+            overscan_above: None,
+            overscan_below: None,
+        };
+        let chrome = ChromeLayout::compute(
+            PlatformChrome::MacOs,
+            800.0,
+            600.0,
+            &ChromeViewState::default(),
+        );
+
+        // 1. Alpha 0.0 (Blink off-phase): hides block cursor completely and emits no hollow overlay.
+        let hidden = build_scene_with_opts(
+            Some(&frame),
+            chrome.clone(),
+            &theme,
+            &palette,
+            10.0,
+            20.0,
+            1.0,
+            true,
+            None,
+            0,
+            SceneRenderOpts {
+                cursor_alpha: 0.0,
+                minimum_contrast: 3.0,
+                ..SceneRenderOpts::default()
+            },
+        );
+        assert!(hidden.bg_quads.is_empty());
+        assert!(hidden.terminal_overlay_quads.is_empty());
+
+        // 2. Breathing alpha 0.5: interpolates background toward cursor_rgb and enforces contrast.
+        let mid = build_scene_with_opts(
+            Some(&frame),
+            chrome.clone(),
+            &theme,
+            &palette,
+            10.0,
+            20.0,
+            1.0,
+            true,
+            None,
+            0,
+            SceneRenderOpts {
+                cursor_alpha: 0.5,
+                minimum_contrast: 4.5,
+                ..SceneRenderOpts::default()
+            },
+        );
+        assert_eq!(mid.bg_quads.len(), 1);
+        let expected_bg = lerp_rgb(Rgb::new(20, 20, 20), Rgb::new(200, 200, 200), 0.5);
+        assert_eq!(mid.bg_quads[0].color, expected_bg.to_f32_rgba(1.0));
+        assert!(mid.terminal_overlay_quads.is_empty());
+        // Low-contrast cursor_text (190,190,190) against mid-gray (110,110,110) must be adjusted.
+        assert_ne!(mid.glyphs[0].color, Rgb::new(190, 190, 190).to_f32_rgba(1.0));
+
+        // 3. Unfocused window ignores cursor_alpha and draws static 4-edge BlockHollow at alpha 1.0.
+        let unfocused = build_scene_with_opts(
+            Some(&frame),
+            chrome,
+            &theme,
+            &palette,
+            10.0,
+            20.0,
+            1.0,
+            false,
+            None,
+            0,
+            SceneRenderOpts {
+                cursor_alpha: 0.0,
+                ..SceneRenderOpts::default()
+            },
+        );
+        assert!(unfocused.bg_quads.is_empty());
+        assert_eq!(unfocused.terminal_overlay_quads.len(), 4);
+        assert!(
+            unfocused
+                .terminal_overlay_quads
+                .iter()
+                .all(|q| (q.color[3] - 1.0).abs() < 1e-6)
+        );
     }
 }

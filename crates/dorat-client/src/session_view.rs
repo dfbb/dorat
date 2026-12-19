@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dorat_core::config::{
-    Config, NotificationPolicy, UrlClickMode, effective_scrollback_max_bytes,
-    order_available_fonts,
+    Config, CursorBlinkMode, CursorStyleConfig, NotificationPolicy, UrlClickMode,
+    effective_scrollback_max_bytes, order_available_fonts,
 };
 use dorat_core::grid::{
     MIN_COLS, MIN_ROWS, ViewportTransform, compute_desktop_target_grid, compute_viewport_transform,
@@ -22,6 +22,7 @@ use dorat_core::grid::{
 use dorat_core::i18n::{Language, StrKey, t, tf};
 use dorat_core::icons::{normalize_workspace_icon_id, workspace_icon_index};
 use dorat_core::keybindings::KeyMods;
+use dorat_core::power::PowerTier;
 use dorat_core::protocol::{
     ClientControl, ClientKind, PROTOCOL_VERSION, ProtocolError, RemoteTunnelState, ResizeReason,
     ServerControl, SnapshotPhase, TabGridSize, TunnelLogEntry, WireFrame,
@@ -37,9 +38,9 @@ use dorat_core::workspace::{
     TabAgentStatus, TabExitState, TabId, TabMeta, TaskState, Workspace, WorkspaceId,
 };
 use dorat_vt::{
-    KeyAction, KeyEncoder, KeyInput, Mods, MouseAction, MouseButton, MouseEncoder, MouseInput,
-    RenderFrame, RenderState, SelectionGranularity, SnapshotRestore, Terminal, TerminalConfig,
-    ThemeColors, VtError, encode_paste,
+    CursorStyle, KeyAction, KeyEncoder, KeyInput, Mods, MouseAction, MouseButton, MouseEncoder,
+    MouseInput, RenderFrame, RenderState, SelectionGranularity, SnapshotRestore, Terminal,
+    TerminalConfig, ThemeColors, VtError, encode_paste,
 };
 use thiserror::Error;
 
@@ -57,8 +58,8 @@ use crate::modals::{
     build_theme_swatches, compute_modal_layout, confirm_quit_remaining_secs,
 };
 use crate::render_scene::{
-    STATUS_ANIM_FAST_STEP_MS, SceneFrame, SceneRenderOpts, build_scene_with_opts,
-    tab_status_anim_frame_at_elapsed, tab_status_anim_step_ms,
+    SceneFrame, SceneRenderOpts, build_scene_with_opts, cursor_alpha_at, effective_cursor_step_ms,
+    tab_status_anim_frame_at_elapsed_scaled, tab_status_anim_step_ms_scaled,
 };
 use crate::runtime::ClientAction;
 use crate::text_field::TextFieldState;
@@ -72,6 +73,9 @@ pub const MAX_LIVE_REPLICAS: usize = 1 + MAX_BACKGROUND_LRU_REPLICAS;
 pub const SYNC_OUTPUT_MAX_HOLD: Duration = Duration::from_millis(150);
 /// Long-press threshold on top-bar `+` button to reveal SSH Quick Connect popover.
 pub const NEW_TAB_LONG_PRESS_DELAY: Duration = Duration::from_millis(350);
+/// Minimum sub-row pixel offset delta required before bumping `dirty_gen` during smooth scroll.
+pub const SMOOTH_SCROLL_DIRTY_THRESHOLD_PX: f32 = 0.25;
+const SMOOTH_SCROLL_EASE_HALF_LIFE_MS: f32 = 55.0;
 const DEFAULT_CONTINUATION_MAX_BYTES: usize = 65536;
 
 /// Active press-and-hold state on top-bar `+` (`HitTarget::NewTabButton`).
@@ -89,6 +93,27 @@ struct PendingAttachmentBatch {
     slots: Vec<Option<String>>,
     remaining: usize,
     first_error: Option<String>,
+}
+
+fn map_cursor_style_config(style: CursorStyleConfig) -> CursorStyle {
+    match style {
+        CursorStyleConfig::Block => CursorStyle::Block,
+        CursorStyleConfig::Bar => CursorStyle::Bar,
+        CursorStyleConfig::Underline => CursorStyle::Underline,
+        CursorStyleConfig::Hollow => CursorStyle::BlockHollow,
+    }
+}
+
+fn sync_replica_cursor_and_overscan(replica: &mut TabReplica, cfg: &Config) {
+    let term = replica.vt.terminal_mut();
+    let _ = term.set_default_cursor_style(map_cursor_style_config(cfg.cursor_style));
+    let _ = term.set_default_cursor_blink(cfg.cursor_blink != CursorBlinkMode::Off);
+    let overscan = if cfg.smooth_scroll { 1 } else { 0 };
+    let _ = replica.render_state.set_overscan(overscan, overscan);
+    if !cfg.smooth_scroll {
+        replica.clear_smooth_scroll();
+    }
+    replica.render_dirty = true;
 }
 
 #[derive(Debug, Error)]
@@ -235,6 +260,11 @@ struct TabReplica {
     selection_gesture_changed: bool,
     selection_shift_extended: bool,
     viewport_scroll_offset: usize,
+    scroll_offset_px: f32,
+    scroll_offset_rendered_px: f32,
+    smooth_scroll_target_rem_px: f32,
+    smooth_scroll_last_tick: Option<Instant>,
+    smooth_scroll_cell_h_px: f32,
     viewport_gen: u64,
     last_frame: Option<RenderFrame>,
     render_dirty: bool,
@@ -271,6 +301,11 @@ impl TabReplica {
             selection_gesture_changed: false,
             selection_shift_extended: false,
             viewport_scroll_offset: 0,
+            scroll_offset_px: 0.0,
+            scroll_offset_rendered_px: 0.0,
+            smooth_scroll_target_rem_px: 0.0,
+            smooth_scroll_last_tick: None,
+            smooth_scroll_cell_h_px: cell_h_px.max(1) as f32,
             viewport_gen: 1,
             last_frame: None,
             render_dirty: true,
@@ -307,11 +342,28 @@ impl TabReplica {
             selection_gesture_changed: false,
             selection_shift_extended: false,
             viewport_scroll_offset: 0,
+            scroll_offset_px: 0.0,
+            scroll_offset_rendered_px: 0.0,
+            smooth_scroll_target_rem_px: 0.0,
+            smooth_scroll_last_tick: None,
+            smooth_scroll_cell_h_px: cell_h_px.max(1) as f32,
             viewport_gen: 1,
             last_frame: None,
             render_dirty: true,
             local_echo: LocalEchoState::new(),
         })
+    }
+
+    fn clear_smooth_scroll(&mut self) -> bool {
+        let had = self.scroll_offset_px != 0.0
+            || self.scroll_offset_rendered_px != 0.0
+            || self.smooth_scroll_target_rem_px != 0.0
+            || self.smooth_scroll_last_tick.is_some();
+        self.scroll_offset_px = 0.0;
+        self.scroll_offset_rendered_px = 0.0;
+        self.smooth_scroll_target_rem_px = 0.0;
+        self.smooth_scroll_last_tick = None;
+        had
     }
 
     fn promote_to_live_if_restoring(&mut self) {
@@ -404,6 +456,8 @@ pub struct WindowSessionView {
     pub ssh_popover_scroll_offset: usize,
 
     hovered_target: Option<HitTarget>,
+    power_tier: PowerTier,
+    cursor_blink_epoch: Instant,
     delivered_notification_slots: HashMap<TabId, Vec<String>>,
     pending_actions: Vec<ClientAction>,
     next_attachment_request_id: u64,
@@ -537,6 +591,8 @@ impl WindowSessionView {
             ssh_popover_selected_index: 0,
             ssh_popover_scroll_offset: 0,
             hovered_target: None,
+            power_tier: PowerTier::Full,
+            cursor_blink_epoch: Instant::now(),
             delivered_notification_slots: HashMap::new(),
             pending_actions: Vec::new(),
             next_attachment_request_id: 1,
@@ -693,11 +749,9 @@ impl WindowSessionView {
     }
 
     /// Returns the demand-only animation interval (ms) for tabs visible in the currently
-    /// viewed workspace:
-    /// - `Some(125)` (8 FPS) if any visible tab is `Working | Done | Error | Blocked`;
-    /// - `Some(250)` (4 FPS) if any visible tab is `Idle` (and none are fast-tier);
-    /// - `None` if all visible tabs are `None` or the workspace is empty (zero timers).
+    /// viewed workspace, scaled by the active [`PowerTier`].
     pub fn active_animation_interval_ms(&self) -> Option<u64> {
+        let scale = self.power_tier.targets().status_anim_scale;
         let renaming_id = self.inline_tab_rename.as_ref().map(|r| r.tab_id.as_str());
         let mut min_step: Option<u64> = None;
         for tab in self.viewed_workspace_tab_metas() {
@@ -706,25 +760,103 @@ impl WindowSessionView {
             }
             if let Some(icon) =
                 dorat_core::workspace::TabStatusIcon::resolve(tab.agent_status, &tab.runtime_status)
-                && let Some(step) = tab_status_anim_step_ms(icon)
+                && let Some(step) = tab_status_anim_step_ms_scaled(icon, scale)
             {
                 min_step = Some(match min_step {
                     Some(cur) => cur.min(step),
                     None => step,
                 });
-                if min_step == Some(STATUS_ANIM_FAST_STEP_MS) {
-                    break;
-                }
             }
         }
         min_step
     }
 
+    /// Returns `true` when cursor blink/breathing timers and alpha modulation are actively
+    /// required (focused window, blink enabled, no open modal/popover/context-menu/inline-rename,
+    /// active tab has visible DECTCEM cursor on the active viewport).
+    fn cursor_blink_active(&self) -> bool {
+        if self.local_config.cursor_blink == CursorBlinkMode::Off
+            || !self.focused
+            || self.active_modal.is_open()
+            || self.active_popover != PopoverKind::None
+            || self.context_menu.is_some()
+            || self.inline_tab_rename.is_some()
+        {
+            return false;
+        }
+        let Some(tab_id) = self.viewed_tab_id.as_deref() else {
+            return false;
+        };
+        let Some(replica) = self.replicas.get(tab_id) else {
+            return false;
+        };
+        let term = replica.vt.terminal();
+        term.is_mode_enabled(25, false) && term.is_viewport_active()
+    }
+
+    fn effective_cursor_alpha_at(&self, now: Instant) -> f32 {
+        if !self.focused || !self.cursor_blink_active() {
+            return 1.0;
+        }
+        let elapsed_ms = now
+            .saturating_duration_since(self.cursor_blink_epoch)
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        cursor_alpha_at(self.local_config.cursor_blink, self.power_tier, elapsed_ms)
+    }
+
+    pub fn reset_cursor_blink_epoch_at(&mut self, now: Instant) {
+        self.cursor_blink_epoch = now;
+    }
+
+    pub fn power_tier(&self) -> PowerTier {
+        self.power_tier
+    }
+
+    pub fn set_power_tier(&mut self, tier: PowerTier) -> bool {
+        if self.power_tier != tier {
+            self.power_tier = tier;
+            self.mark_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn active_scroll_offset_px(&self) -> f32 {
+        self.viewed_tab_id
+            .as_deref()
+            .and_then(|tid| self.replicas.get(tid))
+            .map_or(0.0, |r| r.scroll_offset_px)
+    }
+
+    pub fn is_active_mouse_or_alt_screen(&self) -> bool {
+        self.viewed_tab_id
+            .as_deref()
+            .and_then(|tid| self.replicas.get(tid))
+            .is_some_and(|r| {
+                let t = r.vt.terminal();
+                t.is_alt_screen() || t.is_mouse_tracking_enabled()
+            })
+    }
+
+    fn has_active_smooth_scroll(&self) -> bool {
+        self.viewed_tab_id
+            .as_deref()
+            .and_then(|tid| self.replicas.get(tid))
+            .is_some_and(|r| r.smooth_scroll_target_rem_px.abs() >= 0.01)
+    }
+
+    /// Drains any pending UI side-effect actions (such as notification slot withdrawals)
+    /// queued by synchronous view methods whose signatures return `Vec<WireFrame>` or `bool`.
     pub fn drain_pending_actions(&mut self) -> Vec<ClientAction> {
         std::mem::take(&mut self.pending_actions)
     }
 
     fn record_delivered_notification_slot(&mut self, tab_id: &str, slot_id: &str) {
+        if slot_id.is_empty() {
+            return;
+        }
         let slots = self
             .delivered_notification_slots
             .entry(tab_id.to_string())
@@ -803,9 +935,8 @@ impl WindowSessionView {
         }
     }
 
-    /// Returns milliseconds remaining until the next active modal countdown tick at `now`,
-    /// independent of tab animations (used even when a window is minimized/occluded so a
-    /// `ConfirmQuit` countdown never stalls).
+    /// Returns milliseconds remaining until the next active modal countdown or `+` long-press
+    /// threshold tick at `now`, independent of tab animations.
     pub fn next_modal_timer_delay_ms_at(&self, now: Instant) -> Option<u64> {
         let quit_delay = match self.active_modal {
             ActiveModal::ConfirmQuit { deadline, .. } => {
@@ -835,31 +966,53 @@ impl WindowSessionView {
         }
     }
 
-    /// Returns milliseconds remaining until the next animation frame boundary or active
-    /// modal countdown tick (+1ms guard so sub-millisecond early wakeups never miss a tick),
-    /// or `None` when neither tab status animations nor countdown modals are active.
+    /// Returns milliseconds remaining until the next animation frame boundary, cursor blink/
+    /// breathing tick, smooth scroll step, or active modal/long-press timer (+1ms guard),
+    /// or `None` when completely idle (zero idle timers).
     pub fn next_animation_delay_ms_at(&self, now: Instant) -> Option<u64> {
-        let tab_delay = self.active_animation_interval_ms().map(|step_ms| {
+        let mut best: Option<u64> = self.active_animation_interval_ms().map(|step_ms| {
             let elapsed_ms = self.status_anim_elapsed_ms_at(now);
             let remaining = step_ms - (elapsed_ms % step_ms);
             remaining.saturating_add(1).clamp(1, step_ms)
         });
-        let modal_delay = self.next_modal_timer_delay_ms_at(now);
-        match (tab_delay, modal_delay) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        let merge_min = |best: &mut Option<u64>, cand: Option<u64>| {
+            if let Some(c) = cand {
+                *best = Some(match *best {
+                    Some(cur) => cur.min(c),
+                    None => c,
+                });
+            }
+        };
+        merge_min(&mut best, self.next_modal_timer_delay_ms_at(now));
+
+        if self.cursor_blink_active()
+            && let Some(step_ms) =
+                effective_cursor_step_ms(self.local_config.cursor_blink, self.power_tier)
+        {
+            let elapsed_ms = now
+                .saturating_duration_since(self.cursor_blink_epoch)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            let remaining = step_ms - (elapsed_ms % step_ms);
+            merge_min(&mut best, Some(remaining.saturating_add(1).clamp(1, step_ms)));
         }
+
+        if self.has_active_smooth_scroll() {
+            merge_min(&mut best, Some(self.power_tier.targets().smooth_scroll_frame_ms));
+        }
+
+        best
     }
 
     pub fn next_animation_delay_ms(&self) -> Option<u64> {
         self.next_animation_delay_ms_at(Instant::now())
     }
 
-    /// Computes a deterministic signature of currently visible tabs' `(status, frame_index)`
-    /// and any live modal countdown at `now`. Always returns `0` when idle.
+    /// Computes a deterministic signature of currently visible tabs' `(status, frame_index)`,
+    /// any live modal countdown, and active cursor blink/breathing phase at `now`.
+    /// Always returns `0` when completely idle.
     pub fn status_anim_signature_at(&self, now: Instant) -> u64 {
+        let scale = self.power_tier.targets().status_anim_scale;
         let renaming_id = self.inline_tab_rename.as_ref().map(|r| r.tab_id.as_str());
         let elapsed_ms = self.status_anim_elapsed_ms_at(now);
         let mut has_any = false;
@@ -870,7 +1023,9 @@ impl WindowSessionView {
             }
             if let Some(icon) =
                 dorat_core::workspace::TabStatusIcon::resolve(tab.agent_status, &tab.runtime_status)
-                && let Some(frame_idx) = tab_status_anim_frame_at_elapsed(icon, elapsed_ms)
+                && tab_status_anim_step_ms_scaled(icon, scale).is_some()
+                && let Some(frame_idx) =
+                    tab_status_anim_frame_at_elapsed_scaled(icon, elapsed_ms, scale)
             {
                 has_any = true;
                 for b in (idx as u32).to_le_bytes() {
@@ -888,6 +1043,16 @@ impl WindowSessionView {
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             hash ^= u64::from(rem);
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        if self.cursor_blink_active() {
+            has_any = true;
+            let alpha_q = (self.effective_cursor_alpha_at(now) * 1000.0).round() as u16;
+            hash ^= 0xC3_u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            for b in alpha_q.to_le_bytes() {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
         }
         if !has_any {
             0
@@ -1475,6 +1640,11 @@ impl WindowSessionView {
                                 replica.viewport_scroll_offset.min(new_scrollback);
                         }
                     }
+                    if replica.vt.terminal().is_alt_screen()
+                        || replica.vt.terminal().is_mouse_tracking_enabled()
+                    {
+                        replica.clear_smooth_scroll();
+                    }
                     replica.last_seq = seq;
                     replica.viewport_gen = replica.viewport_gen.saturating_add(1);
                     replica.render_dirty = true;
@@ -1557,8 +1727,14 @@ impl WindowSessionView {
                     let new_scrollback = replica.vt.terminal().scrollback_rows();
                     replica.viewport_scroll_offset =
                         replica.viewport_scroll_offset.min(new_scrollback);
+                    replica.clear_smooth_scroll();
                     if seq > replica.last_seq {
-                        replica.last_seq = seq;
+                        if replica.vt.terminal().is_alt_screen()
+                        || replica.vt.terminal().is_mouse_tracking_enabled()
+                    {
+                        replica.clear_smooth_scroll();
+                    }
+                    replica.last_seq = seq;
                     }
                     replica.viewport_gen = replica.viewport_gen.saturating_add(1);
                     replica.render_dirty = true;
@@ -2291,13 +2467,14 @@ impl WindowSessionView {
                         self.last_cell_px.1.round().max(1.0) as u32,
                     ));
 
-                let replica = TabReplica::from_snapshot_restore(
+                let mut replica = TabReplica::from_snapshot_restore(
                     restore,
                     sync_id,
                     snapshot_seq,
                     cw,
                     ch,
                 )?;
+                sync_replica_cursor_and_overscan(&mut replica, &self.local_config);
                 let (cols, rows) = (replica.cols, replica.rows);
                 self.tab_sizes.insert(
                     tab_id.clone(),
@@ -2419,7 +2596,8 @@ impl WindowSessionView {
         term.apply_default_theme(&vt_colors)?;
         term.vt_write(data);
 
-        let replica = TabReplica::from_live_terminal(term, Some(sync_id), seq, cw, ch)?;
+        let mut replica = TabReplica::from_live_terminal(term, Some(sync_id), seq, cw, ch)?;
+        sync_replica_cursor_and_overscan(&mut replica, &self.local_config);
         self.tab_sizes.insert(
             tab_id.clone(),
             TabGridSize {
@@ -2552,12 +2730,13 @@ impl WindowSessionView {
         cell_px: (f32, f32),
     ) -> Vec<WireFrame> {
         self.focused = focused;
-        if focused
-            && let Some(tab_id) = self.viewed_tab_id.clone()
-        {
-            let mut withdrawn = Vec::new();
-            self.withdraw_tab_notification_slots(&tab_id, &mut withdrawn);
-            self.pending_actions.extend(withdrawn);
+        if focused {
+            self.cursor_blink_epoch = Instant::now();
+            if let Some(tab_id) = self.viewed_tab_id.clone() {
+                let mut withdrawn = Vec::new();
+                self.withdraw_tab_notification_slots(&tab_id, &mut withdrawn);
+                self.pending_actions.extend(withdrawn);
+            }
         }
         if self.font_preview.is_none() {
             self.last_view_px = view_px;
@@ -2614,6 +2793,7 @@ impl WindowSessionView {
         self.url_mouse_down = None;
         self.suppressed_url_mouse_down = false;
         self.context_menu = None;
+        self.cursor_blink_epoch = Instant::now();
         let mut withdrawn = Vec::new();
         self.withdraw_tab_notification_slots(&tab_id, &mut withdrawn);
         self.pending_actions.extend(withdrawn);
@@ -2819,7 +2999,8 @@ impl WindowSessionView {
             if bytes.is_empty() {
                 return None;
             }
-            let scrolled_back = replica.viewport_scroll_offset > 0;
+            let cleared_smooth = replica.clear_smooth_scroll();
+            let scrolled_back = replica.viewport_scroll_offset > 0 || cleared_smooth;
             let _ = replica.vt.terminal_mut().scroll_viewport_bottom();
             replica.viewport_scroll_offset = 0;
             if !replica.vt.terminal().has_selection() {
@@ -2861,6 +3042,7 @@ impl WindowSessionView {
             bytes
         };
         self.left_click_tracker.reset();
+        self.cursor_blink_epoch = now;
         if snap_dirty || echo_dirty {
             self.mark_dirty();
         }
@@ -2927,6 +3109,8 @@ impl WindowSessionView {
             is_alt_screen,
             has_selection,
             selecting_drag,
+            _scroll_offset_px,
+            _scroll_cell_h_px,
         )) = self.replicas.get(&tab_id).map(|r| {
             let (c, rr) = r.vt.terminal().size();
             (
@@ -2937,6 +3121,8 @@ impl WindowSessionView {
                 r.vt.terminal().is_alt_screen(),
                 r.vt.terminal().has_selection(),
                 r.selecting_drag,
+                r.scroll_offset_px,
+                r.smooth_scroll_cell_h_px,
             )
         }) else {
             return effects;
@@ -3501,13 +3687,15 @@ impl WindowSessionView {
         if bytes.is_empty() {
             return None;
         }
-        let scrolled_back = replica.viewport_scroll_offset > 0;
+        let cleared_smooth = replica.clear_smooth_scroll();
+        let scrolled_back = replica.viewport_scroll_offset > 0 || cleared_smooth;
         let _ = replica.vt.terminal_mut().scroll_viewport_bottom();
         replica.viewport_scroll_offset = 0;
         if !replica.vt.terminal().has_selection() {
             replica.vt.terminal_mut().clear_selection_anchor();
         }
         let echo_cleared = replica.local_echo.reset_to_probing();
+        self.cursor_blink_epoch = Instant::now();
         if scrolled_back {
             replica.viewport_gen = replica.viewport_gen.saturating_add(1);
             replica.render_dirty = true;
@@ -3568,9 +3756,14 @@ impl WindowSessionView {
         let Some(replica) = self.replicas.get_mut(tab_id) else {
             return false;
         };
+        let cleared_smooth = replica.clear_smooth_scroll();
         let max_scroll = replica.vt.terminal().scrollback_rows();
         if max_scroll == 0 {
             replica.viewport_scroll_offset = 0;
+            if cleared_smooth {
+                self.mark_dirty();
+                return true;
+            }
             return false;
         }
         let old_offset = replica.viewport_scroll_offset.min(max_scroll);
@@ -3583,6 +3776,10 @@ impl WindowSessionView {
         };
         replica.viewport_scroll_offset = new_offset;
         if new_offset == old_offset {
+            if cleared_smooth {
+                self.mark_dirty();
+                return true;
+            }
             return false;
         }
         let _ = replica.vt.terminal_mut().scroll_viewport_delta(delta_lines);
@@ -3607,6 +3804,241 @@ impl WindowSessionView {
         self.left_click_tracker.reset();
         self.mark_dirty();
         true
+    }
+
+    /// Applies a sub-row physical-pixel scroll delta (`delta_px > 0` scrolls up into scrollback,
+    /// shifting content downward to reveal `overscan_above`; `delta_px < 0` scrolls down toward
+    /// the bottom, revealing `overscan_below`). Returns `true` and bumps `dirty_gen` only when
+    /// integer rows stepped or sub-row offset crossed `SMOOTH_SCROLL_DIRTY_THRESHOLD_PX` (0.25px).
+    pub fn on_scroll_px(&mut self, delta_px: f32, cell_h_px: f32) -> bool {
+        if !delta_px.is_finite() || !cell_h_px.is_finite() || cell_h_px <= 0.0 || delta_px == 0.0 {
+            return false;
+        }
+        let Some(tab_id) = self.viewed_tab_id.clone() else {
+            return false;
+        };
+        let Some(replica) = self.replicas.get_mut(&tab_id) else {
+            return false;
+        };
+        if !self.local_config.smooth_scroll
+            || replica.vt.terminal().is_alt_screen()
+            || replica.vt.terminal().is_mouse_tracking_enabled()
+        {
+            if replica.clear_smooth_scroll() {
+                self.mark_dirty();
+                return true;
+            }
+            return false;
+        }
+
+        let max_scroll = replica.vt.terminal().scrollback_rows();
+        if max_scroll == 0 {
+            if replica.clear_smooth_scroll() {
+                self.mark_dirty();
+                return true;
+            }
+            return false;
+        }
+
+        replica.viewport_scroll_offset = replica.viewport_scroll_offset.min(max_scroll);
+        let mut sb = replica.vt.terminal().scrollbar();
+        let mut offset = replica.scroll_offset_px + delta_px;
+        let mut scrolled_rows = false;
+
+        while offset >= cell_h_px {
+            if sb.at_top() || replica.viewport_scroll_offset >= max_scroll {
+                offset = 0.0;
+                break;
+            }
+            let _ = replica.vt.terminal_mut().scroll_viewport_delta(-1);
+            replica.viewport_scroll_offset =
+                replica.viewport_scroll_offset.saturating_add(1).min(max_scroll);
+            offset -= cell_h_px;
+            scrolled_rows = true;
+            sb = replica.vt.terminal().scrollbar();
+        }
+        while offset <= -cell_h_px {
+            if sb.at_bottom() || replica.viewport_scroll_offset == 0 {
+                offset = 0.0;
+                break;
+            }
+            let _ = replica.vt.terminal_mut().scroll_viewport_delta(1);
+            replica.viewport_scroll_offset = replica.viewport_scroll_offset.saturating_sub(1);
+            offset += cell_h_px;
+            scrolled_rows = true;
+            sb = replica.vt.terminal().scrollbar();
+        }
+
+        // Hard boundary clamp: never overscroll past top or bottom of scrollback.
+        if offset > 0.0 && (sb.at_top() || replica.viewport_scroll_offset >= max_scroll) {
+            offset = 0.0;
+        }
+        if offset < 0.0 && (sb.at_bottom() || replica.viewport_scroll_offset == 0) {
+            offset = 0.0;
+        }
+        if offset == 0.0 {
+            offset = 0.0;
+        }
+        replica.scroll_offset_px = offset;
+        replica.smooth_scroll_cell_h_px = cell_h_px;
+
+        let crossed_threshold =
+            (offset - replica.scroll_offset_rendered_px).abs() >= SMOOTH_SCROLL_DIRTY_THRESHOLD_PX
+                || (offset == 0.0 && replica.scroll_offset_rendered_px != 0.0);
+
+        if scrolled_rows {
+            if replica.selecting_drag
+                && let Some(cell) = self.last_mouse_cell
+                && replica
+                    .vt
+                    .terminal_mut()
+                    .update_selection_drag_viewport_with_granularity(
+                        cell,
+                        false,
+                        replica.selection_granularity,
+                    )
+                    .unwrap_or(false)
+            {
+                replica.selection_gesture_changed = true;
+            }
+            replica.viewport_gen = replica.viewport_gen.saturating_add(1);
+            replica.render_dirty = true;
+            replica.local_echo.reset_to_probing();
+            self.hovered_url = None;
+            self.left_click_tracker.reset();
+        }
+
+        if scrolled_rows || crossed_threshold {
+            replica.scroll_offset_rendered_px = offset;
+            self.mark_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Queues a discrete mouse-wheel scroll impulse (`delta_px > 0` up, `< 0` down) to be
+    /// smoothly eased out across frames via [`Self::tick_smooth_scroll_at`].
+    pub fn on_scroll_wheel_smooth(
+        &mut self,
+        delta_px: f32,
+        cell_h_px: f32,
+        now: Instant,
+    ) -> bool {
+        if !self.local_config.smooth_scroll
+            || !delta_px.is_finite()
+            || !cell_h_px.is_finite()
+            || cell_h_px <= 0.0
+            || delta_px == 0.0
+            || self.is_active_mouse_or_alt_screen()
+        {
+            return false;
+        }
+        let Some(tab_id) = self.viewed_tab_id.clone() else {
+            return false;
+        };
+        let initial_step = {
+            let Some(replica) = self.replicas.get_mut(&tab_id) else {
+                return false;
+            };
+            if replica.vt.terminal().scrollback_rows() == 0 {
+                replica.clear_smooth_scroll();
+                return false;
+            }
+            let max_backlog = cell_h_px * 30.0;
+            let total = (replica.smooth_scroll_target_rem_px + delta_px)
+                .clamp(-max_backlog, max_backlog);
+            let step = if total.abs() <= 0.5 {
+                total
+            } else {
+                total * 0.25
+            };
+            let rem = total - step;
+            replica.smooth_scroll_cell_h_px = cell_h_px;
+            if rem.abs() < 0.5 {
+                replica.smooth_scroll_target_rem_px = 0.0;
+                replica.smooth_scroll_last_tick = None;
+            } else {
+                replica.smooth_scroll_target_rem_px = rem;
+                replica.smooth_scroll_last_tick = Some(now);
+            }
+            step
+        };
+        let changed = self.on_scroll_px(initial_step, cell_h_px);
+        if !changed
+            && let Some(replica) = self.replicas.get_mut(&tab_id)
+            && replica.scroll_offset_px == 0.0
+        {
+            // At a hard boundary: do not keep spinning the easing timer.
+            replica.smooth_scroll_target_rem_px = 0.0;
+            replica.smooth_scroll_last_tick = None;
+        }
+        changed
+    }
+
+    /// Idempotently advances any active discrete-wheel smooth-scroll easing against `now`.
+    /// Safe to invoke at both `make_render_key_at` and `prepare_scene_at` with the same `now`.
+    pub fn tick_smooth_scroll_at(&mut self, now: Instant) -> bool {
+        let Some(tab_id) = self.viewed_tab_id.clone() else {
+            return false;
+        };
+        let step_info = {
+            let Some(replica) = self.replicas.get_mut(&tab_id) else {
+                return false;
+            };
+            if !self.local_config.smooth_scroll
+                || replica.vt.terminal().is_alt_screen()
+                || replica.vt.terminal().is_mouse_tracking_enabled()
+            {
+                let cleared = replica.clear_smooth_scroll();
+                if cleared {
+                    self.mark_dirty();
+                }
+                return cleared;
+            }
+            let rem = replica.smooth_scroll_target_rem_px;
+            if rem.abs() < 0.01 {
+                replica.smooth_scroll_target_rem_px = 0.0;
+                replica.smooth_scroll_last_tick = None;
+                return false;
+            }
+            let Some(last_tick) = replica.smooth_scroll_last_tick else {
+                replica.smooth_scroll_last_tick = Some(now);
+                return false;
+            };
+            let dt_ms = now.saturating_duration_since(last_tick).as_secs_f32() * 1000.0;
+            if dt_ms <= 0.0 {
+                return false;
+            }
+            replica.smooth_scroll_last_tick = Some(now);
+            let frac = 1.0 - (-dt_ms / SMOOTH_SCROLL_EASE_HALF_LIFE_MS).exp();
+            let step = if rem.abs() <= 0.5 {
+                rem
+            } else {
+                rem * frac.clamp(0.12, 1.0)
+            };
+            let next_rem = rem - step;
+            if next_rem.abs() < 0.5 {
+                replica.smooth_scroll_target_rem_px = 0.0;
+                replica.smooth_scroll_last_tick = None;
+            } else {
+                replica.smooth_scroll_target_rem_px = next_rem;
+            }
+            Some((step, replica.smooth_scroll_cell_h_px.max(1.0)))
+        };
+
+        let Some((step, cell_h_px)) = step_info else {
+            return false;
+        };
+        let changed = self.on_scroll_px(step, cell_h_px);
+        if !changed
+            && let Some(replica) = self.replicas.get_mut(&tab_id)
+            && replica.scroll_offset_px == 0.0
+        {
+            replica.smooth_scroll_target_rem_px = 0.0;
+            replica.smooth_scroll_last_tick = None;
+        }
+        changed
     }
 
     /// Updates local dark/light appearance, re-applies local theme defaults to all live replicas,
@@ -3645,22 +4077,15 @@ impl WindowSessionView {
     pub fn update_local_config(&mut self, config: Config) {
         let old_eff_sb = effective_scrollback_max_bytes(&self.local_config);
         let old_ui_font_size = self.local_config.ui_font_size;
+        let old_blink = self.local_config.cursor_blink;
         self.local_config = config;
         self.sync_ui_font_metrics_from_config(old_ui_font_size);
         let new_eff_sb = effective_scrollback_max_bytes(&self.local_config);
         if !self.is_remote || new_eff_sb != old_eff_sb {
             self.scrollback_max_bytes = new_eff_sb;
-            for replica in self.replicas.values_mut() {
-                let _ = replica
-                    .vt
-                    .terminal_mut()
-                    .set_scrollback_max_bytes(self.scrollback_max_bytes);
-            }
         }
-        if !self.local_config.remote.local_echo {
-            for replica in self.replicas.values_mut() {
-                replica.local_echo.reset_to_probing();
-            }
+        if self.local_config.cursor_blink != old_blink {
+            self.cursor_blink_epoch = Instant::now();
         }
         let mut withdrawn = Vec::new();
         if self.local_config.notifications.agent_policy == NotificationPolicy::Off {
@@ -3670,6 +4095,19 @@ impl WindowSessionView {
             self.withdraw_all_notification_slots_prefix("dorat-task-", &mut withdrawn);
         }
         self.pending_actions.extend(withdrawn);
+        let cfg_snapshot = self.local_config.clone();
+        let sb_bytes = self.scrollback_max_bytes;
+        let local_echo_enabled = cfg_snapshot.remote.local_echo;
+        for replica in self.replicas.values_mut() {
+            let _ = replica
+                .vt
+                .terminal_mut()
+                .set_scrollback_max_bytes(sb_bytes);
+            sync_replica_cursor_and_overscan(replica, &cfg_snapshot);
+            if !local_echo_enabled {
+                replica.local_echo.reset_to_probing();
+            }
+        }
         self.clamp_ssh_popover_state();
         self.reapply_local_theme();
     }
@@ -3700,6 +4138,9 @@ impl WindowSessionView {
             if !self.is_remote || new_eff_sb != old_eff_sb {
                 self.scrollback_max_bytes = new_eff_sb;
             }
+            if self.local_config.cursor_blink != old_cfg.cursor_blink {
+                self.cursor_blink_epoch = Instant::now();
+            }
             let mut withdrawn = Vec::new();
             if self.local_config.notifications.agent_policy == NotificationPolicy::Off {
                 self.withdraw_all_notification_slots_prefix("dorat-agent-", &mut withdrawn);
@@ -3712,15 +4153,19 @@ impl WindowSessionView {
             self.chrome_palette = derive_chrome_palette(&self.resolved_theme);
             self.available_themes = new_available;
             let vt_colors = self.vt_theme_colors();
-            let local_echo_enabled = self.local_config.remote.local_echo;
+            let cfg_snapshot = self.local_config.clone();
+            let sb_bytes = self.scrollback_max_bytes;
+            let local_echo_enabled = cfg_snapshot.remote.local_echo;
             for replica in self.replicas.values_mut() {
-                let term = replica.vt.terminal_mut();
-                let _ = term.set_scrollback_max_bytes(self.scrollback_max_bytes);
-                let _ = term.apply_default_theme(&vt_colors);
+                {
+                    let term = replica.vt.terminal_mut();
+                    let _ = term.set_scrollback_max_bytes(sb_bytes);
+                    let _ = term.apply_default_theme(&vt_colors);
+                }
+                sync_replica_cursor_and_overscan(replica, &cfg_snapshot);
                 if !local_echo_enabled {
                     replica.local_echo.reset_to_probing();
                 }
-                replica.render_dirty = true;
             }
             let new_lang = self.local_config.resolved_language();
             let ssh_len = self.local_config.ssh_hosts.len();
@@ -4111,9 +4556,8 @@ impl WindowSessionView {
         eff
     }
 
-    /// Advances active modal timers (such as the 5-second quit countdown) against `now`.
-    /// When the quit countdown expires, automatically closes the modal and emits
-    /// `ClientAction::QuitGuiOnly` (keeping the background server alive).
+    /// Advances active modal timers (5-second quit countdown) and `+` long-press threshold
+    /// against `now`. Idempotent when called multiple times at the same `now`.
     pub fn tick_modal_timers_at(&mut self, now: Instant) -> ViewEffects {
         let mut eff = ViewEffects::default();
         if let ActiveModal::ConfirmQuit {
@@ -4699,6 +5143,7 @@ impl WindowSessionView {
                 hovered_target: self.hovered_target.as_ref(),
                 ui_char_advance: self.ui_cell_w,
                 ui_line_height: ui_line_h,
+                power_tier: self.power_tier,
             };
             compute_modal_layout(&input)
         };
@@ -4808,6 +5253,7 @@ impl WindowSessionView {
                 .as_ref()
                 .map(|m| m.segments.clone())
                 .unwrap_or_default(),
+            power_tier: self.power_tier,
             ssh_popover_selected_index: self.ssh_popover_selected_index,
             ssh_popover_scroll_offset: self.ssh_popover_scroll_offset,
             config: self.local_config.clone(),
@@ -4912,6 +5358,9 @@ impl WindowSessionView {
         };
 
         let elapsed_ms = self.status_anim_elapsed_ms_at(now);
+        let cursor_alpha = self.effective_cursor_alpha_at(now);
+        let scroll_offset_px = self.active_scroll_offset_px();
+        let status_anim_scale = self.power_tier.targets().status_anim_scale;
         let scene = build_scene_with_opts(
             active_frame.as_ref(),
             chrome,
@@ -4929,6 +5378,9 @@ impl WindowSessionView {
                 ui_cell_w: self.ui_cell_w,
                 ui_cell_h: self.ui_cell_h,
                 ui_font_size: self.local_config.ui_font_size,
+                cursor_alpha,
+                scroll_offset_px,
+                status_anim_scale,
             },
         );
         Ok(scene)

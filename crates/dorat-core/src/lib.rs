@@ -8,6 +8,7 @@ pub mod i18n;
 pub mod icons;
 pub mod ipc_path;
 pub mod keybindings;
+pub mod power;
 pub mod protocol;
 pub mod remote_store;
 pub mod ring;

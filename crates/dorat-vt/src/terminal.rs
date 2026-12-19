@@ -5,7 +5,7 @@ use std::ptr;
 use ghostty_vt_sys as sys;
 use thiserror::Error;
 
-use crate::{FramedSnapshot, Rgb, SnapshotError};
+use crate::{CursorStyle, FramedSnapshot, Rgb, SnapshotError};
 
 #[derive(Debug, Error)]
 pub enum VtError {
@@ -30,6 +30,23 @@ pub struct RowWrapFlags {
     pub wrap: bool,
     pub wrap_continuation: bool,
     pub has_hyperlink: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TerminalScrollbar {
+    pub total: u64,
+    pub offset: u64,
+    pub len: u64,
+}
+
+impl TerminalScrollbar {
+    pub const fn at_top(&self) -> bool {
+        self.offset == 0
+    }
+
+    pub const fn at_bottom(&self) -> bool {
+        self.offset.saturating_add(self.len) >= self.total
+    }
 }
 
 /// Granularity of an active pointer selection gesture.
@@ -478,6 +495,32 @@ impl Terminal {
         })
     }
 
+    pub fn set_default_cursor_style(&mut self, style: CursorStyle) -> Result<(), VtError> {
+        let raw: sys::GhosttyCursorStyle = match style {
+            CursorStyle::Bar => sys::GHOSTTY_CURSOR_STYLE_BAR,
+            CursorStyle::Block => sys::GHOSTTY_CURSOR_STYLE_BLOCK,
+            CursorStyle::Underline => sys::GHOSTTY_CURSOR_STYLE_UNDERLINE,
+            CursorStyle::BlockHollow => sys::GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW,
+        };
+        VtError::check(unsafe {
+            sys::ghostty_terminal_set(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE,
+                (&raw as *const sys::GhosttyCursorStyle).cast(),
+            )
+        })
+    }
+
+    pub fn set_default_cursor_blink(&mut self, blink: bool) -> Result<(), VtError> {
+        VtError::check(unsafe {
+            sys::ghostty_terminal_set(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK,
+                (&blink as *const bool).cast(),
+            )
+        })
+    }
+
     pub fn set_color_scheme(&mut self, is_dark: bool) {
         self.cb_state.as_mut().get_mut().is_dark = is_dark;
     }
@@ -594,6 +637,38 @@ impl Terminal {
             );
         }
         v
+    }
+
+    pub fn scrollbar(&self) -> TerminalScrollbar {
+        let mut raw = sys::GhosttyTerminalScrollbar::default();
+        let rc = unsafe {
+            sys::ghostty_terminal_get(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_DATA_SCROLLBAR,
+                (&mut raw as *mut sys::GhosttyTerminalScrollbar).cast(),
+            )
+        };
+        if rc == sys::GHOSTTY_SUCCESS {
+            TerminalScrollbar {
+                total: raw.total,
+                offset: raw.offset,
+                len: raw.len,
+            }
+        } else {
+            TerminalScrollbar::default()
+        }
+    }
+
+    pub fn is_viewport_active(&self) -> bool {
+        let mut active = true;
+        let rc = unsafe {
+            sys::ghostty_terminal_get(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE,
+                (&mut active as *mut bool).cast(),
+            )
+        };
+        rc == sys::GHOSTTY_SUCCESS && active
     }
 
     pub fn scroll_viewport_delta(&mut self, delta: isize) -> Result<(), VtError> {

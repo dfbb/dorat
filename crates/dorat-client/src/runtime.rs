@@ -27,6 +27,7 @@ use dorat_core::grid::compute_desktop_target_grid;
 use dorat_core::i18n::{Language, StrKey, t, tf};
 use dorat_core::icons::pick_random_workspace_icon_id;
 use dorat_core::keybindings::{KeyActionId, KeyBinding, KeyCode, KeyMods, KeybindingsConfig};
+use dorat_core::power::PowerTier;
 use dorat_core::protocol::{
     ClientControl, ClientKind, MAX_WIRE_BATCH_FRAMES, ProtocolError, RemoteTunnelState, WireFrame,
 };
@@ -195,12 +196,22 @@ pub struct RenderKey {
     pub preedit: Option<String>,
     pub config_gen: u64,
     pub status_anim_sig: u64,
+    pub scroll_offset_q: i32,
 }
 
 #[inline]
 fn quantize_ui_metric(val: f32) -> u32 {
     if val.is_finite() && val > 0.0 {
         (val.clamp(0.0, 1000.0) * 100.0).round() as u32
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn quantize_scroll_offset(val: f32) -> i32 {
+    if val.is_finite() {
+        (val * 4.0).round() as i32
     } else {
         0
     }
@@ -220,6 +231,7 @@ impl RenderKey {
         preedit: Option<&str>,
         config_gen: u64,
         status_anim_sig: u64,
+        scroll_offset_px: f32,
     ) -> Self {
         Self {
             platform,
@@ -233,6 +245,7 @@ impl RenderKey {
             preedit: preedit.filter(|s| !s.is_empty()).map(str::to_string),
             config_gen,
             status_anim_sig,
+            scroll_offset_q: quantize_scroll_offset(scroll_offset_px),
         }
     }
 }
@@ -537,6 +550,23 @@ impl ClientRuntime {
         )
     }
 
+    /// Idempotently advances modal/long-press timers and smooth-scroll easing at `now`.
+    /// Called at BOTH `make_render_key_at` and `prepare_scene_at` entry (P0-2) so fast-path
+    /// `has_pending_render` checks never freeze `+` long-press or discrete-wheel smooth scroll.
+    fn advance_frame_timers_at(&self, now: Instant) -> bool {
+        let (actions, smooth_changed) = self.shared.with_view_mut(|view| {
+            let eff = view.tick_modal_timers_at(now);
+            let smooth = view.tick_smooth_scroll_at(now);
+            (eff.actions, smooth)
+        });
+        let has_actions = !actions.is_empty();
+        if has_actions {
+            self.shared.push_actions(actions);
+            self.shared.wake();
+        }
+        has_actions || smooth_changed
+    }
+
     /// Builds a `RenderKey` at an explicit monotonic timestamp `now` so callers can share a
     /// single timestamp across `make_render_key_at` and `prepare_scene_at`.
     #[allow(clippy::too_many_arguments)]
@@ -551,13 +581,15 @@ impl ClientRuntime {
         preedit: Option<&str>,
         now: Instant,
     ) -> RenderKey {
-        let (config_gen, status_anim_sig, ui_cell_w, ui_cell_h) = {
+        let _ = self.advance_frame_timers_at(now);
+        let (config_gen, status_anim_sig, ui_cell_w, ui_cell_h, scroll_offset_px) = {
             let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
             (
                 view.config_gen(),
                 view.status_anim_signature_at(now),
                 view.ui_cell_w,
                 view.ui_cell_h,
+                view.active_scroll_offset_px(),
             )
         };
         RenderKey::new(
@@ -572,6 +604,7 @@ impl ClientRuntime {
             preedit,
             config_gen,
             status_anim_sig,
+            scroll_offset_px,
         )
     }
 
@@ -649,7 +682,7 @@ impl ClientRuntime {
         force: bool,
         now: Instant,
     ) -> Option<PreparedScene> {
-        let _ = self.tick_modal_timers_at(now);
+        let _ = self.advance_frame_timers_at(now);
         let mut view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
         if !force && view.is_sync_output_held(now) {
             return None;
@@ -666,6 +699,7 @@ impl ClientRuntime {
             preedit,
             view.config_gen(),
             view.status_anim_signature_at(now),
+            view.active_scroll_offset_px(),
         );
         let current_dirty_gen = view.dirty_gen();
         if !force && current_dirty_gen == submitted_gen && submitted_key == Some(&key) {
@@ -1938,6 +1972,24 @@ impl ClientRuntime {
                 self.persist_and_apply_config_patch(
                     view,
                     ConfigPatch::ConfirmCloseTab(mode),
+                    actions,
+                );
+            }
+            // Track 6: Power, Cursor & Smooth Scroll
+            ModalAction::SetCursorStyle(style) => {
+                self.persist_and_apply_config_patch(view, ConfigPatch::CursorStyle(style), actions);
+            }
+            ModalAction::SetCursorBlink(mode) => {
+                self.persist_and_apply_config_patch(view, ConfigPatch::CursorBlink(mode), actions);
+            }
+            ModalAction::ToggleSmoothScroll => {
+                let next = !view.local_config.smooth_scroll;
+                self.persist_and_apply_config_patch(view, ConfigPatch::SmoothScroll(next), actions);
+            }
+            ModalAction::SetPowerSavingMode(mode) => {
+                self.persist_and_apply_config_patch(
+                    view,
+                    ConfigPatch::PowerSavingMode(mode),
                     actions,
                 );
             }
@@ -3771,6 +3823,48 @@ impl ClientRuntime {
         *guard = dir;
     }
 
+    // --- Track 6: Power Tier & Smooth Scroll Public API ---
+
+    pub fn set_power_tier(&self, tier: PowerTier) {
+        let changed = self.shared.with_view_mut(|view| view.set_power_tier(tier));
+        if changed {
+            self.shared.push_action(ClientAction::Redraw);
+            self.shared.wake();
+        }
+    }
+
+    pub fn power_tier(&self) -> PowerTier {
+        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.power_tier()
+    }
+
+    pub fn is_active_mouse_or_alt_screen(&self) -> bool {
+        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.is_active_mouse_or_alt_screen()
+    }
+
+    pub fn on_scroll_px(&self, delta_px: f32, cell_h_px: f32) -> bool {
+        let changed = self
+            .shared
+            .with_view_mut(|view| view.on_scroll_px(delta_px, cell_h_px));
+        if changed {
+            self.shared.push_action(ClientAction::Redraw);
+            self.shared.wake();
+        }
+        changed
+    }
+
+    pub fn on_scroll_wheel_smooth(&self, delta_px: f32, cell_h_px: f32) -> bool {
+        let changed = self
+            .shared
+            .with_view_mut(|view| view.on_scroll_wheel_smooth(delta_px, cell_h_px, Instant::now()));
+        if changed {
+            self.shared.push_action(ClientAction::Redraw);
+            self.shared.wake();
+        }
+        changed
+    }
+
     pub fn select_tab_index(&self, index: usize) {
         let outbound = self.shared.with_view_mut(|view| {
             let (view_px, cell_px) = view.last_viewport_metrics();
@@ -4023,6 +4117,10 @@ fn apply_config_patch_in_memory(cfg: &mut Config, patch: ConfigPatch, is_macos: 
         }
         ConfigPatch::Shell(s) => cfg.shell = s,
         ConfigPatch::ConfirmCloseTab(m) => cfg.confirm_close_tab = m,
+        ConfigPatch::PowerSavingMode(m) => cfg.power_saving_mode = m,
+        ConfigPatch::CursorStyle(s) => cfg.cursor_style = s,
+        ConfigPatch::CursorBlink(b) => cfg.cursor_blink = b,
+        ConfigPatch::SmoothScroll(en) => cfg.smooth_scroll = en,
         ConfigPatch::HistoryEnabled(en) => cfg.history.enabled = en,
         ConfigPatch::HistoryEncryptScrollback(en) => cfg.history.encrypt_scrollback = en,
         ConfigPatch::HistoryScreenMaxLines(l) => {
@@ -4033,9 +4131,9 @@ fn apply_config_patch_in_memory(cfg: &mut Config, patch: ConfigPatch, is_macos: 
         }
         ConfigPatch::AgentNotificationPolicy(p) => cfg.notifications.agent_policy = p,
         ConfigPatch::TaskNotificationPolicy(p) => cfg.notifications.task_policy = p,
-        ConfigPatch::IncludePromptSummary(b) => cfg.notifications.include_prompt_summary = b,
-        ConfigPatch::TaskDetectionEnabled(b) => cfg.tasks.enabled = b,
-        ConfigPatch::TaskFamilyEnabled(fam, b) => cfg.tasks.set_family_enabled(fam, b),
+        ConfigPatch::IncludePromptSummary(en) => cfg.notifications.include_prompt_summary = en,
+        ConfigPatch::TaskDetectionEnabled(en) => cfg.tasks.enabled = en,
+        ConfigPatch::TaskFamilyEnabled(fam, en) => cfg.tasks.set_family_enabled(fam, en),
         ConfigPatch::SearchUrlTemplate(t) => cfg.content.search_url_template = t,
         ConfigPatch::UrlClickMode(m) => cfg.content.url_click_mode = m,
         ConfigPatch::RemoteEnabled(en) => cfg.remote.enabled = en,

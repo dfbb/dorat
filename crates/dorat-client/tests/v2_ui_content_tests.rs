@@ -4689,3 +4689,135 @@ fn test_confirm_close_tab_second_shortcut_and_esc_in_runtime() {
         ClientControl::CloseTab { tab_id } if tab_id == "t1"
     )));
 }
+
+#[test]
+fn test_settings_terminal_six_card_order_and_history_encrypt_toggle_persist() {
+    use dorat_core::config::{
+        ConfirmCloseTabMode, CursorBlinkMode, CursorStyleConfig, NotificationPolicy,
+        PowerSavingMode, TaskFamily,
+    };
+
+    let h = MockWsHarness::spawn(
+        "settings-all-tracks",
+        Config::default(),
+        vec![make_workspace("ws1", Some("Work"), &["t1"])],
+        vec![make_tab("t1", "ws1", "shell")],
+        b"ready",
+    );
+
+    h.runtime.open_settings();
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Terminal)),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+
+    let prep = h
+        .runtime
+        .prepare_scene(
+            PlatformChrome::MacOs,
+            1024.0,
+            720.0,
+            1.0,
+            8.0,
+            16.0,
+            None,
+            0,
+            None,
+            true,
+        )
+        .expect("Terminal settings scene");
+    let modal = prep.scene.chrome.modal.as_ref().expect("Settings modal");
+
+    // Verify exact Blueprint P1-6 6-card order in SettingsCategory::Terminal!
+    let titles: Vec<&str> = modal
+        .scroll_cards
+        .iter()
+        .filter_map(|c| c.title.as_deref())
+        .collect();
+    assert_eq!(
+        titles,
+        vec![
+            t(Language::En, StrKey::SettingsShellBufferCardTitle),
+            t(Language::En, StrKey::SettingsCursorCardTitle),
+            t(Language::En, StrKey::SettingsPerformanceCardTitle),
+            t(Language::En, StrKey::SettingsNotificationsCardTitle),
+            t(Language::En, StrKey::SettingsTaskDetectionCardTitle),
+            t(Language::En, StrKey::SettingsServerConfigCardTitle),
+        ],
+        "SettingsCategory::Terminal must strictly follow the 6-card order"
+    );
+
+    // Click controls across Tracks 2, 4, 6 and verify config.toml persistence.
+    for action in [
+        ModalAction::SetConfirmCloseTabMode(ConfirmCloseTabMode::Always),
+        ModalAction::SetCursorStyle(CursorStyleConfig::Bar),
+        ModalAction::SetCursorBlink(CursorBlinkMode::Breathing),
+        ModalAction::ToggleSmoothScroll,
+        ModalAction::SetPowerSavingMode(PowerSavingMode::Always),
+        ModalAction::SetAgentNotificationPolicy(NotificationPolicy::BlockedAndDone),
+        ModalAction::SetTaskNotificationPolicy(NotificationPolicy::Off),
+        ModalAction::ToggleIncludePromptSummary,
+        ModalAction::ToggleTaskFamily(TaskFamily::Infra),
+    ] {
+        h.runtime.handle_hit_target(
+            HitTarget::ModalItem(action),
+            (1024.0, 720.0),
+            (8.0, 16.0),
+        );
+    }
+
+    // Switch to Settings -> History and toggle encrypt_scrollback.
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::History)),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+    let hist_prep = h
+        .runtime
+        .prepare_scene(
+            PlatformChrome::MacOs,
+            1024.0,
+            720.0,
+            1.0,
+            8.0,
+            16.0,
+            None,
+            0,
+            None,
+            true,
+        )
+        .expect("History settings scene");
+    let hist_modal = hist_prep.scene.chrome.modal.as_ref().expect("History modal");
+    assert!(
+        hist_modal
+            .scroll_buttons
+            .iter()
+            .any(|b| b.target == ModalAction::ToggleHistoryEncryptScrollback && !b.active),
+        "encrypt_scrollback toggle should initially be off"
+    );
+    assert!(
+        hist_modal
+            .scroll_labels
+            .iter()
+            .any(|l| l.text.contains("AES-256-GCM")),
+        "History encrypt hint should mention AES-256-GCM"
+    );
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::ToggleHistoryEncryptScrollback),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+
+    let (cfg, _) = load_config_lenient(&h.config_path);
+    assert_eq!(cfg.confirm_close_tab, ConfirmCloseTabMode::Always);
+    assert_eq!(cfg.cursor_style, CursorStyleConfig::Bar);
+    assert_eq!(cfg.cursor_blink, CursorBlinkMode::Breathing);
+    assert!(!cfg.smooth_scroll);
+    assert_eq!(cfg.power_saving_mode, PowerSavingMode::Always);
+    assert_eq!(cfg.notifications.agent_policy, NotificationPolicy::BlockedAndDone);
+    assert_eq!(cfg.notifications.task_policy, NotificationPolicy::Off);
+    assert!(!cfg.notifications.include_prompt_summary);
+    assert!(!cfg.tasks.infra);
+    assert!(cfg.history.encrypt_scrollback);
+}

@@ -5,8 +5,9 @@
 //! `windows_shell_tests.rs` can verify Win32 non-client hit-testing, Win11 Snap Layouts
 //! (`HTMAXBUTTON`), maximize inset boundaries, and shader integrity on macOS CI as well as Windows.
 
-use dorat_client::{ChromeLayout, HitTarget};
+use dorat_client::{ChromeLayout, HitTarget, RectF};
 use dorat_core::keybindings::KeyCode;
+use dorat_core::power::SystemPowerSnapshot;
 use sha2::{Digest, Sha256};
 
 // ---- Win32 WM_NCHITTEST return codes (winuser.h) ----
@@ -382,6 +383,120 @@ pub fn build_toast_xml(title: &str, subtitle: Option<&str>, body: &str) -> Strin
     }
     xml.push_str("</binding></visual></toast>");
     xml
+}
+
+// ---- Track 6: Win32 Power Status, D3D11 Scissor Clamp & High-Res Wheel Pure Helpers ----
+
+/// Converts raw Win32 `SYSTEM_POWER_STATUS` byte fields into a platform-agnostic
+/// [`SystemPowerSnapshot`].
+///
+/// Win32 field semantics:
+/// - `ac_line_status`: `0` = offline (battery), `1` = online (AC), `255` = unknown.
+/// - `system_status_flag`: `1` = Battery Saver active, `0` = off.
+/// - `battery_flag`: bit `128` (`0x80`, when `!= 255`) = no system battery (desktop/VM).
+///
+/// Unknown power status (`255`) and no-battery desktops (`battery_flag & 128 != 0 && != 255`)
+/// always report `on_external_power = true` so desktops and VMs never spuriously throttle.
+pub const fn snapshot_from_win32_status(
+    ac_line_status: u8,
+    system_status_flag: u8,
+    battery_flag: u8,
+) -> SystemPowerSnapshot {
+    let no_system_battery = battery_flag != 255 && (battery_flag & 128) != 0;
+    let on_external_power = if no_system_battery {
+        true
+    } else {
+        ac_line_status != 0
+    };
+    SystemPowerSnapshot {
+        on_external_power,
+        low_power_mode: system_status_flag != 0,
+        thermal_throttle: false,
+    }
+}
+
+/// Converts a logical-pt [`RectF`] clip rectangle into a clamped physical-pixel [`WinRect`]
+/// suitable for D3D11 `RSSetScissorRects`. Returns `None` when the clip rect is non-finite,
+/// empty, or completely outside the `[0..phys_w, 0..phys_h]` render target.
+pub fn clamp_scissor_win_rect(
+    clip: RectF,
+    dpi_scale: f32,
+    phys_w: u32,
+    phys_h: u32,
+) -> Option<WinRect> {
+    if !clip.x.is_finite()
+        || !clip.y.is_finite()
+        || !clip.w.is_finite()
+        || !clip.h.is_finite()
+        || !dpi_scale.is_finite()
+        || dpi_scale <= 0.0
+        || clip.w <= 0.0
+        || clip.h <= 0.0
+        || phys_w == 0
+        || phys_h == 0
+    {
+        return None;
+    }
+    let max_w = phys_w as i32;
+    let max_h = phys_h as i32;
+    let left = (clip.x * dpi_scale).floor().clamp(0.0, max_w as f32) as i32;
+    let top = (clip.y * dpi_scale).floor().clamp(0.0, max_h as f32) as i32;
+    let right = ((clip.x + clip.w) * dpi_scale)
+        .ceil()
+        .clamp(0.0, max_w as f32) as i32;
+    let bottom = ((clip.y + clip.h) * dpi_scale)
+        .ceil()
+        .clamp(0.0, max_h as f32) as i32;
+    if left >= right || top >= bottom {
+        None
+    } else {
+        Some(WinRect::new(left, top, right, bottom))
+    }
+}
+
+/// Classification for a Windows `WM_MOUSEWHEEL` delta (in 1/120th detent units).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WinWheelScrollAction {
+    /// Precision touchpad / high-resolution wheel (`0 < |delta| < 120`): apply physical-pixel
+    /// sub-row scroll delta directly via `ClientRuntime::on_scroll_px`.
+    HighResPx(f32),
+    /// Standard notched wheel (`|delta| >= 120`): queue smooth-scroll easing via
+    /// `ClientRuntime::on_scroll_wheel_smooth`.
+    NotchedSmoothPx(f32),
+    /// Mouse-tracking / alternate screen / smooth scrolling disabled: use classic `WHEEL_DELTA`
+    /// (`120`) notch accumulation.
+    DiscreteAccumulate,
+}
+
+/// Classifies a Win32 `WM_MOUSEWHEEL` `delta` (positive = wheel up / scroll into scrollback,
+/// negative = wheel down / scroll toward bottom) into direct high-res sub-row scrolling,
+/// smooth notched scrolling, or classic discrete notch accumulation.
+pub fn classify_win_wheel_scroll(
+    delta: i32,
+    smooth_scroll: bool,
+    mouse_or_alt_screen: bool,
+    lines_per_notch: u32,
+    cell_h_px: f32,
+) -> WinWheelScrollAction {
+    const WHEEL_DELTA: i32 = 120;
+    if delta == 0
+        || !smooth_scroll
+        || mouse_or_alt_screen
+        || lines_per_notch == 0
+        || !cell_h_px.is_finite()
+        || cell_h_px <= 0.0
+    {
+        return WinWheelScrollAction::DiscreteAccumulate;
+    }
+    let delta_px = (delta as f32 / WHEEL_DELTA as f32) * (lines_per_notch as f32) * cell_h_px;
+    if !delta_px.is_finite() || delta_px == 0.0 {
+        return WinWheelScrollAction::DiscreteAccumulate;
+    }
+    if delta.abs() < WHEEL_DELTA {
+        WinWheelScrollAction::HighResPx(delta_px)
+    } else {
+        WinWheelScrollAction::NotchedSmoothPx(delta_px)
+    }
 }
 
 #[cfg(test)]

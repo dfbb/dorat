@@ -5128,6 +5128,8 @@ fn make_synth_frame(
         default_bg,
         cursor_color: None,
         rows_data,
+        overscan_above: None,
+        overscan_below: None,
     }
 }
 
@@ -7065,6 +7067,7 @@ fn test_state_snapshot_tracks_closed_tab_count_and_tab_reopened_switches_request
 fn test_confirm_close_tab_structured_rows_and_auto_dismiss_when_tab_vanishes() {
     use dorat_client::{ActiveModal, ModalAction, ModalLayoutInput, compute_modal_layout};
     use dorat_core::config::ConfirmCloseTabMode;
+    use dorat_core::power::PowerTier;
     use dorat_core::workspace::{PaneRuntimeStatus, ShellState, tab_close_guard_info};
 
     let mut tab = make_tab("t1", "ws1", "claude");
@@ -7114,6 +7117,7 @@ fn test_confirm_close_tab_structured_rows_and_auto_dismiss_when_tab_vanishes() {
         hovered_target: None,
         ui_char_advance: 7.5,
         ui_line_height: 20.0,
+        power_tier: PowerTier::Full,
     })
     .expect("ConfirmCloseTab layout");
 
@@ -7155,4 +7159,271 @@ fn test_confirm_close_tab_structured_rows_and_auto_dismiss_when_tab_vanishes() {
     )
     .unwrap();
     assert!(matches!(view.active_modal, ActiveModal::None));
+}
+
+#[test]
+fn cursor_breathing_alpha_saver_downgrade_and_zero_idle_timers() {
+    use dorat_client::{
+        ActiveModal, PopoverKind, cursor_alpha_at, effective_cursor_step_ms,
+    };
+    use dorat_core::config::CursorBlinkMode;
+    use dorat_core::power::PowerTier;
+
+    // 1. Pure alpha & step math.
+    assert!((cursor_alpha_at(CursorBlinkMode::Breathing, PowerTier::Full, 0) - 1.0).abs() < 1e-4);
+    assert!((cursor_alpha_at(CursorBlinkMode::Breathing, PowerTier::Full, 800) - 0.20).abs() < 1e-4);
+    assert!((cursor_alpha_at(CursorBlinkMode::Breathing, PowerTier::Full, 1600) - 1.0).abs() < 1e-4);
+    assert!((cursor_alpha_at(CursorBlinkMode::Breathing, PowerTier::Saver, 0) - 1.0).abs() < 1e-4);
+    assert!((cursor_alpha_at(CursorBlinkMode::Breathing, PowerTier::Saver, 600) - 0.0).abs() < 1e-4);
+    assert_eq!(effective_cursor_step_ms(CursorBlinkMode::Breathing, PowerTier::Full), Some(33));
+    assert_eq!(effective_cursor_step_ms(CursorBlinkMode::Breathing, PowerTier::Reduced), Some(50));
+    assert_eq!(effective_cursor_step_ms(CursorBlinkMode::Breathing, PowerTier::Saver), Some(600));
+    assert_eq!(effective_cursor_step_ms(CursorBlinkMode::Off, PowerTier::Full), None);
+
+    // 2. Zero idle timers when Off, unfocused, modal open, popover open (P2-2), or DECTCEM hidden.
+    let cfg = Config {
+        cursor_blink: CursorBlinkMode::Off,
+        ..Config::default()
+    };
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
+    let now = Instant::now();
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
+            tabs: vec![make_tab("t1", "ws1", "shell")],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    view.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 1,
+        seq: 1,
+        cols: 80,
+        rows: 25,
+        data: Bytes::from_static(b"hello"),
+    })
+    .unwrap();
+
+    // Off => zero timers
+    assert_eq!(view.next_animation_delay_ms_at(now), None);
+    assert_eq!(view.status_anim_signature_at(now), 0);
+
+    // Enable Breathing while focused => active timer & non-zero signature
+    let mut cfg2 = view.local_config.clone();
+    cfg2.cursor_blink = CursorBlinkMode::Breathing;
+    view.update_local_config(cfg2);
+    assert!(view.next_animation_delay_ms_at(now).is_some());
+    assert_ne!(view.status_anim_signature_at(now), 0);
+
+    // Unfocused => zero timers, static hollow block cursor
+    view.focused = false;
+    assert_eq!(view.next_animation_delay_ms_at(now), None);
+    assert_eq!(view.status_anim_signature_at(now), 0);
+    let unfocused_scene = view
+        .build_scene_at(PlatformChrome::MacOs, 800.0, 600.0, 8.0, 16.0, None, now)
+        .unwrap();
+    assert_eq!(unfocused_scene.terminal_overlay_quads.len(), 4);
+
+    // Popover open (P2-2) => pauses blink
+    view.focused = true;
+    view.active_popover = PopoverKind::SshHosts;
+    assert_eq!(view.next_animation_delay_ms_at(now), None);
+    assert_eq!(view.status_anim_signature_at(now), 0);
+
+    // Modal open => pauses blink
+    view.active_popover = PopoverKind::None;
+    let mut eff = dorat_client::ViewEffects::default();
+    view.replace_active_modal(
+        ActiveModal::Notice {
+            title: "t".to_string(),
+            message: "m".to_string(),
+        },
+        &mut eff,
+    );
+    assert_eq!(view.next_animation_delay_ms_at(now), None);
+    assert_eq!(view.status_anim_signature_at(now), 0);
+    view.replace_active_modal(ActiveModal::None, &mut eff);
+
+    // DECTCEM hidden cursor (\x1b[?25l) => pauses blink
+    view.handle_server_frame(WireFrame::PtyOutput {
+        tab_id: "t1".to_string(),
+        seq: 2,
+        data: Bytes::from_static(b"\x1b[?25l"),
+    })
+    .unwrap();
+    assert_eq!(view.next_animation_delay_ms_at(now), None);
+    assert_eq!(view.status_anim_signature_at(now), 0);
+}
+
+#[test]
+fn power_tier_saver_doubles_status_anim_interval() {
+    use dorat_core::power::PowerTier;
+
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    let mut tab = make_tab("t1", "ws1", "codex");
+    tab.agent_status = TabAgentStatus::Working;
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
+            tabs: vec![tab],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(view.active_animation_interval_ms(), Some(125));
+    assert!(view.set_power_tier(PowerTier::Saver));
+    assert_eq!(view.active_animation_interval_ms(), Some(250));
+}
+
+#[test]
+fn smooth_scroll_overscan_clip_dirty_threshold_and_hard_clamp() {
+    let cfg = Config {
+        smooth_scroll: true,
+        ..Config::default()
+    };
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
+            tabs: vec![make_tab("t1", "ws1", "shell")],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Populate 40 lines into a 25-row terminal so scrollback has 15+ lines.
+    let mut lines = String::new();
+    for i in 0..40 {
+        lines.push_str(&format!("line-{i:02}\r\n"));
+    }
+    view.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 1,
+        seq: 1,
+        cols: 80,
+        rows: 25,
+        data: Bytes::from(lines),
+    })
+    .unwrap();
+
+    // 1. Sub-threshold 0.20px does not bump dirty_gen; +0.10px crosses 0.25px and bumps.
+    let gen0 = view.dirty_gen();
+    assert!(!view.on_scroll_px(0.20, 16.0));
+    assert_eq!(view.dirty_gen(), gen0);
+    assert!(view.on_scroll_px(0.10, 16.0));
+    assert!(view.dirty_gen() > gen0);
+
+    // 2. Scroll to +8.0px (half row): terminal_clip_rect set and grid.scroll_offset_px == 8.0.
+    assert!(view.on_scroll_px(7.70, 16.0));
+    let scene = view
+        .build_scene_at_scaled(
+            PlatformChrome::MacOs,
+            800.0,
+            600.0,
+            1.0,
+            8.0,
+            16.0,
+            None,
+            Instant::now(),
+        )
+        .unwrap();
+    assert_eq!(scene.terminal_clip_rect, Some(scene.chrome.terminal_viewport));
+    assert!((scene.terminal_snapped_grid.scroll_offset_px - 8.0).abs() < 1e-4);
+
+    // 3. Full row (+8.0px more -> 16.0px): steps VT viewport up 1 row and wraps remainder to 0.0.
+    assert!(view.on_scroll_px(8.0, 16.0));
+    assert!((view.active_scroll_offset_px()).abs() < 1e-4);
+
+    // 4. Key input snaps back to bottom and clears sub-row offset.
+    assert!(view.on_scroll_px(6.0, 16.0));
+    assert!((view.active_scroll_offset_px() - 6.0).abs() < 1e-4);
+    let _ = view.encode_key_at(
+        KeyInput {
+            action: KeyAction::Press,
+            key: 20, // GHOSTTY_KEY_A
+            mods: Mods::default(),
+            consumed_mods: Mods::default(),
+            composing: false,
+            utf8: "a".to_string(),
+            unshifted_codepoint: 'a' as u32,
+        },
+        Instant::now(),
+    );
+    assert!((view.active_scroll_offset_px()).abs() < 1e-4);
+
+    // 5. At bottom, scrolling down (-10px) hard-clamps to 0.0.
+    assert!(!view.on_scroll_px(-10.0, 16.0));
+    assert!((view.active_scroll_offset_px()).abs() < 1e-4);
+
+    // 6. Entering alt-screen disables smooth scroll and zeroes offset.
+    assert!(view.on_scroll_px(6.0, 16.0));
+    view.handle_server_frame(WireFrame::PtyOutput {
+        tab_id: "t1".to_string(),
+        seq: 2,
+        data: Bytes::from_static(b"\x1b[?1049h"),
+    })
+    .unwrap();
+    assert!((view.active_scroll_offset_px()).abs() < 1e-4);
+    assert!(view.is_active_mouse_or_alt_screen());
+    assert!(!view.on_scroll_px(6.0, 16.0));
+}
+
+#[test]
+fn render_key_tracks_scroll_offset_quarter_pixel_buckets() {
+    use dorat_client::RenderKey;
+
+    let k0 = RenderKey::new(
+        PlatformChrome::MacOs,
+        800.0,
+        600.0,
+        2.0,
+        8.0,
+        16.0,
+        7.5,
+        15.5,
+        None,
+        1,
+        0,
+        0.0,
+    );
+    let k_tiny = RenderKey::new(
+        PlatformChrome::MacOs,
+        800.0,
+        600.0,
+        2.0,
+        8.0,
+        16.0,
+        7.5,
+        15.5,
+        None,
+        1,
+        0,
+        0.10,
+    );
+    let k_step = RenderKey::new(
+        PlatformChrome::MacOs,
+        800.0,
+        600.0,
+        2.0,
+        8.0,
+        16.0,
+        7.5,
+        15.5,
+        None,
+        1,
+        0,
+        0.30,
+    );
+    assert_eq!(k0, k_tiny, "0.10px delta stays in same 0.25px bucket");
+    assert_ne!(k0, k_step, "0.30px delta advances scroll_offset_q bucket");
 }

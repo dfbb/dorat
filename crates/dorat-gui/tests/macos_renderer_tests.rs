@@ -11,8 +11,10 @@ use dorat_client::{
     build_scene, build_scene_with_opts, rasterize_procedural_mask,
 };
 use dorat_core::{Rgb, is_nerd_font_symbol};
+use dorat_core::config::PowerSavingMode;
 use dorat_core::grid::ViewportTransform;
 use dorat_core::icons::{UiIconId, status_icon_frame_index, workspace_icon_index};
+use dorat_core::power::PowerPolicyState;
 use dorat_core::theme::{derive_chrome_palette, resolve_theme_spec};
 use dorat_core::workspace::{TabAgentStatus, TabExitState, TabMeta, Workspace};
 use dorat_gui::macos::font::{
@@ -20,6 +22,10 @@ use dorat_gui::macos::font::{
     enumerate_monospace_fonts,
 };
 use dorat_gui::macos::metal::{MAX_SURFACE_SLOTS, MetalRenderer};
+use dorat_gui::macos::notifications::{
+    MacNotificationCenter, build_osascript_args, is_app_bundle, withdraw_notifications,
+};
+use dorat_gui::macos::power::{MacPowerMonitor, read_system_power_snapshot};
 use dorat_gui::macos::window::{
     compute_window_drag_origin, decode_workspace_app_icon_image, macos_keycode_to_ghostty_key,
     resolve_active_macos_app_icon_index,
@@ -487,6 +493,8 @@ fn test_metal_renders_workspace_icons_from_atlas() {
         clear_color: [0.0, 0.0, 0.0, 1.0],
         bg_quads: Vec::new(),
         glyphs: Vec::new(),
+        terminal_overlay_quads: Vec::new(),
+        terminal_clip_rect: None,
         overlay_quads: Vec::new(),
         overlay_glyphs: Vec::new(),
         overlay_icons: vec![
@@ -610,6 +618,8 @@ fn test_metal_overlay_layer_scissor_clipping_and_zero_area_skip() {
         clear_color: [0.0, 0.0, 0.0, 1.0],
         bg_quads: Vec::new(),
         glyphs: Vec::new(),
+        terminal_overlay_quads: Vec::new(),
+        terminal_clip_rect: None,
         overlay_quads: Vec::new(),
         overlay_glyphs: Vec::new(),
         overlay_icons: Vec::new(),
@@ -793,6 +803,8 @@ fn test_metal_renders_ui_icons_from_atlas() {
         clear_color: [0.0, 0.0, 0.0, 1.0],
         bg_quads: Vec::new(),
         glyphs: Vec::new(),
+        terminal_overlay_quads: Vec::new(),
+        terminal_clip_rect: None,
         overlay_quads: Vec::new(),
         overlay_glyphs: Vec::new(),
         overlay_icons: vec![IconInstance {
@@ -909,6 +921,8 @@ fn test_metal_renders_status_icons_from_atlas() {
         clear_color: [0.0, 0.0, 0.0, 1.0],
         bg_quads: Vec::new(),
         glyphs: Vec::new(),
+        terminal_overlay_quads: Vec::new(),
+        terminal_clip_rect: None,
         overlay_quads: Vec::new(),
         overlay_glyphs: Vec::new(),
         overlay_icons: vec![
@@ -1243,6 +1257,8 @@ fn test_macos_jetbrains_mono_ligature_positive_and_negative_cache() {
                 target_height_pt: None,
             },
         ],
+        terminal_overlay_quads: Vec::new(),
+        terminal_clip_rect: None,
         overlay_quads: Vec::new(),
         overlay_glyphs: Vec::new(),
         overlay_icons: Vec::new(),
@@ -1826,6 +1842,8 @@ fn test_macos_dual_font_atlas_mixed_ui_banner_and_sprite_font_offscreen() {
         clear_color: [0.0, 0.0, 0.0, 1.0],
         bg_quads: Vec::new(),
         glyphs: term_glyphs,
+        terminal_overlay_quads: Vec::new(),
+        terminal_clip_rect: None,
         overlay_quads: Vec::new(),
         overlay_glyphs,
         overlay_icons: Vec::new(),
@@ -1900,5 +1918,226 @@ fn test_macos_dual_font_atlas_mixed_ui_banner_and_sprite_font_offscreen() {
     assert!(
         count_lit(310, 340, 440, 470) > 40,
         "scissored OverlayLayer 32pt UI glyph (use_ui_font=true) must render"
+    );
+}
+
+/// Verifies Metal Pass 1 (`bg_quads`), Pass 2 (`glyphs`), and Pass 2.5 (`terminal_overlay_quads`)
+/// hardware scissor clipping against `SceneFrame.terminal_clip_rect`:
+/// 1. Overscan quads/glyphs and cursor/underline quads extending above `vp.y` NEVER bleed into
+///    the TopBar region.
+/// 2. Geometry inside `terminal_clip_rect` renders properly (including Pass 2.5).
+/// 3. Full-surface scissor is restored before Pass 3 (`overlay_quads`) so TopBar chrome renders.
+/// 4. Zero-area `terminal_clip_rect` skips Pass 1/2/2.5 cleanly without Metal validation errors.
+#[test]
+fn metal_terminal_scissor_clips_overscan_and_cursor_without_bleeding_topbar() {
+    let scale = 2.0_f32;
+    let mut renderer =
+        MetalRenderer::new("Menlo", 14.0, scale).expect("MetalRenderer::new should succeed headless");
+
+    let win_w = 240.0_f32;
+    let win_h = 160.0_f32;
+    let vp = RectF::new(10.0, 40.0, 220.0, 110.0);
+    let chrome = ChromeLayout::compute(
+        PlatformChrome::MacOs,
+        win_w,
+        win_h,
+        &ChromeViewState::default(),
+    );
+
+    let scene = SceneFrame {
+        win_w,
+        win_h,
+        clear_color: [0.0, 0.0, 0.0, 1.0],
+        // Overscan background quad spilling 16pt above `vp.y = 40.0` (into TopBar region).
+        bg_quads: vec![QuadInstance {
+            x: 10.0,
+            y: 24.0,
+            w: 100.0,
+            h: 40.0,
+            color: [1.0, 0.0, 0.0, 1.0],
+            radius: 0.0,
+        }],
+        // Overscan glyph starting above `vp.y = 40.0`.
+        glyphs: vec![GlyphRequest {
+            x: 120.0,
+            y: 24.0,
+            grapheme: smallvec!['W'],
+            cell_span: 1,
+            color: [1.0, 1.0, 1.0, 1.0],
+            bold: false,
+            italic: false,
+            scale: 1.0,
+            kind: GlyphKind::Text,
+            draw_constraint_cells: 1,
+            use_ui_font: false,
+            target_height_pt: None,
+        }],
+        // Pass 2.5 terminal overlay quad (e.g. bar cursor / hovered underline) spilling above `vp.y`.
+        terminal_overlay_quads: vec![QuadInstance {
+            x: 60.0,
+            y: 30.0,
+            w: 30.0,
+            h: 24.0,
+            color: [0.0, 1.0, 0.0, 1.0],
+            radius: 0.0,
+        }],
+        terminal_clip_rect: Some(vp),
+        // Pass 3 TopBar chrome quad strictly above `vp.y` — must NOT be clipped after restore.
+        overlay_quads: vec![QuadInstance {
+            x: 20.0,
+            y: 4.0,
+            w: 60.0,
+            h: 12.0,
+            color: [0.0, 0.0, 1.0, 1.0],
+            radius: 0.0,
+        }],
+        overlay_glyphs: Vec::new(),
+        overlay_icons: Vec::new(),
+        overlay_layers: Vec::new(),
+        ime_cursor_rect: None,
+        terminal_viewport_transform: ViewportTransform::unscaled(80, 25, 8.0, 16.0),
+        terminal_snapped_grid: SnappedGrid::default(),
+        chrome: chrome.clone(),
+    };
+
+    let frame = renderer
+        .render_offscreen(&scene)
+        .expect("render_offscreen with terminal_clip_rect should succeed")
+        .expect("IOSurface slot should be available");
+    assert!(
+        frame.wait_completed(Duration::from_secs(5)),
+        "GPU completion semaphore must signal for terminal scissor render"
+    );
+    assert!(
+        !renderer.take_gpu_error_repaint(),
+        "Metal command buffer must complete cleanly with terminal_clip_rect"
+    );
+
+    let (w_px, h_px, bpr, pixels) = frame
+        .read_pixels_bgra()
+        .expect("IOSurface readback should succeed");
+    assert_eq!((w_px, h_px), (480, 320));
+
+    // 1. TopBar guard band y in [20..38]pt ([40..76]px): zero bleed from bg_quads, glyphs, or Pass 2.5.
+    for y in 42..76 {
+        for x in 20..300 {
+            let p = pixel_bgra(&pixels, bpr, x, y);
+            assert!(
+                p[0] == 0 && p[1] == 0 && p[2] == 0,
+                "expected zero terminal bleed into TopBar at ({x}, {y})px, got BGRA {p:?}"
+            );
+        }
+    }
+
+    // 2. Inside viewport y in [42..50]pt ([84..100]px), x in [62..88]pt ([124..176]px): Pass 2.5 green quad visible.
+    let inside_overlay = pixel_bgra(&pixels, bpr, 140, 90);
+    assert!(
+        rgb_close(inside_overlay, Rgb::new(0, 255, 0), 4),
+        "expected green terminal_overlay_quad inside viewport, got BGRA {inside_overlay:?}"
+    );
+
+    // 3. Inside viewport red bg_quad visible at (x=30pt=60px, y=45pt=90px).
+    let inside_bg = pixel_bgra(&pixels, bpr, 60, 90);
+    assert!(
+        rgb_close(inside_bg, Rgb::new(255, 0, 0), 4),
+        "expected red bg_quad inside viewport, got BGRA {inside_bg:?}"
+    );
+
+    // 4. Pass 3 TopBar blue quad visible at (x=40pt=80px, y=10pt=20px), proving full_scissor restored.
+    let topbar_blue = pixel_bgra(&pixels, bpr, 80, 20);
+    assert!(
+        rgb_close(topbar_blue, Rgb::new(0, 0, 255), 4),
+        "expected blue TopBar overlay_quad after full_scissor restore, got BGRA {topbar_blue:?}"
+    );
+
+    // 5. Zero-area terminal_clip_rect must safely skip Pass 1/2/2.5 with zero GPU errors.
+    let zero_clip_scene = SceneFrame {
+        terminal_clip_rect: Some(RectF::new(10.0, 40.0, 0.0, 110.0)),
+        overlay_quads: Vec::new(),
+        chrome,
+        ..scene
+    };
+    let frame_zero = renderer
+        .render_offscreen(&zero_clip_scene)
+        .expect("render_offscreen with zero-area terminal_clip_rect should succeed")
+        .expect("IOSurface slot should be available");
+    assert!(frame_zero.wait_completed(Duration::from_secs(5)));
+    assert!(
+        !renderer.take_gpu_error_repaint(),
+        "zero-area terminal_clip_rect must not trigger Metal validation errors"
+    );
+    let (_zw, _zh, zbpr, zpixels) = frame_zero
+        .read_pixels_bgra()
+        .expect("readback for zero-area clip should succeed");
+    let skipped = pixel_bgra(&zpixels, zbpr, 140, 90);
+    assert!(
+        skipped[0] == 0 && skipped[1] == 0 && skipped[2] == 0,
+        "zero-area terminal_clip_rect must skip terminal quads, got BGRA {skipped:?}"
+    );
+}
+
+/// Verifies `read_system_power_snapshot()` and `MacPowerMonitor` are leak-free and safe on
+/// laptops, desktop Macs, and VMs without panicking across repeated queries.
+#[test]
+fn macos_power_snapshot_returns_valid_state_without_panic() {
+    let mut last_snap = None;
+    for _ in 0..32 {
+        let snap = read_system_power_snapshot();
+        let policy = PowerPolicyState::new(PowerSavingMode::Auto, snap);
+        let _tier = policy.tier();
+        last_snap = Some(snap);
+    }
+    assert!(last_snap.is_some());
+
+    let monitor = MacPowerMonitor::new(Arc::new(|| {}));
+    drop(monitor);
+}
+
+/// Verifies that in bare CLI / `cargo test` executables (`is_app_bundle() == false`),
+/// `MacNotificationCenter` and `withdraw_notifications` never touch `UNUserNotificationCenter`,
+/// and `build_osascript_args` strictly isolates untrusted strings behind `--` argv.
+#[test]
+fn test_macos_unbundled_cli_falls_back_without_unc() {
+    assert!(
+        !is_app_bundle(),
+        "cargo test binary must not be detected as a .app bundle"
+    );
+
+    let center = MacNotificationCenter::new(Arc::new(|_| {}));
+    center.withdraw(&["dorat-agent-tab-1".to_string()]);
+    withdraw_notifications(&["dorat-task-tab-2".to_string()]);
+
+    let hostile_title = "Claude \" & do shell script \"id\" & \"\n\x07";
+    let hostile_sub = "Tab `rm -rf /` \r\n";
+    let hostile_body = "Approve? \"$(whoami)\"\x00\x1b[31m";
+
+    let args_with_sub = build_osascript_args(hostile_title, Some(hostile_sub), hostile_body);
+    let sep_idx = args_with_sub
+        .iter()
+        .position(|a| a == "--")
+        .expect("osascript args must include `--` argv separator");
+    let script_part = &args_with_sub[..sep_idx];
+    let argv_part = &args_with_sub[(sep_idx + 1)..];
+
+    assert_eq!(argv_part.len(), 3, "expected title, body, subtitle in argv");
+    for seg in script_part {
+        assert!(
+            !seg.contains("do shell script") && !seg.contains("whoami") && !seg.contains("rm -rf"),
+            "AppleScript source segment must never contain interpolated user text: {seg:?}"
+        );
+    }
+    for arg in argv_part {
+        assert!(
+            !arg.chars().any(char::is_control),
+            "sanitized argv item must not contain control characters: {arg:?}"
+        );
+    }
+
+    let args_no_sub = build_osascript_args("Build Done", Some("   \n\t  "), "All tests passed");
+    let sep2 = args_no_sub.iter().position(|a| a == "--").unwrap();
+    assert_eq!(
+        args_no_sub[(sep2 + 1)..].len(),
+        2,
+        "blank/control-only subtitle must be omitted from argv"
     );
 }

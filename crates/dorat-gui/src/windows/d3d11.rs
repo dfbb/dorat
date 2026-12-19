@@ -659,32 +659,18 @@ impl D3d11Renderer {
     }
 
     fn clamp_scissor_rect(&self, clip: RectF) -> Option<RECT> {
-        if !clip.x.is_finite()
-            || !clip.y.is_finite()
-            || !clip.w.is_finite()
-            || !clip.h.is_finite()
-            || clip.w <= 0.0
-            || clip.h <= 0.0
-        {
-            return None;
-        }
-        let dpi = self.dpi_scale;
-        let max_w = self.phys_w as i32;
-        let max_h = self.phys_h as i32;
-        let left = (clip.x * dpi).floor().clamp(0.0, max_w as f32) as i32;
-        let top = (clip.y * dpi).floor().clamp(0.0, max_h as f32) as i32;
-        let right = ((clip.x + clip.w) * dpi).ceil().clamp(0.0, max_w as f32) as i32;
-        let bottom = ((clip.y + clip.h) * dpi).ceil().clamp(0.0, max_h as f32) as i32;
-        if left >= right || top >= bottom {
-            None
-        } else {
-            Some(RECT {
-                left,
-                top,
-                right,
-                bottom,
-            })
-        }
+        let r = crate::win_chrome::clamp_scissor_win_rect(
+            clip,
+            self.dpi_scale,
+            self.phys_w,
+            self.phys_h,
+        )?;
+        Some(RECT {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        })
     }
 
     /// Renders a complete `SceneFrame` (terminal grid + chrome + popovers + icon atlases +
@@ -732,12 +718,42 @@ impl D3d11Renderer {
         let term_metrics = self.font.metrics();
         let glyph_atlas_dim = self.atlas.text_size() as f32;
 
-        // Pass 1: Terminal background / decoration / procedural box-drawing quads (edge-snapped).
-        self.upload_constants(term_metrics, term_scale, glyph_atlas_dim)?;
-        self.draw_quads(&scene.bg_quads, true)?;
+        // Pass 1, 2, 2.5: Bind hardware terminal scissor when `scene.terminal_clip_rect` is set
+        // (skipping terminal passes on zero-area/out-of-bounds clip rects) and restore
+        // `full_scissor` before chrome/overlay/modal passes.
+        let (draw_terminal, restore_term_scissor) = match scene.terminal_clip_rect {
+            Some(clip) => match self.clamp_scissor_rect(clip) {
+                Some(scissor) => {
+                    unsafe {
+                        self.ctx.RSSetScissorRects(Some(&[scissor]));
+                    }
+                    (true, true)
+                }
+                None => (false, false),
+            },
+            None => (true, false),
+        };
 
-        // Pass 2: Terminal glyphs (1:1 point-sampled when unscaled, linear-filtered if scaled).
-        self.draw_glyphs(&scene.glyphs, term_pixel_aligned, term_scale)?;
+        if draw_terminal {
+            // Pass 1: Terminal background / decoration / procedural box-drawing quads (edge-snapped).
+            self.upload_constants(term_metrics, term_scale, glyph_atlas_dim)?;
+            self.draw_quads(&scene.bg_quads, true)?;
+
+            // Pass 2: Terminal glyphs (1:1 point-sampled when unscaled, linear-filtered if scaled).
+            self.draw_glyphs(&scene.glyphs, term_pixel_aligned, term_scale)?;
+
+            // Pass 2.5: Terminal-clipped overlay quads (non-block cursor & hovered link underlines).
+            if !scene.terminal_overlay_quads.is_empty() {
+                self.upload_constants(term_metrics, 1.0, glyph_atlas_dim)?;
+                self.draw_quads(&scene.terminal_overlay_quads, false)?;
+            }
+
+            if restore_term_scissor {
+                unsafe {
+                    self.ctx.RSSetScissorRects(Some(&[full_scissor]));
+                }
+            }
+        }
 
         // Pass 3: Chrome / top bar / exit banner / popovers / hollow cursor quads.
         self.upload_constants(term_metrics, 1.0, glyph_atlas_dim)?;

@@ -1505,3 +1505,66 @@ fn test_confirm_close_tab_config_lenient_and_in_place_patch() {
     assert!(warns.is_empty());
     assert_eq!(loaded.confirm_close_tab, ConfirmCloseTabMode::Always);
 }
+
+#[test]
+fn config_lenient_parse_and_in_place_patch_power_cursor_scroll() {
+    use dorat_core::config::{CursorBlinkMode, CursorStyleConfig, PowerSavingMode};
+
+    let def = Config::default();
+    assert_eq!(def.power_saving_mode, PowerSavingMode::Auto);
+    assert_eq!(def.cursor_style, CursorStyleConfig::Block);
+    assert_eq!(def.cursor_blink, CursorBlinkMode::Off);
+    assert!(def.smooth_scroll);
+
+    let alias_toml = r#"
+power_saving_mode = "always"
+cursor_style = "block_hollow"
+cursor_blink = "breathing"
+smooth_scroll = false
+"#;
+    let (cfg, warns) = parse_config_lenient(alias_toml);
+    assert!(warns.is_empty(), "unexpected warnings: {warns:?}");
+    assert_eq!(cfg.power_saving_mode, PowerSavingMode::Always);
+    assert_eq!(cfg.cursor_style, CursorStyleConfig::Hollow);
+    assert_eq!(cfg.cursor_blink, CursorBlinkMode::Breathing);
+    assert!(!cfg.smooth_scroll);
+
+    let bad_toml = r#"
+power_saving_mode = "turbo"
+cursor_style = "triangle"
+cursor_blink = "strobe"
+smooth_scroll = "yes"
+"#;
+    let (bad_cfg, bad_warns) = parse_config_lenient(bad_toml);
+    assert_eq!(bad_cfg.power_saving_mode, PowerSavingMode::Auto);
+    assert_eq!(bad_cfg.cursor_style, CursorStyleConfig::Block);
+    assert_eq!(bad_cfg.cursor_blink, CursorBlinkMode::Off);
+    assert!(bad_cfg.smooth_scroll);
+    assert!(bad_warns.iter().any(|w| w.key == "power_saving_mode"));
+    assert!(bad_warns.iter().any(|w| w.key == "cursor_style"));
+    assert!(bad_warns.iter().any(|w| w.key == "cursor_blink"));
+    assert!(bad_warns.iter().any(|w| w.key == "smooth_scroll"));
+
+    let tmp = TempDir::new("power-cursor-scroll");
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(&cfg_path, "# power & cursor\n").unwrap();
+    update_config_in_place_batch(
+        &cfg_path,
+        &Config::default(),
+        &[
+            ConfigPatch::PowerSavingMode(PowerSavingMode::Off),
+            ConfigPatch::CursorStyle(CursorStyleConfig::Bar),
+            ConfigPatch::CursorBlink(CursorBlinkMode::Blink),
+            ConfigPatch::SmoothScroll(false),
+        ],
+    )
+    .unwrap();
+    let raw = fs::read_to_string(&cfg_path).unwrap();
+    assert!(raw.contains("# power & cursor"));
+    let (reloaded, reload_warns) = load_config_lenient(&cfg_path);
+    assert!(reload_warns.is_empty());
+    assert_eq!(reloaded.power_saving_mode, PowerSavingMode::Off);
+    assert_eq!(reloaded.cursor_style, CursorStyleConfig::Bar);
+    assert_eq!(reloaded.cursor_blink, CursorBlinkMode::Blink);
+    assert!(!reloaded.smooth_scroll);
+}

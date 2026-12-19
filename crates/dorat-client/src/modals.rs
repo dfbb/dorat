@@ -12,16 +12,18 @@ use std::time::Instant;
 use dorat_core::Rgb;
 use dorat_core::builtin_themes::{curated_builtin_theme_rank, is_curated_builtin_theme};
 use dorat_core::config::{
-    Config, ConfigPatch, ConfirmCloseTabMode, MAX_FONT_SIZE, MAX_HISTORY_SCREEN_MAX_LINES,
-    MAX_HISTORY_SHELL_MAX_ENTRIES, MAX_OPACITY, MAX_SCROLLBACK_MAX_BYTES, MAX_UI_FONT_SIZE,
-    MIN_FONT_SIZE, MIN_OPACITY, MIN_UI_FONT_SIZE, NotificationPolicy, TaskFamily, UrlClickMode,
-    is_bundled_font_name, is_valid_search_url_template,
+    Config, ConfigPatch, ConfirmCloseTabMode, CursorBlinkMode, CursorStyleConfig, MAX_FONT_SIZE,
+    MAX_HISTORY_SCREEN_MAX_LINES, MAX_HISTORY_SHELL_MAX_ENTRIES, MAX_OPACITY,
+    MAX_SCROLLBACK_MAX_BYTES, MAX_UI_FONT_SIZE, MIN_FONT_SIZE, MIN_OPACITY, MIN_UI_FONT_SIZE,
+    NotificationPolicy, PowerSavingMode, TaskFamily, UrlClickMode, is_bundled_font_name,
+    is_valid_search_url_template,
 };
 use dorat_core::i18n::{Language, LanguagePreference, StrKey, t, tf};
 use dorat_core::icons::{
     DEFAULT_WORKSPACE_ICON_ID, UiIconId, WORKSPACE_ICONS, resolve_workspace_icon,
 };
 use dorat_core::keybindings::{KeyActionId, KeyBinding};
+use dorat_core::power::PowerTier;
 use dorat_core::protocol::{RemoteTunnelState, TunnelLogEntry, TunnelLogLevel, TunnelStage};
 use dorat_core::security::MIN_REMOTE_PASSWORD_LEN;
 use dorat_core::theme::resolve_themes_batch;
@@ -32,7 +34,7 @@ use crate::render_scene::{measure_ui_text_width, ui_char_width_factor};
 use crate::text_field::TextFieldState;
 use crate::transport::RemoteConnectStage;
 
-/// Six macOS System Settings sidebar categories covering every `config.toml` option.
+/// Seven macOS System Settings sidebar categories covering every `config.toml` option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SettingsCategory {
     #[default]
@@ -767,6 +769,11 @@ pub enum ModalAction {
     CloseTabConfirm(TabId),
     CloseTabCancel,
     SetConfirmCloseTabMode(ConfirmCloseTabMode),
+    // Track 6: Power, Cursor & Smooth Scroll
+    SetCursorStyle(CursorStyleConfig),
+    SetCursorBlink(CursorBlinkMode),
+    ToggleSmoothScroll,
+    SetPowerSavingMode(PowerSavingMode),
     ThemeBrowserFocusSearch,
     ThemeBrowserSetFilter(ThemeFilter),
     ThemeBrowserShowMore,
@@ -1059,6 +1066,7 @@ pub struct ModalLayoutInput<'a> {
     pub hovered_target: Option<&'a HitTarget>,
     pub ui_char_advance: f32,
     pub ui_line_height: f32,
+    pub power_tier: PowerTier,
 }
 
 impl ModalLayoutInput<'_> {
@@ -1946,6 +1954,179 @@ fn build_settings_modal(
             });
             cy += 10.0;
 
+            // Card 2: Cursor (style 4-way + blink 3-way)
+            let cursor_card_y = cy;
+            cy += card_header_h;
+            scroll_labels.push(ModalLabelVisual {
+                x: pad,
+                y: cy,
+                max_w: inner_w,
+                text: t(lang, StrKey::SettingsCursorStyleLabel).to_string(),
+                bold: true,
+                muted: false,
+                danger: false,
+                scale: 0.85,
+            });
+            cy += sub_label_h;
+            let cursor_styles = [
+                (
+                    CursorStyleConfig::Block,
+                    t(lang, StrKey::SettingsCursorStyleBlock),
+                ),
+                (
+                    CursorStyleConfig::Bar,
+                    t(lang, StrKey::SettingsCursorStyleBar),
+                ),
+                (
+                    CursorStyleConfig::Underline,
+                    t(lang, StrKey::SettingsCursorStyleUnderline),
+                ),
+                (
+                    CursorStyleConfig::Hollow,
+                    t(lang, StrKey::SettingsCursorStyleHollow),
+                ),
+            ];
+            let seg4_w = ((inner_w - gap * 3.0) / 4.0).max(0.0);
+            for (i, (style, label)) in cursor_styles.iter().enumerate() {
+                let act = ModalAction::SetCursorStyle(*style);
+                scroll_buttons.push(ModalButtonVisual {
+                    rect: RectF::new(pad + (i as f32) * (seg4_w + gap), cy, seg4_w, row_h),
+                    label: (*label).to_string(),
+                    target: act.clone(),
+                    enabled: true,
+                    active: input.config.cursor_style == *style,
+                    hovered: is_modal_hovered(input.hovered_target, &act),
+                    danger: false,
+                    ui_icon: None,
+                    checkbox: None,
+                });
+            }
+            cy += row_h + 8.0;
+            scroll_labels.push(ModalLabelVisual {
+                x: pad,
+                y: cy,
+                max_w: inner_w,
+                text: t(lang, StrKey::SettingsCursorBlinkLabel).to_string(),
+                bold: true,
+                muted: false,
+                danger: false,
+                scale: 0.85,
+            });
+            cy += sub_label_h;
+            let blink_modes = [
+                (
+                    CursorBlinkMode::Off,
+                    t(lang, StrKey::SettingsCursorBlinkOff),
+                ),
+                (
+                    CursorBlinkMode::Blink,
+                    t(lang, StrKey::SettingsCursorBlinkClassic),
+                ),
+                (
+                    CursorBlinkMode::Breathing,
+                    t(lang, StrKey::SettingsCursorBlinkBreathing),
+                ),
+            ];
+            for (i, (mode, label)) in blink_modes.iter().enumerate() {
+                let act = ModalAction::SetCursorBlink(*mode);
+                scroll_buttons.push(ModalButtonVisual {
+                    rect: RectF::new(pad + (i as f32) * (seg3_w + gap), cy, seg3_w, row_h),
+                    label: (*label).to_string(),
+                    target: act.clone(),
+                    enabled: true,
+                    active: input.config.cursor_blink == *mode,
+                    hovered: is_modal_hovered(input.hovered_target, &act),
+                    danger: false,
+                    ui_icon: None,
+                    checkbox: None,
+                });
+            }
+            cy += row_h + pad;
+            scroll_cards.push(ModalSectionCard {
+                rect: RectF::new(0.0, cursor_card_y, content_w, cy - cursor_card_y),
+                title: Some(t(lang, StrKey::SettingsCursorCardTitle).to_string()),
+            });
+            cy += 10.0;
+
+            // Card 3: Scrolling & Power
+            let perf_card_y = cy;
+            cy += card_header_h;
+            let smooth_lbl = t(lang, StrKey::SettingsSmoothScrollLabel);
+            let smooth_w = measure_checkbox_width_scaled(smooth_lbl, inner_w, ui_char_w);
+            scroll_buttons.push(ModalButtonVisual {
+                rect: RectF::new(pad, cy, smooth_w, row_h),
+                label: smooth_lbl.to_string(),
+                target: ModalAction::ToggleSmoothScroll,
+                enabled: true,
+                active: input.config.smooth_scroll,
+                hovered: is_modal_hovered(input.hovered_target, &ModalAction::ToggleSmoothScroll),
+                danger: false,
+                ui_icon: None,
+                checkbox: Some(input.config.smooth_scroll),
+            });
+            cy += row_h + 8.0;
+            scroll_labels.push(ModalLabelVisual {
+                x: pad,
+                y: cy,
+                max_w: inner_w,
+                text: t(lang, StrKey::SettingsPowerSavingLabel).to_string(),
+                bold: true,
+                muted: false,
+                danger: false,
+                scale: 0.85,
+            });
+            cy += sub_label_h;
+            let power_modes = [
+                (
+                    PowerSavingMode::Auto,
+                    t(lang, StrKey::SettingsPowerSavingAuto),
+                ),
+                (
+                    PowerSavingMode::Off,
+                    t(lang, StrKey::SettingsPowerSavingOff),
+                ),
+                (
+                    PowerSavingMode::Always,
+                    t(lang, StrKey::SettingsPowerSavingAlways),
+                ),
+            ];
+            for (i, (mode, label)) in power_modes.iter().enumerate() {
+                let act = ModalAction::SetPowerSavingMode(*mode);
+                scroll_buttons.push(ModalButtonVisual {
+                    rect: RectF::new(pad + (i as f32) * (seg3_w + gap), cy, seg3_w, row_h),
+                    label: (*label).to_string(),
+                    target: act.clone(),
+                    enabled: true,
+                    active: input.config.power_saving_mode == *mode,
+                    hovered: is_modal_hovered(input.hovered_target, &act),
+                    danger: false,
+                    ui_icon: None,
+                    checkbox: None,
+                });
+            }
+            cy += row_h + 6.0;
+            let tier_str = match input.power_tier {
+                PowerTier::Full => t(lang, StrKey::PowerTierFull),
+                PowerTier::Reduced => t(lang, StrKey::PowerTierReduced),
+                PowerTier::Saver => t(lang, StrKey::PowerTierSaver),
+            };
+            scroll_labels.push(ModalLabelVisual {
+                x: pad,
+                y: cy,
+                max_w: inner_w,
+                text: tf(lang, StrKey::SettingsPowerTierActive, &[("tier", tier_str)]),
+                bold: false,
+                muted: true,
+                danger: false,
+                scale: 0.82,
+            });
+            cy += label_h + pad - 4.0;
+            scroll_cards.push(ModalSectionCard {
+                rect: RectF::new(0.0, perf_card_y, content_w, cy - perf_card_y),
+                title: Some(t(lang, StrKey::SettingsPerformanceCardTitle).to_string()),
+            });
+            cy += 10.0;
+
             // Card 4: Notifications (Agent policy + Task policy + Include prompt summary)
             let notify_card_y = cy;
             cy += card_header_h;
@@ -2136,6 +2317,7 @@ fn build_settings_modal(
             });
             cy += 10.0;
 
+            // Card 6: Server & Config
             let sys_card_y = cy;
             cy += card_header_h;
             scroll_buttons.push(ModalButtonVisual {

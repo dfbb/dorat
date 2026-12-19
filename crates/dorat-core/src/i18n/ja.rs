@@ -387,5 +387,27 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsHistoryEncryptOn => "スクロールバックの保存時暗号化: オン",
         StrKey::SettingsHistoryEncryptOff => "スクロールバックの保存時暗号化: オフ",
         StrKey::SettingsHistoryEncryptHint => "永続化された画面スクロールバック（チェックポイントと WAL）を AES-256-GCM で暗号化します。シェル履歴は対象外です。",
+
+        // Track 6: Power, Cursor & Smooth Scroll
+        StrKey::SettingsCursorCardTitle => "カーソル",
+        StrKey::SettingsCursorStyleLabel => "デフォルト形状",
+        StrKey::SettingsCursorStyleBlock => "ブロック",
+        StrKey::SettingsCursorStyleBar => "バー",
+        StrKey::SettingsCursorStyleUnderline => "アンダーライン",
+        StrKey::SettingsCursorStyleHollow => "中抜きブロック",
+        StrKey::SettingsCursorBlinkLabel => "点滅モード",
+        StrKey::SettingsCursorBlinkOff => "オフ",
+        StrKey::SettingsCursorBlinkClassic => "点滅",
+        StrKey::SettingsCursorBlinkBreathing => "ブリージング",
+        StrKey::SettingsPerformanceCardTitle => "スクロールと省電力",
+        StrKey::SettingsSmoothScrollLabel => "サブ行スムーズスクロール",
+        StrKey::SettingsPowerSavingLabel => "省電力モード",
+        StrKey::SettingsPowerSavingAuto => "自動",
+        StrKey::SettingsPowerSavingOff => "オフ",
+        StrKey::SettingsPowerSavingAlways => "常時",
+        StrKey::SettingsPowerTierActive => "現在のティア: {tier}",
+        StrKey::PowerTierFull => "フルパフォーマンス",
+        StrKey::PowerTierReduced => "省電力 (60 Hz)",
+        StrKey::PowerTierSaver => "バッテリー節約 (30 Hz)",
     }
 }

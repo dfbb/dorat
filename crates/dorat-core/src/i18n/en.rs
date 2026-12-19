@@ -453,5 +453,27 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsHistoryEncryptHint => {
             "Encrypts persisted screen scrollback (checkpoint & WAL) with AES-256-GCM. Shell command history is managed by your shell and not encrypted."
         }
+
+        // Track 6: Power, Cursor & Smooth Scroll
+        StrKey::SettingsCursorCardTitle => "Cursor",
+        StrKey::SettingsCursorStyleLabel => "Default style",
+        StrKey::SettingsCursorStyleBlock => "Block",
+        StrKey::SettingsCursorStyleBar => "Bar",
+        StrKey::SettingsCursorStyleUnderline => "Underline",
+        StrKey::SettingsCursorStyleHollow => "Hollow",
+        StrKey::SettingsCursorBlinkLabel => "Blink mode",
+        StrKey::SettingsCursorBlinkOff => "Off",
+        StrKey::SettingsCursorBlinkClassic => "Blink",
+        StrKey::SettingsCursorBlinkBreathing => "Breathing",
+        StrKey::SettingsPerformanceCardTitle => "Scrolling & Power",
+        StrKey::SettingsSmoothScrollLabel => "Smooth sub-row scrolling",
+        StrKey::SettingsPowerSavingLabel => "Power saving",
+        StrKey::SettingsPowerSavingAuto => "Auto",
+        StrKey::SettingsPowerSavingOff => "Off",
+        StrKey::SettingsPowerSavingAlways => "Always",
+        StrKey::SettingsPowerTierActive => "Active tier: {tier}",
+        StrKey::PowerTierFull => "Full Performance",
+        StrKey::PowerTierReduced => "Reduced (60 Hz)",
+        StrKey::PowerTierSaver => "Battery Saver",
     }
 }

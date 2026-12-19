@@ -642,6 +642,17 @@ impl MetalRenderer {
             }
         };
 
+        // Compute optional hardware scissor rect clipping Pass 1/2/2.5 terminal geometry.
+        // If `terminal_clip_rect` is present but collapses to zero physical pixels, skip
+        // terminal passes safely without passing a zero-area `MTLScissorRect` to Metal.
+        let (draw_terminal, terminal_scissor) = match scene.terminal_clip_rect {
+            Some(rect) => match compute_scissor_rect(rect, scale, width_px, height_px) {
+                Some(sr) => (true, Some(sr)),
+                None => (false, None),
+            },
+            None => (true, None),
+        };
+
         // Filter overlay layers up-front: skip empty layers and any layer whose clamped
         // physical scissor rectangle has zero width or height (never pass zero-area or
         // out-of-bounds MTLScissorRect to Metal).
@@ -662,17 +673,32 @@ impl MetalRenderer {
         }
 
         // Build CPU-side quad and glyph instance arrays (populating font atlas on demand).
-        let bg_quad_count = scene.bg_quads.len();
+        let bg_quad_count = if draw_terminal {
+            scene.bg_quads.len()
+        } else {
+            0
+        };
+        let terminal_overlay_quad_count = if draw_terminal {
+            scene.terminal_overlay_quads.len()
+        } else {
+            0
+        };
         let overlay_quad_count = scene.overlay_quads.len();
         let layer_quads_total: usize = active_layers
             .iter()
             .map(|(idx, _)| scene.overlay_layers[*idx].quads.len())
             .sum();
-        let total_quads = bg_quad_count + overlay_quad_count + layer_quads_total;
+        let total_quads =
+            bg_quad_count + terminal_overlay_quad_count + overlay_quad_count + layer_quads_total;
 
         let mut quads: Vec<GpuQuadInst> = Vec::with_capacity(total_quads);
-        for q in &scene.bg_quads {
-            quads.push(quad_to_gpu_snapped(q, scale));
+        if draw_terminal {
+            for q in &scene.bg_quads {
+                quads.push(quad_to_gpu_snapped(q, scale));
+            }
+            for q in &scene.terminal_overlay_quads {
+                quads.push(quad_to_gpu(q));
+            }
         }
         for q in &scene.overlay_quads {
             quads.push(quad_to_gpu(q));
@@ -711,8 +737,10 @@ impl MetalRenderer {
             }
             let term_gen_before = self.font_atlas.atlas_generation();
             let ui_gen_before = self.ui_font_atlas.atlas_generation();
-            for g in &scene.glyphs {
-                append_glyph_instances_for_atlas(&mut self.font_atlas, g, &mut term_glyphs);
+            if draw_terminal {
+                for g in &scene.glyphs {
+                    append_glyph_instances_for_atlas(&mut self.font_atlas, g, &mut term_glyphs);
+                }
             }
             for g in &scene.overlay_glyphs {
                 if g.use_ui_font {
@@ -964,36 +992,67 @@ impl MetalRenderer {
         let uniforms_ptr = NonNull::from(&term_uniforms).cast::<c_void>();
         let uniforms_len = std::mem::size_of::<FrameUniforms>();
 
-        // 1) Terminal & cell background quads
-        if bg_quad_count > 0 {
-            encoder.setRenderPipelineState(&self.quad_pipeline);
-            unsafe {
-                encoder.setVertexBuffer_offset_atIndex(Some(&slot.quad_buffer), 0, 0);
-                encoder.setVertexBytes_length_atIndex(uniforms_ptr, uniforms_len, 1);
-                encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
-                    MTLPrimitiveType::TriangleStrip,
-                    0,
-                    4,
-                    bg_quad_count,
-                );
+        // 1–2.5) Terminal background quads, terminal glyphs, and terminal-clipped overlay quads
+        //        (non-block cursors & hovered link underlines), all bounded by `terminal_clip_rect`.
+        if draw_terminal
+            && (bg_quad_count > 0 || term_glyph_count > 0 || terminal_overlay_quad_count > 0)
+        {
+            if let Some(sr) = terminal_scissor {
+                encoder.setScissorRect(sr);
+            }
+
+            // 1) Terminal & cell background quads
+            if bg_quad_count > 0 {
+                encoder.setRenderPipelineState(&self.quad_pipeline);
+                unsafe {
+                    encoder.setVertexBuffer_offset_atIndex(Some(&slot.quad_buffer), 0, 0);
+                    encoder.setVertexBytes_length_atIndex(uniforms_ptr, uniforms_len, 1);
+                    encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                        MTLPrimitiveType::TriangleStrip,
+                        0,
+                        4,
+                        bg_quad_count,
+                    );
+                }
+            }
+
+            // 2) Terminal glyphs (grayscale + color emoji)
+            encode_text_batch(
+                &encoder,
+                &self.text_pipeline,
+                &slot.text_buffer,
+                &term_uniforms,
+                active_gray_tex,
+                active_color_tex,
+                0,
+                term_glyph_count,
+            );
+
+            // 2.5) Terminal-clipped overlay quads (non-block cursor & hovered link underlines)
+            if terminal_overlay_quad_count > 0 {
+                let offset = bg_quad_count * std::mem::size_of::<GpuQuadInst>();
+                encoder.setRenderPipelineState(&self.quad_pipeline);
+                unsafe {
+                    encoder.setVertexBuffer_offset_atIndex(Some(&slot.quad_buffer), offset, 0);
+                    encoder.setVertexBytes_length_atIndex(uniforms_ptr, uniforms_len, 1);
+                    encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                        MTLPrimitiveType::TriangleStrip,
+                        0,
+                        4,
+                        terminal_overlay_quad_count,
+                    );
+                }
+            }
+
+            if terminal_scissor.is_some() {
+                encoder.setScissorRect(full_scissor);
             }
         }
 
-        // 2) Terminal glyphs (grayscale + color emoji)
-        encode_text_batch(
-            &encoder,
-            &self.text_pipeline,
-            &slot.text_buffer,
-            &term_uniforms,
-            active_gray_tex,
-            active_color_tex,
-            0,
-            term_glyph_count,
-        );
-
-        // 3) Chrome, cursor, IME preedit, banner & popover quads
+        // 3) Chrome, IME preedit, banner & popover quads (always rendered with full scissor)
         if overlay_quad_count > 0 {
-            let offset = bg_quad_count * std::mem::size_of::<GpuQuadInst>();
+            let offset =
+                (bg_quad_count + terminal_overlay_quad_count) * std::mem::size_of::<GpuQuadInst>();
             encoder.setRenderPipelineState(&self.quad_pipeline);
             unsafe {
                 encoder.setVertexBuffer_offset_atIndex(Some(&slot.quad_buffer), offset, 0);

@@ -10,7 +10,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dorat_client::{
     ChromeLayout, ChromeViewState, ClientAction, ClientRuntime, Endpoint,
@@ -18,10 +18,11 @@ use dorat_client::{
     TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics, min_desktop_window_size,
 };
 use dorat_core::attachment::{MAX_CLIPBOARD_RAW_BYTES, MAX_DROP_BATCH_FILES};
-use dorat_core::config::{Config, load_config_lenient};
+use dorat_core::config::{Config, PowerSavingMode, load_config_lenient};
 use dorat_core::history_format::{WindowGeometry, load_window_geometry, save_window_geometry};
 use dorat_core::i18n::{StrKey, tf};
 use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods};
+use dorat_core::power::{PowerPolicyState, PowerTier};
 use dorat_core::protocol::ClientKind;
 use dorat_core::security::NormalizedRemoteUrl;
 use dorat_core::theme::resolve_theme_spec;
@@ -55,25 +56,26 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT, CreateIconFromResourceEx, CreateWindowExW,
-    DefWindowProcW, DestroyIcon, DestroyWindow, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO,
-    FlashWindowEx, GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetSystemMetrics,
+    DefWindowProcW, DestroyIcon, DestroyWindow, GWLP_USERDATA, GetClientRect, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowRect, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IMAGE_ICON,
-    IsIconic, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MB_OK, MINMAXINFO,
-    MONITORINFOF_PRIMARY, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassExW,
+    IsIconic, IsWindowVisible, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW,
+    MB_OK, MINMAXINFO, MONITORINFOF_PRIMARY, NCCALCSIZE_PARAMS, PBT_APMPOWERSTATUSCHANGE,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage, RegisterClassExW,
     SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED,
     SIZE_MINIMIZED, SIZE_RESTORED, SM_CXICON, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXSMICON,
-    SM_CYICON, SM_CYSIZEFRAME, SM_CYSMICON, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SYSTEM_METRICS_INDEX, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
+    SM_CYICON, SM_CYSIZEFRAME, SM_CYSMICON, SPI_GETWHEELSCROLLLINES, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SYSTEM_METRICS_INDEX, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR,
     WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
     WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
     WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
-    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETICON, WM_SIZE,
-    WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
+    WM_SETICON, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, HRESULT, PCSTR, PCWSTR, s, w};
 
@@ -82,13 +84,14 @@ use crate::icons_atlas::{
 };
 use crate::single_instance::SingleInstanceCmd;
 use crate::win_chrome::{
-    HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, WinRect, classify_nc_hit_test,
-    compute_maximize_client_rect, vk_to_ghostty_key, win32_vk_to_key_code,
+    HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, WinRect, WinWheelScrollAction,
+    classify_nc_hit_test, classify_win_wheel_scroll, compute_maximize_client_rect,
+    vk_to_ghostty_key, win32_vk_to_key_code,
 };
 use crate::window_state::{MonitorWorkArea, clamp_geometry_to_monitors, open_external_url};
 use crate::windows::d3d11::{D3d11Renderer, PresentOutcome};
 use crate::windows::font::{enumerate_all_fonts, enumerate_monospace_fonts};
-use crate::windows::notifications;
+use crate::windows::{notifications, power};
 use crate::{GuiEndpoint, GuiError, GuiLaunchOpts};
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("DoratMainWindowClass");
@@ -100,6 +103,8 @@ const TIMER_SYNC_HOLD: usize = 2;
 const TIMER_OCCLUSION: usize = 3;
 const TIMER_SAVE_GEOMETRY: usize = 4;
 const TIMER_STATUS_ANIM: usize = 5;
+const TIMER_POWER_DEBOUNCE: usize = 6;
+const TIMER_FRAME_PACE: usize = 7;
 const WAKE_RETRY_MS: u32 = 16;
 const OCCLUSION_POLL_MS: u32 = 250;
 const SAVE_GEOMETRY_DEBOUNCE_MS: u32 = 500;
@@ -716,6 +721,8 @@ fn kill_window_timers(hwnd: HWND) {
         let _ = KillTimer(Some(hwnd), TIMER_OCCLUSION);
         let _ = KillTimer(Some(hwnd), TIMER_SAVE_GEOMETRY);
         let _ = KillTimer(Some(hwnd), TIMER_STATUS_ANIM);
+        let _ = KillTimer(Some(hwnd), TIMER_POWER_DEBOUNCE);
+        let _ = KillTimer(Some(hwnd), TIMER_FRAME_PACE);
     }
 }
 
@@ -878,7 +885,12 @@ struct WindowState {
     needs_surface_repaint: bool,
     occlusion_timer_armed: bool,
     sync_hold_timer_armed: bool,
-    status_anim_timer_ms: Option<u32>,
+    status_anim_timer_armed: bool,
+    power_debounce_timer_armed: bool,
+    frame_pace_timer_armed: bool,
+    power_policy: PowerPolicyState,
+    last_present_at: Option<Instant>,
+    bypass_next_frame_pace: bool,
     minimized: bool,
     hand_cursor_active: bool,
     geometry_ready: bool,
@@ -911,6 +923,7 @@ struct WindowState {
 
 impl WindowState {
     fn new(opts: GuiLaunchOpts, config: Config) -> Self {
+        let power_saving_mode = config.power_saving_mode;
         let topbar_metrics = TopBarMetrics::for_ui_font_size(config.ui_font_size, false);
         let default_chrome = ChromeLayout::compute(
             PlatformChrome::Windows,
@@ -947,7 +960,15 @@ impl WindowState {
             needs_surface_repaint: true,
             occlusion_timer_armed: false,
             sync_hold_timer_armed: false,
-            status_anim_timer_ms: None,
+            status_anim_timer_armed: false,
+            power_debounce_timer_armed: false,
+            frame_pace_timer_armed: false,
+            power_policy: PowerPolicyState::new(
+                power_saving_mode,
+                power::read_system_power_snapshot(),
+            ),
+            last_present_at: None,
+            bypass_next_frame_pace: true,
             minimized: false,
             hand_cursor_active: false,
             geometry_ready: false,
@@ -1127,6 +1148,7 @@ impl WindowState {
         let (view_px, cell_px) = self.terminal_metrics_px();
         runtime.on_window_resize(view_px, cell_px);
         self.runtime = Some(runtime);
+        self.reconcile_power_immediate();
 
         self.needs_surface_repaint = true;
         let _ = self.render_if_needed(true);
@@ -1276,21 +1298,126 @@ impl WindowState {
 
     fn arm_status_anim_timer(&mut self, interval_ms: u32) {
         let clamped = interval_ms.clamp(1, 1000);
-        if self.status_anim_timer_ms == Some(clamped) {
-            return;
-        }
+        // P0-2: Unconditionally call `SetTimer` to re-anchor the single-shot wakeup interval so
+        // typing (cursor_blink_epoch reset), `+` long-press, and smooth scroll never miss a beat.
         let id = unsafe { SetTimer(Some(self.hwnd), TIMER_STATUS_ANIM, clamped, None) };
         if id != 0 {
-            self.status_anim_timer_ms = Some(clamped);
+            self.status_anim_timer_armed = true;
         }
     }
 
     fn disarm_status_anim_timer(&mut self) {
-        if self.status_anim_timer_ms.take().is_some() {
+        if self.status_anim_timer_armed {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER_STATUS_ANIM);
             }
+            self.status_anim_timer_armed = false;
         }
+    }
+
+    fn arm_power_debounce_timer(&mut self, delay_ms: u32) {
+        let clamped = delay_ms.clamp(1, 5_000);
+        let id = unsafe { SetTimer(Some(self.hwnd), TIMER_POWER_DEBOUNCE, clamped, None) };
+        if id != 0 {
+            self.power_debounce_timer_armed = true;
+        }
+    }
+
+    fn disarm_power_debounce_timer(&mut self) {
+        if self.power_debounce_timer_armed {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_POWER_DEBOUNCE);
+            }
+            self.power_debounce_timer_armed = false;
+        }
+    }
+
+    fn arm_frame_pace_timer(&mut self, delay_ms: u32) {
+        let clamped = delay_ms.clamp(1, 1000);
+        let id = unsafe { SetTimer(Some(self.hwnd), TIMER_FRAME_PACE, clamped, None) };
+        if id != 0 {
+            self.frame_pace_timer_armed = true;
+        }
+    }
+
+    fn disarm_frame_pace_timer(&mut self) {
+        if self.frame_pace_timer_armed {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_FRAME_PACE);
+            }
+            self.frame_pace_timer_armed = false;
+        }
+    }
+
+    fn is_window_hidden_or_iconic(&self) -> bool {
+        if self.minimized || self.occlusion_timer_armed {
+            return true;
+        }
+        if self.hwnd.0.is_null() {
+            return false;
+        }
+        unsafe { IsIconic(self.hwnd).as_bool() || !IsWindowVisible(self.hwnd).as_bool() }
+    }
+
+    fn effective_power_tier(&self) -> PowerTier {
+        if self.config.power_saving_mode == PowerSavingMode::Off {
+            return PowerTier::Full;
+        }
+        if self.is_window_hidden_or_iconic() {
+            return PowerTier::Saver;
+        }
+        self.power_policy.tier()
+    }
+
+    fn sync_power_tier_to_runtime(&mut self) {
+        let tier = self.effective_power_tier();
+        if let Some(rt) = &self.runtime
+            && rt.power_tier() != tier
+        {
+            rt.set_power_tier(tier);
+        }
+        if tier.targets().min_frame_interval_ms == 0 {
+            self.disarm_frame_pace_timer();
+        }
+    }
+
+    fn sync_power_debounce_timer(&mut self, deadline: Option<Instant>, now: Instant) {
+        match deadline {
+            Some(dl) => {
+                let ms = dl
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .clamp(1, 5_000) as u32;
+                self.arm_power_debounce_timer(ms);
+            }
+            None => self.disarm_power_debounce_timer(),
+        }
+    }
+
+    fn reconcile_power_immediate(&mut self) {
+        let snap = power::read_system_power_snapshot();
+        let _ = self.power_policy.apply_immediate(snap);
+        self.disarm_power_debounce_timer();
+        self.sync_power_tier_to_runtime();
+        self.sync_status_anim_timer();
+    }
+
+    fn handle_power_status_change(&mut self) {
+        let now = Instant::now();
+        let snap = power::read_system_power_snapshot();
+        let upd = self.power_policy.update_snapshot(snap, now);
+        self.sync_power_debounce_timer(upd.debounce_deadline, now);
+        self.sync_power_tier_to_runtime();
+        self.sync_status_anim_timer();
+    }
+
+    fn handle_power_debounce_timer(&mut self) {
+        self.disarm_power_debounce_timer();
+        let now = Instant::now();
+        let upd = self.power_policy.flush_debounce(now);
+        self.sync_power_debounce_timer(upd.debounce_deadline, now);
+        self.sync_power_tier_to_runtime();
+        self.sync_status_anim_timer();
     }
 
     fn sync_status_anim_timer(&mut self) {
@@ -1360,22 +1487,40 @@ impl WindowState {
     /// an abnormal-exit banner newly appeared so the caller can enforce the updated min height
     /// outside the `RefCell` borrow.
     fn render_if_needed(&mut self, force: bool) -> bool {
-        if self.minimized {
+        if self.minimized || (!force && self.occlusion_timer_armed) {
             if force {
                 self.needs_surface_repaint = true;
             }
+            self.disarm_frame_pace_timer();
             self.sync_status_anim_timer();
             return false;
         }
 
+        let bypass_pace = std::mem::take(&mut self.bypass_next_frame_pace) || force;
         let force_render = force || self.needs_surface_repaint;
         let (win_w_dip, win_h_dip) = self.win_size_dip();
         let (cell_w_dip, cell_h_dip) = self.cell_size_dip();
         let preedit = self.ime_preedit.as_deref();
         let now = Instant::now();
 
-        let (prepared, sync_deadline, skipped_clean) = {
+        let min_frame_interval_ms = self.effective_power_tier().targets().min_frame_interval_ms;
+        let pace_delay_ms = if !bypass_pace && min_frame_interval_ms > 0 {
+            self.last_present_at.and_then(|last| {
+                let target = Duration::from_millis(min_frame_interval_ms);
+                let elapsed = now.saturating_duration_since(last);
+                if elapsed < target {
+                    Some((target - elapsed).as_millis().clamp(1, 1000) as u32)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        let (prepared, sync_deadline, skipped_clean, deferred_by_pace) = {
             let Some(rt) = &self.runtime else {
+                self.disarm_frame_pace_timer();
                 self.disarm_status_anim_timer();
                 return false;
             };
@@ -1391,7 +1536,9 @@ impl WindowState {
                     now,
                 );
                 if !rt.has_pending_render(self.submitted_gen, self.submitted_key.as_ref(), &key) {
-                    (None, None, true)
+                    (None, None, true, false)
+                } else if pace_delay_ms.is_some() {
+                    (None, None, false, true)
                 } else {
                     let prepared = rt.prepare_scene_at(
                         PlatformChrome::Windows,
@@ -1411,8 +1558,10 @@ impl WindowState {
                     } else {
                         None
                     };
-                    (prepared, deadline, false)
+                    (prepared, deadline, false, false)
                 }
+            } else if pace_delay_ms.is_some() {
+                (None, None, false, true)
             } else {
                 let prepared = rt.prepare_scene_at(
                     PlatformChrome::Windows,
@@ -1432,11 +1581,20 @@ impl WindowState {
                 } else {
                     None
                 };
-                (prepared, deadline, false)
+                (prepared, deadline, false, false)
             }
         };
 
+        if deferred_by_pace {
+            if let Some(ms) = pace_delay_ms {
+                self.arm_frame_pace_timer(ms);
+            }
+            self.sync_status_anim_timer();
+            return false;
+        }
+
         if skipped_clean {
+            self.disarm_frame_pace_timer();
             self.sync_status_anim_timer();
             return false;
         }
@@ -1464,6 +1622,8 @@ impl WindowState {
         if self.renderer.is_none() && !self.rebuild_renderer() {
             self.needs_surface_repaint = true;
             self.arm_occlusion_timer();
+            self.disarm_frame_pace_timer();
+            self.sync_power_tier_to_runtime();
             self.disarm_status_anim_timer();
             return banner_appeared;
         }
@@ -1479,12 +1639,17 @@ impl WindowState {
                 self.submitted_gen = prepared.dirty_gen;
                 self.submitted_key = Some(prepared.key);
                 self.needs_surface_repaint = false;
+                self.last_present_at = Some(Instant::now());
+                self.disarm_frame_pace_timer();
                 self.disarm_occlusion_timer();
+                self.sync_power_tier_to_runtime();
                 self.sync_status_anim_timer();
             }
             Ok(PresentOutcome::Occluded) => {
                 self.needs_surface_repaint = true;
+                self.disarm_frame_pace_timer();
                 self.arm_occlusion_timer();
+                self.sync_power_tier_to_runtime();
                 self.sync_status_anim_timer();
             }
             Ok(PresentOutcome::DeviceLost) | Err(_) => {
@@ -1506,12 +1671,17 @@ impl WindowState {
                             self.submitted_gen = prepared.dirty_gen;
                             self.submitted_key = Some(prepared.key);
                             self.needs_surface_repaint = false;
+                            self.last_present_at = Some(Instant::now());
+                            self.disarm_frame_pace_timer();
                             self.disarm_occlusion_timer();
+                            self.sync_power_tier_to_runtime();
                             self.sync_status_anim_timer();
                         }
                         Ok(PresentOutcome::Occluded) => {
                             self.needs_surface_repaint = true;
+                            self.disarm_frame_pace_timer();
                             self.arm_occlusion_timer();
+                            self.sync_power_tier_to_runtime();
                             self.disarm_status_anim_timer();
                         }
                         Ok(PresentOutcome::DeviceLost) | Err(_) => {
@@ -1522,12 +1692,16 @@ impl WindowState {
                                 );
                             }
                             self.needs_surface_repaint = true;
+                            self.disarm_frame_pace_timer();
                             self.arm_occlusion_timer();
+                            self.sync_power_tier_to_runtime();
                             self.disarm_status_anim_timer();
                         }
                     }
                 } else {
+                    self.disarm_frame_pace_timer();
                     self.arm_occlusion_timer();
+                    self.sync_power_tier_to_runtime();
                     self.disarm_status_anim_timer();
                 }
             }
@@ -1799,7 +1973,13 @@ impl WindowState {
             let ui_font_changed = was_ui_previewing || ui_family_changed || ui_size_changed;
 
             let theme_changed = new_cfg.theme != self.config.theme;
+            let power_mode_changed = new_cfg.power_saving_mode != self.config.power_saving_mode;
             self.config = new_cfg;
+            if power_mode_changed {
+                let _ = self.power_policy.set_mode(self.config.power_saving_mode);
+                self.sync_power_tier_to_runtime();
+                self.sync_status_anim_timer();
+            }
 
             let mut rebuilt_renderer = false;
             let mut needs_viewport_reconcile = false;
@@ -2024,6 +2204,8 @@ impl WindowState {
         if wparam.0 == SIZE_MINIMIZED as usize {
             self.minimized = true;
             self.needs_surface_repaint = true;
+            self.disarm_frame_pace_timer();
+            self.sync_power_tier_to_runtime();
             self.sync_status_anim_timer();
             return false;
         }
@@ -2032,10 +2214,14 @@ impl WindowState {
         if new_w == 0 || new_h == 0 {
             return false;
         }
+        let was_minimized = self.minimized;
         self.minimized = false;
         self.phys_w = new_w;
         self.phys_h = new_h;
         self.needs_surface_repaint = true;
+        if was_minimized {
+            self.reconcile_power_immediate();
+        }
 
         let resize_ok = match &mut self.renderer {
             Some(renderer) => renderer.resize(new_w, new_h).is_ok(),
@@ -2069,6 +2255,7 @@ impl WindowState {
             return false;
         }
         self.focused = focused;
+        self.bypass_next_frame_pace = true;
         let (view_px, mut cell_px) = self.terminal_metrics_px();
         if self.font_preview.is_some() {
             cell_px = (
@@ -2223,6 +2410,7 @@ impl WindowState {
             self.suppress_next_char = false;
             return (false, KeyDeferred::None);
         }
+        self.bypass_next_frame_pace = true;
 
         // Pure modifier key press: refresh stationary URL hover highlight/cursor, never dispatch chord.
         if is_modifier_vk(vk) {
@@ -2337,7 +2525,7 @@ impl WindowState {
             return (true, KeyDeferred::None);
         }
 
-        // 4. Unified configurable keybinding dispatch (24 actions, incl. numpad equivalents).
+        // 4. Unified configurable keybinding dispatch (27 actions, incl. numpad equivalents).
         if let Some(code) = key_code
             && let Some(rt) = &self.runtime
         {
@@ -2466,6 +2654,7 @@ impl WindowState {
 
         let mut utf8 = String::with_capacity(4);
         utf8.push(ch);
+        self.bypass_next_frame_pace = true;
 
         if let Some(rt) = &self.runtime {
             // Route to active shortcut recorder / inline tab rename / modal text field FIRST.
@@ -2506,6 +2695,7 @@ impl WindowState {
         let (px, py) = Self::client_pos_px(lparam);
         let (lx, ly) = (px / self.dpi_scale, py / self.dpi_scale);
         self.last_mouse_px = (px, py);
+        self.bypass_next_frame_pace = true;
         let bit = match button {
             MouseButton::Left => 1u8,
             MouseButton::Right => 2u8,
@@ -2715,6 +2905,38 @@ impl WindowState {
             return;
         }
 
+        let lines_per_notch = system_wheel_scroll_lines();
+        let (_, (_, cell_h_px)) = self.terminal_metrics_px();
+        let mouse_or_alt = self
+            .runtime
+            .as_ref()
+            .is_some_and(|rt| rt.is_active_mouse_or_alt_screen());
+        match classify_win_wheel_scroll(
+            delta,
+            self.config.smooth_scroll,
+            mouse_or_alt,
+            lines_per_notch,
+            cell_h_px,
+        ) {
+            WinWheelScrollAction::HighResPx(delta_px) => {
+                self.wheel_accum = 0;
+                if let Some(rt) = &self.runtime {
+                    let _ = rt.on_scroll_px(delta_px, cell_h_px);
+                }
+                self.sync_status_anim_timer();
+                return;
+            }
+            WinWheelScrollAction::NotchedSmoothPx(delta_px) => {
+                self.wheel_accum = 0;
+                if let Some(rt) = &self.runtime {
+                    let _ = rt.on_scroll_wheel_smooth(delta_px, cell_h_px);
+                }
+                self.sync_status_anim_timer();
+                return;
+            }
+            WinWheelScrollAction::DiscreteAccumulate => {}
+        }
+
         self.wheel_accum += delta;
         let notches = self.wheel_accum / WHEEL_DELTA_I32;
         if notches == 0 {
@@ -2738,7 +2960,7 @@ impl WindowState {
             && let Some(rt) = &self.runtime
         {
             // Positive wheel delta scrolls up (negative viewport delta).
-            rt.on_scroll((-notches * 3) as isize);
+            rt.on_scroll((-notches * lines_per_notch as i32) as isize);
         }
     }
 
@@ -3012,6 +3234,7 @@ fn dispatch_timer(hwnd: HWND, timer_id: usize) {
                         PresentOutcome::Occluded => false,
                         PresentOutcome::Presented => {
                             state.disarm_occlusion_timer();
+                            state.reconcile_power_immediate();
                             state.needs_surface_repaint = true;
                             state.render_if_needed(true)
                         }
@@ -3038,15 +3261,26 @@ fn dispatch_timer(hwnd: HWND, timer_id: usize) {
             }
         }
         TIMER_STATUS_ANIM => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_STATUS_ANIM);
+                with_state_mut(hwnd, |state| {
+                    state.status_anim_timer_armed = false;
+                });
+            }
+            // P0-2: Drain `poll_actions()` (which ticks modal / `+` long-press timers and
+            // dispatches emitted ClientActions) and re-evaluate rendering/timers so Windows
+            // `+` long-press and smooth scroll never miss a beat.
+            dispatch_wake(hwnd);
+        }
+        TIMER_POWER_DEBOUNCE => {
+            unsafe {
+                with_state_mut(hwnd, |state| state.handle_power_debounce_timer());
+            }
+        }
+        TIMER_FRAME_PACE => {
             let banner_appeared = unsafe {
                 with_state_mut(hwnd, |state| {
-                    if state.minimized || state.occlusion_timer_armed {
-                        if let Some(rt) = &state.runtime {
-                            rt.tick_modal_timers_at(Instant::now());
-                        }
-                        state.sync_status_anim_timer();
-                        return false;
-                    }
+                    state.disarm_frame_pace_timer();
                     state.render_if_needed(false)
                 })
                 .unwrap_or(false)
@@ -3326,7 +3560,13 @@ unsafe extern "system" fn wnd_proc(
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) != 0 && ((wparam.0 >> 16) & 0xFFFF) == 0;
             let banner_appeared = unsafe {
-                with_state_mut(hwnd, |state| state.handle_focus(active)).unwrap_or(false)
+                with_state_mut(hwnd, |state| {
+                    if active {
+                        state.reconcile_power_immediate();
+                    }
+                    state.handle_focus(active)
+                })
+                .unwrap_or(false)
             };
             if banner_appeared {
                 enforce_min_window_size_if_needed(hwnd);
@@ -3627,7 +3867,9 @@ unsafe extern "system" fn wnd_proc(
                         state.alive.store(false, Ordering::SeqCst);
                         state.occlusion_timer_armed = false;
                         state.sync_hold_timer_armed = false;
-                        state.status_anim_timer_ms = None;
+                        state.status_anim_timer_armed = false;
+                        state.power_debounce_timer_armed = false;
+                        state.frame_pace_timer_armed = false;
                         runtime_to_close = state.runtime.take();
                         icons_to_destroy = (state.icon_big.take(), state.icon_small.take());
                         true

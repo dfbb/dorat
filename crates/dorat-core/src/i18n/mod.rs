@@ -634,6 +634,28 @@ pub enum StrKey {
     SettingsHistoryEncryptOn,
     SettingsHistoryEncryptOff,
     SettingsHistoryEncryptHint,
+
+    // Track 6: Power, Cursor & Smooth Scroll (20)
+    SettingsCursorCardTitle,
+    SettingsCursorStyleLabel,
+    SettingsCursorStyleBlock,
+    SettingsCursorStyleBar,
+    SettingsCursorStyleUnderline,
+    SettingsCursorStyleHollow,
+    SettingsCursorBlinkLabel,
+    SettingsCursorBlinkOff,
+    SettingsCursorBlinkClassic,
+    SettingsCursorBlinkBreathing,
+    SettingsPerformanceCardTitle,
+    SettingsSmoothScrollLabel,
+    SettingsPowerSavingLabel,
+    SettingsPowerSavingAuto,
+    SettingsPowerSavingOff,
+    SettingsPowerSavingAlways,
+    SettingsPowerTierActive,
+    PowerTierFull,
+    PowerTierReduced,
+    PowerTierSaver,
 }
 
 impl StrKey {
@@ -926,7 +948,6 @@ impl StrKey {
         Self::MenuWindow,
         Self::MenuMinimize,
         Self::MenuZoom,
-
         // Track 1: SSH Quick Connect
         Self::KeyActionOpenSshMenu,
         Self::SettingsCatSsh,
@@ -950,7 +971,6 @@ impl StrKey {
         Self::SettingsSshValidationEmpty,
         Self::SettingsSshValidationInvalidChars,
         Self::SettingsSshValidationTooLong,
-
         // Track 2: Coding Agent Perception & Notifications
         Self::SettingsNotificationsCardTitle,
         Self::SettingsNotifyAgentPolicyLabel,
@@ -976,7 +996,6 @@ impl StrKey {
         Self::NotifyFallbackBlockedBody,
         Self::NotifyFallbackDoneBody,
         Self::NotifyFallbackFailedBody,
-
         // Track 3: File Drop & Image Paste
         Self::AttachmentErrorTitle,
         Self::AttachmentTooLarge,
@@ -986,7 +1005,6 @@ impl StrKey {
         Self::AttachmentLocalSaveFailed,
         Self::AttachmentClipboardDecodeFailed,
         Self::AttachmentUploadCancelled,
-
         // Track 4 + #23: Closed Tab Restore & Rich Close Guard
         Self::KeyActionReopenClosedTab,
         Self::SettingsConfirmCloseTabLabel,
@@ -1004,11 +1022,31 @@ impl StrKey {
         Self::ModalCloseTabProgramGeneric,
         Self::ModalCloseTabRowDirectory,
         Self::ModalCloseTabConfirmBtn,
-
         // Track 5: Scrollback Encryption
         Self::SettingsHistoryEncryptOn,
         Self::SettingsHistoryEncryptOff,
         Self::SettingsHistoryEncryptHint,
+        // Track 6: Power, Cursor & Smooth Scroll
+        Self::SettingsCursorCardTitle,
+        Self::SettingsCursorStyleLabel,
+        Self::SettingsCursorStyleBlock,
+        Self::SettingsCursorStyleBar,
+        Self::SettingsCursorStyleUnderline,
+        Self::SettingsCursorStyleHollow,
+        Self::SettingsCursorBlinkLabel,
+        Self::SettingsCursorBlinkOff,
+        Self::SettingsCursorBlinkClassic,
+        Self::SettingsCursorBlinkBreathing,
+        Self::SettingsPerformanceCardTitle,
+        Self::SettingsSmoothScrollLabel,
+        Self::SettingsPowerSavingLabel,
+        Self::SettingsPowerSavingAuto,
+        Self::SettingsPowerSavingOff,
+        Self::SettingsPowerSavingAlways,
+        Self::SettingsPowerTierActive,
+        Self::PowerTierFull,
+        Self::PowerTierReduced,
+        Self::PowerTierSaver,
     ];
 }
 

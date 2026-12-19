@@ -9,6 +9,7 @@ use dorat_core::config::{Config, DEFAULT_UI_FONT_SIZE, MAX_UI_FONT_SIZE, MIN_UI_
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
 use dorat_core::i18n::{Language, StrKey, t, tf};
 use dorat_core::icons::{UiIconId, resolve_workspace_icon, workspace_icon_index};
+use dorat_core::power::PowerTier;
 use dorat_core::protocol::{RemoteTunnelState, TunnelLogEntry};
 use dorat_core::workspace::{
     DEFAULT_WORKSPACE_NAME, PaneRuntimeStatus, TabAgentStatus, TabExitState, TabId, TabMeta,
@@ -300,6 +301,7 @@ pub struct ChromeViewState {
     pub inline_tab_rename: Option<InlineTabRename>,
     pub context_menu: Option<ContextMenuState>,
     pub hovered_url_spans: Vec<CellSpan>,
+    pub power_tier: PowerTier,
     pub ssh_popover_selected_index: usize,
     pub ssh_popover_scroll_offset: usize,
     pub config: Config,
@@ -347,6 +349,7 @@ impl Default for ChromeViewState {
             inline_tab_rename: None,
             context_menu: None,
             hovered_url_spans: Vec::new(),
+            power_tier: PowerTier::Full,
             ssh_popover_selected_index: 0,
             ssh_popover_scroll_offset: 0,
             config: Config::default(),
@@ -856,6 +859,7 @@ impl ChromeLayout {
             hovered_target: state.hovered_target.as_ref(),
             ui_char_advance: ui_cell_w,
             ui_line_height: ui_line_h,
+            power_tier: state.power_tier,
         };
         let modal = compute_modal_layout(&modal_input);
 

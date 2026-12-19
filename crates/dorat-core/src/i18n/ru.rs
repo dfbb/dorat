@@ -387,5 +387,27 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsHistoryEncryptOn => "Шифрование истории экрана: Вкл",
         StrKey::SettingsHistoryEncryptOff => "Шифрование истории экрана: Выкл",
         StrKey::SettingsHistoryEncryptHint => "Шифрует сохранённую историю экрана (снимки и WAL) с помощью AES-256-GCM. История команд оболочки не шифруется.",
+
+        // Track 6: Power, Cursor & Smooth Scroll
+        StrKey::SettingsCursorCardTitle => "Курсор",
+        StrKey::SettingsCursorStyleLabel => "Стиль по умолчанию",
+        StrKey::SettingsCursorStyleBlock => "Блок",
+        StrKey::SettingsCursorStyleBar => "Линия",
+        StrKey::SettingsCursorStyleUnderline => "Подчёркивание",
+        StrKey::SettingsCursorStyleHollow => "Контур",
+        StrKey::SettingsCursorBlinkLabel => "Мигание",
+        StrKey::SettingsCursorBlinkOff => "Выкл",
+        StrKey::SettingsCursorBlinkClassic => "Обычное",
+        StrKey::SettingsCursorBlinkBreathing => "Плавное",
+        StrKey::SettingsPerformanceCardTitle => "Прокрутка и питание",
+        StrKey::SettingsSmoothScrollLabel => "Плавная подстрочная прокрутка",
+        StrKey::SettingsPowerSavingLabel => "Энергосбережение",
+        StrKey::SettingsPowerSavingAuto => "Авто",
+        StrKey::SettingsPowerSavingOff => "Выкл",
+        StrKey::SettingsPowerSavingAlways => "Всегда",
+        StrKey::SettingsPowerTierActive => "Текущий режим: {tier}",
+        StrKey::PowerTierFull => "Полная производительность",
+        StrKey::PowerTierReduced => "Сниженный (60 Гц)",
+        StrKey::PowerTierSaver => "Экономия заряда",
     }
 }

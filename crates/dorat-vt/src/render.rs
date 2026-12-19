@@ -84,6 +84,8 @@ pub struct RenderFrame {
     pub default_bg: Rgb,
     pub cursor_color: Option<Rgb>,
     pub rows_data: Vec<RenderRow>,
+    pub overscan_above: Option<RenderRow>,
+    pub overscan_below: Option<RenderRow>,
 }
 
 pub struct RenderState {
@@ -147,6 +149,18 @@ impl RenderState {
     /// subsequent idle `update()` calls report `RenderDirty::Clean`.
     pub fn clean(&mut self) -> Result<(), VtError> {
         VtError::check(unsafe { sys::ghostty_render_state_clean(self.state) })
+    }
+
+    /// Requests extra overscan rows above and below the viewport on subsequent `update()` calls.
+    pub fn set_overscan(&mut self, above: u16, below: u16) -> Result<(), VtError> {
+        let req = sys::GhosttyRenderStateOverscan { above, below };
+        VtError::check(unsafe {
+            sys::ghostty_render_state_set(
+                self.state,
+                sys::GHOSTTY_RENDER_STATE_OPT_OVERSCAN,
+                (&req as *const sys::GhosttyRenderStateOverscan).cast(),
+            )
+        })
     }
 
     pub fn update(&mut self, term: &Terminal) -> Result<RenderFrame, VtError> {
@@ -217,10 +231,23 @@ impl RenderState {
         };
 
         let mut rows_data = Vec::with_capacity(rows as usize);
-        let mut y_idx: u16 = 0;
+        let mut overscan_above: Option<RenderRow> = None;
+        let mut overscan_below: Option<RenderRow> = None;
+        let rows_i32 = i32::from(rows);
 
         while unsafe { sys::ghostty_render_state_row_iterator_next(self.row_iter) } {
+            let mut viewport_y: i32 = 0;
             let mut row_dirty = false;
+            unsafe {
+                VtError::check(sys::ghostty_render_state_row_get(
+                    self.row_iter,
+                    sys::GHOSTTY_RENDER_STATE_ROW_DATA_VIEWPORT_Y,
+                    (&mut viewport_y as *mut i32).cast(),
+                ))?;
+            }
+            if viewport_y < -1 || viewport_y > rows_i32 {
+                continue;
+            }
             unsafe {
                 let _ = sys::ghostty_render_state_row_get(
                     self.row_iter,
@@ -374,12 +401,25 @@ impl RenderState {
                 });
             }
 
-            rows_data.push(RenderRow {
-                y: y_idx,
-                dirty: row_dirty,
-                cells,
-            });
-            y_idx = y_idx.saturating_add(1);
+            if viewport_y == -1 {
+                overscan_above = Some(RenderRow {
+                    y: 0,
+                    dirty: row_dirty,
+                    cells,
+                });
+            } else if viewport_y == rows_i32 {
+                overscan_below = Some(RenderRow {
+                    y: rows,
+                    dirty: row_dirty,
+                    cells,
+                });
+            } else {
+                rows_data.push(RenderRow {
+                    y: viewport_y as u16,
+                    dirty: row_dirty,
+                    cells,
+                });
+            }
         }
 
         let dirty = match dirty_raw {
@@ -413,6 +453,8 @@ impl RenderState {
             default_bg,
             cursor_color,
             rows_data,
+            overscan_above,
+            overscan_below,
         };
         self.clean()?;
         Ok(frame)
