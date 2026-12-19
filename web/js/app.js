@@ -22,6 +22,7 @@ import {
 export const DEFAULT_SEARCH_URL_TEMPLATE = "https://www.google.com/search?q={query}";
 export const MAX_SEARCH_QUERY_BYTES = 2048;
 export const MAX_DROP_BATCH_FILES = 16;
+export const MAX_ATTACHMENT_BATCH_BYTES = 64 * 1024 * 1024;
 export const WORKSPACE_COLORS = Object.freeze([
     "#89b4fa",
     "#a6e3a1",
@@ -574,6 +575,10 @@ export function createDesktopNotificationManager({
     NotificationImpl = () => globalThis.Notification,
     getViewedTabId = () => null,
     isDocumentHidden = () => Boolean(globalThis.document?.hidden),
+    isWindowFocused = () =>
+        typeof globalThis.document?.hasFocus === "function"
+            ? Boolean(globalThis.document.hasFocus())
+            : true,
     onSelectTab = null,
     onFocusWindow = () => globalThis.focus?.(),
 } = {}) {
@@ -613,8 +618,10 @@ export function createDesktopNotificationManager({
         }
         const tabId = typeof msg.tab_id === "string" && msg.tab_id ? msg.tab_id : null;
         const hidden = Boolean(isDocumentHidden?.());
+        const focused = Boolean(isWindowFocused?.());
+        const isForegroundWindow = !hidden && focused;
         const isBackgroundTab = Boolean(tabId && tabId !== getViewedTabId?.());
-        if (!hidden && !isBackgroundTab) {
+        if (isForegroundWindow && !isBackgroundTab) {
             return null;
         }
 
@@ -2008,9 +2015,11 @@ function initApp() {
     const notificationManager = createDesktopNotificationManager({
         getViewedTabId: () => state.viewedTabId,
         isDocumentHidden: () => Boolean(document.hidden),
+        isWindowFocused: () => (typeof document.hasFocus === "function" ? document.hasFocus() : true),
         onSelectTab: (tabId) => selectTab(tabId),
         onFocusWindow: () => globalThis.focus?.(),
     });
+    let wsConnectionGen = 0;
 
     function formatAttachmentErrorMessage(code, message) {
         if (code === "too_large") {
@@ -2064,8 +2073,11 @@ function initApp() {
         }
 
         const targetTabId = state.viewedTabId;
+        const startConnGen = wsConnectionGen;
         const limitMb = Math.max(1, Math.round(maxBytes / (1024 * 1024)));
+        const batchLimitMb = Math.max(1, Math.round(MAX_ATTACHMENT_BATCH_BYTES / (1024 * 1024)));
         const validItems = [];
+        let batchBytes = 0;
         let firstValidationError = null;
 
         for (const file of list) {
@@ -2106,28 +2118,36 @@ function initApp() {
                 }
                 continue;
             }
+            if (batchBytes + rawBytes.byteLength > MAX_ATTACHMENT_BATCH_BYTES) {
+                if (!firstValidationError) {
+                    firstValidationError = t("attachment.too_large", { limit: batchLimitMb });
+                }
+                continue;
+            }
             const rawName = typeof file.name === "string" && file.name.trim() ? file.name.trim() : "";
             const filenameHint = rawName || `clipboard.${fmt.ext}`;
+            batchBytes += rawBytes.byteLength;
             validItems.push({ bytes: rawBytes, filenameHint });
         }
 
         if (validItems.length === 0) {
-            if (firstValidationError) {
+            if (firstValidationError && wsConnectionGen === startConnGen) {
                 showErrorBanner(firstValidationError);
             }
             return;
         }
-        if (firstValidationError) {
-            showErrorBanner(firstValidationError);
-        }
 
-        // Bail if tab switched, modal opened, or disconnected while reading blobs.
+        // Bail if tab switched, modal opened, or disconnected/reconnected while reading blobs.
         if (
+            wsConnectionGen !== startConnGen ||
             targetTabId !== state.viewedTabId ||
             isAnyModalOpen() ||
             !wsClient?.isConnected()
         ) {
             return;
+        }
+        if (firstValidationError) {
+            showErrorBanner(firstValidationError);
         }
 
         const { requestIds } = attachmentTracker.createBatch(targetTabId, validItems.length);
@@ -3055,7 +3075,10 @@ function initApp() {
             }
             case "desktop_notification": {
                 const tab = state.tabsById.get(msg.tab_id);
-                if (tab && (msg.tab_id !== state.viewedTabId || document.hidden)) {
+                const isForegroundWindow =
+                    !document.hidden &&
+                    (typeof document.hasFocus !== "function" || document.hasFocus());
+                if (tab && (msg.tab_id !== state.viewedTabId || !isForegroundWindow)) {
                     tab.attention = true;
                     renderTabStrip();
                 }
@@ -3273,7 +3296,10 @@ function initApp() {
                 onStatusChange(status) {
                     updateWsStatusDot(status);
                     if (status === "disconnected" || status === "reconnecting") {
+                        wsConnectionGen += 1;
                         attachmentTracker.cancelAll("disconnected");
+                    } else if (status === "connected") {
+                        wsConnectionGen += 1;
                     }
                     renderTabStrip();
                     renderReopenTabButton();
@@ -3326,6 +3352,7 @@ function initApp() {
         const fresh = createInitialViewState();
         Object.assign(state, fresh);
 
+        wsConnectionGen += 1;
         attachmentTracker.cancelAll("teardown");
         notificationManager.withdrawAll();
         wsClient?.disconnect();
@@ -3819,7 +3846,8 @@ function initApp() {
     });
 
     document.addEventListener("visibilitychange", () => {
-        if (!document.hidden && state.viewedTabId) {
+        const focused = typeof document.hasFocus !== "function" || document.hasFocus();
+        if (!document.hidden && focused && state.viewedTabId) {
             notificationManager.withdrawForTab(state.viewedTabId);
         }
     });

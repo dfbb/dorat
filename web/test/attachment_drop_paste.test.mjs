@@ -15,6 +15,7 @@ import {
     createWsClient,
 } from "../js/ws.js";
 import {
+    MAX_ATTACHMENT_BATCH_BYTES,
     detectImageFormat,
     extractClipboardImageFiles,
     createAttachmentBatchTracker,
@@ -324,4 +325,8 @@ test("web/js/app.js and web/style.css wire capture-phase paste, #terminal-stage 
     assert.match(appSrc, /attachment\.drop_hint/);
     assert.match(appSrc, /addEventListener\(\s*"paste"/);
     assert.match(cssSrc, /\.terminal-stage\.is-drop-active/);
+    // P2-02 + P2-04: verify cumulative batch byte cap and connection-generation guard
+    assert.equal(MAX_ATTACHMENT_BATCH_BYTES, 64 * 1024 * 1024);
+    assert.match(appSrc, /MAX_ATTACHMENT_BATCH_BYTES/);
+    assert.match(appSrc, /wsConnectionGen\s*!==\s*startConnGen/);
 });
