@@ -21,6 +21,7 @@ import {
 
 export const DEFAULT_SEARCH_URL_TEMPLATE = "https://www.google.com/search?q={query}";
 export const MAX_SEARCH_QUERY_BYTES = 2048;
+export const MAX_DROP_BATCH_FILES = 16;
 export const WORKSPACE_COLORS = Object.freeze([
     "#89b4fa",
     "#a6e3a1",
@@ -260,6 +261,7 @@ export function sanitizeTabDisplayTitle(raw, stripLeadingEmoji = false) {
 }
 
 const TASK_STATE_SET = new Set(["working", "blocked", "done", "error"]);
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i;
 
 /**
  * Normalize a raw `PaneRuntimeStatus.task_state` wire string to one of
@@ -690,6 +692,107 @@ export function createDesktopNotificationManager({
     };
 }
 
+/**
+ * Evaluate structured close-tab guard info matching Rust `tab_close_guard_info`
+ * (Blueprint P1-3 / #23) under `RunningProcess` protection.
+ *
+ * Returns `null` when closing `tab` needs no confirmation (e.g. exited tab or idle shell),
+ * or structured Coding Agent / Program (never idle root shell) / Directory details.
+ */
+export function describeCloseTabGuard(tab) {
+    if (!tab || tab.exit_state?.kind !== "running") {
+        return null;
+    }
+    const agentStatus = normalizeTabAgentStatus(tab.agent_status);
+    const rt = tab.runtime_status && typeof tab.runtime_status === "object" ? tab.runtime_status : {};
+
+    let activeAgent = null;
+    if (agentStatus === "working" || agentStatus === "blocked" || agentStatus === "idle") {
+        const rawAgentName =
+            typeof rt.active_agent_name === "string" ? rt.active_agent_name.trim() : "";
+        activeAgent = {
+            name: rawAgentName || "Coding Agent",
+            status: agentStatus,
+        };
+    }
+
+    const taskState = normalizeTaskState(rt.task_state);
+    const taskActive = taskState === "working" || taskState === "blocked";
+    const foregroundIsChild = rt.foreground_is_child === true;
+    const shellRunning =
+        typeof rt.shell_state === "string" && rt.shell_state.trim().toLowerCase() === "running";
+    const highOutput = Boolean(rt.high_output);
+    const hasRunningCommand = foregroundIsChild || shellRunning || highOutput || taskActive;
+
+    if (!activeAgent && !hasRunningCommand) {
+        return null;
+    }
+
+    let programName = null;
+    if (foregroundIsChild) {
+        const fg =
+            typeof rt.foreground_process === "string" ? rt.foreground_process.trim() : "";
+        if (fg) {
+            programName = fg;
+        }
+    }
+    if (!programName && taskActive) {
+        const taskName = typeof rt.task_name === "string" ? rt.task_name.trim() : "";
+        if (taskName) {
+            programName = taskName;
+        }
+    }
+
+    const cwd = typeof tab.cwd === "string" && tab.cwd.trim() ? tab.cwd.trim() : null;
+
+    return {
+        activeAgent,
+        programName,
+        hasRunningCommand,
+        cwd,
+        rows: {
+            agent: activeAgent
+                ? t("tab.close_confirm_row_agent", {
+                      agent: activeAgent.name,
+                      status: t(`tab.close_confirm_agent_${activeAgent.status}`),
+                  })
+                : null,
+            program: hasRunningCommand
+                ? t("tab.close_confirm_row_program", {
+                      program: programName || t("tab.close_confirm_program_generic"),
+                  })
+                : null,
+            directory: cwd ? t("tab.close_confirm_row_directory", { cwd }) : null,
+        },
+    };
+}
+
+/**
+ * Return `true` iff closing `tab` should prompt with the structured close confirmation modal.
+ */
+export function shouldConfirmCloseTab(tab) {
+    return describeCloseTabGuard(tab) !== null;
+}
+
+/**
+ * Send `reopen_closed_tab` if there is at least one closed tab on the server stack.
+ */
+export function performReopenClosedTab(targetState, target, sendControl) {
+    const count = Number(targetState?.closedTabCount) || 0;
+    if (count <= 0) {
+        return false;
+    }
+    sendControl?.({
+        type: "reopen_closed_tab",
+        workspace_id: targetState?.viewedWorkspaceId ?? null,
+        cols: target?.cols ?? 80,
+        rows: target?.rows ?? 25,
+        cell_w_px: target?.cell_w_px ?? 8,
+        cell_h_px: target?.cell_h_px ?? 16,
+    });
+    return true;
+}
+
 export function formatTabTitle(tab, index = 0) {
     if (tab?.custom_title && tab.custom_title.trim()) {
         return tab.custom_title.trim();
@@ -733,6 +836,10 @@ export function createInitialViewState() {
         pendingNewWorkspacePrevIds: null,
         pendingNewTabPrevIds: null,
         pendingNewTabWsId: null,
+        pendingReopenedTabId: null,
+        pendingReopenedWorkspaceId: null,
+        closedTabCount: 0,
+        confirmCloseTabId: null,
         searchUrlTemplate: DEFAULT_SEARCH_URL_TEMPLATE,
         serverOs: null,
         maxAttachmentBytes: 0,
@@ -783,10 +890,27 @@ export function reconcileStateSnapshot(targetState, msg) {
             targetState.tabSizes.set(tabId, size);
         }
     }
+    targetState.closedTabCount =
+        typeof msg?.closed_tab_count === "number" && msg.closed_tab_count > 0
+            ? Math.floor(msg.closed_tab_count)
+            : 0;
 
     // If user just created a workspace, switch local view to it automatically.
     let switchedToCreatedWs = false;
-    if (targetState.pendingNewWorkspacePrevIds) {
+    if (targetState.pendingReopenedTabId && targetState.tabsById.has(targetState.pendingReopenedTabId)) {
+        const reopenedTab = targetState.tabsById.get(targetState.pendingReopenedTabId);
+        if (
+            reopenedTab?.workspace_id &&
+            nextWorkspaces.some((w) => w.id === reopenedTab.workspace_id)
+        ) {
+            targetState.viewedWorkspaceId = reopenedTab.workspace_id;
+            targetState.viewedTabId = reopenedTab.id;
+            switchedToCreatedWs = true;
+        }
+        targetState.pendingReopenedTabId = null;
+        targetState.pendingReopenedWorkspaceId = null;
+    }
+    if (!switchedToCreatedWs && targetState.pendingNewWorkspacePrevIds) {
         const createdWs = nextWorkspaces.find((w) => !targetState.pendingNewWorkspacePrevIds.has(w.id));
         if (createdWs) {
             targetState.viewedWorkspaceId = createdWs.id;
@@ -828,6 +952,9 @@ export function reconcileStateSnapshot(targetState, msg) {
     if (targetState.renamingTabId && !targetState.tabsById.has(targetState.renamingTabId)) {
         targetState.renamingTabId = null;
         targetState.renamingDraftValue = null;
+    }
+    if (targetState.confirmCloseTabId && !targetState.tabsById.has(targetState.confirmCloseTabId)) {
+        targetState.confirmCloseTabId = null;
     }
 
     const ws = nextWorkspaces.find((w) => w.id === targetState.viewedWorkspaceId) ?? null;
@@ -1624,6 +1751,7 @@ function initApp() {
         wsPopoverNewBtn: document.getElementById("ws-popover-new-btn"),
         tabList: document.getElementById("tab-list"),
         newTabBtn: document.getElementById("new-tab-btn"),
+        reopenTabBtn: document.getElementById("reopen-tab-btn"),
         fontDecBtn: document.getElementById("font-dec-btn"),
         fontIncBtn: document.getElementById("font-inc-btn"),
         fitBtn: document.getElementById("fit-btn"),
@@ -1684,6 +1812,13 @@ function initApp() {
         confirmDeleteMessage: document.getElementById("confirm-delete-message"),
         confirmDeleteCancelBtn: document.getElementById("confirm-delete-cancel-btn"),
         confirmDeleteConfirmBtn: document.getElementById("confirm-delete-confirm-btn"),
+
+        confirmCloseTabModal: document.getElementById("confirm-close-tab-modal"),
+        confirmCloseTabTitle: document.getElementById("confirm-close-tab-title"),
+        confirmCloseTabPrompt: document.getElementById("confirm-close-tab-prompt"),
+        confirmCloseTabDetails: document.getElementById("confirm-close-tab-details"),
+        confirmCloseTabCancelBtn: document.getElementById("confirm-close-tab-cancel-btn"),
+        confirmCloseTabConfirmBtn: document.getElementById("confirm-close-tab-confirm-btn"),
 
         noticeModal: document.getElementById("notice-modal"),
         noticeTitle: document.getElementById("notice-title"),
@@ -1830,23 +1965,52 @@ function initApp() {
     let terminalPane = null;
     let keypad = null;
 
+    function isAnyModalOpen() {
+        return Boolean(
+            !dom.workspaceModal.hidden ||
+                !dom.pasteModal.hidden ||
+                !dom.wsRenameModal.hidden ||
+                (dom.wsIconModal && !dom.wsIconModal.hidden) ||
+                !dom.confirmDeleteModal.hidden ||
+                (dom.confirmCloseTabModal && !dom.confirmCloseTabModal.hidden) ||
+                !dom.noticeModal.hidden ||
+                !dom.settingsModal.hidden,
+        );
+    }
+
+    function renderReopenTabButton() {
+        if (!dom.reopenTabBtn) {
+            return;
+        }
+        const count = Number(state.closedTabCount) || 0;
+        const connected = Boolean(wsClient?.isConnected());
+        if (count <= 0) {
+            dom.reopenTabBtn.hidden = true;
+            dom.reopenTabBtn.disabled = true;
+            const label = t("topbar.reopen_closed_tab");
+            dom.reopenTabBtn.title = label;
+            dom.reopenTabBtn.setAttribute("aria-label", label);
+            dom.reopenTabBtn.replaceChildren(createUiIconSvg("history", 15));
+            return;
+        }
+        dom.reopenTabBtn.hidden = false;
+        dom.reopenTabBtn.disabled = !connected;
+        const label = t("topbar.reopen_closed_tab_count", { count });
+        dom.reopenTabBtn.title = label;
+        dom.reopenTabBtn.setAttribute("aria-label", label);
+        const badge = document.createElement("span");
+        badge.className = "reopen-tab-badge";
+        badge.setAttribute("aria-hidden", "true");
+        badge.textContent = String(count);
+        dom.reopenTabBtn.replaceChildren(createUiIconSvg("history", 15), badge);
+    }
+
     const notificationManager = createDesktopNotificationManager({
         getViewedTabId: () => state.viewedTabId,
         isDocumentHidden: () => Boolean(document.hidden),
         onSelectTab: (tabId) => selectTab(tabId),
         onFocusWindow: () => globalThis.focus?.(),
     });
-
-    function isAnyModalOpen() {
-        return Boolean(
-            !dom.workspaceModal.hidden ||
-                !dom.pasteModal.hidden ||
-                !dom.wsRenameModal.hidden ||
-                !dom.confirmDeleteModal.hidden ||
-                !dom.noticeModal.hidden ||
-                !dom.settingsModal.hidden,
-        );
-    }
 
     function formatAttachmentErrorMessage(code, message) {
         if (code === "too_large") {
@@ -1989,6 +2153,7 @@ function initApp() {
 
     function renderStaticUiIcons() {
         dom.newTabBtn?.replaceChildren(createUiIconSvg("plus", 16));
+        renderReopenTabButton();
         dom.settingsBtn?.replaceChildren(createUiIconSvg("settings", 16));
         dom.settingsCloseBtn?.replaceChildren(createUiIconSvg("close", 14));
 
@@ -2289,6 +2454,85 @@ function initApp() {
         dom.confirmDeleteModal.hidden = true;
     }
 
+    function openConfirmCloseTabModal(tab, guard) {
+        if (!tab || !guard || !dom.confirmCloseTabModal) {
+            return;
+        }
+        closeWorkspacePopover();
+        closeContextMenu();
+        state.confirmCloseTabId = tab.id;
+        const tabTitle = formatTabTitle(tab, 0);
+        if (dom.confirmCloseTabTitle) {
+            dom.confirmCloseTabTitle.textContent = t("tab.close_confirm_title");
+        }
+        if (dom.confirmCloseTabPrompt) {
+            dom.confirmCloseTabPrompt.textContent = t("tab.close_confirm_prompt_active", {
+                title: tabTitle,
+            });
+        }
+        if (dom.confirmCloseTabDetails) {
+            const detailItems = [];
+            for (const line of [guard.rows.agent, guard.rows.program, guard.rows.directory]) {
+                if (!line) {
+                    continue;
+                }
+                const li = document.createElement("li");
+                li.className = "close-guard-detail-row";
+                li.textContent = line;
+                detailItems.push(li);
+            }
+            dom.confirmCloseTabDetails.replaceChildren(...detailItems);
+        }
+        dom.confirmCloseTabModal.hidden = false;
+        dom.confirmCloseTabConfirmBtn?.focus();
+    }
+
+    function closeConfirmCloseTabModal({ restoreFocus = false } = {}) {
+        state.confirmCloseTabId = null;
+        if (dom.confirmCloseTabModal) {
+            dom.confirmCloseTabModal.hidden = true;
+        }
+        dom.confirmCloseTabDetails?.replaceChildren();
+        if (restoreFocus && !globalThis.matchMedia?.("(pointer: coarse)")?.matches) {
+            terminalPane?.focus();
+        }
+    }
+
+    function requestCloseTab(tabId) {
+        if (!tabId || !wsClient?.isConnected()) {
+            return;
+        }
+        const tab = state.tabsById.get(tabId);
+        const guard = describeCloseTabGuard(tab);
+        if (!guard) {
+            wsClient.sendControl({ type: "close_tab", tab_id: tabId });
+            return;
+        }
+        openConfirmCloseTabModal(tab, guard);
+    }
+
+    function executeConfirmedCloseTab() {
+        const tabId = state.confirmCloseTabId;
+        closeConfirmCloseTabModal();
+        if (!tabId || !wsClient?.isConnected()) {
+            return;
+        }
+        wsClient.sendControl({ type: "close_tab", tab_id: tabId });
+    }
+
+    function reopenClosedTab() {
+        if (!wsClient?.isConnected() || (Number(state.closedTabCount) || 0) <= 0) {
+            return false;
+        }
+        const target = terminalPane?.computeLocalTarget() ?? {
+            cols: 80,
+            rows: 25,
+            cell_w_px: 8,
+            cell_h_px: 16,
+        };
+        return performReopenClosedTab(state, target, (msg) => wsClient.sendControl(msg));
+    }
+
     function requestWorkspaceDelete(ws, index) {
         const decision = evaluateWorkspaceDelete(ws, index);
         if (!decision.allowed) {
@@ -2527,7 +2771,7 @@ function initApp() {
         onBeforeBeginRename: () => closeContextMenu(),
         onSelectTab: (tabId) => selectTab(tabId),
         onCloseTab: (tabId) => {
-            wsClient?.sendControl({ type: "close_tab", tab_id: tabId });
+            requestCloseTab(tabId);
         },
         onRenameTab: (tabId, customTitle) => {
             wsClient?.sendControl({
@@ -2582,6 +2826,7 @@ function initApp() {
         renderWorkspaceButton();
         renderWorkspacePopover();
         renderTabStrip();
+        renderReopenTabButton();
         renderExitBanner();
         renderEmptyState();
         if (state.settingsModalOpen) {
@@ -2634,6 +2879,7 @@ function initApp() {
         closeContextMenu();
         state.renamingTabId = null;
         state.renamingDraftValue = null;
+        const prevTabId = state.viewedTabId;
         state.viewedWorkspaceId = ws.id;
         const tabIds = Array.isArray(ws.tab_ids) ? ws.tab_ids : [];
         const candidateTab =
@@ -2683,6 +2929,8 @@ function initApp() {
     function handleStateSnapshot(msg) {
         const prevRenameWsId = state.renameModalWsId;
         const prevDeleteWsId = state.confirmDeleteModalWsId;
+        const prevCloseTabId = state.confirmCloseTabId;
+        const prevViewedTabId = state.viewedTabId;
 
         reconcileStateSnapshot(state, msg);
 
@@ -2707,6 +2955,9 @@ function initApp() {
         }
         if (prevDeleteWsId && !state.confirmDeleteModalWsId) {
             closeConfirmDeleteModal();
+        }
+        if (prevCloseTabId && !state.confirmCloseTabId) {
+            closeConfirmCloseTabModal();
         }
 
         renderAllChrome();
@@ -2809,6 +3060,24 @@ function initApp() {
                     renderTabStrip();
                 }
                 notificationManager.deliver(msg);
+                break;
+            }
+            case "tab_reopened": {
+                state.closedTabCount =
+                    typeof msg.closed_tab_count === "number" && msg.closed_tab_count >= 0
+                        ? Math.floor(msg.closed_tab_count)
+                        : Math.max(0, (Number(state.closedTabCount) || 0) - 1);
+                if (msg.tab_id && state.tabsById.has(msg.tab_id)) {
+                    state.pendingReopenedTabId = null;
+                    state.pendingReopenedWorkspaceId = null;
+                    selectTab(msg.tab_id);
+                } else if (msg.tab_id) {
+                    state.pendingReopenedTabId = msg.tab_id;
+                    state.pendingReopenedWorkspaceId = msg.workspace_id ?? null;
+                    renderReopenTabButton();
+                } else {
+                    renderReopenTabButton();
+                }
                 break;
             }
             case "attachment_uploaded": {
@@ -2940,6 +3209,31 @@ function initApp() {
                 }
             }
         } catch {
+            // Fall through to check clipboard images or fallback modal.
+        }
+        try {
+            if (navigator.clipboard && typeof navigator.clipboard.read === "function") {
+                const clipItems = await navigator.clipboard.read();
+                const imageBlobs = [];
+                for (const item of clipItems) {
+                    const imageMime = (item?.types ?? []).find((mime) =>
+                        ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(
+                            String(mime).toLowerCase(),
+                        ),
+                    );
+                    if (imageMime) {
+                        const blob = await item.getType(imageMime);
+                        if (blob) {
+                            imageBlobs.push(blob);
+                        }
+                    }
+                }
+                if (imageBlobs.length > 0) {
+                    await uploadImageFiles(imageBlobs);
+                    return;
+                }
+            }
+        } catch {
             // Fallback modal when browser blocks clipboard read on HTTP or mobile Safari.
         }
         openPasteModal();
@@ -3042,6 +3336,7 @@ function initApp() {
         closeWorkspaceRenameModal();
         closeWorkspaceIconModal();
         closeConfirmDeleteModal();
+        closeConfirmCloseTabModal();
         closeNoticeModal();
         closeSettingsModal();
         closePasteModal();
@@ -3123,6 +3418,10 @@ function initApp() {
         } else {
             openWorkspaceModal();
         }
+    });
+
+    dom.reopenTabBtn?.addEventListener("click", () => {
+        reopenClosedTab();
     });
 
     dom.emptyActionBtn.addEventListener("click", () => {
@@ -3381,6 +3680,20 @@ function initApp() {
         confirmWorkspaceDelete();
     });
 
+    dom.confirmCloseTabCancelBtn?.addEventListener("click", () => {
+        closeConfirmCloseTabModal({ restoreFocus: true });
+    });
+
+    dom.confirmCloseTabConfirmBtn?.addEventListener("click", () => {
+        executeConfirmedCloseTab();
+    });
+
+    dom.confirmCloseTabModal?.addEventListener("click", (e) => {
+        if (e.target === dom.confirmCloseTabModal) {
+            closeConfirmCloseTabModal({ restoreFocus: true });
+        }
+    });
+
     dom.noticeOkBtn.addEventListener("click", () => {
         closeNoticeModal();
     });
@@ -3452,12 +3765,25 @@ function initApp() {
     });
 
     document.addEventListener("keydown", (e) => {
+        if (
+            dom.confirmCloseTabModal &&
+            !dom.confirmCloseTabModal.hidden &&
+            e.key === "Enter" &&
+            document.activeElement !== dom.confirmCloseTabCancelBtn
+        ) {
+            e.preventDefault();
+            e.stopPropagation();
+            executeConfirmedCloseTab();
+            return;
+        }
         if (e.key === "Escape") {
             if (state.contextMenu) {
                 closeContextMenu();
                 terminalPane?.focus();
             } else if (!dom.noticeModal.hidden) {
                 closeNoticeModal();
+            } else if (dom.confirmCloseTabModal && !dom.confirmCloseTabModal.hidden) {
+                closeConfirmCloseTabModal({ restoreFocus: true });
             } else if (!dom.confirmDeleteModal.hidden) {
                 closeConfirmDeleteModal();
             } else if (!dom.wsRenameModal.hidden) {
@@ -3472,6 +3798,22 @@ function initApp() {
                 closePasteModal();
             } else if (state.popoverOpen) {
                 closeWorkspacePopover({ restoreFocus: true });
+            }
+            return;
+        }
+        if (
+            state.sessionActive &&
+            !isAnyModalOpen() &&
+            !state.renamingTabId &&
+            !state.popoverOpen &&
+            e.altKey &&
+            e.shiftKey &&
+            !e.metaKey &&
+            (e.key === "T" || e.key === "t" || e.code === "KeyT")
+        ) {
+            if (reopenClosedTab()) {
+                e.preventDefault();
+                e.stopPropagation();
             }
         }
     });

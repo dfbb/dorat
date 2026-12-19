@@ -365,6 +365,24 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentClipboardDecodeFailed => "Zwischenablage-Bild konnte nicht dekodiert werden.",
         StrKey::AttachmentUploadCancelled => "Bild-Upload abgebrochen, da die Verbindung geschlossen wurde.",
 
+        // Track 4 + #23: Closed Tab Restore & Rich Close Guard
+        StrKey::KeyActionReopenClosedTab => "Geschlossenen Tab wieder öffnen",
+        StrKey::SettingsConfirmCloseTabLabel => "Schließen von Tabs bestätigen",
+        StrKey::SettingsConfirmCloseNever => "Nie",
+        StrKey::SettingsConfirmCloseRunning => "Wenn aktiv",
+        StrKey::SettingsConfirmCloseAlways => "Immer",
+        StrKey::ModalCloseTabTitle => "Tab schließen?",
+        StrKey::ModalCloseTabPromptActive => "Durch das Schließen von „{title}“ wird aktive Arbeit in diesem Tab beendet:",
+        StrKey::ModalCloseTabPromptAlways => "Tab „{title}“ schließen?",
+        StrKey::ModalCloseTabRowAgent => "Coding Agent: {agent} ({status})",
+        StrKey::ModalCloseTabAgentWorking => "Arbeitet",
+        StrKey::ModalCloseTabAgentBlocked => "Wartet auf Eingabe",
+        StrKey::ModalCloseTabAgentIdle => "Aktiv",
+        StrKey::ModalCloseTabRowProgram => "Programm: {program}",
+        StrKey::ModalCloseTabProgramGeneric => "Laufender Befehl",
+        StrKey::ModalCloseTabRowDirectory => "Verzeichnis: {cwd}",
+        StrKey::ModalCloseTabConfirmBtn => "Tab schließen",
+
         // Track 5: Scrollback Encryption
         StrKey::SettingsHistoryEncryptOn => "Scrollback-Verschlüsselung im Ruhezustand: Ein",
         StrKey::SettingsHistoryEncryptOff => "Scrollback-Verschlüsselung im Ruhezustand: Aus",

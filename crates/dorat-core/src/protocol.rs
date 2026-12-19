@@ -875,6 +875,18 @@ pub enum ClientControl {
     CloseTab {
         tab_id: TabId,
     },
+    ReopenClosedTab {
+        #[serde(default)]
+        workspace_id: Option<WorkspaceId>,
+        #[serde(default)]
+        cols: Option<u16>,
+        #[serde(default)]
+        rows: Option<u16>,
+        #[serde(default)]
+        cell_w_px: Option<u32>,
+        #[serde(default)]
+        cell_h_px: Option<u32>,
+    },
     RenameTab {
         tab_id: TabId,
         #[serde(default)]
@@ -971,6 +983,8 @@ pub enum ServerControl {
         tab_sizes: BTreeMap<TabId, TabGridSize>,
         #[serde(default)]
         active_workspace_id: Option<WorkspaceId>,
+        #[serde(default)]
+        closed_tab_count: usize,
     },
     TabResized {
         tab_id: TabId,
@@ -1008,6 +1022,13 @@ pub enum ServerControl {
         slot_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         category: Option<String>,
+    },
+    /// Unicast solely to the client that sent `ClientControl::ReopenClosedTab`.
+    TabReopened {
+        workspace_id: WorkspaceId,
+        tab_id: TabId,
+        #[serde(default)]
+        closed_tab_count: usize,
     },
     /// Unicast solely to the client that sent `WireFrame::AttachmentUpload`.
     AttachmentUploaded {

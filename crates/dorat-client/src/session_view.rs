@@ -364,9 +364,10 @@ pub struct WindowSessionView {
     pub client_id: Option<u64>,
     pub server_version: Option<String>,
     pub server_pid: Option<u32>,
-    pub remote_host_label: Option<String>,
     pub server_os: Option<String>,
     pub max_attachment_bytes: Option<usize>,
+    pub closed_tab_count: usize,
+    pub remote_host_label: Option<String>,
 
     pub resize_pull_scrollback: bool,
     pub scrollback_max_bytes: usize,
@@ -500,9 +501,10 @@ impl WindowSessionView {
             client_id: None,
             server_version: None,
             server_pid: None,
-            remote_host_label,
             server_os: None,
             max_attachment_bytes: None,
+            closed_tab_count: 0,
+            remote_host_label,
             resize_pull_scrollback: !cfg!(target_os = "windows"),
             scrollback_max_bytes,
             continuation_max_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
@@ -1709,10 +1711,12 @@ impl WindowSessionView {
                 tabs,
                 tab_sizes,
                 active_workspace_id,
+                closed_tab_count,
             } => {
                 self.workspaces = workspaces;
                 self.tabs = tabs.into_iter().map(|t| (t.id.clone(), t)).collect();
                 self.tab_sizes = tab_sizes;
+                self.closed_tab_count = closed_tab_count;
 
                 // Withdraw notification slots for any tabs that disappeared from server state.
                 let stale_slot_tabs: Vec<TabId> = self
@@ -1723,6 +1727,13 @@ impl WindowSessionView {
                     .collect();
                 for tid in stale_slot_tabs {
                     self.withdraw_tab_notification_slots(&tid, &mut effects.actions);
+                }
+
+                // Auto-dismiss ConfirmCloseTab if the target tab no longer exists.
+                if let ActiveModal::ConfirmCloseTab { tab_id, .. } = &self.active_modal
+                    && !self.tabs.contains_key(tab_id)
+                {
+                    self.replace_active_modal(ActiveModal::None, effects);
                 }
 
                 if let Some(picker_ws) = self.icon_picker_workspace.as_deref()
@@ -1941,6 +1952,13 @@ impl WindowSessionView {
             } => {
                 if auto_closed {
                     self.withdraw_tab_notification_slots(&tab_id, &mut effects.actions);
+                    if let ActiveModal::ConfirmCloseTab {
+                        tab_id: modal_tid, ..
+                    } = &self.active_modal
+                        && modal_tid == &tab_id
+                    {
+                        self.replace_active_modal(ActiveModal::None, effects);
+                    }
                     self.replicas.remove(&tab_id);
                     self.remove_from_lru(&tab_id);
                     self.tabs.remove(&tab_id);
@@ -2023,6 +2041,19 @@ impl WindowSessionView {
                     body,
                     slot_id,
                 });
+            }
+            ServerControl::TabReopened {
+                workspace_id,
+                tab_id,
+                closed_tab_count,
+            } => {
+                self.closed_tab_count = closed_tab_count;
+                self.viewed_workspace_id = Some(workspace_id);
+                let out = self.select_tab(tab_id, self.last_view_px, self.last_cell_px);
+                effects.outbound.extend(out);
+                effects.actions.extend(self.drain_pending_actions());
+                self.mark_dirty();
+                effects.actions.push(ClientAction::Redraw);
             }
             ServerControl::AttachmentUploaded {
                 request_id,
@@ -4168,6 +4199,7 @@ impl WindowSessionView {
         self.icon_picker_workspace = None;
         self.pending_stop_server_confirm = false;
         self.new_tab_press = None;
+        self.closed_tab_count = 0;
         self.clear_pending_attachments();
         self.withdraw_all_notification_slots(&mut effects.actions);
         self.clear_url_hover_into(&mut effects.actions);
@@ -4423,6 +4455,7 @@ impl WindowSessionView {
         self.server_pid = None;
         self.server_os = None;
         self.max_attachment_bytes = None;
+        self.closed_tab_count = 0;
         self.last_server_pid = None;
         self.last_server_instance_id = None;
         self.first_snapshot_applied = false;

@@ -5,7 +5,7 @@ use serde::de::{MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// All 26 configurable shortcut actions across macOS and Windows.
+/// All 27 configurable shortcut actions across macOS and Windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyActionId {
@@ -15,6 +15,7 @@ pub enum KeyActionId {
     MinimizeWindow,
     NewTab,
     CloseTab,
+    ReopenClosedTab,
     OpenSettings,
     ToggleWorkspace,
     OpenSshMenu,
@@ -47,14 +48,15 @@ pub enum KeyActionId {
 }
 
 impl KeyActionId {
-    /// All 26 keybinding actions in canonical UI / `config.toml` order.
-    pub const ALL: [KeyActionId; 26] = [
+    /// All 27 keybinding actions in canonical UI / `config.toml` order.
+    pub const ALL: [KeyActionId; 27] = [
         Self::QuitGui,
         Self::QuitStopServer,
         Self::NewWindow,
         Self::MinimizeWindow,
         Self::NewTab,
         Self::CloseTab,
+        Self::ReopenClosedTab,
         Self::OpenSettings,
         Self::ToggleWorkspace,
         Self::OpenSshMenu,
@@ -86,6 +88,7 @@ impl KeyActionId {
             Self::MinimizeWindow => "minimize_window",
             Self::NewTab => "new_tab",
             Self::CloseTab => "close_tab",
+            Self::ReopenClosedTab => "reopen_closed_tab",
             Self::OpenSettings => "open_settings",
             Self::ToggleWorkspace => "toggle_workspace",
             Self::OpenSshMenu => "open_ssh_menu",
@@ -118,6 +121,7 @@ impl KeyActionId {
             "minimize_window" => Some(Self::MinimizeWindow),
             "new_tab" => Some(Self::NewTab),
             "close_tab" => Some(Self::CloseTab),
+            "reopen_closed_tab" => Some(Self::ReopenClosedTab),
             "open_settings" => Some(Self::OpenSettings),
             "toggle_workspace" => Some(Self::ToggleWorkspace),
             "open_ssh_menu" => Some(Self::OpenSshMenu),
@@ -151,6 +155,7 @@ impl KeyActionId {
             Self::MinimizeWindow => "Minimize Window",
             Self::NewTab => "New Tab",
             Self::CloseTab => "Close Tab",
+            Self::ReopenClosedTab => "Reopen Closed Tab",
             Self::OpenSettings => "Open Settings",
             Self::ToggleWorkspace => "Toggle Workspaces",
             Self::OpenSshMenu => "SSH Quick Connect",
@@ -184,6 +189,7 @@ impl KeyActionId {
             Self::MinimizeWindow => StrKey::KeyActionMinimizeWindow,
             Self::NewTab => StrKey::KeyActionNewTab,
             Self::CloseTab => StrKey::KeyActionCloseTab,
+            Self::ReopenClosedTab => StrKey::KeyActionReopenClosedTab,
             Self::OpenSettings => StrKey::KeyActionOpenSettings,
             Self::ToggleWorkspace => StrKey::KeyActionToggleWorkspace,
             Self::OpenSshMenu => StrKey::KeyActionOpenSshMenu,
@@ -710,7 +716,7 @@ impl Default for KeybindingsConfig {
 }
 
 impl KeybindingsConfig {
-    /// Returns the full 26-action default keybinding table for macOS (`is_macos == true`)
+    /// Returns the full 27-action default keybinding table for macOS (`is_macos == true`)
     /// or Windows/Linux (`is_macos == false`).
     pub fn platform_defaults(is_macos: bool) -> Self {
         let mut bindings = BTreeMap::new();
@@ -738,6 +744,9 @@ impl KeybindingsConfig {
                 KeyActionId::MinimizeWindow => Some(KeyBinding::new(cmd, KeyCode::Char('m'))),
                 KeyActionId::NewTab => Some(KeyBinding::new(cmd, KeyCode::Char('t'))),
                 KeyActionId::CloseTab => Some(KeyBinding::new(cmd, KeyCode::Char('w'))),
+                KeyActionId::ReopenClosedTab => {
+                    Some(KeyBinding::new(cmd_shift, KeyCode::Char('t')))
+                }
                 KeyActionId::OpenSettings => Some(KeyBinding::new(cmd, KeyCode::Char(','))),
                 KeyActionId::ToggleWorkspace => Some(KeyBinding::new(cmd_shift, KeyCode::Char('o'))),
                 KeyActionId::OpenSshMenu => Some(KeyBinding::new(cmd_shift, KeyCode::Char('s'))),
@@ -769,6 +778,9 @@ impl KeybindingsConfig {
                 KeyActionId::MinimizeWindow => None,
                 KeyActionId::NewTab => Some(KeyBinding::new(ctrl_shift, KeyCode::Char('t'))),
                 KeyActionId::CloseTab => Some(KeyBinding::new(ctrl_shift, KeyCode::Char('w'))),
+                KeyActionId::ReopenClosedTab => {
+                    Some(KeyBinding::new(ctrl_alt_shift, KeyCode::Char('t')))
+                }
                 KeyActionId::OpenSettings => Some(KeyBinding::new(ctrl, KeyCode::Char(','))),
                 KeyActionId::ToggleWorkspace => {
                     Some(KeyBinding::new(ctrl_shift, KeyCode::Char('o')))
@@ -813,12 +825,12 @@ impl KeybindingsConfig {
             .insert(action, Self::default_binding_for(action, is_macos));
     }
 
-    /// Resets all 26 actions to platform defaults.
+    /// Resets all 27 actions to platform defaults.
     pub fn reset_all(&mut self, is_macos: bool) {
         *self = Self::platform_defaults(is_macos);
     }
 
-    /// Iterates over all 26 actions in canonical `KeyActionId::ALL` order.
+    /// Iterates over all 27 actions in canonical `KeyActionId::ALL` order.
     pub fn iter(&self) -> impl Iterator<Item = (KeyActionId, Option<KeyBinding>)> + '_ {
         KeyActionId::ALL
             .into_iter()

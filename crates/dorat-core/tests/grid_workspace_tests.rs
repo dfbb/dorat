@@ -1277,3 +1277,218 @@ fn test_pane_runtime_task_state_serde_backward_compat_and_icon_priority() {
         Some(TabStatusIcon::ShellPrompt)
     );
 }
+
+#[test]
+fn test_create_tab_at_mark_restarted_and_tab_close_guard_info() {
+    use dorat_core::config::ConfirmCloseTabMode;
+    use dorat_core::workspace::{
+        CloseTabGuardInfo, PaneRuntimeStatus, ShellState, TabAgentStatus, TabExitState, TabMeta,
+        TaskState, tab_close_guard_info,
+    };
+
+    let mut store = WorkspaceStore::new_empty();
+    let (ws_id, t1) =
+        store.create_workspace(Some("Main".into()), "#89b4fa".into(), "terminal".into());
+    let t2 = store.create_tab_at(&ws_id, None, Some(0)).unwrap();
+    let t3 = store.create_tab_at(&ws_id, None, Some(99)).unwrap();
+    let t4 = store.create_tab_at(&ws_id, None, None).unwrap();
+    assert_eq!(
+        store.workspace(&ws_id).unwrap().tab_ids,
+        vec![t2.clone(), t1.clone(), t3.clone(), t4.clone()]
+    );
+
+    // mark_tab_restarted resets runtime_status too.
+    store
+        .set_tab_status(
+            &t1,
+            TabAgentStatus::Working,
+            PaneRuntimeStatus {
+                shell_state: ShellState::Running,
+                foreground_process: Some("cargo".into()),
+                foreground_is_child: true,
+                active_agent_name: Some("Claude Code".into()),
+                task_state: TaskState::Working,
+                task_name: Some("Cargo".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store.mark_tab_restarted(&t1).unwrap();
+    let restarted = store.tab(&t1).unwrap();
+    assert_eq!(restarted.agent_status, TabAgentStatus::None);
+    assert_eq!(restarted.runtime_status, PaneRuntimeStatus::default());
+
+    let make_meta = |exit_state: TabExitState,
+                     agent_status: TabAgentStatus,
+                     runtime_status: PaneRuntimeStatus| TabMeta {
+        id: "t1".into(),
+        workspace_id: "ws1".into(),
+        title: "zsh".into(),
+        initial_title: None,
+        custom_title: None,
+        cwd: Some("  /Users/dev/project  ".into()),
+        exit_state,
+        attention: false,
+        agent_status,
+        runtime_status,
+        cols: 80,
+        rows: 25,
+    };
+
+    // Idle root shell ("zsh", foreground_is_child = false): NOT guarded under RunningProcess,
+    // guarded as always_only under Always, never guarded under Never.
+    let idle_shell = make_meta(
+        TabExitState::Running,
+        TabAgentStatus::None,
+        PaneRuntimeStatus {
+            shell_state: ShellState::Prompt,
+            foreground_process: Some("zsh".into()),
+            foreground_is_child: false,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        tab_close_guard_info(&idle_shell, ConfirmCloseTabMode::Never),
+        None
+    );
+    assert_eq!(
+        tab_close_guard_info(&idle_shell, ConfirmCloseTabMode::RunningProcess),
+        None
+    );
+    assert_eq!(
+        tab_close_guard_info(&idle_shell, ConfirmCloseTabMode::Always),
+        Some(CloseTabGuardInfo {
+            active_agent: None,
+            program_name: None,
+            has_running_command: false,
+            cwd: Some("/Users/dev/project".into()),
+            always_only: true,
+        })
+    );
+
+    // Exited tab: not guarded under RunningProcess.
+    let exited = make_meta(
+        TabExitState::ExitedAbnormal {
+            code: 1,
+            signal: None,
+        },
+        TabAgentStatus::Working,
+        PaneRuntimeStatus {
+            foreground_process: Some("cargo".into()),
+            foreground_is_child: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        tab_close_guard_info(&exited, ConfirmCloseTabMode::RunningProcess),
+        None
+    );
+
+    // Running shell command without child process: has_running_command = true, program_name = None (never "zsh").
+    let running_no_child = make_meta(
+        TabExitState::Running,
+        TabAgentStatus::None,
+        PaneRuntimeStatus {
+            shell_state: ShellState::Running,
+            foreground_process: Some("zsh".into()),
+            foreground_is_child: false,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        tab_close_guard_info(&running_no_child, ConfirmCloseTabMode::RunningProcess),
+        Some(CloseTabGuardInfo {
+            active_agent: None,
+            program_name: None,
+            has_running_command: true,
+            cwd: Some("/Users/dev/project".into()),
+            always_only: false,
+        })
+    );
+
+    // Running child process ("ssh") even when shell_state == Prompt.
+    let ssh_child = make_meta(
+        TabExitState::Running,
+        TabAgentStatus::None,
+        PaneRuntimeStatus {
+            shell_state: ShellState::Prompt,
+            foreground_process: Some("ssh".into()),
+            foreground_is_child: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        tab_close_guard_info(&ssh_child, ConfirmCloseTabMode::RunningProcess),
+        Some(CloseTabGuardInfo {
+            active_agent: None,
+            program_name: Some("ssh".into()),
+            has_running_command: true,
+            cwd: Some("/Users/dev/project".into()),
+            always_only: false,
+        })
+    );
+
+    // Active Coding Agent (Working / Blocked / Idle) + child program.
+    let active_agent = make_meta(
+        TabExitState::Running,
+        TabAgentStatus::Blocked,
+        PaneRuntimeStatus {
+            shell_state: ShellState::Prompt,
+            foreground_process: Some("claude".into()),
+            foreground_is_child: true,
+            active_agent_name: Some("Claude Code".into()),
+            ..Default::default()
+        },
+    );
+    let info = tab_close_guard_info(&active_agent, ConfirmCloseTabMode::RunningProcess).unwrap();
+    assert_eq!(
+        info.active_agent,
+        Some(("Claude Code".into(), TabAgentStatus::Blocked))
+    );
+    assert_eq!(info.program_name, Some("claude".into()));
+    assert!(info.has_running_command);
+    assert!(!info.always_only);
+
+    // Active Coding Agent with Idle status & no active_agent_name falls back to "Coding Agent".
+    let idle_agent = make_meta(
+        TabExitState::Running,
+        TabAgentStatus::Idle,
+        PaneRuntimeStatus::default(),
+    );
+    let idle_agent_info =
+        tab_close_guard_info(&idle_agent, ConfirmCloseTabMode::Always).unwrap();
+    assert_eq!(
+        idle_agent_info.active_agent,
+        Some(("Coding Agent".into(), TabAgentStatus::Idle))
+    );
+    assert!(!idle_agent_info.always_only);
+
+    // Done / Error agent is NOT guarded when shell is idle.
+    let done_agent = make_meta(
+        TabExitState::Running,
+        TabAgentStatus::Done,
+        PaneRuntimeStatus::default(),
+    );
+    assert_eq!(
+        tab_close_guard_info(&done_agent, ConfirmCloseTabMode::RunningProcess),
+        None
+    );
+
+    // Task fallback for program_name when foreground_is_child == false.
+    let active_task = make_meta(
+        TabExitState::Running,
+        TabAgentStatus::None,
+        PaneRuntimeStatus {
+            shell_state: ShellState::Prompt,
+            foreground_process: Some("zsh".into()),
+            foreground_is_child: false,
+            task_state: TaskState::Working,
+            task_name: Some("Cargo".into()),
+            ..Default::default()
+        },
+    );
+    let task_info =
+        tab_close_guard_info(&active_task, ConfirmCloseTabMode::RunningProcess).unwrap();
+    assert_eq!(task_info.program_name, Some("Cargo".into()));
+    assert!(task_info.has_running_command);
+}

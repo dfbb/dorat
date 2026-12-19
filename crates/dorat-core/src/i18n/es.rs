@@ -365,6 +365,24 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentClipboardDecodeFailed => "No se pudo decodificar la imagen del portapapeles.",
         StrKey::AttachmentUploadCancelled => "Se canceló la subida de la imagen porque se cerró la conexión.",
 
+        // Track 4 + #23: Closed Tab Restore & Rich Close Guard
+        StrKey::KeyActionReopenClosedTab => "Reabrir pestaña cerrada",
+        StrKey::SettingsConfirmCloseTabLabel => "Confirmar al cerrar pestañas",
+        StrKey::SettingsConfirmCloseNever => "Nunca",
+        StrKey::SettingsConfirmCloseRunning => "Si hay actividad",
+        StrKey::SettingsConfirmCloseAlways => "Siempre",
+        StrKey::ModalCloseTabTitle => "¿Cerrar pestaña?",
+        StrKey::ModalCloseTabPromptActive => "Al cerrar «{title}» se detendrá el trabajo activo en esta pestaña:",
+        StrKey::ModalCloseTabPromptAlways => "¿Cerrar la pestaña «{title}»?",
+        StrKey::ModalCloseTabRowAgent => "Coding Agent: {agent} ({status})",
+        StrKey::ModalCloseTabAgentWorking => "Trabajando",
+        StrKey::ModalCloseTabAgentBlocked => "Esperando entrada",
+        StrKey::ModalCloseTabAgentIdle => "Activo",
+        StrKey::ModalCloseTabRowProgram => "Programa: {program}",
+        StrKey::ModalCloseTabProgramGeneric => "Comando en ejecución",
+        StrKey::ModalCloseTabRowDirectory => "Directorio: {cwd}",
+        StrKey::ModalCloseTabConfirmBtn => "Cerrar pestaña",
+
         // Track 5: Scrollback Encryption
         StrKey::SettingsHistoryEncryptOn => "Cifrado de historial en reposo: Activado",
         StrKey::SettingsHistoryEncryptOff => "Cifrado de historial en reposo: Desactivado",

@@ -68,6 +68,17 @@
                     data-i18n-title="topbar.new_tab"
                     data-i18n-aria-label="topbar.new_tab"
                 ></button>
+                <button
+                    id="reopen-tab-btn"
+                    class="btn btn-icon reopen-tab-btn"
+                    type="button"
+                    title="Reopen closed tab"
+                    aria-label="Reopen closed tab"
+                    data-i18n-title="topbar.reopen_closed_tab"
+                    data-i18n-aria-label="topbar.reopen_closed_tab"
+                    hidden
+                    disabled
+                ></button>
             </div>
 
             <div class="topbar-actions">
@@ -325,6 +336,25 @@
             <div class="modal-actions">
                 <button id="confirm-delete-cancel-btn" class="btn" type="button" data-i18n="common.cancel">Cancel</button>
                 <button id="confirm-delete-confirm-btn" class="btn btn-danger" type="button" data-i18n="common.delete">Delete</button>
+            </div>
+        </div>
+    </div>
+
+    <div
+        id="confirm-close-tab-modal"
+        class="modal-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="confirm-close-tab-title"
+        hidden
+    >
+        <div class="modal-card">
+            <h2 id="confirm-close-tab-title" class="modal-title" data-i18n="tab.close_confirm_title">Close Tab?</h2>
+            <p id="confirm-close-tab-prompt" class="modal-message"></p>
+            <ul id="confirm-close-tab-details" class="close-guard-details"></ul>
+            <div class="modal-actions">
+                <button id="confirm-close-tab-cancel-btn" class="btn" type="button" data-i18n="common.cancel">Cancel</button>
+                <button id="confirm-close-tab-confirm-btn" class="btn btn-danger" type="button" data-i18n="tab.close_confirm_btn">Close Tab</button>
             </div>
         </div>
     </div>

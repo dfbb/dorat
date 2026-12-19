@@ -19,7 +19,9 @@ use dorat_core::config::{
 };
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
 use dorat_core::history_crypto::{HistoryCipherProvider, HistoryKeyStore, KeyStoreMode};
-use dorat_core::history_format::{compact_shell_history, is_safe_tab_id};
+use dorat_core::history_format::{
+    CheckpointHeader, compact_shell_history, encode_checkpoint, is_safe_tab_id,
+};
 use dorat_core::icons::{
     DEFAULT_WORKSPACE_ICON_ID, normalize_workspace_icon_id, pick_random_workspace_icon_id,
 };
@@ -40,7 +42,8 @@ use dorat_pty::shell_hook::{ShellKind, detect_shell_kind, resolve_user_shell_his
 use dorat_pty::{PtyHandle, PtyOutputMsg, PtySize, PtySpawnOpts, spawn_pty};
 use dorat_tunnel::{QuickTunnelHandle, TunnelEvent, TunnelOrigin, spawn_quick_tunnel};
 use dorat_vt::{
-    ProgramStatusReport, ProgressReportState, SemanticPromptEvent, TerminalEvent, ThemeColors,
+    ProgramStatusReport, ProgressReportState, SemanticPromptEvent, SemanticPromptKind,
+    TerminalEvent, ThemeColors,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -50,6 +53,7 @@ use crate::ServerError;
 use crate::agent_status::notification_content::NotificationContext;
 use crate::agent_status::notifications::{AttentionCategory, NotificationRouter};
 use crate::agent_status::{TrackerTimerHint, is_real_user_pty_input};
+use crate::closed_tabs::{ClosedLocalTabs, ClosedTabEntry, is_remote_or_multiplexer_process};
 use crate::history::{CaptureCallback, CaptureOutcome, HistoryWriter, StateSaveCallback};
 use crate::http::{RemoteHttpHandle, ServerTunnelOrigin, spawn_remote_http};
 use crate::session::{
@@ -294,9 +298,12 @@ pub struct ServerManager {
     snapshot_budget: Arc<SnapshotBudget>,
     history_cipher_provider: Arc<HistoryCipherProvider>,
     history_writer: HistoryWriter,
+    closed_tabs: Mutex<ClosedLocalTabs>,
+    reopen_lock: TokioMutex<()>,
     notification_router: Mutex<NotificationRouter>,
     attachment_store: Arc<AttachmentStore>,
     attachment_semaphore: Arc<Semaphore>,
+    initial_command_fallback_delay: Mutex<Duration>,
     store: Mutex<WorkspaceStore>,
     active_workspace_id: Mutex<Option<WorkspaceId>>,
     state_version: AtomicU64,
@@ -307,7 +314,6 @@ pub struct ServerManager {
     tabs: Mutex<HashMap<TabId, Arc<TabSession>>>,
     tab_consumers: Mutex<HashMap<TabId, tokio::task::AbortHandle>>,
     tab_status_watchdogs: Mutex<HashMap<TabId, StatusWatchdogEntry>>,
-    initial_command_fallback_delay: Mutex<Duration>,
     next_watchdog_gen: AtomicU64,
     clients: Mutex<HashMap<u64, ClientRecord>>,
     next_client_id: AtomicU64,
@@ -496,9 +502,12 @@ impl ServerManager {
                 snapshot_budget: SnapshotBudget::new(MAX_GLOBAL_SNAPSHOT_BYTES),
                 history_cipher_provider,
                 history_writer,
+                closed_tabs: Mutex::new(ClosedLocalTabs::new()),
+                reopen_lock: TokioMutex::new(()),
                 notification_router: Mutex::new(NotificationRouter::new()),
                 attachment_store,
                 attachment_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ATTACHMENT_UPLOADS)),
+                initial_command_fallback_delay: Mutex::new(DEFAULT_INITIAL_COMMAND_FALLBACK_DELAY),
                 store: Mutex::new(store),
                 active_workspace_id: Mutex::new(active_workspace_id),
                 state_version: AtomicU64::new(if needs_initial_save { 1 } else { 0 }),
@@ -509,7 +518,6 @@ impl ServerManager {
                 tabs: Mutex::new(HashMap::new()),
                 tab_consumers: Mutex::new(HashMap::new()),
                 tab_status_watchdogs: Mutex::new(HashMap::new()),
-                initial_command_fallback_delay: Mutex::new(DEFAULT_INITIAL_COMMAND_FALLBACK_DELAY),
                 next_watchdog_gen: AtomicU64::new(0),
                 clients: Mutex::new(HashMap::new()),
                 next_client_id: AtomicU64::new(1),
@@ -1417,6 +1425,14 @@ impl ServerManager {
             .cloned()
     }
 
+    /// Returns the number of recently closed local tabs currently held in memory.
+    pub fn closed_tab_count(&self) -> usize {
+        self.closed_tabs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
     /// Overrides the fallback timer delay for `initial_command` injection (deterministic tests).
     #[doc(hidden)]
     pub fn set_initial_command_fallback_delay(&self, delay: Duration) {
@@ -1508,7 +1524,11 @@ impl ServerManager {
         // 4. Persist final `state.json` atomically.
         self.persist_state_now();
 
-        // 5. Release tracked attachment temp files.
+        // 5. Release in-memory closed-tab scrollback buffers & tracked attachment temp files (P1-1).
+        self.closed_tabs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.attachment_store.cleanup_tracked();
 
         // 6. Close tabs and tear down live PTYs off-lock.
@@ -1549,6 +1569,10 @@ impl ServerManager {
         }
 
         self.history_writer.stop_without_compacting();
+        self.closed_tabs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
 
         let ptys: Vec<Arc<PtyHandle>> = {
             let tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
@@ -2309,12 +2333,21 @@ impl ServerManager {
                 }
             }
             ClientControl::CloseTab { tab_id } => {
+                // Capture eligible local tab into an in-memory plaintext DCKP snapshot BEFORE
+                // closing/tearing down the session or deleting its on-disk history directory.
+                let captured_entry = self.capture_closed_local_tab(&tab_id);
                 let res = {
                     let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
                     store.close_tab(&tab_id)
                 };
                 match res {
                     Ok(_outcome) => {
+                        if let Some(entry) = captured_entry {
+                            self.closed_tabs
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(entry);
+                        }
                         let shell_exe = self.tab_session(&tab_id).and_then(|t| t.shell_exe());
                         self.flush_tab_shell_history_to_user(&tab_id, shell_exe.as_deref());
                         self.teardown_tab_session(&tab_id);
@@ -2434,6 +2467,23 @@ impl ServerManager {
             }
             ClientControl::ClearHistoryCache => {
                 self.handle_clear_history_cache(client_id).await;
+            }
+            ClientControl::ReopenClosedTab {
+                workspace_id,
+                cols,
+                rows,
+                cell_w_px,
+                cell_h_px,
+            } => {
+                self.handle_reopen_closed_tab(
+                    client_id,
+                    workspace_id,
+                    cols,
+                    rows,
+                    cell_w_px,
+                    cell_h_px,
+                )
+                .await;
             }
             ClientControl::ShutdownServer => {
                 self.handle_shutdown_server(client_id);
@@ -2995,7 +3045,14 @@ impl ServerManager {
             self.send_error_to(client_id, "clear_history_failed", e.to_string());
             return;
         }
+        // Blueprint P1-1: clear in-memory closed-tab scrollback stack while preserving master key
+        // and write_cipher, then broadcast updated StateSnapshot so closed_tab_count == 0 propagates.
+        self.closed_tabs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.persist_state_now();
+        self.broadcast_state_snapshot();
     }
 
     fn handle_shutdown_server(&self, client_id: u64) {
@@ -3241,6 +3298,251 @@ impl ServerManager {
         payload.push(b'\r');
         tab.enqueue_pty_write(payload);
         true
+    }
+
+    /// Captures a manually closed local tab into a pure-value plaintext `DCKP` snapshot for
+    /// [`ClosedLocalTabs`], excluding tabs launched with an `initial_command` or running a
+    /// remote/multiplexer process (Blueprint P1-1, P1-2, P1-4).
+    fn capture_closed_local_tab(&self, tab_id: &str) -> Option<ClosedTabEntry> {
+        let tab = self.tab_session(tab_id)?;
+        if tab.was_launched_with_initial_command() {
+            return None;
+        }
+
+        let (meta, tab_index) = {
+            let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let meta = store.tab(tab_id)?.clone();
+            let idx = store
+                .workspace(&meta.workspace_id)
+                .and_then(|ws| ws.tab_ids.iter().position(|id| id == tab_id))
+                .unwrap_or(0);
+            (meta, idx)
+        };
+
+        // Check both live foreground process AND cached PaneRuntimeStatus for remote/multiplexer tools.
+        if let Some(fg) = tab.foreground_process(&|_| true)
+            && is_remote_or_multiplexer_process(&fg.name)
+        {
+            return None;
+        }
+        if meta
+            .runtime_status
+            .foreground_process
+            .as_deref()
+            .is_some_and(is_remote_or_multiplexer_process)
+        {
+            return None;
+        }
+
+        // Sample latest CWD if live, or hydrate (and decrypt via history_cipher_provider) if dormant
+        // BEFORE capturing primary-screen checkpoint and deleting on-disk history files (P1-1).
+        let latest_cwd = if tab.is_dormant() {
+            tab.hydrate_for_checkpoint_capture();
+            meta.cwd.clone()
+        } else {
+            self.sample_tab_foreground_cwd(tab_id, false);
+            self.store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tab(tab_id)
+                .and_then(|t| t.cwd.clone())
+                .or(meta.cwd)
+        };
+
+        let screen_max_lines = self.config().history.screen_max_lines;
+        let size = tab.size();
+        let scrollback_ckpt = match tab.capture_primary_checkpoint(screen_max_lines, true) {
+            CaptureOutcome::Captured(ckpt) if !ckpt.replay.is_empty() => {
+                let header = CheckpointHeader {
+                    cols: ckpt.cols,
+                    rows: ckpt.rows,
+                    max_lines: ckpt.max_lines,
+                    last_seq: ckpt.last_seq,
+                };
+                // Blueprint P1-1: ClosedLocalTabs ALWAYS stores plaintext DCKP (`flags == 0x00`).
+                encode_checkpoint(&header, &ckpt.replay).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+
+        Some(ClosedTabEntry {
+            entry_id: 0,
+            workspace_id: meta.workspace_id,
+            tab_index,
+            custom_title: meta.custom_title,
+            cwd: latest_cwd,
+            cols: size.cols,
+            rows: size.rows,
+            scrollback_ckpt,
+        })
+    }
+
+    async fn handle_reopen_closed_tab(
+        self: &Arc<Self>,
+        client_id: u64,
+        requested_workspace_id: Option<WorkspaceId>,
+        cols: Option<u16>,
+        rows: Option<u16>,
+        cell_w_px: Option<u32>,
+        cell_h_px: Option<u32>,
+    ) {
+        // Serialize concurrent ReopenClosedTab requests to preserve strict LIFO and peek-before-pop.
+        let _reopen_guard = self.reopen_lock.lock().await;
+
+        let Some(entry) = self
+            .closed_tabs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peek()
+            .cloned()
+        else {
+            return;
+        };
+
+        let (target_ws_id, insert_index) = {
+            let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            if store.workspace(&entry.workspace_id).is_some() {
+                (entry.workspace_id.clone(), Some(entry.tab_index))
+            } else if let Some(ref req_ws) = requested_workspace_id
+                && store.workspace(req_ws).is_some()
+            {
+                (req_ws.clone(), None)
+            } else if let Some(active_ws) = self
+                .active_workspace_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|id| store.workspace(id).is_some())
+            {
+                (active_ws.clone(), None)
+            } else if let Some(first_ws) = store.workspaces().first() {
+                (first_ws.id.clone(), None)
+            } else {
+                return;
+            }
+        };
+
+        let effective_cwd = entry
+            .cwd
+            .clone()
+            .filter(|c| Path::new(c).is_dir())
+            .or_else(resolve_default_home_cwd);
+
+        let size = TabGridSize {
+            cols: cols.unwrap_or(entry.cols).max(MIN_COLS),
+            rows: rows.unwrap_or(entry.rows).max(MIN_ROWS),
+            cell_w_px: cell_w_px.unwrap_or(DEFAULT_CELL_W_PX).max(1),
+            cell_h_px: cell_h_px.unwrap_or(DEFAULT_CELL_H_PX).max(1),
+        };
+
+        let tab_id = {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            match store.create_tab_at(&target_ws_id, effective_cwd.clone(), insert_index) {
+                Ok(tid) => {
+                    let _ = store.set_tab_size(&tid, size.cols, size.rows);
+                    if let Some(ref title) = entry.custom_title {
+                        let _ = store.set_tab_custom_title(&tid, Some(title.clone()));
+                    }
+                    tid
+                }
+                Err(e) => {
+                    self.send_error_to(client_id, "store_error", e.to_string());
+                    return;
+                }
+            }
+        };
+
+        let cfg = self.config();
+        let vt_theme = self.resolve_vt_theme(&cfg);
+        let effective_sb = effective_scrollback_max_bytes(&cfg);
+        let tab = match TabSession::new(
+            tab_id.clone(),
+            size,
+            effective_sb,
+            cfg.history.screen_max_lines,
+            &vt_theme,
+            Some(self.history_writer.clone()),
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = store.close_tab(&tab_id);
+                self.send_error_to(client_id, "spawn_failed", e.to_string());
+                return;
+            }
+        };
+        tab.apply_perception_config(
+            cfg.high_output_threshold_bytes_per_sec,
+            cfg.tasks.clone(),
+            cfg.notifications.include_prompt_summary,
+        );
+
+        // Silently replay plaintext DCKP scrollback BEFORE spawning fresh shell PTY so zero
+        // phantom query responses can ever hit the new PTY.
+        if !entry.scrollback_ckpt.is_empty()
+            && let Err(e) = tab.seed_reopened_checkpoint(&entry.scrollback_ckpt, size)
+        {
+            tracing::warn!(
+                tab_id = %tab_id,
+                error = %e,
+                "failed to replay closed-tab scrollback checkpoint; continuing with fresh shell"
+            );
+        }
+
+        let pty_gen = tab.next_pty_gen();
+        self.tabs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tab_id.clone(), Arc::clone(&tab));
+
+        if let Err(e) = self.spawn_pty_for_tab(
+            &tab,
+            pty_gen,
+            cfg.shell,
+            Vec::new(),
+            effective_cwd.map(PathBuf::from),
+            None,
+        ) {
+            self.tabs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&tab_id);
+            {
+                let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = store.close_tab(&tab_id);
+            }
+            self.history_writer.remove_tab_dir(&tab_id).await;
+            self.send_error_to(client_id, "spawn_failed", e.to_string());
+            // Reopen-before-pop: leave top entry intact on spawn failure.
+            return;
+        }
+
+        // Atomic pop ONLY after tab creation + replay + PTY spawn succeed.
+        let remaining_closed_count = {
+            let mut stack = self.closed_tabs.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = stack.pop_matching(entry.entry_id);
+            stack.len()
+        };
+
+        // Blueprint P1-1: persist crash-safe baseline checkpoint (encrypted when encrypt_scrollback == true).
+        if cfg.history.enabled && !entry.scrollback_ckpt.is_empty() {
+            self.history_writer.compact_tab(&tab_id, true).await;
+        }
+
+        self.set_active_workspace_id(Some(target_ws_id.clone()));
+        self.mark_state_dirty();
+        self.persist_state_now();
+        self.broadcast_state_snapshot();
+
+        // Blueprint P1-2: unicast TabReopened strictly to the requesting client.
+        self.send_control_to(
+            client_id,
+            &ServerControl::TabReopened {
+                workspace_id: target_ws_id,
+                tab_id,
+                closed_tab_count: remaining_closed_count,
+            },
+        );
     }
 
     async fn handle_attachment_upload(
@@ -3641,7 +3943,7 @@ impl ServerManager {
                     status_events.push(StatusInputEvent::ProgramStatus(report));
                 }
                 TerminalEvent::SemanticPrompt(sem) => {
-                    if sem.kind == dorat_vt::SemanticPromptKind::PromptStart {
+                    if sem.kind == SemanticPromptKind::PromptStart {
                         saw_prompt_start = true;
                     }
                     status_events.push(StatusInputEvent::SemanticPrompt(sem));
@@ -4497,6 +4799,7 @@ impl ServerManager {
     fn send_state_snapshot_to(&self, client_id: u64) {
         let (workspaces, tabs, tab_sizes) = self.workspaces_snapshot();
         let active_workspace_id = self.active_workspace_id();
+        let closed_tab_count = self.closed_tab_count();
         self.send_control_to(
             client_id,
             &ServerControl::StateSnapshot {
@@ -4504,6 +4807,7 @@ impl ServerManager {
                 tabs,
                 tab_sizes,
                 active_workspace_id,
+                closed_tab_count,
             },
         );
     }
@@ -4543,11 +4847,13 @@ impl ServerManager {
     fn broadcast_state_snapshot(&self) {
         let (workspaces, tabs, tab_sizes) = self.workspaces_snapshot();
         let active_workspace_id = self.active_workspace_id();
+        let closed_tab_count = self.closed_tab_count();
         self.broadcast_control(&ServerControl::StateSnapshot {
             workspaces,
             tabs,
             tab_sizes,
             active_workspace_id,
+            closed_tab_count,
         });
     }
 }

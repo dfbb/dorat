@@ -64,6 +64,7 @@ const MAX_MACOS_PASTEBOARD_IMAGE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB defe
 #[derive(Clone, PartialEq, Eq)]
 struct MenuSignature {
     allow_stop_server: bool,
+    can_reopen_closed_tab: bool,
     lang: Language,
     keybindings: KeybindingsConfig,
     workspaces: Vec<WorkspaceMenuEntry>,
@@ -251,6 +252,7 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
     let menu_handler = DoratMenuHandler::new(mtm);
     let initial_menu_sig = MenuSignature {
         allow_stop_server: !is_remote,
+        can_reopen_closed_tab: false,
         lang: initial_config.resolved_language(),
         keybindings: initial_config.keybindings.clone(),
         workspaces: Vec::new(),
@@ -261,6 +263,7 @@ pub fn run_gui(opts: GuiLaunchOpts) -> Result<(), GuiError> {
         &menu_handler,
         &initial_menu_sig.keybindings,
         initial_menu_sig.allow_stop_server,
+        initial_menu_sig.can_reopen_closed_tab,
         initial_menu_sig.lang,
         &initial_menu_sig.workspaces,
         &empty_menu_icons,
@@ -442,6 +445,7 @@ fn rebuild_native_menus(
     handler: &DoratMenuHandler,
     keybindings: &KeybindingsConfig,
     allow_stop_server: bool,
+    can_reopen_closed_tab: bool,
     lang: Language,
     workspaces: &[WorkspaceMenuEntry],
     menu_icons: &HashMap<u8, Retained<NSImage>>,
@@ -518,6 +522,17 @@ fn rebuild_native_menus(
         Some(target),
         0,
         true,
+        mtm,
+    );
+    add_bound_menu_item(
+        &workspace_menu,
+        t(lang, KeyActionId::ReopenClosedTab.str_key()),
+        sel!(reopenClosedTab:),
+        KeyActionId::ReopenClosedTab,
+        keybindings,
+        Some(target),
+        0,
+        can_reopen_closed_tab,
         mtm,
     );
     if !workspaces.is_empty() {
@@ -710,6 +725,7 @@ fn sync_native_menus_for_window_opt(
         let entry = state.windows.get(&wid)?;
         let sig = MenuSignature {
             allow_stop_server: !entry.runtime.is_remote(),
+            can_reopen_closed_tab: entry.runtime.closed_tab_count() > 0,
             lang: entry.runtime.resolved_language(),
             keybindings: entry.config.keybindings.clone(),
             workspaces: entry.runtime.workspace_menu_entries(),
@@ -740,6 +756,7 @@ fn sync_native_menus_for_window_opt(
             &handler,
             &sig.keybindings,
             sig.allow_stop_server,
+            sig.can_reopen_closed_tab,
             sig.lang,
             &sig.workspaces,
             &menu_icons,
@@ -981,6 +998,7 @@ fn handle_single_instance_cmd(cmd: SingleInstanceCmd, mtm: MainThreadMarker) {
                     state.menu_workspace_ids.clear();
                     state.applied_menu_signature = Some(MenuSignature {
                         allow_stop_server: false,
+                        can_reopen_closed_tab: false,
                         lang,
                         keybindings: cfg.keybindings.clone(),
                         workspaces: Vec::new(),
@@ -998,6 +1016,7 @@ fn handle_single_instance_cmd(cmd: SingleInstanceCmd, mtm: MainThreadMarker) {
                         &app,
                         &handler,
                         &keybindings,
+                        false,
                         false,
                         lang,
                         &[],
@@ -2879,6 +2898,16 @@ define_class!(
             {
                 // Safe no-op on 0-tab empty workspace (never closes window).
                 rt.close_active_tab();
+            }
+        }
+
+        #[unsafe(method(reopenClosedTab:))]
+        fn reopen_closed_tab(&self, _sender: Option<&AnyObject>) {
+            if let Some(rt) = active_runtime()
+                && !rt.is_recording_shortcut()
+                && !rt.has_open_modal()
+            {
+                rt.reopen_closed_tab();
             }
         }
 

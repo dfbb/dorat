@@ -365,6 +365,24 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentClipboardDecodeFailed => "剪貼簿圖片解碼失敗。",
         StrKey::AttachmentUploadCancelled => "連線已關閉，圖片上傳已取消。",
 
+        // Track 4 + #23: Closed Tab Restore & Rich Close Guard
+        StrKey::KeyActionReopenClosedTab => "重新開啟已關閉的分頁",
+        StrKey::SettingsConfirmCloseTabLabel => "關閉分頁前確認",
+        StrKey::SettingsConfirmCloseNever => "從不",
+        StrKey::SettingsConfirmCloseRunning => "有任務執行時",
+        StrKey::SettingsConfirmCloseAlways => "永遠確認",
+        StrKey::ModalCloseTabTitle => "關閉分頁？",
+        StrKey::ModalCloseTabPromptActive => "關閉「{title}」將會終止此分頁中正在執行的工作：",
+        StrKey::ModalCloseTabPromptAlways => "確定要關閉分頁「{title}」嗎？",
+        StrKey::ModalCloseTabRowAgent => "Coding Agent：{agent}（{status}）",
+        StrKey::ModalCloseTabAgentWorking => "執行中",
+        StrKey::ModalCloseTabAgentBlocked => "等待輸入",
+        StrKey::ModalCloseTabAgentIdle => "執行就緒",
+        StrKey::ModalCloseTabRowProgram => "執行程式：{program}",
+        StrKey::ModalCloseTabProgramGeneric => "正在執行指令",
+        StrKey::ModalCloseTabRowDirectory => "執行目錄：{cwd}",
+        StrKey::ModalCloseTabConfirmBtn => "關閉分頁",
+
         // Track 5: Scrollback Encryption
         StrKey::SettingsHistoryEncryptOn => "靜態加密螢幕捲動歷史：已開啟",
         StrKey::SettingsHistoryEncryptOff => "靜態加密螢幕捲動歷史：已關閉",

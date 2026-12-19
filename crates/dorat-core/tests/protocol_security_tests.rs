@@ -894,6 +894,13 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
         ClientControl::CloseTab {
             tab_id: "tab-1".to_string(),
         },
+        ClientControl::ReopenClosedTab {
+            workspace_id: Some("ws-1".to_string()),
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
         ClientControl::RenameTab {
             tab_id: "tab-1".to_string(),
             custom_title: Some("claude".to_string()),
@@ -1007,6 +1014,7 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
             }],
             tab_sizes,
             active_workspace_id: Some("ws-1".to_string()),
+            closed_tab_count: 2,
         },
         ServerControl::TabResized {
             tab_id: "tab-1".to_string(),
@@ -1030,9 +1038,26 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
             tab_id: "tab-1".to_string(),
             title: "Build done".to_string(),
             body: "All green".to_string(),
-            subtitle: None,
-            slot_id: None,
-            category: None,
+            subtitle: Some("project".to_string()),
+            slot_id: Some("dorat-task-tab-1".to_string()),
+            category: Some("task".to_string()),
+        },
+        ServerControl::TabReopened {
+            workspace_id: "ws-1".to_string(),
+            tab_id: "tab-2".to_string(),
+            closed_tab_count: 1,
+        },
+        ServerControl::AttachmentUploaded {
+            request_id: 99,
+            tab_id: "tab-1".to_string(),
+            remote_path: "/tmp/dorat-paste/paste-1.png".to_string(),
+            escaped_path: "/tmp/dorat-paste/paste-1.png".to_string(),
+        },
+        ServerControl::AttachmentUploadFailed {
+            request_id: 100,
+            tab_id: "tab-1".to_string(),
+            code: "too_large".to_string(),
+            message: "too large".to_string(),
         },
         ServerControl::ClipboardWrite {
             tab_id: "tab-1".to_string(),
@@ -2041,4 +2066,59 @@ fn test_desktop_notification_optional_fields_backward_compat() {
     let roundtrip: ServerControl =
         serde_json::from_str(&serde_json::to_string(&rich).unwrap()).unwrap();
     assert_eq!(roundtrip, rich);
+}
+
+#[test]
+fn test_attachment_upload_wire_frame_and_reopen_closed_tab_backward_compat() {
+    use bytes::Bytes;
+    use dorat_core::protocol::{
+        MAX_FRAME_LEN, ProtocolError, TAG_ATTACHMENT_UPLOAD, try_encode_frame,
+    };
+
+    assert_eq!(TAG_ATTACHMENT_UPLOAD, 0x07);
+    let payload = Bytes::from_static(b"\x89PNG\r\n\x1a\nfake-png-body");
+    let frame = WireFrame::AttachmentUpload {
+        request_id: 0x0102_0304_0506_0708,
+        tab_id: "tab-42".to_string(),
+        filename_hint: "screen.png".to_string(),
+        data: payload.clone(),
+    };
+    let encoded = try_encode_frame(&frame).unwrap();
+    assert_eq!(encoded[0], TAG_ATTACHMENT_UPLOAD);
+    let decoded = decode_frame(&encoded).unwrap();
+    assert_eq!(decoded, frame);
+
+    let oversized = WireFrame::AttachmentUpload {
+        request_id: 1,
+        tab_id: "t".to_string(),
+        filename_hint: "a.png".to_string(),
+        data: Bytes::from(vec![0u8; MAX_FRAME_LEN]),
+    };
+    assert!(matches!(
+        try_encode_frame(&oversized),
+        Err(ProtocolError::FrameTooLarge { .. })
+    ));
+
+    // ReopenClosedTab minimal JSON backward compatibility.
+    let reopen: ClientControl = serde_json::from_str(r#"{"type":"reopen_closed_tab"}"#).unwrap();
+    assert_eq!(
+        reopen,
+        ClientControl::ReopenClosedTab {
+            workspace_id: None,
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
+        }
+    );
+
+    let legacy_snap = r#"{"type":"state_snapshot","workspaces":[],"tabs":[]}"#;
+    let parsed_snap: ServerControl = serde_json::from_str(legacy_snap).unwrap();
+    assert!(matches!(
+        parsed_snap,
+        ServerControl::StateSnapshot {
+            closed_tab_count: 0,
+            ..
+        }
+    ));
 }

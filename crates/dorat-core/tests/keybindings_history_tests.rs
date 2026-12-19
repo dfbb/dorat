@@ -276,9 +276,9 @@ new_tab = 42
 
 #[test]
 fn test_keybindings_25_actions_platform_defaults_equivalents_conflicts_and_toml_serde() {
-    assert_eq!(KeyActionId::ALL.len(), 26);
+    assert_eq!(KeyActionId::ALL.len(), 27);
     let keys: HashSet<&str> = KeyActionId::ALL.iter().map(|a| a.toml_key()).collect();
-    assert_eq!(keys.len(), 26);
+    assert_eq!(keys.len(), 27);
     for action in KeyActionId::ALL {
         assert_eq!(KeyActionId::from_toml_key(action.toml_key()), Some(action));
     }
@@ -955,6 +955,64 @@ fn test_key_action_id_str_key_matches_english_labels() {
             action.label(),
             "English translation for {action:?} ({key:?}) must match label()"
         );
+    }
+}
+
+#[test]
+fn test_reopen_closed_tab_and_open_ssh_menu_defaults_zero_conflicts() {
+    assert_eq!(
+        KeyActionId::from_toml_key("reopen_closed_tab"),
+        Some(KeyActionId::ReopenClosedTab)
+    );
+    assert_eq!(
+        KeyActionId::from_toml_key("open_ssh_menu"),
+        Some(KeyActionId::OpenSshMenu)
+    );
+
+    let mac = KeybindingsConfig::platform_defaults(true);
+    assert_eq!(
+        mac.get(KeyActionId::ReopenClosedTab),
+        Some(KeyBinding::new(
+            KeyMods::new(false, false, true, true),
+            KeyCode::Char('t')
+        ))
+    );
+    assert_eq!(
+        mac.get(KeyActionId::OpenSshMenu),
+        Some(KeyBinding::new(
+            KeyMods::new(false, false, true, true),
+            KeyCode::Char('s')
+        ))
+    );
+
+    let win = KeybindingsConfig::platform_defaults(false);
+    assert_eq!(
+        win.get(KeyActionId::ReopenClosedTab),
+        Some(KeyBinding::new(
+            KeyMods::new(true, true, true, false),
+            KeyCode::Char('t')
+        ))
+    );
+    assert_eq!(
+        win.get(KeyActionId::OpenSshMenu),
+        Some(KeyBinding::new(
+            KeyMods::new(true, false, true, false),
+            KeyCode::Char('s')
+        ))
+    );
+
+    // Ensure zero default binding collisions across all 27 actions on both platforms.
+    for is_macos in [true, false] {
+        let defaults = KeybindingsConfig::platform_defaults(is_macos);
+        let mut seen = HashSet::new();
+        for (action, binding) in defaults.iter() {
+            if let Some(b) = binding {
+                assert!(
+                    seen.insert(b),
+                    "duplicate default binding {b:?} for {action:?} (is_macos={is_macos})"
+                );
+            }
+        }
     }
 }
 

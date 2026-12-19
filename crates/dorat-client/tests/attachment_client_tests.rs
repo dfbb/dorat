@@ -160,6 +160,7 @@ impl AttachmentTestHarness {
                     tabs: vec![make_tab("t1", "ws1", "shell"), make_tab("t2", "ws1", "other")],
                     tab_sizes: BTreeMap::new(),
                     active_workspace_id: Some("ws1".to_string()),
+                    closed_tab_count: 0,
                 })
                 .unwrap();
                 let _ = ws.send(Message::Binary(encode_frame(&snap))).await;
@@ -483,6 +484,7 @@ fn test_remote_tab_switch_before_upload_completes_does_not_paste_into_new_tab() 
             tabs: vec![make_tab("t1", "ws1", "one"), make_tab("t2", "ws1", "two")],
             tab_sizes: BTreeMap::new(),
             active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
         })
         .unwrap(),
     )

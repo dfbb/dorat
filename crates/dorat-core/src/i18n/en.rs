@@ -427,6 +427,26 @@ pub const fn lookup(key: StrKey) -> &'static str {
             "Image upload was cancelled because the connection closed."
         }
 
+        // Track 4 + #23: Closed Tab Restore & Rich Close Guard
+        StrKey::KeyActionReopenClosedTab => "Reopen Closed Tab",
+        StrKey::SettingsConfirmCloseTabLabel => "Confirm closing tabs",
+        StrKey::SettingsConfirmCloseNever => "Never",
+        StrKey::SettingsConfirmCloseRunning => "When running",
+        StrKey::SettingsConfirmCloseAlways => "Always",
+        StrKey::ModalCloseTabTitle => "Close Tab?",
+        StrKey::ModalCloseTabPromptActive => {
+            "Closing \"{title}\" will terminate active work in this tab:"
+        }
+        StrKey::ModalCloseTabPromptAlways => "Close tab \"{title}\"?",
+        StrKey::ModalCloseTabRowAgent => "Coding Agent: {agent} ({status})",
+        StrKey::ModalCloseTabAgentWorking => "Working",
+        StrKey::ModalCloseTabAgentBlocked => "Waiting for input",
+        StrKey::ModalCloseTabAgentIdle => "Active",
+        StrKey::ModalCloseTabRowProgram => "Program: {program}",
+        StrKey::ModalCloseTabProgramGeneric => "Running command",
+        StrKey::ModalCloseTabRowDirectory => "Directory: {cwd}",
+        StrKey::ModalCloseTabConfirmBtn => "Close Tab",
+
         // Track 5: Scrollback Encryption
         StrKey::SettingsHistoryEncryptOn => "Encrypt Scrollback at Rest: On",
         StrKey::SettingsHistoryEncryptOff => "Encrypt Scrollback at Rest: Off",

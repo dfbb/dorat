@@ -365,6 +365,24 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentClipboardDecodeFailed => "クリップボード画像のデコードに失敗しました。",
         StrKey::AttachmentUploadCancelled => "接続が閉じられたため、画像のアップロードがキャンセルされました。",
 
+        // Track 4 + #23: Closed Tab Restore & Rich Close Guard
+        StrKey::KeyActionReopenClosedTab => "閉じたタブを開き直す",
+        StrKey::SettingsConfirmCloseTabLabel => "タブを閉じる前に確認",
+        StrKey::SettingsConfirmCloseNever => "確認しない",
+        StrKey::SettingsConfirmCloseRunning => "実行中のみ",
+        StrKey::SettingsConfirmCloseAlways => "常に確認",
+        StrKey::ModalCloseTabTitle => "タブを閉じますか？",
+        StrKey::ModalCloseTabPromptActive => "「{title}」を閉じると、このタブで実行中の作業が終了します：",
+        StrKey::ModalCloseTabPromptAlways => "タブ「{title}」を閉じますか？",
+        StrKey::ModalCloseTabRowAgent => "Coding Agent: {agent}（{status}）",
+        StrKey::ModalCloseTabAgentWorking => "実行中",
+        StrKey::ModalCloseTabAgentBlocked => "入力待ち",
+        StrKey::ModalCloseTabAgentIdle => "待機中",
+        StrKey::ModalCloseTabRowProgram => "プログラム: {program}",
+        StrKey::ModalCloseTabProgramGeneric => "コマンド実行中",
+        StrKey::ModalCloseTabRowDirectory => "ディレクトリ: {cwd}",
+        StrKey::ModalCloseTabConfirmBtn => "タブを閉じる",
+
         // Track 5: Scrollback Encryption
         StrKey::SettingsHistoryEncryptOn => "スクロールバックの保存時暗号化: オン",
         StrKey::SettingsHistoryEncryptOff => "スクロールバックの保存時暗号化: オフ",

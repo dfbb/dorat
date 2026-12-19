@@ -50,6 +50,7 @@ impl TempDirGuard {
             config_path: self.path.join("config.toml"),
             state_dir: self.path.join("state"),
             history_dir: self.path.join("history"),
+            attachment_dir: Some(self.path.join("paste")),
             install_signal_handlers: false,
             watch_config: false,
             enable_remote_http: false,
@@ -2393,6 +2394,8 @@ async fn test_client_outbound_fairly_interleaves_history_under_continuous_output
     if !batch.is_empty() {
         mgr.inject_tab_output(&tab_id, batch);
     }
+    // Drain any pre-attach TabStatus notifications triggered by the 4,000-line high-output burst.
+    let _ = drain_available_frames(&mut out);
 
     mgr.process_client_control(
         cid,
@@ -6627,6 +6630,22 @@ async fn test_wal_restore_clears_nested_kitty_keyboard_and_modify_other_keys() {
     mgr2.shutdown();
 }
 
+// =============================================================================
+// Wave 2 Server Integration Tests: Tracks 1, 2, 4, and 5 (incl. Blueprint P1-1..P1-4)
+// =============================================================================
+
+fn ieee_crc32_bytes(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
 async fn send_local_hello(mgr: &Arc<ServerManager>, cid: u64, out: &mut ClientOutbound) {
     mgr.process_client_control(
         cid,
@@ -7118,16 +7137,428 @@ async fn test_server_manager_tiered_agent_and_task_notifications_with_prompt_sum
     mgr.shutdown();
 }
 
-fn ieee_crc32_bytes(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_close_and_reopen_local_tab_restores_index_title_scrollback_and_unicasts() {
+    let tmp = TempDirGuard::new("t4-reopen-basic");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+    let mgr = ServerManager::new(opts).expect("mgr");
+
+    let (client_a, mut out_a) = mgr.register_client(true, None);
+    let (client_b, mut out_b) = mgr.register_client(true, None);
+    send_local_hello(&mgr, client_a, &mut out_a).await;
+    send_local_hello(&mgr, client_b, &mut out_b).await;
+
+    let ws_id = mgr.workspaces_snapshot().0[0].id.clone();
+    let tab0_id = mgr.workspaces_snapshot().1[0].id.clone();
+
+    // Create a second tab so tab0 is strictly at index 0.
+    mgr.process_client_control(
+        client_a,
+        ClientControl::CreateTab {
+            workspace_id: ws_id.clone(),
+            source_tab_id: None,
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: None,
+            cell_h_px: None,
+            custom_title: None,
+            initial_command: None,
+        },
+    )
+    .await
+    .unwrap();
+    mgr.process_client_control(
+        client_a,
+        ClientControl::RenameTab {
+            tab_id: tab0_id.clone(),
+            custom_title: Some("Build".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    mgr.inject_tab_output(&tab0_id, b"REOPEN_MARKER_4422\r\n".to_vec());
+    let _ = drain_available_frames(&mut out_a);
+    let _ = drain_available_frames(&mut out_b);
+
+    // Manually close tab0.
+    mgr.process_client_control(client_a, ClientControl::CloseTab { tab_id: tab0_id })
+        .await
+        .unwrap();
+    let ctrls_a = extract_controls(&drain_available_frames(&mut out_a));
+    assert!(
+        ctrls_a.iter().any(|c| matches!(
+            c,
+            ServerControl::StateSnapshot {
+                closed_tab_count: 1,
+                ..
+            }
+        )),
+        "broadcast StateSnapshot must report closed_tab_count == 1"
+    );
+
+    // Verify send_state_snapshot_to (ListState) ALSO reports closed_tab_count == 1 (Blueprint P1-2).
+    mgr.process_client_control(client_b, ClientControl::ListState)
+        .await
+        .unwrap();
+    let ctrls_b = extract_controls(&drain_available_frames(&mut out_b));
+    assert!(
+        ctrls_b.iter().any(|c| matches!(
+            c,
+            ServerControl::StateSnapshot {
+                closed_tab_count: 1,
+                ..
+            }
+        )),
+        "send_state_snapshot_to must report closed_tab_count == 1"
+    );
+
+    // Client A reopens the closed tab.
+    mgr.process_client_control(
+        client_a,
+        ClientControl::ReopenClosedTab {
+            workspace_id: Some(ws_id.clone()),
+            cols: Some(100),
+            rows: Some(30),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+        },
+    )
+    .await
+    .unwrap();
+
+    let ctrls_a = extract_controls(&drain_available_frames(&mut out_a));
+    let reopened = ctrls_a
+        .iter()
+        .find_map(|c| match c {
+            ServerControl::TabReopened {
+                workspace_id,
+                tab_id,
+                closed_tab_count,
+            } => Some((workspace_id.clone(), tab_id.clone(), *closed_tab_count)),
+            _ => None,
+        })
+        .expect("requester client_a must receive unicast TabReopened");
+    assert_eq!(reopened.0, ws_id);
+    assert_eq!(reopened.2, 0);
+
+    // Client B must receive StateSnapshot(closed_tab_count == 0) but NEVER TabReopened.
+    let ctrls_b = extract_controls(&drain_available_frames(&mut out_b));
+    assert!(
+        !ctrls_b
+            .iter()
+            .any(|c| matches!(c, ServerControl::TabReopened { .. })),
+        "TabReopened must be unicast strictly to requesting client"
+    );
+    assert!(ctrls_b.iter().any(|c| matches!(
+        c,
+        ServerControl::StateSnapshot {
+            closed_tab_count: 0,
+            ..
         }
-    }
-    !crc
+    )));
+
+    // Verify original index 0, custom_title, and restored scrollback content.
+    let (workspaces, tabs, _) = mgr.workspaces_snapshot();
+    assert_eq!(workspaces[0].tab_ids[0], reopened.1);
+    let restored_meta = tabs.iter().find(|t| t.id == reopened.1).unwrap();
+    assert_eq!(restored_meta.custom_title.as_deref(), Some("Build"));
+    let restored_text = mgr
+        .tab_session(&reopened.1)
+        .unwrap()
+        .viewport_plain_text()
+        .unwrap();
+    assert!(
+        restored_text.contains("REOPEN_MARKER_4422"),
+        "restored viewport must contain prior scrollback; got {restored_text:?}"
+    );
+
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_reopen_excludes_initial_command_and_clear_history_cache_broadcasts_zero() {
+    let tmp = TempDirGuard::new("t4-exclusions-clear");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+    let mgr = ServerManager::new(opts).expect("mgr");
+
+    let (cid, mut out) = mgr.register_client(true, None);
+    send_local_hello(&mgr, cid, &mut out).await;
+    let ws_id = mgr.workspaces_snapshot().0[0].id.clone();
+
+    // 1. Tab launched with initial_command (Track 1 SSH Quick Connect) must be excluded.
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateTab {
+            workspace_id: ws_id.clone(),
+            source_tab_id: None,
+            cwd: None,
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
+            custom_title: Some("SSH Host".to_string()),
+            initial_command: Some("echo ssh-sim".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    let ssh_tid = mgr
+        .workspaces_snapshot()
+        .1
+        .into_iter()
+        .find(|t| t.custom_title.as_deref() == Some("SSH Host"))
+        .unwrap()
+        .id;
+    mgr.process_client_control(cid, ClientControl::CloseTab { tab_id: ssh_tid })
+        .await
+        .unwrap();
+    assert_eq!(
+        mgr.closed_tab_count(),
+        0,
+        "launched_with_initial_command tabs must never enter ClosedLocalTabs"
+    );
+
+    // 2. Normal local tab manually closed enters ClosedLocalTabs, then ClearHistoryCache clears it
+    //    and broadcasts StateSnapshot with closed_tab_count == 0 (Blueprint P1-1).
+    let local_tid = mgr.workspaces_snapshot().1[0].id.clone();
+    mgr.process_client_control(cid, ClientControl::CloseTab { tab_id: local_tid })
+        .await
+        .unwrap();
+    assert_eq!(mgr.closed_tab_count(), 1);
+    let _ = drain_available_frames(&mut out);
+
+    mgr.process_client_control(cid, ClientControl::ClearHistoryCache)
+        .await
+        .unwrap();
+    assert_eq!(mgr.closed_tab_count(), 0);
+    let ctrls = extract_controls(&drain_available_frames(&mut out));
+    assert!(
+        ctrls.iter().any(|c| matches!(
+            c,
+            ServerControl::StateSnapshot {
+                closed_tab_count: 0,
+                ..
+            }
+        )),
+        "ClearHistoryCache must broadcast StateSnapshot with closed_tab_count == 0"
+    );
+
+    // ReopenClosedTab when empty is a silent no-op (no Error, no TabReopened).
+    mgr.process_client_control(
+        cid,
+        ClientControl::ReopenClosedTab {
+            workspace_id: None,
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ctrls = extract_controls(&drain_available_frames(&mut out));
+    assert!(
+        !ctrls.iter().any(|c| matches!(
+            c,
+            ServerControl::TabReopened { .. } | ServerControl::Error { .. }
+        )),
+        "empty ReopenClosedTab must be a quiet no-op"
+    );
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_reopen_falls_back_when_workspace_and_cwd_deleted_and_concurrent_lifo() {
+    let tmp = TempDirGuard::new("t4-fallback-lifo");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+    let mgr = ServerManager::new(opts).expect("mgr");
+
+    let (cid, mut out) = mgr.register_client(true, None);
+    send_local_hello(&mgr, cid, &mut out).await;
+    let ws1_id = mgr.workspaces_snapshot().0[0].id.clone();
+
+    // Create a second workspace with a temporary CWD, close its tab, delete CWD & workspace.
+    let temp_cwd = tmp.path.join("ephemeral-cwd");
+    std::fs::create_dir_all(&temp_cwd).unwrap();
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateWorkspace {
+            name: Some("TempWS".to_string()),
+            color: "#f38ba8".to_string(),
+            icon: "terminal".to_string(),
+            cwd: Some(temp_cwd.to_string_lossy().into_owned()),
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
+            custom_title: Some("Orphaned".to_string()),
+            initial_command: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ws2_id = mgr
+        .workspaces_snapshot()
+        .0
+        .into_iter()
+        .find(|w| w.name.as_deref() == Some("TempWS"))
+        .unwrap()
+        .id;
+    let ws2_tab = mgr
+        .workspaces_snapshot()
+        .1
+        .into_iter()
+        .find(|t| t.workspace_id == ws2_id)
+        .unwrap()
+        .id;
+
+    mgr.process_client_control(cid, ClientControl::CloseTab { tab_id: ws2_tab })
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(&temp_cwd).unwrap();
+    mgr.process_client_control(
+        cid,
+        ClientControl::DeleteWorkspace {
+            workspace_id: ws2_id,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut out);
+
+    // ReopenClosedTab must succeed into ws1 with fallback CWD.
+    mgr.process_client_control(
+        cid,
+        ClientControl::ReopenClosedTab {
+            workspace_id: None,
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ctrls = extract_controls(&drain_available_frames(&mut out));
+    let reopened = ctrls
+        .iter()
+        .find_map(|c| match c {
+            ServerControl::TabReopened {
+                workspace_id,
+                tab_id,
+                ..
+            } => Some((workspace_id.clone(), tab_id.clone())),
+            _ => None,
+        })
+        .expect("reopen must succeed with fallback workspace/CWD");
+    assert_eq!(reopened.0, ws1_id);
+    assert_eq!(
+        mgr.workspaces_snapshot()
+            .1
+            .iter()
+            .find(|t| t.id == reopened.1)
+            .unwrap()
+            .custom_title
+            .as_deref(),
+        Some("Orphaned")
+    );
+
+    // Close two tabs (First, then Second) and run two concurrent ReopenClosedTab calls: strict LIFO.
+    mgr.process_client_control(
+        cid,
+        ClientControl::RenameTab {
+            tab_id: reopened.1.clone(),
+            custom_title: Some("Second".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    let first_tid = mgr
+        .workspaces_snapshot()
+        .1
+        .into_iter()
+        .find(|t| t.id != reopened.1)
+        .unwrap()
+        .id;
+    mgr.process_client_control(
+        cid,
+        ClientControl::RenameTab {
+            tab_id: first_tid.clone(),
+            custom_title: Some("First".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+
+    mgr.process_client_control(cid, ClientControl::CloseTab { tab_id: first_tid })
+        .await
+        .unwrap();
+    mgr.process_client_control(
+        cid,
+        ClientControl::CloseTab {
+            tab_id: reopened.1,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(mgr.closed_tab_count(), 2);
+    let _ = drain_available_frames(&mut out);
+
+    let (r1, r2) = tokio::join!(
+        mgr.process_client_control(
+            cid,
+            ClientControl::ReopenClosedTab {
+                workspace_id: Some(ws1_id.clone()),
+                cols: None,
+                rows: None,
+                cell_w_px: None,
+                cell_h_px: None,
+            },
+        ),
+        mgr.process_client_control(
+            cid,
+            ClientControl::ReopenClosedTab {
+                workspace_id: Some(ws1_id.clone()),
+                cols: None,
+                rows: None,
+                cell_w_px: None,
+                cell_h_px: None,
+            },
+        )
+    );
+    r1.unwrap();
+    r2.unwrap();
+    assert_eq!(mgr.closed_tab_count(), 0);
+
+    let reopened_ids: Vec<String> = extract_controls(&drain_available_frames(&mut out))
+        .into_iter()
+        .filter_map(|c| match c {
+            ServerControl::TabReopened { tab_id, .. } => Some(tab_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reopened_ids.len(), 2);
+    assert_ne!(reopened_ids[0], reopened_ids[1]);
+    let tabs = mgr.workspaces_snapshot().1;
+    let title0 = tabs
+        .iter()
+        .find(|t| t.id == reopened_ids[0])
+        .unwrap()
+        .custom_title
+        .as_deref();
+    let title1 = tabs
+        .iter()
+        .find(|t| t.id == reopened_ids[1])
+        .unwrap()
+        .custom_title
+        .as_deref();
+    assert_eq!((title0, title1), (Some("Second"), Some("First")));
+
+    mgr.shutdown();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7292,6 +7723,100 @@ async fn test_scrollback_encryption_toggle_on_and_off_across_live_and_dormant_ta
         assert!(text_a.contains("LIVE_TAB_A_SECRET_3311"));
         mgr2.shutdown();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_dormant_encrypted_tab_close_and_reopen_reencrypts_baseline_and_clear_preserves_key() {
+    let tmp = TempDirGuard::new("p1-1-dormant-enc-reopen");
+    let opts = tmp.opts();
+    std::fs::write(
+        &opts.config_path,
+        "shell = \"/bin/sh\"\n[history]\nenabled = true\nencrypt_scrollback = true\n",
+    )
+    .unwrap();
+
+    let orig_tab_id;
+    {
+        let mgr1 = ServerManager::new(opts.clone()).expect("mgr1");
+        orig_tab_id = mgr1.workspaces_snapshot().1[0].id.clone();
+        mgr1.inject_tab_output(&orig_tab_id, b"DORMANT_ENC_REOPEN_8811\r\n".to_vec());
+        mgr1.shutdown();
+    }
+    let key_path = opts.state_dir.join(".scrollback_key");
+    assert!(key_path.exists());
+    let orig_ckpt =
+        std::fs::read(opts.history_dir.join(&orig_tab_id).join("screen.ckpt.zlib")).unwrap();
+    assert!(dorat_core::history_format::is_checkpoint_bytes_encrypted(
+        &orig_ckpt
+    ));
+
+    // Restart: orig_tab_id is Dormant with encrypted checkpoint on disk.
+    let mgr2 = ServerManager::new(opts.clone()).expect("mgr2");
+    let (cid, mut out) = mgr2.register_client(true, None);
+    send_local_hello(&mgr2, cid, &mut out).await;
+    assert!(mgr2.tab_session(&orig_tab_id).unwrap().is_dormant());
+
+    // Blueprint P1-1: Close encrypted Dormant tab WITHOUT waking it first!
+    mgr2.process_client_control(
+        cid,
+        ClientControl::CloseTab {
+            tab_id: orig_tab_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(mgr2.closed_tab_count(), 1);
+    let _ = drain_available_frames(&mut out);
+
+    // ReopenClosedTab must restore decrypted scrollback AND persist an encrypted baseline ckpt.
+    mgr2.process_client_control(
+        cid,
+        ClientControl::ReopenClosedTab {
+            workspace_id: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: None,
+            cell_h_px: None,
+        },
+    )
+    .await
+    .unwrap();
+    let reopened_id = extract_controls(&drain_available_frames(&mut out))
+        .into_iter()
+        .find_map(|c| match c {
+            ServerControl::TabReopened { tab_id, .. } => Some(tab_id),
+            _ => None,
+        })
+        .expect("expected TabReopened");
+
+    let restored_text = mgr2
+        .tab_session(&reopened_id)
+        .unwrap()
+        .viewport_plain_text()
+        .unwrap();
+    assert!(
+        restored_text.contains("DORMANT_ENC_REOPEN_8811"),
+        "reopened tab must restore decrypted scrollback from dormant encrypted tab; got {restored_text:?}"
+    );
+    let reopened_ckpt_path = opts.history_dir.join(&reopened_id).join("screen.ckpt.zlib");
+    let reopened_ckpt_bytes =
+        std::fs::read(&reopened_ckpt_path).expect("reopened baseline ckpt must be persisted");
+    assert!(
+        dorat_core::history_format::is_checkpoint_bytes_encrypted(&reopened_ckpt_bytes),
+        "reopened baseline ckpt must be encrypted when encrypt_scrollback == true"
+    );
+
+    // ClearHistoryCache clears on-disk history AND closed_tabs while preserving .scrollback_key.
+    mgr2.process_client_control(cid, ClientControl::ClearHistoryCache)
+        .await
+        .unwrap();
+    assert!(!opts.history_dir.join(&reopened_id).exists());
+    assert!(
+        key_path.exists(),
+        "ClearHistoryCache must preserve master .scrollback_key"
+    );
+    assert_eq!(mgr2.closed_tab_count(), 0);
+    mgr2.shutdown();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

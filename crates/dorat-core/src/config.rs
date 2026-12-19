@@ -226,6 +226,36 @@ impl TaskDetectionConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfirmCloseTabMode {
+    Never,
+    #[default]
+    RunningProcess,
+    Always,
+}
+
+impl ConfirmCloseTabMode {
+    pub const ALL: [Self; 3] = [Self::Never, Self::RunningProcess, Self::Always];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::RunningProcess => "running_process",
+            Self::Always => "always",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "never" => Some(Self::Never),
+            "running_process" => Some(Self::RunningProcess),
+            "always" => Some(Self::Always),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HistoryConfig {
@@ -336,6 +366,8 @@ pub struct Config {
     #[serde(default = "default_high_output_threshold_bytes_per_sec")]
     pub high_output_threshold_bytes_per_sec: u64,
     pub shell: Option<String>,
+    #[serde(default)]
+    pub confirm_close_tab: ConfirmCloseTabMode,
     pub history: HistoryConfig,
     #[serde(default)]
     pub notifications: NotificationsConfig,
@@ -369,6 +401,7 @@ impl Default for Config {
             scrollback_max_bytes: DEFAULT_SCROLLBACK_MAX_BYTES,
             high_output_threshold_bytes_per_sec: DEFAULT_HIGH_OUTPUT_THRESHOLD_BYTES_PER_SEC,
             shell: None,
+            confirm_close_tab: ConfirmCloseTabMode::default(),
             history: HistoryConfig::default(),
             notifications: NotificationsConfig::default(),
             tasks: TaskDetectionConfig::default(),
@@ -511,6 +544,7 @@ pub enum ConfigPatch {
     MinimumContrast(f32),
     ScrollbackMaxBytes(usize),
     Shell(Option<String>),
+    ConfirmCloseTab(ConfirmCloseTabMode),
     HistoryEnabled(bool),
     HistoryEncryptScrollback(bool),
     HistoryScreenMaxLines(usize),
@@ -544,6 +578,7 @@ impl fmt::Debug for ConfigPatch {
             Self::MinimumContrast(v) => f.debug_tuple("MinimumContrast").field(v).finish(),
             Self::ScrollbackMaxBytes(v) => f.debug_tuple("ScrollbackMaxBytes").field(v).finish(),
             Self::Shell(v) => f.debug_tuple("Shell").field(v).finish(),
+            Self::ConfirmCloseTab(v) => f.debug_tuple("ConfirmCloseTab").field(v).finish(),
             Self::HistoryEnabled(v) => f.debug_tuple("HistoryEnabled").field(v).finish(),
             Self::HistoryEncryptScrollback(v) => {
                 f.debug_tuple("HistoryEncryptScrollback").field(v).finish()
@@ -785,6 +820,17 @@ pub fn parse_config_lenient(text: &str) -> (Config, Vec<ConfigWarning>) {
                     };
                 }
                 None => push_warn(&mut warnings, "shell", "expected a string"),
+            },
+            "confirm_close_tab" => match val.as_str() {
+                Some(s) => match ConfirmCloseTabMode::parse(s) {
+                    Some(mode) => cfg.confirm_close_tab = mode,
+                    None => push_warn(
+                        &mut warnings,
+                        "confirm_close_tab",
+                        "expected 'never', 'running_process', or 'always'",
+                    ),
+                },
+                None => push_warn(&mut warnings, "confirm_close_tab", "expected a string"),
             },
             "history" => match val.as_table() {
                 Some(history_table) => {
@@ -1365,6 +1411,11 @@ fn materialize_missing_defaults(doc: &mut DocumentMut, defaults: &Config) {
         "shell",
         EditValue::from(defaults.shell.as_deref().unwrap_or("")),
     );
+    insert_root_if_missing(
+        root,
+        "confirm_close_tab",
+        EditValue::from(defaults.confirm_close_tab.as_str()),
+    );
 
     // [history]
     insert_section_key_if_missing(
@@ -1657,6 +1708,13 @@ fn apply_patch(doc: &mut DocumentMut, patch: ConfigPatch) {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("");
             set_table_value_preserving_decor(doc.as_table_mut(), "shell", EditValue::from(s));
+        }
+        ConfigPatch::ConfirmCloseTab(mode) => {
+            set_table_value_preserving_decor(
+                doc.as_table_mut(),
+                "confirm_close_tab",
+                EditValue::from(mode.as_str()),
+            );
         }
         ConfigPatch::HistoryEnabled(enabled) => {
             set_section_value_preserving_decor(doc, "history", "enabled", EditValue::from(enabled));

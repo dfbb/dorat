@@ -12,7 +12,7 @@ use std::time::Instant;
 use dorat_core::Rgb;
 use dorat_core::builtin_themes::{curated_builtin_theme_rank, is_curated_builtin_theme};
 use dorat_core::config::{
-    Config, ConfigPatch, MAX_FONT_SIZE, MAX_HISTORY_SCREEN_MAX_LINES,
+    Config, ConfigPatch, ConfirmCloseTabMode, MAX_FONT_SIZE, MAX_HISTORY_SCREEN_MAX_LINES,
     MAX_HISTORY_SHELL_MAX_ENTRIES, MAX_OPACITY, MAX_SCROLLBACK_MAX_BYTES, MAX_UI_FONT_SIZE,
     MIN_FONT_SIZE, MIN_OPACITY, MIN_UI_FONT_SIZE, NotificationPolicy, TaskFamily, UrlClickMode,
     is_bundled_font_name, is_valid_search_url_template,
@@ -25,7 +25,7 @@ use dorat_core::keybindings::{KeyActionId, KeyBinding};
 use dorat_core::protocol::{RemoteTunnelState, TunnelLogEntry, TunnelLogLevel, TunnelStage};
 use dorat_core::security::MIN_REMOTE_PASSWORD_LEN;
 use dorat_core::theme::resolve_themes_batch;
-use dorat_core::workspace::{TabId, WorkspaceId};
+use dorat_core::workspace::{CloseTabGuardInfo, TabAgentStatus, TabId, WorkspaceId};
 
 use crate::chrome::{HitTarget, RectF, UiMetrics};
 use crate::render_scene::{measure_ui_text_width, ui_char_width_factor};
@@ -550,6 +550,11 @@ pub enum ActiveModal {
         workspace_id: WorkspaceId,
         workspace_name: String,
     },
+    ConfirmCloseTab {
+        tab_id: TabId,
+        tab_title: String,
+        guard: CloseTabGuardInfo,
+    },
     ConfirmQuit {
         deadline: Instant,
         remaining_secs: u8,
@@ -758,6 +763,10 @@ pub enum ModalAction {
     ToggleIncludePromptSummary,
     ToggleTaskDetectionEnabled,
     ToggleTaskFamily(TaskFamily),
+    // Track 4 + #23: Accidental Close Guard
+    CloseTabConfirm(TabId),
+    CloseTabCancel,
+    SetConfirmCloseTabMode(ConfirmCloseTabMode),
     ThemeBrowserFocusSearch,
     ThemeBrowserSetFilter(ThemeFilter),
     ThemeBrowserShowMore,
@@ -1233,6 +1242,13 @@ pub fn compute_modal_layout(input: &ModalLayoutInput<'_>) -> Option<ModalLayout>
             input,
             workspace_id,
             workspace_name,
+        )),
+        ActiveModal::ConfirmCloseTab {
+            tab_id,
+            tab_title,
+            guard,
+        } => Some(build_confirm_close_tab_modal(
+            input, tab_id, tab_title, guard,
         )),
         ActiveModal::ConfirmQuit { remaining_secs, .. } => {
             Some(build_confirm_quit_modal(input, *remaining_secs))
@@ -1848,6 +1864,7 @@ fn build_settings_modal(
             });
         }
         SettingsCategory::Terminal => {
+            // Card 1: Shell & Buffer (with Confirm Before Closing Tab at bottom)
             let card_y = cy;
             cy += card_header_h;
             cy = push_labeled_field(
@@ -1881,7 +1898,48 @@ fn build_settings_modal(
                 ui,
                 ui_char_w,
             );
-            cy += pad;
+            cy += 8.0;
+            scroll_labels.push(ModalLabelVisual {
+                x: pad,
+                y: cy,
+                max_w: inner_w,
+                text: t(lang, StrKey::SettingsConfirmCloseTabLabel).to_string(),
+                bold: true,
+                muted: false,
+                danger: false,
+                scale: 0.85,
+            });
+            cy += sub_label_h;
+            let close_modes = [
+                (
+                    ConfirmCloseTabMode::Never,
+                    t(lang, StrKey::SettingsConfirmCloseNever),
+                ),
+                (
+                    ConfirmCloseTabMode::RunningProcess,
+                    t(lang, StrKey::SettingsConfirmCloseRunning),
+                ),
+                (
+                    ConfirmCloseTabMode::Always,
+                    t(lang, StrKey::SettingsConfirmCloseAlways),
+                ),
+            ];
+            let seg3_w = ((inner_w - gap * 2.0) / 3.0).max(0.0);
+            for (i, (mode, label)) in close_modes.iter().enumerate() {
+                let act = ModalAction::SetConfirmCloseTabMode(*mode);
+                scroll_buttons.push(ModalButtonVisual {
+                    rect: RectF::new(pad + (i as f32) * (seg3_w + gap), cy, seg3_w, row_h),
+                    label: (*label).to_string(),
+                    target: act.clone(),
+                    enabled: true,
+                    active: input.config.confirm_close_tab == *mode,
+                    hovered: is_modal_hovered(input.hovered_target, &act),
+                    danger: false,
+                    ui_icon: None,
+                    checkbox: None,
+                });
+            }
+            cy += row_h + pad;
             scroll_cards.push(ModalSectionCard {
                 rect: RectF::new(0.0, card_y, content_w, cy - card_y),
                 title: Some(t(lang, StrKey::SettingsShellBufferCardTitle).to_string()),
@@ -1889,7 +1947,6 @@ fn build_settings_modal(
             cy += 10.0;
 
             // Card 4: Notifications (Agent policy + Task policy + Include prompt summary)
-            let seg3_w = ((inner_w - 2.0 * gap) / 3.0).max(0.0);
             let notify_card_y = cy;
             cy += card_header_h;
             let policy_opts = [
@@ -4707,6 +4764,195 @@ fn build_confirm_delete_workspace_modal(
         backdrop_dismissible: false,
         modal_rect,
         title: t(lang, StrKey::ModalDeleteWorkspaceTitle).to_string(),
+        close_button: None,
+        sidebar_rect: None,
+        static_cards: Vec::new(),
+        static_progress_bars: Vec::new(),
+        static_labels,
+        static_buttons,
+        static_fields: Vec::new(),
+        scroll_viewport: None,
+        scroll_content_h: 0.0,
+        scroll_y: 0.0,
+        scroll_cards: Vec::new(),
+        scroll_labels: Vec::new(),
+        scroll_buttons: Vec::new(),
+        scroll_fields: Vec::new(),
+        scroll_progress_bars: Vec::new(),
+        scroll_swatches: Vec::new(),
+        scroll_font_rows: Vec::new(),
+        scroll_icon_tiles: Vec::new(),
+        font_preview_rect: None,
+        font_preview_name: None,
+        font_preview_size: input.config.font_size,
+        font_preview_use_ui_font: false,
+    }
+}
+
+fn build_confirm_close_tab_modal(
+    input: &ModalLayoutInput<'_>,
+    tab_id: &str,
+    tab_title: &str,
+    guard: &CloseTabGuardInfo,
+) -> ModalLayout {
+    let lang = input.config.resolved_language();
+    let ui = input.ui_metrics();
+    let ui_char_w = input.effective_char_advance();
+    let ui_line_h = input.effective_line_height();
+    let desired_w = (460.0 * ui.scale.clamp(1.0, 1.45)).max(460.0);
+    let pad = 12.0_f32;
+    let prompt_scale = 0.9_f32;
+    let detail_scale = 0.84_f32;
+    let prompt_lh = ui_line_h.max(20.0);
+    let detail_lh = ui.sub_label_h.max(18.0);
+    let btn_h = ui.row_h;
+    let header_off = ui.header_h + 10.0;
+
+    let preview_w = clamp_modal_rect(desired_w, 168.0, input.win_w, input.win_h).w;
+    let preview_inner_w = (preview_w - pad * 2.0).max(0.0);
+
+    let prompt = if guard.always_only {
+        tf(lang, StrKey::ModalCloseTabPromptAlways, &[("title", tab_title)])
+    } else {
+        tf(lang, StrKey::ModalCloseTabPromptActive, &[("title", tab_title)])
+    };
+    let prompt_lines =
+        wrap_modal_text_with_advance(&prompt, preview_inner_w, prompt_scale, ui_char_w);
+
+    // Up to 3 structured context rows: Coding Agent (name + status), Program, Directory.
+    let mut detail_rows: Vec<(String, bool)> = Vec::new();
+    if let Some((agent_name, status)) = &guard.active_agent {
+        let status_lbl = match status {
+            TabAgentStatus::Working => t(lang, StrKey::ModalCloseTabAgentWorking),
+            TabAgentStatus::Blocked => t(lang, StrKey::ModalCloseTabAgentBlocked),
+            TabAgentStatus::Idle
+            | TabAgentStatus::Done
+            | TabAgentStatus::Error
+            | TabAgentStatus::None => t(lang, StrKey::ModalCloseTabAgentIdle),
+        };
+        let row = tf(
+            lang,
+            StrKey::ModalCloseTabRowAgent,
+            &[("agent", agent_name.as_str()), ("status", status_lbl)],
+        );
+        detail_rows.push((row, true));
+    }
+    if guard.has_running_command {
+        let prog = guard
+            .program_name
+            .as_deref()
+            .unwrap_or_else(|| t(lang, StrKey::ModalCloseTabProgramGeneric));
+        let row = tf(lang, StrKey::ModalCloseTabRowProgram, &[("program", prog)]);
+        detail_rows.push((row, true));
+    }
+    if let Some(cwd) = &guard.cwd {
+        let row = tf(
+            lang,
+            StrKey::ModalCloseTabRowDirectory,
+            &[("cwd", cwd.as_str())],
+        );
+        detail_rows.push((row, false));
+    }
+
+    let mut wrapped_details: Vec<(String, bool)> = Vec::new();
+    for (row, bold) in detail_rows {
+        for line in wrap_modal_text_with_advance(&row, preview_inner_w, detail_scale, ui_char_w) {
+            wrapped_details.push((line, bold));
+        }
+    }
+
+    let detail_gap = if wrapped_details.is_empty() { 0.0 } else { 8.0 };
+    let needed_h = (header_off
+        + (prompt_lines.len().max(1) as f32) * prompt_lh
+        + detail_gap
+        + (wrapped_details.len() as f32) * detail_lh
+        + 16.0
+        + btn_h
+        + 12.0)
+        .max(168.0);
+
+    let modal_rect = clamp_modal_rect(desired_w, needed_h, input.win_w, input.win_h);
+    let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
+    let cancel_lbl = t(lang, StrKey::CommonCancel);
+    let confirm_lbl = t(lang, StrKey::ModalCloseTabConfirmBtn);
+    let max_each = ((inner_w - 8.0) * 0.5).max(0.0);
+    let cancel_w = measure_button_width_scaled(cancel_lbl, false, 88.0, max_each, ui_char_w);
+    let confirm_w = measure_button_width_scaled(confirm_lbl, false, 108.0, max_each, ui_char_w);
+    let btn_y = (modal_rect.bottom() - btn_h - 12.0).max(modal_rect.y + header_off + prompt_lh);
+
+    let mut static_labels = Vec::with_capacity(prompt_lines.len() + wrapped_details.len());
+    let mut y = modal_rect.y + header_off;
+    for (idx, line) in prompt_lines.into_iter().enumerate() {
+        if idx > 0 && y + prompt_lh * 0.75 > btn_y - 4.0 {
+            break;
+        }
+        static_labels.push(ModalLabelVisual {
+            x: modal_rect.x + pad,
+            y,
+            max_w: inner_w,
+            text: line,
+            bold: false,
+            muted: false,
+            danger: false,
+            scale: prompt_scale,
+        });
+        y += prompt_lh;
+    }
+    if !wrapped_details.is_empty() {
+        y += 6.0;
+        for (line, bold) in wrapped_details {
+            if y + detail_lh * 0.75 > btn_y - 4.0 {
+                break;
+            }
+            static_labels.push(ModalLabelVisual {
+                x: modal_rect.x + pad,
+                y,
+                max_w: inner_w,
+                text: line,
+                bold,
+                muted: !bold,
+                danger: false,
+                scale: detail_scale,
+            });
+            y += detail_lh;
+        }
+    }
+
+    let confirm_act = ModalAction::CloseTabConfirm(tab_id.to_string());
+    let static_buttons = vec![
+        ModalButtonVisual {
+            rect: RectF::new(
+                modal_rect.right() - confirm_w - cancel_w - 20.0,
+                btn_y,
+                cancel_w,
+                btn_h,
+            ),
+            label: cancel_lbl.to_string(),
+            target: ModalAction::CloseTabCancel,
+            enabled: true,
+            active: false,
+            hovered: is_modal_hovered(input.hovered_target, &ModalAction::CloseTabCancel),
+            danger: false,
+            ui_icon: None,
+            checkbox: None,
+        },
+        ModalButtonVisual {
+            rect: RectF::new(modal_rect.right() - confirm_w - 12.0, btn_y, confirm_w, btn_h),
+            label: confirm_lbl.to_string(),
+            target: confirm_act.clone(),
+            enabled: true,
+            active: false,
+            hovered: is_modal_hovered(input.hovered_target, &confirm_act),
+            danger: true,
+            ui_icon: None,
+            checkbox: None,
+        },
+    ];
+
+    ModalLayout {
+        backdrop_dismissible: false,
+        modal_rect,
+        title: t(lang, StrKey::ModalCloseTabTitle).to_string(),
         close_button: None,
         sidebar_rect: None,
         static_cards: Vec::new(),

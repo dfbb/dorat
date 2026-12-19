@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::config::ConfirmCloseTabMode;
 use crate::grid::{MIN_COLS, MIN_ROWS};
 use crate::history_format::{atomic_write_bytes, generate_tab_uuid_v4, is_safe_tab_id};
 use crate::icons::{DEFAULT_WORKSPACE_ICON_ID, normalize_workspace_icon_id};
@@ -120,6 +121,128 @@ impl TabStatusIcon {
             return Some(Self::ShellRunning);
         }
         Some(Self::ShellPrompt)
+    }
+}
+
+/// Structured context displayed in `ActiveModal::ConfirmCloseTab` & Web close confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseTabGuardInfo {
+    /// Present when `meta.agent_status` is `Working | Blocked | Idle`.
+    pub active_agent: Option<(String, TabAgentStatus)>,
+    /// Child foreground process name (ONLY when `foreground_is_child == true`) or active `task_name`.
+    /// Never populated with an idle root shell name like `"zsh"`.
+    pub program_name: Option<String>,
+    /// `true` when CLI is actively running (`foreground_is_child || shell_state == Running || high_output || task_state in Working|Blocked`).
+    pub has_running_command: bool,
+    /// Trimmed non-empty working directory from `meta.cwd`.
+    pub cwd: Option<String>,
+    /// `true` when triggered solely by `ConfirmCloseTabMode::Always` with no active agent or command.
+    pub always_only: bool,
+}
+
+/// Determines whether closing `meta` should be guarded under `mode`, returning structured
+/// context (active Coding Agent, running child program, and working directory) when confirmation
+/// is required.
+pub fn tab_close_guard_info(
+    meta: &TabMeta,
+    mode: ConfirmCloseTabMode,
+) -> Option<CloseTabGuardInfo> {
+    if mode == ConfirmCloseTabMode::Never {
+        return None;
+    }
+
+    let cwd = meta
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let (active_agent, program_name, has_running_command) =
+        if meta.exit_state == TabExitState::Running {
+            let rt = &meta.runtime_status;
+            let active_agent = match meta.agent_status {
+                TabAgentStatus::Working | TabAgentStatus::Blocked | TabAgentStatus::Idle => {
+                    let name = rt
+                        .active_agent_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Coding Agent")
+                        .to_string();
+                    Some((name, meta.agent_status))
+                }
+                TabAgentStatus::None | TabAgentStatus::Done | TabAgentStatus::Error => None,
+            };
+
+            let task_active = matches!(rt.task_state, TaskState::Working | TaskState::Blocked);
+            let has_running_command = rt.foreground_is_child
+                || rt.shell_state == ShellState::Running
+                || rt.high_output
+                || task_active;
+
+            let program_name = if rt.foreground_is_child {
+                rt.foreground_process
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            } else {
+                None
+            }
+            .or_else(|| {
+                if task_active {
+                    rt.task_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                } else {
+                    None
+                }
+            });
+
+            (active_agent, program_name, has_running_command)
+        } else {
+            (None, None, false)
+        };
+
+    let has_active_work = active_agent.is_some() || has_running_command;
+
+    match mode {
+        ConfirmCloseTabMode::Never => None,
+        ConfirmCloseTabMode::RunningProcess => {
+            if has_active_work {
+                Some(CloseTabGuardInfo {
+                    active_agent,
+                    program_name,
+                    has_running_command,
+                    cwd,
+                    always_only: false,
+                })
+            } else {
+                None
+            }
+        }
+        ConfirmCloseTabMode::Always => {
+            if has_active_work {
+                Some(CloseTabGuardInfo {
+                    active_agent,
+                    program_name,
+                    has_running_command,
+                    cwd,
+                    always_only: false,
+                })
+            } else {
+                Some(CloseTabGuardInfo {
+                    active_agent: None,
+                    program_name: None,
+                    has_running_command: false,
+                    cwd,
+                    always_only: true,
+                })
+            }
+        }
     }
 }
 
@@ -868,13 +991,13 @@ impl WorkspaceStore {
         self.create_tab_after(ws_id, cwd, None)
     }
 
-    /// Creates a new tab inside `ws_id`, inserting it immediately after `after_tab_id` when
-    /// found in `ws.tab_ids`, or appending it to the end otherwise.
-    pub fn create_tab_after(
+    /// Creates a new tab inside `ws_id`, inserting it at `insert_index` (clamped to the end)
+    /// when `Some`, or appending it to the end when `None`.
+    pub fn create_tab_at(
         &mut self,
         ws_id: &str,
         cwd: Option<String>,
-        after_tab_id: Option<&str>,
+        insert_index: Option<usize>,
     ) -> Result<TabId, StoreError> {
         let ws_idx = self
             .workspaces
@@ -907,18 +1030,37 @@ impl WorkspaceStore {
         };
 
         let ws = &mut self.workspaces[ws_idx];
-        if let Some(after_id) = after_tab_id
-            && let Some(pos) = ws.tab_ids.iter().position(|id| id == after_id)
-        {
-            ws.tab_ids.insert(pos + 1, tab_id.clone());
-        } else {
-            ws.tab_ids.push(tab_id.clone());
+        match insert_index {
+            Some(idx) => {
+                let pos = idx.min(ws.tab_ids.len());
+                ws.tab_ids.insert(pos, tab_id.clone());
+            }
+            None => ws.tab_ids.push(tab_id.clone()),
         }
         ws.last_active_tab_id = Some(tab_id.clone());
         self.tabs.insert(tab_id.clone(), tab);
         self.bump_activity(ws_id);
 
         Ok(tab_id)
+    }
+
+    /// Creates a new tab inside `ws_id`, inserting it immediately after `after_tab_id` when
+    /// found in `ws.tab_ids`, or appending it to the end otherwise.
+    pub fn create_tab_after(
+        &mut self,
+        ws_id: &str,
+        cwd: Option<String>,
+        after_tab_id: Option<&str>,
+    ) -> Result<TabId, StoreError> {
+        let ws = self
+            .workspaces
+            .iter()
+            .find(|w| w.id == ws_id)
+            .ok_or_else(|| StoreError::WorkspaceNotFound(ws_id.to_string()))?;
+        let insert_index = after_tab_id
+            .and_then(|after_id| ws.tab_ids.iter().position(|id| id == after_id))
+            .map(|pos| pos + 1);
+        self.create_tab_at(ws_id, cwd, insert_index)
     }
 
     /// Closes a tab. NEVER auto-deletes any workspace (named or unnamed keep 0-tab empty state).
@@ -995,6 +1137,7 @@ impl WorkspaceStore {
         tab.exit_state = TabExitState::Running;
         tab.attention = false;
         tab.agent_status = TabAgentStatus::None;
+        tab.runtime_status = PaneRuntimeStatus::default();
         Ok(())
     }
 

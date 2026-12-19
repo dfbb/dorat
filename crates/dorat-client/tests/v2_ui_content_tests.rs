@@ -155,6 +155,7 @@ impl MockWsHarness {
                     tabs,
                     tab_sizes: BTreeMap::new(),
                     active_workspace_id: None,
+                    closed_tab_count: 0,
                 })
                 .unwrap();
                 let _ = sink.send(Message::Binary(encode_frame(&snap))).await;
@@ -439,6 +440,7 @@ fn test_modals_clamp_6pt_window_scroll_routing_and_inline_tab_rename_ime_rect() 
             tabs: vec![make_tab("t1", "ws1", "Shell")],
             tab_sizes: BTreeMap::new(),
             active_workspace_id: None,
+            closed_tab_count: 0,
         })
         .unwrap(),
     )
@@ -770,6 +772,7 @@ fn test_workspace_delete_guard_confirm_modal_and_empty_workspace_behavior() {
                 tabs: vec![],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: None,
+                closed_tab_count: 0,
             })
             .unwrap(),
         )
@@ -781,6 +784,7 @@ fn test_workspace_delete_guard_confirm_modal_and_empty_workspace_behavior() {
                 tabs: vec![],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: None,
+                closed_tab_count: 0,
             })
             .unwrap(),
         )
@@ -824,6 +828,7 @@ fn test_first_state_snapshot_honors_active_workspace_id_and_scrollback_sync() {
                 ],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: Some("ws2".to_string()),
+                closed_tab_count: 0,
             })
             .unwrap(),
         )
@@ -870,6 +875,7 @@ fn test_first_state_snapshot_honors_active_workspace_id_and_scrollback_sync() {
                 ],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: Some("ws1".to_string()),
+                closed_tab_count: 0,
             })
             .unwrap(),
         )
@@ -1102,6 +1108,7 @@ fn test_content_processor_osc8_wrapped_urls_cache_cap_and_tui_paired_release() {
             tabs: vec![make_tab("t1", "ws1", "Shell")],
             tab_sizes: BTreeMap::new(),
             active_workspace_id: None,
+            closed_tab_count: 0,
         })
         .unwrap(),
     )
@@ -1479,6 +1486,7 @@ fn test_modal_override_rolls_back_theme_and_font_previews_and_isolates_resize() 
                 tabs: vec![make_tab("t1", "ws1", "Shell")],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: None,
+                closed_tab_count: 0,
             })
             .unwrap(),
         )
@@ -1578,6 +1586,7 @@ fn test_active_tab_content_change_clears_stale_hovered_url_and_context_menu_cons
                 tabs: vec![make_tab("t1", "ws1", "Shell")],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: None,
+                closed_tab_count: 0,
             })
             .unwrap(),
         )
@@ -1706,6 +1715,7 @@ fn test_active_workspace_icon_index_tracks_switch_and_icon_picker() {
                 ],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: Some("ws1".to_string()),
+                closed_tab_count: 0,
             })
             .unwrap(),
         )
@@ -2016,12 +2026,14 @@ fn test_tab_status_updates_scene_icon_and_replaces_attention_dot() {
             tabs: vec![make_tab("t1", "ws1", "codex"), make_tab("t2", "ws1", "shell")],
             tab_sizes: BTreeMap::new(),
             active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
         })
         .unwrap(),
     )
     .unwrap();
 
-    // 1. Attention with TabAgentStatus::None renders the legacy 6px dot and no status icon.
+    // 1. Default idle tab with TabAgentStatus::None renders the static ShellPrompt CRT status icon
+    //    (replacing the legacy 6px dot) with zero animation timer.
     view.handle_server_frame(
         WireFrame::server_control(&ServerControl::TabAttention {
             tab_id: "t1".to_string(),
@@ -2172,6 +2184,7 @@ fn test_tab_status_updates_scene_icon_and_replaces_attention_dot() {
                 tabs: narrow_tabs,
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: Some("ws-narrow".to_string()),
+                closed_tab_count: 0,
             })
             .unwrap(),
         )
@@ -2232,6 +2245,7 @@ fn test_demand_only_animation_interval_and_render_key_invalidation() {
             ],
             tab_sizes: BTreeMap::new(),
             active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
         })
         .unwrap(),
     )
@@ -2775,6 +2789,7 @@ fn test_initial_startup_suppresses_empty_new_tab_flash_before_first_snapshot() {
                 tabs: vec![],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: Some("ws-empty".to_string()),
+                closed_tab_count: 0,
             })
             .unwrap(),
         )
@@ -2911,6 +2926,7 @@ fn test_settings_remote_login_logout_flip_and_save_on_success_remembered_url() {
                                 tabs: vec![make_tab("t1", "ws-ok", "Shell")],
                                 tab_sizes: BTreeMap::new(),
                                 active_workspace_id: Some("ws-ok".to_string()),
+                                closed_tab_count: 0,
                             }).unwrap();
                             let _ = ws.send(Message::Binary(encode_frame(&welcome))).await;
                             let _ = ws.send(Message::Binary(encode_frame(&snap))).await;
@@ -3629,6 +3645,7 @@ fn test_theme_browser_has_only_three_filter_buttons_and_no_card_badges() {
             tabs: vec![make_tab("t1", "ws1", "Shell")],
             tab_sizes: BTreeMap::new(),
             active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
         })
         .unwrap(),
     )
@@ -3884,6 +3901,7 @@ fn test_left_drag_release_auto_copies_and_preserves_selection() {
             tabs: vec![make_tab("t1", "ws1", "Shell")],
             tab_sizes: BTreeMap::new(),
             active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
         })
         .unwrap(),
     )
@@ -4301,6 +4319,7 @@ fn test_tab_crt_monitor_status_icons_and_agent_priority() {
         tabs: vec![tab],
         tab_sizes: BTreeMap::new(),
         active_workspace_id: Some("ws1".to_string()),
+        closed_tab_count: 0,
     };
     view.handle_server_frame(WireFrame::server_control(&snap).unwrap())
         .unwrap();
@@ -4618,4 +4637,55 @@ fn ssh_popover_keyboard_enter_connects_and_settings_ssh_crud_persists() {
     let after_edit = h.runtime.current_config();
     assert_eq!(after_edit.ssh_hosts.len(), 1);
     assert_eq!(after_edit.ssh_hosts[0].title, "Prod-2");
+}
+
+#[test]
+fn test_confirm_close_tab_second_shortcut_and_esc_in_runtime() {
+    use dorat_core::workspace::{PaneRuntimeStatus, ShellState};
+
+    let mut busy_tab = make_tab("t1", "ws1", "codex");
+    busy_tab.cwd = Some("/tmp/proj".to_string());
+    busy_tab.agent_status = TabAgentStatus::Working;
+    busy_tab.runtime_status = PaneRuntimeStatus {
+        shell_state: ShellState::Running,
+        foreground_process: Some("cargo".to_string()),
+        foreground_is_child: true,
+        active_agent_name: Some("Codex".to_string()),
+        ..PaneRuntimeStatus::default()
+    };
+
+    let h = MockWsHarness::spawn(
+        "close-guard-keys",
+        Config::default(),
+        vec![make_workspace("ws1", Some("Work"), &["t1"])],
+        vec![busy_tab],
+        b"running...",
+    );
+
+    // 1. First Cmd+W opens ConfirmCloseTab without sending CloseTab.
+    assert!(h.runtime.handle_key_event(KeyMods::SUPER, KeyCode::Char('w'), true));
+    assert!(h.runtime.has_open_modal());
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !h.received_controls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, ClientControl::CloseTab { .. })),
+        "first CloseTab shortcut must guard, not immediately close"
+    );
+
+    // 2. Escape dismisses ConfirmCloseTab cleanly with zero CloseTab sent.
+    assert!(h.runtime.handle_key_event(KeyMods::NONE, KeyCode::Escape, true));
+    assert!(!h.runtime.has_open_modal());
+
+    // 3. Re-open with Cmd+W, then press Cmd+W a SECOND time -> immediately sends CloseTab!
+    assert!(h.runtime.handle_key_event(KeyMods::SUPER, KeyCode::Char('w'), true));
+    assert!(h.runtime.has_open_modal());
+    assert!(h.runtime.handle_key_event(KeyMods::SUPER, KeyCode::Char('w'), true));
+    assert!(!h.runtime.has_open_modal());
+    assert!(h.wait_for_control(|c| matches!(
+        c,
+        ClientControl::CloseTab { tab_id } if tab_id == "t1"
+    )));
 }

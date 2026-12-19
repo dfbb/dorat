@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,7 +12,7 @@ use dorat_core::history_crypto::{
     HistoryCipher, HistoryCipherProvider, HistoryCryptoError, classify_crypto_error,
 };
 use dorat_core::history_format::{
-    WalFrameKind, decode_checkpoint_with_cipher,
+    WalFrameKind, decode_checkpoint, decode_checkpoint_with_cipher,
     decode_pty_output_wal_payload, decode_resize_wal_payload, is_checkpoint_bytes_encrypted,
     read_wal_frames_and_repair_with_cipher, scan_wal_frames_and_repair_structural,
     validate_checkpoint_file,
@@ -1699,6 +1700,70 @@ impl TabSession {
             .clear();
         // 6. Re-enable WritePty & notification callbacks so live shell queries receive responses.
         let _ = inner.terminal.set_write_pty_enabled(true);
+    }
+
+    /// Hydrates any deferred on-disk history into memory (decrypting via `history_cipher_provider`
+    /// if encrypted) BEFORE closing a Dormant tab so `capture_primary_checkpoint` can produce a
+    /// plaintext `DCKP` snapshot for `ClosedLocalTabs` before `remove_tab_dir` deletes disk files.
+    pub fn hydrate_for_checkpoint_capture(&self) {
+        if self.is_closed() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_history_hydrated_locked(&mut inner);
+    }
+
+    /// Silently replays a plaintext `DCKP` checkpoint into a freshly created `TabSession` BEFORE
+    /// spawning its new login shell PTY, resetting all TUI modes and reflowing to `target_size`.
+    pub fn seed_reopened_checkpoint(
+        &self,
+        ckpt_bytes: &[u8],
+        target_size: TabGridSize,
+    ) -> io::Result<()> {
+        if ckpt_bytes.is_empty() {
+            return Ok(());
+        }
+        // Blueprint P1-1: ClosedLocalTabs ALWAYS stores plaintext DCKP (`flags == 0x00`).
+        let (hdr, raw_replay) = decode_checkpoint(ckpt_bytes)?;
+        let clamped_target = TabGridSize {
+            cols: target_size.cols.max(MIN_COLS),
+            rows: target_size.rows.max(MIN_ROWS),
+            cell_w_px: target_size.cell_w_px.max(1),
+            cell_h_px: target_size.cell_h_px.max(1),
+        };
+
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = inner.terminal.set_write_pty_enabled(false);
+        if hdr.cols > 0 && hdr.rows > 0 {
+            let nc = hdr.cols.max(MIN_COLS);
+            let nr = hdr.rows.max(MIN_ROWS);
+            let (cur_c, cur_r) = inner.terminal.size();
+            if (nc, nr) != (cur_c, cur_r) {
+                let _ = inner.terminal.resize(
+                    nc,
+                    nr,
+                    clamped_target.cell_w_px,
+                    clamped_target.cell_h_px,
+                );
+            }
+        }
+        inner.terminal.vt_write(&raw_replay);
+        self.reset_terminal_after_replay_locked(&mut inner, true);
+
+        let (cur_c, cur_r) = inner.terminal.size();
+        if (cur_c, cur_r) != (clamped_target.cols, clamped_target.rows)
+            || inner.size.cell_w_px != clamped_target.cell_w_px
+            || inner.size.cell_h_px != clamped_target.cell_h_px
+        {
+            let _ = inner.terminal.resize(
+                clamped_target.cols,
+                clamped_target.rows,
+                clamped_target.cell_w_px,
+                clamped_target.cell_h_px,
+            );
+        }
+        inner.size = clamped_target;
+        Ok(())
     }
 
     /// Discards any deferred disk history path (called when history cache is cleared or disabled).

@@ -365,6 +365,24 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentClipboardDecodeFailed => "Не удалось декодировать изображение из буфера обмена.",
         StrKey::AttachmentUploadCancelled => "Загрузка изображения отменена из-за закрытия соединения.",
 
+        // Track 4 + #23: Closed Tab Restore & Rich Close Guard
+        StrKey::KeyActionReopenClosedTab => "Открыть закрытую вкладку",
+        StrKey::SettingsConfirmCloseTabLabel => "Подтверждать закрытие вкладок",
+        StrKey::SettingsConfirmCloseNever => "Никогда",
+        StrKey::SettingsConfirmCloseRunning => "При активной работе",
+        StrKey::SettingsConfirmCloseAlways => "Всегда",
+        StrKey::ModalCloseTabTitle => "Закрыть вкладку?",
+        StrKey::ModalCloseTabPromptActive => "Закрытие «{title}» завершит активную работу в этой вкладке:",
+        StrKey::ModalCloseTabPromptAlways => "Закрыть вкладку «{title}»?",
+        StrKey::ModalCloseTabRowAgent => "Coding Agent: {agent} ({status})",
+        StrKey::ModalCloseTabAgentWorking => "Работает",
+        StrKey::ModalCloseTabAgentBlocked => "Ожидает ввода",
+        StrKey::ModalCloseTabAgentIdle => "Активен",
+        StrKey::ModalCloseTabRowProgram => "Программа: {program}",
+        StrKey::ModalCloseTabProgramGeneric => "Выполняется команда",
+        StrKey::ModalCloseTabRowDirectory => "Каталог: {cwd}",
+        StrKey::ModalCloseTabConfirmBtn => "Закрыть вкладку",
+
         // Track 5: Scrollback Encryption
         StrKey::SettingsHistoryEncryptOn => "Шифрование истории экрана: Вкл",
         StrKey::SettingsHistoryEncryptOff => "Шифрование истории экрана: Выкл",

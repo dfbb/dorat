@@ -17,6 +17,11 @@ import {
     createInitialViewState,
     reconcileStateSnapshot,
     applyTabStatusMessage,
+    resolveTabStatusIcon,
+    createDesktopNotificationManager,
+    performReopenClosedTab,
+    shouldConfirmCloseTab,
+    describeCloseTabGuard,
     computeActiveStatusAnimIntervalMs,
     createTabStripController,
     sanitizeTabDisplayTitle,
@@ -24,9 +29,6 @@ import {
     formatWorkspaceLabel,
     copyTextToClipboard,
     performCreateTab,
-    normalizeTaskState,
-    resolveTabStatusIcon,
-    createDesktopNotificationManager,
 } from "../js/app.js";
 import { createTerminalPane } from "../js/terminal.js";
 
@@ -1300,3 +1302,175 @@ test("createDesktopNotificationManager overwrites slots by tag, includes subtitl
     assert.equal(n3.closed, true);
 });
 
+test("performReopenClosedTab and reconcileStateSnapshot track closed_tab_count and reopened tab switching", () => {
+    const state = createInitialViewState();
+    reconcileStateSnapshot(state, {
+        workspaces: [
+            { id: "ws-1", name: "Main", tab_ids: ["tab-1"], last_active_tab_id: "tab-1" },
+        ],
+        tabs: [{ id: "tab-1", workspace_id: "ws-1", title: "zsh" }],
+        active_workspace_id: "ws-1",
+        closed_tab_count: 0,
+    });
+
+    const sent = [];
+    const target = { cols: 120, rows: 40, cell_w_px: 9, cell_h_px: 18 };
+    assert.equal(state.closedTabCount, 0);
+    assert.equal(performReopenClosedTab(state, target, (m) => sent.push(m)), false);
+    assert.equal(sent.length, 0);
+
+    reconcileStateSnapshot(state, {
+        workspaces: [
+            { id: "ws-1", name: "Main", tab_ids: ["tab-1"], last_active_tab_id: "tab-1" },
+        ],
+        tabs: [{ id: "tab-1", workspace_id: "ws-1", title: "zsh" }],
+        active_workspace_id: "ws-1",
+        closed_tab_count: 3,
+    });
+    assert.equal(state.closedTabCount, 3);
+    assert.equal(performReopenClosedTab(state, target, (m) => sent.push(m)), true);
+    assert.deepEqual(sent[0], {
+        type: "reopen_closed_tab",
+        workspace_id: "ws-1",
+        cols: 120,
+        rows: 40,
+        cell_w_px: 9,
+        cell_h_px: 18,
+    });
+
+    // Pending reopened tab switches active workspace and tab upon next snapshot
+    state.pendingReopenedTabId = "tab-reopened";
+    reconcileStateSnapshot(state, {
+        workspaces: [
+            { id: "ws-1", name: "Main", tab_ids: ["tab-1"], last_active_tab_id: "tab-1" },
+            { id: "ws-2", name: "API", tab_ids: ["tab-reopened"], last_active_tab_id: "tab-reopened" },
+        ],
+        tabs: [
+            { id: "tab-1", workspace_id: "ws-1", title: "zsh" },
+            { id: "tab-reopened", workspace_id: "ws-2", title: "api" },
+        ],
+        active_workspace_id: "ws-1",
+        closed_tab_count: 2,
+    });
+    assert.equal(state.viewedWorkspaceId, "ws-2");
+    assert.equal(state.viewedTabId, "tab-reopened");
+    assert.equal(state.closedTabCount, 2);
+});
+
+test("shouldConfirmCloseTab and describeCloseTabGuard enforce P1-3 structured close guard and never show idle root shell", () => {
+    // 1. Idle running shell -> no confirmation
+    const idleShell = {
+        id: "t1",
+        cwd: "/Users/dev/project",
+        exit_state: { kind: "running" },
+        agent_status: "none",
+        runtime_status: {
+            shell_state: "prompt",
+            foreground_process: "zsh",
+            foreground_is_child: false,
+            high_output: false,
+            task_state: "none",
+        },
+    };
+    assert.equal(shouldConfirmCloseTab(idleShell), false);
+    assert.equal(describeCloseTabGuard(idleShell), null);
+
+    // 2. Exited tab -> no confirmation even if agent_status was working
+    assert.equal(
+        shouldConfirmCloseTab({
+            ...idleShell,
+            exit_state: { kind: "exited_abnormal", code: 1 },
+            agent_status: "working",
+        }),
+        false,
+    );
+
+    // 3. Done / Error agent without running command -> no confirmation
+    assert.equal(shouldConfirmCloseTab({ ...idleShell, agent_status: "done" }), false);
+    assert.equal(shouldConfirmCloseTab({ ...idleShell, agent_status: "error" }), false);
+
+    // 4. Active Coding Agent + child process + cwd -> all 3 structured rows
+    const activeAgentAndChild = {
+        id: "t2",
+        cwd: "/Users/dev/dorat",
+        exit_state: { kind: "running" },
+        agent_status: "blocked",
+        runtime_status: {
+            active_agent_name: "Claude Code",
+            foreground_process: "cargo",
+            foreground_is_child: true,
+            shell_state: "running",
+            high_output: false,
+            task_state: "none",
+        },
+    };
+    assert.equal(shouldConfirmCloseTab(activeAgentAndChild), true);
+    const guard1 = describeCloseTabGuard(activeAgentAndChild);
+    assert.deepEqual(guard1.activeAgent, { name: "Claude Code", status: "blocked" });
+    assert.equal(guard1.programName, "cargo");
+    assert.equal(guard1.cwd, "/Users/dev/dorat");
+    assert.match(guard1.rows.agent, /Claude Code/);
+    assert.match(guard1.rows.program, /cargo/);
+    assert.match(guard1.rows.directory, /\/Users\/dev\/dorat/);
+
+    // 5. Running shell command WITHOUT foreground_is_child -> NEVER shows "zsh"; uses generic program text
+    const shellRunningNoChild = {
+        id: "t3",
+        cwd: "/tmp/work",
+        exit_state: { kind: "running" },
+        agent_status: "none",
+        runtime_status: {
+            foreground_process: "zsh",
+            foreground_is_child: false,
+            shell_state: "running",
+            high_output: false,
+            task_state: "none",
+        },
+    };
+    const guard2 = describeCloseTabGuard(shellRunningNoChild);
+    assert.ok(guard2);
+    assert.equal(guard2.activeAgent, null);
+    assert.equal(guard2.programName, null);
+    assert.equal(guard2.hasRunningCommand, true);
+    assert.doesNotMatch(guard2.rows.program, /zsh/i);
+    assert.match(guard2.rows.program, /Running command/);
+
+    // 6. Active task_state without child uses task_name; idle agent defaults to "Coding Agent"
+    const taskAndDefaultAgent = {
+        id: "t4",
+        cwd: "",
+        exit_state: { kind: "running" },
+        agent_status: "idle",
+        runtime_status: {
+            foreground_process: "bash",
+            foreground_is_child: false,
+            shell_state: "prompt",
+            high_output: false,
+            task_state: "working",
+            task_name: "pytest",
+        },
+    };
+    const guard3 = describeCloseTabGuard(taskAndDefaultAgent);
+    assert.deepEqual(guard3.activeAgent, { name: "Coding Agent", status: "idle" });
+    assert.equal(guard3.programName, "pytest");
+    assert.equal(guard3.cwd, null);
+    assert.equal(guard3.rows.directory, null);
+    assert.match(guard3.rows.agent, /Coding Agent/);
+    assert.match(guard3.rows.program, /pytest/);
+
+    // 7. High output triggers close guard without exposing root shell
+    assert.equal(
+        shouldConfirmCloseTab({
+            ...idleShell,
+            runtime_status: { ...idleShell.runtime_status, high_output: true },
+        }),
+        true,
+    );
+
+    // 8. Verify index.html wires #reopen-tab-btn and #confirm-close-tab-modal offline
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const htmlSrc = fs.readFileSync(path.join(dir, "..", "index.html"), "utf8");
+    assert.match(htmlSrc, /id="reopen-tab-btn"/);
+    assert.match(htmlSrc, /id="confirm-close-tab-modal"/);
+    assert.doesNotMatch(htmlSrc, /https?:\/\//i);
+});

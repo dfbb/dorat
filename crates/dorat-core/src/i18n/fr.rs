@@ -365,6 +365,24 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentClipboardDecodeFailed => "Impossible de décoder l'image du presse-papiers.",
         StrKey::AttachmentUploadCancelled => "Envoi d'image annulé car la connexion a été fermée.",
 
+        // Track 4 + #23: Closed Tab Restore & Rich Close Guard
+        StrKey::KeyActionReopenClosedTab => "Rouvrir l'onglet fermé",
+        StrKey::SettingsConfirmCloseTabLabel => "Confirmer la fermeture d'onglet",
+        StrKey::SettingsConfirmCloseNever => "Jamais",
+        StrKey::SettingsConfirmCloseRunning => "Si actif",
+        StrKey::SettingsConfirmCloseAlways => "Toujours",
+        StrKey::ModalCloseTabTitle => "Fermer l'onglet ?",
+        StrKey::ModalCloseTabPromptActive => "La fermeture de « {title} » mettra fin aux tâches actives dans cet onglet :",
+        StrKey::ModalCloseTabPromptAlways => "Fermer l'onglet « {title} » ?",
+        StrKey::ModalCloseTabRowAgent => "Coding Agent : {agent} ({status})",
+        StrKey::ModalCloseTabAgentWorking => "En cours",
+        StrKey::ModalCloseTabAgentBlocked => "En attente d'entrée",
+        StrKey::ModalCloseTabAgentIdle => "Actif",
+        StrKey::ModalCloseTabRowProgram => "Programme : {program}",
+        StrKey::ModalCloseTabProgramGeneric => "Commande en cours",
+        StrKey::ModalCloseTabRowDirectory => "Répertoire : {cwd}",
+        StrKey::ModalCloseTabConfirmBtn => "Fermer l'onglet",
+
         // Track 5: Scrollback Encryption
         StrKey::SettingsHistoryEncryptOn => "Chiffrement de l'historique d'écran : Activé",
         StrKey::SettingsHistoryEncryptOff => "Chiffrement de l'historique d'écran : Désactivé",

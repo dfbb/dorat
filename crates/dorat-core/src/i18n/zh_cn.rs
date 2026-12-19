@@ -365,6 +365,24 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentClipboardDecodeFailed => "剪贴板图片解码失败。",
         StrKey::AttachmentUploadCancelled => "连接已断开，图片上传已取消。",
 
+        // Track 4 + #23: Closed Tab Restore & Rich Close Guard
+        StrKey::KeyActionReopenClosedTab => "重新打开已关闭的标签页",
+        StrKey::SettingsConfirmCloseTabLabel => "关闭标签页前确认",
+        StrKey::SettingsConfirmCloseNever => "从不",
+        StrKey::SettingsConfirmCloseRunning => "有任务运行时",
+        StrKey::SettingsConfirmCloseAlways => "始终确认",
+        StrKey::ModalCloseTabTitle => "关闭标签页？",
+        StrKey::ModalCloseTabPromptActive => "关闭“{title}”将终止该标签页中正在运行的任务：",
+        StrKey::ModalCloseTabPromptAlways => "确定要关闭标签页“{title}”吗？",
+        StrKey::ModalCloseTabRowAgent => "Coding Agent：{agent}（{status}）",
+        StrKey::ModalCloseTabAgentWorking => "运行中",
+        StrKey::ModalCloseTabAgentBlocked => "等待输入",
+        StrKey::ModalCloseTabAgentIdle => "运行就绪",
+        StrKey::ModalCloseTabRowProgram => "运行程序：{program}",
+        StrKey::ModalCloseTabProgramGeneric => "正在执行命令",
+        StrKey::ModalCloseTabRowDirectory => "运行目录：{cwd}",
+        StrKey::ModalCloseTabConfirmBtn => "关闭标签页",
+
         // Track 5: Scrollback Encryption
         StrKey::SettingsHistoryEncryptOn => "静态加密屏幕滚动历史：已开启",
         StrKey::SettingsHistoryEncryptOff => "静态加密屏幕滚动历史：已关闭",

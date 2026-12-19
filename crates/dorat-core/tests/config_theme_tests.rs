@@ -1470,3 +1470,38 @@ infra = "invalid"
     assert!(!loaded.tasks.is_family_enabled(TaskFamily::Builds));
     assert!(loaded.tasks.is_family_enabled(TaskFamily::Prompts));
 }
+
+#[test]
+fn test_confirm_close_tab_config_lenient_and_in_place_patch() {
+    use dorat_core::config::ConfirmCloseTabMode;
+
+    assert_eq!(Config::default().confirm_close_tab, ConfirmCloseTabMode::RunningProcess);
+
+    let (never_cfg, w1) = parse_config_lenient("confirm_close_tab = \"never\"\n");
+    assert!(w1.is_empty());
+    assert_eq!(never_cfg.confirm_close_tab, ConfirmCloseTabMode::Never);
+
+    let (always_cfg, w2) = parse_config_lenient("confirm_close_tab = \"always\"\n");
+    assert!(w2.is_empty());
+    assert_eq!(always_cfg.confirm_close_tab, ConfirmCloseTabMode::Always);
+
+    let (bogus_cfg, w3) = parse_config_lenient("confirm_close_tab = \"bogus\"\n");
+    assert_eq!(bogus_cfg.confirm_close_tab, ConfirmCloseTabMode::RunningProcess);
+    assert!(w3.iter().any(|w| w.key == "confirm_close_tab"));
+
+    let tmp = TempDir::new("confirm-close");
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(&cfg_path, "# confirm guard\nconfirm_close_tab = \"running_process\" # inline\n").unwrap();
+    update_config_in_place_batch(
+        &cfg_path,
+        &Config::default(),
+        &[ConfigPatch::ConfirmCloseTab(ConfirmCloseTabMode::Always)],
+    )
+    .unwrap();
+    let raw = fs::read_to_string(&cfg_path).unwrap();
+    assert!(raw.contains("# confirm guard"));
+    assert!(raw.contains("# inline"));
+    let (loaded, warns) = load_config_lenient(&cfg_path);
+    assert!(warns.is_empty());
+    assert_eq!(loaded.confirm_close_tab, ConfirmCloseTabMode::Always);
+}

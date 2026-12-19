@@ -612,6 +612,24 @@ pub enum StrKey {
     AttachmentClipboardDecodeFailed,
     AttachmentUploadCancelled,
 
+    // Track 4 + #23: Closed Tab Restore & Rich Close Guard (16)
+    KeyActionReopenClosedTab,
+    SettingsConfirmCloseTabLabel,
+    SettingsConfirmCloseNever,
+    SettingsConfirmCloseRunning,
+    SettingsConfirmCloseAlways,
+    ModalCloseTabTitle,
+    ModalCloseTabPromptActive,
+    ModalCloseTabPromptAlways,
+    ModalCloseTabRowAgent,
+    ModalCloseTabAgentWorking,
+    ModalCloseTabAgentBlocked,
+    ModalCloseTabAgentIdle,
+    ModalCloseTabRowProgram,
+    ModalCloseTabProgramGeneric,
+    ModalCloseTabRowDirectory,
+    ModalCloseTabConfirmBtn,
+
     // Track 5: Scrollback Encryption (3)
     SettingsHistoryEncryptOn,
     SettingsHistoryEncryptOff,
@@ -968,6 +986,24 @@ impl StrKey {
         Self::AttachmentLocalSaveFailed,
         Self::AttachmentClipboardDecodeFailed,
         Self::AttachmentUploadCancelled,
+
+        // Track 4 + #23: Closed Tab Restore & Rich Close Guard
+        Self::KeyActionReopenClosedTab,
+        Self::SettingsConfirmCloseTabLabel,
+        Self::SettingsConfirmCloseNever,
+        Self::SettingsConfirmCloseRunning,
+        Self::SettingsConfirmCloseAlways,
+        Self::ModalCloseTabTitle,
+        Self::ModalCloseTabPromptActive,
+        Self::ModalCloseTabPromptAlways,
+        Self::ModalCloseTabRowAgent,
+        Self::ModalCloseTabAgentWorking,
+        Self::ModalCloseTabAgentBlocked,
+        Self::ModalCloseTabAgentIdle,
+        Self::ModalCloseTabRowProgram,
+        Self::ModalCloseTabProgramGeneric,
+        Self::ModalCloseTabRowDirectory,
+        Self::ModalCloseTabConfirmBtn,
 
         // Track 5: Scrollback Encryption
         Self::SettingsHistoryEncryptOn,

@@ -365,6 +365,24 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::AttachmentClipboardDecodeFailed => "클립보드 이미지를 디코딩하지 못했습니다.",
         StrKey::AttachmentUploadCancelled => "연결이 닫혀 이미지 업로드가 취소되었습니다.",
 
+        // Track 4 + #23: Closed Tab Restore & Rich Close Guard
+        StrKey::KeyActionReopenClosedTab => "닫은 탭 다시 열기",
+        StrKey::SettingsConfirmCloseTabLabel => "탭 닫기 확인",
+        StrKey::SettingsConfirmCloseNever => "안 함",
+        StrKey::SettingsConfirmCloseRunning => "실행 중일 때",
+        StrKey::SettingsConfirmCloseAlways => "항상",
+        StrKey::ModalCloseTabTitle => "탭을 닫을까요?",
+        StrKey::ModalCloseTabPromptActive => "\"{title}\" 탭을 닫으면 실행 중인 작업이 종료됩니다:",
+        StrKey::ModalCloseTabPromptAlways => "\"{title}\" 탭을 닫을까요?",
+        StrKey::ModalCloseTabRowAgent => "Coding Agent: {agent} ({status})",
+        StrKey::ModalCloseTabAgentWorking => "작업 중",
+        StrKey::ModalCloseTabAgentBlocked => "입력 대기 중",
+        StrKey::ModalCloseTabAgentIdle => "활성",
+        StrKey::ModalCloseTabRowProgram => "프로그램: {program}",
+        StrKey::ModalCloseTabProgramGeneric => "명령 실행 중",
+        StrKey::ModalCloseTabRowDirectory => "디렉터리: {cwd}",
+        StrKey::ModalCloseTabConfirmBtn => "탭 닫기",
+
         // Track 5: Scrollback Encryption
         StrKey::SettingsHistoryEncryptOn => "스크롤백 저장 시 암호화: 켜짐",
         StrKey::SettingsHistoryEncryptOff => "스크롤백 저장 시 암호화: 꺼짐",

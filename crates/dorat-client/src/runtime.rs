@@ -34,7 +34,7 @@ use dorat_core::security::{
     MIN_REMOTE_PASSWORD_LEN, NormalizedRemoteUrl, SecurityError, format_remote_url_with_token,
     generate_remote_password, parse_remote_host_with_token,
 };
-use dorat_core::workspace::{TabId, WorkspaceId};
+use dorat_core::workspace::{TabId, WorkspaceId, tab_close_guard_info};
 use dorat_vt::{KeyInput, MouseInput, VtError};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use thiserror::Error;
@@ -834,9 +834,7 @@ impl ClientRuntime {
                     view.active_popover = PopoverKind::None;
                     view.context_menu = None;
                     view.icon_picker_workspace = None;
-                    if let Ok(f) = WireFrame::client_control(&ClientControl::CloseTab { tab_id }) {
-                        outbound.push(f);
-                    }
+                    self.request_close_tab(view, tab_id, &mut outbound, &mut new_actions);
                     view.mark_dirty();
                 }
                 HitTarget::EmptyStateNewTab => {
@@ -928,6 +926,7 @@ impl ClientRuntime {
             | ActiveModal::ThemeBrowser { .. }
             | ActiveModal::FontBrowser { .. }
             | ActiveModal::ConfirmDeleteWorkspace { .. }
+            | ActiveModal::ConfirmCloseTab { .. }
             | ActiveModal::ConfirmQuit { .. }
             | ActiveModal::ConfirmQuitStopServer
                 if !allow_dangerous_cancel =>
@@ -1920,6 +1919,56 @@ impl ClientRuntime {
                     actions,
                 );
             }
+            // Track 4 + #23: Accidental Close Guard
+            ModalAction::CloseTabConfirm(tab_id) => {
+                let mut eff = ViewEffects::default();
+                view.replace_active_modal(ActiveModal::None, &mut eff);
+                actions.extend(eff.actions);
+                if let Ok(f) = WireFrame::client_control(&ClientControl::CloseTab { tab_id }) {
+                    outbound.push(f);
+                }
+                view.mark_dirty();
+            }
+            ModalAction::CloseTabCancel => {
+                let mut eff = ViewEffects::default();
+                view.replace_active_modal(ActiveModal::None, &mut eff);
+                actions.extend(eff.actions);
+            }
+            ModalAction::SetConfirmCloseTabMode(mode) => {
+                self.persist_and_apply_config_patch(
+                    view,
+                    ConfigPatch::ConfirmCloseTab(mode),
+                    actions,
+                );
+            }
+        }
+    }
+
+    fn request_close_tab(
+        &self,
+        view: &mut WindowSessionView,
+        tab_id: TabId,
+        outbound: &mut Vec<WireFrame>,
+        actions: &mut Vec<ClientAction>,
+    ) {
+        if let Some(meta) = view.tabs.get(&tab_id)
+            && let Some(guard) = tab_close_guard_info(meta, view.local_config.confirm_close_tab)
+        {
+            let tab_title = meta.display_title().to_string();
+            let mut eff = ViewEffects::default();
+            view.replace_active_modal(
+                ActiveModal::ConfirmCloseTab {
+                    tab_id,
+                    tab_title,
+                    guard,
+                },
+                &mut eff,
+            );
+            actions.extend(eff.actions);
+            return;
+        }
+        if let Ok(f) = WireFrame::client_control(&ClientControl::CloseTab { tab_id }) {
+            outbound.push(f);
         }
     }
 
@@ -2764,6 +2813,23 @@ impl ClientRuntime {
                             }
                             return (true, view.dirty_gen() != before);
                         }
+                        Some(KeyActionId::CloseTab) => {
+                            if let ActiveModal::ConfirmCloseTab { tab_id, .. } = &view.active_modal
+                            {
+                                let tid = tab_id.clone();
+                                let (view_px, cell_px) = view.last_viewport_metrics();
+                                self.apply_modal_action(
+                                    view,
+                                    ModalAction::CloseTabConfirm(tid),
+                                    view_px,
+                                    cell_px,
+                                    &mut outbound,
+                                    &mut new_actions,
+                                    &mut trigger_shutdown,
+                                );
+                                return (true, view.dirty_gen() != before);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -2884,7 +2950,7 @@ impl ClientRuntime {
                 return (true, view.dirty_gen() != before);
             }
 
-            // 6. Global configurable keybindings (25 actions).
+            // 6. Global configurable keybindings (27 actions).
             if let Some(action) = view.local_config.keybindings.match_binding(mods, key) {
                 let handled = self.dispatch_keybinding_action(
                     view,
@@ -3079,6 +3145,9 @@ impl ClientRuntime {
                     ActiveModal::ConfirmDeleteWorkspace { workspace_id, .. } => {
                         Some(ModalAction::DeleteWorkspaceConfirm(workspace_id.clone()))
                     }
+                    ActiveModal::ConfirmCloseTab { tab_id, .. } => {
+                        Some(ModalAction::CloseTabConfirm(tab_id.clone()))
+                    }
                     ActiveModal::ConfirmQuit { .. } => Some(ModalAction::QuitKeepServerConfirm),
                     ActiveModal::ConfirmQuitStopServer => Some(ModalAction::QuitStopServerConfirm),
                     ActiveModal::ThemeBrowser { .. } => Some(ModalAction::ThemeBrowserConfirm),
@@ -3152,13 +3221,15 @@ impl ClientRuntime {
                 true
             }
             KeyActionId::CloseTab => {
-                // Safe no-op on 0-tab empty workspace.
-                if let Some(tab_id) = view.viewed_tab_id.clone()
-                    && let Ok(f) = WireFrame::client_control(&ClientControl::CloseTab { tab_id })
-                {
-                    outbound.push(f);
+                // Safe no-op on 0-tab empty workspace; triggers ConfirmCloseTab guard when needed.
+                if let Some(tab_id) = view.viewed_tab_id.clone() {
+                    self.request_close_tab(view, tab_id, outbound, actions);
                     view.mark_dirty();
                 }
+                true
+            }
+            KeyActionId::ReopenClosedTab => {
+                enqueue_reopen_closed_tab(view, view_px, cell_px, outbound);
                 true
             }
             KeyActionId::OpenSshMenu => {
@@ -3533,15 +3604,42 @@ impl ClientRuntime {
     }
 
     pub fn close_active_tab(&self) {
-        let tab_id = {
-            let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-            view.viewed_tab_id.clone()
-        };
-        if let Some(tab_id) = tab_id
-            && let Ok(f) = WireFrame::client_control(&ClientControl::CloseTab { tab_id })
-        {
-            let _ = self.outbound_tx.send(f);
+        let mut outbound = Vec::new();
+        let mut actions = Vec::new();
+        let dirtied = self.shared.with_view_mut(|view| {
+            let before = view.dirty_gen();
+            if let Some(tab_id) = view.viewed_tab_id.clone() {
+                self.request_close_tab(view, tab_id, &mut outbound, &mut actions);
+                view.mark_dirty();
+            }
+            view.dirty_gen() != before
+        });
+        self.enqueue_outbound(outbound);
+        let had_actions = !actions.is_empty();
+        if had_actions {
+            self.shared.push_actions(actions);
         }
+        if dirtied {
+            self.shared.push_action(ClientAction::Redraw);
+        }
+        if dirtied || had_actions {
+            self.shared.wake();
+        }
+    }
+
+    pub fn closed_tab_count(&self) -> usize {
+        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.closed_tab_count
+    }
+
+    pub fn reopen_closed_tab(&self) {
+        let mut outbound = Vec::new();
+        {
+            let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+            let (view_px, cell_px) = view.last_viewport_metrics();
+            enqueue_reopen_closed_tab(&view, view_px, cell_px, &mut outbound);
+        }
+        self.enqueue_outbound(outbound);
     }
 
     // --- Track 1: `+` Long-Press & SSH Popover Public API ---
@@ -3924,6 +4022,7 @@ fn apply_config_patch_in_memory(cfg: &mut Config, patch: ConfigPatch, is_macos: 
             cfg.scrollback_max_bytes = b.min(MAX_SCROLLBACK_MAX_BYTES);
         }
         ConfigPatch::Shell(s) => cfg.shell = s,
+        ConfigPatch::ConfirmCloseTab(m) => cfg.confirm_close_tab = m,
         ConfigPatch::HistoryEnabled(en) => cfg.history.enabled = en,
         ConfigPatch::HistoryEncryptScrollback(en) => cfg.history.encrypt_scrollback = en,
         ConfigPatch::HistoryScreenMaxLines(l) => {
@@ -4014,6 +4113,29 @@ fn enqueue_create_tab_with_options(
         }) {
             outbound.push(f);
         }
+    }
+}
+
+fn enqueue_reopen_closed_tab(
+    view: &WindowSessionView,
+    view_px: (f32, f32),
+    cell_px: (f32, f32),
+    outbound: &mut Vec<WireFrame>,
+) {
+    if view.closed_tab_count == 0 {
+        return;
+    }
+    let target = compute_desktop_target_grid(view_px.0, view_px.1, cell_px.0, cell_px.1);
+    let cw = cell_px.0.round().max(1.0) as u32;
+    let ch = cell_px.1.round().max(1.0) as u32;
+    if let Ok(f) = WireFrame::client_control(&ClientControl::ReopenClosedTab {
+        workspace_id: view.viewed_workspace_id.clone(),
+        cols: Some(target.cols),
+        rows: Some(target.rows),
+        cell_w_px: Some(cw),
+        cell_h_px: Some(ch),
+    }) {
+        outbound.push(f);
     }
 }
 

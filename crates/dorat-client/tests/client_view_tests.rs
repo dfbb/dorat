@@ -168,6 +168,7 @@ fn test_remote_snapshot_reapplies_local_theme_preserving_dynamic_osc() {
         tabs,
         tab_sizes: BTreeMap::new(),
         active_workspace_id: None,
+        closed_tab_count: 0,
     })
     .unwrap();
     let effects = view
@@ -666,6 +667,7 @@ fn test_box_drawing_graphemes_and_version_skew_fallback() {
         tabs: vec![make_tab("tab1", "ws1", "Shell")],
         tab_sizes: BTreeMap::new(),
         active_workspace_id: None,
+        closed_tab_count: 0,
     })
     .unwrap();
     let eff = skew_view.handle_server_frame(state).unwrap();
@@ -762,6 +764,7 @@ fn test_desktop_auto_resize_inverse_mouse_key_paste_and_selection() {
             },
         )]),
         active_workspace_id: None,
+        closed_tab_count: 0,
     })
     .unwrap();
     view.handle_server_frame(state).unwrap();
@@ -880,6 +883,7 @@ fn test_desktop_auto_resize_inverse_mouse_key_paste_and_selection() {
                 tabs: vec![make_tab("t1", "w1", "Main")],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: None,
+                closed_tab_count: 0,
             })
             .unwrap(),
         )
@@ -1026,6 +1030,7 @@ fn test_client_runtime_background_uds_roundtrip_and_secret_redaction() {
                 tabs: vec![make_tab("tab-a", "ws-a", "Shell")],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: None,
+                closed_tab_count: 0,
             })
             .unwrap();
             write_ipc_frame(&mut stream, &state).await.unwrap();
@@ -1321,6 +1326,7 @@ fn test_tab_resized_before_attach_does_not_skip_pty_output() {
                 },
             )]),
             active_workspace_id: None,
+            closed_tab_count: 0,
         })
         .unwrap()
     };
@@ -1691,6 +1697,7 @@ fn test_ui_scale_independence_topbar_hierarchy_and_terminal_top_padding() {
             tabs: vec![make_tab("t1", "w1", "Shell")],
             tab_sizes: BTreeMap::new(),
             active_workspace_id: None,
+            closed_tab_count: 0,
         })
         .unwrap(),
     )
@@ -1759,6 +1766,7 @@ fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize()
             tabs: vec![make_tab("t1", "ws1", "One"), make_tab("t2", "ws1", "Two")],
             tab_sizes: BTreeMap::new(),
             active_workspace_id: None,
+            closed_tab_count: 0,
         })
         .unwrap(),
     )
@@ -1836,6 +1844,7 @@ fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize()
                 tabs: vec![make_tab("tab-a", "ws-a", "Shell")],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: None,
+                closed_tab_count: 0,
             })
             .unwrap();
             write_ipc_frame(&mut stream, &snap).await.unwrap();
@@ -2132,6 +2141,7 @@ fn test_prepare_scene_two_phase_monotonic_contract_and_deferred_present() {
                 tabs: vec![make_tab("t1", "ws1", "Shell")],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: None,
+                closed_tab_count: 0,
             })
             .unwrap();
             sink.send(Message::Binary(encode_frame(&snap)))
@@ -2354,6 +2364,7 @@ fn test_send_key_and_send_paste_in_scrollback_bump_dirty_gen_and_scroll_bounds()
             tabs: vec![make_tab("t1", "ws1", "Shell")],
             tab_sizes: BTreeMap::new(),
             active_workspace_id: None,
+            closed_tab_count: 0,
         })
         .unwrap(),
     )
@@ -2431,6 +2442,7 @@ fn test_tab_resized_metadata_only_pty_resize_event_dedup_and_metrics_isolation()
             tabs: vec![make_tab("t1", "ws1", "Shell")],
             tab_sizes: BTreeMap::new(),
             active_workspace_id: None,
+            closed_tab_count: 0,
         })
         .unwrap(),
     )
@@ -2540,6 +2552,7 @@ fn test_server_restart_seq_gap_resync_all_ready_fallback_late_detach_and_sync_ou
             tabs: vec![make_tab("t1", "ws1", "One"), make_tab("t2", "ws1", "Two")],
             tab_sizes: BTreeMap::new(),
             active_workspace_id: None,
+            closed_tab_count: 0,
         })
         .unwrap(),
     )
@@ -2785,6 +2798,7 @@ fn test_icon_only_workspace_button_and_64_icon_picker() {
             tabs: vec![make_tab("t1", "ws-1", "Sh1"), make_tab("t2", "ws-2", "Sh2")],
             tab_sizes: BTreeMap::new(),
             active_workspace_id: None,
+            closed_tab_count: 0,
         })
         .unwrap(),
     )
@@ -3897,6 +3911,7 @@ fn test_local_echo_all_seven_scenarios() {
             tabs: vec![make_tab("t1", "ws-1", "Shell")],
             tab_sizes: BTreeMap::new(),
             active_workspace_id: Some("ws-1".to_string()),
+            closed_tab_count: 0,
         })
         .unwrap();
         let _ = view.handle_server_frame(snap).unwrap();
@@ -4161,6 +4176,7 @@ fn test_local_echo_all_seven_scenarios() {
                 tabs: vec![make_tab("t1", "ws-1", "Shell")],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: Some("ws-1".to_string()),
+                closed_tab_count: 0,
             })
             .unwrap(),
         )
@@ -4233,6 +4249,7 @@ fn test_local_echo_all_seven_scenarios() {
                 tabs: vec![make_tab("t1", "ws-l", "Shell")],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: Some("ws-l".to_string()),
+                closed_tab_count: 0,
             })
             .unwrap(),
         )
@@ -4401,6 +4418,7 @@ fn test_zero_rtt_auto_attach_match_and_mismatch_and_hello_flags() {
                 tabs: vec![make_tab("t1", "ws-1", "One"), make_tab("t2", "ws-1", "Two")],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: Some("ws-1".to_string()),
+                closed_tab_count: 0,
             })
             .unwrap(),
         )
@@ -4458,6 +4476,7 @@ fn test_zero_rtt_auto_attach_match_and_mismatch_and_hello_flags() {
                 tabs: vec![make_tab("t1", "ws-1", "One")],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: Some("ws-1".to_string()),
+                closed_tab_count: 0,
             })
             .unwrap(),
         )
@@ -4809,6 +4828,7 @@ fn test_remote_server_stopped_host_disabled_and_ws_1008_revocation_recovery() {
                     tabs: vec![make_tab("t1", "ws-1", "Shell")],
                     tab_sizes: BTreeMap::new(),
                     active_workspace_id: Some("ws-1".to_string()),
+                    closed_tab_count: 0,
                 })
                 .unwrap(),
             )
@@ -4893,6 +4913,7 @@ fn test_remote_server_stopped_host_disabled_and_ws_1008_revocation_recovery() {
                 tabs: vec![make_tab("t1", "ws-r", "Shell")],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: Some("ws-r".to_string()),
+                closed_tab_count: 0,
             })
             .unwrap();
             ws.send(Message::Binary(encode_frame(&welcome))).await.unwrap();
@@ -5846,6 +5867,7 @@ fn test_new_tab_action_sends_source_tab_id_only_when_active_tab_in_workspace() {
                 tabs: vec![tab1],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: Some("ws1".to_string()),
+                closed_tab_count: 0,
             })
             .unwrap();
             write_ipc_frame(&mut stream, &snap).await.unwrap();
@@ -5991,6 +6013,7 @@ fn test_state_snapshot_attach_omits_unmeasured_viewport_metrics_and_includes_mea
             tabs: vec![make_tab("t1", "ws-1", "One")],
             tab_sizes: BTreeMap::new(),
             active_workspace_id: Some("ws-1".to_string()),
+            closed_tab_count: 0,
         })
         .unwrap()
     };
@@ -6064,6 +6087,7 @@ fn test_cross_screen_shift_click_selection_extend_shrink_and_autocopy() {
                 tabs: vec![make_tab("t1", "w1", "Main")],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: Some("w1".to_string()),
+                closed_tab_count: 0,
             })
             .unwrap(),
         )
@@ -6420,6 +6444,7 @@ fn test_double_click_word_url_triple_click_line_and_drag_selection() {
                 tabs: vec![make_tab("t1", "w1", "Main")],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: Some("w1".to_string()),
+                closed_tab_count: 0,
             })
             .unwrap(),
         )
@@ -6875,6 +6900,7 @@ fn test_notification_slot_tracked_and_withdrawn_on_focus_tab_switch_status_clear
             tabs: vec![make_tab("t1", "ws1", "codex"), make_tab("t2", "ws1", "build")],
             tab_sizes: BTreeMap::new(),
             active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
         })
         .unwrap(),
     )
@@ -6981,4 +7007,152 @@ fn test_notification_slot_tracked_and_withdrawn_on_focus_tab_switch_status_clear
     assert!(cfg_pending.contains(&ClientAction::WithdrawNotifications(vec![
         "dorat-agent-t1".to_string()
     ])));
+}
+
+#[test]
+fn test_state_snapshot_tracks_closed_tab_count_and_tab_reopened_switches_requester_only() {
+    let mut requester =
+        WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    let mut other_win =
+        WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+
+    let snap = WireFrame::server_control(&ServerControl::StateSnapshot {
+        workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
+        tabs: vec![make_tab("t1", "ws1", "shell")],
+        tab_sizes: BTreeMap::new(),
+        active_workspace_id: Some("ws1".to_string()),
+        closed_tab_count: 2,
+    })
+    .unwrap();
+    requester.handle_server_frame(snap.clone()).unwrap();
+    other_win.handle_server_frame(snap).unwrap();
+    assert_eq!(requester.closed_tab_count, 2);
+    assert_eq!(other_win.closed_tab_count, 2);
+
+    // Server broadcasts updated snapshot with restored tab t2, then unicasts TabReopened ONLY to requester.
+    let snap2 = WireFrame::server_control(&ServerControl::StateSnapshot {
+        workspaces: vec![make_workspace("ws1", Some("Work"), &["t1", "t2"])],
+        tabs: vec![make_tab("t1", "ws1", "shell"), make_tab("t2", "ws1", "restored")],
+        tab_sizes: BTreeMap::new(),
+        active_workspace_id: Some("ws1".to_string()),
+        closed_tab_count: 1,
+    })
+    .unwrap();
+    requester.handle_server_frame(snap2.clone()).unwrap();
+    other_win.handle_server_frame(snap2).unwrap();
+
+    let eff = requester
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::TabReopened {
+                workspace_id: "ws1".to_string(),
+                tab_id: "t2".to_string(),
+                closed_tab_count: 1,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(requester.viewed_tab_id.as_deref(), Some("t2"));
+    assert_eq!(requester.closed_tab_count, 1);
+    assert!(eff.outbound.iter().any(|f| matches!(
+        f.parse_client_control(),
+        Ok(Some(ClientControl::AttachTab { tab_id, .. })) if tab_id == "t2"
+    )));
+    // Non-requester window keeps focus on t1!
+    assert_eq!(other_win.viewed_tab_id.as_deref(), Some("t1"));
+}
+
+#[test]
+fn test_confirm_close_tab_structured_rows_and_auto_dismiss_when_tab_vanishes() {
+    use dorat_client::{ActiveModal, ModalAction, ModalLayoutInput, compute_modal_layout};
+    use dorat_core::config::ConfirmCloseTabMode;
+    use dorat_core::workspace::{PaneRuntimeStatus, ShellState, tab_close_guard_info};
+
+    let mut tab = make_tab("t1", "ws1", "claude");
+    tab.cwd = Some("/Users/dev/project".to_string());
+    tab.agent_status = TabAgentStatus::Working;
+    tab.runtime_status = PaneRuntimeStatus {
+        shell_state: ShellState::Running,
+        foreground_process: Some("cargo".to_string()),
+        foreground_is_child: true,
+        active_agent_name: Some("Claude Code".to_string()),
+        ..PaneRuntimeStatus::default()
+    };
+
+    let guard = tab_close_guard_info(&tab, ConfirmCloseTabMode::RunningProcess)
+        .expect("working agent + child process must trigger guard");
+    assert_eq!(
+        guard.active_agent,
+        Some(("Claude Code".to_string(), TabAgentStatus::Working))
+    );
+    assert_eq!(guard.program_name.as_deref(), Some("cargo"));
+    assert_eq!(guard.cwd.as_deref(), Some("/Users/dev/project"));
+
+    let modal = ActiveModal::ConfirmCloseTab {
+        tab_id: "t1".to_string(),
+        tab_title: "claude".to_string(),
+        guard,
+    };
+    let cfg = Config {
+        language: dorat_core::i18n::LanguagePreference::Fixed(dorat_core::i18n::Language::En),
+        ..Config::default()
+    };
+    let layout = compute_modal_layout(&ModalLayoutInput {
+        modal: &modal,
+        win_w: 800.0,
+        win_h: 600.0,
+        is_macos: true,
+        is_remote: false,
+        remote_host_label: None,
+        remote_listening: None,
+        remote_tunnel: &dorat_core::protocol::RemoteTunnelState::Disabled,
+        remote_tunnel_logs: &[],
+        connected_clients: 1,
+        history_dir_display: "~/.dorat/history",
+        config: &cfg,
+        resolved_theme_name: "Catppuccin Mocha",
+        status_message: None,
+        hovered_target: None,
+        ui_char_advance: 7.5,
+        ui_line_height: 20.0,
+    })
+    .expect("ConfirmCloseTab layout");
+
+    let all_text: String = layout
+        .static_labels
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all_text.contains("Claude Code"), "expected Coding Agent row: {all_text}");
+    assert!(all_text.contains("cargo"), "expected Program row: {all_text}");
+    assert!(
+        all_text.contains("/Users/dev/project"),
+        "expected Directory row: {all_text}"
+    );
+    assert!(layout
+        .static_buttons
+        .iter()
+        .any(|b| b.target == ModalAction::CloseTabConfirm("t1".to_string()) && b.danger));
+    assert!(layout
+        .static_buttons
+        .iter()
+        .any(|b| b.target == ModalAction::CloseTabCancel));
+
+    // When a subsequent StateSnapshot omits `t1`, the modal auto-dismisses cleanly.
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
+    let mut eff = dorat_client::ViewEffects::default();
+    view.replace_active_modal(modal, &mut eff);
+    assert!(matches!(view.active_modal, ActiveModal::ConfirmCloseTab { .. }));
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &[])],
+            tabs: vec![],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 1,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(view.active_modal, ActiveModal::None));
 }

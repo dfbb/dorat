@@ -1083,6 +1083,7 @@ async fn test_e2e_v2_cold_start_double_crash_histfile_wal_repair_delete_guard_an
             tabs,
             tab_sizes,
             active_workspace_id,
+            ..
         } => {
             assert_eq!(
                 workspaces.len(),
