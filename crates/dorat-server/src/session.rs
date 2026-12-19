@@ -1100,6 +1100,8 @@ pub struct TabSession {
     last_cwd_sample: Mutex<Option<Instant>>,
     last_sampled_os_cwd: Mutex<Option<PathBuf>>,
     agent_status_tracker: Mutex<TabAgentStatusTracker>,
+    pending_initial_command: Mutex<Option<(u64, String)>>,
+    launched_with_initial_command: AtomicBool,
     dormant: AtomicBool,
     closed: AtomicBool,
 }
@@ -1222,6 +1224,8 @@ impl TabSession {
             last_cwd_sample: Mutex::new(None),
             last_sampled_os_cwd: Mutex::new(None),
             agent_status_tracker: Mutex::new(TabAgentStatusTracker::new()),
+            pending_initial_command: Mutex::new(None),
+            launched_with_initial_command: AtomicBool::new(false),
             dormant: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         }))
@@ -1355,6 +1359,8 @@ impl TabSession {
             last_cwd_sample: Mutex::new(None),
             last_sampled_os_cwd: Mutex::new(None),
             agent_status_tracker: Mutex::new(TabAgentStatusTracker::new()),
+            pending_initial_command: Mutex::new(None),
+            launched_with_initial_command: AtomicBool::new(false),
             dormant: AtomicBool::new(true),
             closed: AtomicBool::new(false),
         }))
@@ -1618,6 +1624,50 @@ impl TabSession {
             .set_high_output_threshold(threshold_bytes_per_sec);
     }
 
+    /// Registers a single-shot initial command bound to `pty_gen` for OSC 133;A / fallback injection.
+    pub fn set_pending_initial_command(&self, pty_gen: u64, command: String) {
+        *self
+            .pending_initial_command
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((pty_gen, command));
+    }
+
+    /// Atomically takes the pending initial command ONLY if it matches `expected_gen`.
+    pub fn take_pending_initial_command_if_gen(&self, expected_gen: u64) -> Option<String> {
+        let mut guard = self
+            .pending_initial_command
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|(pty_gen, _)| *pty_gen == expected_gen)
+        {
+            guard.take().map(|(_, cmd)| cmd)
+        } else {
+            None
+        }
+    }
+
+    /// Cancels any un-injected pending initial command (on close, restart, or PTY exit).
+    pub fn clear_pending_initial_command(&self) {
+        *self
+            .pending_initial_command
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Permanently marks this tab as launched via an `initial_command` (e.g. SSH Quick Connect).
+    /// Sticky for the entire tab lifetime so closed-tab restore never resurrects a remote session
+    /// as a local shell (Blueprint P1-4).
+    pub fn mark_launched_with_initial_command(&self) {
+        self.launched_with_initial_command
+            .store(true, Ordering::Release);
+    }
+
+    pub fn was_launched_with_initial_command(&self) -> bool {
+        self.launched_with_initial_command.load(Ordering::Acquire)
+    }
+
     /// Evaluates a mutation on this tab's [`TabAgentStatusTracker`] off `TabInner` lock,
     /// skipping dormant and closed tabs.
     pub fn update_agent_status<F>(
@@ -1797,10 +1847,12 @@ impl TabSession {
         std::mem::replace(&mut *guard, pty)
     }
 
-    /// Marks this tab closed, clears subscribers, unblocks any blocked PTY writer thread
-    /// via `pty.shutdown()`, and extracts the current `PtyHandle` for asynchronous teardown.
+    /// Marks this tab closed, clears subscribers, cancels any pending initial command,
+    /// unblocks any blocked PTY writer thread via `pty.shutdown()`, and extracts the current
+    /// `PtyHandle` for asynchronous teardown.
     pub fn close_and_take_pty(&self) -> Option<Arc<PtyHandle>> {
         self.closed.store(true, Ordering::Release);
+        self.clear_pending_initial_command();
         self.ground_notify.notify_waiters();
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());

@@ -475,6 +475,8 @@ async fn test_http_dual_path_rate_limit_and_origin_enforcement() {
         rows: Some(25),
         cell_w_px: Some(8),
         cell_h_px: Some(16),
+        custom_title: None,
+        initial_command: None,
     })
     .unwrap();
     ws_stream
@@ -727,6 +729,8 @@ async fn test_ws_lazy_snapshot_history_and_config_password_rotation_kick() {
         rows: Some(25),
         cell_w_px: Some(8),
         cell_h_px: Some(16),
+        custom_title: None,
+        initial_command: None,
     })
     .unwrap();
     ws_stream

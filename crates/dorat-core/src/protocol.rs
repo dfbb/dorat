@@ -795,6 +795,10 @@ pub enum ClientControl {
         cell_w_px: Option<u32>,
         #[serde(default)]
         cell_h_px: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custom_title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_command: Option<String>,
     },
     UpdateWorkspace {
         workspace_id: WorkspaceId,
@@ -826,6 +830,10 @@ pub enum ClientControl {
         cell_w_px: Option<u32>,
         #[serde(default)]
         cell_h_px: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custom_title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_command: Option<String>,
     },
     CloseTab {
         tab_id: TabId,

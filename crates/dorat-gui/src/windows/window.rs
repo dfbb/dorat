@@ -874,6 +874,7 @@ struct WindowState {
     focused: bool,
     mouse_buttons_down: u8,
     terminal_mouse_captured: bool,
+    new_tab_press_captured: bool,
     pressed_caption_btn: Option<isize>,
     tracking_nc_mouse: bool,
     tracking_client_mouse: bool,
@@ -941,6 +942,7 @@ impl WindowState {
             focused: true,
             mouse_buttons_down: 0,
             terminal_mouse_captured: false,
+            new_tab_press_captured: false,
             pressed_caption_btn: None,
             tracking_nc_mouse: false,
             tracking_client_mouse: false,
@@ -2031,11 +2033,18 @@ impl WindowState {
                 (self.committed_cell_dip.1 * self.dpi_scale).max(1.0),
             );
         }
+        if !focused {
+            self.new_tab_press_captured = false;
+        }
         if let Some(rt) = &self.runtime {
             if !focused {
                 rt.on_modifiers_changed(KeyMods::NONE);
+                let _ = rt.cancel_new_tab_press();
             }
             rt.on_focus_change(focused, view_px, cell_px);
+        }
+        if !focused {
+            self.sync_status_anim_timer();
         }
         self.render_if_needed(false)
     }
@@ -2043,9 +2052,14 @@ impl WindowState {
     fn handle_capture_changed(&mut self) {
         let was_captured = self.terminal_mouse_captured;
         self.terminal_mouse_captured = false;
+        self.new_tab_press_captured = false;
         self.mouse_buttons_down = 0;
         self.dragging_tab_id = None;
         self.pressed_caption_btn = None;
+        if let Some(rt) = &self.runtime {
+            let _ = rt.cancel_new_tab_press();
+        }
+        self.sync_status_anim_timer();
         if was_captured {
             let (px, py) = self.last_mouse_px;
             self.forward_terminal_mouse(MouseAction::Release, Some(MouseButton::Left), px, py);
@@ -2467,6 +2481,19 @@ impl WindowState {
         // Handle chrome clicks on left button press.
         if button == MouseButton::Left {
             if pressed {
+                if target == HitTarget::NewTabButton {
+                    let (view_px, cell_px) = self.terminal_metrics_px();
+                    let started = self
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|rt| rt.begin_new_tab_press(view_px, cell_px));
+                    self.sync_status_anim_timer();
+                    if started {
+                        self.new_tab_press_captured = true;
+                        return MouseDeferred::SetCapture;
+                    }
+                    return MouseDeferred::None;
+                }
                 if !matches!(target, HitTarget::Terminal) {
                     if let HitTarget::Tab(ref tid) = target {
                         self.dragging_tab_id = Some(tid.clone());
@@ -2489,6 +2516,25 @@ impl WindowState {
                 self.terminal_mouse_captured = true;
                 deferred = MouseDeferred::SetCapture;
             } else {
+                if self.new_tab_press_captured
+                    || self
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|rt| rt.has_active_new_tab_press())
+                {
+                    let was_captured = self.new_tab_press_captured;
+                    self.new_tab_press_captured = false;
+                    let (view_px, cell_px) = self.terminal_metrics_px();
+                    if let Some(rt) = &self.runtime {
+                        let _ = rt.end_new_tab_press(target, view_px, cell_px);
+                    }
+                    self.sync_status_anim_timer();
+                    return if was_captured {
+                        MouseDeferred::ReleaseCapture
+                    } else {
+                        MouseDeferred::None
+                    };
+                }
                 if let Some(drag_id) = self.dragging_tab_id.take() {
                     if let Some(target_idx) = self
                         .last_chrome
@@ -2568,6 +2614,18 @@ impl WindowState {
         };
         if let Some(rt) = &self.runtime {
             rt.set_hovered_target(hovered);
+        }
+
+        if self
+            .runtime
+            .as_ref()
+            .is_some_and(|rt| rt.has_active_new_tab_press())
+        {
+            if let Some(rt) = &self.runtime {
+                let _ = rt.update_new_tab_press_hover(Some(hit));
+            }
+            self.sync_status_anim_timer();
+            return !self.tracking_client_mouse;
         }
 
         if self.dragging_tab_id.is_none()

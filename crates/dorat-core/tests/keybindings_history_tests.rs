@@ -276,9 +276,9 @@ new_tab = 42
 
 #[test]
 fn test_keybindings_25_actions_platform_defaults_equivalents_conflicts_and_toml_serde() {
-    assert_eq!(KeyActionId::ALL.len(), 25);
+    assert_eq!(KeyActionId::ALL.len(), 26);
     let keys: HashSet<&str> = KeyActionId::ALL.iter().map(|a| a.toml_key()).collect();
-    assert_eq!(keys.len(), 25);
+    assert_eq!(keys.len(), 26);
     for action in KeyActionId::ALL {
         assert_eq!(KeyActionId::from_toml_key(action.toml_key()), Some(action));
     }

@@ -176,6 +176,7 @@ pub enum PopoverKind {
     None,
     Workspace,
     Settings,
+    SshHosts,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,6 +206,9 @@ pub enum PopoverAction {
     StopServerConfirm,
     StopServerCancel,
     FitRemotePty,
+    // SSH Quick Connect popover actions
+    ConnectSshHost(usize),
+    OpenSshSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,6 +300,8 @@ pub struct ChromeViewState {
     pub inline_tab_rename: Option<InlineTabRename>,
     pub context_menu: Option<ContextMenuState>,
     pub hovered_url_spans: Vec<CellSpan>,
+    pub ssh_popover_selected_index: usize,
+    pub ssh_popover_scroll_offset: usize,
     pub config: Config,
     pub history_dir_display: String,
     pub is_macos: bool,
@@ -341,6 +347,8 @@ impl Default for ChromeViewState {
             inline_tab_rename: None,
             context_menu: None,
             hovered_url_spans: Vec::new(),
+            ssh_popover_selected_index: 0,
+            ssh_popover_scroll_offset: 0,
             config: Config::default(),
             history_dir_display: "~/.dorat/history".to_string(),
             is_macos: cfg!(target_os = "macos"),
@@ -604,7 +612,7 @@ impl ChromeLayout {
             sublabel: Some(t(lang, StrKey::ChromeNewTab).to_string()),
             target: HitTarget::NewTabButton,
             enabled: true,
-            active: false,
+            active: state.popover == PopoverKind::SshHosts,
             hovered: state.hovered_target.as_ref() == Some(&HitTarget::NewTabButton),
             danger: false,
             color_dot: None,
@@ -813,6 +821,14 @@ impl ChromeLayout {
             )),
             PopoverKind::Settings => Some(build_settings_popover(
                 settings_button.rect.x,
+                bar_h + 4.0,
+                win_w,
+                win_h,
+                state,
+                lang,
+            )),
+            PopoverKind::SshHosts => Some(build_ssh_hosts_popover(
+                new_tab_button.rect.right(),
                 bar_h + 4.0,
                 win_w,
                 win_h,
@@ -1507,6 +1523,102 @@ fn build_settings_popover(
         } else {
             t(lang, StrKey::ChromeSettings).to_string()
         },
+        notices,
+        items,
+    }
+}
+
+/// Computes the maximum number of SSH host rows that fit inside the `SshHosts` popover
+/// above the pinned bottom "Manage SSH Hosts..." button within `win_h`.
+pub fn max_visible_ssh_hosts(win_h: f32, anchor_y: f32, ui: &UiMetrics) -> usize {
+    let max_h = (win_h - anchor_y - 8.0).max(80.0);
+    let title_h = (ui.cell_h + 14.5).round().max(30.0);
+    let pad = 10.0_f32;
+    let gap = 4.0_f32;
+    let row_h = ui.row_h;
+    // Reserve space for title, divider gap before Manage button, Manage button row, and bottom pad.
+    let reserved = title_h + 4.0 + row_h + pad;
+    let avail = (max_h - reserved).max(0.0);
+    let per_row = (row_h + gap).max(1.0);
+    (avail / per_row).floor().max(1.0) as usize
+}
+
+fn build_ssh_hosts_popover(
+    new_tab_right_x: f32,
+    anchor_y: f32,
+    win_w: f32,
+    win_h: f32,
+    state: &ChromeViewState,
+    lang: Language,
+) -> PopoverLayout {
+    let ui = UiMetrics::from_font_size(state.config.ui_font_size);
+    let pop_w = (260.0 * ui.scale.clamp(1.0, 1.55)).min((win_w - 16.0).max(180.0));
+    let pop_x = (new_tab_right_x - pop_w).clamp(8.0, (win_w - pop_w - 8.0).max(8.0));
+    let pad = 10.0_f32;
+    let inner_w = (pop_w - pad * 2.0).max(0.0);
+    let row_h = ui.row_h;
+    let gap = 4.0_f32;
+    let title_h = (ui.cell_h + 14.5).round().max(30.0);
+    let notice_h = (ui.cell_h * 0.82 + 5.0).round().max(18.0);
+
+    let hosts = &state.config.ssh_hosts;
+    let selected = state.ssh_popover_selected_index.min(hosts.len());
+
+    let mut notices = Vec::new();
+    let mut items = Vec::new();
+    let mut y = anchor_y + title_h;
+
+    if hosts.is_empty() {
+        notices.push(t(lang, StrKey::ChromeSshEmptyHint).to_string());
+        y += notice_h + 4.0;
+    } else {
+        let max_vis = max_visible_ssh_hosts(win_h, anchor_y, &ui);
+        let max_offset = hosts.len().saturating_sub(max_vis);
+        let offset = state.ssh_popover_scroll_offset.min(max_offset);
+        let end = (offset + max_vis).min(hosts.len());
+        for (idx, host) in hosts.iter().enumerate().take(end).skip(offset) {
+            let target = HitTarget::PopoverItem(PopoverAction::ConnectSshHost(idx));
+            items.push(ChromeButton {
+                rect: RectF::new(pop_x + pad, y, inner_w, row_h),
+                label: host.title.clone(),
+                sublabel: None,
+                target: target.clone(),
+                enabled: true,
+                active: selected == idx,
+                hovered: state.hovered_target.as_ref() == Some(&target),
+                danger: false,
+                color_dot: None,
+                icon_index: Some(UiIconId::ExternalLink.index()),
+                icon_atlas: IconAtlasKind::Ui,
+            });
+            y += row_h + gap;
+        }
+    }
+
+    y += 4.0;
+    let manage_target = HitTarget::PopoverItem(PopoverAction::OpenSshSettings);
+    items.push(ChromeButton {
+        rect: RectF::new(pop_x + pad, y, inner_w, row_h),
+        label: t(lang, StrKey::ChromeSshManageHosts).to_string(),
+        sublabel: None,
+        target: manage_target.clone(),
+        enabled: true,
+        active: selected == hosts.len(),
+        hovered: state.hovered_target.as_ref() == Some(&manage_target),
+        danger: false,
+        color_dot: None,
+        icon_index: Some(UiIconId::Plus.index()),
+        icon_atlas: IconAtlasKind::Ui,
+    });
+    y += row_h + pad;
+
+    let max_h = (win_h - anchor_y - 8.0).max(80.0);
+    let pop_h = (y - anchor_y).min(max_h);
+
+    PopoverLayout {
+        kind: PopoverKind::SshHosts,
+        rect: RectF::new(pop_x, anchor_y, pop_w, pop_h),
+        title: t(lang, StrKey::ChromeSshQuickConnect).to_string(),
         notices,
         items,
     }

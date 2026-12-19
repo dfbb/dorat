@@ -728,6 +728,8 @@ async fn test_focus_or_aggregation_gated_by_mode_1004() {
             rows: None,
             cell_w_px: None,
             cell_h_px: None,
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -1179,6 +1181,8 @@ async fn test_named_workspace_restart_recovery_and_tab_restart_keeps_buffer() {
                 rows: None,
                 cell_w_px: None,
                 cell_h_px: None,
+                custom_title: None,
+                initial_command: None,
             },
         )
         .await
@@ -1207,6 +1211,8 @@ async fn test_named_workspace_restart_recovery_and_tab_restart_keeps_buffer() {
                 rows: None,
                 cell_w_px: None,
                 cell_h_px: None,
+                custom_title: None,
+                initial_command: None,
             },
         )
         .await
@@ -1891,6 +1897,8 @@ async fn test_admin_cmd_immune_to_concurrent_broadcasts_and_requires_hello_for_s
             rows: None,
             cell_w_px: None,
             cell_h_px: None,
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -2755,6 +2763,8 @@ async fn test_cold_start_restart_restores_all_workspaces_screen_history_alt_curs
                 rows: Some(34),
                 cell_w_px: Some(8),
                 cell_h_px: Some(16),
+                custom_title: None,
+                initial_command: None,
             },
         )
         .await
@@ -2780,6 +2790,8 @@ async fn test_cold_start_restart_restores_all_workspaces_screen_history_alt_curs
                 rows: None,
                 cell_w_px: None,
                 cell_h_px: None,
+                custom_title: None,
+                initial_command: None,
             },
         )
         .await
@@ -3195,6 +3207,8 @@ async fn test_dormant_background_tab_stays_unspawned_until_attach_and_resizes_be
                 rows: Some(25),
                 cell_w_px: Some(8),
                 cell_h_px: Some(16),
+                custom_title: None,
+                initial_command: None,
             },
         )
         .await
@@ -3693,6 +3707,8 @@ async fn test_clear_history_cache_close_tab_dir_cleanup_welcome_fields_and_legac
                 rows: None,
                 cell_w_px: None,
                 cell_h_px: None,
+                custom_title: None,
+                initial_command: None,
             },
         )
         .await
@@ -4084,6 +4100,8 @@ async fn test_create_workspace_with_empty_icon_assigns_random_unused_preset() {
             rows: None,
             cell_w_px: None,
             cell_h_px: None,
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -4170,6 +4188,8 @@ async fn test_osc_empty_title_after_coding_agent_exit_never_leaves_blank_tab_tit
             rows: Some(25),
             cell_w_px: Some(8),
             cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -4253,7 +4273,8 @@ async fn test_osc7501_live_tab_emits_tab_status_and_state_snapshot() {
             c,
             ServerControl::TabStatus {
                 tab_id: tid,
-                status: TabAgentStatus::Working
+                status: TabAgentStatus::Working,
+                ..
             } if tid == &tab_id
         )
     })
@@ -4284,7 +4305,8 @@ async fn test_osc7501_live_tab_emits_tab_status_and_state_snapshot() {
             c,
             ServerControl::TabStatus {
                 tab_id: tid,
-                status: TabAgentStatus::Done
+                status: TabAgentStatus::Done,
+                ..
             } if tid == &tab_id
         )
     })
@@ -4310,7 +4332,8 @@ async fn test_osc7501_live_tab_emits_tab_status_and_state_snapshot() {
             c,
             ServerControl::TabStatus {
                 tab_id: tid,
-                status: TabAgentStatus::None
+                status: TabAgentStatus::None,
+                ..
             } if tid == &tab_id
         )
     })
@@ -4360,7 +4383,8 @@ async fn test_abnormal_tab_exit_sets_error_status_and_restart_clears_it() {
             c,
             ServerControl::TabStatus {
                 tab_id: tid,
-                status: TabAgentStatus::Error
+                status: TabAgentStatus::Error,
+                ..
             } if tid == &tab_id
         )
     })
@@ -4413,7 +4437,8 @@ async fn test_abnormal_tab_exit_sets_error_status_and_restart_clears_it() {
             c,
             ServerControl::TabStatus {
                 tab_id: tid,
-                status: TabAgentStatus::None
+                status: TabAgentStatus::None,
+                ..
             } if tid == &tab_id
         )
     })
@@ -4486,6 +4511,8 @@ async fn test_hello_with_initial_attach_size_auto_attaches_active_tab() {
             rows: Some(25),
             cell_w_px: Some(8),
             cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -4710,6 +4737,8 @@ async fn test_create_tab_inherits_live_cwd_and_shell_history_without_screen_hist
             rows: Some(25),
             cell_w_px: Some(8),
             cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -4789,6 +4818,8 @@ async fn test_create_tab_inherits_live_cwd_and_shell_history_without_screen_hist
             rows: Some(25),
             cell_w_px: Some(8),
             cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -4851,6 +4882,8 @@ async fn test_create_tab_inherits_live_cwd_and_shell_history_without_screen_hist
             rows: Some(25),
             cell_w_px: Some(8),
             cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -4892,6 +4925,8 @@ async fn test_create_tab_inherits_live_cwd_and_shell_history_without_screen_hist
             rows: Some(25),
             cell_w_px: Some(8),
             cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -4969,6 +5004,8 @@ async fn test_create_tab_empty_workspace_cross_ws_and_deleted_dir_fall_back_to_h
             rows: Some(25),
             cell_w_px: Some(8),
             cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -5002,6 +5039,8 @@ async fn test_create_tab_empty_workspace_cross_ws_and_deleted_dir_fall_back_to_h
             rows: Some(25),
             cell_w_px: Some(8),
             cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -5058,6 +5097,8 @@ async fn test_create_tab_empty_workspace_cross_ws_and_deleted_dir_fall_back_to_h
             rows: Some(25),
             cell_w_px: Some(8),
             cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -5091,6 +5132,8 @@ async fn test_create_tab_empty_workspace_cross_ws_and_deleted_dir_fall_back_to_h
             rows: Some(25),
             cell_w_px: Some(8),
             cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -5141,6 +5184,8 @@ async fn test_create_tab_empty_workspace_cross_ws_and_deleted_dir_fall_back_to_h
             rows: Some(25),
             cell_w_px: Some(8),
             cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -5173,6 +5218,8 @@ async fn test_create_tab_empty_workspace_cross_ws_and_deleted_dir_fall_back_to_h
             rows: Some(25),
             cell_w_px: Some(8),
             cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -5210,6 +5257,8 @@ async fn test_create_tab_empty_workspace_cross_ws_and_deleted_dir_fall_back_to_h
             rows: Some(25),
             cell_w_px: Some(8),
             cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -5245,6 +5294,8 @@ async fn test_create_tab_empty_workspace_cross_ws_and_deleted_dir_fall_back_to_h
             rows: Some(25),
             cell_w_px: Some(8),
             cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -5313,6 +5364,8 @@ async fn test_osc_title_protocol_codex_allowed_custom_title_locked_and_status_ic
             rows: Some(25),
             cell_w_px: Some(8),
             cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -5836,6 +5889,8 @@ async fn test_create_tab_inserts_immediately_after_source_tab() {
             rows: Some(25),
             cell_w_px: Some(8),
             cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -5860,6 +5915,8 @@ async fn test_create_tab_inserts_immediately_after_source_tab() {
             rows: Some(25),
             cell_w_px: Some(8),
             cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -5887,6 +5944,8 @@ async fn test_create_tab_inserts_immediately_after_source_tab() {
             rows: Some(25),
             cell_w_px: Some(8),
             cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -5930,6 +5989,8 @@ async fn test_create_tab_inserts_immediately_after_source_tab() {
             rows: Some(25),
             cell_w_px: Some(8),
             cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -6211,6 +6272,8 @@ async fn test_shell_history_inherits_user_history_preserves_raw_bytes_and_append
             rows: Some(25),
             cell_w_px: Some(8),
             cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
         },
     )
     .await
@@ -6562,4 +6625,324 @@ async fn test_wal_restore_clears_nested_kitty_keyboard_and_modify_other_keys() {
         "alt screen must have clean Kitty stack after WAL restore; got: {alt_replay_str:?}"
     );
     mgr2.shutdown();
+}
+
+async fn send_local_hello(mgr: &Arc<ServerManager>, cid: u64, out: &mut ClientOutbound) {
+    mgr.process_client_control(
+        cid,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(out);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_tab_with_custom_title_and_initial_command_fires_once_on_osc133_prompt() {
+    let tmp = TempDirGuard::new("t1-osc133");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+    let mgr = ServerManager::new(opts).expect("mgr");
+    mgr.set_initial_command_fallback_delay(Duration::from_millis(250));
+
+    let (cid, mut out) = mgr.register_client(true, None);
+    send_local_hello(&mgr, cid, &mut out).await;
+    let ws_id = mgr.workspaces_snapshot().0[0].id.clone();
+
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateTab {
+            workspace_id: ws_id,
+            source_tab_id: None,
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+            custom_title: Some("  Prod API  ".to_string()),
+            initial_command: Some("echo osc133-once".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+
+    // First StateSnapshot broadcast must already carry normalized custom_title (zero flicker).
+    let ctrls = extract_controls(&drain_available_frames(&mut out));
+    let snap_tabs = ctrls
+        .iter()
+        .find_map(|c| match c {
+            ServerControl::StateSnapshot { tabs, .. } => Some(tabs.clone()),
+            _ => None,
+        })
+        .expect("expected StateSnapshot");
+    let created = snap_tabs
+        .iter()
+        .find(|t| t.custom_title.as_deref() == Some("Prod API"))
+        .expect("first snapshot must include custom_title 'Prod API'");
+    let tab_id = created.id.clone();
+    let tab = mgr.tab_session(&tab_id).unwrap();
+    assert!(tab.was_launched_with_initial_command());
+
+    let mut tap = tab.install_pty_write_tap();
+    // Trigger OSC 133;A prompt start -> must inject command immediately and exactly once.
+    mgr.inject_tab_output(&tab_id, b"\x1b]133;A\x07".to_vec());
+
+    let first = tokio::time::timeout(Duration::from_millis(300), tap.recv())
+        .await
+        .expect("expected immediate OSC 133;A write")
+        .expect("tap open");
+    assert_eq!(first, b"echo osc133-once\r");
+
+    // Wait beyond the 250ms fallback delay and emit another OSC 133;A: must NEVER double-fire.
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    mgr.inject_tab_output(&tab_id, b"\x1b]133;A\x07".to_vec());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        tap.try_recv().is_err(),
+        "initial_command must never double-fire on fallback timer or second prompt"
+    );
+
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_tab_initial_command_fallback_fires_without_osc133() {
+    let tmp = TempDirGuard::new("t1-fallback");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+    let mgr = ServerManager::new(opts).expect("mgr");
+    mgr.set_initial_command_fallback_delay(Duration::from_millis(50));
+
+    let (cid, mut out) = mgr.register_client(true, None);
+    send_local_hello(&mgr, cid, &mut out).await;
+    let ws_id = mgr.workspaces_snapshot().0[0].id.clone();
+
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateTab {
+            workspace_id: ws_id,
+            source_tab_id: None,
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+            custom_title: Some("Fallback".to_string()),
+            initial_command: Some("echo fallback-ok".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let tab_id = mgr
+        .workspaces_snapshot()
+        .1
+        .into_iter()
+        .find(|t| t.custom_title.as_deref() == Some("Fallback"))
+        .unwrap()
+        .id;
+    let tab = mgr.tab_session(&tab_id).unwrap();
+    let mut tap = tab.install_pty_write_tap();
+
+    let got = tokio::time::timeout(Duration::from_millis(400), tap.recv())
+        .await
+        .expect("fallback timer must inject initial_command without OSC 133;A")
+        .expect("tap open");
+    assert_eq!(got, b"echo fallback-ok\r");
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(tap.try_recv().is_err(), "fallback must fire only once");
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_tab_initial_command_cancelled_on_restart_and_close_and_rejects_unsafe() {
+    let tmp = TempDirGuard::new("t1-cancel-reject");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+    let mgr = ServerManager::new(opts).expect("mgr");
+    mgr.set_initial_command_fallback_delay(Duration::from_millis(200));
+
+    let (cid, mut out) = mgr.register_client(true, None);
+    send_local_hello(&mgr, cid, &mut out).await;
+    let ws_id = mgr.workspaces_snapshot().0[0].id.clone();
+
+    // 1. RestartTab before fallback expires -> pending command cancelled.
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateTab {
+            workspace_id: ws_id.clone(),
+            source_tab_id: None,
+            cwd: None,
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
+            custom_title: Some("RestartCancel".to_string()),
+            initial_command: Some("echo never-after-restart".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    let restart_tid = mgr
+        .workspaces_snapshot()
+        .1
+        .into_iter()
+        .find(|t| t.custom_title.as_deref() == Some("RestartCancel"))
+        .unwrap()
+        .id;
+    let restart_tab = mgr.tab_session(&restart_tid).unwrap();
+    let mut restart_tap = restart_tab.install_pty_write_tap();
+    mgr.process_client_control(
+        cid,
+        ClientControl::RestartTab {
+            tab_id: restart_tid.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // 2. CloseTab before fallback expires -> pending command cancelled.
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateTab {
+            workspace_id: ws_id.clone(),
+            source_tab_id: None,
+            cwd: None,
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
+            custom_title: Some("CloseCancel".to_string()),
+            initial_command: Some("echo never-after-close".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    let close_tid = mgr
+        .workspaces_snapshot()
+        .1
+        .into_iter()
+        .find(|t| t.custom_title.as_deref() == Some("CloseCancel"))
+        .unwrap()
+        .id;
+    let close_tab = mgr.tab_session(&close_tid).unwrap();
+    let mut close_tap = close_tab.install_pty_write_tap();
+    mgr.process_client_control(cid, ClientControl::CloseTab { tab_id: close_tid })
+        .await
+        .unwrap();
+
+    // 3. Unsafe / oversized initial_command rejected (tab created without injection).
+    let oversized = "a".repeat(2049);
+    for (idx, bad) in [
+        "echo a\nrm -rf /",
+        "echo a\recho b",
+        "echo a\0b",
+        oversized.as_str(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let title = format!("BadCmd{idx}");
+        mgr.process_client_control(
+            cid,
+            ClientControl::CreateTab {
+                workspace_id: ws_id.clone(),
+                source_tab_id: None,
+                cwd: None,
+                cols: None,
+                rows: None,
+                cell_w_px: None,
+                cell_h_px: None,
+                custom_title: Some(title.clone()),
+                initial_command: Some((*bad).to_string()),
+            },
+        )
+        .await
+        .unwrap();
+        let tid = mgr
+            .workspaces_snapshot()
+            .1
+            .into_iter()
+            .find(|t| t.custom_title.as_deref() == Some(title.as_str()))
+            .unwrap()
+            .id;
+        let tab = mgr.tab_session(&tid).unwrap();
+        assert!(
+            !tab.was_launched_with_initial_command(),
+            "rejected initial_command must not arm launch"
+        );
+    }
+
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    assert!(
+        restart_tap.try_recv().is_err(),
+        "RestartTab must cancel pending initial_command"
+    );
+    assert!(
+        close_tap.try_recv().is_err(),
+        "CloseTab must cancel pending initial_command"
+    );
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_workspace_applies_custom_title_and_initial_command() {
+    let tmp = TempDirGuard::new("t1-create-ws");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+    let mgr = ServerManager::new(opts).expect("mgr");
+    mgr.set_initial_command_fallback_delay(Duration::from_millis(300));
+
+    let (cid, mut out) = mgr.register_client(true, None);
+    send_local_hello(&mgr, cid, &mut out).await;
+
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateWorkspace {
+            name: Some("Ops".to_string()),
+            color: "#a6e3a1".to_string(),
+            icon: "terminal".to_string(),
+            cwd: None,
+            cols: Some(90),
+            rows: Some(30),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+            custom_title: Some("Bastion".to_string()),
+            initial_command: Some("echo ws-ssh".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let ctrls = extract_controls(&drain_available_frames(&mut out));
+    let created = ctrls
+        .iter()
+        .find_map(|c| match c {
+            ServerControl::StateSnapshot { tabs, .. } => tabs
+                .iter()
+                .find(|t| t.custom_title.as_deref() == Some("Bastion"))
+                .cloned(),
+            _ => None,
+        })
+        .expect("CreateWorkspace first snapshot must contain custom_title 'Bastion'");
+    let tab = mgr.tab_session(&created.id).unwrap();
+    assert!(tab.was_launched_with_initial_command());
+
+    let mut tap = tab.install_pty_write_tap();
+    mgr.inject_tab_output(&created.id, b"\x1b]133;A\x07".to_vec());
+    let written = tokio::time::timeout(Duration::from_millis(300), tap.recv())
+        .await
+        .expect("OSC 133;A write")
+        .expect("tap open");
+    assert_eq!(written, b"echo ws-ssh\r");
+    mgr.shutdown();
 }

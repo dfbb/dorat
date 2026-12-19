@@ -42,7 +42,7 @@ use thiserror::Error;
 
 use crate::chrome::{
     ChromeLayout, ChromeViewState, HitTarget, PlatformChrome, PopoverKind,
-    TERMINAL_TOP_PADDING_PT, TopBarMetrics, UiMetrics,
+    TERMINAL_TOP_PADDING_PT, TopBarMetrics, UiMetrics, max_visible_ssh_hosts,
 };
 use crate::content_processor::{
     ContentAction, ContentMatch, LogicalLineCache, is_safe_external_url, match_at,
@@ -67,7 +67,18 @@ pub const MAX_BACKGROUND_LRU_REPLICAS: usize = 2;
 pub const MAX_LIVE_REPLICAS: usize = 1 + MAX_BACKGROUND_LRU_REPLICAS;
 /// Maximum safety hold duration for DEC Mode 2026 Synchronized Output (BSU/ESU).
 pub const SYNC_OUTPUT_MAX_HOLD: Duration = Duration::from_millis(150);
+/// Long-press threshold on top-bar `+` button to reveal SSH Quick Connect popover.
+pub const NEW_TAB_LONG_PRESS_DELAY: Duration = Duration::from_millis(350);
 const DEFAULT_CONTINUATION_MAX_BYTES: usize = 65536;
+
+/// Active press-and-hold state on top-bar `+` (`HitTarget::NewTabButton`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewTabPressState {
+    pub deadline: Instant,
+    pub triggered_long_press: bool,
+    pub view_px: (f32, f32),
+    pub cell_px: (f32, f32),
+}
 
 #[derive(Debug, Error)]
 pub enum ClientViewError {
@@ -374,6 +385,9 @@ pub struct WindowSessionView {
     pub history_dir_display: String,
     pub is_macos: bool,
     pub metrics: TopBarMetrics,
+    pub new_tab_press: Option<NewTabPressState>,
+    pub ssh_popover_selected_index: usize,
+    pub ssh_popover_scroll_offset: usize,
 
     hovered_target: Option<HitTarget>,
     ui_metrics_measured_for_size: Option<f32>,
@@ -496,6 +510,9 @@ impl WindowSessionView {
             history_dir_display,
             is_macos,
             metrics: topbar_metrics,
+            new_tab_press: None,
+            ssh_popover_selected_index: 0,
+            ssh_popover_scroll_offset: 0,
             hovered_target: None,
             ui_metrics_measured_for_size: None,
             extra_theme_dirs: Vec::new(),
@@ -678,7 +695,7 @@ impl WindowSessionView {
     /// independent of tab animations (used even when a window is minimized/occluded so a
     /// `ConfirmQuit` countdown never stalls).
     pub fn next_modal_timer_delay_ms_at(&self, now: Instant) -> Option<u64> {
-        match self.active_modal {
+        let quit_delay = match self.active_modal {
             ActiveModal::ConfirmQuit { deadline, .. } => {
                 let rem_ms = deadline.saturating_duration_since(now).as_millis() as u64;
                 if rem_ms == 0 {
@@ -689,6 +706,20 @@ impl WindowSessionView {
                 }
             }
             _ => None,
+        };
+        let press_delay = self
+            .new_tab_press
+            .as_ref()
+            .filter(|p| !p.triggered_long_press)
+            .map(|p| {
+                let rem_ms = p.deadline.saturating_duration_since(now).as_millis() as u64;
+                rem_ms.saturating_add(1).max(1)
+            });
+        match (quit_delay, press_delay) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         }
     }
 
@@ -757,6 +788,127 @@ impl WindowSessionView {
 
     pub fn status_anim_signature(&self) -> u64 {
         self.status_anim_signature_at(Instant::now())
+    }
+
+    // --- Track 1: `+` Long-Press & SSH Popover State Machine ---
+
+    /// Begins press-and-hold on top-bar `+`. Returns `true` when entering the 350ms
+    /// long-press wait, or `false` if `PopoverKind::SshHosts` was already open and has now closed.
+    pub fn begin_new_tab_press_at(
+        &mut self,
+        now: Instant,
+        view_px: (f32, f32),
+        cell_px: (f32, f32),
+    ) -> bool {
+        if self.active_popover == PopoverKind::SshHosts {
+            self.active_popover = PopoverKind::None;
+            self.new_tab_press = None;
+            self.mark_dirty();
+            return false;
+        }
+        self.active_popover = PopoverKind::None;
+        self.context_menu = None;
+        self.icon_picker_workspace = None;
+        self.pending_delete_workspace = None;
+        self.new_tab_press = Some(NewTabPressState {
+            deadline: now + NEW_TAB_LONG_PRESS_DELAY,
+            triggered_long_press: false,
+            view_px,
+            cell_px,
+        });
+        true
+    }
+
+    /// Updates pointer hover during an active `+` press. Cancels before threshold if pointer
+    /// leaves `HitTarget::NewTabButton`; once triggered, tracks hover onto popover items.
+    pub fn update_new_tab_press_hover(&mut self, hit: Option<HitTarget>) -> bool {
+        let Some(press) = &self.new_tab_press else {
+            return false;
+        };
+        if !press.triggered_long_press {
+            if !matches!(hit, Some(HitTarget::NewTabButton)) {
+                self.new_tab_press = None;
+                return true;
+            }
+            return false;
+        }
+        self.set_hovered_target(hit)
+    }
+
+    /// Cancels any active `+` press state (e.g. on focus loss / capture loss).
+    pub fn cancel_new_tab_press(&mut self) -> bool {
+        self.new_tab_press.take().is_some()
+    }
+
+    pub fn open_ssh_popover(&mut self) {
+        self.context_menu = None;
+        self.icon_picker_workspace = None;
+        self.pending_delete_workspace = None;
+        self.pending_stop_server_confirm = false;
+        self.active_popover = PopoverKind::SshHosts;
+        self.ssh_popover_selected_index = 0;
+        self.ssh_popover_scroll_offset = 0;
+        self.mark_dirty();
+    }
+
+    pub fn clamp_ssh_popover_state(&mut self) {
+        let host_count = self.local_config.ssh_hosts.len();
+        if self.ssh_popover_selected_index > host_count {
+            self.ssh_popover_selected_index = host_count;
+        }
+        let ui = UiMetrics::from_font_size(self.local_config.ui_font_size);
+        let anchor_y = self.metrics.height_pt.max(ui.bar_h).max(24.0) + 4.0;
+        let max_vis = max_visible_ssh_hosts(self.last_win_size.1, anchor_y, &ui);
+        let max_off = host_count.saturating_sub(max_vis);
+        if self.ssh_popover_scroll_offset > max_off {
+            self.ssh_popover_scroll_offset = max_off;
+        }
+    }
+
+    pub fn move_ssh_popover_selection(&mut self, delta: isize) {
+        let host_count = self.local_config.ssh_hosts.len();
+        let total = host_count + 1; // hosts + pinned Manage button
+        let cur = self.ssh_popover_selected_index.min(host_count) as isize;
+        let next = (cur + delta).rem_euclid(total as isize) as usize;
+        self.ssh_popover_selected_index = next;
+        if next < host_count {
+            let ui = UiMetrics::from_font_size(self.local_config.ui_font_size);
+            let anchor_y = self.metrics.height_pt.max(ui.bar_h).max(24.0) + 4.0;
+            let max_vis = max_visible_ssh_hosts(self.last_win_size.1, anchor_y, &ui);
+            if next < self.ssh_popover_scroll_offset {
+                self.ssh_popover_scroll_offset = next;
+            } else if next >= self.ssh_popover_scroll_offset.saturating_add(max_vis) {
+                self.ssh_popover_scroll_offset = next + 1 - max_vis;
+            }
+        }
+        self.clamp_ssh_popover_state();
+        self.mark_dirty();
+    }
+
+    pub fn scroll_ssh_popover(&mut self, delta_rows: isize) -> bool {
+        let host_count = self.local_config.ssh_hosts.len();
+        if host_count == 0 || delta_rows == 0 {
+            return false;
+        }
+        let ui = UiMetrics::from_font_size(self.local_config.ui_font_size);
+        let anchor_y = self.metrics.height_pt.max(ui.bar_h).max(24.0) + 4.0;
+        let max_vis = max_visible_ssh_hosts(self.last_win_size.1, anchor_y, &ui);
+        let max_off = host_count.saturating_sub(max_vis);
+        let next = if delta_rows > 0 {
+            self.ssh_popover_scroll_offset
+                .saturating_add(delta_rows as usize)
+                .min(max_off)
+        } else {
+            self.ssh_popover_scroll_offset
+                .saturating_sub(delta_rows.unsigned_abs())
+        };
+        if next != self.ssh_popover_scroll_offset {
+            self.ssh_popover_scroll_offset = next;
+            self.mark_dirty();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn mark_dirty(&mut self) {
@@ -3170,6 +3322,7 @@ impl WindowSessionView {
                 replica.local_echo.reset_to_probing();
             }
         }
+        self.clamp_ssh_popover_state();
         self.reapply_local_theme();
     }
 
@@ -3214,13 +3367,28 @@ impl WindowSessionView {
                 replica.render_dirty = true;
             }
             let new_lang = self.local_config.resolved_language();
+            let ssh_len = self.local_config.ssh_hosts.len();
             if let ActiveModal::Settings { fields, .. } = &mut self.active_modal {
                 if fields.focused.is_none() {
+                    let prev_edit = fields.editing_ssh_index;
+                    let prev_title = fields.ssh_host_title.clone();
+                    let prev_cmd = fields.ssh_host_command.clone();
                     **fields = SettingsFields::from_config_localized(&self.local_config, new_lang);
-                } else if new_lang != old_lang {
-                    fields.refresh_placeholders(new_lang);
+                    if prev_edit.is_some_and(|idx| idx < ssh_len) {
+                        fields.editing_ssh_index = prev_edit;
+                        fields.ssh_host_title = prev_title;
+                        fields.ssh_host_command = prev_cmd;
+                    }
+                } else {
+                    if new_lang != old_lang {
+                        fields.refresh_placeholders(new_lang);
+                    }
+                    if fields.editing_ssh_index.is_some_and(|idx| idx >= ssh_len) {
+                        fields.reset_ssh_form(new_lang);
+                    }
                 }
             }
+            self.clamp_ssh_popover_state();
             self.mark_config_dirty();
         }
         changed
@@ -3606,6 +3774,14 @@ impl WindowSessionView {
                 self.mark_dirty();
             }
         }
+        if let Some(press) = &mut self.new_tab_press
+            && !press.triggered_long_press
+            && now >= press.deadline
+        {
+            press.triggered_long_press = true;
+            self.open_ssh_popover();
+            eff.actions.push(ClientAction::Redraw);
+        }
         eff
     }
 
@@ -3666,6 +3842,7 @@ impl WindowSessionView {
         self.pending_delete_workspace = None;
         self.icon_picker_workspace = None;
         self.pending_stop_server_confirm = false;
+        self.new_tab_press = None;
         self.clear_url_hover_into(&mut effects.actions);
         self.clear_pending_remember_choice();
         self.allow_edit_url_on_fail = false;
@@ -3945,6 +4122,7 @@ impl WindowSessionView {
         self.pending_delete_workspace = None;
         self.icon_picker_workspace = None;
         self.pending_stop_server_confirm = false;
+        self.new_tab_press = None;
         self.hovered_url = None;
         self.url_mouse_down = None;
         self.suppressed_url_mouse_down = false;
@@ -4109,6 +4287,24 @@ impl WindowSessionView {
             return true;
         }
         if !self.active_modal.is_open() {
+            if self.active_popover == PopoverKind::SshHosts {
+                let (win_w, win_h) = self.last_win_size;
+                let platform = if self.is_macos {
+                    PlatformChrome::MacOs
+                } else {
+                    PlatformChrome::Windows
+                };
+                let layout = ChromeLayout::compute(platform, win_w, win_h, &self.chrome_view_state());
+                if let Some(pop) = layout.popover
+                    && pop.rect.contains(x_pt, y_pt)
+                {
+                    if delta_y_pt.is_finite() && delta_y_pt != 0.0 {
+                        let step = if delta_y_pt > 0.0 { 1 } else { -1 };
+                        let _ = self.scroll_ssh_popover(step);
+                    }
+                    return true;
+                }
+            }
             return false;
         }
         if !delta_y_pt.is_finite() || delta_y_pt == 0.0 {
@@ -4246,6 +4442,8 @@ impl WindowSessionView {
                 .as_ref()
                 .map(|m| m.segments.clone())
                 .unwrap_or_default(),
+            ssh_popover_selected_index: self.ssh_popover_selected_index,
+            ssh_popover_scroll_offset: self.ssh_popover_scroll_offset,
             config: self.local_config.clone(),
             history_dir_display: self.history_dir_display.clone(),
             is_macos: self.is_macos,

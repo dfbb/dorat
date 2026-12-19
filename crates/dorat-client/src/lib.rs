@@ -23,7 +23,7 @@ pub use chrome::{
     ChromeButton, ChromeLayout, ChromeViewState, EXIT_BANNER_HEIGHT, EmptyStateLayout,
     ExitBannerLayout, HitTarget, PlatformChrome, PopoverAction, PopoverKind, PopoverLayout, RectF,
     TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TabChromeItem,
-    TopBarMetrics, UiMetrics, min_desktop_window_size,
+    TopBarMetrics, UiMetrics, max_visible_ssh_hosts, min_desktop_window_size,
 };
 pub use content_processor::{
     CellSpan, ContentAction, ContentMatch, LogicalLineCache, MAX_SEARCH_QUERY_BYTES,
@@ -53,8 +53,8 @@ pub use runtime::{
     RenderKey, WorkspaceMenuEntry, coalesce_outbound_frames,
 };
 pub use session_view::{
-    ClientViewError, MAX_BACKGROUND_LRU_REPLICAS, MAX_LIVE_REPLICAS, SYNC_OUTPUT_MAX_HOLD,
-    ViewEffects, WindowSessionView,
+    ClientViewError, MAX_BACKGROUND_LRU_REPLICAS, MAX_LIVE_REPLICAS, NEW_TAB_LONG_PRESS_DELAY,
+    NewTabPressState, SYNC_OUTPUT_MAX_HOLD, ViewEffects, WindowSessionView,
 };
 pub use text_field::{TextFieldKeyResult, TextFieldState};
 pub use transport::{

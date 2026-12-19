@@ -307,6 +307,8 @@ async fn test_e2e_local_ipc_pty_roundtrip_and_workspace_persistence() {
         rows: Some(25),
         cell_w_px: Some(8),
         cell_h_px: Some(16),
+        custom_title: None,
+        initial_command: None,
     }))
     .await
     .unwrap();
@@ -816,6 +818,8 @@ async fn test_e2e_v2_cold_start_double_crash_histfile_wal_repair_delete_guard_an
         rows: Some(34),
         cell_w_px: Some(8),
         cell_h_px: Some(16),
+        custom_title: None,
+        initial_command: None,
     }))
     .await
     .unwrap();
@@ -847,6 +851,8 @@ async fn test_e2e_v2_cold_start_double_crash_histfile_wal_repair_delete_guard_an
         rows: Some(25),
         cell_w_px: Some(8),
         cell_h_px: Some(16),
+        custom_title: None,
+        initial_command: None,
     }))
     .await
     .unwrap();

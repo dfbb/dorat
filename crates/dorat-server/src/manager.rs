@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dorat_core::config::{
-    Config, ConfigWriteError, RemoteConfig, default_config_path, effective_scrollback_max_bytes,
-    ensure_remote_password_populated, load_config_lenient,
+    Config, ConfigWriteError, MAX_SSH_HOST_COMMAND_BYTES, MAX_SSH_HOST_TITLE_CHARS, RemoteConfig,
+    default_config_path, effective_scrollback_max_bytes, ensure_remote_password_populated,
+    load_config_lenient,
 };
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
 use dorat_core::history_format::{compact_shell_history, is_safe_tab_id};
@@ -61,6 +62,8 @@ const REMOTE_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const REMOTE_SHUTDOWN_DRAIN_POLL: Duration = Duration::from_millis(10);
 const HISTORY_WATERMARK_FILE: &str = ".history_watermark";
 const MAX_USER_HISTORY_SEED_BYTES: u64 = 4 * 1024 * 1024;
+/// Fallback delay before injecting a tab's `initial_command` if the shell does not emit `OSC 133;A`.
+pub const DEFAULT_INITIAL_COMMAND_FALLBACK_DELAY: Duration = Duration::from_millis(600);
 
 /// Injectable factory spawning a persistent Cloudflare Quick Tunnel supervisor.
 ///
@@ -281,6 +284,7 @@ pub struct ServerManager {
     tabs: Mutex<HashMap<TabId, Arc<TabSession>>>,
     tab_consumers: Mutex<HashMap<TabId, tokio::task::AbortHandle>>,
     tab_status_watchdogs: Mutex<HashMap<TabId, StatusWatchdogEntry>>,
+    initial_command_fallback_delay: Mutex<Duration>,
     next_watchdog_gen: AtomicU64,
     clients: Mutex<HashMap<u64, ClientRecord>>,
     next_client_id: AtomicU64,
@@ -448,6 +452,7 @@ impl ServerManager {
                 tabs: Mutex::new(HashMap::new()),
                 tab_consumers: Mutex::new(HashMap::new()),
                 tab_status_watchdogs: Mutex::new(HashMap::new()),
+                initial_command_fallback_delay: Mutex::new(DEFAULT_INITIAL_COMMAND_FALLBACK_DELAY),
                 next_watchdog_gen: AtomicU64::new(0),
                 clients: Mutex::new(HashMap::new()),
                 next_client_id: AtomicU64::new(1),
@@ -1317,6 +1322,15 @@ impl ServerManager {
             .cloned()
     }
 
+    /// Overrides the fallback timer delay for `initial_command` injection (deterministic tests).
+    #[doc(hidden)]
+    pub fn set_initial_command_fallback_delay(&self, delay: Duration) {
+        *self
+            .initial_command_fallback_delay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = delay;
+    }
+
     pub fn is_shutting_down(&self) -> bool {
         self.shutdown_flag.load(Ordering::Acquire)
     }
@@ -1954,6 +1968,8 @@ impl ServerManager {
                 rows,
                 cell_w_px,
                 cell_h_px,
+                custom_title,
+                initial_command,
             } => {
                 let color = if color.trim().is_empty() {
                     DEFAULT_WORKSPACE_COLOR.to_string()
@@ -1969,6 +1985,8 @@ impl ServerManager {
                 let effective_cwd = cwd
                     .filter(|c| Path::new(c).is_dir())
                     .or_else(resolve_default_home_cwd);
+                let sanitized_title = sanitize_custom_title(custom_title);
+                let sanitized_cmd = sanitize_initial_command(initial_command);
                 let (ws_id, tab_id) = {
                     let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
                     let icon = if icon.trim().is_empty() {
@@ -1981,13 +1999,17 @@ impl ServerManager {
                     let (ws_id, tab_id) =
                         store.create_workspace_with_cwd(name, color, icon, effective_cwd.clone());
                     let _ = store.set_tab_size(&tab_id, size.cols, size.rows);
+                    if let Some(ref title) = sanitized_title {
+                        let _ = store.set_tab_custom_title(&tab_id, Some(title.clone()));
+                    }
                     (ws_id, tab_id)
                 };
-                if let Err(e) = self.create_and_spawn_tab_session(
+                if let Err(e) = self.create_and_spawn_tab_session_with_initial_command(
                     &tab_id,
                     size,
                     effective_cwd.map(PathBuf::from),
                     None,
+                    sanitized_cmd,
                 ) {
                     let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = store.close_tab(&tab_id);
@@ -2084,6 +2106,8 @@ impl ServerManager {
                 rows,
                 cell_w_px,
                 cell_h_px,
+                custom_title,
+                initial_command,
             } => {
                 let size = TabGridSize {
                     cols: cols.unwrap_or(MIN_COLS).max(MIN_COLS),
@@ -2091,6 +2115,8 @@ impl ServerManager {
                     cell_w_px: cell_w_px.unwrap_or(DEFAULT_CELL_W_PX).max(1),
                     cell_h_px: cell_h_px.unwrap_or(DEFAULT_CELL_H_PX).max(1),
                 };
+                let sanitized_title = sanitize_custom_title(custom_title);
+                let sanitized_cmd = sanitize_initial_command(initial_command);
                 let candidate_source_id = source_tab_id.or_else(|| {
                     self.clients
                         .lock()
@@ -2132,6 +2158,9 @@ impl ServerManager {
                     ) {
                         Ok(tid) => {
                             let _ = store.set_tab_size(&tid, size.cols, size.rows);
+                            if let Some(ref title) = sanitized_title {
+                                let _ = store.set_tab_custom_title(&tid, Some(title.clone()));
+                            }
                             Ok(tid)
                         }
                         Err(e) => Err(e),
@@ -2139,11 +2168,12 @@ impl ServerManager {
                 };
                 match tab_id {
                     Ok(tab_id) => {
-                        if let Err(e) = self.create_and_spawn_tab_session(
+                        if let Err(e) = self.create_and_spawn_tab_session_with_initial_command(
                             &tab_id,
                             size,
                             effective_cwd.map(PathBuf::from),
                             effective_source_tab_id.as_deref(),
+                            sanitized_cmd,
                         ) {
                             {
                                 let mut store =
@@ -2896,8 +2926,10 @@ impl ServerManager {
             .tab(tab_id)
             .and_then(|t| t.cwd.clone());
 
-        // Clear dormant flag, bump generation, and abort any old PTY consumer & watchdog BEFORE writing divider.
+        // Clear dormant flag, cancel any pending initial command, bump generation, and abort
+        // any old PTY consumer & watchdog BEFORE writing divider.
         tab.clear_dormant();
+        tab.clear_pending_initial_command();
         let new_gen = tab.next_pty_gen();
         self.abort_tab_status_watchdog(tab_id);
         let (reset_status, reset_runtime, reset_hint) = tab.reset_agent_status();
@@ -2986,6 +3018,17 @@ impl ServerManager {
         cwd: Option<PathBuf>,
         source_tab_id: Option<&str>,
     ) -> Result<Arc<TabSession>, ServerError> {
+        self.create_and_spawn_tab_session_with_initial_command(tab_id, size, cwd, source_tab_id, None)
+    }
+
+    fn create_and_spawn_tab_session_with_initial_command(
+        self: &Arc<Self>,
+        tab_id: &str,
+        size: TabGridSize,
+        cwd: Option<PathBuf>,
+        source_tab_id: Option<&str>,
+        initial_command: Option<String>,
+    ) -> Result<Arc<TabSession>, ServerError> {
         let cfg = self.config();
         let vt_theme = self.resolve_vt_theme(&cfg);
         let effective_sb = effective_scrollback_max_bytes(&cfg);
@@ -2998,6 +3041,15 @@ impl ServerManager {
             Some(self.history_writer.clone()),
         )?;
         let pty_gen = tab.next_pty_gen();
+        let has_initial_cmd = if let Some(cmd) = initial_command {
+            // Blueprint P1-4: mark sticky flag & arm pending command BEFORE spawning PTY so even
+            // an immediate OSC 133;A prompt from a fast shell catches the single-shot injection.
+            tab.mark_launched_with_initial_command();
+            tab.set_pending_initial_command(pty_gen, cmd);
+            true
+        } else {
+            false
+        };
         self.tabs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3006,13 +3058,62 @@ impl ServerManager {
         if let Err(e) =
             self.spawn_pty_for_tab(&tab, pty_gen, cfg.shell, Vec::new(), cwd, source_tab_id)
         {
+            tab.clear_pending_initial_command();
             self.tabs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(tab_id);
             return Err(ServerError::Io(e));
         }
+        if has_initial_cmd {
+            self.arm_initial_command_fallback(&tab, pty_gen);
+        }
         Ok(tab)
+    }
+
+    fn arm_initial_command_fallback(self: &Arc<Self>, tab: &Arc<TabSession>, pty_gen: u64) {
+        let delay = *self
+            .initial_command_fallback_delay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mgr = Arc::clone(self);
+        let tab_ref = Arc::clone(tab);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                tokio::select! {
+                    _ = mgr.shutdown_notified() => return,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                if !tab_ref.is_closed() && tab_ref.current_pty_gen() == pty_gen {
+                    mgr.try_flush_pending_initial_command(&tab_ref, pty_gen);
+                }
+            });
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("dorat-initcmd".to_string())
+                .spawn(move || {
+                    std::thread::sleep(delay);
+                    if !mgr.is_shutting_down()
+                        && !tab_ref.is_closed()
+                        && tab_ref.current_pty_gen() == pty_gen
+                    {
+                        mgr.try_flush_pending_initial_command(&tab_ref, pty_gen);
+                    }
+                });
+        }
+    }
+
+    fn try_flush_pending_initial_command(&self, tab: &TabSession, expected_gen: u64) -> bool {
+        if tab.is_closed() || tab.current_pty_gen() != expected_gen {
+            return false;
+        }
+        let Some(cmd) = tab.take_pending_initial_command_if_gen(expected_gen) else {
+            return false;
+        };
+        let mut payload = cmd.into_bytes();
+        payload.push(b'\r');
+        tab.enqueue_pty_write(payload);
+        true
     }
 
     fn spawn_pty_for_tab(
@@ -3214,12 +3315,14 @@ impl ServerManager {
                 self.flush_tab_shell_history_to_user(tab_id, shell_exe.as_deref());
                 self.abort_tab_status_watchdog(tab_id);
                 if let Some(tab) = self.tab_session(tab_id) {
+                    tab.clear_pending_initial_command();
                     if let Some(old_pty) = tab.replace_pty(None) {
                         teardown_ptys_async(vec![old_pty]);
                     }
-                    let (agent_status, runtime_status, hint) = tab.update_agent_status(|tracker, ctx| {
-                        tracker.on_root_pty_exit(false, ctx);
-                    });
+                    let (agent_status, runtime_status, hint) =
+                        tab.update_agent_status(|tracker, ctx| {
+                            tracker.on_root_pty_exit(false, ctx);
+                        });
                     self.commit_tab_agent_status(tab_id, agent_status, runtime_status, hint);
                 }
                 self.broadcast_control(&ServerControl::TabExited {
@@ -3253,6 +3356,7 @@ impl ServerManager {
         let mut persist_needed = false;
         let mut status_events = Vec::new();
         let mut pending_osc_title: Option<String> = None;
+        let mut saw_prompt_start = false;
 
         for ev in events {
             match ev {
@@ -3261,6 +3365,9 @@ impl ServerManager {
                     status_events.push(StatusInputEvent::ProgramStatus(report));
                 }
                 TerminalEvent::SemanticPrompt(sem) => {
+                    if sem.kind == dorat_vt::SemanticPromptKind::PromptStart {
+                        saw_prompt_start = true;
+                    }
                     status_events.push(StatusInputEvent::SemanticPrompt(sem));
                 }
                 TerminalEvent::ProgressReport { state, progress } => {
@@ -3346,6 +3453,12 @@ impl ServerManager {
                     }
                 }
             }
+        }
+
+        if saw_prompt_start
+            && let Some(tab) = self.tab_session(tab_id)
+        {
+            self.try_flush_pending_initial_command(&tab, tab.current_pty_gen());
         }
 
         if (!status_events.is_empty() || output_bytes > 0)
@@ -4067,6 +4180,36 @@ impl ServerManager {
             active_workspace_id,
         });
     }
+}
+
+fn sanitize_custom_title(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
+        || trimmed.chars().count() > MAX_SSH_HOST_TITLE_CHARS
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn sanitize_initial_command(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() > MAX_SSH_HOST_COMMAND_BYTES
+        || trimmed.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+    {
+        tracing::warn!(
+            len = trimmed.len(),
+            "rejecting unsafe or oversized initial_command"
+        );
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 fn resolve_default_home_cwd() -> Option<String> {

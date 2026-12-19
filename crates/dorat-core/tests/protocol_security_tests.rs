@@ -868,6 +868,8 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
             rows: Some(40),
             cell_w_px: Some(16),
             cell_h_px: Some(32),
+            custom_title: None,
+            initial_command: None,
         },
         ClientControl::UpdateWorkspace {
             workspace_id: "ws-1".to_string(),
@@ -886,6 +888,8 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
             rows: Some(25),
             cell_w_px: Some(8),
             cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
         },
         ClientControl::CloseTab {
             tab_id: "tab-1".to_string(),
@@ -1908,6 +1912,8 @@ fn test_create_tab_source_tab_id_roundtrip_and_backward_compat() {
         rows: Some(30),
         cell_w_px: Some(8),
         cell_h_px: Some(16),
+        custom_title: None,
+        initial_command: None,
     };
     let frame = WireFrame::client_control(&msg).unwrap();
     let encoded = encode_frame(&frame);
@@ -1927,6 +1933,70 @@ fn test_create_tab_source_tab_id_roundtrip_and_backward_compat() {
             rows: None,
             cell_w_px: None,
             cell_h_px: None,
+            custom_title: None,
+            initial_command: None,
         }
     );
+}
+
+#[test]
+fn create_tab_and_workspace_ssh_fields_roundtrip_and_backward_compat() {
+    assert_eq!(PROTOCOL_VERSION, 1);
+
+    let plain_tab = ClientControl::CreateTab {
+        workspace_id: "ws-1".to_string(),
+        source_tab_id: None,
+        cwd: None,
+        cols: None,
+        rows: None,
+        cell_w_px: None,
+        cell_h_px: None,
+        custom_title: None,
+        initial_command: None,
+    };
+    let plain_json = serde_json::to_string(&plain_tab).unwrap();
+    assert!(!plain_json.contains("custom_title"));
+    assert!(!plain_json.contains("initial_command"));
+
+    let ssh_tab = ClientControl::CreateTab {
+        workspace_id: "ws-1".to_string(),
+        source_tab_id: None,
+        cwd: None,
+        cols: Some(120),
+        rows: Some(40),
+        cell_w_px: Some(8),
+        cell_h_px: Some(16),
+        custom_title: Some("Prod API".to_string()),
+        initial_command: Some("ssh user@host".to_string()),
+    };
+    let back_tab: ClientControl =
+        serde_json::from_str(&serde_json::to_string(&ssh_tab).unwrap()).unwrap();
+    assert_eq!(back_tab, ssh_tab);
+
+    let ssh_ws = ClientControl::CreateWorkspace {
+        name: Some("SSH".to_string()),
+        color: "#89b4fa".to_string(),
+        icon: "terminal".to_string(),
+        cwd: None,
+        cols: None,
+        rows: None,
+        cell_w_px: None,
+        cell_h_px: None,
+        custom_title: Some("Prod API".to_string()),
+        initial_command: Some("ssh user@host".to_string()),
+    };
+    let back_ws: ClientControl =
+        serde_json::from_str(&serde_json::to_string(&ssh_ws).unwrap()).unwrap();
+    assert_eq!(back_ws, ssh_ws);
+
+    let legacy_ws: ClientControl =
+        serde_json::from_str(r#"{"type":"create_workspace"}"#).unwrap();
+    assert!(matches!(
+        legacy_ws,
+        ClientControl::CreateWorkspace {
+            custom_title: None,
+            initial_command: None,
+            ..
+        }
+    ));
 }

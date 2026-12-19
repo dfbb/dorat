@@ -41,16 +41,18 @@ pub enum SettingsCategory {
     History,
     Keybindings,
     Remote,
+    Ssh,
     Content,
 }
 
 impl SettingsCategory {
-    pub const ALL: [SettingsCategory; 6] = [
+    pub const ALL: [SettingsCategory; 7] = [
         Self::Appearance,
         Self::Terminal,
         Self::History,
         Self::Keybindings,
         Self::Remote,
+        Self::Ssh,
         Self::Content,
     ];
 
@@ -65,6 +67,7 @@ impl SettingsCategory {
             Self::History => t(lang, StrKey::SettingsCatHistory),
             Self::Keybindings => t(lang, StrKey::SettingsCatKeybindings),
             Self::Remote => t(lang, StrKey::SettingsCatRemote),
+            Self::Ssh => t(lang, StrKey::SettingsCatSsh),
             Self::Content => t(lang, StrKey::SettingsCatContent),
         }
     }
@@ -80,6 +83,7 @@ impl SettingsCategory {
             Self::History => t(lang, StrKey::SettingsCatHistoryShort),
             Self::Keybindings => t(lang, StrKey::SettingsCatKeybindingsShort),
             Self::Remote => t(lang, StrKey::SettingsCatRemoteShort),
+            Self::Ssh => t(lang, StrKey::SettingsCatSshShort),
             Self::Content => t(lang, StrKey::SettingsCatContentShort),
         }
     }
@@ -91,6 +95,7 @@ impl SettingsCategory {
             Self::History => UiIconId::History,
             Self::Keybindings => UiIconId::Keyboard,
             Self::Remote => UiIconId::Globe,
+            Self::Ssh => UiIconId::ExternalLink,
             Self::Content => UiIconId::Spark,
         }
     }
@@ -105,6 +110,8 @@ pub enum SettingsFieldId {
     HistoryShellMaxEntries,
     RemotePassword,
     RemotePort,
+    SshHostTitle,
+    SshHostCommand,
     ContentSearchUrlTemplate,
 }
 
@@ -123,6 +130,7 @@ impl SettingsFieldId {
                     &[Self::RemotePort, Self::RemotePassword]
                 }
             }
+            SettingsCategory::Ssh => &[Self::SshHostTitle, Self::SshHostCommand],
             SettingsCategory::Content => &[Self::ContentSearchUrlTemplate],
         }
     }
@@ -138,6 +146,9 @@ pub struct SettingsFields {
     pub history_shell_max_entries: TextFieldState,
     pub remote_password: TextFieldState,
     pub remote_port: TextFieldState,
+    pub ssh_host_title: TextFieldState,
+    pub ssh_host_command: TextFieldState,
+    pub editing_ssh_index: Option<usize>,
     pub content_search_url_template: TextFieldState,
     pub focused: Option<SettingsFieldId>,
 }
@@ -170,6 +181,11 @@ impl SettingsFields {
                     &[("min", &min_pw)],
                 )),
             remote_port: TextFieldState::new(cfg.remote.port.to_string()).with_placeholder("31577"),
+            ssh_host_title: TextFieldState::new("")
+                .with_placeholder(t(lang, StrKey::SettingsSshTitlePlaceholder)),
+            ssh_host_command: TextFieldState::new("")
+                .with_placeholder(t(lang, StrKey::SettingsSshCommandPlaceholder)),
+            editing_ssh_index: None,
             content_search_url_template: TextFieldState::new(&cfg.content.search_url_template)
                 .with_placeholder("https://www.google.com/search?q={query}"),
             focused: None,
@@ -184,6 +200,24 @@ impl SettingsFields {
             StrKey::SettingsRemotePasswordPlaceholder,
             &[("min", &min_pw)],
         );
+        self.ssh_host_title.placeholder =
+            t(lang, StrKey::SettingsSshTitlePlaceholder).to_string();
+        self.ssh_host_command.placeholder =
+            t(lang, StrKey::SettingsSshCommandPlaceholder).to_string();
+    }
+
+    pub fn reset_ssh_form(&mut self, lang: Language) {
+        self.ssh_host_title =
+            TextFieldState::new("").with_placeholder(t(lang, StrKey::SettingsSshTitlePlaceholder));
+        self.ssh_host_command = TextFieldState::new("")
+            .with_placeholder(t(lang, StrKey::SettingsSshCommandPlaceholder));
+        self.editing_ssh_index = None;
+        if matches!(
+            self.focused,
+            Some(SettingsFieldId::SshHostTitle | SettingsFieldId::SshHostCommand)
+        ) {
+            self.focused = None;
+        }
     }
 
     pub fn get(&self, id: SettingsFieldId) -> &TextFieldState {
@@ -194,6 +228,8 @@ impl SettingsFields {
             SettingsFieldId::HistoryShellMaxEntries => &self.history_shell_max_entries,
             SettingsFieldId::RemotePassword => &self.remote_password,
             SettingsFieldId::RemotePort => &self.remote_port,
+            SettingsFieldId::SshHostTitle => &self.ssh_host_title,
+            SettingsFieldId::SshHostCommand => &self.ssh_host_command,
             SettingsFieldId::ContentSearchUrlTemplate => &self.content_search_url_template,
         }
     }
@@ -206,6 +242,8 @@ impl SettingsFields {
             SettingsFieldId::HistoryShellMaxEntries => &mut self.history_shell_max_entries,
             SettingsFieldId::RemotePassword => &mut self.remote_password,
             SettingsFieldId::RemotePort => &mut self.remote_port,
+            SettingsFieldId::SshHostTitle => &mut self.ssh_host_title,
+            SettingsFieldId::SshHostCommand => &mut self.ssh_host_command,
             SettingsFieldId::ContentSearchUrlTemplate => &mut self.content_search_url_template,
         }
     }
@@ -708,6 +746,11 @@ pub enum ModalAction {
     SetSearchTemplatePreset(String),
     SetUrlClickMode(UrlClickMode),
     SaveSettings,
+    // Track 1: SSH Quick Connect
+    SaveSshHost,
+    CancelEditSshHost,
+    EditSshHost(usize),
+    DeleteSshHost(usize),
     ThemeBrowserFocusSearch,
     ThemeBrowserSetFilter(ThemeFilter),
     ThemeBrowserShowMore,
@@ -1086,6 +1129,9 @@ fn is_feedback_danger(fb: &str, lang: Language) -> bool {
         || (!err_prefix.is_empty() && fb.starts_with(err_prefix))
         || (!save_err_prefix.is_empty() && fb.starts_with(save_err_prefix))
         || fb == t(lang, StrKey::RuntimeRemotePasswordEmpty)
+        || fb == t(lang, StrKey::SettingsSshValidationEmpty)
+        || fb == t(lang, StrKey::SettingsSshValidationInvalidChars)
+        || fb == t(lang, StrKey::SettingsSshValidationTooLong)
 }
 
 pub(crate) fn format_tunnel_log_entry(entry: &TunnelLogEntry) -> String {
@@ -2927,6 +2973,186 @@ fn build_settings_modal(
                     title: Some(t(lang, StrKey::SettingsRemoteTunnelLogTitle).to_string()),
                 });
             }
+        }
+        SettingsCategory::Ssh => {
+            // Card 1: Add / Edit SSH Host form
+            let form_card_y = cy;
+            cy += card_header_h;
+            cy = push_labeled_field(
+                &mut scroll_labels,
+                &mut scroll_fields,
+                pad,
+                cy,
+                inner_w,
+                t(lang, StrKey::SettingsSshTitleLabel),
+                SettingsFieldId::SshHostTitle,
+                fields,
+                input.hovered_target,
+                false,
+                lang,
+                ui,
+                ui_char_w,
+            );
+            cy += 6.0;
+            cy = push_labeled_field(
+                &mut scroll_labels,
+                &mut scroll_fields,
+                pad,
+                cy,
+                inner_w,
+                t(lang, StrKey::SettingsSshCommandLabel),
+                SettingsFieldId::SshHostCommand,
+                fields,
+                input.hovered_target,
+                false,
+                lang,
+                ui,
+                ui_char_w,
+            );
+            cy += 8.0;
+            let is_editing = fields.editing_ssh_index.is_some();
+            let submit_lbl = if is_editing {
+                t(lang, StrKey::SettingsSshSaveButton)
+            } else {
+                t(lang, StrKey::SettingsSshAddButton)
+            };
+            let submit_w =
+                measure_button_width_scaled(submit_lbl, false, 96.0, inner_w * 0.5, ui_char_w);
+            scroll_buttons.push(ModalButtonVisual {
+                rect: RectF::new(pad, cy, submit_w, row_h),
+                label: submit_lbl.to_string(),
+                target: ModalAction::SaveSshHost,
+                enabled: true,
+                active: true,
+                hovered: is_modal_hovered(input.hovered_target, &ModalAction::SaveSshHost),
+                danger: false,
+                ui_icon: None,
+                checkbox: None,
+            });
+            if is_editing {
+                let cancel_lbl = t(lang, StrKey::SettingsSshCancelButton);
+                let cancel_w = measure_button_width_scaled(
+                    cancel_lbl,
+                    false,
+                    80.0,
+                    (inner_w - submit_w - gap).max(0.0),
+                    ui_char_w,
+                );
+                scroll_buttons.push(ModalButtonVisual {
+                    rect: RectF::new(pad + submit_w + gap, cy, cancel_w, row_h),
+                    label: cancel_lbl.to_string(),
+                    target: ModalAction::CancelEditSshHost,
+                    enabled: true,
+                    active: false,
+                    hovered: is_modal_hovered(
+                        input.hovered_target,
+                        &ModalAction::CancelEditSshHost,
+                    ),
+                    danger: false,
+                    ui_icon: None,
+                    checkbox: None,
+                });
+            }
+            cy += row_h + pad;
+            scroll_cards.push(ModalSectionCard {
+                rect: RectF::new(0.0, form_card_y, content_w, cy - form_card_y),
+                title: Some(
+                    if is_editing {
+                        t(lang, StrKey::SettingsSshEditCardTitle)
+                    } else {
+                        t(lang, StrKey::SettingsSshAddCardTitle)
+                    }
+                    .to_string(),
+                ),
+            });
+            cy += 10.0;
+
+            // Card 2: Configured SSH Hosts list
+            let list_card_y = cy;
+            cy += card_header_h;
+            if input.config.ssh_hosts.is_empty() {
+                for line in wrap_modal_text_with_advance(
+                    t(lang, StrKey::SettingsSshEmptyListHint),
+                    inner_w,
+                    0.82,
+                    ui_char_w,
+                ) {
+                    scroll_labels.push(ModalLabelVisual {
+                        x: pad,
+                        y: cy,
+                        max_w: inner_w,
+                        text: line,
+                        bold: false,
+                        muted: true,
+                        danger: false,
+                        scale: 0.82,
+                    });
+                    cy += small_line_h;
+                }
+                cy += pad - 2.0;
+            } else {
+                let icon_btn_w = (row_h * 1.05).clamp(26.0, 44.0);
+                let text_w = (inner_w - icon_btn_w * 2.0 - gap * 2.0).max(40.0);
+                let item_h = (label_h + small_line_h).max(row_h + 4.0);
+                for (idx, host) in input.config.ssh_hosts.iter().enumerate() {
+                    scroll_labels.push(ModalLabelVisual {
+                        x: pad,
+                        y: cy,
+                        max_w: text_w,
+                        text: host.title.clone(),
+                        bold: true,
+                        muted: false,
+                        danger: false,
+                        scale: 0.88,
+                    });
+                    scroll_labels.push(ModalLabelVisual {
+                        x: pad,
+                        y: cy + label_h - 2.0,
+                        max_w: text_w,
+                        text: host.command.clone(),
+                        bold: false,
+                        muted: true,
+                        danger: false,
+                        scale: 0.78,
+                    });
+                    let btn_y = cy + ((item_h - row_h) * 0.5).max(0.0);
+                    let edit_act = ModalAction::EditSshHost(idx);
+                    scroll_buttons.push(ModalButtonVisual {
+                        rect: RectF::new(pad + text_w + gap, btn_y, icon_btn_w, row_h),
+                        label: String::new(),
+                        target: edit_act.clone(),
+                        enabled: true,
+                        active: fields.editing_ssh_index == Some(idx),
+                        hovered: is_modal_hovered(input.hovered_target, &edit_act),
+                        danger: false,
+                        ui_icon: Some(UiIconId::Rename),
+                        checkbox: None,
+                    });
+                    let del_act = ModalAction::DeleteSshHost(idx);
+                    scroll_buttons.push(ModalButtonVisual {
+                        rect: RectF::new(
+                            pad + text_w + icon_btn_w + gap * 2.0,
+                            btn_y,
+                            icon_btn_w,
+                            row_h,
+                        ),
+                        label: String::new(),
+                        target: del_act.clone(),
+                        enabled: true,
+                        active: false,
+                        hovered: is_modal_hovered(input.hovered_target, &del_act),
+                        danger: true,
+                        ui_icon: Some(UiIconId::Trash),
+                        checkbox: None,
+                    });
+                    cy += item_h + gap;
+                }
+                cy += pad - gap;
+            }
+            scroll_cards.push(ModalSectionCard {
+                rect: RectF::new(0.0, list_card_y, content_w, cy - list_card_y),
+                title: Some(t(lang, StrKey::SettingsSshListCardTitle).to_string()),
+            });
         }
         SettingsCategory::Content => {
             let card_y = cy;

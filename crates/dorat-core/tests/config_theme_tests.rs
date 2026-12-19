@@ -1268,3 +1268,143 @@ fn test_theme_sprite_exempts_and_nerd_symbol_boundaries() {
         );
     }
 }
+
+#[test]
+fn ssh_hosts_validation_and_lenient_parse_skips_invalid_entries() {
+    use dorat_core::config::{
+        MAX_SSH_HOST_COMMAND_BYTES, MAX_SSH_HOST_TITLE_CHARS, SshHostConfig,
+        SshHostValidationError, validate_and_normalize_ssh_host,
+    };
+
+    assert_eq!(
+        validate_and_normalize_ssh_host("  Prod API  ", "  ssh prod@example.com  "),
+        Ok(SshHostConfig {
+            title: "Prod API".to_string(),
+            command: "ssh prod@example.com".to_string(),
+        })
+    );
+    assert_eq!(
+        validate_and_normalize_ssh_host("   ", "ssh a@b"),
+        Err(SshHostValidationError::Empty)
+    );
+    assert_eq!(
+        validate_and_normalize_ssh_host("Prod", "   "),
+        Err(SshHostValidationError::Empty)
+    );
+    assert_eq!(
+        validate_and_normalize_ssh_host("Prod\nBad", "ssh a@b"),
+        Err(SshHostValidationError::InvalidChars)
+    );
+    assert_eq!(
+        validate_and_normalize_ssh_host("Prod", "ssh a@b\rwhoami"),
+        Err(SshHostValidationError::InvalidChars)
+    );
+    assert_eq!(
+        validate_and_normalize_ssh_host("Prod", "ssh a@b\0"),
+        Err(SshHostValidationError::InvalidChars)
+    );
+    let long_title = "a".repeat(MAX_SSH_HOST_TITLE_CHARS + 1);
+    assert_eq!(
+        validate_and_normalize_ssh_host(&long_title, "ssh a@b"),
+        Err(SshHostValidationError::TooLong)
+    );
+    let long_cmd = "x".repeat(MAX_SSH_HOST_COMMAND_BYTES + 1);
+    assert_eq!(
+        validate_and_normalize_ssh_host("Prod", &long_cmd),
+        Err(SshHostValidationError::TooLong)
+    );
+
+    let toml_text = format!(
+        r#"
+[[ssh_hosts]]
+title = "  Prod  "
+command = "  ssh root@prod  "
+
+[[ssh_hosts]]
+title = ""
+command = "ssh bad"
+
+[[ssh_hosts]]
+title = "Newline"
+command = "ssh a\nid"
+
+[[ssh_hosts]]
+title = "{long_title}"
+command = "ssh long"
+
+[[ssh_hosts]]
+title = "Prod"
+command = "ssh root@prod-2"
+"#
+    );
+    let (cfg, warnings) = parse_config_lenient(&toml_text);
+    assert_eq!(
+        cfg.ssh_hosts,
+        vec![
+            SshHostConfig {
+                title: "Prod".to_string(),
+                command: "ssh root@prod".to_string(),
+            },
+            SshHostConfig {
+                title: "Prod".to_string(),
+                command: "ssh root@prod-2".to_string(),
+            },
+        ]
+    );
+    let keys: Vec<&str> = warnings.iter().map(|w| w.key.as_str()).collect();
+    assert_eq!(keys, vec!["ssh_hosts[1]", "ssh_hosts[2]", "ssh_hosts[3]"]);
+
+    let (non_array_cfg, non_array_warns) = parse_config_lenient("ssh_hosts = \"not-an-array\"\n");
+    assert!(non_array_cfg.ssh_hosts.is_empty());
+    assert!(non_array_warns.iter().any(|w| w.key == "ssh_hosts"));
+}
+
+#[test]
+fn ssh_hosts_update_in_place_preserves_comments_and_clears_empty() {
+    use dorat_core::config::SshHostConfig;
+
+    let tmp = TempDir::new("ssh-hosts");
+    let cfg_path = tmp.path().join("config.toml");
+
+    // Materializing defaults never emits [[ssh_hosts]] when empty.
+    update_config_in_place_batch(&cfg_path, &Config::default(), &[]).unwrap();
+    let initial_raw = fs::read_to_string(&cfg_path).unwrap();
+    assert!(
+        !initial_raw.contains("ssh_hosts"),
+        "empty ssh_hosts must never be materialized:\n{initial_raw}"
+    );
+
+    let commented = "# top comment\ntheme = \"dark:Catppuccin Mocha\" # keep me\n";
+    fs::write(&cfg_path, commented).unwrap();
+
+    let hosts = vec![
+        SshHostConfig {
+            title: "Staging".to_string(),
+            command: "ssh ubuntu@staging".to_string(),
+        },
+        SshHostConfig {
+            title: "Prod".to_string(),
+            command: "ssh -i ~/.ssh/id_ed25519 root@prod".to_string(),
+        },
+    ];
+    update_config_in_place_batch(&cfg_path, &Config::default(), &[ConfigPatch::SshHosts(hosts.clone())])
+        .unwrap();
+    let written = fs::read_to_string(&cfg_path).unwrap();
+    assert!(written.contains("# top comment"));
+    assert!(written.contains("# keep me"));
+    assert!(written.contains("[[ssh_hosts]]"));
+
+    let (reloaded, warns) = load_config_lenient(&cfg_path);
+    assert!(warns.is_empty(), "unexpected warnings: {warns:?}");
+    assert_eq!(reloaded.ssh_hosts, hosts);
+
+    // Clearing ssh_hosts removes the key completely.
+    update_config_in_place_batch(&cfg_path, &Config::default(), &[ConfigPatch::SshHosts(vec![])])
+        .unwrap();
+    let cleared = fs::read_to_string(&cfg_path).unwrap();
+    assert!(cleared.contains("# top comment"));
+    assert!(!cleared.contains("ssh_hosts"));
+    let (reloaded_empty, warns_empty) = load_config_lenient(&cfg_path);
+    assert!(warns_empty.is_empty());
+    assert!(reloaded_empty.ssh_hosts.is_empty());
+}

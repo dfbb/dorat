@@ -348,5 +348,33 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::MenuWindow => "Window",
         StrKey::MenuMinimize => "Minimize",
         StrKey::MenuZoom => "Zoom",
+
+        // Track 1: SSH Quick Connect
+        StrKey::KeyActionOpenSshMenu => "SSH Quick Connect",
+        StrKey::SettingsCatSsh => "SSH",
+        StrKey::SettingsCatSshShort => "SSH",
+        StrKey::ChromeSshQuickConnect => "SSH Quick Connect",
+        StrKey::ChromeSshEmptyHint => "No SSH hosts configured yet",
+        StrKey::ChromeSshManageHosts => "Manage SSH Hosts\u{2026}",
+        StrKey::SettingsSshAddCardTitle => "Add SSH Host",
+        StrKey::SettingsSshEditCardTitle => "Edit SSH Host",
+        StrKey::SettingsSshListCardTitle => "Configured SSH Hosts",
+        StrKey::SettingsSshTitleLabel => "Title",
+        StrKey::SettingsSshTitlePlaceholder => "e.g. Production Server",
+        StrKey::SettingsSshCommandLabel => "SSH Command",
+        StrKey::SettingsSshCommandPlaceholder => "e.g. ssh prod-web",
+        StrKey::SettingsSshAddButton => "Add",
+        StrKey::SettingsSshSaveButton => "Save",
+        StrKey::SettingsSshCancelButton => "Cancel",
+        StrKey::SettingsSshEmptyListHint => {
+            "No SSH hosts configured yet. Add one above to launch it from the top bar."
+        }
+        StrKey::SettingsSshSavedNotice => "SSH host saved",
+        StrKey::SettingsSshDeletedNotice => "SSH host deleted",
+        StrKey::SettingsSshValidationEmpty => "Title and SSH command cannot be empty.",
+        StrKey::SettingsSshValidationInvalidChars => {
+            "Title and SSH command cannot contain control characters."
+        }
+        StrKey::SettingsSshValidationTooLong => "Title or SSH command is too long.",
     }
 }

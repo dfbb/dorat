@@ -2924,6 +2924,9 @@ define_class!(
             let wid = self.ivars().window_id.get();
             let resign_info = with_app_state(|state| {
                 let entry = state.windows.get_mut(&wid)?;
+                if entry.runtime.cancel_new_tab_press() {
+                    reconcile_status_anim_wake(entry, Instant::now());
+                }
                 entry.runtime.set_hovered_target(None);
                 entry.runtime.clear_url_hover();
                 let was_hand = entry.hand_cursor_active;
@@ -3615,6 +3618,11 @@ define_class!(
                         }
                         None
                     }
+                    HitTarget::NewTabButton => {
+                        entry.runtime.begin_new_tab_press(vp_size, cell_pt);
+                        reconcile_status_anim_wake(entry, Instant::now());
+                        None
+                    }
                     other => {
                         entry.runtime.handle_hit_target(other, vp_size, cell_pt);
                         None
@@ -3679,6 +3687,14 @@ define_class!(
                         entry
                             .runtime
                             .reorder_tab(ws_id.clone(), tab_id.clone(), new_idx);
+                    }
+                    return None;
+                }
+                if entry.runtime.has_active_new_tab_press() {
+                    if let Some(chrome) = &entry.last_chrome {
+                        let hit = chrome.hit_test(x, y);
+                        entry.runtime.update_new_tab_press_hover(Some(hit));
+                        reconcile_status_anim_wake(entry, Instant::now());
                     }
                     return None;
                 }
@@ -4258,6 +4274,17 @@ impl DoratView {
             let Some(chrome) = &entry.last_chrome else {
                 return;
             };
+            if action == MouseAction::Release
+                && button == Some(MouseButton::Left)
+                && entry.runtime.has_active_new_tab_press()
+            {
+                let release_hit = chrome.hit_test(x, y);
+                entry
+                    .runtime
+                    .end_new_tab_press(release_hit, vp_size, cell_pt);
+                reconcile_status_anim_wake(entry, Instant::now());
+                return;
+            }
             let vp = chrome.terminal_viewport;
             match action {
                 MouseAction::Press => {

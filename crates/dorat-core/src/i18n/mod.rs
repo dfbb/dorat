@@ -551,6 +551,30 @@ pub enum StrKey {
     MenuWindow,
     MenuMinimize,
     MenuZoom,
+
+    // Track 1: SSH Quick Connect (22)
+    KeyActionOpenSshMenu,
+    SettingsCatSsh,
+    SettingsCatSshShort,
+    ChromeSshQuickConnect,
+    ChromeSshEmptyHint,
+    ChromeSshManageHosts,
+    SettingsSshAddCardTitle,
+    SettingsSshEditCardTitle,
+    SettingsSshListCardTitle,
+    SettingsSshTitleLabel,
+    SettingsSshTitlePlaceholder,
+    SettingsSshCommandLabel,
+    SettingsSshCommandPlaceholder,
+    SettingsSshAddButton,
+    SettingsSshSaveButton,
+    SettingsSshCancelButton,
+    SettingsSshEmptyListHint,
+    SettingsSshSavedNotice,
+    SettingsSshDeletedNotice,
+    SettingsSshValidationEmpty,
+    SettingsSshValidationInvalidChars,
+    SettingsSshValidationTooLong,
 }
 
 impl StrKey {
@@ -843,6 +867,30 @@ impl StrKey {
         Self::MenuWindow,
         Self::MenuMinimize,
         Self::MenuZoom,
+
+        // Track 1: SSH Quick Connect
+        Self::KeyActionOpenSshMenu,
+        Self::SettingsCatSsh,
+        Self::SettingsCatSshShort,
+        Self::ChromeSshQuickConnect,
+        Self::ChromeSshEmptyHint,
+        Self::ChromeSshManageHosts,
+        Self::SettingsSshAddCardTitle,
+        Self::SettingsSshEditCardTitle,
+        Self::SettingsSshListCardTitle,
+        Self::SettingsSshTitleLabel,
+        Self::SettingsSshTitlePlaceholder,
+        Self::SettingsSshCommandLabel,
+        Self::SettingsSshCommandPlaceholder,
+        Self::SettingsSshAddButton,
+        Self::SettingsSshSaveButton,
+        Self::SettingsSshCancelButton,
+        Self::SettingsSshEmptyListHint,
+        Self::SettingsSshSavedNotice,
+        Self::SettingsSshDeletedNotice,
+        Self::SettingsSshValidationEmpty,
+        Self::SettingsSshValidationInvalidChars,
+        Self::SettingsSshValidationTooLong,
     ];
 }
 

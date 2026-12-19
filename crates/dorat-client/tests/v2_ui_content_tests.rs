@@ -4431,3 +4431,183 @@ fn test_tab_crt_monitor_status_icons_and_agent_priority() {
     );
     assert!((agent_icon.h - prompt_icon.h).abs() < 0.01);
 }
+
+#[test]
+fn ssh_popover_layout_keyboard_windowing_and_hot_reload_clamp() {
+    use dorat_core::config::SshHostConfig;
+
+    // 1. Empty SSH list renders hint notice + Manage button, right-aligned to `+` and clamped.
+    let empty_state = ChromeViewState {
+        config: Config {
+            language: LanguagePreference::Fixed(Language::En),
+            ..Config::default()
+        },
+        popover: PopoverKind::SshHosts,
+        ..ChromeViewState::default()
+    };
+    let layout = ChromeLayout::compute(PlatformChrome::MacOs, 800.0, 600.0, &empty_state);
+    let pop = layout.popover.expect("SshHosts popover");
+    assert_eq!(pop.kind, PopoverKind::SshHosts);
+    assert_eq!(pop.notices.len(), 1);
+    assert_eq!(pop.items.len(), 1);
+    assert_eq!(
+        pop.items[0].target,
+        HitTarget::PopoverItem(PopoverAction::OpenSshSettings)
+    );
+    assert!(pop.rect.x >= 8.0 && pop.rect.right() <= 800.0 - 8.0 + 0.01);
+
+    // 2. Long list (20 hosts) in compact 300pt window slices to max_visible_ssh_hosts + pinned Manage.
+    let cfg = Config {
+        language: LanguagePreference::Fixed(Language::En),
+        ssh_hosts: (0..20)
+            .map(|i| SshHostConfig {
+                title: format!("Host-{i:02}"),
+                command: format!("ssh host-{i:02}"),
+            })
+            .collect(),
+        ..Config::default()
+    };
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg.clone(), true, None);
+    let _ = view.build_scene(PlatformChrome::MacOs, 800.0, 300.0, 8.0, 16.0, None);
+    view.open_ssh_popover();
+    let st = view.chrome_view_state();
+    let compact = ChromeLayout::compute(PlatformChrome::MacOs, 800.0, 300.0, &st);
+    let compact_pop = compact.popover.expect("compact SshHosts popover");
+    let max_vis = dorat_client::max_visible_ssh_hosts(
+        300.0,
+        compact.topbar_rect.bottom() + 4.0,
+        &UiMetrics::from_font_size(cfg.ui_font_size),
+    );
+    assert_eq!(compact_pop.items.len(), max_vis + 1);
+    assert_eq!(
+        compact_pop.items.last().unwrap().target,
+        HitTarget::PopoverItem(PopoverAction::OpenSshSettings)
+    );
+
+    // 3. Keyboard wrap & scroll advance + hot-reload shrink clamps safely.
+    for _ in 0..10 {
+        view.move_ssh_popover_selection(1);
+    }
+    assert_eq!(view.ssh_popover_selected_index, 10);
+    assert!(view.ssh_popover_scroll_offset > 0);
+    let pop_rect = compact_pop.rect;
+    assert!(view.handle_modal_scroll(
+        pop_rect.x + 12.0,
+        pop_rect.y + 40.0,
+        20.0,
+    ));
+
+    let mut shrunk = cfg;
+    shrunk.ssh_hosts.truncate(2);
+    assert!(view.reload_local_config(shrunk));
+    assert!(view.ssh_popover_selected_index <= 2);
+    assert_eq!(view.ssh_popover_scroll_offset, 0);
+}
+
+#[test]
+fn ssh_popover_keyboard_enter_connects_and_settings_ssh_crud_persists() {
+    use dorat_core::config::SshHostConfig;
+
+    let cfg = Config {
+        ssh_hosts: vec![SshHostConfig {
+            title: "Staging".to_string(),
+            command: "ssh deploy@staging".to_string(),
+        }],
+        ..Config::default()
+    };
+    let h = MockWsHarness::spawn(
+        "ssh-crud",
+        cfg,
+        vec![make_workspace("ws1", Some("Work"), &["t1"])],
+        vec![make_tab("t1", "ws1", "shell")],
+        b"ready",
+    );
+
+    // 1. Open SSH menu via OpenSshMenu shortcut (Cmd+Shift+S on macOS), Enter connects host 0.
+    assert!(h.runtime.handle_key_event(
+        KeyMods {
+            super_key: true,
+            shift: true,
+            ..KeyMods::NONE
+        },
+        KeyCode::Char('s'),
+        true,
+    ));
+    assert!(h.runtime.handle_key_event(KeyMods::NONE, KeyCode::Enter, true));
+    assert!(
+        h.wait_for_control(|c| matches!(
+            c,
+            ClientControl::CreateTab {
+                custom_title: Some(t),
+                initial_command: Some(cmd),
+                ..
+            } if t == "Staging" && cmd == "ssh deploy@staging"
+        )),
+        "expected CreateTab with SSH custom_title and initial_command"
+    );
+
+    // 2. Open Settings -> SSH category, test validation, add, edit, delete + index shift, and SaveSettings.
+    h.runtime.open_settings();
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Ssh)),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+
+    // Empty submission rejected (config stays unchanged at 1 host).
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SaveSshHost),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+    assert_eq!(h.runtime.current_config().ssh_hosts.len(), 1);
+
+    // Bottom SaveSettings on empty SSH draft succeeds cleanly without error.
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SaveSettings),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+    assert_eq!(h.runtime.current_config().ssh_hosts.len(), 1);
+
+    // Focus title, type "Prod", Tab to command, type "ssh prod", press Enter to save!
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::FocusSettingsField(SettingsFieldId::SshHostTitle)),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+    assert!(h.runtime.handle_text_commit("Prod"));
+    assert!(h.runtime.handle_key_event(KeyMods::NONE, KeyCode::Tab, true));
+    assert!(h.runtime.handle_text_commit("ssh prod"));
+    assert!(h.runtime.handle_key_event(KeyMods::NONE, KeyCode::Enter, true));
+
+    let after_add = h.runtime.current_config();
+    assert_eq!(after_add.ssh_hosts.len(), 2);
+    assert_eq!(after_add.ssh_hosts[1].title, "Prod");
+    assert_eq!(after_add.ssh_hosts[1].command, "ssh prod");
+    let (reloaded, _) = load_config_lenient(&h.config_path);
+    assert_eq!(reloaded.ssh_hosts.len(), 2);
+
+    // Edit host 1, then delete host 0 -> editing_ssh_index shifts 1 -> 0; Save updates host 0!
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::EditSshHost(1)),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::DeleteSshHost(0)),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+    assert_eq!(h.runtime.current_config().ssh_hosts.len(), 1);
+    assert_eq!(h.runtime.current_config().ssh_hosts[0].title, "Prod");
+    assert!(h.runtime.handle_text_commit("-2"));
+    h.runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SaveSshHost),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+    let after_edit = h.runtime.current_config();
+    assert_eq!(after_edit.ssh_hosts.len(), 1);
+    assert_eq!(after_edit.ssh_hosts[0].title, "Prod-2");
+}

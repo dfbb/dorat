@@ -6779,3 +6779,50 @@ fn test_double_click_word_url_triple_click_line_and_drag_selection() {
     assert_eq!(copied_texts(&r2), vec!["alpha".to_string()]);
     assert_eq!(view.copy_selection().as_deref(), Some("alpha"));
 }
+
+#[test]
+fn new_tab_long_press_state_machine_and_zero_idle_timers() {
+    use dorat_client::{NEW_TAB_LONG_PRESS_DELAY, PopoverKind};
+    use dorat_core::config::SshHostConfig;
+
+    let cfg = Config {
+        ssh_hosts: vec![SshHostConfig {
+            title: "Prod".to_string(),
+            command: "ssh prod".to_string(),
+        }],
+        ..Config::default()
+    };
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
+    let t0 = Instant::now();
+
+    // 1. Short press arms timer, cancels cleanly when dragged away before 350ms.
+    assert!(view.begin_new_tab_press_at(t0, (800.0, 600.0), (8.0, 16.0)));
+    assert_eq!(
+        view.next_modal_timer_delay_ms_at(t0),
+        Some(NEW_TAB_LONG_PRESS_DELAY.as_millis() as u64 + 1)
+    );
+    assert!(view.update_new_tab_press_hover(Some(HitTarget::WindowDrag)));
+    assert!(view.new_tab_press.is_none());
+    assert_eq!(view.next_modal_timer_delay_ms_at(t0), None);
+    let _ = view.tick_modal_timers_at(t0 + Duration::from_millis(400));
+    assert_eq!(view.active_popover, PopoverKind::None);
+
+    // 2. Hold past 350ms opens SshHosts popover and clears modal timer to None (zero idle).
+    assert!(view.begin_new_tab_press_at(t0, (800.0, 600.0), (8.0, 16.0)));
+    let eff = view.tick_modal_timers_at(t0 + NEW_TAB_LONG_PRESS_DELAY);
+    assert!(eff.actions.contains(&ClientAction::Redraw));
+    assert_eq!(view.active_popover, PopoverKind::SshHosts);
+    assert!(view.new_tab_press.as_ref().unwrap().triggered_long_press);
+    assert_eq!(view.next_modal_timer_delay_ms_at(t0 + NEW_TAB_LONG_PRESS_DELAY), None);
+
+    // 3. Clicking `+` while SshHosts popover is already open closes it without arming timer.
+    assert!(!view.begin_new_tab_press_at(t0 + Duration::from_secs(1), (800.0, 600.0), (8.0, 16.0)));
+    assert_eq!(view.active_popover, PopoverKind::None);
+    assert!(view.new_tab_press.is_none());
+
+    // 4. Focus loss cancels active press cleanly.
+    assert!(view.begin_new_tab_press_at(t0, (800.0, 600.0), (8.0, 16.0)));
+    assert!(view.cancel_new_tab_press());
+    assert!(!view.cancel_new_tab_press());
+    assert!(view.new_tab_press.is_none());
+}

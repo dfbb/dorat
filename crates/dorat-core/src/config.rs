@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use toml::Value as TomlValue;
-use toml_edit::{DocumentMut, InlineTable, Item, Table, Value as EditValue};
+use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value as EditValue};
 
 use crate::i18n::{Language, LanguagePreference};
 use crate::keybindings::{KeyActionId, KeyBinding, KeybindingsConfig};
@@ -42,6 +42,46 @@ pub const DEFAULT_HISTORY_SHELL_MAX_ENTRIES: usize = 2_000;
 pub const MAX_HISTORY_SHELL_MAX_ENTRIES: usize = 50_000;
 pub const SCREEN_HISTORY_BYTES_PER_LINE: usize = 1024;
 pub const DEFAULT_SEARCH_URL_TEMPLATE: &str = "https://www.google.com/search?q={query}";
+pub const MAX_SSH_HOST_TITLE_CHARS: usize = 128;
+pub const MAX_SSH_HOST_COMMAND_BYTES: usize = 2048;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshHostConfig {
+    pub title: String,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshHostValidationError {
+    Empty,
+    InvalidChars,
+    TooLong,
+}
+
+/// Validates and trims an SSH host quick-connect entry.
+/// Rejects empty fields, CR/LF/NUL control characters, titles > 128 chars, and commands > 2048 bytes.
+pub fn validate_and_normalize_ssh_host(
+    title: &str,
+    command: &str,
+) -> Result<SshHostConfig, SshHostValidationError> {
+    let title = title.trim();
+    let command = command.trim();
+    if title.is_empty() || command.is_empty() {
+        return Err(SshHostValidationError::Empty);
+    }
+    if title.contains(['\r', '\n', '\0']) || command.contains(['\r', '\n', '\0']) {
+        return Err(SshHostValidationError::InvalidChars);
+    }
+    if title.chars().count() > MAX_SSH_HOST_TITLE_CHARS
+        || command.len() > MAX_SSH_HOST_COMMAND_BYTES
+    {
+        return Err(SshHostValidationError::TooLong);
+    }
+    Ok(SshHostConfig {
+        title: title.to_string(),
+        command: command.to_string(),
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -154,6 +194,8 @@ pub struct Config {
     pub content: ContentConfig,
     pub remote: RemoteConfig,
     pub keybindings: KeybindingsConfig,
+    #[serde(default)]
+    pub ssh_hosts: Vec<SshHostConfig>,
 }
 
 impl Config {
@@ -181,6 +223,7 @@ impl Default for Config {
             content: ContentConfig::default(),
             remote: RemoteConfig::default(),
             keybindings: KeybindingsConfig::default(),
+            ssh_hosts: Vec::new(),
         }
     }
 }
@@ -327,6 +370,7 @@ pub enum ConfigPatch {
     RemoteLocalEcho(bool),
     Keybinding(KeyActionId, Option<KeyBinding>),
     ResetAllKeybindings,
+    SshHosts(Vec<SshHostConfig>),
 }
 
 impl fmt::Debug for ConfigPatch {
@@ -362,6 +406,7 @@ impl fmt::Debug for ConfigPatch {
                 f.debug_tuple("Keybinding").field(action).field(binding).finish()
             }
             Self::ResetAllKeybindings => f.write_str("ResetAllKeybindings"),
+            Self::SshHosts(v) => f.debug_tuple("SshHosts").field(v).finish(),
         }
     }
 }
@@ -591,6 +636,9 @@ pub fn parse_config_lenient(text: &str) -> (Config, Vec<ConfigWarning>) {
                     "expected a [keybindings] table",
                 ),
             },
+            "ssh_hosts" => {
+                parse_ssh_hosts_lenient(val, &mut cfg.ssh_hosts, &mut warnings);
+            }
             unknown => push_warn(
                 &mut warnings,
                 unknown,
@@ -640,6 +688,54 @@ fn parse_history_lenient(
                 format!("history.{unknown}"),
                 "unknown configuration key (ignored)",
             ),
+        }
+    }
+}
+
+fn parse_ssh_hosts_lenient(
+    val: &TomlValue,
+    ssh_hosts: &mut Vec<SshHostConfig>,
+    warnings: &mut Vec<ConfigWarning>,
+) {
+    let Some(items) = val.as_array() else {
+        push_warn(warnings, "ssh_hosts", "expected an array of [[ssh_hosts]] tables");
+        return;
+    };
+    for (idx, item) in items.iter().enumerate() {
+        let entry_key = format!("ssh_hosts[{idx}]");
+        let Some(tbl) = item.as_table() else {
+            push_warn(warnings, entry_key, "expected a table with 'title' and 'command'");
+            continue;
+        };
+        let Some(title) = tbl.get("title").and_then(|v| v.as_str()) else {
+            push_warn(warnings, entry_key, "missing or non-string 'title'");
+            continue;
+        };
+        let Some(command) = tbl.get("command").and_then(|v| v.as_str()) else {
+            push_warn(warnings, entry_key, "missing or non-string 'command'");
+            continue;
+        };
+        match validate_and_normalize_ssh_host(title, command) {
+            Ok(host) => ssh_hosts.push(host),
+            Err(SshHostValidationError::Empty) => {
+                push_warn(warnings, entry_key, "'title' and 'command' must be non-empty");
+            }
+            Err(SshHostValidationError::InvalidChars) => {
+                push_warn(
+                    warnings,
+                    entry_key,
+                    "'title' and 'command' must not contain newline or NUL characters",
+                );
+            }
+            Err(SshHostValidationError::TooLong) => {
+                push_warn(
+                    warnings,
+                    entry_key,
+                    format!(
+                        "'title' must be <= {MAX_SSH_HOST_TITLE_CHARS} chars and 'command' <= {MAX_SSH_HOST_COMMAND_BYTES} bytes"
+                    ),
+                );
+            }
         }
     }
 }
@@ -1295,6 +1391,20 @@ fn apply_patch(doc: &mut DocumentMut, patch: ConfigPatch) {
                     action.toml_key(),
                     EditValue::from(formatted),
                 );
+            }
+        }
+        ConfigPatch::SshHosts(hosts) => {
+            if hosts.is_empty() {
+                doc.as_table_mut().remove("ssh_hosts");
+            } else {
+                let mut arr = ArrayOfTables::new();
+                for host in hosts {
+                    let mut tbl = Table::new();
+                    tbl.insert("title", toml_edit::value(host.title));
+                    tbl.insert("command", toml_edit::value(host.command));
+                    arr.push(tbl);
+                }
+                doc["ssh_hosts"] = Item::ArrayOfTables(arr);
             }
         }
     }

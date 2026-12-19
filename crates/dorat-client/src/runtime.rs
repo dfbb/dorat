@@ -15,7 +15,8 @@ use dorat_core::config::{
     DEFAULT_UI_FONT_SIZE, MAX_FONT_SIZE, MAX_HISTORY_SCREEN_MAX_LINES,
     MAX_HISTORY_SHELL_MAX_ENTRIES, MAX_MINIMUM_CONTRAST, MAX_OPACITY, MAX_SCROLLBACK_MAX_BYTES,
     MAX_UI_FONT_SIZE, MIN_FONT_SIZE, MIN_MINIMUM_CONTRAST, MIN_OPACITY, MIN_UI_FONT_SIZE,
-    load_config_lenient, update_config_in_place_batch,
+    SshHostValidationError, load_config_lenient, update_config_in_place_batch,
+    validate_and_normalize_ssh_host,
 };
 use dorat_core::grid::compute_desktop_target_grid;
 use dorat_core::i18n::{Language, StrKey, t, tf};
@@ -38,7 +39,7 @@ use crate::chrome::{HitTarget, PlatformChrome, PopoverAction, PopoverKind};
 use crate::content_processor::build_search_url;
 use crate::modals::{
     ActiveModal, ContextMenuAction, FontBrowserTarget, ModalAction, RemoteLoginReturn,
-    RemoteStopReason, SettingsCategory, format_tunnel_log_entry,
+    RemoteStopReason, SettingsCategory, SettingsFieldId, format_tunnel_log_entry,
 };
 use crate::render_scene::SceneFrame;
 use crate::session_view::{ClientViewError, ViewEffects, WindowSessionView};
@@ -776,7 +777,15 @@ impl ClientRuntime {
                     }
                     view.mark_dirty();
                 }
-                HitTarget::NewTabButton | HitTarget::EmptyStateNewTab => {
+                HitTarget::EmptyStateNewTab => {
+                    view.active_popover = PopoverKind::None;
+                    view.context_menu = None;
+                    view.icon_picker_workspace = None;
+                    enqueue_create_tab(view, view_px, cell_px, &mut outbound);
+                    view.mark_dirty();
+                }
+                HitTarget::NewTabButton => {
+                    // Defensive fallback for callers that do not use begin/end_new_tab_press.
                     view.active_popover = PopoverKind::None;
                     view.context_menu = None;
                     view.icon_picker_workspace = None;
@@ -1742,6 +1751,140 @@ impl ClientRuntime {
                 view.replace_active_modal(ActiveModal::None, &mut eff);
                 actions.extend(eff.actions);
             }
+            // Track 1: SSH Quick Connect Settings CRUD
+            ModalAction::SaveSshHost => {
+                self.save_ssh_host_from_modal(view, actions);
+            }
+            ModalAction::CancelEditSshHost => {
+                let lang = view.resolved_language();
+                if let ActiveModal::Settings {
+                    fields,
+                    save_feedback,
+                    ..
+                } = &mut view.active_modal
+                {
+                    fields.reset_ssh_form(lang);
+                    *save_feedback = None;
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::EditSshHost(idx) => {
+                if let Some(host) = view.local_config.ssh_hosts.get(idx).cloned()
+                    && let ActiveModal::Settings {
+                        fields,
+                        scroll_y,
+                        save_feedback,
+                        ..
+                    } = &mut view.active_modal
+                {
+                    fields.ssh_host_title.set_text(&host.title);
+                    fields.ssh_host_title.set_error(None);
+                    fields.ssh_host_command.set_text(&host.command);
+                    fields.ssh_host_command.set_error(None);
+                    fields.editing_ssh_index = Some(idx);
+                    fields.focused = Some(SettingsFieldId::SshHostTitle);
+                    *scroll_y = 0.0;
+                    *save_feedback = None;
+                    view.mark_dirty();
+                }
+            }
+            ModalAction::DeleteSshHost(idx) => {
+                let lang = view.resolved_language();
+                if idx < view.local_config.ssh_hosts.len() {
+                    let mut next_hosts = view.local_config.ssh_hosts.clone();
+                    next_hosts.remove(idx);
+                    if self.persist_and_apply_config_patch(
+                        view,
+                        ConfigPatch::SshHosts(next_hosts),
+                        actions,
+                    ) {
+                        if let ActiveModal::Settings { fields, .. } = &mut view.active_modal
+                            && let Some(edit_idx) = fields.editing_ssh_index
+                        {
+                            if edit_idx == idx {
+                                fields.reset_ssh_form(lang);
+                            } else if edit_idx > idx {
+                                fields.editing_ssh_index = Some(edit_idx - 1);
+                            }
+                        }
+                        set_settings_notice(view, t(lang, StrKey::SettingsSshDeletedNotice));
+                    }
+                }
+            }
+        }
+    }
+
+    fn save_ssh_host_from_modal(
+        &self,
+        view: &mut WindowSessionView,
+        actions: &mut Vec<ClientAction>,
+    ) -> bool {
+        let lang = view.resolved_language();
+        let (title_raw, cmd_raw, edit_idx) =
+            if let ActiveModal::Settings { fields, .. } = &view.active_modal {
+                (
+                    fields.ssh_host_title.text.clone(),
+                    fields.ssh_host_command.text.clone(),
+                    fields.editing_ssh_index,
+                )
+            } else {
+                return false;
+            };
+        match validate_and_normalize_ssh_host(&title_raw, &cmd_raw) {
+            Ok(host) => {
+                let mut next_hosts = view.local_config.ssh_hosts.clone();
+                if let Some(idx) = edit_idx
+                    && idx < next_hosts.len()
+                {
+                    next_hosts[idx] = host;
+                } else {
+                    next_hosts.push(host);
+                }
+                if self.persist_and_apply_config_patch(
+                    view,
+                    ConfigPatch::SshHosts(next_hosts),
+                    actions,
+                ) {
+                    if let ActiveModal::Settings { fields, .. } = &mut view.active_modal {
+                        fields.reset_ssh_form(lang);
+                    }
+                    set_settings_notice(view, t(lang, StrKey::SettingsSshSavedNotice));
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(err) => {
+                let msg = match err {
+                    SshHostValidationError::Empty => t(lang, StrKey::SettingsSshValidationEmpty),
+                    SshHostValidationError::InvalidChars => {
+                        t(lang, StrKey::SettingsSshValidationInvalidChars)
+                    }
+                    SshHostValidationError::TooLong => {
+                        t(lang, StrKey::SettingsSshValidationTooLong)
+                    }
+                };
+                if let ActiveModal::Settings {
+                    fields,
+                    save_feedback,
+                    ..
+                } = &mut view.active_modal
+                {
+                    if title_raw.trim().is_empty() {
+                        fields.ssh_host_title.set_error(Some(msg.to_string()));
+                    } else {
+                        fields.ssh_host_title.set_error(None);
+                    }
+                    if cmd_raw.trim().is_empty() {
+                        fields.ssh_host_command.set_error(Some(msg.to_string()));
+                    } else {
+                        fields.ssh_host_command.set_error(None);
+                    }
+                    *save_feedback = Some(msg.to_string());
+                }
+                view.mark_dirty();
+                false
+            }
         }
     }
 
@@ -1753,6 +1896,72 @@ impl ClientRuntime {
         let is_remote = view.is_remote;
         let lang = view.resolved_language();
         let current_cfg = view.local_config.clone();
+
+        // When on Settings -> SSH, skip an all-empty SSH draft cleanly; otherwise validate
+        // and include the SSH host update atomically alongside any other settings patches.
+        let mut ssh_patch: Option<ConfigPatch> = None;
+        let mut reset_ssh_after = false;
+        if let ActiveModal::Settings {
+            category: SettingsCategory::Ssh,
+            fields,
+            save_feedback,
+            ..
+        } = &mut view.active_modal
+        {
+            let title_non_empty = !fields.ssh_host_title.text.trim().is_empty();
+            let cmd_non_empty = !fields.ssh_host_command.text.trim().is_empty();
+            if title_non_empty || cmd_non_empty {
+                match validate_and_normalize_ssh_host(
+                    &fields.ssh_host_title.text,
+                    &fields.ssh_host_command.text,
+                ) {
+                    Ok(host) => {
+                        let mut next_hosts = current_cfg.ssh_hosts.clone();
+                        if let Some(idx) = fields.editing_ssh_index
+                            && idx < next_hosts.len()
+                        {
+                            next_hosts[idx] = host;
+                        } else {
+                            next_hosts.push(host);
+                        }
+                        fields.ssh_host_title.set_error(None);
+                        fields.ssh_host_command.set_error(None);
+                        ssh_patch = Some(ConfigPatch::SshHosts(next_hosts));
+                        reset_ssh_after = true;
+                    }
+                    Err(err) => {
+                        let msg = match err {
+                            SshHostValidationError::Empty => {
+                                t(lang, StrKey::SettingsSshValidationEmpty)
+                            }
+                            SshHostValidationError::InvalidChars => {
+                                t(lang, StrKey::SettingsSshValidationInvalidChars)
+                            }
+                            SshHostValidationError::TooLong => {
+                                t(lang, StrKey::SettingsSshValidationTooLong)
+                            }
+                        };
+                        if !title_non_empty {
+                            fields.ssh_host_title.set_error(Some(msg.to_string()));
+                        } else {
+                            fields.ssh_host_title.set_error(None);
+                        }
+                        if !cmd_non_empty {
+                            fields.ssh_host_command.set_error(Some(msg.to_string()));
+                        } else {
+                            fields.ssh_host_command.set_error(None);
+                        }
+                        *save_feedback = Some(msg.to_string());
+                        view.mark_dirty();
+                        return;
+                    }
+                }
+            } else {
+                fields.ssh_host_title.set_error(None);
+                fields.ssh_host_command.set_error(None);
+            }
+        }
+
         let validation = if let ActiveModal::Settings {
             fields,
             save_feedback,
@@ -1782,9 +1991,14 @@ impl ClientRuntime {
                 }
             }
             match fields.validate_and_collect_patches(&current_cfg, is_remote) {
-                Ok(patches) => {
+                Ok(mut patches) => {
+                    if let Some(sp) = ssh_patch {
+                        patches.push(sp);
+                    }
                     *save_feedback = Some(if auto_pw_notice {
                         t(lang, StrKey::RuntimeSavedGeneratedPw).to_string()
+                    } else if reset_ssh_after {
+                        t(lang, StrKey::SettingsSshSavedNotice).to_string()
                     } else {
                         t(lang, StrKey::CommonSaved).to_string()
                     });
@@ -1805,7 +2019,12 @@ impl ClientRuntime {
 
         match validation {
             Ok(patches) => {
-                self.persist_and_apply_config_patches(view, &patches, actions);
+                if self.persist_and_apply_config_patches(view, &patches, actions)
+                    && reset_ssh_after
+                    && let ActiveModal::Settings { fields, .. } = &mut view.active_modal
+                {
+                    fields.reset_ssh_form(lang);
+                }
             }
             Err(_) => {
                 view.mark_dirty();
@@ -1845,6 +2064,8 @@ impl ClientRuntime {
                     rows: Some(target.rows),
                     cell_w_px: Some(cell_px.0.round().max(1.0) as u32),
                     cell_h_px: Some(cell_px.1.round().max(1.0) as u32),
+                    custom_title: None,
+                    initial_command: None,
                 }) {
                     outbound.push(f);
                 }
@@ -2042,6 +2263,29 @@ impl ClientRuntime {
             PopoverAction::FitRemotePty => {
                 view.active_popover = PopoverKind::None;
                 outbound.extend(view.manual_fit(view_px, cell_px));
+            }
+            PopoverAction::ConnectSshHost(idx) => {
+                view.active_popover = PopoverKind::None;
+                view.new_tab_press = None;
+                if let Some(host) = view.local_config.ssh_hosts.get(idx).cloned() {
+                    enqueue_create_tab_with_options(
+                        view,
+                        view_px,
+                        cell_px,
+                        Some(host.title),
+                        Some(host.command),
+                        outbound,
+                    );
+                }
+                view.mark_dirty();
+            }
+            PopoverAction::OpenSshSettings => {
+                view.active_popover = PopoverKind::None;
+                view.new_tab_press = None;
+                if let Ok(f) = WireFrame::client_control(&ClientControl::QueryServerStatus) {
+                    outbound.push(f);
+                }
+                actions.extend(view.open_settings_category(SettingsCategory::Ssh).actions);
             }
         }
     }
@@ -2476,7 +2720,53 @@ impl ClientRuntime {
                 return (true, view.dirty_gen() != before);
             }
 
-            // 5. Escape closes open workspace/settings popover.
+            // 5. Open popover keyboard handling (SshHosts full nav + Escape closes any popover).
+            if view.active_popover == PopoverKind::SshHosts {
+                if view.local_config.keybindings.match_binding(mods, key)
+                    == Some(KeyActionId::OpenSshMenu)
+                {
+                    view.active_popover = PopoverKind::None;
+                    view.new_tab_press = None;
+                    view.mark_dirty();
+                    return (true, view.dirty_gen() != before);
+                }
+                match key {
+                    KeyCode::Escape => {
+                        view.active_popover = PopoverKind::None;
+                        view.new_tab_press = None;
+                        view.mark_dirty();
+                        return (true, view.dirty_gen() != before);
+                    }
+                    KeyCode::ArrowDown => {
+                        view.move_ssh_popover_selection(1);
+                        return (true, view.dirty_gen() != before);
+                    }
+                    KeyCode::ArrowUp => {
+                        view.move_ssh_popover_selection(-1);
+                        return (true, view.dirty_gen() != before);
+                    }
+                    KeyCode::Enter => {
+                        let (view_px, cell_px) = view.last_viewport_metrics();
+                        let sel = view.ssh_popover_selected_index;
+                        let action = if sel < view.local_config.ssh_hosts.len() {
+                            PopoverAction::ConnectSshHost(sel)
+                        } else {
+                            PopoverAction::OpenSshSettings
+                        };
+                        self.apply_popover_action(
+                            view,
+                            action,
+                            view_px,
+                            cell_px,
+                            &mut outbound,
+                            &mut new_actions,
+                            &mut trigger_shutdown,
+                        );
+                        return (true, view.dirty_gen() != before);
+                    }
+                    _ => {}
+                }
+            }
             if view.active_popover != PopoverKind::None && key == KeyCode::Escape {
                 view.active_popover = PopoverKind::None;
                 view.icon_picker_workspace = None;
@@ -2580,6 +2870,16 @@ impl ClientRuntime {
                                 actions,
                                 trigger_shutdown,
                             );
+                        }
+                        ActiveModal::Settings { fields, .. }
+                            if matches!(
+                                fields.focused,
+                                Some(
+                                    SettingsFieldId::SshHostTitle | SettingsFieldId::SshHostCommand
+                                )
+                            ) =>
+                        {
+                            self.save_ssh_host_from_modal(view, actions);
                         }
                         ActiveModal::Settings { .. } => {
                             self.commit_settings_fields(view, actions);
@@ -2749,6 +3049,16 @@ impl ClientRuntime {
                 {
                     outbound.push(f);
                     view.mark_dirty();
+                }
+                true
+            }
+            KeyActionId::OpenSshMenu => {
+                if view.active_popover == PopoverKind::SshHosts {
+                    view.active_popover = PopoverKind::None;
+                    view.new_tab_press = None;
+                    view.mark_dirty();
+                } else {
+                    view.open_ssh_popover();
                 }
                 true
             }
@@ -3125,6 +3435,97 @@ impl ClientRuntime {
         }
     }
 
+    // --- Track 1: `+` Long-Press & SSH Popover Public API ---
+
+    pub fn begin_new_tab_press(&self, view_px: (f32, f32), cell_px: (f32, f32)) -> bool {
+        let started = self
+            .shared
+            .with_view_mut(|view| view.begin_new_tab_press_at(Instant::now(), view_px, cell_px));
+        self.shared.push_action(ClientAction::Redraw);
+        self.shared.wake();
+        started
+    }
+
+    pub fn update_new_tab_press_hover(&self, hit: Option<HitTarget>) -> bool {
+        let changed = self
+            .shared
+            .with_view_mut(|view| view.update_new_tab_press_hover(hit));
+        if changed {
+            self.shared.push_action(ClientAction::Redraw);
+            self.shared.wake();
+        }
+        changed
+    }
+
+    pub fn end_new_tab_press(
+        &self,
+        release_hit: HitTarget,
+        view_px: (f32, f32),
+        cell_px: (f32, f32),
+    ) -> bool {
+        let mut outbound = Vec::new();
+        let mut actions = Vec::new();
+        let mut trigger_shutdown = false;
+        let handled = self.shared.with_view_mut(|view| {
+            let Some(press) = view.new_tab_press.take() else {
+                return false;
+            };
+            if !press.triggered_long_press {
+                if release_hit == HitTarget::NewTabButton {
+                    view.active_popover = PopoverKind::None;
+                    view.context_menu = None;
+                    view.icon_picker_workspace = None;
+                    enqueue_create_tab(view, view_px, cell_px, &mut outbound);
+                    view.mark_dirty();
+                }
+                return true;
+            }
+            // Long-press already opened `PopoverKind::SshHosts`:
+            // - Release on a popover item invokes it immediately and closes the menu.
+            // - Release on `+` keeps the menu open for click/keyboard selection.
+            if let HitTarget::PopoverItem(act) = release_hit {
+                self.apply_popover_action(
+                    view,
+                    act,
+                    view_px,
+                    cell_px,
+                    &mut outbound,
+                    &mut actions,
+                    &mut trigger_shutdown,
+                );
+            }
+            true
+        });
+        if trigger_shutdown {
+            self.request_shutdown_server();
+        }
+        self.enqueue_outbound(outbound);
+        if !actions.is_empty() {
+            self.shared.push_actions(actions);
+        }
+        if handled {
+            self.shared.push_action(ClientAction::Redraw);
+            self.shared.wake();
+        }
+        handled
+    }
+
+    pub fn cancel_new_tab_press(&self) -> bool {
+        let cancelled = self
+            .shared
+            .with_view_mut(|view| view.cancel_new_tab_press());
+        if cancelled {
+            self.shared.push_action(ClientAction::Redraw);
+            self.shared.wake();
+        }
+        cancelled
+    }
+
+    pub fn has_active_new_tab_press(&self) -> bool {
+        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.new_tab_press.is_some()
+    }
+
     pub fn select_tab_index(&self, index: usize) {
         let outbound = self.shared.with_view_mut(|view| {
             let (view_px, cell_px) = view.last_viewport_metrics();
@@ -3242,6 +3643,8 @@ impl ClientRuntime {
                 rows: Some(target.rows),
                 cell_w_px: Some(cell_px.0.round().max(1.0) as u32),
                 cell_h_px: Some(cell_px.1.round().max(1.0) as u32),
+                custom_title: None,
+                initial_command: None,
             }) {
                 outbound.push(f);
             }
@@ -3389,6 +3792,7 @@ fn apply_config_patch_in_memory(cfg: &mut Config, patch: ConfigPatch, is_macos: 
         ConfigPatch::RemoteLocalEcho(en) => cfg.remote.local_echo = en,
         ConfigPatch::Keybinding(action, binding) => cfg.keybindings.set(action, binding),
         ConfigPatch::ResetAllKeybindings => cfg.keybindings.reset_all(is_macos),
+        ConfigPatch::SshHosts(hosts) => cfg.ssh_hosts = hosts,
     }
 }
 
@@ -3398,17 +3802,31 @@ fn enqueue_create_tab(
     cell_px: (f32, f32),
     outbound: &mut Vec<WireFrame>,
 ) {
+    enqueue_create_tab_with_options(view, view_px, cell_px, None, None, outbound);
+}
+
+fn enqueue_create_tab_with_options(
+    view: &WindowSessionView,
+    view_px: (f32, f32),
+    cell_px: (f32, f32),
+    custom_title: Option<String>,
+    initial_command: Option<String>,
+    outbound: &mut Vec<WireFrame>,
+) {
     let target = compute_desktop_target_grid(view_px.0, view_px.1, cell_px.0, cell_px.1);
     let cw = cell_px.0.round().max(1.0) as u32;
     let ch = cell_px.1.round().max(1.0) as u32;
 
     if let Some(ws_id) = view.viewed_workspace_id.clone() {
-        let source_tab_id = view
-            .viewed_tab_id
-            .as_deref()
-            .and_then(|tid| view.tabs.get(tid))
-            .filter(|t| t.workspace_id == ws_id)
-            .map(|t| t.id.clone());
+        let source_tab_id = if initial_command.is_some() {
+            None
+        } else {
+            view.viewed_tab_id
+                .as_deref()
+                .and_then(|tid| view.tabs.get(tid))
+                .filter(|t| t.workspace_id == ws_id)
+                .map(|t| t.id.clone())
+        };
         let cwd = source_tab_id
             .as_deref()
             .and_then(|tid| view.tabs.get(tid))
@@ -3421,6 +3839,8 @@ fn enqueue_create_tab(
             rows: Some(target.rows),
             cell_w_px: Some(cw),
             cell_h_px: Some(ch),
+            custom_title,
+            initial_command,
         }) {
             outbound.push(f);
         }
@@ -3436,6 +3856,8 @@ fn enqueue_create_tab(
             rows: Some(target.rows),
             cell_w_px: Some(cw),
             cell_h_px: Some(ch),
+            custom_title,
+            initial_command,
         }) {
             outbound.push(f);
         }

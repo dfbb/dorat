@@ -5,7 +5,7 @@ use serde::de::{MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// All 25 configurable shortcut actions across macOS and Windows.
+/// All 26 configurable shortcut actions across macOS and Windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyActionId {
@@ -17,6 +17,7 @@ pub enum KeyActionId {
     CloseTab,
     OpenSettings,
     ToggleWorkspace,
+    OpenSshMenu,
     Copy,
     Paste,
     FontSizeIncrease,
@@ -46,8 +47,8 @@ pub enum KeyActionId {
 }
 
 impl KeyActionId {
-    /// All 25 keybinding actions in canonical UI / `config.toml` order.
-    pub const ALL: [KeyActionId; 25] = [
+    /// All 26 keybinding actions in canonical UI / `config.toml` order.
+    pub const ALL: [KeyActionId; 26] = [
         Self::QuitGui,
         Self::QuitStopServer,
         Self::NewWindow,
@@ -56,6 +57,7 @@ impl KeyActionId {
         Self::CloseTab,
         Self::OpenSettings,
         Self::ToggleWorkspace,
+        Self::OpenSshMenu,
         Self::Copy,
         Self::Paste,
         Self::FontSizeIncrease,
@@ -86,6 +88,7 @@ impl KeyActionId {
             Self::CloseTab => "close_tab",
             Self::OpenSettings => "open_settings",
             Self::ToggleWorkspace => "toggle_workspace",
+            Self::OpenSshMenu => "open_ssh_menu",
             Self::Copy => "copy",
             Self::Paste => "paste",
             Self::FontSizeIncrease => "font_size_increase",
@@ -117,6 +120,7 @@ impl KeyActionId {
             "close_tab" => Some(Self::CloseTab),
             "open_settings" => Some(Self::OpenSettings),
             "toggle_workspace" => Some(Self::ToggleWorkspace),
+            "open_ssh_menu" => Some(Self::OpenSshMenu),
             "copy" => Some(Self::Copy),
             "paste" => Some(Self::Paste),
             "font_size_increase" => Some(Self::FontSizeIncrease),
@@ -149,6 +153,7 @@ impl KeyActionId {
             Self::CloseTab => "Close Tab",
             Self::OpenSettings => "Open Settings",
             Self::ToggleWorkspace => "Toggle Workspaces",
+            Self::OpenSshMenu => "SSH Quick Connect",
             Self::Copy => "Copy",
             Self::Paste => "Paste",
             Self::FontSizeIncrease => "Increase Font Size",
@@ -181,6 +186,7 @@ impl KeyActionId {
             Self::CloseTab => StrKey::KeyActionCloseTab,
             Self::OpenSettings => StrKey::KeyActionOpenSettings,
             Self::ToggleWorkspace => StrKey::KeyActionToggleWorkspace,
+            Self::OpenSshMenu => StrKey::KeyActionOpenSshMenu,
             Self::Copy => StrKey::KeyActionCopy,
             Self::Paste => StrKey::KeyActionPaste,
             Self::FontSizeIncrease => StrKey::KeyActionFontSizeIncrease,
@@ -704,7 +710,7 @@ impl Default for KeybindingsConfig {
 }
 
 impl KeybindingsConfig {
-    /// Returns the full 25-action default keybinding table for macOS (`is_macos == true`)
+    /// Returns the full 26-action default keybinding table for macOS (`is_macos == true`)
     /// or Windows/Linux (`is_macos == false`).
     pub fn platform_defaults(is_macos: bool) -> Self {
         let mut bindings = BTreeMap::new();
@@ -734,6 +740,7 @@ impl KeybindingsConfig {
                 KeyActionId::CloseTab => Some(KeyBinding::new(cmd, KeyCode::Char('w'))),
                 KeyActionId::OpenSettings => Some(KeyBinding::new(cmd, KeyCode::Char(','))),
                 KeyActionId::ToggleWorkspace => Some(KeyBinding::new(cmd_shift, KeyCode::Char('o'))),
+                KeyActionId::OpenSshMenu => Some(KeyBinding::new(cmd_shift, KeyCode::Char('s'))),
                 KeyActionId::Copy => Some(KeyBinding::new(cmd, KeyCode::Char('c'))),
                 KeyActionId::Paste => Some(KeyBinding::new(cmd, KeyCode::Char('v'))),
                 KeyActionId::FontSizeIncrease => Some(KeyBinding::new(cmd, KeyCode::Char('='))),
@@ -765,6 +772,9 @@ impl KeybindingsConfig {
                 KeyActionId::OpenSettings => Some(KeyBinding::new(ctrl, KeyCode::Char(','))),
                 KeyActionId::ToggleWorkspace => {
                     Some(KeyBinding::new(ctrl_shift, KeyCode::Char('o')))
+                }
+                KeyActionId::OpenSshMenu => {
+                    Some(KeyBinding::new(ctrl_shift, KeyCode::Char('s')))
                 }
                 KeyActionId::Copy => Some(KeyBinding::new(ctrl_shift, KeyCode::Char('c'))),
                 KeyActionId::Paste => Some(KeyBinding::new(ctrl_shift, KeyCode::Char('v'))),
@@ -803,12 +813,12 @@ impl KeybindingsConfig {
             .insert(action, Self::default_binding_for(action, is_macos));
     }
 
-    /// Resets all 25 actions to platform defaults.
+    /// Resets all 26 actions to platform defaults.
     pub fn reset_all(&mut self, is_macos: bool) {
         *self = Self::platform_defaults(is_macos);
     }
 
-    /// Iterates over all 25 actions in canonical `KeyActionId::ALL` order.
+    /// Iterates over all 26 actions in canonical `KeyActionId::ALL` order.
     pub fn iter(&self) -> impl Iterator<Item = (KeyActionId, Option<KeyBinding>)> + '_ {
         KeyActionId::ALL
             .into_iter()
