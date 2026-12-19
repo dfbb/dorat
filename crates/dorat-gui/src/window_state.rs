@@ -305,14 +305,274 @@ pub enum LocalOpenStrategy {
     RevealInFileManager,
 }
 
-const WINDOWS_DANGEROUS_EXTENSIONS: &[&str] = &[
-    "exe", "bat", "cmd", "com", "msi", "ps1", "vbs", "vbe", "wsf", "wsh", "scr", "pif", "lnk",
-    "hta", "cpl", "reg", "inf",
+/// Native executable, installer, script-host, and shell-shortcut extensions that are
+/// unconditionally refused (never executed via OS default handler).
+const HARD_BLOCKED_EXECUTABLE_EXTENSIONS: &[&str] = &[
+    "exe",
+    "bat",
+    "cmd",
+    "com",
+    "msi",
+    "msp",
+    "ps1",
+    "vbs",
+    "vbe",
+    "wsf",
+    "wsh",
+    "ws",
+    "wsc",
+    "sct",
+    "scr",
+    "pif",
+    "lnk",
+    "hta",
+    "cpl",
+    "reg",
+    "inf",
+    "msc",
+    "jse",
+    "application",
+    "appref-ms",
+    "settingcontent-ms",
+    "diagcab",
+    "library-ms",
 ];
 
-const MACOS_REVEAL_ONLY_EXTENSIONS: &[&str] = &[
-    "app", "command", "pkg", "dmg", "workflow", "action", "scpt",
+/// Directory bundle/package extensions that must be revealed rather than launched as directories.
+const REVEAL_ONLY_DIRECTORY_EXTENSIONS: &[&str] = &[
+    "app",
+    "pkg",
+    "mpkg",
+    "prefpane",
+    "workflow",
+    "action",
+    "scptd",
+    "bundle",
+    "plugin",
+    "kext",
+    "xpc",
+    "appex",
+    "qlgenerator",
+    "mdimporter",
+    "saver",
+    "wdgt",
+    "terminal",
 ];
+
+/// Strict allowlist of non-OS-executable text, documentation, config, source-code, raster-image,
+/// and PDF extensions safe to hand to the OS default application (P1-3 + P2-8).
+///
+/// Deliberately EXCLUDES script/archive/launcher/container extensions that Windows or macOS may
+/// execute or mount on default open (such as `.js`, `.mjs`, `.cjs`, `.jar`, `.url`, `.chm`,
+/// `.iso`, `.vhd`, `.vhdx`, `.dmg`, `.pkg`, `.mpkg`, `.terminal`, `.tool`, `.command`, `.webloc`,
+/// `.inetloc`, `.fileloc`, `.shortcut`, `.scpt`, `.scptd`, `.prefpane`, `.sh`, `.py`, `.html`,
+/// `.svg`); all non-allowlisted non-hard-blocked files safely fall back to `RevealInFileManager`.
+const SAFE_DEFAULT_APP_EXTENSIONS: &[&str] = &[
+    // Text & documentation
+    "txt",
+    "md",
+    "markdown",
+    "mdx",
+    "rst",
+    "adoc",
+    "org",
+    "tex",
+    "bib",
+    "log",
+    "csv",
+    "tsv",
+    "diff",
+    "patch",
+    "pdf",
+    // Config & structured data
+    "json",
+    "jsonc",
+    "json5",
+    "jsonl",
+    "ndjson",
+    "yaml",
+    "yml",
+    "toml",
+    "ini",
+    "cfg",
+    "conf",
+    "properties",
+    "lock",
+    "xml",
+    "graphql",
+    "gql",
+    "proto",
+    "sql",
+    "prisma",
+    "tf",
+    "tfvars",
+    "hcl",
+    "nix",
+    "kdl",
+    "ron",
+    "cue",
+    "env",
+    "map",
+    // Stylesheets & non-WSH frontend source
+    "css",
+    "scss",
+    "sass",
+    "less",
+    "styl",
+    "vue",
+    "svelte",
+    "astro",
+    // Compiled / non-shell-executed source code
+    "rs",
+    "c",
+    "h",
+    "cc",
+    "cpp",
+    "cxx",
+    "hh",
+    "hpp",
+    "hxx",
+    "m",
+    "mm",
+    "swift",
+    "go",
+    "java",
+    "kt",
+    "kts",
+    "scala",
+    "cs",
+    "fs",
+    "fsx",
+    "ts",
+    "tsx",
+    "jsx",
+    "zig",
+    "nim",
+    "v",
+    "d",
+    "ex",
+    "exs",
+    "erl",
+    "hrl",
+    "hs",
+    "lhs",
+    "ml",
+    "mli",
+    "clj",
+    "cljs",
+    "cljc",
+    "edn",
+    "el",
+    "lisp",
+    "scm",
+    "rkt",
+    "dart",
+    "jl",
+    "r",
+    "rmd",
+    "groovy",
+    "gradle",
+    "cmake",
+    "mk",
+    "make",
+    "glsl",
+    "wgsl",
+    "metal",
+    "hlsl",
+    "vert",
+    "frag",
+    "sol",
+    "move",
+    "cairo",
+    "lean",
+    "coq",
+    "agda",
+    "idl",
+    "thrift",
+    "avsc",
+    "fbs",
+    "capnp",
+    "wat",
+    "s",
+    "asm",
+    // Safe raster images (SVG intentionally excluded)
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+    "ico",
+    "tif",
+    "tiff",
+    "avif",
+    "heic",
+    "heif",
+];
+
+/// Well-known safe extensionless text/build filenames allowed to open in the default app when
+/// non-executable (`!is_unix_executable`).
+const SAFE_EXTENSIONLESS_FILENAMES: &[&str] = &[
+    "makefile",
+    "gnumakefile",
+    "dockerfile",
+    "containerfile",
+    "justfile",
+    "rakefile",
+    "gemfile",
+    "procfile",
+    "brewfile",
+    "vagrantfile",
+    "tiltfile",
+    "caddyfile",
+    "readme",
+    "license",
+    "copying",
+    "notice",
+    "authors",
+    "changelog",
+    "contributing",
+    "todo",
+    "owners",
+    "codeowners",
+    "build",
+    "workspace",
+];
+
+fn is_safe_dotfile_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.contains('.')
+        && rest.len() <= 32
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn is_canonical_network_or_device_path(path: &Path) -> bool {
+    for comp in path.components() {
+        if let std::path::Component::Prefix(prefix) = comp {
+            use std::path::Prefix;
+            if matches!(
+                prefix.kind(),
+                Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_)
+            ) {
+                return true;
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let b = path.as_os_str().as_bytes();
+        if b.len() >= 2 && matches!(b[0], b'/' | b'\\') && matches!(b[1], b'/' | b'\\') {
+            return true;
+        }
+    }
+    false
+}
 
 fn path_has_forbidden_control_chars(path: &Path) -> bool {
     if let Some(s) = path.to_str() {
@@ -359,42 +619,72 @@ fn classify_local_open_target(
     is_file: bool,
     is_unix_executable: bool,
 ) -> Result<LocalOpenStrategy, String> {
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        let lower = ext.to_ascii_lowercase();
-        if is_file && WINDOWS_DANGEROUS_EXTENSIONS.contains(&lower.as_str()) {
-            return Err(format!(
-                "refusing to execute local file with dangerous extension .{lower}"
-            ));
-        }
-        if MACOS_REVEAL_ONLY_EXTENSIONS.contains(&lower.as_str()) {
-            return Ok(LocalOpenStrategy::RevealInFileManager);
+    if !is_file {
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            let lower = ext.to_ascii_lowercase();
+            if REVEAL_ONLY_DIRECTORY_EXTENSIONS.contains(&lower.as_str()) {
+                return Ok(LocalOpenStrategy::RevealInFileManager);
+            }
         }
         return Ok(LocalOpenStrategy::DefaultApp);
     }
 
-    if is_file && is_unix_executable {
+    // Regular file: always reject hard-blocked OS executable/installer/shortcut types first.
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if HARD_BLOCKED_EXECUTABLE_EXTENSIONS.contains(&lower.as_str()) {
+            return Err(format!(
+                "refusing to execute local file with dangerous extension .{lower}"
+            ));
+        }
+        // P2-8: ANY regular file with Unix +x permission bits MUST only be revealed, never
+        // launched directly, regardless of extension.
+        if is_unix_executable {
+            return Ok(LocalOpenStrategy::RevealInFileManager);
+        }
+        // P1-3 + P2-8: Strict allowlist for DefaultApp; everything else (including `.js`, `.jar`,
+        // `.url`, `.terminal`, `.tool`, `.webloc`, `.shortcut`, `.sh`, `.py`, `.iso`, `.vhd`,
+        // `.chm`, `.dmg`, `.pkg`, `.mpkg`, `.scpt`, `.scptd`, etc.) safely reveals in file manager.
+        if SAFE_DEFAULT_APP_EXTENSIONS.contains(&lower.as_str()) {
+            return Ok(LocalOpenStrategy::DefaultApp);
+        }
         return Ok(LocalOpenStrategy::RevealInFileManager);
     }
 
-    Ok(LocalOpenStrategy::DefaultApp)
+    if is_unix_executable {
+        return Ok(LocalOpenStrategy::RevealInFileManager);
+    }
+
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if SAFE_EXTENSIONLESS_FILENAMES.contains(&lower.as_str()) || is_safe_dotfile_name(name) {
+            return Ok(LocalOpenStrategy::DefaultApp);
+        }
+    }
+
+    Ok(LocalOpenStrategy::RevealInFileManager)
 }
 
-/// Validates that `path` is an existing, absolute, control-character-free local filesystem path
-/// and determines a safe [`LocalOpenStrategy`]:
-/// - Rejects empty paths, relative paths, control characters / NUL bytes, and non-existent paths.
-/// - Rejects Windows executable/script extensions (`.exe`, `.bat`, `.cmd`, `.com`, `.msi`, `.ps1`,
-///   `.vbs`, `.vbe`, `.wsf`, `.wsh`, `.scr`, `.pif`, `.lnk`, `.hta`, `.cpl`, `.reg`, `.inf`).
-/// - Downgrades macOS executable bundles/scripts (`.app`, `.command`, `.pkg`, `.dmg`, `.workflow`,
-///   `.action`, `.scpt`) and extensionless Unix `+x` regular files to
-///   [`LocalOpenStrategy::RevealInFileManager`].
-/// - Permits normal files (`.rs`, `.md`, `.ts`, `.json`, `.png`, `.pdf`, `.txt`, `.toml`, `.sh`,
-///   etc.) and directories via [`LocalOpenStrategy::DefaultApp`].
+/// Validates that `path` is an existing, absolute, control-character-free, non-UNC local
+/// filesystem path and determines a safe [`LocalOpenStrategy`]:
+/// - Rejects empty paths, relative paths, control characters / NUL bytes, UNC/device paths
+///   (`\\...`, `//...`, `\\?\UNC\...`, `\\.\...`), and non-existent paths BEFORE probing disk.
+/// - Refuses hard-blocked Windows executable/script/installer extensions (`HARD_BLOCKED_EXECUTABLE_EXTENSIONS`).
+/// - Always downgrades Unix `+x` regular files (regardless of extension) and macOS executable
+///   bundles to [`LocalOpenStrategy::RevealInFileManager`].
+/// - Uses a strict allowlist (`SAFE_DEFAULT_APP_EXTENSIONS` + well-known extensionless text files
+///   & plain directories) for [`LocalOpenStrategy::DefaultApp`]; all other files (such as `.js`,
+///   `.jar`, `.url`, `.terminal`, `.tool`, `.webloc`, `.shortcut`, `.chm`, `.iso`, `.vhd`, `.sh`)
+///   safely reveal in the file manager instead of executing.
 pub fn classify_local_open_path(path: &Path) -> Result<LocalOpenStrategy, String> {
     if path.as_os_str().is_empty() {
         return Err("local path must not be empty".to_string());
     }
     if path_has_forbidden_control_chars(path) {
         return Err("local path contains forbidden control characters".to_string());
+    }
+    if dorat_client::is_unc_or_device_path(path) {
+        return Err("refusing to access UNC or device path".to_string());
     }
     if !path.is_absolute() {
         return Err("local path must be absolute".to_string());
@@ -406,14 +696,17 @@ pub fn classify_local_open_path(path: &Path) -> Result<LocalOpenStrategy, String
     let is_unix_exec = is_unix_executable_metadata(&meta);
 
     let primary = classify_local_open_target(path, is_file, is_unix_exec)?;
-    if let Ok(canonical) = std::fs::canonicalize(path)
-        && canonical != path
-    {
-        let resolved = classify_local_open_target(&canonical, is_file, is_unix_exec)?;
-        if primary == LocalOpenStrategy::RevealInFileManager
-            || resolved == LocalOpenStrategy::RevealInFileManager
-        {
-            return Ok(LocalOpenStrategy::RevealInFileManager);
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        if is_canonical_network_or_device_path(&canonical) {
+            return Err("refusing to open symlink resolving to UNC or device path".to_string());
+        }
+        if canonical != path {
+            let resolved = classify_local_open_target(&canonical, is_file, is_unix_exec)?;
+            if primary == LocalOpenStrategy::RevealInFileManager
+                || resolved == LocalOpenStrategy::RevealInFileManager
+            {
+                return Ok(LocalOpenStrategy::RevealInFileManager);
+            }
         }
     }
     Ok(primary)
@@ -456,7 +749,9 @@ pub fn open_local_path(path: &Path) -> Result<(), String> {
 
         let target = match strategy {
             LocalOpenStrategy::DefaultApp => path,
-            LocalOpenStrategy::RevealInFileManager => path.parent().unwrap_or(path),
+            LocalOpenStrategy::RevealInFileManager => path
+                .parent()
+                .ok_or_else(|| "cannot reveal file without parent directory".to_string())?,
         };
         let wide_path: Vec<u16> = target
             .as_os_str()
@@ -669,7 +964,7 @@ mod tests {
         assert!(open_local_path(Path::new("relative/file.rs")).is_err());
         assert!(open_local_path(&tmp.path().join("missing.rs")).is_err());
 
-        // 2. Normal files (including spaces and .sh scripts) and plain directories -> DefaultApp.
+        // 2. Allowlisted text/source/image/PDF files and plain directories -> DefaultApp.
         let sub_dir = tmp.path().join("nested_dir");
         std::fs::create_dir_all(&sub_dir).unwrap();
         assert_eq!(
@@ -682,7 +977,8 @@ mod tests {
             "README.md",
             "My Report.pdf",
             "config.toml",
-            "deploy.sh",
+            "app.ts",
+            "preview.png",
             "Makefile",
             ".gitignore",
         ] {
@@ -695,10 +991,37 @@ mod tests {
             );
         }
 
-        // 3. Windows dangerous executable extensions (case-insensitive) -> Err.
+        // 3. Hard-blocked executable/script/installer extensions (case-insensitive) -> Err.
         for ext in [
-            "exe", "EXE", "bat", "cmd", "com", "msi", "ps1", "vbs", "vbe", "wsf", "wsh", "scr",
-            "pif", "lnk", "hta", "cpl", "reg", "inf",
+            "exe",
+            "EXE",
+            "bat",
+            "cmd",
+            "com",
+            "msi",
+            "msp",
+            "ps1",
+            "vbs",
+            "vbe",
+            "wsf",
+            "wsh",
+            "ws",
+            "wsc",
+            "sct",
+            "scr",
+            "pif",
+            "lnk",
+            "hta",
+            "cpl",
+            "reg",
+            "inf",
+            "msc",
+            "jse",
+            "application",
+            "appref-ms",
+            "settingcontent-ms",
+            "diagcab",
+            "library-ms",
         ] {
             let file = tmp.path().join(format!("payload.{ext}"));
             std::fs::write(&file, b"binary").unwrap();
@@ -711,19 +1034,24 @@ mod tests {
             assert!(open_local_path(&file).is_err());
         }
 
-        // 4. macOS dangerous bundles/scripts -> RevealInFileManager.
-        let app_bundle = tmp.path().join("Installer.app");
-        std::fs::create_dir_all(&app_bundle).unwrap();
-        assert_eq!(
-            classify_local_open_path(&app_bundle).unwrap(),
-            LocalOpenStrategy::RevealInFileManager
-        );
-        let workflow_bundle = tmp.path().join("Task.workflow");
-        std::fs::create_dir_all(&workflow_bundle).unwrap();
-        assert_eq!(
-            classify_local_open_path(&workflow_bundle).unwrap(),
-            LocalOpenStrategy::RevealInFileManager
-        );
+        // 4. Non-allowlisted files (P1-3 + P2-8: .js, .jar, .url, .chm, .iso, .vhd, .vhdx,
+        //    .terminal, .tool, .mpkg, .prefpane, .inetloc, .fileloc, .webloc, .scptd, .shortcut,
+        //    .sh, .py, macOS bundles/scripts) -> RevealInFileManager (never DefaultApp).
+        for bundle_name in [
+            "Installer.app",
+            "Task.workflow",
+            "Setup.mpkg",
+            "Custom.prefpane",
+            "Auto.scptd",
+        ] {
+            let bundle = tmp.path().join(bundle_name);
+            std::fs::create_dir_all(&bundle).unwrap();
+            assert_eq!(
+                classify_local_open_path(&bundle).unwrap(),
+                LocalOpenStrategy::RevealInFileManager,
+                "expected RevealInFileManager for bundle {bundle_name}"
+            );
+        }
         for name in [
             "run.command",
             "RUN.COMMAND",
@@ -731,6 +1059,22 @@ mod tests {
             "archive.dmg",
             "macro.action",
             "script.scpt",
+            "src.js",
+            "SRC.JS",
+            "app.jar",
+            "link.url",
+            "help.chm",
+            "disk.iso",
+            "vm.vhd",
+            "vm.vhdx",
+            "shell.terminal",
+            "build.tool",
+            "site.webloc",
+            "net.inetloc",
+            "ref.fileloc",
+            "quick.shortcut",
+            "deploy.sh",
+            "runner.py",
         ] {
             let file = tmp.path().join(name);
             std::fs::write(&file, b"payload").unwrap();
@@ -741,13 +1085,37 @@ mod tests {
             );
         }
 
-        // 5. Pure cross-platform helper covers extensionless +x binary even on non-Unix hosts.
+        // 5. P1-4 second line of defense: UNC & device paths are rejected before stat/open.
+        for unc in [
+            r"\\evil\share\file.txt",
+            "//evil/share/file.txt",
+            r"\\?\UNC\evil\share\file.txt",
+            r"\\.\pipe\malicious",
+            r"/\evil\share\file.txt",
+        ] {
+            let err = classify_local_open_path(Path::new(unc))
+                .expect_err(&format!("expected UNC/device rejection for {unc}"));
+            assert!(
+                err.contains("UNC or device"),
+                "unexpected error for {unc}: {err}"
+            );
+        }
+
+        // 6. Pure cross-platform helper covers +x files (extensionless AND with allowlisted ext).
         assert_eq!(
             classify_local_open_target(Path::new("/usr/local/bin/tool"), true, true).unwrap(),
             LocalOpenStrategy::RevealInFileManager
         );
         assert_eq!(
-            classify_local_open_target(Path::new("/usr/local/bin/tool"), true, false).unwrap(),
+            classify_local_open_target(Path::new("/tmp/main.rs"), true, true).unwrap(),
+            LocalOpenStrategy::RevealInFileManager
+        );
+        assert_eq!(
+            classify_local_open_target(Path::new("/tmp/unknown_bin"), true, false).unwrap(),
+            LocalOpenStrategy::RevealInFileManager
+        );
+        assert_eq!(
+            classify_local_open_target(Path::new("/tmp/Makefile"), true, false).unwrap(),
             LocalOpenStrategy::DefaultApp
         );
         assert_eq!(
@@ -755,7 +1123,7 @@ mod tests {
             LocalOpenStrategy::DefaultApp
         );
 
-        // 6. Real Unix +x extensionless regular file -> RevealInFileManager, while +x .sh stays DefaultApp.
+        // 7. Real Unix +x regular files MUST ALWAYS reveal (including allowlisted extensions!).
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -768,16 +1136,16 @@ mod tests {
                 LocalOpenStrategy::RevealInFileManager
             );
 
-            let sh_file = tmp.path().join("editable.sh");
-            std::fs::write(&sh_file, b"#!/bin/sh\necho hi\n").unwrap();
-            std::fs::set_permissions(&sh_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let exec_rs = tmp.path().join("executable.rs");
+            std::fs::write(&exec_rs, b"fn main() {}\n").unwrap();
+            std::fs::set_permissions(&exec_rs, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!(
-                classify_local_open_path(&sh_file).unwrap(),
-                LocalOpenStrategy::DefaultApp
+                classify_local_open_path(&exec_rs).unwrap(),
+                LocalOpenStrategy::RevealInFileManager
             );
         }
 
-        // 7. Existing external URL allowlist still strictly rejects file://.
+        // 8. Existing external URL allowlist still strictly rejects file://.
         assert!(validate_external_url("file:///tmp/README.md").is_err());
     }
 }

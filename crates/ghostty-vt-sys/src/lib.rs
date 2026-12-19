@@ -833,6 +833,12 @@ unsafe extern "C" {
         ref_: *const GhosttyGridRef,
         out_row: *mut GhosttyRow,
     ) -> GhosttyResult;
+    pub fn ghostty_grid_ref_graphemes(
+        ref_: *const GhosttyGridRef,
+        buf: *mut u32,
+        buf_len: usize,
+        out_written: *mut usize,
+    ) -> GhosttyResult;
     pub fn ghostty_grid_ref_hyperlink_uri(
         ref_: *const GhosttyGridRef,
         buf: *mut u8,

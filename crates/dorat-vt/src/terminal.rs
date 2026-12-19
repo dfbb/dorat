@@ -61,14 +61,29 @@ pub enum SelectionGranularity {
     Line,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewportCellInfo {
     /// Primary codepoint of the cell (`' '` for empty or background-only cells).
     pub codepoint: char,
+    /// Full multi-codepoint grapheme cluster (combining marks, decomposed accents, ZWJ)
+    /// when the cell holds more than one scalar; `None` for single-codepoint cells to keep
+    /// the common ASCII/BMP path allocation-free.
+    pub grapheme: Option<Box<str>>,
     pub col: u16,
     pub wide_spacer: bool,
     pub has_hyperlink: bool,
     pub underlined: bool,
+}
+
+impl ViewportCellInfo {
+    /// Appends this cell's full grapheme text (or single `codepoint`) into `out`.
+    pub fn push_text_to(&self, out: &mut String) {
+        if let Some(ref g) = self.grapheme {
+            out.push_str(g);
+        } else {
+            out.push(self.codepoint);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -988,8 +1003,63 @@ impl Terminal {
             };
             let wide_spacer = wide == sys::GHOSTTY_CELL_WIDE_SPACER_TAIL;
 
+            // Preserve full multi-codepoint grapheme clusters (combining accents, ZWJ) when
+            // present so file paths & URLs with decomposed Unicode stay intact (Audit P3-01).
+            let grapheme = if cp != 0 && !wide_spacer {
+                let mut stack_cps = [0u32; 8];
+                let mut written: usize = 0;
+                let mut rc = unsafe {
+                    sys::ghostty_grid_ref_graphemes(
+                        &grid_ref,
+                        stack_cps.as_mut_ptr(),
+                        stack_cps.len(),
+                        &mut written,
+                    )
+                };
+                if rc == sys::GHOSTTY_SUCCESS && written > 1 {
+                    let s: String = stack_cps[..written.min(stack_cps.len())]
+                        .iter()
+                        .filter_map(|&v| char::from_u32(v))
+                        .collect();
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(s.into_boxed_str())
+                    }
+                } else if rc == sys::GHOSTTY_OUT_OF_SPACE && written > 1 {
+                    let mut heap_cps = vec![0u32; written];
+                    let mut heap_written: usize = 0;
+                    rc = unsafe {
+                        sys::ghostty_grid_ref_graphemes(
+                            &grid_ref,
+                            heap_cps.as_mut_ptr(),
+                            heap_cps.len(),
+                            &mut heap_written,
+                        )
+                    };
+                    if rc == sys::GHOSTTY_SUCCESS && heap_written > 1 {
+                        let s: String = heap_cps[..heap_written.min(heap_cps.len())]
+                            .iter()
+                            .filter_map(|&v| char::from_u32(v))
+                            .collect();
+                        if s.is_empty() {
+                            None
+                        } else {
+                            Some(s.into_boxed_str())
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             out.push(ViewportCellInfo {
                 codepoint,
+                grapheme,
                 col,
                 wide_spacer,
                 has_hyperlink,

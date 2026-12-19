@@ -7,11 +7,18 @@
 //! repeated horizontal cursor motion across the same logical line incurs zero
 //! VT FFI calls and zero filesystem `stat()` calls.
 
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use dorat_core::config::is_valid_search_url_template;
 use dorat_core::user_home_dir;
 use dorat_vt::Terminal;
+
+/// TTL for per-path filesystem existence cache entries used during hover probing.
+const PATH_EXISTS_CACHE_TTL: Duration = Duration::from_secs(2);
+/// Hard upper bound on cached path existence entries per window cache.
+const PATH_EXISTS_CACHE_MAX_ENTRIES: usize = 256;
 
 /// Maximum number of soft-wrapped viewport rows walked when reconstructing a
 /// logical line for plain-text URL / file-path scanning.
@@ -114,6 +121,7 @@ struct CachedOsc8Span {
 pub struct LogicalLineCache {
     osc8_hit: Option<CachedOsc8Span>,
     line: Option<CachedLogicalLine>,
+    path_exists_cache: HashMap<PathBuf, (Instant, bool)>,
     ffi_reads: u64,
     stat_checks: u64,
 }
@@ -126,6 +134,7 @@ impl LogicalLineCache {
     pub fn clear(&mut self) {
         self.osc8_hit = None;
         self.line = None;
+        self.path_exists_cache.clear();
     }
 
     /// Total VT FFI reads performed through this cache (exposed for cache-hit unit tests).
@@ -322,36 +331,122 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
+/// Returns `true` when `raw` starts with a UNC share, POSIX network (`//`), mixed-slash UNC
+/// (`/\`, `\/`), or Win32/NT device namespace prefix (`\\?\`, `\\.\`, `\??\`, `/??/`).
+///
+/// Checked strictly BEFORE any `std::fs::metadata` or lexical normalization so hovering
+/// untrusted terminal output can never trigger outbound SMB/NTLM negotiation or device I/O.
+pub fn is_unc_or_device_path_str(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2
+        && matches!(bytes[0], b'\\' | b'/')
+        && matches!(bytes[1], b'\\' | b'/')
+    {
+        return true;
+    }
+    raw.starts_with("\\??\\") || raw.starts_with("/??/")
+}
+
+/// Returns `true` when `path` is a UNC share, POSIX `//` network path, or Win32 device/verbatim
+/// namespace path (e.g. `\\server\share`, `//server/share`, `\\?\UNC\...`, `\\.\...`).
+pub fn is_unc_or_device_path(path: &Path) -> bool {
+    if let Some(s) = path.to_str()
+        && is_unc_or_device_path_str(s)
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let b = path.as_os_str().as_bytes();
+        if b.len() >= 2 && matches!(b[0], b'/' | b'\\') && matches!(b[1], b'/' | b'\\') {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let mut it = path.as_os_str().encode_wide();
+        if let (Some(c0), Some(c1)) = (it.next(), it.next())
+            && (c0 == u16::from(b'\\') || c0 == u16::from(b'/'))
+            && (c1 == u16::from(b'\\') || c1 == u16::from(b'/'))
+        {
+            return true;
+        }
+    }
+    for comp in path.components() {
+        if let Component::Prefix(prefix) = comp {
+            use std::path::Prefix;
+            if matches!(
+                prefix.kind(),
+                Prefix::UNC(_, _)
+                    | Prefix::VerbatimUNC(_, _)
+                    | Prefix::DeviceNS(_)
+                    | Prefix::Verbatim(_)
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn resolve_candidate_path(candidate: &str, cwd: Option<&str>) -> Option<PathBuf> {
     if candidate.is_empty()
         || candidate.len() > MAX_LOCAL_FILE_PATH_BYTES
         || candidate.chars().any(|c| c.is_control())
+        || is_unc_or_device_path_str(candidate)
     {
         return None;
     }
 
     // Home directory expansion (`~`, `~/...`, `~\...`).
     if candidate == "~" {
-        return user_home_dir().map(|h| normalize_lexical_path(&h));
+        let home = user_home_dir()?;
+        if is_unc_or_device_path(&home) {
+            return None;
+        }
+        return Some(normalize_lexical_path(&home));
     }
     if let Some(rest) = candidate
         .strip_prefix("~/")
         .or_else(|| candidate.strip_prefix("~\\"))
     {
+        if is_unc_or_device_path_str(rest) {
+            return None;
+        }
         let home = user_home_dir()?;
-        return Some(normalize_lexical_path(&home.join(rest)));
+        if is_unc_or_device_path(&home) {
+            return None;
+        }
+        let joined = home.join(rest);
+        if is_unc_or_device_path(&joined) {
+            return None;
+        }
+        return Some(normalize_lexical_path(&joined));
     }
 
     // Absolute paths (native or explicit Unix/Windows drive root).
     let p = Path::new(candidate);
+    if is_unc_or_device_path(p) {
+        return None;
+    }
     if p.is_absolute() || candidate.starts_with('/') || is_windows_drive_path(candidate) {
-        return Some(normalize_lexical_path(p));
+        let norm = normalize_lexical_path(p);
+        return (!is_unc_or_device_path(&norm)).then_some(norm);
     }
 
     // Relative paths MUST resolve against the tab's CWD — never the GUI process's own CWD.
     let base = cwd.map(str::trim).filter(|c| !c.is_empty())?;
+    if is_unc_or_device_path_str(base) {
+        return None;
+    }
     let joined = Path::new(base).join(candidate);
-    Some(normalize_lexical_path(&joined))
+    if is_unc_or_device_path(&joined) {
+        return None;
+    }
+    let norm = normalize_lexical_path(&joined);
+    (!is_unc_or_device_path(&norm)).then_some(norm)
 }
 
 /// Resolves a raw terminal path token against `cwd` (or `~` / absolute path), strips optional
@@ -367,12 +462,14 @@ where
     if raw.is_empty()
         || raw.len() > MAX_LOCAL_FILE_PATH_BYTES
         || raw.chars().any(|c| c.is_control())
+        || is_unc_or_device_path_str(raw)
     {
         return None;
     }
 
     let (stripped, line, col) = strip_file_location_suffix(raw);
     if let Some(resolved) = resolve_candidate_path(stripped, cwd)
+        && !is_unc_or_device_path(&resolved)
         && exists(&resolved)
     {
         return Some((resolved, line, col));
@@ -381,6 +478,7 @@ where
     // Fallback when a literal filename contains `:42` or `(1)` etc.
     if stripped.len() != raw.len()
         && let Some(resolved) = resolve_candidate_path(raw, cwd)
+        && !is_unc_or_device_path(&resolved)
         && exists(&resolved)
     {
         return Some((resolved, None, None));
@@ -415,13 +513,31 @@ pub fn parse_file_url_to_local_path(uri: &str) -> Option<PathBuf> {
     {
         return None;
     }
+    // P1-4: Reject UNC/network/device paths BEFORE stripping leading slashes or normalizing
+    // (blocks `file:////evil/share/x`, `file://localhost//evil/share/x`,
+    // `file:///%5C%5Cevil%5Cshare%5Cx`, `file:///\\?\UNC\...`, `file:///\evil\share`).
+    if is_unc_or_device_path_str(&decoded)
+        || decoded
+            .strip_prefix('/')
+            .is_some_and(|tail| tail.starts_with('\\') || is_unc_or_device_path_str(tail))
+    {
+        return None;
+    }
     // Strip leading `/` before a Windows drive letter (`file:///C:/Users/...` -> `C:/Users/...`).
     let normalized_str = if decoded.starts_with('/') && is_windows_drive_path(&decoded[1..]) {
         &decoded[1..]
     } else {
         decoded.as_str()
     };
-    Some(normalize_lexical_path(Path::new(normalized_str)))
+    if is_unc_or_device_path_str(normalized_str) {
+        return None;
+    }
+    let raw_p = Path::new(normalized_str);
+    if is_unc_or_device_path(raw_p) {
+        return None;
+    }
+    let norm = normalize_lexical_path(raw_p);
+    (!is_unc_or_device_path(&norm)).then_some(norm)
 }
 
 fn percent_decode_utf8(input: &str) -> Option<String> {
@@ -478,7 +594,8 @@ pub fn match_at(
     )
 }
 
-/// Resolves an actionable URL or verified local file path at viewport cell `(col, row)`.
+/// Resolves an actionable URL or verified local file path at viewport cell `(col, row)`,
+/// using a short per-path TTL existence cache and rejecting UNC/device paths before any `stat()`.
 pub fn match_at_with_context(
     term: &Terminal,
     cache: &mut LogicalLineCache,
@@ -488,9 +605,38 @@ pub fn match_at_with_context(
     row: u16,
     ctx: LocalFileContext<'_>,
 ) -> Option<ContentMatch> {
-    match_at_with_context_and_exists(term, cache, tab_id, viewport_gen, col, row, ctx, |p| {
-        std::fs::metadata(p).is_ok()
-    })
+    let mut path_cache = std::mem::take(&mut cache.path_exists_cache);
+    let now = Instant::now();
+    let res = match_at_with_context_and_exists(
+        term,
+        cache,
+        tab_id,
+        viewport_gen,
+        col,
+        row,
+        ctx,
+        |p| {
+            if is_unc_or_device_path(p) {
+                return false;
+            }
+            if let Some(&(checked_at, exists)) = path_cache.get(p)
+                && now.duration_since(checked_at) < PATH_EXISTS_CACHE_TTL
+            {
+                return exists;
+            }
+            if path_cache.len() >= PATH_EXISTS_CACHE_MAX_ENTRIES {
+                path_cache.retain(|_, (ts, _)| now.duration_since(*ts) < PATH_EXISTS_CACHE_TTL);
+                if path_cache.len() >= PATH_EXISTS_CACHE_MAX_ENTRIES {
+                    path_cache.clear();
+                }
+            }
+            let exists = std::fs::metadata(p).is_ok();
+            path_cache.insert(p.to_path_buf(), (now, exists));
+            exists
+        },
+    );
+    cache.path_exists_cache = path_cache;
+    res
 }
 
 /// Deterministic variant of [`match_at_with_context`] with an injectable filesystem existence
@@ -657,6 +803,7 @@ where
                 col: cell.col,
                 width,
                 ch: cell.codepoint,
+                grapheme: cell.grapheme.clone(),
                 underlined: cell.underlined,
                 has_hyperlink: cell.has_hyperlink,
             });
@@ -744,7 +891,10 @@ where
             is_explicit_underline: true,
         });
     }
-    if allow_local_files && let Some(path) = parse_file_url_to_local_path(uri) {
+    if allow_local_files
+        && let Some(path) = parse_file_url_to_local_path(uri)
+        && !is_unc_or_device_path(&path)
+    {
         *stat_checks = stat_checks.saturating_add(1);
         if exists(&path) {
             return Some(ContentAction::OpenLocalFile {
@@ -758,14 +908,27 @@ where
     None
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct LogicalCell {
     row: u16,
     col: u16,
     width: u16,
     ch: char,
+    grapheme: Option<Box<str>>,
     underlined: bool,
     has_hyperlink: bool,
+}
+
+fn collect_cells_text(slice: &[LogicalCell]) -> String {
+    let mut out = String::with_capacity(slice.len());
+    for cell in slice {
+        if let Some(ref g) = cell.grapheme {
+            out.push_str(g);
+        } else {
+            out.push(cell.ch);
+        }
+    }
+    out
 }
 
 fn find_match_in_slice(matches: &[ContentMatch], col: u16, row: u16) -> Option<ContentMatch> {
@@ -993,11 +1156,11 @@ fn is_url_scheme_text(s: &str) -> bool {
 }
 
 fn looks_like_file_path_token(raw: &str) -> bool {
-    if raw.is_empty() || is_url_scheme_text(raw) {
+    if raw.is_empty() || is_url_scheme_text(raw) || is_unc_or_device_path_str(raw) {
         return false;
     }
     let (base, _, _) = strip_file_location_suffix(raw);
-    if base.is_empty() || base == "." || base == ".." {
+    if base.is_empty() || base == "." || base == ".." || is_unc_or_device_path_str(base) {
         return false;
     }
     if base.contains('/')
@@ -1046,7 +1209,7 @@ where
     if start >= end {
         return false;
     }
-    let text: String = scan.cells[start..end].iter().map(|c| c.ch).collect();
+    let text = collect_cells_text(&scan.cells[start..end]);
     if is_url_scheme_text(&text) {
         return false;
     }
@@ -1131,7 +1294,7 @@ fn tokenize_and_scan_file_paths<F>(
         if t_start >= t_end {
             continue;
         }
-        let token_text: String = scan.cells[t_start..t_end].iter().map(|c| c.ch).collect();
+        let token_text = collect_cells_text(&scan.cells[t_start..t_end]);
         let candidate_for_heuristic = token_text.trim_end_matches('.');
         if !looks_like_file_path_token(candidate_for_heuristic) {
             continue;
@@ -1163,7 +1326,7 @@ where
         }
 
         // 1. Whole-span first (supports underlined filenames containing spaces like `My Report.pdf`).
-        let whole_text: String = scan.cells[t_start..t_end].iter().map(|c| c.ch).collect();
+        let whole_text = collect_cells_text(&scan.cells[t_start..t_end]);
         if is_url_scheme_text(&whole_text) {
             continue;
         }
@@ -1228,7 +1391,7 @@ fn scan_plain_urls(
             continue;
         }
 
-        let url: String = cells[i..end].iter().map(|c| c.ch).collect();
+        let url = collect_cells_text(&cells[i..end]);
         if is_safe_external_url(&url) {
             let is_explicit_underline = cells[i..end].iter().all(|c| c.underlined);
             let segments = build_cell_spans(&cells[i..end]);

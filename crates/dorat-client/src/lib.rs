@@ -28,9 +28,9 @@ pub use chrome::{
 pub use content_processor::{
     CellSpan, ContentAction, ContentMatch, LocalFileContext, LogicalLineCache,
     MAX_LOCAL_FILE_PATH_BYTES, MAX_SEARCH_QUERY_BYTES, MAX_SOFT_WRAP_ROWS, build_search_url,
-    is_safe_external_url, match_at, match_at_with_context, match_at_with_context_and_exists,
-    parse_file_url_to_local_path, percent_encode_rfc3986, resolve_local_file_path,
-    strip_file_location_suffix,
+    is_safe_external_url, is_unc_or_device_path, is_unc_or_device_path_str, match_at,
+    match_at_with_context, match_at_with_context_and_exists, parse_file_url_to_local_path,
+    percent_encode_rfc3986, resolve_local_file_path, strip_file_location_suffix,
 };
 pub use local_echo::{
     ACTIVE_IDLE_TTL, EchoMode, LocalEchoState, STALE_PREDICTION_TIMEOUT, SUPPRESS_COOLDOWN,
