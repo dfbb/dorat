@@ -2,6 +2,8 @@
 //! platform-independent quad, glyph, icon, and hardware-scissored `OverlayLayer`
 //! primitives consumed by macOS Metal and Windows D3D11.
 
+use std::sync::Arc;
+
 use dorat_core::config::{CursorBlinkMode, DEFAULT_MINIMUM_CONTRAST, DEFAULT_UI_FONT_SIZE};
 use dorat_core::grid::{MIN_COLS, MIN_ROWS, ViewportTransform};
 use dorat_core::icons::{
@@ -25,7 +27,7 @@ use crate::modals::{
     ModalLabelVisual, ModalLayout, ModalProgressBarVisual, ModalSectionCard, ModalSwatchCardVisual,
     ModalTextFieldVisual,
 };
-use crate::text_field::{TextFieldState, is_wide_ui_char, measure_prefix_width};
+use crate::text_field::{TextFieldState, is_wide_ui_char};
 
 /// Animation frame step (ms) for fast status states (`Working | Done | Error | Blocked`, 8 FPS).
 pub const STATUS_ANIM_FAST_STEP_MS: u64 = 125;
@@ -270,33 +272,192 @@ impl GlyphRequest {
     }
 }
 
-/// Gentle proportional width multiplier for non-editable UI text so proportional UI fonts
-/// (such as SF Pro / Segoe UI) never overlap wide glyphs (`W`, `M`) or over-space narrow ones.
-#[inline]
-pub(crate) fn ui_char_width_factor(ch: char) -> f32 {
-    if is_wide_ui_char(ch) {
-        return 2.0;
+/// Measured logical glyph advance metrics for the active UI font family & size.
+///
+/// Populated once on UI font load/rebuild by CoreText (macOS, in logical pt) or DirectWrite
+/// (Windows, in DIPs) at `scale = 1.0`. Eliminates hardcoded character-width heuristics so
+/// monospace fonts (e.g. `JetBrains Mono`) keep uniform character spacing while proportional
+/// UI fonts (e.g. `SF Pro`, `Segoe UI`, `PingFang SC`) use exact real glyph widths for layout,
+/// centering, word-wrapping, and `TextFieldState` caret/selection geometry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiFontMetrics {
+    /// Nominal character advance in logical coordinates (exact pitch for monospace fonts;
+    /// tabular `'0'` advance for proportional fonts).
+    pub cell_w: f32,
+    /// Line box height in logical coordinates (`ascent + descent + leading`).
+    pub cell_h: f32,
+    /// `true` when the active UI font is monospaced (`'M'` and `'i'` share equal advance).
+    pub is_monospace: bool,
+    /// Measured logical advances for printable ASCII `0x20..=0x7E` (95 entries), Regular weight.
+    pub ascii_regular: [f32; 95],
+    /// Measured logical advances for printable ASCII `0x20..=0x7E` (95 entries), Bold weight.
+    pub ascii_bold: [f32; 95],
+    /// Measured logical advance of a representative wide CJK ideograph (`'中'`).
+    pub wide_advance: f32,
+    /// Measured logical advance of password bullet (`'•'`, U+2022).
+    pub bullet_advance: f32,
+    /// Measured logical advance of ellipsis (`'…'`, U+2026).
+    pub ellipsis_advance: f32,
+}
+
+impl UiFontMetrics {
+    /// Uniform fallback metrics used in headless tests or before the GPU backend pushes
+    /// measured platform font advances. Uses clean uniform ASCII advances (no fake width
+    /// multipliers) and `2.0 * cell_w` for wide CJK characters.
+    pub fn fallback(cell_w: f32, cell_h: f32) -> Self {
+        let cw = if cell_w.is_finite() && cell_w > 0.0 {
+            cell_w
+        } else {
+            7.5
+        };
+        let ch = if cell_h.is_finite() && cell_h > 0.0 {
+            cell_h
+        } else {
+            15.5
+        };
+        Self {
+            cell_w: cw,
+            cell_h: ch,
+            is_monospace: true,
+            ascii_regular: [cw; 95],
+            ascii_bold: [cw; 95],
+            wide_advance: cw * 2.0,
+            bullet_advance: cw,
+            ellipsis_advance: cw,
+        }
     }
-    match ch {
-        'W' | 'M' | '@' | '%' | '&' => 1.28,
-        'm' | 'w' | 'G' | 'O' | 'Q' | 'D' | 'H' | 'N' | 'U' | 'A' | 'B' | 'C' | 'K' | 'R' | 'V'
-        | 'X' | 'Y' => 1.12,
-        'i' | 'l' | 'I' | '1' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' | 'j' | 'f'
-        | 't' | 'r' => 0.78,
-        ' ' => 0.72,
-        _ => 1.0,
+
+    /// Proportionally rescales every advance when `ui_font_size` changes before the GPU
+    /// backend finishes rebuilding the new UI font atlas.
+    pub fn scaled(&self, factor: f32) -> Self {
+        let f = if factor.is_finite() && factor > 0.0 {
+            factor
+        } else {
+            1.0
+        };
+        let mut ascii_regular = self.ascii_regular;
+        let mut ascii_bold = self.ascii_bold;
+        for v in &mut ascii_regular {
+            *v *= f;
+        }
+        for v in &mut ascii_bold {
+            *v *= f;
+        }
+        Self {
+            cell_w: self.cell_w * f,
+            cell_h: self.cell_h * f,
+            is_monospace: self.is_monospace,
+            ascii_regular,
+            ascii_bold,
+            wide_advance: self.wide_advance * f,
+            bullet_advance: self.bullet_advance * f,
+            ellipsis_advance: self.ellipsis_advance * f,
+        }
+    }
+
+    /// Returns the measured logical advance for `ch` at `bold` and `scale`.
+    #[inline]
+    pub fn char_advance(&self, ch: char, bold: bool, scale: f32) -> f32 {
+        let s = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let base = if (' '..='~').contains(&ch) {
+            let idx = (ch as u32 - 0x20) as usize;
+            if bold {
+                self.ascii_bold[idx]
+            } else {
+                self.ascii_regular[idx]
+            }
+        } else if ch == '\u{2022}' {
+            self.bullet_advance
+        } else if ch == '\u{2026}' {
+            self.ellipsis_advance
+        } else if is_wide_ui_char(ch) {
+            self.wide_advance
+        } else {
+            self.cell_w
+        };
+        base * s
+    }
+
+    /// Measures UI string width in logical coordinates using the active UI font's real advances.
+    #[inline]
+    pub fn measure_text(&self, text: &str, bold: bool, scale: f32) -> f32 {
+        text.chars()
+            .map(|ch| self.char_advance(ch, bold, scale))
+            .sum()
+    }
+
+    /// Measures the prefix of `char_count` Unicode scalars in logical coordinates.
+    #[inline]
+    pub fn measure_prefix(&self, text: &str, char_count: usize, bold: bool, scale: f32) -> f32 {
+        text.chars()
+            .take(char_count)
+            .map(|ch| self.char_advance(ch, bold, scale))
+            .sum()
+    }
+
+    /// Stable quantized fingerprint for `RenderKey` deduplication across UI font switches.
+    pub fn metrics_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut feed = |v: u32| {
+            h ^= u64::from(v);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        let q = |x: f32| -> u32 {
+            if x.is_finite() && x > 0.0 {
+                (x.clamp(0.0, 1000.0) * 100.0).round() as u32
+            } else {
+                0
+            }
+        };
+        feed(q(self.cell_w));
+        feed(q(self.cell_h));
+        feed(u32::from(self.is_monospace));
+        feed(q(self.wide_advance));
+        feed(q(self.bullet_advance));
+        feed(q(self.ellipsis_advance));
+        for &v in &self.ascii_regular {
+            feed(q(v));
+        }
+        for &v in &self.ascii_bold {
+            feed(q(v));
+        }
+        h
     }
 }
 
-/// Measures non-editable UI string width in logical points using [`ui_char_width_factor`].
-#[inline]
-pub(crate) fn measure_ui_text_width(text: &str, base_advance: f32) -> f32 {
-    let adv = if base_advance.is_finite() && base_advance > 0.0 {
-        base_advance
-    } else {
-        7.5
-    };
-    text.chars().map(|ch| adv * ui_char_width_factor(ch)).sum()
+impl Default for UiFontMetrics {
+    fn default() -> Self {
+        Self::fallback(7.5, 15.5)
+    }
+}
+
+/// Native-shaped UI chrome text run routed to the independent UI font renderer
+/// (CoreText `CTLine` on macOS, DirectWrite `IDWriteTextAnalyzer` on Windows).
+///
+/// Unlike terminal grid [`GlyphRequest`] cells, UI runs are shaped as complete strings with
+/// authentic font advances, kerning, multi-codepoint grapheme clustering, and script fallback,
+/// and rasterized natively at 1:1 physical pixels for `ui_font_size * scale`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiTextRun {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    /// Available horizontal extent in logical coordinates (`[x, x + max_w]`).
+    pub max_w: f32,
+    /// Horizontal scroll offset in logical coordinates (editable text inputs; `0.0` otherwise).
+    pub scroll_x: f32,
+    pub color: [f32; 4],
+    pub bold: bool,
+    /// Size multiplier relative to `config.ui_font_size` (rasterized natively, not GPU-scaled).
+    pub scale: f32,
+    /// Line box height in logical coordinates (`ui.cell_h * scale`) for vertical alignment.
+    pub line_h: f32,
+    /// When `true` and `scroll_x == 0.0`, truncate overflowing text cleanly with `"…"`.
+    pub ellipsis: bool,
 }
 
 /// Shared integer physical-pixel terminal grid geometry derived from the logical
@@ -384,13 +545,15 @@ pub fn snap_terminal_grid(vp: RectF, tf: &ViewportTransform, backing_scale: f32)
 }
 
 /// Additional rendering options consumed by [`build_scene_with_opts`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SceneRenderOpts {
     pub backing_scale: f32,
     pub minimum_contrast: f32,
     pub ui_cell_w: f32,
     pub ui_cell_h: f32,
     pub ui_font_size: f32,
+    /// Optional full per-character logical advance table for the active UI font.
+    pub ui_font_metrics: Option<Arc<UiFontMetrics>>,
     /// Cursor opacity in `0.0..=1.0` (driven by blink/breathing animation; `1.0` when solid).
     pub cursor_alpha: f32,
     /// Vertical sub-row smooth-scroll shift in physical pixels (`> 0` shifts content downward to
@@ -408,6 +571,7 @@ impl Default for SceneRenderOpts {
             ui_cell_w: 7.5,
             ui_cell_h: 15.5,
             ui_font_size: DEFAULT_UI_FONT_SIZE,
+            ui_font_metrics: None,
             cursor_alpha: 1.0,
             scroll_offset_px: 0.0,
             status_anim_scale: 1,
@@ -415,12 +579,13 @@ impl Default for SceneRenderOpts {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct UiRenderMetrics {
     cell_w: f32,
     cell_h: f32,
     font_size: f32,
     term_ui_scale: f32,
+    font_metrics: Arc<UiFontMetrics>,
 }
 
 #[inline]
@@ -448,12 +613,16 @@ pub struct OverlayLayer {
     pub clip_rect: Option<RectF>,
     pub quads: Vec<QuadInstance>,
     pub glyphs: Vec<GlyphRequest>,
+    pub ui_texts: Vec<UiTextRun>,
     pub icons: Vec<IconInstance>,
 }
 
 impl OverlayLayer {
     pub fn is_empty(&self) -> bool {
-        self.quads.is_empty() && self.glyphs.is_empty() && self.icons.is_empty()
+        self.quads.is_empty()
+            && self.glyphs.is_empty()
+            && self.ui_texts.is_empty()
+            && self.icons.is_empty()
     }
 }
 
@@ -472,6 +641,7 @@ pub struct SceneFrame {
     pub terminal_clip_rect: Option<RectF>,
     pub overlay_quads: Vec<QuadInstance>,
     pub overlay_glyphs: Vec<GlyphRequest>,
+    pub overlay_ui_texts: Vec<UiTextRun>,
     pub overlay_icons: Vec<IconInstance>,
     pub overlay_layers: Vec<OverlayLayer>,
     /// Explicit logical-pt IME candidate anchor (topbar inline rename, modal field, or terminal cursor).
@@ -623,7 +793,8 @@ pub fn build_scene_with_opts(
     let mut glyphs = Vec::with_capacity(512);
     let mut terminal_overlay_quads = Vec::with_capacity(8);
     let mut overlay_quads = Vec::with_capacity(64);
-    let mut overlay_glyphs = Vec::with_capacity(128);
+    let mut overlay_glyphs = Vec::with_capacity(16);
+    let mut overlay_ui_texts = Vec::with_capacity(32);
     let mut overlay_icons = Vec::with_capacity(16);
     let mut overlay_layers: Vec<OverlayLayer> = Vec::new();
     let mut ime_cursor_rect: Option<RectF> = None;
@@ -684,29 +855,35 @@ pub fn build_scene_with_opts(
     };
     let term_ui_scale = (7.5 / safe_cell_w).min(15.5 / safe_cell_h);
     let ui_defaults = UiMetrics::from_font_size(opts.ui_font_size);
+    let ui_cell_w = if opts.ui_cell_w.is_finite() && opts.ui_cell_w > 0.0 {
+        opts.ui_cell_w
+    } else {
+        ui_defaults.char_w
+    };
+    let ui_cell_h = if opts.ui_cell_h.is_finite() && opts.ui_cell_h > 0.0 {
+        opts.ui_cell_h
+    } else {
+        ui_defaults.cell_h
+    };
+    let font_metrics = opts
+        .ui_font_metrics
+        .unwrap_or_else(|| Arc::new(UiFontMetrics::fallback(ui_cell_w, ui_cell_h)));
     let ui = UiRenderMetrics {
-        cell_w: if opts.ui_cell_w.is_finite() && opts.ui_cell_w > 0.0 {
-            opts.ui_cell_w
-        } else {
-            ui_defaults.char_w
-        },
-        cell_h: if opts.ui_cell_h.is_finite() && opts.ui_cell_h > 0.0 {
-            opts.ui_cell_h
-        } else {
-            ui_defaults.cell_h
-        },
+        cell_w: ui_cell_w,
+        cell_h: ui_cell_h,
         font_size: ui_defaults.font_size,
         term_ui_scale,
+        font_metrics,
     };
 
     emit_chrome(
         &chrome,
         palette,
-        ui,
+        &ui,
         status_anim_elapsed_ms,
         status_anim_scale,
         &mut overlay_quads,
-        &mut overlay_glyphs,
+        &mut overlay_ui_texts,
         &mut overlay_icons,
         &mut overlay_layers,
         &mut ime_cursor_rect,
@@ -716,7 +893,7 @@ pub fn build_scene_with_opts(
         emit_modal(
             modal,
             palette,
-            ui,
+            &ui,
             chrome.win_w,
             chrome.win_h,
             &mut overlay_layers,
@@ -725,7 +902,7 @@ pub fn build_scene_with_opts(
     }
 
     if let Some(menu) = &chrome.context_menu {
-        emit_context_menu(menu, palette, ui, &mut overlay_layers);
+        emit_context_menu(menu, palette, &ui, &mut overlay_layers);
     }
 
     SceneFrame {
@@ -738,6 +915,7 @@ pub fn build_scene_with_opts(
         terminal_clip_rect,
         overlay_quads,
         overlay_glyphs,
+        overlay_ui_texts,
         overlay_icons,
         overlay_layers,
         ime_cursor_rect,
@@ -1780,11 +1958,11 @@ fn emit_cell_decorations(
 fn emit_chrome(
     chrome: &ChromeLayout,
     palette: &ChromePalette,
-    ui: UiRenderMetrics,
+    ui: &UiRenderMetrics,
     status_anim_elapsed_ms: u64,
     status_anim_scale: u64,
     overlay_quads: &mut Vec<QuadInstance>,
-    overlay_glyphs: &mut Vec<GlyphRequest>,
+    overlay_ui_texts: &mut Vec<UiTextRun>,
     overlay_icons: &mut Vec<IconInstance>,
     overlay_layers: &mut Vec<OverlayLayer>,
     ime_cursor_rect: &mut Option<RectF>,
@@ -1841,7 +2019,7 @@ fn emit_chrome(
                 palette,
                 ui,
                 &mut layer.quads,
-                &mut layer.glyphs,
+                &mut layer.ui_texts,
             );
             *ime_cursor_rect = Some(caret);
             overlay_layers.push(layer);
@@ -1949,7 +2127,7 @@ fn emit_chrome(
             tab.active,
             0.9,
             ui,
-            overlay_glyphs,
+            overlay_ui_texts,
         );
 
         // Close button rendered via Macintosh UI SVG atlas (`UiIconId::Close`),
@@ -1980,13 +2158,13 @@ fn emit_chrome(
     );
 
     if let Some(btn) = &chrome.caption_min {
-        emit_caption_button(btn, palette, ui, overlay_quads, overlay_glyphs);
+        emit_caption_button(btn, palette, ui, overlay_quads, overlay_ui_texts);
     }
     if let Some(btn) = &chrome.caption_max {
-        emit_caption_button(btn, palette, ui, overlay_quads, overlay_glyphs);
+        emit_caption_button(btn, palette, ui, overlay_quads, overlay_ui_texts);
     }
     if let Some(btn) = &chrome.caption_close {
-        emit_caption_button(btn, palette, ui, overlay_quads, overlay_glyphs);
+        emit_caption_button(btn, palette, ui, overlay_quads, overlay_ui_texts);
     }
 
     // Abnormal exit banner
@@ -2016,7 +2194,7 @@ fn emit_chrome(
             false,
             0.9,
             ui,
-            overlay_glyphs,
+            overlay_ui_texts,
         );
         emit_button(
             &banner.restart_button,
@@ -2024,14 +2202,14 @@ fn emit_chrome(
             4.0,
             ui,
             overlay_quads,
-            overlay_glyphs,
+            overlay_ui_texts,
             overlay_icons,
         );
     }
 
     // Empty workspace state
     if let Some(empty) = &chrome.empty_state {
-        let msg_w = measure_ui_text_width(&empty.message, ui.cell_w * 0.95);
+        let msg_w = ui.font_metrics.measure_text(&empty.message, false, 0.95);
         let msg_x = (chrome.terminal_viewport.x + (chrome.terminal_viewport.w - msg_w) * 0.5)
             .max(12.0);
         let msg_y = (empty.new_tab_button.rect.y - (ui.cell_h + 10.5).max(26.0))
@@ -2045,7 +2223,7 @@ fn emit_chrome(
             false,
             0.95,
             ui,
-            overlay_glyphs,
+            overlay_ui_texts,
         );
         emit_button(
             &empty.new_tab_button,
@@ -2053,7 +2231,7 @@ fn emit_chrome(
             6.0,
             ui,
             overlay_quads,
-            overlay_glyphs,
+            overlay_ui_texts,
             overlay_icons,
         );
     }
@@ -2085,7 +2263,7 @@ fn emit_chrome(
             true,
             0.95,
             ui,
-            overlay_glyphs,
+            overlay_ui_texts,
         );
         let notice_step = (ui.cell_h * 0.82 + 5.0).round().max(18.0);
         let mut ny = pop.rect.y + (ui.cell_h + 12.5).round().max(28.0);
@@ -2099,7 +2277,7 @@ fn emit_chrome(
                 false,
                 0.82,
                 ui,
-                overlay_glyphs,
+                overlay_ui_texts,
             );
             ny += notice_step;
         }
@@ -2110,7 +2288,7 @@ fn emit_chrome(
                 5.0,
                 ui,
                 overlay_quads,
-                overlay_glyphs,
+                overlay_ui_texts,
                 overlay_icons,
             );
         }
@@ -2120,7 +2298,7 @@ fn emit_chrome(
 fn emit_modal(
     modal: &ModalLayout,
     palette: &ChromePalette,
-    ui: UiRenderMetrics,
+    ui: &UiRenderMetrics,
     win_w: f32,
     win_h: f32,
     overlay_layers: &mut Vec<OverlayLayer>,
@@ -2199,7 +2377,7 @@ fn emit_modal(
         true,
         0.96,
         ui,
-        &mut base.glyphs,
+        &mut base.ui_texts,
     );
     base.quads.push(QuadInstance {
         x: r.x,
@@ -2216,19 +2394,19 @@ fn emit_modal(
             palette,
             ui,
             &mut base.quads,
-            &mut base.glyphs,
+            &mut base.ui_texts,
             &mut base.icons,
         );
     }
 
     for card in &modal.static_cards {
-        emit_section_card(card, palette, ui, &mut base.quads, &mut base.glyphs);
+        emit_section_card(card, palette, ui, &mut base.quads, &mut base.ui_texts);
     }
     for bar in &modal.static_progress_bars {
         emit_modal_progress_bar(bar, palette, &mut base.quads);
     }
     for lbl in &modal.static_labels {
-        emit_modal_label(lbl, palette, ui, &mut base.glyphs);
+        emit_modal_label(lbl, palette, ui, &mut base.ui_texts);
     }
     for btn in &modal.static_buttons {
         emit_modal_button(
@@ -2236,7 +2414,7 @@ fn emit_modal(
             palette,
             ui,
             &mut base.quads,
-            &mut base.glyphs,
+            &mut base.ui_texts,
             &mut base.icons,
         );
     }
@@ -2246,7 +2424,7 @@ fn emit_modal(
             palette,
             ui,
             &mut base.quads,
-            &mut base.glyphs,
+            &mut base.ui_texts,
             &mut base.icons,
         );
         if tf.focused {
@@ -2272,7 +2450,7 @@ fn emit_modal(
                 palette,
                 ui,
                 &mut scroll_layer.quads,
-                &mut scroll_layer.glyphs,
+                &mut scroll_layer.ui_texts,
             );
         }
         for bar in &modal.scroll_progress_bars {
@@ -2283,7 +2461,7 @@ fn emit_modal(
             if lbl.y > vp.bottom() + 2.0 || (lbl.y + lbl_h) < vp.y - 2.0 {
                 continue;
             }
-            emit_modal_label(lbl, palette, ui, &mut scroll_layer.glyphs);
+            emit_modal_label(lbl, palette, ui, &mut scroll_layer.ui_texts);
         }
         for btn in &modal.scroll_buttons {
             if btn.rect.y > vp.bottom() + 2.0 || btn.rect.bottom() < vp.y - 2.0 {
@@ -2294,7 +2472,7 @@ fn emit_modal(
                 palette,
                 ui,
                 &mut scroll_layer.quads,
-                &mut scroll_layer.glyphs,
+                &mut scroll_layer.ui_texts,
                 &mut scroll_layer.icons,
             );
         }
@@ -2304,7 +2482,7 @@ fn emit_modal(
                 palette,
                 ui,
                 &mut scroll_layer.quads,
-                &mut scroll_layer.glyphs,
+                &mut scroll_layer.ui_texts,
                 &mut scroll_layer.icons,
             );
             if tf.focused {
@@ -2321,7 +2499,7 @@ fn emit_modal(
                 palette,
                 ui,
                 &mut scroll_layer.quads,
-                &mut scroll_layer.glyphs,
+                &mut scroll_layer.ui_texts,
             );
         }
         for fr in &modal.scroll_font_rows {
@@ -2333,7 +2511,7 @@ fn emit_modal(
                 palette,
                 ui,
                 &mut scroll_layer.quads,
-                &mut scroll_layer.glyphs,
+                &mut scroll_layer.ui_texts,
             );
         }
         for tile in &modal.scroll_icon_tiles {
@@ -2407,7 +2585,7 @@ fn emit_modal(
             true,
             0.95,
             ui,
-            &mut preview_layer.glyphs,
+            &mut preview_layer.ui_texts,
         );
         let samples = [
             "fn dorat(n: usize) -> bool {",
@@ -2437,7 +2615,7 @@ fn emit_modal(
                     false,
                     0.92,
                     ui,
-                    &mut preview_layer.glyphs,
+                    &mut preview_layer.ui_texts,
                 );
             } else {
                 emit_terminal_preview_text(
@@ -2461,7 +2639,7 @@ fn emit_modal(
 fn emit_context_menu(
     menu: &ContextMenuLayout,
     palette: &ChromePalette,
-    ui: UiRenderMetrics,
+    ui: &UiRenderMetrics,
     overlay_layers: &mut Vec<OverlayLayer>,
 ) {
     if menu.rect.w <= 0.0 || menu.rect.h <= 0.0 {
@@ -2509,7 +2687,7 @@ fn emit_context_menu(
             item.hovered,
             0.9,
             ui,
-            &mut layer.glyphs,
+            &mut layer.ui_texts,
         );
     }
     overlay_layers.push(layer);
@@ -2560,9 +2738,9 @@ fn emit_modal_progress_bar(
 fn emit_section_card(
     card: &ModalSectionCard,
     palette: &ChromePalette,
-    ui: UiRenderMetrics,
+    ui: &UiRenderMetrics,
     quads: &mut Vec<QuadInstance>,
-    glyphs: &mut Vec<GlyphRequest>,
+    ui_texts: &mut Vec<UiTextRun>,
 ) {
     quads.push(QuadInstance {
         x: card.rect.x,
@@ -2582,7 +2760,7 @@ fn emit_section_card(
             true,
             0.88,
             ui,
-            glyphs,
+            ui_texts,
         );
     }
 }
@@ -2590,8 +2768,8 @@ fn emit_section_card(
 fn emit_modal_label(
     lbl: &ModalLabelVisual,
     palette: &ChromePalette,
-    ui: UiRenderMetrics,
-    glyphs: &mut Vec<GlyphRequest>,
+    ui: &UiRenderMetrics,
+    ui_texts: &mut Vec<UiTextRun>,
 ) {
     let color = if lbl.danger {
         palette.danger.to_f32_rgba(1.0)
@@ -2609,7 +2787,7 @@ fn emit_modal_label(
         lbl.bold,
         lbl.scale,
         ui,
-        glyphs,
+        ui_texts,
     );
 }
 
@@ -2659,9 +2837,9 @@ fn emit_modal_icon_tile(
 fn emit_modal_button(
     btn: &ModalButtonVisual,
     palette: &ChromePalette,
-    ui: UiRenderMetrics,
+    ui: &UiRenderMetrics,
     quads: &mut Vec<QuadInstance>,
-    glyphs: &mut Vec<GlyphRequest>,
+    ui_texts: &mut Vec<UiTextRun>,
     icons: &mut Vec<IconInstance>,
 ) {
     if let Some(checked) = btn.checkbox {
@@ -2716,7 +2894,7 @@ fn emit_modal_button(
             };
             let check_scale = (box_sz / ui.cell_h.max(1.0) * 0.85).clamp(0.45, 0.9);
             let check_rect = RectF::new(box_x, box_y, box_sz, box_sz);
-            emit_ui_text(
+            emit_ui_text_no_ellipsis(
                 "\u{2713}",
                 box_x + 2.5,
                 center_ui_text_y(check_rect, ui.cell_h, check_scale),
@@ -2725,7 +2903,7 @@ fn emit_modal_button(
                 true,
                 check_scale,
                 ui,
-                glyphs,
+                ui_texts,
             );
         }
         let fg = if !btn.enabled {
@@ -2743,7 +2921,7 @@ fn emit_modal_button(
             false,
             0.85,
             ui,
-            glyphs,
+            ui_texts,
         );
         return;
     }
@@ -2781,7 +2959,7 @@ fn emit_modal_button(
             | crate::modals::ModalAction::StartRecordKeybinding(_)
     );
     let label_scale = 0.86_f32;
-    let label_w = measure_ui_text_width(&btn.label, ui.cell_w * label_scale);
+    let label_w = ui.font_metrics.measure_text(&btn.label, btn.active, label_scale);
     let icon_sz = if btn.ui_icon.is_some() && !btn.label.is_empty() {
         16.0_f32.min(btn.rect.w).min(btn.rect.h)
     } else {
@@ -2837,16 +3015,16 @@ fn emit_modal_button(
         btn.active,
         label_scale,
         ui,
-        glyphs,
+        ui_texts,
     );
 }
 
 fn emit_modal_text_field(
     tf: &ModalTextFieldVisual,
     palette: &ChromePalette,
-    ui: UiRenderMetrics,
+    ui: &UiRenderMetrics,
     quads: &mut Vec<QuadInstance>,
-    glyphs: &mut Vec<GlyphRequest>,
+    ui_texts: &mut Vec<UiTextRun>,
     icons: &mut Vec<IconInstance>,
 ) -> RectF {
     let caret = emit_text_field(
@@ -2856,10 +3034,10 @@ fn emit_modal_text_field(
         palette,
         ui,
         quads,
-        glyphs,
+        ui_texts,
     );
     if let Some(rev) = &tf.reveal_button {
-        emit_modal_button(rev, palette, ui, quads, glyphs, icons);
+        emit_modal_button(rev, palette, ui, quads, ui_texts, icons);
     }
     caret
 }
@@ -2869,9 +3047,9 @@ fn emit_text_field(
     field: &TextFieldState,
     focused: bool,
     palette: &ChromePalette,
-    ui: UiRenderMetrics,
+    ui: &UiRenderMetrics,
     quads: &mut Vec<QuadInstance>,
-    glyphs: &mut Vec<GlyphRequest>,
+    ui_texts: &mut Vec<UiTextRun>,
 ) -> RectF {
     let border_color = if field.error.is_some() {
         palette.danger.to_f32_rgba(0.95)
@@ -2903,7 +3081,10 @@ fn emit_text_field(
     let logical_scale = 0.88_f32;
     let char_adv = ui.cell_w * logical_scale;
     let text_y = center_ui_text_y(rect, ui.cell_h, logical_scale);
-    let scroll_x = field.effective_scroll_x(inner_w, char_adv);
+    let measure_prefix = |s: &str, count: usize| -> f32 {
+        ui.font_metrics.measure_prefix(s, count, false, logical_scale)
+    };
+    let scroll_x = field.effective_scroll_x_with(inner_w, char_adv, measure_prefix);
 
     let (display, pre_start, pre_end) = field.display_with_preedit();
 
@@ -2912,8 +3093,8 @@ fn emit_text_field(
         && !field.has_preedit()
         && let Some((sel_s, sel_e)) = field.selection_range()
     {
-        let sx = inner_x + measure_prefix_width(&display, sel_s, char_adv) - scroll_x;
-        let ex = inner_x + measure_prefix_width(&display, sel_e, char_adv) - scroll_x;
+        let sx = inner_x + measure_prefix(&display, sel_s) - scroll_x;
+        let ex = inner_x + measure_prefix(&display, sel_e) - scroll_x;
         let left = sx.max(inner_x);
         let right = ex.min(inner_x + inner_w);
         if right > left {
@@ -2939,8 +3120,7 @@ fn emit_text_field(
             false,
             logical_scale,
             ui,
-            false,
-            glyphs,
+            ui_texts,
         );
     } else if !display.is_empty() {
         emit_scrolled_ui_text(
@@ -2953,17 +3133,14 @@ fn emit_text_field(
             false,
             logical_scale,
             ui,
-            false,
-            glyphs,
+            ui_texts,
         );
     }
 
     // Active IME preedit underline
     if pre_end > pre_start {
-        let px0 = (inner_x + measure_prefix_width(&display, pre_start, char_adv) - scroll_x)
-            .max(inner_x);
-        let px1 = (inner_x + measure_prefix_width(&display, pre_end, char_adv) - scroll_x)
-            .min(inner_x + inner_w);
+        let px0 = (inner_x + measure_prefix(&display, pre_start) - scroll_x).max(inner_x);
+        let px1 = (inner_x + measure_prefix(&display, pre_end) - scroll_x).min(inner_x + inner_w);
         if px1 > px0 {
             quads.push(QuadInstance {
                 x: px0,
@@ -2981,7 +3158,7 @@ fn emit_text_field(
     } else {
         field.cursor.min(field.char_len())
     };
-    let caret_x = (inner_x + measure_prefix_width(&display, caret_char, char_adv) - scroll_x)
+    let caret_x = (inner_x + measure_prefix(&display, caret_char) - scroll_x)
         .clamp(inner_x, (inner_x + inner_w).max(inner_x));
     let caret_rect = RectF::new(caret_x, rect.y + 3.0, 1.5, (rect.h - 6.0).max(10.0));
     if focused {
@@ -3000,9 +3177,9 @@ fn emit_text_field(
 fn emit_swatch_card(
     sw: &ModalSwatchCardVisual,
     palette: &ChromePalette,
-    ui: UiRenderMetrics,
+    ui: &UiRenderMetrics,
     quads: &mut Vec<QuadInstance>,
-    glyphs: &mut Vec<GlyphRequest>,
+    ui_texts: &mut Vec<UiTextRun>,
 ) {
     let border = if sw.selected {
         palette.accent.to_f32_rgba(1.0)
@@ -3037,7 +3214,7 @@ fn emit_swatch_card(
         sw.selected,
         0.86,
         ui,
-        glyphs,
+        ui_texts,
     );
 
     // 8 ANSI swatch color dots
@@ -3063,9 +3240,9 @@ fn emit_swatch_card(
 fn emit_font_row(
     fr: &ModalFontRowVisual,
     palette: &ChromePalette,
-    ui: UiRenderMetrics,
+    ui: &UiRenderMetrics,
     quads: &mut Vec<QuadInstance>,
-    glyphs: &mut Vec<GlyphRequest>,
+    ui_texts: &mut Vec<UiTextRun>,
 ) {
     let bg = if fr.selected {
         palette.accent.to_f32_rgba(0.28)
@@ -3091,7 +3268,7 @@ fn emit_font_row(
         fr.selected,
         0.88,
         ui,
-        glyphs,
+        ui_texts,
     );
 }
 
@@ -3141,9 +3318,9 @@ fn emit_button(
     btn: &ChromeButton,
     palette: &ChromePalette,
     radius: f32,
-    ui: UiRenderMetrics,
+    ui: &UiRenderMetrics,
     overlay_quads: &mut Vec<QuadInstance>,
-    overlay_glyphs: &mut Vec<GlyphRequest>,
+    overlay_ui_texts: &mut Vec<UiTextRun>,
     overlay_icons: &mut Vec<IconInstance>,
 ) {
     let bg = if !btn.enabled {
@@ -3223,16 +3400,16 @@ fn emit_button(
         btn.active,
         0.9,
         ui,
-        overlay_glyphs,
+        overlay_ui_texts,
     );
 }
 
 fn emit_caption_button(
     btn: &ChromeButton,
     palette: &ChromePalette,
-    ui: UiRenderMetrics,
+    ui: &UiRenderMetrics,
     overlay_quads: &mut Vec<QuadInstance>,
-    overlay_glyphs: &mut Vec<GlyphRequest>,
+    overlay_ui_texts: &mut Vec<UiTextRun>,
 ) {
     overlay_quads.push(QuadInstance {
         x: btn.rect.x,
@@ -3248,8 +3425,8 @@ fn emit_caption_button(
         palette.fg_muted.to_f32_rgba(0.95)
     };
     let cap_scale = (0.95_f32).min((btn.rect.h / ui.cell_h.max(1.0)) * 0.75);
-    let glyph_w = measure_ui_text_width(&btn.label, ui.cell_w * cap_scale);
-    emit_ui_text(
+    let glyph_w = ui.font_metrics.measure_text(&btn.label, false, cap_scale);
+    emit_ui_text_no_ellipsis(
         &btn.label,
         btn.rect.x + ((btn.rect.w - glyph_w) * 0.5).max(4.0),
         center_ui_text_y(btn.rect, ui.cell_h, cap_scale),
@@ -3258,7 +3435,7 @@ fn emit_caption_button(
         false,
         cap_scale,
         ui,
-        overlay_glyphs,
+        overlay_ui_texts,
     );
 }
 
@@ -3271,10 +3448,53 @@ fn emit_ui_text(
     color: [f32; 4],
     bold: bool,
     logical_scale: f32,
-    ui: UiRenderMetrics,
-    out: &mut Vec<GlyphRequest>,
+    ui: &UiRenderMetrics,
+    out: &mut Vec<UiTextRun>,
 ) {
-    emit_scrolled_ui_text(text, x, y, max_w, 0.0, color, bold, logical_scale, ui, true, out);
+    if max_w <= 2.0 || text.is_empty() {
+        return;
+    }
+    out.push(UiTextRun {
+        text: text.to_string(),
+        x,
+        y,
+        max_w,
+        scroll_x: 0.0,
+        color,
+        bold,
+        scale: logical_scale,
+        line_h: ui.cell_h * logical_scale,
+        ellipsis: true,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_ui_text_no_ellipsis(
+    text: &str,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    color: [f32; 4],
+    bold: bool,
+    logical_scale: f32,
+    ui: &UiRenderMetrics,
+    out: &mut Vec<UiTextRun>,
+) {
+    if max_w <= 2.0 || text.is_empty() {
+        return;
+    }
+    out.push(UiTextRun {
+        text: text.to_string(),
+        x,
+        y,
+        max_w,
+        scroll_x: 0.0,
+        color,
+        bold,
+        scale: logical_scale,
+        line_h: ui.cell_h * logical_scale,
+        ellipsis: false,
+    });
 }
 
 /// Emits sample code lines for the Terminal FontBrowser live-preview panel through the
@@ -3332,43 +3552,24 @@ fn emit_scrolled_ui_text(
     color: [f32; 4],
     bold: bool,
     logical_scale: f32,
-    ui: UiRenderMetrics,
-    proportional: bool,
-    out: &mut Vec<GlyphRequest>,
+    ui: &UiRenderMetrics,
+    out: &mut Vec<UiTextRun>,
 ) {
     if max_w <= 2.0 || text.is_empty() {
         return;
     }
-    let advance = ui.cell_w * logical_scale;
-    let mut cx = x - scroll_x;
-    let limit = x + max_w;
-    for ch in text.chars() {
-        let span = if is_wide_ui_char(ch) { 2u8 } else { 1u8 };
-        let w = if proportional {
-            advance * ui_char_width_factor(ch)
-        } else {
-            advance * f32::from(span)
-        };
-        if cx + w > limit {
-            break;
-        }
-        if cx >= x - 0.5 && ch != ' ' {
-            let mut g = SmallVec::new();
-            g.push(ch);
-            out.push(GlyphRequest::ui_text(
-                cx,
-                y,
-                g,
-                span,
-                color,
-                bold,
-                false,
-                logical_scale,
-                None,
-            ));
-        }
-        cx += w;
-    }
+    out.push(UiTextRun {
+        text: text.to_string(),
+        x,
+        y,
+        max_w,
+        scroll_x,
+        color,
+        bold,
+        scale: logical_scale,
+        line_h: ui.cell_h * logical_scale,
+        ellipsis: false,
+    });
 }
 
 #[cfg(test)]
@@ -3711,6 +3912,90 @@ mod tests {
                 .terminal_overlay_quads
                 .iter()
                 .all(|q| (q.color[3] - 1.0).abs() < 1e-6)
+        );
+    }
+
+    #[test]
+    fn ui_font_metrics_and_tab_text_emit_native_ui_text_runs_without_fake_multipliers() {
+        let mono = UiFontMetrics::fallback(7.8, 17.0);
+        assert!(mono.is_monospace);
+        assert!(
+            (mono.char_advance('M', false, 0.9) - mono.char_advance('u', false, 0.9)).abs() < 1e-5,
+            "monospace UI metrics must give identical advance to 'M' and 'u'"
+        );
+        assert!(
+            (mono.char_advance('l', false, 0.9) - mono.char_advance('u', false, 0.9)).abs() < 1e-5,
+            "monospace UI metrics must not shrink 'l' below 'u'"
+        );
+        assert!(
+            (mono.measure_text("Mudsl", false, 0.9) - 5.0 * 7.8 * 0.9).abs() < 1e-4,
+            "monospace string width must equal len * cell_w * scale"
+        );
+
+        let mut prop = UiFontMetrics::fallback(7.5, 16.0);
+        prop.is_monospace = false;
+        prop.ascii_regular[(b'M' - 0x20) as usize] = 10.6;
+        prop.ascii_regular[(b'u' - 0x20) as usize] = 7.2;
+        prop.ascii_regular[(b'l' - 0x20) as usize] = 2.9;
+        assert_ne!(
+            mono.metrics_hash(),
+            prop.metrics_hash(),
+            "metrics_hash must distinguish proportional vs monospace advance tables"
+        );
+        assert!(
+            prop.char_advance('M', false, 1.0) > prop.char_advance('u', false, 1.0)
+                && prop.char_advance('u', false, 1.0) > prop.char_advance('l', false, 1.0)
+        );
+
+        let theme = resolve_theme_spec("Catppuccin Mocha", true, &[]);
+        let palette = derive_chrome_palette(&theme);
+        let state = ChromeViewState {
+            tabs: vec![dorat_core::workspace::TabMeta {
+                id: "t1".to_string(),
+                workspace_id: "ws1".to_string(),
+                title: "Mudsl".to_string(),
+                initial_title: None,
+                custom_title: None,
+                cwd: None,
+                shell: None,
+                exit_state: dorat_core::workspace::TabExitState::Running,
+                attention: false,
+                agent_status: dorat_core::workspace::TabAgentStatus::None,
+                runtime_status: dorat_core::workspace::PaneRuntimeStatus::default(),
+                cols: 80,
+                rows: 25,
+            }],
+            active_tab_id: Some("t1".to_string()),
+            ..ChromeViewState::default()
+        };
+        let chrome = ChromeLayout::compute(PlatformChrome::MacOs, 900.0, 600.0, &state);
+        let scene = build_scene_with_opts(
+            None,
+            chrome,
+            &theme,
+            &palette,
+            8.0,
+            16.0,
+            1.0,
+            true,
+            None,
+            0,
+            SceneRenderOpts {
+                ui_font_metrics: Some(Arc::new(mono)),
+                ..SceneRenderOpts::default()
+            },
+        );
+        let tab_run = scene
+            .overlay_ui_texts
+            .iter()
+            .find(|r| r.text == "Mudsl")
+            .expect("tab title 'Mudsl' must be emitted as a single native UiTextRun");
+        assert!(tab_run.ellipsis);
+        assert!(tab_run.bold);
+        assert_eq!(tab_run.scroll_x, 0.0);
+        assert!(
+            !scene.overlay_glyphs.iter().any(|g| g.use_ui_font),
+            "tab titles must not be split into per-char GlyphRequest::ui_text"
         );
     }
 }

@@ -1284,6 +1284,10 @@ fn test_windows_dual_ui_font_atlas_source_integration() {
         "pub height_ascent_px: f32",
         "pub font_size_pt: f32",
         "pub descent_px: f32",
+        "pub fn ui_font_metrics",
+        "pub fn prerasterize_ui_text_run",
+        "pub fn get_cached_ui_line",
+        "pub fn get_cached_ui_glyph",
     ] {
         assert!(
             font_src.contains(required),
@@ -1296,6 +1300,8 @@ fn test_windows_dual_ui_font_atlas_source_integration() {
         "pub fn new_with_ui_font",
         "pub fn update_ui_font",
         "pub fn ui_font_metrics",
+        "pub fn ui_font_advance_metrics",
+        "fn draw_ui_text_runs",
         "ui_font: DWriteFontContext",
         "ui_atlas: GlyphAtlas",
         "req.use_ui_font",

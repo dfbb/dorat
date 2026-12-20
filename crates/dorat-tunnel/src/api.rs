@@ -44,9 +44,9 @@ pub struct QuickTunnelCredentials {
 }
 
 impl QuickTunnelCredentials {
-    /// Returns the canonical public HTTPS URL (`https://<hostname>`).
+    /// Returns the canonical public HTTPS URL with explicit port (`https://<hostname>:443`).
     pub fn public_url(&self) -> String {
-        format!("https://{}", self.hostname)
+        format!("https://{}:443", self.hostname)
     }
 
     /// Formats `tunnel_id` as a canonical lowercase 36-character UUID string.
@@ -590,7 +590,10 @@ mod tests {
             assert_eq!(creds.tunnel_secret, secret);
             assert_eq!(creds.tunnel_secret.len(), secret_len);
             assert_eq!(creds.hostname, "bright-otter-42.trycloudflare.com");
-            assert_eq!(creds.public_url(), "https://bright-otter-42.trycloudflare.com");
+            assert_eq!(
+                creds.public_url(),
+                "https://bright-otter-42.trycloudflare.com:443"
+            );
             assert_eq!(creds.account_tag, "acct-tag-123");
             assert_eq!(
                 creds.tunnel_id,

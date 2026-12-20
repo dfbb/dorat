@@ -3716,7 +3716,7 @@ fn test_theme_browser_has_only_three_filter_buttons_and_no_card_badges() {
         );
     }
 
-    // Swatch cards render only theme name glyphs (no Dark/Light mode badge glyphs on the right).
+    // Swatch cards render only theme name UI text (no Dark/Light mode badge on the right).
     assert!(!modal.scroll_swatches.is_empty());
     let first_sw = &modal.scroll_swatches[0];
     let scroll_layer = scene
@@ -3724,30 +3724,28 @@ fn test_theme_browser_has_only_three_filter_buttons_and_no_card_badges() {
         .iter()
         .find(|l| l.clip_rect == modal.scroll_viewport)
         .expect("theme browser scroll layer");
-    let first_card_glyphs: Vec<_> = scroll_layer
-        .glyphs
+    let first_card_texts: Vec<_> = scroll_layer
+        .ui_texts
         .iter()
-        .filter(|g| {
-            g.x >= first_sw.rect.x
-                && g.x < first_sw.rect.right()
-                && g.y >= first_sw.rect.y
-                && g.y < first_sw.rect.bottom()
+        .filter(|t| {
+            t.x >= first_sw.rect.x
+                && t.x < first_sw.rect.right()
+                && t.y >= first_sw.rect.y
+                && t.y < first_sw.rect.bottom()
         })
         .collect();
-    let expected_non_space = first_sw
-        .swatch
-        .name
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .count();
     assert_eq!(
-        first_card_glyphs.len(),
-        expected_non_space,
+        first_card_texts.len(),
+        1,
         "swatch card must render only the theme name with no trailing mode badge"
     );
+    assert_eq!(
+        first_card_texts[0].text, first_sw.swatch.name,
+        "swatch card UI text run must carry the exact theme name"
+    );
     assert!(
-        first_card_glyphs.iter().all(|g| g.use_ui_font),
-        "swatch card theme names must route to UI font atlas"
+        scroll_layer.glyphs.is_empty(),
+        "swatch card theme names must route to native UI text runs, not terminal glyphs"
     );
 }
 
@@ -4194,10 +4192,10 @@ fn test_ui_font_settings_controls_and_32pt_adaptive_layout() {
         .iter()
         .find(|l| l.clip_rect == ui_fb_modal.font_preview_rect)
         .expect("UI font preview layer");
-    assert!(!ui_preview_layer.glyphs.is_empty());
+    assert!(!ui_preview_layer.ui_texts.is_empty());
     assert!(
-        ui_preview_layer.glyphs.iter().all(|g| g.use_ui_font),
-        "UI FontBrowser preview panel must route sample text to UI font atlas"
+        ui_preview_layer.glyphs.is_empty(),
+        "UI FontBrowser preview panel must route sample text to native UI text runs"
     );
 
     // Click live preview emits SetUiFontPreview WITHOUT ResizeTab.
@@ -5192,6 +5190,7 @@ fn test_p2_5_history_encryption_paused_status_surfaces_in_settings_and_popover()
         hovered_target: None,
         ui_char_advance: 7.5,
         ui_line_height: 20.0,
+        ui_font_metrics: None,
         power_tier: dorat_core::power::PowerTier::Full,
     })
     .expect("Settings layout");

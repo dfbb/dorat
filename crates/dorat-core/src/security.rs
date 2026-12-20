@@ -857,10 +857,45 @@ fn percent_decode_once_strict(encoded: &str) -> Result<String, &'static str> {
     Ok(decoded)
 }
 
-/// Formats `{base}/#token={encoded}` with trailing `/` stripped on `base_url` and every byte
-/// outside RFC 3986 unreserved (`[A-Za-z0-9._~-]`) UTF-8 percent-encoded as uppercase `%XX`.
+fn ensure_explicit_port(base: &str) -> String {
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return base.to_string();
+    };
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        "443"
+    } else if scheme.eq_ignore_ascii_case("http") {
+        "80"
+    } else {
+        return base.to_string();
+    };
+
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(authority_end);
+    if authority.is_empty() {
+        return base.to_string();
+    }
+
+    let has_port = if let Some(after_open) = authority.strip_prefix('[') {
+        match after_open.find(']') {
+            Some(close) => after_open[close + 1..].starts_with(':'),
+            None => return base.to_string(),
+        }
+    } else {
+        authority.contains(':')
+    };
+
+    if has_port {
+        base.to_string()
+    } else {
+        format!("{scheme}://{authority}:{default_port}{suffix}")
+    }
+}
+
+/// Formats `{base}/#token={encoded}` with trailing `/` stripped on `base_url`, explicit `:443` /
+/// `:80` enforced on portless `https://` / `http://` URLs, and every byte outside RFC 3986
+/// unreserved (`[A-Za-z0-9._~-]`) UTF-8 percent-encoded as uppercase `%XX`.
 pub fn format_remote_url_with_token(base_url: &str, token: &str) -> String {
-    let base = base_url.trim().trim_end_matches('/');
+    let base = ensure_explicit_port(base_url.trim().trim_end_matches('/'));
     let encoded = percent_encode_rfc3986(token);
     format!("{base}/#token={encoded}")
 }

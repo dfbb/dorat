@@ -11,6 +11,7 @@ use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained, DispatchSemaphore, DispatchTime};
 use dorat_client::{
     GlyphKind, GlyphRequest, IconAtlasKind, IconInstance, QuadInstance, RectF, SceneFrame,
+    UiFontMetrics, UiTextRun,
 };
 use dorat_core::config::DEFAULT_UI_FONT_SIZE;
 use objc2::rc::Retained;
@@ -494,6 +495,10 @@ impl MetalRenderer {
         self.ui_font_atlas.metrics()
     }
 
+    pub fn ui_font_advance_metrics(&self) -> UiFontMetrics {
+        self.ui_font_atlas.ui_font_metrics().clone()
+    }
+
     pub fn ui_font_atlas(&self) -> &CoreTextFontAtlas {
         &self.ui_font_atlas
     }
@@ -757,6 +762,9 @@ impl MetalRenderer {
                     );
                 }
             }
+            for run in &scene.overlay_ui_texts {
+                append_ui_text_run_for_atlas(&mut self.ui_font_atlas, run, &mut overlay_ui_glyphs);
+            }
             for (pos, &(layer_idx, _)) in active_layers.iter().enumerate() {
                 for g in &scene.overlay_layers[layer_idx].glyphs {
                     if g.use_ui_font {
@@ -772,6 +780,13 @@ impl MetalRenderer {
                             &mut layer_term_glyphs[pos],
                         );
                     }
+                }
+                for run in &scene.overlay_layers[layer_idx].ui_texts {
+                    append_ui_text_run_for_atlas(
+                        &mut self.ui_font_atlas,
+                        run,
+                        &mut layer_ui_glyphs[pos],
+                    );
                 }
             }
             if self.font_atlas.atlas_generation() == term_gen_before
@@ -1636,6 +1651,96 @@ fn encode_single_atlas_blit(
     }
 
     Ok(())
+}
+
+fn append_ui_text_run_for_atlas(
+    atlas: &mut CoreTextFontAtlas,
+    run: &UiTextRun,
+    out: &mut Vec<GpuTextInst>,
+) {
+    if run.text.is_empty() || !run.max_w.is_finite() || run.max_w <= 0.5 {
+        return;
+    }
+    let backing_scale = atlas.metrics().scale_factor;
+    let run_x_px = (run.x * backing_scale).round();
+    let scroll_px = if run.scroll_x.is_finite() {
+        (run.scroll_x * backing_scale).round()
+    } else {
+        0.0
+    };
+    let clip_left_px = run_x_px;
+    let clip_right_px = ((run.x + run.max_w) * backing_scale).round();
+    if clip_right_px <= clip_left_px {
+        return;
+    }
+
+    let line = atlas.shape_ui_text_run(
+        &run.text,
+        run.bold,
+        run.scale,
+        run.max_w,
+        run.ellipsis && scroll_px.abs() < 0.5,
+    );
+    if line.glyphs.is_empty() {
+        return;
+    }
+
+    let line_h_px = (run.line_h * backing_scale).max(line.ascent_px + line.descent_px);
+    let half_leading = (line_h_px - (line.ascent_px + line.descent_px)).max(0.0) * 0.5;
+    let baseline_y_px = (run.y * backing_scale + line.ascent_px + half_leading).round();
+
+    for sg in &line.glyphs {
+        let Some(entry) =
+            atlas.get_or_insert_ui_glyph(sg.face_id, sg.glyph_id, sg.is_color, sg.synth_bold)
+        else {
+            continue;
+        };
+        if entry.is_empty() {
+            continue;
+        }
+        let gw = entry.width_px as f32;
+        let gh = entry.height_px as f32;
+
+        let (draw_x, draw_y, draw_w, draw_h, linear_flag) = if entry.is_color {
+            let fit = (line_h_px / gh).min(1.0);
+            let w = gw * fit;
+            let h = gh * fit;
+            let x = run_x_px - scroll_px + (sg.pos_x_pt * backing_scale).round();
+            let y = (run.y * backing_scale + (line_h_px - h) * 0.5).round();
+            let linear = if (fit - 1.0).abs() > 0.001 { 1.0 } else { 0.0 };
+            (x, y, w, h, linear)
+        } else {
+            let x = run_x_px - scroll_px + (sg.pos_x_pt * backing_scale + entry.bearing_x_px).round();
+            let y = baseline_y_px - (entry.bearing_y_px + gh) - (sg.pos_y_pt * backing_scale).round();
+            (x, y, gw, gh, 0.0)
+        };
+
+        let vis_left = draw_x.max(clip_left_px);
+        let vis_right = (draw_x + draw_w).min(clip_right_px);
+        if vis_right <= vis_left {
+            continue;
+        }
+        let mut uv_x = entry.atlas_x as f32;
+        let mut uv_w = gw;
+        if vis_left > draw_x || vis_right < draw_x + draw_w {
+            let inv_w = 1.0 / draw_w.max(1.0);
+            let t0 = (vis_left - draw_x) * inv_w;
+            let t1 = (vis_right - draw_x) * inv_w;
+            uv_x = entry.atlas_x as f32 + gw * t0;
+            uv_w = gw * (t1 - t0);
+        }
+
+        out.push(GpuTextInst {
+            pos_px: [vis_left, draw_y],
+            size_px: [vis_right - vis_left, draw_h],
+            uv_px: [uv_x, entry.atlas_y as f32],
+            uv_size_px: [uv_w, gh],
+            fg_color: run.color,
+            color_flag: if entry.is_color { 1.0 } else { 0.0 },
+            linear_flag,
+            _pad: [0.0, 0.0],
+        });
+    }
 }
 
 fn append_glyph_instances_for_atlas(

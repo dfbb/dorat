@@ -11,15 +11,17 @@ pub mod discovery;
 pub mod error;
 pub mod quic;
 pub mod rpc;
+pub mod ssh;
 pub mod stream;
 pub mod supervisor;
 
 pub use api::{QuickTunnelCredentials, parse_quick_tunnel_response, provision_quick_tunnel};
 pub use error::TunnelError;
 pub use quic::QuicBidiStream;
+pub use ssh::{SshTunnelConfig, SshTunnelProvider, SshTunnelSession, default_ssh_providers};
 pub use stream::{
-    TunnelHttpRequest, TunnelHttpResponse, TunnelOrigin, TunnelWsDecision, TunnelWsRequest,
-    TunnelWsUpgradeFn,
+    TunnelBiStream, TunnelHttpRequest, TunnelHttpResponse, TunnelIoStream, TunnelOrigin,
+    TunnelWsDecision, TunnelWsRequest, TunnelWsUpgradeFn,
 };
 pub use supervisor::{
     DefaultTunnelBackend, QuickTunnelHandle, SupervisorTimings, TunnelBackend, TunnelEvent,

@@ -1013,8 +1013,7 @@ impl WindowState {
 
     fn sync_ui_font_metrics_to_runtime(&self) {
         if let (Some(renderer), Some(rt)) = (&self.renderer, &self.runtime) {
-            let ui_m = renderer.ui_font_metrics();
-            rt.set_ui_font_metrics(ui_m.cell_w_dip, ui_m.cell_h_dip);
+            rt.set_ui_font_metrics_table(renderer.ui_font_advance_metrics());
         }
     }
 
@@ -1141,11 +1140,11 @@ impl WindowState {
             self.config.ui_font_size,
         )?;
         let initial_metrics = renderer.font_metrics();
-        let ui_m = renderer.ui_font_metrics();
+        let ui_m = renderer.ui_font_advance_metrics();
         self.committed_cell_dip = (initial_metrics.cell_w_dip, initial_metrics.cell_h_dip);
         self.renderer = Some(renderer);
 
-        runtime.set_ui_font_metrics(ui_m.cell_w_dip, ui_m.cell_h_dip);
+        runtime.set_ui_font_metrics_table(ui_m);
         let (view_px, cell_px) = self.terminal_metrics_px();
         runtime.on_window_resize(view_px, cell_px);
         self.runtime = Some(runtime);
@@ -1461,10 +1460,10 @@ impl WindowState {
             self.config.ui_font_size,
         ) {
             Ok(renderer) => {
-                let ui_m = renderer.ui_font_metrics();
+                let ui_m = renderer.ui_font_advance_metrics();
                 self.renderer = Some(renderer);
                 if let Some(rt) = &self.runtime {
-                    rt.set_ui_font_metrics(ui_m.cell_w_dip, ui_m.cell_h_dip);
+                    rt.set_ui_font_metrics_table(ui_m);
                 }
                 self.needs_surface_repaint = true;
                 if self.font_preview.is_some() {

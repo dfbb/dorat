@@ -445,14 +445,31 @@ impl TextFieldState {
     /// Updates `scroll_x` so the caret (including active preedit) remains visible
     /// inside an inner width of `visible_w` logical points.
     pub fn ensure_cursor_visible(&mut self, visible_w: f32, char_advance: f32) {
-        if !visible_w.is_finite() || visible_w <= 4.0 || !char_advance.is_finite() || char_advance <= 0.0
+        self.ensure_cursor_visible_with(visible_w, char_advance, |s, n| {
+            measure_prefix_width(s, n, char_advance)
+        });
+    }
+
+    /// Updates `scroll_x` using a font-aware prefix measurer (`(text, char_count) -> width_pt`)
+    /// so horizontal scrolling stays exact for both monospace and proportional UI fonts.
+    pub fn ensure_cursor_visible_with(
+        &mut self,
+        visible_w: f32,
+        char_advance: f32,
+        measure_prefix: impl Fn(&str, usize) -> f32,
+    ) {
+        if !visible_w.is_finite()
+            || visible_w <= 4.0
+            || !char_advance.is_finite()
+            || char_advance <= 0.0
         {
             self.scroll_x = 0.0;
             return;
         }
         let (display, _, preedit_end) = self.display_with_preedit();
-        let cursor_px = measure_prefix_width(&display, preedit_end, char_advance);
-        let total_px = measure_str_width(&display, char_advance);
+        let total_chars = display.chars().count();
+        let cursor_px = measure_prefix(&display, preedit_end);
+        let total_px = measure_prefix(&display, total_chars);
         let pad = (char_advance * 1.5).min(visible_w * 0.25);
 
         if total_px <= visible_w {
@@ -472,6 +489,18 @@ impl TextFieldState {
     pub fn effective_scroll_x(&self, visible_w: f32, char_advance: f32) -> f32 {
         let mut copy = self.clone();
         copy.ensure_cursor_visible(visible_w, char_advance);
+        copy.scroll_x
+    }
+
+    /// Font-aware read-only horizontal scroll offset for rendering without mutating `self`.
+    pub fn effective_scroll_x_with(
+        &self,
+        visible_w: f32,
+        char_advance: f32,
+        measure_prefix: impl Fn(&str, usize) -> f32,
+    ) -> f32 {
+        let mut copy = self.clone();
+        copy.ensure_cursor_visible_with(visible_w, char_advance, measure_prefix);
         copy.scroll_x
     }
 
@@ -593,14 +622,6 @@ pub(crate) fn is_wide_ui_char(ch: char) -> bool {
 pub(crate) fn measure_prefix_width(s: &str, char_count: usize, char_advance: f32) -> f32 {
     let mut w = 0.0_f32;
     for ch in s.chars().take(char_count) {
-        w += char_advance * if is_wide_ui_char(ch) { 2.0 } else { 1.0 };
-    }
-    w
-}
-
-pub(crate) fn measure_str_width(s: &str, char_advance: f32) -> f32 {
-    let mut w = 0.0_f32;
-    for ch in s.chars() {
         w += char_advance * if is_wide_ui_char(ch) { 2.0 } else { 1.0 };
     }
     w

@@ -8,7 +8,7 @@ use std::time::Duration;
 use dorat_client::{
     ChromeLayout, ChromeViewState, GlyphKind, GlyphRequest, IconAtlasKind, IconInstance,
     OverlayLayer, PlatformChrome, QuadInstance, RectF, SceneFrame, SceneRenderOpts, SnappedGrid,
-    build_scene, build_scene_with_opts, rasterize_procedural_mask,
+    UiTextRun, build_scene, build_scene_with_opts, rasterize_procedural_mask,
 };
 use dorat_core::{Rgb, is_nerd_font_symbol};
 use dorat_core::config::PowerSavingMode;
@@ -498,6 +498,7 @@ fn test_metal_renders_workspace_icons_from_atlas() {
         terminal_clip_rect: None,
         overlay_quads: Vec::new(),
         overlay_glyphs: Vec::new(),
+        overlay_ui_texts: Vec::new(),
         overlay_icons: vec![
             IconInstance {
                 x: 20.0,
@@ -623,6 +624,7 @@ fn test_metal_overlay_layer_scissor_clipping_and_zero_area_skip() {
         terminal_clip_rect: None,
         overlay_quads: Vec::new(),
         overlay_glyphs: Vec::new(),
+        overlay_ui_texts: Vec::new(),
         overlay_icons: Vec::new(),
         overlay_layers: vec![
             // Layer 0: Clipped to [40..120, 30..90]pt with full-window red quad + inside/outside glyphs.
@@ -666,6 +668,7 @@ fn test_metal_overlay_layer_scissor_clipping_and_zero_area_skip() {
                         target_height_pt: None,
                     },
                 ],
+                ui_texts: Vec::new(),
                 icons: Vec::new(),
             },
             // Layer 1: Zero-area clip rect must be skipped cleanly (never draw green or error).
@@ -680,6 +683,7 @@ fn test_metal_overlay_layer_scissor_clipping_and_zero_area_skip() {
                     radius: 0.0,
                 }],
                 glyphs: Vec::new(),
+                ui_texts: Vec::new(),
                 icons: Vec::new(),
             },
             // Layer 2: Out-of-bounds clip rect clamps to zero area and must skip cleanly.
@@ -694,6 +698,7 @@ fn test_metal_overlay_layer_scissor_clipping_and_zero_area_skip() {
                     radius: 0.0,
                 }],
                 glyphs: Vec::new(),
+                ui_texts: Vec::new(),
                 icons: Vec::new(),
             },
             // Layer 3: Unclipped layer after clipped layer verifies full-surface scissor restoration.
@@ -708,6 +713,7 @@ fn test_metal_overlay_layer_scissor_clipping_and_zero_area_skip() {
                     radius: 0.0,
                 }],
                 glyphs: Vec::new(),
+                ui_texts: Vec::new(),
                 icons: Vec::new(),
             },
         ],
@@ -808,6 +814,7 @@ fn test_metal_renders_ui_icons_from_atlas() {
         terminal_clip_rect: None,
         overlay_quads: Vec::new(),
         overlay_glyphs: Vec::new(),
+        overlay_ui_texts: Vec::new(),
         overlay_icons: vec![IconInstance {
             x: 20.0,
             y: 20.0,
@@ -821,6 +828,7 @@ fn test_metal_renders_ui_icons_from_atlas() {
             clip_rect: None,
             quads: Vec::new(),
             glyphs: Vec::new(),
+            ui_texts: Vec::new(),
             icons: vec![IconInstance {
                 x: 100.0,
                 y: 20.0,
@@ -926,6 +934,7 @@ fn test_metal_renders_status_icons_from_atlas() {
         terminal_clip_rect: None,
         overlay_quads: Vec::new(),
         overlay_glyphs: Vec::new(),
+        overlay_ui_texts: Vec::new(),
         overlay_icons: vec![
             IconInstance {
                 x: 20.0,
@@ -950,6 +959,7 @@ fn test_metal_renders_status_icons_from_atlas() {
             clip_rect: None,
             quads: Vec::new(),
             glyphs: Vec::new(),
+            ui_texts: Vec::new(),
             icons: vec![IconInstance {
                 x: 100.0,
                 y: 20.0,
@@ -1262,6 +1272,7 @@ fn test_macos_jetbrains_mono_ligature_positive_and_negative_cache() {
         terminal_clip_rect: None,
         overlay_quads: Vec::new(),
         overlay_glyphs: Vec::new(),
+        overlay_ui_texts: Vec::new(),
         overlay_icons: Vec::new(),
         overlay_layers: Vec::new(),
         ime_cursor_rect: None,
@@ -1826,6 +1837,7 @@ fn test_macos_dual_font_atlas_mixed_ui_banner_and_sprite_font_offscreen() {
                 None,
             ),
         ],
+        ui_texts: Vec::new(),
         icons: Vec::new(),
     }];
 
@@ -1847,6 +1859,7 @@ fn test_macos_dual_font_atlas_mixed_ui_banner_and_sprite_font_offscreen() {
         terminal_clip_rect: None,
         overlay_quads: Vec::new(),
         overlay_glyphs,
+        overlay_ui_texts: Vec::new(),
         overlay_icons: Vec::new(),
         overlay_layers,
         ime_cursor_rect: None,
@@ -1993,6 +2006,7 @@ fn metal_terminal_scissor_clips_overscan_and_cursor_without_bleeding_topbar() {
             radius: 0.0,
         }],
         overlay_glyphs: Vec::new(),
+        overlay_ui_texts: Vec::new(),
         overlay_icons: Vec::new(),
         overlay_layers: Vec::new(),
         ime_cursor_rect: None,
@@ -2140,5 +2154,267 @@ fn test_macos_unbundled_cli_falls_back_without_unc() {
         args_no_sub[(sep2 + 1)..].len(),
         2,
         "blank/control-only subtitle must be omitted from argv"
+    );
+}
+
+/// Verifies native CoreText `UiTextRun` shaping & Metal 1:1 rasterization for BOTH monospace
+/// (`JetBrains Mono`) and proportional (`Helvetica Neue`) UI fonts:
+/// 1. `JetBrains Mono` `"Mudsl"` has strictly uniform inter-glyph spacing (`M->u == u->d == d->s == s->l`,
+///    fixing the bogus `1.28x` gap after `'M'` and `0.78x` cramping after `'l'`) in both Regular and Bold.
+/// 2. Proportional `Helvetica Neue` uses authentic variable glyph widths (`M > u > i`).
+/// 3. Mixed Latin + CJK + color Emoji (`"Mudsl 中文 🚀"`) shapes with zero `.notdef` glyphs and
+///    renders crisp pixels via Metal offscreen readback.
+/// 4. End-ellipsis truncation (`ellipsis: true`) and scrolled horizontal clipping (`scroll_x > 0`)
+///    stay strictly within `[x, x + max_w]`.
+#[test]
+fn metal_ui_text_run_shapes_jetbrains_mono_uniformly_and_proportional_natively() {
+    let scale = 2.0_f32;
+    let mut jb = CoreTextFontAtlas::new("JetBrains Mono", 13.0, scale)
+        .expect("JetBrains Mono atlas should load");
+    let jb_metrics = jb.ui_font_metrics().clone();
+    assert!(
+        jb_metrics.is_monospace,
+        "JetBrains Mono UI metrics must detect monospace"
+    );
+    assert!(
+        (jb_metrics.char_advance('M', false, 1.0) - jb_metrics.char_advance('u', false, 1.0)).abs()
+            < 0.02,
+        "JetBrains Mono 'M' and 'u' must share equal advance ({} vs {})",
+        jb_metrics.char_advance('M', false, 1.0),
+        jb_metrics.char_advance('u', false, 1.0)
+    );
+    assert!(
+        (jb_metrics.char_advance('l', false, 1.0) - jb_metrics.char_advance('u', false, 1.0)).abs()
+            < 0.02,
+        "JetBrains Mono 'l' and 'u' must share equal advance"
+    );
+
+    for bold in [false, true] {
+        let shaped = jb.shape_ui_text_run("Mudsl", bold, 0.9, 200.0, true);
+        assert_eq!(
+            shaped.glyphs.len(),
+            5,
+            "expected 5 glyphs for 'Mudsl' (bold={bold})"
+        );
+        assert!(
+            shaped.glyphs.iter().all(|g| g.glyph_id != 0),
+            "every glyph in 'Mudsl' must resolve without .notdef"
+        );
+        let step_mu = shaped.glyphs[1].pos_x_pt - shaped.glyphs[0].pos_x_pt;
+        let step_ud = shaped.glyphs[2].pos_x_pt - shaped.glyphs[1].pos_x_pt;
+        let step_ds = shaped.glyphs[3].pos_x_pt - shaped.glyphs[2].pos_x_pt;
+        let step_sl = shaped.glyphs[4].pos_x_pt - shaped.glyphs[3].pos_x_pt;
+        assert!(
+            (step_mu - step_ud).abs() < 0.05
+                && (step_ud - step_ds).abs() < 0.05
+                && (step_ds - step_sl).abs() < 0.05,
+            "JetBrains Mono 'Mudsl' (bold={bold}) must have uniform pitch across M-u-d-s-l, got steps: {step_mu:.3}, {step_ud:.3}, {step_ds:.3}, {step_sl:.3}"
+        );
+    }
+
+    // Mixed Latin + CJK + color Emoji cascades cleanly with zero `.notdef` glyphs.
+    let mixed = jb.shape_ui_text_run("Mudsl 中文 🚀", false, 0.9, 300.0, true);
+    assert!(
+        mixed.glyphs.len() >= 8,
+        "expected shaped glyphs for Latin + CJK + Emoji, got {}",
+        mixed.glyphs.len()
+    );
+    assert!(
+        mixed.glyphs.iter().all(|g| g.glyph_id != 0),
+        "mixed Latin + CJK + Emoji UI text must not produce .notdef glyphs"
+    );
+    assert!(
+        mixed.glyphs.iter().any(|g| g.is_color),
+        "Emoji in UI text run must resolve to a color emoji face"
+    );
+
+    // Proportional UI font (Helvetica Neue) has genuine variable widths (`M > u > i`).
+    let mut prop = CoreTextFontAtlas::new("Helvetica Neue", 13.0, scale)
+        .expect("Helvetica Neue atlas should load");
+    let prop_metrics = prop.ui_font_metrics().clone();
+    assert!(
+        !prop_metrics.is_monospace,
+        "Helvetica Neue UI metrics must detect proportional font"
+    );
+    assert!(
+        prop_metrics.char_advance('M', false, 1.0) > prop_metrics.char_advance('u', false, 1.0)
+            && prop_metrics.char_advance('u', false, 1.0)
+                > prop_metrics.char_advance('i', false, 1.0),
+        "Helvetica Neue advances must satisfy M > u > i"
+    );
+    let prop_shaped = prop.shape_ui_text_run("Mudsl", false, 0.9, 200.0, true);
+    assert_eq!(prop_shaped.glyphs.len(), 5);
+    let prop_mu = prop_shaped.glyphs[1].pos_x_pt - prop_shaped.glyphs[0].pos_x_pt;
+    let prop_sl = prop_shaped.glyphs[4].pos_x_pt - prop_shaped.glyphs[3].pos_x_pt;
+    assert!(
+        prop_mu > prop_sl * 1.15,
+        "Helvetica Neue 'M->u' ({prop_mu:.2}) should naturally exceed 's->l' ({prop_sl:.2})"
+    );
+
+    // Offscreen Metal render verifying 1:1 rendering, ellipsis truncation, and horizontal scroll clip.
+    let mut renderer =
+        MetalRenderer::new_with_ui_font("JetBrains Mono", 13.0, "JetBrains Mono", 13.0, scale)
+            .expect("MetalRenderer::new_with_ui_font should succeed");
+    let win_w = 320.0_f32;
+    let win_h = 180.0_f32;
+    let chrome = ChromeLayout::compute(
+        PlatformChrome::MacOs,
+        win_w,
+        win_h,
+        &ChromeViewState::default(),
+    );
+    let scene = SceneFrame {
+        win_w,
+        win_h,
+        clear_color: [0.0, 0.0, 0.0, 1.0],
+        bg_quads: Vec::new(),
+        glyphs: Vec::new(),
+        terminal_overlay_quads: Vec::new(),
+        terminal_clip_rect: None,
+        overlay_quads: Vec::new(),
+        overlay_glyphs: Vec::new(),
+        overlay_ui_texts: vec![
+            UiTextRun {
+                text: "Mudsl".to_string(),
+                x: 16.0,
+                y: 14.0,
+                max_w: 140.0,
+                scroll_x: 0.0,
+                color: [1.0, 1.0, 1.0, 1.0],
+                bold: true,
+                scale: 0.9,
+                line_h: 16.0,
+                ellipsis: true,
+            },
+            UiTextRun {
+                text: "Mudsl 中文 🚀".to_string(),
+                x: 16.0,
+                y: 48.0,
+                max_w: 220.0,
+                scroll_x: 0.0,
+                color: [0.9, 0.95, 1.0, 1.0],
+                bold: false,
+                scale: 0.9,
+                line_h: 16.0,
+                ellipsis: true,
+            },
+            UiTextRun {
+                text: "VeryLongTabTitleThatMustTruncateCleanly".to_string(),
+                x: 20.0,
+                y: 86.0,
+                max_w: 60.0,
+                scroll_x: 0.0,
+                color: [1.0, 1.0, 0.8, 1.0],
+                bold: false,
+                scale: 0.9,
+                line_h: 16.0,
+                ellipsis: true,
+            },
+            UiTextRun {
+                text: "ABCDEFGHIJKLMNO".to_string(),
+                x: 40.0,
+                y: 124.0,
+                max_w: 60.0,
+                scroll_x: 18.0,
+                color: [0.8, 1.0, 0.8, 1.0],
+                bold: false,
+                scale: 0.88,
+                line_h: 16.0,
+                ellipsis: false,
+            },
+        ],
+        overlay_icons: Vec::new(),
+        overlay_layers: Vec::new(),
+        ime_cursor_rect: None,
+        terminal_viewport_transform: ViewportTransform::unscaled(80, 25, 8.0, 16.0),
+        terminal_snapped_grid: SnappedGrid::default(),
+        chrome,
+    };
+
+    let frame = renderer
+        .render_offscreen(&scene)
+        .expect("offscreen UiTextRun render should succeed")
+        .expect("IOSurface slot should be available");
+    assert!(frame.wait_completed(Duration::from_secs(5)));
+    assert!(!renderer.take_gpu_error_repaint());
+    let (w_px, h_px, bpr, pixels) = frame.read_pixels_bgra().expect("readback");
+
+    let count_lit = |x0: u32, y0: u32, x1: u32, y1: u32| -> usize {
+        let mut n = 0usize;
+        for y in y0..y1.min(h_px) {
+            for x in x0..x1.min(w_px) {
+                let p = pixel_bgra(&pixels, bpr, x, y);
+                if p[0] > 16 || p[1] > 16 || p[2] > 16 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+
+    assert!(count_lit(28, 20, 140, 68) > 80, "'Mudsl' must render crisp pixels");
+    // Verify the actual GPU-rendered framebuffer for JetBrains Mono `"Mudsl"` has 5 cleanly
+    // separated character ink spans with NO abnormal blank gap between 'M' and 'u'.
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    let mut in_span: Option<u32> = None;
+    for x in 28..160u32 {
+        let mut col_lit = false;
+        for y in 20..68u32 {
+            let p = pixel_bgra(&pixels, bpr, x, y);
+            if p[0] > 32 || p[1] > 32 || p[2] > 32 {
+                col_lit = true;
+                break;
+            }
+        }
+        match (in_span, col_lit) {
+            (None, true) => in_span = Some(x),
+            (Some(start), false) => {
+                spans.push((start, x - 1));
+                in_span = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = in_span {
+        spans.push((start, 159));
+    }
+    assert_eq!(
+        spans.len(),
+        5,
+        "expected 5 distinct ink spans for 'Mudsl' in Metal framebuffer, got {spans:?}"
+    );
+    let gap_mu = spans[1].0.saturating_sub(spans[0].1 + 1);
+    let gap_ud = spans[2].0.saturating_sub(spans[1].1 + 1);
+    let gap_ds = spans[3].0.saturating_sub(spans[2].1 + 1);
+    assert!(
+        gap_mu <= gap_ud + 3 && gap_mu <= 6,
+        "Metal-rendered JetBrains Mono 'M'-'u' blank gap ({gap_mu}px) must match normal inter-glyph gaps (u-d={gap_ud}px, d-s={gap_ds}px, spans={spans:?})"
+    );
+    assert!(
+        count_lit(28, 90, 320, 140) > 120,
+        "'Mudsl 中文 🚀' must render Latin, CJK, and Emoji pixels"
+    );
+    assert!(
+        count_lit(40, 168, 162, 212) > 40,
+        "truncated tab title must render inside [20..80]pt"
+    );
+    assert_eq!(
+        count_lit(164, 168, 300, 212),
+        0,
+        "ellipsis-truncated text must not overflow past x + max_w (80pt = 160px)"
+    );
+    assert!(
+        count_lit(80, 244, 200, 290) > 40,
+        "scrolled text field run must render inside [40..100]pt"
+    );
+    assert_eq!(
+        count_lit(0, 244, 78, 290),
+        0,
+        "scrolled text field run must clip cleanly on left edge (40pt = 80px)"
+    );
+    assert_eq!(
+        count_lit(202, 244, 320, 290),
+        0,
+        "scrolled text field run must clip cleanly on right edge (100pt = 200px)"
     );
 }

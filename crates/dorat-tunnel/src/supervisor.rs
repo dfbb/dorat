@@ -18,16 +18,21 @@ use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use dorat_core::protocol::{RemoteTunnelState, TunnelLogEntry, TunnelLogLevel, TunnelStage};
-use tokio::sync::watch;
+use dorat_core::protocol::{
+    RemoteTunnelState, TunnelLogEntry, TunnelLogLevel, TunnelProvider, TunnelStage,
+};
+use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::api::{QuickTunnelCredentials, provision_quick_tunnel};
 use crate::capnp_wire::TunnelAuth;
 use crate::discovery::discover_edge_addrs;
 use crate::error::TunnelError;
-use crate::quic::{DEFAULT_HANDSHAKE_TIMEOUT, QuicConnection};
+use crate::quic::{DEFAULT_HANDSHAKE_TIMEOUT, QuicBidiStream, QuicConnection};
 use crate::rpc::{DEFAULT_RPC_TIMEOUT, TunnelRpcClient, default_connection_options};
+use crate::ssh::{
+    SshClosedFuture, SshTunnelConfig, SshTunnelProvider, SshTunnelSession, default_ssh_providers,
+};
 use crate::stream::{TunnelOrigin, serve_data_streams};
 
 const MAX_LOG_MESSAGE_CHARS: usize = 200;
@@ -62,6 +67,10 @@ pub struct SupervisorTimings {
     pub rpc_timeout: Duration,
     pub max_reconnect_attempts: u32,
     pub max_provision_failures_before_error: u32,
+    pub cloudflare_preference_window: Duration,
+    pub ssh_attempt_timeout: Duration,
+    pub ssh_keepalive_interval: Duration,
+    pub ssh_keepalive_max: usize,
 }
 
 impl Default for SupervisorTimings {
@@ -81,12 +90,16 @@ impl Default for SupervisorTimings {
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
             max_reconnect_attempts: 3,
             max_provision_failures_before_error: 3,
+            cloudflare_preference_window: Duration::from_secs(7),
+            ssh_attempt_timeout: Duration::from_secs(12),
+            ssh_keepalive_interval: Duration::from_secs(25),
+            ssh_keepalive_max: 3,
         }
     }
 }
 
-/// Injectable backend seam for provisioning, edge discovery, extra root CA certificates
-/// (e.g. local self-signed mock edge cert), and test timings.
+/// Injectable backend seam for provisioning, edge discovery, SSH fallback providers,
+/// extra root CA certificates (e.g. local self-signed mock edge cert), and test timings.
 pub trait TunnelBackend: Send + Sync + 'static {
     fn provision(
         &self,
@@ -95,6 +108,12 @@ pub trait TunnelBackend: Send + Sync + 'static {
     fn discover_edge_addrs(
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, TunnelError>> + Send>>;
+
+    /// Optional SSH fallback providers raced alongside Cloudflare.
+    /// Defaults to empty so offline Cloudflare-only test backends never touch external SSH hosts.
+    fn ssh_providers(&self) -> Vec<Arc<dyn SshTunnelProvider>> {
+        Vec::new()
+    }
 
     /// Optional extra PEM-encoded root CA certificate(s) appended to `RootCertStore`
     /// for verifying test QUIC edge servers without bypassing TLS validation.
@@ -108,7 +127,8 @@ pub trait TunnelBackend: Send + Sync + 'static {
     }
 }
 
-/// Production `TunnelBackend` targeting live `api.trycloudflare.com` and Cloudflare Edge.
+/// Production `TunnelBackend` targeting live `api.trycloudflare.com`, Cloudflare Edge,
+/// and the 3 live SSH fallback providers (`tunnl.gg`, `tunl.online`, `localhost.run`).
 #[derive(Debug, Default)]
 pub struct DefaultTunnelBackend;
 
@@ -123,6 +143,10 @@ impl TunnelBackend for DefaultTunnelBackend {
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, TunnelError>> + Send>> {
         Box::pin(discover_edge_addrs())
+    }
+
+    fn ssh_providers(&self) -> Vec<Arc<dyn SshTunnelProvider>> {
+        default_ssh_providers()
     }
 }
 
@@ -334,9 +358,17 @@ enum WaitOutcome {
     Shutdown,
 }
 
-async fn run_supervisor(mut ctx: SupervisorContext) {
+async fn run_supervisor(ctx: SupervisorContext) {
     let timings = ctx.backend.timings();
+    let ssh_providers = ctx.backend.ssh_providers();
+    if ssh_providers.is_empty() {
+        run_cloudflare_only_supervisor(ctx, timings).await;
+    } else {
+        run_multi_provider_supervisor(ctx, timings, ssh_providers).await;
+    }
+}
 
+async fn run_cloudflare_only_supervisor(mut ctx: SupervisorContext, timings: SupervisorTimings) {
     let mut current_creds: Option<QuickTunnelCredentials> = None;
     let mut edge_addrs: Vec<SocketAddr> = Vec::new();
     let mut next_edge_idx: usize = 0;
@@ -364,6 +396,7 @@ async fn run_supervisor(mut ctx: SupervisorContext) {
                 });
             } else {
                 ctx.set_state(RemoteTunnelState::Reconnecting {
+                    provider: None,
                     public_url: None,
                     stage: TunnelStage::Provisioning,
                     progress_pct: 15,
@@ -456,6 +489,7 @@ async fn run_supervisor(mut ctx: SupervisorContext) {
                         let delay = err.retry_after().map(|d| d.max(exp_delay)).unwrap_or(exp_delay);
 
                         ctx.set_state(RemoteTunnelState::Reconnecting {
+                            provider: None,
                             public_url: None,
                             stage: TunnelStage::Backoff,
                             progress_pct: 15,
@@ -760,6 +794,7 @@ async fn run_supervisor(mut ctx: SupervisorContext) {
                     }
                 } else {
                     ctx.set_state(RemoteTunnelState::Reconnecting {
+                        provider: None,
                         public_url: None,
                         stage: TunnelStage::Backoff,
                         progress_pct: 15,
@@ -823,6 +858,7 @@ async fn run_supervisor(mut ctx: SupervisorContext) {
             ),
         );
         ctx.set_state(RemoteTunnelState::Connected {
+            provider: Some(TunnelProvider::Cloudflare),
             public_url: public_url.clone(),
             edge_colo,
             rtt_ms: Some(initial_rtt_ms),
@@ -887,6 +923,1006 @@ async fn run_supervisor(mut ctx: SupervisorContext) {
     ctx.set_active_conn(None);
     ctx.log(TunnelLogLevel::Info, "Cloudflare Quick Tunnel stopped");
     ctx.set_state(RemoteTunnelState::Disabled);
+}
+
+struct CloudflareReady {
+    creds: QuickTunnelCredentials,
+    quic_conn: QuicConnection,
+    rpc: TunnelRpcClient<QuicBidiStream>,
+    edge_addr: SocketAddr,
+    edge_colo: Option<String>,
+    initial_rtt_ms: u32,
+    edge_addrs: Vec<SocketAddr>,
+    next_edge_idx: usize,
+}
+
+enum CfProgressEvent {
+    Stage {
+        stage: TunnelStage,
+        progress_pct: u8,
+        detail: String,
+    },
+    Log {
+        level: TunnelLogLevel,
+        message: String,
+    },
+}
+
+enum RaceWinner {
+    Cloudflare(Box<CloudflareReady>),
+    Ssh(Box<dyn SshTunnelSession>),
+    CycleFailed {
+        last_error: String,
+        cf_retry_after: Option<Duration>,
+    },
+    Shutdown,
+}
+
+async fn run_multi_provider_supervisor(
+    mut ctx: SupervisorContext,
+    timings: SupervisorTimings,
+    ssh_providers: Vec<Arc<dyn SshTunnelProvider>>,
+) {
+    let mut consecutive_failed_cycles: u32 = 0;
+    let mut last_error_msg = String::new();
+
+    'supervisor: loop {
+        if ctx.is_shutdown() {
+            break 'supervisor;
+        }
+
+        match race_four_way(
+            &mut ctx,
+            &timings,
+            &ssh_providers,
+            consecutive_failed_cycles,
+            &last_error_msg,
+        )
+        .await
+        {
+            RaceWinner::Shutdown => break 'supervisor,
+            RaceWinner::CycleFailed {
+                last_error,
+                cf_retry_after,
+            } => {
+                consecutive_failed_cycles = consecutive_failed_cycles.saturating_add(1);
+                last_error_msg = sanitize_log_message(&last_error);
+
+                if consecutive_failed_cycles >= timings.max_provision_failures_before_error {
+                    let error_msg = sanitize_log_message(&format!(
+                        "Unable to establish remote tunnel: {last_error_msg}"
+                    ));
+                    ctx.log(TunnelLogLevel::Error, &error_msg);
+                    ctx.set_state(RemoteTunnelState::Error {
+                        message: error_msg,
+                        retry_in_secs: Some(timings.outage_retry_in_secs),
+                    });
+                    let delay = cf_retry_after
+                        .map(|d| d.max(timings.outage_probe_interval))
+                        .unwrap_or(timings.outage_probe_interval);
+                    match ctx.sleep_interruptible(delay).await {
+                        WaitOutcome::Shutdown => break 'supervisor,
+                        WaitOutcome::ManualRetry => {
+                            ctx.log(TunnelLogLevel::Info, "Manual retry requested");
+                            consecutive_failed_cycles = 0;
+                        }
+                        WaitOutcome::Elapsed => {}
+                    }
+                } else {
+                    ctx.log(
+                        TunnelLogLevel::Warn,
+                        format!(
+                            "All tunnel providers failed (attempt {}): {last_error_msg}",
+                            consecutive_failed_cycles
+                        ),
+                    );
+                    let exp_shift = consecutive_failed_cycles.saturating_sub(1).min(4);
+                    let exp_delay = timings
+                        .provision_backoff_base
+                        .saturating_mul(1u32 << exp_shift);
+                    let delay = cf_retry_after.map(|d| d.max(exp_delay)).unwrap_or(exp_delay);
+
+                    ctx.set_state(RemoteTunnelState::Reconnecting {
+                        provider: None,
+                        public_url: None,
+                        stage: TunnelStage::Backoff,
+                        progress_pct: 15,
+                        attempt: consecutive_failed_cycles,
+                        last_error: last_error_msg.clone(),
+                    });
+                    match ctx.sleep_interruptible(delay).await {
+                        WaitOutcome::Shutdown => break 'supervisor,
+                        WaitOutcome::ManualRetry => {
+                            ctx.log(TunnelLogLevel::Info, "Manual retry requested");
+                            consecutive_failed_cycles = 0;
+                        }
+                        WaitOutcome::Elapsed => {}
+                    }
+                }
+                continue 'supervisor;
+            }
+            RaceWinner::Ssh(session) => {
+                consecutive_failed_cycles = 0;
+                last_error_msg.clear();
+                ctx.sync_retry_marker();
+
+                let provider = session.provider();
+                let public_url = session.public_url();
+                let initial_rtt_ms = session.initial_rtt_ms();
+
+                // Activate inbound forwarding BEFORE advertising Connected.
+                session.activate();
+                ctx.set_active_conn(None);
+                ctx.log(
+                    TunnelLogLevel::Info,
+                    format!(
+                        "Connected via SSH fallback {} ({})",
+                        provider.display_name(),
+                        public_url
+                    ),
+                );
+                ctx.set_state(RemoteTunnelState::Connected {
+                    provider: Some(provider),
+                    public_url,
+                    edge_colo: None,
+                    rtt_ms: initial_rtt_ms,
+                });
+
+                let wait_closed = session.wait_closed();
+                let closed_res = tokio::select! {
+                    biased;
+                    _ = wait_shutdown(&mut ctx.shutdown_rx) => {
+                        session.shutdown().await;
+                        break 'supervisor;
+                    }
+                    res = wait_closed => res,
+                };
+
+                session.shutdown().await;
+
+                last_error_msg = match closed_res {
+                    Ok(()) => "SSH tunnel closed by remote".to_string(),
+                    Err(err) => sanitize_log_message(&err.to_string()),
+                };
+                ctx.log(
+                    TunnelLogLevel::Warn,
+                    format!(
+                        "Active SSH tunnel ({}) interrupted: {last_error_msg}",
+                        provider.display_name()
+                    ),
+                );
+                ctx.set_state(RemoteTunnelState::Reconnecting {
+                    provider: Some(provider),
+                    public_url: None,
+                    stage: TunnelStage::Backoff,
+                    progress_pct: 15,
+                    attempt: 1,
+                    last_error: last_error_msg.clone(),
+                });
+
+                match ctx.sleep_interruptible(timings.reconnect_backoff_base).await {
+                    WaitOutcome::Shutdown => break 'supervisor,
+                    WaitOutcome::ManualRetry => {
+                        ctx.log(TunnelLogLevel::Info, "Manual retry requested");
+                    }
+                    WaitOutcome::Elapsed => {}
+                }
+                continue 'supervisor;
+            }
+            RaceWinner::Cloudflare(mut cf_ready) => {
+                consecutive_failed_cycles = 0;
+                last_error_msg.clear();
+                ctx.sync_retry_marker();
+
+                'cf_active: loop {
+                    let public_url = cf_ready.creds.public_url();
+                    ctx.set_active_conn(Some(cf_ready.quic_conn.inner_connection()));
+                    ctx.log(
+                        TunnelLogLevel::Info,
+                        format!(
+                            "Connected via {} (colo {}, RTT {} ms)",
+                            cf_ready.edge_addr,
+                            cf_ready.edge_colo.as_deref().unwrap_or("unknown"),
+                            cf_ready.initial_rtt_ms,
+                        ),
+                    );
+                    ctx.set_state(RemoteTunnelState::Connected {
+                        provider: Some(TunnelProvider::Cloudflare),
+                        public_url: public_url.clone(),
+                        edge_colo: cf_ready.edge_colo.clone(),
+                        rtt_ms: Some(cf_ready.initial_rtt_ms),
+                    });
+
+                    let serve_res = serve_data_streams(
+                        &cf_ready.quic_conn,
+                        cf_ready.creds.hostname.clone(),
+                        Arc::clone(&ctx.origin),
+                        ctx.shutdown_rx.clone(),
+                    )
+                    .await;
+
+                    ctx.set_active_conn(None);
+
+                    if ctx.is_shutdown() {
+                        graceful_close_cloudflare(
+                            cf_ready.quic_conn,
+                            cf_ready.rpc,
+                            timings.graceful_unregister_timeout,
+                        )
+                        .await;
+                        break 'supervisor;
+                    }
+
+                    cf_ready.quic_conn.close();
+                    drop(cf_ready.rpc);
+
+                    let drop_err = match serve_res {
+                        Ok(()) => {
+                            TunnelError::QuicConnection("QUIC data loop exited unexpectedly".into())
+                        }
+                        Err(err) => err,
+                    };
+
+                    match fast_reconnect_cloudflare(
+                        &mut ctx,
+                        &timings,
+                        cf_ready.creds,
+                        cf_ready.edge_addrs,
+                        cf_ready.next_edge_idx,
+                        drop_err,
+                        &mut last_error_msg,
+                    )
+                    .await
+                    {
+                        CfReconnectOutcome::Reconnected(next_ready) => {
+                            cf_ready = next_ready;
+                            continue 'cf_active;
+                        }
+                        CfReconnectOutcome::FallbackToRace => {
+                            continue 'supervisor;
+                        }
+                        CfReconnectOutcome::Shutdown => {
+                            break 'supervisor;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ctx.set_active_conn(None);
+    ctx.log(TunnelLogLevel::Info, "Remote tunnel stopped");
+    ctx.set_state(RemoteTunnelState::Disabled);
+}
+
+async fn graceful_close_cloudflare(
+    quic_conn: QuicConnection,
+    mut rpc: TunnelRpcClient<QuicBidiStream>,
+    timeout: Duration,
+) {
+    let _ = tokio::time::timeout(timeout, async {
+        if let Err(err) = rpc.unregister_connection().await {
+            tracing::debug!(error = %err, "unregisterConnection failed during shutdown");
+        }
+        match rpc.close_into_inner().await {
+            Ok(mut ctrl_stream) => {
+                ctrl_stream.finish_and_wait_acked().await;
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "RPC close failed during shutdown");
+            }
+        }
+    })
+    .await;
+    quic_conn.close();
+}
+
+enum CfReconnectOutcome {
+    Reconnected(Box<CloudflareReady>),
+    FallbackToRace,
+    Shutdown,
+}
+
+async fn fast_reconnect_cloudflare(
+    ctx: &mut SupervisorContext,
+    timings: &SupervisorTimings,
+    creds: QuickTunnelCredentials,
+    mut edge_addrs: Vec<SocketAddr>,
+    mut next_edge_idx: usize,
+    initial_err: TunnelError,
+    last_error_msg: &mut String,
+) -> CfReconnectOutcome {
+    let public_url = creds.public_url();
+    let mut attempt: u32 = 0;
+    let mut pending_err = initial_err;
+
+    loop {
+        *last_error_msg = sanitize_log_message(&pending_err.to_string());
+        if pending_err.is_permanent_registration_error() {
+            ctx.log(
+                TunnelLogLevel::Warn,
+                format!(
+                    "Cloudflare registration permanently rejected ({last_error_msg}); falling back to 4-way race"
+                ),
+            );
+            return CfReconnectOutcome::FallbackToRace;
+        }
+
+        attempt = attempt.saturating_add(1);
+        if attempt > timings.max_reconnect_attempts {
+            ctx.log(
+                TunnelLogLevel::Warn,
+                format!(
+                    "Cloudflare channel failed after {} retries ({last_error_msg}); falling back to 4-way race",
+                    timings.max_reconnect_attempts
+                ),
+            );
+            return CfReconnectOutcome::FallbackToRace;
+        }
+
+        ctx.log(
+            TunnelLogLevel::Warn,
+            format!(
+                "Cloudflare channel interrupted (retry {}/{}): {last_error_msg}",
+                attempt, timings.max_reconnect_attempts
+            ),
+        );
+
+        let exp_shift = attempt.saturating_sub(1).min(4);
+        let mut delay = timings
+            .reconnect_backoff_base
+            .saturating_mul(1u32 << exp_shift)
+            .min(timings.reconnect_max_backoff);
+        if let Some(advised) = pending_err.retry_after() {
+            let clamped = advised
+                .max(timings.reconnect_backoff_base)
+                .min(timings.reconnect_max_backoff);
+            delay = delay.max(clamped);
+        }
+
+        ctx.set_state(RemoteTunnelState::Reconnecting {
+            provider: Some(TunnelProvider::Cloudflare),
+            public_url: Some(public_url.clone()),
+            stage: TunnelStage::Backoff,
+            progress_pct: 40,
+            attempt,
+            last_error: last_error_msg.clone(),
+        });
+
+        match ctx.sleep_interruptible(delay).await {
+            WaitOutcome::Shutdown => return CfReconnectOutcome::Shutdown,
+            WaitOutcome::ManualRetry => {
+                ctx.log(TunnelLogLevel::Info, "Manual retry requested");
+            }
+            WaitOutcome::Elapsed => {}
+        }
+
+        // Re-discover edges if pool exhausted.
+        if edge_addrs.is_empty() || next_edge_idx >= edge_addrs.len() {
+            emit_phase2_state(
+                ctx,
+                attempt,
+                &public_url,
+                TunnelStage::DiscoveringEdge,
+                40,
+                "Discovering Cloudflare edge nodes...",
+                last_error_msg,
+            );
+            let discover_fut = ctx.backend.discover_edge_addrs();
+            let discover_res = tokio::select! {
+                res = discover_fut => res,
+                _ = wait_shutdown(&mut ctx.shutdown_rx) => return CfReconnectOutcome::Shutdown,
+            };
+            match discover_res {
+                Ok(addrs) if !addrs.is_empty() => {
+                    edge_addrs = addrs;
+                    next_edge_idx = 0;
+                }
+                Ok(_) => {
+                    pending_err =
+                        TunnelError::Discovery("edge discovery returned zero addresses".into());
+                    continue;
+                }
+                Err(err) => {
+                    pending_err = err;
+                    continue;
+                }
+            }
+        }
+
+        let mut edupconn_rotations = 0u32;
+        let max_rotations = (edge_addrs.len().max(2) as u32).saturating_mul(2);
+        let extra_ca = ctx.backend.extra_root_certs_pem();
+
+        let connect_res = loop {
+            if next_edge_idx >= edge_addrs.len() {
+                break Err(TunnelError::QuicConnect(
+                    "all discovered Cloudflare edge addresses exhausted".into(),
+                ));
+            }
+            let race_concurrency = timings.edge_race_concurrency.max(1);
+            let batch_end = next_edge_idx
+                .saturating_add(race_concurrency)
+                .min(edge_addrs.len());
+            let race_batch: Vec<(usize, SocketAddr)> = edge_addrs[next_edge_idx..batch_end]
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(offset, addr)| (next_edge_idx + offset, addr))
+                .collect();
+
+            emit_phase2_state(
+                ctx,
+                attempt,
+                &public_url,
+                TunnelStage::ConnectingQuic,
+                65,
+                &format!("Connecting QUIC to {}...", race_batch[0].1),
+                last_error_msg,
+            );
+
+            let (edge_addr, quic_conn) = match race_edge_batch(
+                &race_batch,
+                extra_ca.clone(),
+                timings.quic_handshake_timeout,
+                timings.edge_race_stagger,
+                &mut ctx.shutdown_rx,
+            )
+            .await
+            {
+                EdgeRaceOutcome::Shutdown => return CfReconnectOutcome::Shutdown,
+                EdgeRaceOutcome::Connected {
+                    edge_idx,
+                    edge_addr,
+                    conn,
+                } => {
+                    consume_winning_edge(&mut edge_addrs, &mut next_edge_idx, edge_idx);
+                    (edge_addr, conn)
+                }
+                EdgeRaceOutcome::Failed(err) => {
+                    next_edge_idx = batch_end;
+                    break Err(err);
+                }
+            };
+
+            emit_phase2_state(
+                ctx,
+                attempt,
+                &public_url,
+                TunnelStage::Registering,
+                85,
+                &format!("Registering tunnel with {edge_addr}..."),
+                last_error_msg,
+            );
+
+            let reg_fut = register_cloudflare_connection(
+                &quic_conn,
+                &creds,
+                u8::try_from(attempt).unwrap_or(u8::MAX),
+                timings.rpc_timeout,
+            );
+            let reg_res = tokio::select! {
+                res = reg_fut => res,
+                _ = wait_shutdown(&mut ctx.shutdown_rx) => {
+                    quic_conn.close();
+                    return CfReconnectOutcome::Shutdown;
+                }
+            };
+
+            match reg_res {
+                Ok((details, rpc)) => {
+                    let edge_colo = if details.location_name.trim().is_empty() {
+                        None
+                    } else {
+                        Some(details.location_name.trim().to_string())
+                    };
+                    let initial_rtt_ms = quic_conn.rtt_ms();
+                    break Ok(CloudflareReady {
+                        creds: creds.clone(),
+                        quic_conn,
+                        rpc,
+                        edge_addr,
+                        edge_colo,
+                        initial_rtt_ms,
+                        edge_addrs: edge_addrs.clone(),
+                        next_edge_idx,
+                    });
+                }
+                Err(err) if err.is_duplicate_connection() => {
+                    quic_conn.close();
+                    edupconn_rotations = edupconn_rotations.saturating_add(1);
+                    ctx.log(
+                        TunnelLogLevel::Warn,
+                        format!("Edge {edge_addr} returned EDUPCONN; rotating edge address"),
+                    );
+                    if edupconn_rotations <= max_rotations && next_edge_idx < edge_addrs.len() {
+                        continue;
+                    }
+                    break Err(err);
+                }
+                Err(err) => {
+                    quic_conn.close();
+                    break Err(err);
+                }
+            }
+        };
+
+        match connect_res {
+            Ok(ready) => return CfReconnectOutcome::Reconnected(Box::new(ready)),
+            Err(err) => {
+                pending_err = err;
+            }
+        }
+    }
+}
+
+async fn register_cloudflare_connection(
+    quic_conn: &QuicConnection,
+    creds: &QuickTunnelCredentials,
+    conn_index: u8,
+    rpc_timeout: Duration,
+) -> Result<
+    (
+        crate::capnp_wire::ConnectionDetails,
+        TunnelRpcClient<QuicBidiStream>,
+    ),
+    TunnelError,
+> {
+    let auth = TunnelAuth {
+        account_tag: creds.account_tag.clone(),
+        tunnel_secret: creds.tunnel_secret.clone(),
+    };
+    let opts = default_connection_options(quic_conn.local_ip_bytes(), conn_index);
+    let control_stream = quic_conn.open_control_stream().await?;
+    let mut rpc = TunnelRpcClient::new_with_timeout(control_stream, rpc_timeout);
+    if let Err(err) = rpc.bootstrap().await {
+        let mut stream = rpc.into_inner();
+        let _ =
+            tokio::time::timeout(Duration::from_millis(200), stream.finish_and_wait_acked()).await;
+        return Err(err);
+    }
+    match rpc
+        .register_connection(&auth, &creds.tunnel_id, 0, &opts)
+        .await
+    {
+        Ok(details) => Ok((details, rpc)),
+        Err(err) => {
+            let mut stream = rpc.into_inner();
+            let _ = tokio::time::timeout(Duration::from_millis(200), stream.finish_and_wait_acked())
+                .await;
+            Err(err)
+        }
+    }
+}
+
+async fn run_cloudflare_single_pass(
+    backend: Arc<dyn TunnelBackend>,
+    timings: SupervisorTimings,
+    progress_tx: mpsc::UnboundedSender<CfProgressEvent>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<CloudflareReady, TunnelError> {
+    let _ = progress_tx.send(CfProgressEvent::Log {
+        level: TunnelLogLevel::Info,
+        message: "Requesting tunnel from api.trycloudflare.com...".to_string(),
+    });
+    let creds = backend.provision().await?;
+    let _ = progress_tx.send(CfProgressEvent::Log {
+        level: TunnelLogLevel::Info,
+        message: format!("Assigned {}", creds.public_url()),
+    });
+
+    let _ = progress_tx.send(CfProgressEvent::Stage {
+        stage: TunnelStage::DiscoveringEdge,
+        progress_pct: 40,
+        detail: "Discovering Cloudflare edge nodes...".to_string(),
+    });
+    let mut edge_addrs = backend.discover_edge_addrs().await?;
+    if edge_addrs.is_empty() {
+        return Err(TunnelError::Discovery(
+            "edge discovery returned zero addresses".into(),
+        ));
+    }
+    let _ = progress_tx.send(CfProgressEvent::Log {
+        level: TunnelLogLevel::Info,
+        message: format!("Discovered {} edge address(es)", edge_addrs.len()),
+    });
+
+    let mut next_edge_idx = 0usize;
+    let mut edupconn_rotations = 0u32;
+    let max_rotations = (edge_addrs.len().max(2) as u32).saturating_mul(2);
+    let extra_ca = backend.extra_root_certs_pem();
+
+    loop {
+        if next_edge_idx >= edge_addrs.len() {
+            return Err(TunnelError::QuicConnect(
+                "all discovered Cloudflare edge addresses exhausted".into(),
+            ));
+        }
+        let race_concurrency = timings.edge_race_concurrency.max(1);
+        let batch_end = next_edge_idx
+            .saturating_add(race_concurrency)
+            .min(edge_addrs.len());
+        let race_batch: Vec<(usize, SocketAddr)> = edge_addrs[next_edge_idx..batch_end]
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(offset, addr)| (next_edge_idx + offset, addr))
+            .collect();
+
+        let connect_detail = if race_batch.len() == 1 {
+            format!("Connecting QUIC to {}...", race_batch[0].1)
+        } else {
+            format!(
+                "Racing QUIC across {} edge nodes (primary {})...",
+                race_batch.len(),
+                race_batch[0].1
+            )
+        };
+        let _ = progress_tx.send(CfProgressEvent::Stage {
+            stage: TunnelStage::ConnectingQuic,
+            progress_pct: 65,
+            detail: connect_detail,
+        });
+
+        let (edge_addr, quic_conn) = match race_edge_batch(
+            &race_batch,
+            extra_ca.clone(),
+            timings.quic_handshake_timeout,
+            timings.edge_race_stagger,
+            &mut shutdown_rx,
+        )
+        .await
+        {
+            EdgeRaceOutcome::Shutdown => {
+                return Err(TunnelError::QuicConnection("shutdown requested".into()));
+            }
+            EdgeRaceOutcome::Connected {
+                edge_idx,
+                edge_addr,
+                conn,
+            } => {
+                consume_winning_edge(&mut edge_addrs, &mut next_edge_idx, edge_idx);
+                (edge_addr, conn)
+            }
+            EdgeRaceOutcome::Failed(err) => return Err(err),
+        };
+
+        let _ = progress_tx.send(CfProgressEvent::Stage {
+            stage: TunnelStage::Registering,
+            progress_pct: 85,
+            detail: format!("Registering tunnel with {edge_addr}..."),
+        });
+
+        match register_cloudflare_connection(&quic_conn, &creds, 0, timings.rpc_timeout).await {
+            Ok((details, rpc)) => {
+                let edge_colo = if details.location_name.trim().is_empty() {
+                    None
+                } else {
+                    Some(details.location_name.trim().to_string())
+                };
+                let initial_rtt_ms = quic_conn.rtt_ms();
+                return Ok(CloudflareReady {
+                    creds,
+                    quic_conn,
+                    rpc,
+                    edge_addr,
+                    edge_colo,
+                    initial_rtt_ms,
+                    edge_addrs,
+                    next_edge_idx,
+                });
+            }
+            Err(err) if err.is_duplicate_connection() => {
+                quic_conn.close();
+                edupconn_rotations = edupconn_rotations.saturating_add(1);
+                let _ = progress_tx.send(CfProgressEvent::Log {
+                    level: TunnelLogLevel::Warn,
+                    message: format!("Edge {edge_addr} returned EDUPCONN; rotating edge address"),
+                });
+                if edupconn_rotations <= max_rotations && next_edge_idx < edge_addrs.len() {
+                    continue;
+                }
+                return Err(err);
+            }
+            Err(err) => {
+                quic_conn.close();
+                return Err(err);
+            }
+        }
+    }
+}
+
+async fn abort_cf_task(cf_task: &mut Option<JoinHandle<Result<CloudflareReady, TunnelError>>>) {
+    if let Some(handle) = cf_task.take() {
+        handle.abort();
+        if let Ok(Ok(cf_ready)) = handle.await {
+            cf_ready.quic_conn.close();
+            drop(cf_ready.rpc);
+        }
+    }
+}
+
+type SshConnectAttempt = (
+    TunnelProvider,
+    Result<Box<dyn SshTunnelSession>, TunnelError>,
+);
+
+async fn abort_and_shutdown_ssh_tasks(ssh_tasks: &mut JoinSet<SshConnectAttempt>) {
+    ssh_tasks.abort_all();
+    while let Some(res) = ssh_tasks.join_next().await {
+        if let Ok((_, Ok(session))) = res {
+            session.shutdown().await;
+        }
+    }
+}
+
+async fn race_four_way(
+    ctx: &mut SupervisorContext,
+    timings: &SupervisorTimings,
+    ssh_providers: &[Arc<dyn SshTunnelProvider>],
+    consecutive_failed_cycles: u32,
+    last_error_msg: &str,
+) -> RaceWinner {
+    if consecutive_failed_cycles == 0 {
+        ctx.set_state(RemoteTunnelState::Connecting {
+            stage: TunnelStage::Provisioning,
+            progress_pct: 15,
+            detail: "Connecting (Cloudflare + SSH fallback)...".to_string(),
+        });
+    } else {
+        ctx.set_state(RemoteTunnelState::Reconnecting {
+            provider: None,
+            public_url: None,
+            stage: TunnelStage::Provisioning,
+            progress_pct: 15,
+            attempt: consecutive_failed_cycles,
+            last_error: last_error_msg.to_string(),
+        });
+    }
+    ctx.log(
+        TunnelLogLevel::Info,
+        format!(
+            "Starting tunnel race (Cloudflare + {} SSH fallback provider(s))...",
+            ssh_providers.len()
+        ),
+    );
+
+    let (cf_progress_tx, mut cf_progress_rx) = mpsc::unbounded_channel();
+    let mut cf_progress_closed = false;
+
+    let mut cf_task: Option<JoinHandle<Result<CloudflareReady, TunnelError>>> = Some(tokio::spawn(
+        run_cloudflare_single_pass(
+            Arc::clone(&ctx.backend),
+            timings.clone(),
+            cf_progress_tx,
+            ctx.shutdown_rx.clone(),
+        ),
+    ));
+
+    let ssh_cfg = SshTunnelConfig {
+        attempt_timeout: timings.ssh_attempt_timeout,
+        keepalive_interval: timings.ssh_keepalive_interval,
+        keepalive_max: timings.ssh_keepalive_max,
+    };
+    let mut ssh_tasks: JoinSet<SshConnectAttempt> = JoinSet::new();
+    for provider in ssh_providers {
+        let provider = Arc::clone(provider);
+        let origin = Arc::clone(&ctx.origin);
+        let cfg = ssh_cfg.clone();
+        let kind = provider.provider();
+        ssh_tasks.spawn(async move {
+            let res = provider.connect(origin, cfg).await;
+            (kind, res)
+        });
+    }
+
+    let mut standby_ssh: Option<Box<dyn SshTunnelSession>> = None;
+    let mut standby_closed_fut: Option<SshClosedFuture> = None;
+    let mut standby_dropped = false;
+    let mut cf_failed: Option<TunnelError> = None;
+    let mut last_ssh_err: Option<String> = None;
+    let mut preference_window_elapsed = false;
+
+    let pref_timer = tokio::time::sleep(timings.cloudflare_preference_window);
+    tokio::pin!(pref_timer);
+
+    let build_cycle_failed = |cf_failed: &Option<TunnelError>, last_ssh_err: &Option<String>| {
+        let cf_retry_after = cf_failed.as_ref().and_then(TunnelError::retry_after);
+        let msg = match (cf_failed, last_ssh_err) {
+            (Some(cf), Some(ssh)) => format!("Cloudflare: {cf}; SSH: {ssh}"),
+            (Some(cf), None) => format!("Cloudflare: {cf}"),
+            (None, Some(ssh)) => format!("SSH: {ssh}"),
+            (None, None) => "all tunnel candidates failed".to_string(),
+        };
+        RaceWinner::CycleFailed {
+            last_error: msg,
+            cf_retry_after,
+        }
+    };
+
+    loop {
+        if ctx.is_shutdown() {
+            abort_cf_task(&mut cf_task).await;
+            abort_and_shutdown_ssh_tasks(&mut ssh_tasks).await;
+            drop(standby_closed_fut.take());
+            if let Some(standby) = standby_ssh.take() {
+                standby.shutdown().await;
+            }
+            return RaceWinner::Shutdown;
+        }
+
+        tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut ctx.shutdown_rx) => {
+                abort_cf_task(&mut cf_task).await;
+                abort_and_shutdown_ssh_tasks(&mut ssh_tasks).await;
+                drop(standby_closed_fut.take());
+                if let Some(standby) = standby_ssh.take() {
+                    standby.shutdown().await;
+                }
+                return RaceWinner::Shutdown;
+            }
+            closed_res = async { standby_closed_fut.as_mut().expect("standby guarded").await }, if standby_closed_fut.is_some() => {
+                standby_closed_fut = None;
+                let dropped_provider = standby_ssh
+                    .as_ref()
+                    .map(|s| s.provider().display_name())
+                    .unwrap_or("SSH");
+                if let Some(standby) = standby_ssh.take() {
+                    standby.shutdown().await;
+                }
+                standby_dropped = true;
+                let msg = match closed_res {
+                    Ok(()) => "closed by remote".to_string(),
+                    Err(err) => sanitize_log_message(&err.to_string()),
+                };
+                ctx.log(
+                    TunnelLogLevel::Warn,
+                    format!("Standby SSH ({dropped_provider}) dropped during wait window: {msg}"),
+                );
+                last_ssh_err = Some(format!("{dropped_provider}: {msg}"));
+                if cf_failed.is_some() || preference_window_elapsed {
+                    abort_cf_task(&mut cf_task).await;
+                    abort_and_shutdown_ssh_tasks(&mut ssh_tasks).await;
+                    return build_cycle_failed(&cf_failed, &last_ssh_err);
+                }
+            }
+            progress = cf_progress_rx.recv(), if !cf_progress_closed => {
+                match progress {
+                    Some(CfProgressEvent::Stage { stage, progress_pct, detail }) => {
+                        if consecutive_failed_cycles == 0 {
+                            ctx.set_state(RemoteTunnelState::Connecting {
+                                stage,
+                                progress_pct,
+                                detail,
+                            });
+                        } else {
+                            ctx.set_state(RemoteTunnelState::Reconnecting {
+                                provider: None,
+                                public_url: None,
+                                stage,
+                                progress_pct,
+                                attempt: consecutive_failed_cycles,
+                                last_error: last_error_msg.to_string(),
+                            });
+                        }
+                    }
+                    Some(CfProgressEvent::Log { level, message }) => {
+                        ctx.log(level, message);
+                    }
+                    None => {
+                        cf_progress_closed = true;
+                    }
+                }
+            }
+            cf_join = async { cf_task.as_mut().expect("cf_task guarded").await }, if cf_task.is_some() => {
+                cf_task = None;
+                match cf_join {
+                    Ok(Ok(cf_ready)) => {
+                        abort_and_shutdown_ssh_tasks(&mut ssh_tasks).await;
+                        drop(standby_closed_fut.take());
+                        if let Some(standby) = standby_ssh.take() {
+                            standby.shutdown().await;
+                        }
+                        return RaceWinner::Cloudflare(Box::new(cf_ready));
+                    }
+                    Ok(Err(err)) => {
+                        ctx.log(
+                            TunnelLogLevel::Warn,
+                            format!(
+                                "Cloudflare attempt failed: {}",
+                                sanitize_log_message(&err.to_string())
+                            ),
+                        );
+                        cf_failed = Some(err);
+                        if let Some(standby) = standby_ssh.take() {
+                            drop(standby_closed_fut.take());
+                            abort_and_shutdown_ssh_tasks(&mut ssh_tasks).await;
+                            return RaceWinner::Ssh(standby);
+                        }
+                        if ssh_tasks.is_empty() {
+                            return build_cycle_failed(&cf_failed, &last_ssh_err);
+                        }
+                    }
+                    Err(join_err) => {
+                        let err = TunnelError::QuicConnect(format!(
+                            "Cloudflare task failed: {join_err}"
+                        ));
+                        ctx.log(TunnelLogLevel::Warn, err.to_string());
+                        cf_failed = Some(err);
+                        if let Some(standby) = standby_ssh.take() {
+                            drop(standby_closed_fut.take());
+                            abort_and_shutdown_ssh_tasks(&mut ssh_tasks).await;
+                            return RaceWinner::Ssh(standby);
+                        }
+                        if ssh_tasks.is_empty() {
+                            return build_cycle_failed(&cf_failed, &last_ssh_err);
+                        }
+                    }
+                }
+            }
+            joined = ssh_tasks.join_next(), if !ssh_tasks.is_empty() => {
+                match joined {
+                    Some(Ok((provider, Ok(session)))) => {
+                        if standby_ssh.is_some() {
+                            session.shutdown().await;
+                        } else if cf_failed.is_some() || preference_window_elapsed {
+                            abort_cf_task(&mut cf_task).await;
+                            abort_and_shutdown_ssh_tasks(&mut ssh_tasks).await;
+                            return RaceWinner::Ssh(session);
+                        } else {
+                            ctx.log(
+                                TunnelLogLevel::Info,
+                                format!(
+                                    "Standby SSH ready via {} ({}); waiting for Cloudflare...",
+                                    provider.display_name(),
+                                    session.public_url()
+                                ),
+                            );
+                            standby_closed_fut = Some(session.wait_closed());
+                            standby_ssh = Some(session);
+                            abort_and_shutdown_ssh_tasks(&mut ssh_tasks).await;
+                        }
+                    }
+                    Some(Ok((provider, Err(err)))) => {
+                        let msg = sanitize_log_message(&err.to_string());
+                        ctx.log(
+                            TunnelLogLevel::Warn,
+                            format!("SSH {} failed: {msg}", provider.display_name()),
+                        );
+                        last_ssh_err = Some(format!("{}: {msg}", provider.display_name()));
+                        if standby_ssh.is_none() && ssh_tasks.is_empty() && cf_failed.is_some() {
+                            return build_cycle_failed(&cf_failed, &last_ssh_err);
+                        }
+                    }
+                    Some(Err(join_err)) => {
+                        let msg = sanitize_log_message(&format!("SSH task failed: {join_err}"));
+                        last_ssh_err = Some(msg);
+                        if standby_ssh.is_none() && ssh_tasks.is_empty() && cf_failed.is_some() {
+                            return build_cycle_failed(&cf_failed, &last_ssh_err);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            _ = &mut pref_timer, if !preference_window_elapsed => {
+                preference_window_elapsed = true;
+                if let Some(standby) = standby_ssh.take() {
+                    drop(standby_closed_fut.take());
+                    abort_cf_task(&mut cf_task).await;
+                    abort_and_shutdown_ssh_tasks(&mut ssh_tasks).await;
+                    return RaceWinner::Ssh(standby);
+                }
+                if standby_dropped && ssh_tasks.is_empty() {
+                    abort_cf_task(&mut cf_task).await;
+                    return build_cycle_failed(&cf_failed, &last_ssh_err);
+                }
+                if cf_failed.is_some() && ssh_tasks.is_empty() {
+                    return build_cycle_failed(&cf_failed, &last_ssh_err);
+                }
+            }
+        }
+    }
 }
 
 enum EdgeRaceOutcome {
@@ -1134,6 +2170,7 @@ async fn handle_phase2_failure(
         }
 
         ctx.set_state(RemoteTunnelState::Reconnecting {
+            provider: Some(TunnelProvider::Cloudflare),
             public_url: prev_url,
             stage: TunnelStage::Backoff,
             progress_pct: 40,
@@ -1185,6 +2222,7 @@ async fn handle_phase2_failure(
         }
     } else {
         ctx.set_state(RemoteTunnelState::Reconnecting {
+            provider: None,
             public_url: None,
             stage: TunnelStage::Backoff,
             progress_pct: 15,
@@ -1220,6 +2258,7 @@ fn emit_phase2_state(
         });
     } else {
         ctx.set_state(RemoteTunnelState::Reconnecting {
+            provider: Some(TunnelProvider::Cloudflare),
             public_url: Some(public_url.to_string()),
             stage,
             progress_pct,

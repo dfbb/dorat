@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use dorat_core::protocol::{RemoteTunnelState, TunnelLogEntry, TunnelLogLevel, TunnelStage};
+use dorat_core::protocol::{
+    RemoteTunnelState, TunnelLogEntry, TunnelLogLevel, TunnelProvider, TunnelStage,
+};
 use dorat_tunnel::api::classify_provision_http_status;
 use dorat_tunnel::capnp_wire::{
     ConnectRequest, ConnectResponse, ConnectionDetails, ConnectionError, ConnectionResponse,
@@ -50,6 +52,7 @@ fn fast_timings() -> SupervisorTimings {
         rpc_timeout: Duration::from_secs(5),
         max_reconnect_attempts: 3,
         max_provision_failures_before_error: 3,
+        ..SupervisorTimings::default()
     }
 }
 
@@ -158,11 +161,15 @@ impl TunnelOrigin for TestOrigin {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
             let expected_origin = format!("https://{}", req.public_hostname);
+            let expected_origin_443 = format!("https://{}:443", req.public_hostname);
             let origin_ok = req
                 .headers
                 .get(header::ORIGIN)
                 .and_then(|v| v.to_str().ok())
-                .is_some_and(|o| o.eq_ignore_ascii_case(&expected_origin));
+                .is_some_and(|o| {
+                    o.eq_ignore_ascii_case(&expected_origin)
+                        || o.eq_ignore_ascii_case(&expected_origin_443)
+                });
 
             if !origin_ok {
                 return TunnelWsDecision::Reject(TunnelHttpResponse::new(
@@ -633,11 +640,13 @@ async fn test_mock_quic_edge_http_and_websocket_roundtrip() {
         .await;
     match connected {
         RemoteTunnelState::Connected {
+            provider,
             public_url,
             edge_colo,
             rtt_ms,
         } => {
-            assert_eq!(public_url, "https://test.trycloudflare.com");
+            assert_eq!(provider, Some(TunnelProvider::Cloudflare));
+            assert_eq!(public_url, "https://test.trycloudflare.com:443");
             assert_eq!(edge_colo.as_deref(), Some("SJC"));
             assert!(rtt_ms.is_some());
         }
@@ -846,7 +855,7 @@ async fn test_supervisor_transient_drop_preserves_url_then_reprovisions_after_3_
             matches!(
                 s,
                 RemoteTunnelState::Connected { public_url, .. }
-                if public_url == "https://second.trycloudflare.com"
+                if public_url == "https://second.trycloudflare.com:443"
             )
         })
         .await;
@@ -858,7 +867,7 @@ async fn test_supervisor_transient_drop_preserves_url_then_reprovisions_after_3_
         } if colo == "NRT"
     ));
 
-    // Verify all 3 reconnect attempts preserved `https://first.trycloudflare.com`.
+    // Verify all 3 reconnect attempts preserved `https://first.trycloudflare.com:443`.
     let states = collector.states();
     for attempt in 1..=3u32 {
         assert!(
@@ -868,9 +877,9 @@ async fn test_supervisor_transient_drop_preserves_url_then_reprovisions_after_3_
                     public_url: Some(url),
                     attempt: a,
                     ..
-                } if url == "https://first.trycloudflare.com" && *a == attempt
+                } if url == "https://first.trycloudflare.com:443" && *a == attempt
             )),
-            "expected Reconnecting preserving first.trycloudflare.com for attempt {attempt}; states: {states:?}"
+            "expected Reconnecting preserving first.trycloudflare.com:443 for attempt {attempt}; states: {states:?}"
         );
     }
     assert_eq!(provision_calls.load(Ordering::SeqCst), 2);
@@ -953,7 +962,7 @@ async fn test_supervisor_fatal_403_parks_in_error_until_trigger_retry() {
         RemoteTunnelState::Connected {
             public_url,
             ..
-        } if public_url == "https://recovered.trycloudflare.com"
+        } if public_url == "https://recovered.trycloudflare.com:443"
     ));
     assert_eq!(provision_calls.load(Ordering::SeqCst), 2);
 
@@ -1039,7 +1048,7 @@ async fn test_supervisor_sustained_outage_enters_error_with_60s_probe() {
     assert!(matches!(
         connected,
         RemoteTunnelState::Connected { public_url, .. }
-        if public_url == "https://after-outage.trycloudflare.com"
+        if public_url == "https://after-outage.trycloudflare.com:443"
     ));
 
     handle.shutdown().await;
@@ -1106,7 +1115,7 @@ async fn test_supervisor_races_multiple_edges_and_selects_fastest() {
             ref public_url,
             edge_colo: Some(ref colo),
             ..
-        } if public_url == "https://race.trycloudflare.com" && colo == "SJC"
+        } if public_url == "https://race.trycloudflare.com:443" && colo == "SJC"
     ));
     assert_eq!(provision_calls.load(Ordering::SeqCst), 1);
 
@@ -1319,6 +1328,7 @@ async fn live_quick_tunnel_smoke() {
         .await;
     let public_url = match connected {
         RemoteTunnelState::Connected {
+            provider: _,
             public_url,
             edge_colo,
             rtt_ms,
@@ -1331,6 +1341,8 @@ async fn live_quick_tunnel_smoke() {
     let hostname = public_url
         .strip_prefix("https://")
         .expect("https prefix")
+        .strip_suffix(":443")
+        .unwrap_or_else(|| public_url.strip_prefix("https://").unwrap())
         .to_string();
 
     let mut roots = rustls::RootCertStore::empty();

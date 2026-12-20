@@ -22,7 +22,8 @@ use dorat_core::i18n::{Language, LanguagePreference, StrKey, t};
 use dorat_core::icons::{WORKSPACE_ICON_COUNT, WORKSPACE_ICONS, workspace_icon_index};
 use dorat_core::protocol::{
     ClientControl, ClientKind, PROTOCOL_VERSION, RemoteTunnelState, ResizeReason, ServerControl,
-    SnapshotPhase, TabGridSize, TunnelLogEntry, TunnelLogLevel, TunnelStage, WireFrame,
+    SnapshotPhase, TabGridSize, TunnelLogEntry, TunnelLogLevel, TunnelProvider, TunnelStage,
+    WireFrame,
 };
 use dorat_core::security::{
     REMOTE_PASSWORD_GENERATED_LEN, normalize_remote_host, validate_password_strength,
@@ -415,6 +416,7 @@ fn test_topbar_exact_control_order_and_hit_testing() {
     // Popover shows concise Public URL notice when remote tunnel is connected:
     state.remote_enabled = true;
     state.remote_tunnel = RemoteTunnelState::Connected {
+        provider: Some(TunnelProvider::Cloudflare),
         public_url: "https://pop-test.trycloudflare.com".to_string(),
         edge_colo: Some("SJC".to_string()),
         rtt_ms: Some(34),
@@ -1631,23 +1633,26 @@ fn test_ui_scale_independence_topbar_hierarchy_and_terminal_top_padding() {
         true,
         None,
     );
-    assert_eq!(scene_13.overlay_glyphs.len(), scene_24.overlay_glyphs.len());
-    assert!(!scene_13.overlay_glyphs.is_empty());
-    for (g13, g24) in scene_13
-        .overlay_glyphs
+    assert_eq!(
+        scene_13.overlay_ui_texts.len(),
+        scene_24.overlay_ui_texts.len()
+    );
+    assert!(!scene_13.overlay_ui_texts.is_empty());
+    for (t13, t24) in scene_13
+        .overlay_ui_texts
         .iter()
-        .zip(scene_24.overlay_glyphs.iter())
+        .zip(scene_24.overlay_ui_texts.iter())
     {
-        assert!(g13.use_ui_font && g24.use_ui_font);
+        assert_eq!(t13.text, t24.text);
         assert!(
-            (g13.x - g24.x).abs() < 0.01,
-            "logical advance x must stay invariant across terminal font zoom"
+            (t13.x - t24.x).abs() < 0.01,
+            "logical UI text origin x must stay invariant across terminal font zoom"
         );
         assert!(
-            (g24.scale - g13.scale).abs() < 0.001,
-            "UI-atlas glyph scale must stay invariant across terminal font zoom (13pt={}, 24pt={})",
-            g13.scale,
-            g24.scale
+            (t24.scale - t13.scale).abs() < 0.001,
+            "UI text scale must stay invariant across terminal font zoom (13pt={}, 24pt={})",
+            t13.scale,
+            t24.scale
         );
     }
 
@@ -2964,6 +2969,7 @@ fn test_remote_tunnel_status_update_does_not_redraw_when_settings_closed() {
 
     let before_gen = view.dirty_gen();
     let connected_state = RemoteTunnelState::Connected {
+        provider: Some(TunnelProvider::Cloudflare),
         public_url: "https://silent-bg.trycloudflare.com".to_string(),
         edge_colo: Some("SJC".to_string()),
         rtt_ms: Some(38),
@@ -3051,6 +3057,7 @@ fn test_remote_tunnel_status_redraws_and_enables_rtt_poll_when_settings_remote_o
 
     let before_gen = view.dirty_gen();
     let connected = RemoteTunnelState::Connected {
+        provider: Some(TunnelProvider::Cloudflare),
         public_url: "https://live-ui.trycloudflare.com".to_string(),
         edge_colo: Some("SJC".to_string()),
         rtt_ms: Some(38),
@@ -3112,6 +3119,7 @@ fn test_remote_tunnel_status_redraws_and_enables_rtt_poll_when_settings_remote_o
         conpty_fallback: false,
         uptime_secs: 13,
         remote_tunnel: RemoteTunnelState::Connected {
+            provider: Some(TunnelProvider::Cloudflare),
             public_url: "https://live-ui.trycloudflare.com".to_string(),
             edge_colo: Some("SJC".to_string()),
             rtt_ms: Some(42),
@@ -3136,6 +3144,7 @@ fn test_remote_tunnel_status_redraws_and_enables_rtt_poll_when_settings_remote_o
     let pop_gen = view.dirty_gen();
     let pop_frame = WireFrame::server_control(&ServerControl::RemoteTunnelStatus {
         state: RemoteTunnelState::Reconnecting {
+            provider: Some(TunnelProvider::Cloudflare),
             public_url: Some("https://live-ui.trycloudflare.com".to_string()),
             stage: TunnelStage::ConnectingQuic,
             progress_pct: 65,
@@ -3279,6 +3288,7 @@ fn test_settings_remote_modal_renders_progress_status_latency_error_and_logs() {
 
     // 3. Connected (SJC, 38 ms): progress == 1.0, status has Connected (SJC) + 38 ms, Copy URL/Token enabled.
     view.remote_tunnel = RemoteTunnelState::Connected {
+        provider: Some(TunnelProvider::Cloudflare),
         public_url: "https://bright-otter.trycloudflare.com".to_string(),
         edge_colo: Some("SJC".to_string()),
         rtt_ms: Some(38),
@@ -3300,7 +3310,7 @@ fn test_settings_remote_modal_renders_progress_status_latency_error_and_logs() {
         modal_ready
             .scroll_labels
             .iter()
-            .any(|l| l.text.contains("https://bright-otter.trycloudflare.com"))
+            .any(|l| l.text.contains("Cloudflare: https://bright-otter.trycloudflare.com"))
     );
     assert!(
         modal_ready
@@ -3321,8 +3331,35 @@ fn test_settings_remote_modal_renders_progress_status_latency_error_and_logs() {
             .any(|b| b.target == ModalAction::RetryRemoteTunnel)
     );
 
-    // 4. Reconnecting: danger label contains last_error, Retry button present.
+    // 3b. Connected via SSH fallback provider (tunnl.gg, no edge colo, 42 ms) renders provider label
+    //     while preserving the single-toggle card layout.
+    view.remote_tunnel = RemoteTunnelState::Connected {
+        provider: Some(TunnelProvider::TunnlGg),
+        public_url: "https://fresh-star.tunnl.gg:443".to_string(),
+        edge_colo: None,
+        rtt_ms: Some(42),
+    };
+    let scene_ssh = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .unwrap();
+    let modal_ssh = scene_ssh.chrome.modal.as_ref().unwrap();
+    assert!(
+        modal_ssh
+            .scroll_labels
+            .iter()
+            .any(|l| l.text.contains("tunnl.gg: https://fresh-star.tunnl.gg:443")
+                && l.text.contains("42 ms"))
+    );
+    assert!(
+        modal_ssh
+            .scroll_buttons
+            .iter()
+            .any(|b| b.target == ModalAction::ToggleRemoteEnabled)
+    );
+
+    // 4. Reconnecting (legacy provider: None falls back to "Cloudflare"): danger label contains last_error, Retry button present.
     view.remote_tunnel = RemoteTunnelState::Reconnecting {
+        provider: None,
         public_url: Some("https://bright-otter.trycloudflare.com".to_string()),
         stage: TunnelStage::Backoff,
         progress_pct: 40,
@@ -3333,6 +3370,12 @@ fn test_settings_remote_modal_renders_progress_status_latency_error_and_logs() {
         .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
         .unwrap();
     let modal_reconn = scene_reconn.chrome.modal.as_ref().unwrap();
+    assert!(
+        modal_reconn
+            .scroll_labels
+            .iter()
+            .any(|l| l.text.contains("Cloudflare: https://bright-otter.trycloudflare.com"))
+    );
     assert!(
         modal_reconn
             .scroll_labels
@@ -3496,6 +3539,7 @@ fn test_modal_actions_copy_url_copy_token_regenerate_retry_copy_log() {
 
             let tunnel_status = WireFrame::server_control(&ServerControl::RemoteTunnelStatus {
                 state: RemoteTunnelState::Connected {
+                    provider: Some(TunnelProvider::Cloudflare),
                     public_url: "https://demo.trycloudflare.com".to_string(),
                     edge_colo: Some("SJC".to_string()),
                     rtt_ms: Some(38),
@@ -7142,6 +7186,7 @@ fn test_confirm_close_tab_structured_rows_and_auto_dismiss_when_tab_vanishes() {
         hovered_target: None,
         ui_char_advance: 7.5,
         ui_line_height: 20.0,
+        ui_font_metrics: None,
         power_tier: PowerTier::Full,
     })
     .expect("ConfirmCloseTab layout");
@@ -7416,6 +7461,7 @@ fn render_key_tracks_scroll_offset_quarter_pixel_buckets() {
         16.0,
         7.5,
         15.5,
+        0,
         None,
         1,
         0,
@@ -7430,6 +7476,7 @@ fn render_key_tracks_scroll_offset_quarter_pixel_buckets() {
         16.0,
         7.5,
         15.5,
+        0,
         None,
         1,
         0,
@@ -7444,6 +7491,7 @@ fn render_key_tracks_scroll_offset_quarter_pixel_buckets() {
         16.0,
         7.5,
         15.5,
+        0,
         None,
         1,
         0,

@@ -13,8 +13,8 @@ use dorat_core::protocol::{
     ClientControl, ClientKind, DEFAULT_REMOTE_PORT, MAX_FRAME_LEN, MAX_TUNNEL_LOG_ENTRIES,
     MAX_WIRE_BATCH_FRAMES, PROTOCOL_VERSION, ProtocolError, RemoteTunnelState, ResizeReason,
     ServerControl, SnapshotPhase, TAG_COMPRESSED_DEFLATE, TAG_FRAME_BATCH, TabGridSize,
-    TunnelLogEntry, TunnelLogLevel, TunnelStage, WIRE_COMPRESS_THRESHOLD_BYTES, WireFrame,
-    decode_frame, decode_wire_packet, encode_frame, encode_wire_packet, read_ipc_frame,
+    TunnelLogEntry, TunnelLogLevel, TunnelProvider, TunnelStage, WIRE_COMPRESS_THRESHOLD_BYTES,
+    WireFrame, decode_frame, decode_wire_packet, encode_frame, encode_wire_packet, read_ipc_frame,
     write_ipc_frame,
 };
 use dorat_core::ring::{RingOverflow, SeqEventRing, SeqPayload};
@@ -1088,7 +1088,8 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
         },
         ServerControl::RemoteTunnelStatus {
             state: RemoteTunnelState::Connected {
-                public_url: "https://demo.trycloudflare.com".to_string(),
+                provider: Some(TunnelProvider::Cloudflare),
+                public_url: "https://demo.trycloudflare.com:443".to_string(),
                 edge_colo: Some("SJC".to_string()),
                 rtt_ms: Some(38),
             },
@@ -1294,7 +1295,7 @@ fn test_parse_remote_host_with_token_and_fragment_hygiene() {
         format_remote_url_with_token("https://abc.trycloudflare.com///", &generated);
     assert_eq!(
         formatted_gen,
-        format!("https://abc.trycloudflare.com/#token={generated}")
+        format!("https://abc.trycloudflare.com:443/#token={generated}")
     );
     assert!(!formatted_gen.contains('%'));
     let (u_gen, t_gen) = parse_remote_host_with_token(&formatted_gen, false).unwrap();
@@ -1310,7 +1311,7 @@ fn test_parse_remote_host_with_token_and_fragment_hygiene() {
         format_remote_url_with_token("https://abc.trycloudflare.com/", custom_pw);
     assert_eq!(
         formatted_custom,
-        "https://abc.trycloudflare.com/#token=Ab0._~-%2B%26%25%23%3D%40%E5%AF%86%E7%A0%81"
+        "https://abc.trycloudflare.com:443/#token=Ab0._~-%2B%26%25%23%3D%40%E5%AF%86%E7%A0%81"
     );
     let (u_custom, t_custom) = parse_remote_host_with_token(&formatted_custom, false).unwrap();
     assert_eq!(u_custom.http_base, "https://abc.trycloudflare.com");
@@ -1637,23 +1638,27 @@ fn test_remote_tunnel_protocol_roundtrip_and_backcompat() {
             detail: "Connecting QUIC...".to_string(),
         },
         RemoteTunnelState::Connected {
-            public_url: "https://bright-otter.trycloudflare.com".to_string(),
+            provider: Some(TunnelProvider::Cloudflare),
+            public_url: "https://bright-otter.trycloudflare.com:443".to_string(),
             edge_colo: Some("SJC".to_string()),
             rtt_ms: Some(38),
         },
         RemoteTunnelState::Connected {
-            public_url: "https://bright-otter.trycloudflare.com".to_string(),
+            provider: None,
+            public_url: "https://bright-otter.trycloudflare.com:443".to_string(),
             edge_colo: None,
             rtt_ms: None,
         },
         RemoteTunnelState::Reconnecting {
-            public_url: Some("https://bright-otter.trycloudflare.com".to_string()),
+            provider: Some(TunnelProvider::Cloudflare),
+            public_url: Some("https://bright-otter.trycloudflare.com:443".to_string()),
             stage: TunnelStage::Backoff,
             progress_pct: 40,
             attempt: 2,
             last_error: "QUIC handshake timed out".to_string(),
         },
         RemoteTunnelState::Reconnecting {
+            provider: None,
             public_url: None,
             stage: TunnelStage::Provisioning,
             progress_pct: 15,
@@ -1709,12 +1714,14 @@ fn test_remote_tunnel_protocol_roundtrip_and_backcompat() {
 
     // Verify optional fields are omitted when None
     let connected_min = serde_json::to_value(RemoteTunnelState::Connected {
-        public_url: "https://x.trycloudflare.com".to_string(),
+        provider: None,
+        public_url: "https://x.trycloudflare.com:443".to_string(),
         edge_colo: None,
         rtt_ms: None,
     })
     .unwrap();
     assert_eq!(connected_min["status"], "connected");
+    assert!(connected_min.get("provider").is_none());
     assert!(connected_min.get("edge_colo").is_none());
     assert!(connected_min.get("rtt_ms").is_none());
 
@@ -2123,4 +2130,101 @@ fn test_attachment_upload_wire_frame_and_reopen_closed_tab_backward_compat() {
             ..
         }
     ));
+}
+
+#[test]
+fn test_format_remote_url_with_token_enforces_explicit_ports() {
+    assert_eq!(
+        format_remote_url_with_token("https://demo.trycloudflare.com", "pw"),
+        "https://demo.trycloudflare.com:443/#token=pw"
+    );
+    let tunnl_formatted = format_remote_url_with_token("https://demo.tunnl.gg///", "pw");
+    assert_eq!(tunnl_formatted, "https://demo.tunnl.gg:443/#token=pw");
+    assert_eq!(
+        format_remote_url_with_token("https://demo.example.com:8443/", "pw"),
+        "https://demo.example.com:8443/#token=pw"
+    );
+    assert_eq!(
+        format_remote_url_with_token("http://127.0.0.1", "pw"),
+        "http://127.0.0.1:80/#token=pw"
+    );
+    assert_eq!(
+        format_remote_url_with_token("http://[::1]", "pw"),
+        "http://[::1]:80/#token=pw"
+    );
+    assert_eq!(
+        format_remote_url_with_token("http://[::1]:7681/", "pw"),
+        "http://[::1]:7681/#token=pw"
+    );
+
+    let (parsed, token) = parse_remote_host_with_token(&tunnl_formatted, false).unwrap();
+    assert_eq!(parsed.http_base, "https://demo.tunnl.gg");
+    assert_eq!(parsed.ws_url, "wss://demo.tunnl.gg/ws");
+    assert_eq!(token.as_deref(), Some("pw"));
+}
+
+#[test]
+fn test_tunnel_provider_serde_and_legacy_deserialization() {
+    let cases = [
+        (TunnelProvider::Cloudflare, "cloudflare", "Cloudflare"),
+        (TunnelProvider::TunnlGg, "tunnl_gg", "tunnl.gg"),
+        (TunnelProvider::TunlOnline, "tunl_online", "tunl.online"),
+        (TunnelProvider::LocalhostRun, "localhost_run", "localhost.run"),
+    ];
+    for (provider, wire, display) in cases {
+        assert_eq!(provider.display_name(), display);
+        let serialized = serde_json::to_value(provider).unwrap();
+        assert_eq!(serialized, wire);
+        assert_eq!(
+            serde_json::from_value::<TunnelProvider>(serialized).unwrap(),
+            provider
+        );
+    }
+
+    // Legacy Connected JSON without `provider` deserializes with `provider: None`.
+    let legacy_connected: RemoteTunnelState =
+        serde_json::from_str(r#"{"status":"connected","public_url":"https://x.trycloudflare.com"}"#)
+            .unwrap();
+    assert_eq!(
+        legacy_connected,
+        RemoteTunnelState::Connected {
+            provider: None,
+            public_url: "https://x.trycloudflare.com".to_string(),
+            edge_colo: None,
+            rtt_ms: None,
+        }
+    );
+
+    // Serializing `provider: None` omits the `"provider"` JSON key.
+    let omitted = serde_json::to_value(&legacy_connected).unwrap();
+    assert!(omitted.get("provider").is_none());
+
+    // Legacy Reconnecting JSON without `provider` also deserializes with `provider: None`.
+    let legacy_reconnecting: RemoteTunnelState = serde_json::from_str(
+        r#"{"status":"reconnecting","stage":"backoff","progress_pct":40,"attempt":1,"last_error":"timeout"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        legacy_reconnecting,
+        RemoteTunnelState::Reconnecting {
+            provider: None,
+            public_url: None,
+            stage: TunnelStage::Backoff,
+            progress_pct: 40,
+            attempt: 1,
+            last_error: "timeout".to_string(),
+        }
+    );
+    let omitted_reconn = serde_json::to_value(&legacy_reconnecting).unwrap();
+    assert!(omitted_reconn.get("provider").is_none());
+
+    // Explicit `provider: Some(...)` serializes with snake_case value.
+    let with_provider = serde_json::to_value(RemoteTunnelState::Connected {
+        provider: Some(TunnelProvider::TunnlGg),
+        public_url: "https://demo.tunnl.gg:443".to_string(),
+        edge_colo: None,
+        rtt_ms: Some(42),
+    })
+    .unwrap();
+    assert_eq!(with_provider["provider"], "tunnl_gg");
 }

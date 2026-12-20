@@ -5,9 +5,10 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
+use dorat_client::UiFontMetrics;
 use smallvec::SmallVec;
 use windows::Win32::Foundation::{E_NOINTERFACE, RECT, S_OK};
 use windows::Win32::Globalization::GetUserDefaultLocaleName;
@@ -145,6 +146,40 @@ struct AtlasCacheKey {
     ligature: bool,
     /// Physical pixel target line height (`0` for standard base-size glyphs & ligatures).
     target_height_px: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ShapedUiLineKey {
+    text: String,
+    bold: bool,
+    em_q: u32,
+    trunc_w_q: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct UiGlyphKey {
+    face_id: u32,
+    glyph_id: u16,
+    em_q: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ShapedUiGlyph {
+    pub face_id: u32,
+    pub glyph_id: u16,
+    pub pos_x_dip: f32,
+    pub pos_y_dip: f32,
+    pub advance_dip: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShapedUiLine {
+    pub em_size_dip: f32,
+    pub em_q: u32,
+    pub ascent_px: f32,
+    pub descent_px: f32,
+    pub width_dip: f32,
+    pub glyphs: Vec<ShapedUiGlyph>,
 }
 
 struct StyledChainFaces {
@@ -732,6 +767,7 @@ pub struct DWriteFontContext {
     rendering_params: IDWriteRenderingParams,
     rendering_mode: DWRITE_RENDERING_MODE,
     metrics: FontMetrics,
+    ui_font_metrics: UiFontMetrics,
 }
 
 impl Drop for DWriteFontContext {
@@ -742,6 +778,13 @@ impl Drop for DWriteFontContext {
             let _ = unsafe { self.factory.UnregisterFontFileLoader(&loader) };
         }
     }
+}
+
+struct ShapedDWriteUiRun {
+    glyph_indices: Vec<u16>,
+    advances: Vec<f32>,
+    offsets: Vec<DWRITE_GLYPH_OFFSET>,
+    cluster_map: Vec<u16>,
 }
 
 impl DWriteFontContext {
@@ -904,7 +947,7 @@ impl DWriteFontContext {
             compute_cleartype_gamma_ratios(sys_gamma),
         );
 
-        Ok(Self {
+        let mut ctx = Self {
             factory,
             factory2,
             factory4,
@@ -919,11 +962,18 @@ impl DWriteFontContext {
             rendering_params,
             rendering_mode,
             metrics,
-        })
+            ui_font_metrics: UiFontMetrics::fallback(metrics.cell_w_dip, metrics.cell_h_dip),
+        };
+        ctx.ui_font_metrics = ctx.compute_ui_font_metrics();
+        Ok(ctx)
     }
 
     pub fn metrics(&self) -> FontMetrics {
         self.metrics
+    }
+
+    pub fn ui_font_metrics(&self) -> &UiFontMetrics {
+        &self.ui_font_metrics
     }
 
     pub fn factory(&self) -> &IDWriteFactory {
@@ -961,6 +1011,10 @@ impl DWriteFontContext {
     }
 
     fn ascent_px_for_em_dip(&self, em_size_dip: f32) -> f32 {
+        self.vertical_metrics_px_for_em_dip(em_size_dip).0
+    }
+
+    fn vertical_metrics_px_for_em_dip(&self, em_size_dip: f32) -> (f32, f32) {
         if let Some(primary) = self.chain.first() {
             let mut fm = DWRITE_FONT_METRICS::default();
             unsafe {
@@ -968,11 +1022,255 @@ impl DWriteFontContext {
             }
             let upem = f32::from(fm.designUnitsPerEm.max(1));
             let em_px = em_size_dip * self.metrics.dpi_scale;
-            (em_px * f32::from(fm.ascent) / upem).round().max(1.0)
+            let asc = (em_px * f32::from(fm.ascent) / upem).round().max(1.0);
+            let desc = (em_px * f32::from(fm.descent) / upem).max(0.0);
+            (asc, desc)
         } else {
             let ratio = em_size_dip / self.metrics.em_size_dip.max(1.0);
-            (self.metrics.ascent_px * ratio).round().max(1.0)
+            (
+                (self.metrics.ascent_px * ratio).round().max(1.0),
+                (self.metrics.descent_px * ratio).max(0.0),
+            )
         }
+    }
+
+    fn measure_char_advance_dip(&self, ch: char, style: FontStyleKey) -> Option<f32> {
+        let shaped = self.shape_grapheme(&[ch], style)?;
+        let gid = *shaped.glyph_indices.first()?;
+        face_glyph_advance_dip(&shaped.face, gid, self.metrics.em_size_dip)
+    }
+
+    fn compute_ui_font_metrics(&self) -> UiFontMetrics {
+        let fallback_w = self.metrics.cell_w_dip;
+        let em_dip = self.metrics.em_size_dip;
+        let mut ascii_regular = [fallback_w; 95];
+        let mut ascii_bold = [fallback_w; 95];
+        if let Some(primary) = self.chain.first() {
+            for i in 0..95 {
+                let cp = 0x20u32 + i as u32;
+                let ch = char::from_u32(cp).unwrap_or(' ');
+                if let Some(gid) = lookup_single_glyph(&primary.regular, cp)
+                    && let Some(w) = face_glyph_advance_dip(&primary.regular, gid, em_dip)
+                {
+                    ascii_regular[i] = w;
+                } else if let Some(w) = self.measure_char_advance_dip(
+                    ch,
+                    FontStyleKey {
+                        bold: false,
+                        italic: false,
+                    },
+                ) {
+                    ascii_regular[i] = w;
+                }
+
+                if let Some(gid) = lookup_single_glyph(&primary.bold, cp)
+                    && let Some(w) = face_glyph_advance_dip(&primary.bold, gid, em_dip)
+                {
+                    ascii_bold[i] = w;
+                } else if let Some(w) = self.measure_char_advance_dip(
+                    ch,
+                    FontStyleKey {
+                        bold: true,
+                        italic: false,
+                    },
+                ) {
+                    ascii_bold[i] = w;
+                }
+            }
+        }
+
+        let m_adv = ascii_regular[(b'M' - 0x20) as usize];
+        let i_adv = ascii_regular[(b'i' - 0x20) as usize];
+        let zero_adv = ascii_regular[(b'0' - 0x20) as usize];
+        let is_monospace = (m_adv - i_adv).abs() <= 0.05;
+        let cell_w = if zero_adv.is_finite() && zero_adv > 0.0 {
+            zero_adv
+        } else {
+            fallback_w
+        };
+        let reg_style = FontStyleKey {
+            bold: false,
+            italic: false,
+        };
+        let wide_advance = self
+            .measure_char_advance_dip('中', reg_style)
+            .unwrap_or(cell_w * 2.0)
+            .max(cell_w);
+        let bullet_advance = self
+            .measure_char_advance_dip('\u{2022}', reg_style)
+            .unwrap_or(cell_w)
+            .max(cell_w * 0.4);
+        let ellipsis_advance = self
+            .measure_char_advance_dip('\u{2026}', reg_style)
+            .unwrap_or(cell_w)
+            .max(cell_w * 0.4);
+
+        UiFontMetrics {
+            cell_w,
+            cell_h: self.metrics.cell_h_dip,
+            is_monospace,
+            ascii_regular,
+            ascii_bold,
+            wide_advance,
+            bullet_advance,
+            ellipsis_advance,
+        }
+    }
+
+    fn map_fallback_slice(
+        &self,
+        utf16: &[u16],
+        style: FontStyleKey,
+    ) -> Option<(usize, IDWriteFontFace, String)> {
+        let fallback = self.font_fallback.as_ref()?;
+        if utf16.is_empty() {
+            return None;
+        }
+        let text_len = utf16.len() as u32;
+        let source = BufferTextAnalysisSource::into_interface(utf16.to_vec());
+        let weight = if style.bold {
+            DWRITE_FONT_WEIGHT_BOLD
+        } else {
+            DWRITE_FONT_WEIGHT_NORMAL
+        };
+        let dw_style = if style.italic {
+            DWRITE_FONT_STYLE_ITALIC
+        } else {
+            DWRITE_FONT_STYLE_NORMAL
+        };
+        let mut mapped_len: u32 = 0;
+        let mut mapped_font: Option<IDWriteFont> = None;
+        let mut scale: f32 = 1.0;
+        let base_family = if self.primary_is_bundled {
+            PCWSTR::null()
+        } else {
+            PCWSTR(self.primary_family_w.as_ptr())
+        };
+        unsafe {
+            fallback
+                .MapCharacters(
+                    &source,
+                    0,
+                    text_len,
+                    &self.font_collection,
+                    base_family,
+                    weight,
+                    dw_style,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    &mut mapped_len,
+                    &mut mapped_font,
+                    &mut scale,
+                )
+                .ok()?;
+            let font = mapped_font?;
+            let face = font.CreateFontFace().ok()?;
+            let fam_name = font
+                .GetFontFamily()
+                .ok()
+                .and_then(|f| family_canonical_name(&f))
+                .unwrap_or_else(|| "fallback".to_string());
+            let key = format!(
+                "{}:{}:{}:{}",
+                fam_name,
+                font.GetWeight().0,
+                font.GetStyle().0,
+                font.GetSimulations().0
+            );
+            Some(((mapped_len as usize).max(1).min(utf16.len()), face, key))
+        }
+    }
+
+    fn shape_ui_run_on_face(
+        &self,
+        face: &IDWriteFontFace,
+        utf16: &[u16],
+        em_size_dip: f32,
+    ) -> Option<ShapedDWriteUiRun> {
+        let analyzer = self.text_analyzer.as_ref()?;
+        if utf16.is_empty() {
+            return Some(ShapedDWriteUiRun {
+                glyph_indices: Vec::new(),
+                advances: Vec::new(),
+                offsets: Vec::new(),
+                cluster_map: Vec::new(),
+            });
+        }
+        let mut text_z = Vec::with_capacity(utf16.len() + 1);
+        text_z.extend_from_slice(utf16);
+        text_z.push(0);
+
+        let text_len = utf16.len() as u32;
+        let max_glyphs = (utf16.len() * 3 / 2 + 16).max(32);
+        let script = DWRITE_SCRIPT_ANALYSIS::default();
+        let mut cluster_map = vec![0u16; utf16.len()];
+        let mut text_props = vec![DWRITE_SHAPING_TEXT_PROPERTIES::default(); utf16.len()];
+        let mut glyph_indices = vec![0u16; max_glyphs];
+        let mut glyph_props = vec![DWRITE_SHAPING_GLYPH_PROPERTIES::default(); max_glyphs];
+        let mut actual_glyph_count: u32 = 0;
+
+        unsafe {
+            analyzer
+                .GetGlyphs(
+                    PCWSTR(text_z.as_ptr()),
+                    text_len,
+                    face,
+                    false,
+                    false,
+                    &script,
+                    PCWSTR::null(),
+                    None,
+                    None,
+                    None,
+                    0,
+                    max_glyphs as u32,
+                    cluster_map.as_mut_ptr(),
+                    text_props.as_mut_ptr(),
+                    glyph_indices.as_mut_ptr(),
+                    glyph_props.as_mut_ptr(),
+                    &mut actual_glyph_count,
+                )
+                .ok()?;
+        }
+
+        let count = actual_glyph_count as usize;
+        if count == 0 || count > max_glyphs {
+            return None;
+        }
+        glyph_indices.truncate(count);
+        glyph_props.truncate(count);
+
+        let mut advances = vec![0.0f32; count];
+        let mut offsets = vec![DWRITE_GLYPH_OFFSET::default(); count];
+        unsafe {
+            analyzer
+                .GetGlyphPlacements(
+                    PCWSTR(text_z.as_ptr()),
+                    cluster_map.as_ptr(),
+                    text_props.as_mut_ptr(),
+                    text_len,
+                    glyph_indices.as_ptr(),
+                    glyph_props.as_ptr(),
+                    actual_glyph_count,
+                    face,
+                    em_size_dip,
+                    false,
+                    false,
+                    &script,
+                    PCWSTR::null(),
+                    None,
+                    None,
+                    0,
+                    advances.as_mut_ptr(),
+                    offsets.as_mut_ptr(),
+                )
+                .ok()?;
+        }
+        Some(ShapedDWriteUiRun {
+            glyph_indices,
+            advances,
+            offsets,
+            cluster_map,
+        })
     }
 
     /// Resolves and shapes a single codepoint or multi-codepoint grapheme cluster (CJK, combining
@@ -1367,6 +1665,39 @@ fn lookup_single_glyph(face: &IDWriteFontFace, codepoint: u32) -> Option<u16> {
     }
 }
 
+fn face_glyph_advance_dip(
+    face: &IDWriteFontFace,
+    glyph_id: u16,
+    em_size_dip: f32,
+) -> Option<f32> {
+    let mut fm = DWRITE_FONT_METRICS::default();
+    let mut gm = DWRITE_GLYPH_METRICS::default();
+    unsafe {
+        face.GetMetrics(&mut fm);
+        face.GetDesignGlyphMetrics(&glyph_id, 1, &mut gm, false)
+            .ok()?;
+    }
+    let upem = f32::from(fm.designUnitsPerEm.max(1));
+    let adv = em_size_dip * (gm.advanceWidth as f32) / upem;
+    if adv.is_finite() && adv > 0.0 {
+        Some(adv)
+    } else {
+        None
+    }
+}
+
+fn decode_utf16_scalar(utf16: &[u16], idx: usize) -> Option<(char, usize)> {
+    let first = *utf16.get(idx)?;
+    if (0xD800..=0xDBFF).contains(&first)
+        && let Some(&second) = utf16.get(idx + 1)
+        && (0xDC00..=0xDFFF).contains(&second)
+    {
+        let cp = 0x10000 + (((u32::from(first) - 0xD800) << 10) | (u32::from(second) - 0xDC00));
+        return char::from_u32(cp).map(|ch| (ch, 2));
+    }
+    char::from_u32(u32::from(first)).map(|ch| (ch, 1))
+}
+
 fn compute_font_metrics(
     face: &IDWriteFontFace,
     font_size_pt: f32,
@@ -1585,6 +1916,10 @@ pub struct GlyphAtlas {
     color_generation: u64,
     cache: HashMap<AtlasCacheKey, AtlasEntry>,
     procedural_cache: HashMap<(char, u32, u32), AtlasEntry>,
+    ui_face_pool: Vec<IDWriteFontFace>,
+    ui_face_key_map: HashMap<String, u32>,
+    ui_glyph_cache: HashMap<UiGlyphKey, AtlasEntry>,
+    ui_line_cache: HashMap<ShapedUiLineKey, Arc<ShapedUiLine>>,
     ct_buf: Vec<u8>,
     rgba_buf: Vec<u8>,
 }
@@ -1611,6 +1946,10 @@ impl GlyphAtlas {
             color_generation: 0,
             cache: HashMap::with_capacity(512),
             procedural_cache: HashMap::with_capacity(64),
+            ui_face_pool: Vec::new(),
+            ui_face_key_map: HashMap::new(),
+            ui_glyph_cache: HashMap::with_capacity(256),
+            ui_line_cache: HashMap::with_capacity(128),
             ct_buf: vec![0u8; (MAX_GLYPH_DIM * MAX_GLYPH_DIM * 3) as usize],
             rgba_buf: vec![0u8; (MAX_GLYPH_DIM * MAX_GLYPH_DIM * 4) as usize],
         })
@@ -1647,9 +1986,322 @@ impl GlyphAtlas {
         self.color_packer = AtlasPacker::new(INITIAL_COLOR_ATLAS_SIZE);
         self.cache.clear();
         self.procedural_cache.clear();
+        self.ui_face_pool.clear();
+        self.ui_face_key_map.clear();
+        self.ui_glyph_cache.clear();
+        self.ui_line_cache.clear();
         self.text_generation = self.text_generation.wrapping_add(1);
         self.color_generation = self.color_generation.wrapping_add(1);
         Ok(())
+    }
+
+    fn intern_ui_face(&mut self, key: String, face: IDWriteFontFace) -> u32 {
+        if let Some(&id) = self.ui_face_key_map.get(&key) {
+            return id;
+        }
+        let id = self.ui_face_pool.len() as u32;
+        self.ui_face_pool.push(face);
+        self.ui_face_key_map.insert(key, id);
+        id
+    }
+
+    fn quantize_ui_line_key(
+        font: &DWriteFontContext,
+        text: &str,
+        bold: bool,
+        scale: f32,
+        max_w: f32,
+        ellipsis: bool,
+    ) -> (ShapedUiLineKey, f32) {
+        let s = if scale.is_finite() && scale > 0.05 {
+            scale
+        } else {
+            1.0
+        };
+        let effective_em_dip = ((font.metrics().em_size_dip * s) * 4.0)
+            .round()
+            .clamp(16.0, 512.0)
+            / 4.0;
+        let em_q = (effective_em_dip * 4.0).round() as u32;
+        let trunc_w_q = if ellipsis && max_w.is_finite() && max_w > 0.0 {
+            (max_w * 4.0).round().max(1.0) as u32
+        } else {
+            0
+        };
+        (
+            ShapedUiLineKey {
+                text: text.to_string(),
+                bold,
+                em_q,
+                trunc_w_q,
+            },
+            effective_em_dip,
+        )
+    }
+
+    /// Read-only lookup of a pre-shaped UI text line (safe while D3D11 render targets are bound).
+    pub fn get_cached_ui_line(
+        &self,
+        font: &DWriteFontContext,
+        text: &str,
+        bold: bool,
+        scale: f32,
+        max_w: f32,
+        ellipsis: bool,
+    ) -> Option<Arc<ShapedUiLine>> {
+        let (key, _) = Self::quantize_ui_line_key(font, text, bold, scale, max_w, ellipsis);
+        self.ui_line_cache.get(&key).cloned()
+    }
+
+    /// Read-only lookup of a pre-rasterized individual UI glyph entry.
+    pub fn get_cached_ui_glyph(&self, face_id: u32, glyph_id: u16, em_q: u32) -> Option<AtlasEntry> {
+        self.ui_glyph_cache
+            .get(&UiGlyphKey {
+                face_id,
+                glyph_id,
+                em_q,
+            })
+            .copied()
+    }
+
+    fn shape_ui_utf16_runs(
+        &mut self,
+        font: &DWriteFontContext,
+        utf16: &[u16],
+        style: FontStyleKey,
+        em_size_dip: f32,
+    ) -> (Vec<ShapedUiGlyph>, Vec<usize>, f32) {
+        let mut glyphs_out = Vec::with_capacity(utf16.len());
+        let mut glyph_clusters = Vec::with_capacity(utf16.len());
+        let mut pen_x = 0.0f32;
+        let primary_face = font.chain.first().map(|c| c.face(style).clone());
+        let primary_key = format!("primary:{}", style.bold);
+
+        let mut pos = 0usize;
+        while pos < utf16.len() {
+            let Some((ch, step)) = decode_utf16_scalar(utf16, pos) else {
+                pos += 1;
+                continue;
+            };
+            let cp = ch as u32;
+            let prefer_emoji = is_default_emoji_presentation(cp);
+
+            // Coalesce contiguous runs handled directly by the primary UI font.
+            let (run_face, run_key, run_end) = if !prefer_emoji
+                && let Some(ref pface) = primary_face
+                && lookup_single_glyph(pface, cp).is_some()
+            {
+                let mut end = pos + step;
+                while end < utf16.len() {
+                    let Some((nch, nstep)) = decode_utf16_scalar(utf16, end) else {
+                        break;
+                    };
+                    let ncp = nch as u32;
+                    if is_default_emoji_presentation(ncp) || lookup_single_glyph(pface, ncp).is_none()
+                    {
+                        break;
+                    }
+                    end += nstep;
+                }
+                (pface.clone(), primary_key.clone(), end)
+            } else if dorat_core::is_nerd_font_symbol(ch)
+                && let Some(ref sym) = font.symbols_face
+                && lookup_single_glyph(sym, cp).is_some()
+            {
+                (sym.clone(), "symbols".to_string(), pos + step)
+            } else if let Some((mapped_len, fb_face, fb_key)) =
+                font.map_fallback_slice(&utf16[pos..], style)
+            {
+                let end = (pos + mapped_len).min(utf16.len()).max(pos + step);
+                (fb_face, fb_key, end)
+            } else {
+                let mut found: Option<(IDWriteFontFace, String)> = None;
+                for (ci, chain_entry) in font.chain.iter().enumerate() {
+                    let f = chain_entry.face(style);
+                    if lookup_single_glyph(f, cp).is_some() {
+                        found = Some((f.clone(), format!("chain:{ci}:{}", style.bold)));
+                        break;
+                    }
+                }
+                match found {
+                    Some((f, k)) => (f, k, pos + step),
+                    None => {
+                        pos += step;
+                        continue;
+                    }
+                }
+            };
+
+            let face_id = self.intern_ui_face(run_key, run_face.clone());
+            let slice = &utf16[pos..run_end];
+            if let Some(ShapedDWriteUiRun {
+                glyph_indices: gids,
+                advances,
+                offsets,
+                cluster_map,
+            }) = font.shape_ui_run_on_face(&run_face, slice, em_size_dip)
+            {
+                let mut glyph_to_u16 = vec![pos; gids.len()];
+                for (u_off, &g_idx) in cluster_map.iter().enumerate() {
+                    if let Some(slot) = glyph_to_u16.get_mut(g_idx as usize) {
+                        *slot = (*slot).min(pos + u_off);
+                    }
+                }
+                for (gi, &gid) in gids.iter().enumerate() {
+                    let adv = advances.get(gi).copied().unwrap_or(0.0).max(0.0);
+                    let off = offsets.get(gi).copied().unwrap_or_default();
+                    glyphs_out.push(ShapedUiGlyph {
+                        face_id,
+                        glyph_id: gid,
+                        pos_x_dip: pen_x + off.advanceOffset,
+                        pos_y_dip: off.ascenderOffset,
+                        advance_dip: adv,
+                    });
+                    glyph_clusters.push(glyph_to_u16[gi]);
+                    pen_x += adv;
+                }
+            } else {
+                let mut sub = pos;
+                while sub < run_end {
+                    let Some((sch, sstep)) = decode_utf16_scalar(utf16, sub) else {
+                        sub += 1;
+                        continue;
+                    };
+                    if let Some(gid) = lookup_single_glyph(&run_face, sch as u32) {
+                        let adv = face_glyph_advance_dip(&run_face, gid, em_size_dip)
+                            .unwrap_or(font.metrics().cell_w_dip);
+                        glyphs_out.push(ShapedUiGlyph {
+                            face_id,
+                            glyph_id: gid,
+                            pos_x_dip: pen_x,
+                            pos_y_dip: 0.0,
+                            advance_dip: adv,
+                        });
+                        glyph_clusters.push(sub);
+                        pen_x += adv;
+                    }
+                    sub += sstep;
+                }
+            }
+            pos = run_end;
+        }
+        (glyphs_out, glyph_clusters, pen_x)
+    }
+
+    /// Shapes (with caching) and pre-rasterizes every glyph of a `UiTextRun` at exact 1:1
+    /// physical pixels for `em_size_dip * scale` BEFORE D3D11 render targets are bound.
+    pub fn prerasterize_ui_text_run(
+        &mut self,
+        font: &DWriteFontContext,
+        text: &str,
+        bold: bool,
+        scale: f32,
+        max_w: f32,
+        ellipsis: bool,
+    ) -> Option<Arc<ShapedUiLine>> {
+        if text.is_empty() {
+            return None;
+        }
+        let (cache_key, effective_em_dip) =
+            Self::quantize_ui_line_key(font, text, bold, scale, max_w, ellipsis);
+        let em_q = cache_key.em_q;
+
+        let line = if let Some(cached) = self.ui_line_cache.get(&cache_key) {
+            Arc::clone(cached)
+        } else {
+            let style = FontStyleKey {
+                bold,
+                italic: false,
+            };
+            let (ascent_px, descent_px) = font.vertical_metrics_px_for_em_dip(effective_em_dip);
+            let utf16: Vec<u16> = text.encode_utf16().collect();
+            let (mut glyphs, clusters, mut total_w) =
+                self.shape_ui_utf16_runs(font, &utf16, style, effective_em_dip);
+
+            if cache_key.trunc_w_q != 0 && total_w > max_w + 0.25 {
+                let ell_utf16: Vec<u16> = "\u{2026}".encode_utf16().collect();
+                let (ell_glyphs, _, ell_w) =
+                    self.shape_ui_utf16_runs(font, &ell_utf16, style, effective_em_dip);
+                if max_w < ell_w {
+                    glyphs.clear();
+                    total_w = 0.0;
+                } else {
+                    let budget = (max_w - ell_w).max(0.0);
+                    let mut keep = 0usize;
+                    let mut prefix_w = 0.0f32;
+                    let mut i = 0usize;
+                    while i < glyphs.len() {
+                        let cl = clusters[i];
+                        let mut j = i + 1;
+                        while j < glyphs.len() && clusters[j] == cl {
+                            j += 1;
+                        }
+                        let cluster_w: f32 = glyphs[i..j].iter().map(|g| g.advance_dip).sum();
+                        if prefix_w + cluster_w <= budget + 0.05 {
+                            prefix_w += cluster_w;
+                            keep = j;
+                            i = j;
+                        } else {
+                            break;
+                        }
+                    }
+                    glyphs.truncate(keep);
+                    for mut eg in ell_glyphs {
+                        eg.pos_x_dip += prefix_w;
+                        glyphs.push(eg);
+                    }
+                    total_w = prefix_w + ell_w;
+                }
+            }
+
+            let shaped = Arc::new(ShapedUiLine {
+                em_size_dip: effective_em_dip,
+                em_q,
+                ascent_px,
+                descent_px,
+                width_dip: total_w,
+                glyphs,
+            });
+            if self.ui_line_cache.len() >= 512 {
+                self.ui_line_cache.clear();
+            }
+            self.ui_line_cache.insert(cache_key, Arc::clone(&shaped));
+            shaped
+        };
+
+        let start_gen = self.generation();
+        for sg in &line.glyphs {
+            let gkey = UiGlyphKey {
+                face_id: sg.face_id,
+                glyph_id: sg.glyph_id,
+                em_q,
+            };
+            if self.ui_glyph_cache.contains_key(&gkey) {
+                continue;
+            }
+            let Some(face) = self.ui_face_pool.get(sg.face_id as usize).cloned() else {
+                continue;
+            };
+            let mut gids = SmallVec::new();
+            gids.push(sg.glyph_id);
+            let single = ShapedRun {
+                face,
+                glyph_indices: gids,
+                advances_dip: SmallVec::new(),
+                offsets_dip: SmallVec::new(),
+                has_placements: false,
+            };
+            if let Some(entry) = self
+                .rasterize_color_at_em(font, &single, effective_em_dip)
+                .or_else(|| self.rasterize_cleartype_at_em(font, &single, effective_em_dip))
+            {
+                self.ui_glyph_cache.insert(gkey, entry);
+            }
+            if self.generation() != start_gen {
+                break;
+            }
+        }
+        Some(line)
     }
 
     /// Read-only lookup of an already-rasterized glyph entry (never invokes Direct2D or mutates
@@ -1909,6 +2561,7 @@ impl GlyphAtlas {
         self.text_gpu = text_gpu;
         self.text_packer.reset();
         self.cache.retain(|_, v| v.is_color);
+        self.ui_glyph_cache.retain(|_, v| v.is_color);
         self.procedural_cache.clear();
         self.text_generation = self.text_generation.wrapping_add(1);
         Ok(())
@@ -2010,6 +2663,7 @@ impl GlyphAtlas {
         self.color_gpu = Some(color_gpu);
         self.color_packer.reset();
         self.cache.retain(|_, v| !v.is_color);
+        self.ui_glyph_cache.retain(|_, v| !v.is_color);
         self.color_generation = self.color_generation.wrapping_add(1);
         Ok(())
     }

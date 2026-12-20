@@ -615,7 +615,7 @@ fn wait_until_stopped(state_dir: &Path, timeout: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dorat_core::protocol::TunnelStage;
+    use dorat_core::protocol::{TunnelProvider, TunnelStage};
     use dorat_core::security::{
         REMOTE_PASSWORD_GENERATED_LEN, normalize_remote_host, validate_password_strength,
     };
@@ -696,6 +696,7 @@ mod tests {
             true,
             Some("127.0.0.1:31577"),
             RemoteTunnelState::Connected {
+                provider: Some(TunnelProvider::Cloudflare),
                 public_url: "https://bright-otter.trycloudflare.com".to_string(),
                 edge_colo: Some("SJC".to_string()),
                 rtt_ms: Some(38),
@@ -712,6 +713,7 @@ mod tests {
             true,
             Some("127.0.0.1:31577"),
             RemoteTunnelState::Connected {
+                provider: None,
                 public_url: "https://bright-otter.trycloudflare.com".to_string(),
                 edge_colo: None,
                 rtt_ms: None,
@@ -743,6 +745,7 @@ mod tests {
             true,
             Some("127.0.0.1:31577"),
             RemoteTunnelState::Reconnecting {
+                provider: Some(TunnelProvider::Cloudflare),
                 public_url: Some("https://bright-otter.trycloudflare.com".to_string()),
                 stage: TunnelStage::Backoff,
                 progress_pct: 40,

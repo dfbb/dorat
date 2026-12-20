@@ -49,8 +49,8 @@ pub use render_scene::{
     CURSOR_BLINK_HALF_PERIOD_MS, CURSOR_BREATHING_MIN_ALPHA, CURSOR_BREATHING_PERIOD_MS, GlyphKind,
     GlyphRequest, IconAtlasKind, IconInstance, OverlayLayer, QuadInstance,
     STATUS_ANIM_FAST_STEP_MS, STATUS_ANIM_IDLE_STEP_MS, SceneFrame, SceneRenderOpts, SnappedGrid,
-    build_scene, build_scene_with_opts, build_scene_with_status_anim, cursor_alpha_at,
-    effective_cursor_step_ms, snap_terminal_grid, status_anim_frame_at_elapsed,
+    UiFontMetrics, UiTextRun, build_scene, build_scene_with_opts, build_scene_with_status_anim,
+    cursor_alpha_at, effective_cursor_step_ms, snap_terminal_grid, status_anim_frame_at_elapsed,
     status_anim_step_ms, tab_status_anim_frame_at_elapsed_scaled, tab_status_anim_step_ms_scaled,
 };
 pub use runtime::{

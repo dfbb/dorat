@@ -4,6 +4,8 @@
 //! - macOS:   `[● ● ●] [ <ws-icon> ] [ ⚙ ] [ Tab 1 × ] [ Tab 2 × ] ... [WindowDrag gap] [WorkspaceName] [ + ]`
 //! - Windows: `[ <ws-icon> ] [ ⚙ ] [ Tab 1 × ] [ Tab 2 × ] ... [WindowDrag gap] [WorkspaceName] [ + ] [ — ][ □ ][ × ]`
 
+use std::sync::Arc;
+
 use dorat_core::Rgb;
 use dorat_core::config::{Config, DEFAULT_UI_FONT_SIZE, MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE};
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
@@ -19,10 +21,10 @@ use dorat_core::workspace::{
 use crate::content_processor::CellSpan;
 use crate::modals::{
     ActiveModal, ContextMenuAction, ContextMenuLayout, ContextMenuState, InlineTabRename,
-    ModalAction, ModalLayout, ModalLayoutInput, compute_context_menu_layout_with_metrics,
+    ModalAction, ModalLayout, ModalLayoutInput, compute_context_menu_layout_with_ui_metrics,
     compute_modal_layout, measure_button_width_scaled, tunnel_stage_label,
 };
-use crate::render_scene::IconAtlasKind;
+use crate::render_scene::{IconAtlasKind, UiFontMetrics};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlatformChrome {
@@ -334,6 +336,8 @@ pub struct ChromeViewState {
     pub ui_cell_w: Option<f32>,
     /// Optional measured logical UI font line height in pt (falls back to `UiMetrics`).
     pub ui_cell_h: Option<f32>,
+    /// Optional full per-character logical advance table for the active UI font.
+    pub ui_font_metrics: Option<Arc<UiFontMetrics>>,
     /// `true` once the first `StateSnapshot` from the server has been applied (defaults to `true`
     /// for standalone layout tests; `false` during initial connect to suppress `"New Tab"` flash).
     pub initial_sync_complete: bool,
@@ -382,6 +386,7 @@ impl Default for ChromeViewState {
             metrics: TopBarMetrics::default(),
             ui_cell_w: None,
             ui_cell_h: None,
+            ui_font_metrics: None,
             initial_sync_complete: true,
         }
     }
@@ -492,6 +497,10 @@ impl ChromeLayout {
             .ui_cell_h
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(ui.cell_h);
+        let ui_font_metrics: Arc<UiFontMetrics> = state
+            .ui_font_metrics
+            .clone()
+            .unwrap_or_else(|| Arc::new(UiFontMetrics::fallback(ui_cell_w, ui_cell_h)));
         let ui_line_h = (ui_cell_h + 4.5).max(ui.line_h);
         let bar_h = state.metrics.height_pt.max(ui.bar_h).max(24.0);
         let topbar_rect = RectF::new(0.0, 0.0, win_w, bar_h);
@@ -725,7 +734,7 @@ impl ChromeLayout {
                     false,
                     84.0,
                     (win_w * 0.35).max(84.0),
-                    ui_cell_w,
+                    &ui_font_metrics,
                 );
                 let restart_h = ui.restart_btn_h;
                 let restart_rect = RectF::new(
@@ -791,7 +800,7 @@ impl ChromeLayout {
                 true,
                 128.0,
                 (terminal_viewport.w - 16.0).max(128.0),
-                ui_cell_w,
+                &ui_font_metrics,
             );
             let btn_h = (ui.row_h + 4.0).max(32.0);
             let cx = terminal_viewport.x + (terminal_viewport.w - btn_w) * 0.5;
@@ -865,19 +874,20 @@ impl ChromeLayout {
             hovered_target: state.hovered_target.as_ref(),
             ui_char_advance: ui_cell_w,
             ui_line_height: ui_line_h,
+            ui_font_metrics: Some(&ui_font_metrics),
             power_tier: state.power_tier,
         };
         let modal = compute_modal_layout(&modal_input);
 
         // Selection context menu layout
         let context_menu = state.context_menu.as_ref().map(|menu| {
-            compute_context_menu_layout_with_metrics(
+            compute_context_menu_layout_with_ui_metrics(
                 menu,
                 win_w,
                 win_h,
                 state.hovered_target.as_ref(),
                 lang,
-                ui_cell_w,
+                &ui_font_metrics,
                 ui.row_h,
             )
         });

@@ -7,6 +7,7 @@ use std::mem::size_of;
 
 use dorat_client::{
     GlyphKind, GlyphRequest, IconAtlasKind, IconInstance, QuadInstance, RectF, SceneFrame,
+    UiFontMetrics, UiTextRun,
 };
 use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HMODULE, HWND, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -478,6 +479,10 @@ impl D3d11Renderer {
         self.ui_font.metrics()
     }
 
+    pub fn ui_font_advance_metrics(&self) -> UiFontMetrics {
+        self.ui_font.ui_font_metrics().clone()
+    }
+
     pub fn dpi_scale(&self) -> f32 {
         self.dpi_scale
     }
@@ -644,6 +649,31 @@ impl D3d11Renderer {
             }
 
             if !reset_mid_frame {
+                let all_ui_texts = scene
+                    .overlay_ui_texts
+                    .iter()
+                    .chain(scene.overlay_layers.iter().flat_map(|l| l.ui_texts.iter()));
+                for run in all_ui_texts {
+                    if run.text.is_empty() || !run.max_w.is_finite() || run.max_w <= 0.5 {
+                        continue;
+                    }
+                    let scroll_zero = !run.scroll_x.is_finite() || run.scroll_x.abs() < 0.01;
+                    let _ = self.ui_atlas.prerasterize_ui_text_run(
+                        &self.ui_font,
+                        &run.text,
+                        run.bold,
+                        run.scale,
+                        run.max_w,
+                        run.ellipsis && scroll_zero,
+                    );
+                    if self.ui_atlas.generation() != start_ui_gen {
+                        reset_mid_frame = true;
+                        break;
+                    }
+                }
+            }
+
+            if !reset_mid_frame {
                 break;
             }
         }
@@ -759,8 +789,9 @@ impl D3d11Renderer {
         self.upload_constants(term_metrics, 1.0, glyph_atlas_dim)?;
         self.draw_quads(&scene.overlay_quads, false)?;
 
-        // Pass 4: Chrome / top bar / popover / IME preedit glyphs (1:1 point-sampled when req.scale == 1.0).
+        // Pass 4: Chrome / top bar / popover / IME preedit glyphs & shaped UI text runs.
         self.draw_glyphs(&scene.overlay_glyphs, true, 1.0)?;
+        self.draw_ui_text_runs(&scene.overlay_ui_texts)?;
 
         // Pass 5: Base overlay icons (64-icon workspace atlas & 16-icon UI atlas).
         self.draw_icons(&scene.overlay_icons)?;
@@ -787,6 +818,9 @@ impl D3d11Renderer {
             }
             if !layer.glyphs.is_empty() {
                 self.draw_glyphs(&layer.glyphs, true, 1.0)?;
+            }
+            if !layer.ui_texts.is_empty() {
+                self.draw_ui_text_runs(&layer.ui_texts)?;
             }
             if !layer.icons.is_empty() {
                 self.draw_icons(&layer.icons)?;
@@ -1342,6 +1376,164 @@ impl D3d11Renderer {
             self.ctx.PSSetShaderResources(0, Some(&null_srv));
         }
 
+        Ok(())
+    }
+
+    fn draw_ui_text_runs(&mut self, runs: &[UiTextRun]) -> Result<(), GuiError> {
+        if runs.is_empty() {
+            return Ok(());
+        }
+        let dpi = self.dpi_scale;
+        let metrics = self.ui_font.metrics();
+
+        self.ct_glyph_scratch.clear();
+        self.color_glyph_scratch.clear();
+
+        for run in runs {
+            if run.text.is_empty() || !run.max_w.is_finite() || run.max_w <= 0.5 {
+                continue;
+            }
+            let run_x_px = (run.x * dpi).round();
+            let scroll_px = if run.scroll_x.is_finite() {
+                (run.scroll_x * dpi).round()
+            } else {
+                0.0
+            };
+            let clip_left_px = run_x_px;
+            let clip_right_px = ((run.x + run.max_w) * dpi).round();
+            if clip_right_px <= clip_left_px {
+                continue;
+            }
+            let scroll_zero = !run.scroll_x.is_finite() || run.scroll_x.abs() < 0.01;
+            let Some(line) = self.ui_atlas.get_cached_ui_line(
+                &self.ui_font,
+                &run.text,
+                run.bold,
+                run.scale,
+                run.max_w,
+                run.ellipsis && scroll_zero,
+            ) else {
+                continue;
+            };
+            if line.glyphs.is_empty() {
+                continue;
+            }
+
+            let line_h_px = (run.line_h * dpi).max(line.ascent_px + line.descent_px);
+            let half_leading = (line_h_px - (line.ascent_px + line.descent_px)).max(0.0) * 0.5;
+            let baseline_y_px = (run.y * dpi + line.ascent_px + half_leading).round();
+
+            for sg in &line.glyphs {
+                let Some(entry) = self
+                    .ui_atlas
+                    .get_cached_ui_glyph(sg.face_id, sg.glyph_id, line.em_q)
+                else {
+                    continue;
+                };
+                if entry.w == 0 || entry.h == 0 {
+                    continue;
+                }
+                let gw = entry.w as f32;
+                let gh = entry.h as f32;
+
+                let (draw_x, draw_y, draw_w, draw_h) = if entry.is_color {
+                    let fit = (line_h_px / gh).min(1.0);
+                    let w = gw * fit;
+                    let h = gh * fit;
+                    let x = run_x_px - scroll_px + (sg.pos_x_dip * dpi).round();
+                    let y = (run.y * dpi + (line_h_px - h) * 0.5).round();
+                    (x, y, w, h)
+                } else {
+                    let x =
+                        run_x_px - scroll_px + (sg.pos_x_dip * dpi).round() + entry.bearing_x as f32;
+                    let y = baseline_y_px + entry.bearing_y as f32 - (sg.pos_y_dip * dpi).round();
+                    (x, y, gw, gh)
+                };
+
+                let vis_left = draw_x.max(clip_left_px);
+                let vis_right = (draw_x + draw_w).min(clip_right_px);
+                if vis_right <= vis_left {
+                    continue;
+                }
+                let mut uv_x = entry.x as f32;
+                let mut uv_w = gw;
+                if vis_left > draw_x || vis_right < draw_x + draw_w {
+                    let inv_w = 1.0 / draw_w.max(1.0);
+                    let t0 = (vis_left - draw_x) * inv_w;
+                    let t1 = (vis_right - draw_x) * inv_w;
+                    uv_x = entry.x as f32 + gw * t0;
+                    uv_w = gw * (t1 - t0);
+                }
+
+                let inst = GlyphGpuInstance {
+                    pos: [vis_left, draw_y],
+                    size: [vis_right - vis_left, draw_h],
+                    uv_pos: [uv_x, entry.y as f32],
+                    uv_size: [uv_w, gh],
+                    fg_color: run.color,
+                };
+                if entry.is_color {
+                    self.color_glyph_scratch.push(inst);
+                } else {
+                    self.ct_glyph_scratch.push(inst);
+                }
+            }
+        }
+
+        if self.ct_glyph_scratch.is_empty() && self.color_glyph_scratch.is_empty() {
+            return Ok(());
+        }
+
+        let (text_size, text_srv, color_size, color_srv) = (
+            self.ui_atlas.text_size() as f32,
+            self.ui_atlas.text_srv().clone(),
+            self.ui_atlas.color_size() as f32,
+            self.ui_atlas.color_srv().cloned(),
+        );
+
+        unsafe {
+            self.ctx.IASetInputLayout(&self.glyph_layout);
+            self.ctx.VSSetShader(&self.vs_glyph, None);
+        }
+
+        if !self.ct_glyph_scratch.is_empty() {
+            let count = self.ct_glyph_scratch.len();
+            self.upload_constants(metrics, 1.0, text_size)?;
+            self.upload_glyph_instances_from_ct()?;
+            let text_srvs = [Some(text_srv)];
+            let samplers = [Some(self.point_sampler.clone())];
+            unsafe {
+                self.ctx.PSSetShaderResources(0, Some(&text_srvs));
+                self.ctx.PSSetSamplers(0, Some(&samplers));
+                self.ctx.PSSetShader(&self.ps_glyph_cleartype, None);
+                self.ctx
+                    .OMSetBlendState(&self.cleartype_blend, None, 0xFFFF_FFFF);
+                self.ctx.DrawInstanced(4, count as u32, 0, 0);
+            }
+        }
+
+        if !self.color_glyph_scratch.is_empty()
+            && let Some(color_srv) = color_srv
+        {
+            let count = self.color_glyph_scratch.len();
+            self.upload_constants(metrics, 1.0, color_size)?;
+            self.upload_glyph_instances_from_color()?;
+            let color_srvs = [Some(color_srv)];
+            let samplers = [Some(self.linear_sampler.clone())];
+            unsafe {
+                self.ctx.PSSetShaderResources(0, Some(&color_srvs));
+                self.ctx.PSSetSamplers(0, Some(&samplers));
+                self.ctx.PSSetShader(&self.ps_glyph_color, None);
+                self.ctx
+                    .OMSetBlendState(&self.premul_blend, None, 0xFFFF_FFFF);
+                self.ctx.DrawInstanced(4, count as u32, 0, 0);
+            }
+        }
+
+        let null_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
+        unsafe {
+            self.ctx.PSSetShaderResources(0, Some(&null_srv));
+        }
         Ok(())
     }
 

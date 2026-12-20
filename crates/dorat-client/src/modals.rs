@@ -24,13 +24,16 @@ use dorat_core::icons::{
 };
 use dorat_core::keybindings::{KeyActionId, KeyBinding};
 use dorat_core::power::PowerTier;
-use dorat_core::protocol::{RemoteTunnelState, TunnelLogEntry, TunnelLogLevel, TunnelStage};
+use dorat_core::protocol::{
+    RemoteTunnelState, TunnelLogEntry, TunnelLogLevel, TunnelProvider, TunnelStage,
+};
 use dorat_core::security::MIN_REMOTE_PASSWORD_LEN;
 use dorat_core::theme::resolve_themes_batch;
 use dorat_core::workspace::{CloseTabGuardInfo, TabAgentStatus, TabId, WorkspaceId};
 
 use crate::chrome::{HitTarget, RectF, UiMetrics};
-use crate::render_scene::{measure_ui_text_width, ui_char_width_factor};
+use std::borrow::Cow;
+use crate::render_scene::UiFontMetrics;
 use crate::text_field::TextFieldState;
 use crate::transport::RemoteConnectStage;
 
@@ -1067,6 +1070,7 @@ pub struct ModalLayoutInput<'a> {
     pub hovered_target: Option<&'a HitTarget>,
     pub ui_char_advance: f32,
     pub ui_line_height: f32,
+    pub ui_font_metrics: Option<&'a UiFontMetrics>,
     pub power_tier: PowerTier,
 }
 
@@ -1090,6 +1094,17 @@ impl ModalLayoutInput<'_> {
             self.ui_metrics().line_h
         }
     }
+
+    fn effective_ui_font_metrics(&self) -> Cow<'_, UiFontMetrics> {
+        if let Some(m) = self.ui_font_metrics {
+            Cow::Borrowed(m)
+        } else {
+            Cow::Owned(UiFontMetrics::fallback(
+                self.effective_char_advance(),
+                self.ui_metrics().cell_h,
+            ))
+        }
+    }
 }
 
 const MAX_VISIBLE_TUNNEL_LOG_LINES: usize = 12;
@@ -1109,14 +1124,9 @@ pub(crate) fn measure_button_width_scaled(
     has_icon: bool,
     min_w: f32,
     max_w: f32,
-    ui_char_advance: f32,
+    ui_font: &UiFontMetrics,
 ) -> f32 {
-    let adv = if ui_char_advance.is_finite() && ui_char_advance > 0.0 {
-        ui_char_advance
-    } else {
-        7.5
-    };
-    let text_w = measure_ui_text_width(label, adv * 0.86);
+    let text_w = ui_font.measure_text(label, false, 0.86);
     let icon_extra = if has_icon { 22.0 } else { 0.0 };
     let lo = min_w.min(max_w).max(0.0);
     let hi = max_w.max(lo);
@@ -1125,17 +1135,13 @@ pub(crate) fn measure_button_width_scaled(
 
 #[allow(dead_code)]
 pub(crate) fn measure_button_width(label: &str, has_icon: bool, min_w: f32, max_w: f32) -> f32 {
-    measure_button_width_scaled(label, has_icon, min_w, max_w, 7.5)
+    let fallback = UiFontMetrics::fallback(7.5, 15.5);
+    measure_button_width_scaled(label, has_icon, min_w, max_w, &fallback)
 }
 
-fn measure_checkbox_width_scaled(label: &str, max_w: f32, ui_char_advance: f32) -> f32 {
-    let adv = if ui_char_advance.is_finite() && ui_char_advance > 0.0 {
-        ui_char_advance
-    } else {
-        7.5
-    };
-    let text_w = measure_ui_text_width(label, adv * 0.85);
-    let box_extra = (adv * 3.4).max(28.0);
+fn measure_checkbox_width_scaled(label: &str, max_w: f32, ui_font: &UiFontMetrics) -> f32 {
+    let text_w = ui_font.measure_text(label, false, 0.85);
+    let box_extra = (ui_font.cell_w * 3.4).max(28.0);
     (text_w + box_extra).clamp(0.0, max_w.max(0.0))
 }
 
@@ -1330,15 +1336,32 @@ pub fn compute_context_menu_layout_with_metrics(
     ui_char_advance: f32,
     ui_row_h: f32,
 ) -> ContextMenuLayout {
-    let adv = if ui_char_advance.is_finite() && ui_char_advance > 0.0 {
-        ui_char_advance
-    } else {
-        7.5
-    };
+    let fallback = UiFontMetrics::fallback(ui_char_advance, 15.5);
+    compute_context_menu_layout_with_ui_metrics(
+        menu,
+        win_w,
+        win_h,
+        hovered_target,
+        lang,
+        &fallback,
+        ui_row_h,
+    )
+}
+
+pub fn compute_context_menu_layout_with_ui_metrics(
+    menu: &ContextMenuState,
+    win_w: f32,
+    win_h: f32,
+    hovered_target: Option<&HitTarget>,
+    lang: Language,
+    ui_font: &UiFontMetrics,
+    ui_row_h: f32,
+) -> ContextMenuLayout {
     let copy_label = t(lang, StrKey::CommonCopy);
     let search_label = t(lang, StrKey::CommonSearch);
-    let max_lbl_w = measure_ui_text_width(copy_label, adv * 0.9)
-        .max(measure_ui_text_width(search_label, adv * 0.9));
+    let max_lbl_w = ui_font
+        .measure_text(copy_label, false, 0.9)
+        .max(ui_font.measure_text(search_label, false, 0.9));
     let desired_w = (max_lbl_w + 56.0).max(176.0);
     let w = desired_w.min((win_w - 16.0).max(120.0));
     let item_h = if ui_row_h.is_finite() {
@@ -1408,7 +1431,8 @@ fn build_settings_modal(
 ) -> ModalLayout {
     let lang = input.config.resolved_language();
     let ui = input.ui_metrics();
-    let ui_char_w = input.effective_char_advance();
+    let ui_font_holder = input.effective_ui_font_metrics();
+    let ui_char_w: &UiFontMetrics = ui_font_holder.as_ref();
     let modal_scale = ui.scale.clamp(1.0, 1.55);
     let modal_rect = clamp_modal_rect(
         680.0 * modal_scale,
@@ -1476,7 +1500,7 @@ fn build_settings_modal(
     } else {
         let max_cat_w = SettingsCategory::ALL
             .iter()
-            .map(|c| measure_ui_text_width(c.label_localized(lang), ui_char_w * 0.86))
+            .map(|c| ui_char_w.measure_text(c.label_localized(lang), false, 0.86))
             .fold(0.0_f32, f32::max);
         let base_sb_w = if modal_rect.w >= 620.0 {
             166.0_f32
@@ -2905,6 +2929,7 @@ fn build_settings_modal(
                 // 2. Remote Cloudflare Listen Address + Copy URL
                 let (public_text, public_muted) = match input.remote_tunnel {
                     RemoteTunnelState::Connected {
+                        provider,
                         public_url,
                         edge_colo,
                         rtt_ms,
@@ -2912,7 +2937,15 @@ fn build_settings_modal(
                         let mut line = tf(
                             lang,
                             StrKey::SettingsRemoteCloudflareUrl,
-                            &[("url", public_url)],
+                            &[
+                                (
+                                    "provider",
+                                    provider
+                                        .unwrap_or(TunnelProvider::Cloudflare)
+                                        .display_name(),
+                                ),
+                                ("url", public_url),
+                            ],
                         );
                         if let Some(colo) = edge_colo.as_deref().filter(|c| !c.is_empty()) {
                             line.push_str(&format!(" ({colo})"));
@@ -2923,10 +2956,23 @@ fn build_settings_modal(
                         (line, false)
                     }
                     RemoteTunnelState::Reconnecting {
+                        provider,
                         public_url: Some(url),
                         ..
                     } => (
-                        tf(lang, StrKey::SettingsRemoteCloudflareUrl, &[("url", url)]),
+                        tf(
+                            lang,
+                            StrKey::SettingsRemoteCloudflareUrl,
+                            &[
+                                (
+                                    "provider",
+                                    provider
+                                        .unwrap_or(TunnelProvider::Cloudflare)
+                                        .display_name(),
+                                ),
+                                ("url", url),
+                            ],
+                        ),
                         true,
                     ),
                     RemoteTunnelState::Connecting { detail, .. } if !detail.trim().is_empty() => (
@@ -3859,7 +3905,7 @@ fn push_labeled_field(
     has_reveal: bool,
     lang: Language,
     ui: UiMetrics,
-    ui_char_w: f32,
+    ui_char_w: &UiFontMetrics,
 ) -> f32 {
     labels.push(ModalLabelVisual {
         x,
@@ -3977,7 +4023,8 @@ fn build_theme_browser_modal(
 ) -> ModalLayout {
     let lang = input.config.resolved_language();
     let ui = input.ui_metrics();
-    let ui_char_w = input.effective_char_advance();
+    let ui_font_holder = input.effective_ui_font_metrics();
+    let ui_char_w: &UiFontMetrics = ui_font_holder.as_ref();
     let modal_scale = ui.scale.clamp(1.0, 1.55);
     let modal_rect = clamp_modal_rect(
         640.0 * modal_scale,
@@ -4206,7 +4253,8 @@ fn build_font_browser_modal(
 ) -> ModalLayout {
     let lang = input.config.resolved_language();
     let ui = input.ui_metrics();
-    let ui_char_w = input.effective_char_advance();
+    let ui_font_holder = input.effective_ui_font_metrics();
+    let ui_char_w: &UiFontMetrics = ui_font_holder.as_ref();
     let modal_scale = ui.scale.clamp(1.0, 1.55);
     let modal_rect = clamp_modal_rect(
         640.0 * modal_scale,
@@ -4455,7 +4503,8 @@ fn build_workspace_rename_modal(
 ) -> ModalLayout {
     let lang = input.config.resolved_language();
     let ui = input.ui_metrics();
-    let ui_char_w = input.effective_char_advance();
+    let ui_font_holder = input.effective_ui_font_metrics();
+    let ui_char_w: &UiFontMetrics = ui_font_holder.as_ref();
     let header_h = ui.header_h;
     let line_h = ui.label_row_h;
     let field_h = ui.row_h;
@@ -4599,7 +4648,8 @@ fn build_workspace_icon_picker_modal(
 ) -> ModalLayout {
     let lang = input.config.resolved_language();
     let ui = input.ui_metrics();
-    let ui_char_w = input.effective_char_advance();
+    let ui_font_holder = input.effective_ui_font_metrics();
+    let ui_char_w: &UiFontMetrics = ui_font_holder.as_ref();
     let modal_scale = ui.scale.clamp(1.0, 1.45);
     let modal_rect = clamp_modal_rect(
         404.0 * modal_scale,
@@ -4762,19 +4812,14 @@ fn build_workspace_icon_picker_modal(
 }
 
 /// Wraps modal prose to fit inside `max_w` logical points using the same glyph advance
-/// model as `render_scene::emit_ui_text` (`ui_char_advance * scale * factor`).
+/// Wraps modal prose using the active UI font's measured logical advances (`UiFontMetrics`).
 fn wrap_modal_text_with_advance(
     text: &str,
     max_w: f32,
     scale: f32,
-    ui_char_advance: f32,
+    ui_font: &UiFontMetrics,
 ) -> Vec<String> {
-    let base_adv = if ui_char_advance.is_finite() && ui_char_advance > 0.0 {
-        ui_char_advance
-    } else {
-        7.5
-    };
-    let advance = (base_adv * scale).max(1.0);
+    let advance = (ui_font.cell_w * scale).max(1.0);
     if max_w <= advance || text.is_empty() {
         return if text.is_empty() {
             Vec::new()
@@ -4783,10 +4828,7 @@ fn wrap_modal_text_with_advance(
         };
     }
 
-    // Use conservative `max(1.0)` so wrapped lines fit cleanly under both monospace
-    // (where narrow ASCII glyphs still occupy 1.0 cell) and proportional UI fonts
-    // (where wide glyphs like `W`/`M` exceed 1.0).
-    let char_w = |ch: char| -> f32 { advance * ui_char_width_factor(ch).max(1.0) };
+    let char_w = |ch: char| -> f32 { ui_font.char_advance(ch, false, scale) };
     let str_w = |s: &str| -> f32 { s.chars().map(char_w).sum() };
 
     let mut lines = Vec::new();
@@ -4886,7 +4928,8 @@ fn build_confirm_delete_workspace_modal(
 ) -> ModalLayout {
     let lang = input.config.resolved_language();
     let ui = input.ui_metrics();
-    let ui_char_w = input.effective_char_advance();
+    let ui_font_holder = input.effective_ui_font_metrics();
+    let ui_char_w: &UiFontMetrics = ui_font_holder.as_ref();
     let ui_line_h = input.effective_line_height();
     let desired_w = (400.0 * ui.scale.clamp(1.0, 1.45)).max(400.0);
     let pad = 12.0_f32;
@@ -5001,7 +5044,8 @@ fn build_confirm_close_tab_modal(
 ) -> ModalLayout {
     let lang = input.config.resolved_language();
     let ui = input.ui_metrics();
-    let ui_char_w = input.effective_char_advance();
+    let ui_font_holder = input.effective_ui_font_metrics();
+    let ui_char_w: &UiFontMetrics = ui_font_holder.as_ref();
     let ui_line_h = input.effective_line_height();
     let desired_w = (460.0 * ui.scale.clamp(1.0, 1.45)).max(460.0);
     let pad = 12.0_f32;
@@ -5185,7 +5229,8 @@ fn build_confirm_close_tab_modal(
 fn build_confirm_quit_modal(input: &ModalLayoutInput<'_>, remaining_secs: u8) -> ModalLayout {
     let lang = input.config.resolved_language();
     let ui = input.ui_metrics();
-    let ui_char_w = input.effective_char_advance();
+    let ui_font_holder = input.effective_ui_font_metrics();
+    let ui_char_w: &UiFontMetrics = ui_font_holder.as_ref();
     let ui_line_h = input.effective_line_height();
     let desired_w = (480.0 * ui.scale.clamp(1.0, 1.45)).max(480.0);
     let pad = 12.0_f32;
@@ -5397,7 +5442,8 @@ fn build_confirm_quit_modal(input: &ModalLayoutInput<'_>, remaining_secs: u8) ->
 fn build_confirm_quit_stop_server_modal(input: &ModalLayoutInput<'_>) -> ModalLayout {
     let lang = input.config.resolved_language();
     let ui = input.ui_metrics();
-    let ui_char_w = input.effective_char_advance();
+    let ui_font_holder = input.effective_ui_font_metrics();
+    let ui_char_w: &UiFontMetrics = ui_font_holder.as_ref();
     let ui_line_h = input.effective_line_height();
     let desired_w = (430.0 * ui.scale.clamp(1.0, 1.45)).max(430.0);
     let pad = 12.0_f32;
@@ -5534,7 +5580,8 @@ fn build_confirm_quit_stop_server_modal(input: &ModalLayoutInput<'_>) -> ModalLa
 fn build_notice_modal(input: &ModalLayoutInput<'_>, title: &str, message: &str) -> ModalLayout {
     let lang = input.config.resolved_language();
     let ui = input.ui_metrics();
-    let ui_char_w = input.effective_char_advance();
+    let ui_font_holder = input.effective_ui_font_metrics();
+    let ui_char_w: &UiFontMetrics = ui_font_holder.as_ref();
     let ui_line_h = input.effective_line_height();
     let desired_w = (400.0 * ui.scale.clamp(1.0, 1.45)).max(400.0);
     let pad = 12.0_f32;
@@ -5624,7 +5671,12 @@ struct FooterBtnSpec {
     min_w: f32,
 }
 
-fn footer_rows_needed(specs: &[FooterBtnSpec], inner_w: f32, gap: f32, ui_char_w: f32) -> usize {
+fn footer_rows_needed(
+    specs: &[FooterBtnSpec],
+    inner_w: f32,
+    gap: f32,
+    ui_char_w: &UiFontMetrics,
+) -> usize {
     if specs.is_empty() {
         return 0;
     }
@@ -5649,7 +5701,7 @@ fn layout_footer_buttons(
     btn_h: f32,
     gap: f32,
     hovered_target: Option<&HitTarget>,
-    ui_char_w: f32,
+    ui_char_w: &UiFontMetrics,
 ) -> Vec<ModalButtonVisual> {
     if specs.is_empty() {
         return Vec::new();
@@ -5716,7 +5768,8 @@ fn build_remote_connecting_modal(
 ) -> ModalLayout {
     let lang = input.config.resolved_language();
     let ui = input.ui_metrics();
-    let ui_char_w = input.effective_char_advance();
+    let ui_font_holder = input.effective_ui_font_metrics();
+    let ui_char_w: &UiFontMetrics = ui_font_holder.as_ref();
     let desired_w = (456.0 * ui.scale.clamp(1.0, 1.45)).max(456.0);
     let pad = 14.0_f32;
     let gap = 8.0_f32;
@@ -5885,7 +5938,8 @@ fn build_remote_connect_failed_modal(
 ) -> ModalLayout {
     let lang = input.config.resolved_language();
     let ui = input.ui_metrics();
-    let ui_char_w = input.effective_char_advance();
+    let ui_font_holder = input.effective_ui_font_metrics();
+    let ui_char_w: &UiFontMetrics = ui_font_holder.as_ref();
     let desired_w = (480.0 * ui.scale.clamp(1.0, 1.45)).max(480.0);
     let pad = 14.0_f32;
     let gap = 8.0_f32;
@@ -6063,7 +6117,8 @@ fn build_remote_server_stopped_modal(
 ) -> ModalLayout {
     let lang = input.config.resolved_language();
     let ui = input.ui_metrics();
-    let ui_char_w = input.effective_char_advance();
+    let ui_font_holder = input.effective_ui_font_metrics();
+    let ui_char_w: &UiFontMetrics = ui_font_holder.as_ref();
     let (title_key, body_key) = match reason {
         RemoteStopReason::HostStopped => {
             (StrKey::RemoteStoppedHostTitle, StrKey::RemoteStoppedHostBody)
@@ -6207,7 +6262,8 @@ fn build_remote_login_modal(
 ) -> ModalLayout {
     let lang = input.config.resolved_language();
     let ui = input.ui_metrics();
-    let ui_char_w = input.effective_char_advance();
+    let ui_font_holder = input.effective_ui_font_metrics();
+    let ui_char_w: &UiFontMetrics = ui_font_holder.as_ref();
     let desired_w = (480.0 * ui.scale.clamp(1.0, 1.45)).max(480.0);
     let pad = 14.0_f32;
     let gap = 8.0_f32;

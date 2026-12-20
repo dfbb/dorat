@@ -1235,7 +1235,7 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
         scale_factor,
     )?;
     let mut metrics = renderer.font_metrics();
-    let mut ui_metrics = renderer.ui_font_metrics();
+    let mut ui_metrics = renderer.ui_font_advance_metrics();
 
     let (min_w_pt, min_h_pt) = min_desktop_window_size(
         TopBarMetrics::for_ui_font_size(local_config.ui_font_size, true),
@@ -1286,7 +1286,7 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
             ) {
                 tracing::warn!(error = %e, "failed to rebuild UI font atlas for restored screen DPI");
             } else {
-                ui_metrics = renderer.ui_font_metrics();
+                ui_metrics = renderer.ui_font_advance_metrics();
             }
         }
     } else if cascade_pt.x == 0.0 && cascade_pt.y == 0.0 {
@@ -1338,7 +1338,7 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
     let is_dark = detect_dark_appearance(&view);
     runtime.set_appearance(is_dark);
     runtime.set_power_tier(initial_power_tier);
-    runtime.set_ui_font_metrics(ui_metrics.cell_w_pt(), ui_metrics.cell_h_pt());
+    runtime.set_ui_font_metrics_table(ui_metrics);
 
     let bounds = view.bounds();
     let vp_pt = compute_terminal_viewport_pt(
@@ -1808,12 +1808,8 @@ fn sync_backing_scale_and_min_size(wid: u64) {
             new_scale,
         ) {
             Ok(()) => {
-                let ui_m = entry.renderer.ui_font_metrics();
-                Some((
-                    Arc::clone(&entry.runtime),
-                    ui_m.cell_w_pt(),
-                    ui_m.cell_h_pt(),
-                ))
+                let ui_m = entry.renderer.ui_font_advance_metrics();
+                Some((Arc::clone(&entry.runtime), ui_m))
             }
             Err(e) => {
                 tracing::warn!(error = %e, "failed to rebuild UI font atlas on DPI change");
@@ -1852,8 +1848,8 @@ fn sync_backing_scale_and_min_size(wid: u64) {
         ui_metrics_update,
     )) = resize_info
     {
-        if let Some((rt, ui_cw, ui_ch)) = ui_metrics_update {
-            rt.set_ui_font_metrics(ui_cw, ui_ch);
+        if let Some((rt, ui_m)) = ui_metrics_update {
+            rt.set_ui_font_metrics_table(ui_m);
         }
         apply_min_window_size(&window, cell_w_pt, cell_h_pt, ui_font_size, has_exit_banner);
         if !is_previewing {
@@ -2296,17 +2292,13 @@ fn apply_ui_font_preview_local(window_id: u64, preview_opt: Option<String>) {
             return None;
         }
         entry.needs_surface_repaint = true;
-        let ui_m = entry.renderer.ui_font_metrics();
-        Some((
-            Arc::clone(&entry.runtime),
-            ui_m.cell_w_pt(),
-            ui_m.cell_h_pt(),
-        ))
+        let ui_m = entry.renderer.ui_font_advance_metrics();
+        Some((Arc::clone(&entry.runtime), ui_m))
     })
     .flatten();
 
-    if let Some((rt, ui_cell_w, ui_cell_h)) = ui_metrics_update {
-        rt.set_ui_font_metrics(ui_cell_w, ui_cell_h);
+    if let Some((rt, ui_m)) = ui_metrics_update {
+        rt.set_ui_font_metrics_table(ui_m);
     }
 }
 
@@ -2359,12 +2351,8 @@ fn apply_config_change(
                 .rebuild_ui_font(&target_ui_family, cfg.ui_font_size, scale)
             {
                 Ok(()) => {
-                    let ui_m = entry.renderer.ui_font_metrics();
-                    Some((
-                        Arc::clone(&entry.runtime),
-                        ui_m.cell_w_pt(),
-                        ui_m.cell_h_pt(),
-                    ))
+                    let ui_m = entry.renderer.ui_font_advance_metrics();
+                    Some((Arc::clone(&entry.runtime), ui_m))
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "failed to rebuild CoreText UI font atlas");
@@ -2452,8 +2440,8 @@ fn apply_config_change(
         return;
     };
 
-    if let Some((rt, ui_cw, ui_ch)) = ui_metrics_update {
-        rt.set_ui_font_metrics(ui_cw, ui_ch);
+    if let Some((rt, ui_m)) = ui_metrics_update {
+        rt.set_ui_font_metrics_table(ui_m);
     }
 
     if should_rebuild_menu {

@@ -132,10 +132,10 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsRemoteLocalListenStarting => "Local Listen: http://127.0.0.1:{port} (Starting...)",
         StrKey::SettingsRemoteLocalListenOff => "Local Listen: http://127.0.0.1:{port} (Off)",
         StrKey::SettingsRemoteLocalPortLabel => "Local Port (127.0.0.1, 1..=65535)",
-        StrKey::SettingsRemoteCloudflareUrl => "Cloudflare: {url}",
-        StrKey::SettingsRemoteCloudflareDetail => "Cloudflare: {detail}",
-        StrKey::SettingsRemoteCloudflareConnecting => "Cloudflare: Connecting...",
-        StrKey::SettingsRemoteCloudflareNone => "Cloudflare: \u{2014}",
+        StrKey::SettingsRemoteCloudflareUrl => "{provider}: {url}",
+        StrKey::SettingsRemoteCloudflareDetail => "Tunnel: {detail}",
+        StrKey::SettingsRemoteCloudflareConnecting => "Tunnel: Connecting...",
+        StrKey::SettingsRemoteCloudflareNone => "Tunnel: \u{2014}",
         StrKey::SettingsRemoteCopyUrl => "Copy URL",
         StrKey::SettingsRemoteCopyToken => "Copy Token",
         StrKey::SettingsRemotePasswordLabel => "Current Password (min {min} chars)",
@@ -143,7 +143,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsRemoteRegenerate => "Regenerate",
         StrKey::SettingsRemoteAccessOn => "Remote Access: On",
         StrKey::SettingsRemoteAccessOff => "Remote Access: Off",
-        StrKey::SettingsRemoteStatusStarting => "Status: Starting local & Cloudflare...",
+        StrKey::SettingsRemoteStatusStarting => "Status: Starting local & tunnel...",
         StrKey::SettingsRemoteStatusOff => "Status: Off",
         StrKey::SettingsRemoteStatusStage => "Status: {stage} ({pct}%)",
         StrKey::SettingsRemoteStatusConnectedColo => "Status: Connected ({colo})",
@@ -302,7 +302,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::RuntimeRegeneratedPassword => {
             "Regenerated remote password (existing remote sessions revoked)"
         }
-        StrKey::RuntimeRetryingTunnel => "Retrying Cloudflare tunnel...",
+        StrKey::RuntimeRetryingTunnel => "Retrying remote tunnel...",
         StrKey::RuntimeNoTunnelLogs => "No tunnel logs to copy",
         StrKey::RuntimeCopiedTunnelLogs => "Copied {count} tunnel log line(s)",
         StrKey::RuntimeSavedGeneratedPw => "Saved (generated new remote password)",

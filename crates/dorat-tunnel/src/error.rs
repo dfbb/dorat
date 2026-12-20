@@ -86,6 +86,33 @@ pub enum TunnelError {
         should_retry: bool,
     },
 
+    /// SSH TCP connect or transport handshake failed.
+    #[error("SSH connect failed: {0}")]
+    SshConnect(String),
+
+    /// SSH server presented a host key that did not match the pinned SHA-256 fingerprint.
+    #[error("SSH host key mismatch for {provider} (got {fingerprint})")]
+    SshHostKeyMismatch {
+        provider: &'static str,
+        fingerprint: String,
+    },
+
+    /// SSH authentication failed.
+    #[error("SSH authentication failed: {0}")]
+    SshAuth(String),
+
+    /// SSH reverse-forwarding or tunnel URL discovery protocol error.
+    #[error("SSH tunnel protocol error: {0}")]
+    SshProtocol(String),
+
+    /// SSH connection, handshake, auth, or URL discovery timed out.
+    #[error("SSH tunnel attempt timed out")]
+    SshTimeout,
+
+    /// Active or standby SSH tunnel session closed unexpectedly.
+    #[error("SSH tunnel closed: {0}")]
+    SshClosed(String),
+
     /// Underlying I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

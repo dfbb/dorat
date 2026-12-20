@@ -1,11 +1,15 @@
 //! Single-port HTTP/1.1 + WebSocket remote entry for `dorat server`.
 //!
-//! Supports two explicit request transports:
+//! Supports three explicit request transports:
 //! - [`RequestTransport::LocalTcp`]: loopback-only TCP listener strictly bound to `127.0.0.1:<port>`
 //!   (no reverse-proxy header trust).
 //! - [`RequestTransport::CloudflareTunnel`]: in-process Cloudflare Quick Tunnel QUIC `DataStream`
 //!   bridge (`ServerTunnelOrigin`), which always treats traffic as HTTPS terminated at Cloudflare
 //!   Edge and strictly enforces `Origin == https://<public_hostname>`.
+//! - [`RequestTransport::SshTunnel`]: in-process SSH reverse-forwarded HTTP/1.1 stream
+//!   (`ServerTunnelOrigin::serve_http1_stream`), which always treats traffic as HTTPS terminated
+//!   at the SSH provider gateway, never trusts forwarded IP headers, and strictly enforces
+//!   `Origin == https://<public_hostname>`.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -27,8 +31,8 @@ use dorat_core::security::{
     validate_password_strength,
 };
 use dorat_tunnel::{
-    QuicBidiStream, TunnelHttpRequest, TunnelHttpResponse, TunnelOrigin, TunnelWsDecision,
-    TunnelWsRequest, TunnelWsUpgradeFn,
+    QuicBidiStream, TunnelHttpRequest, TunnelHttpResponse, TunnelIoStream, TunnelOrigin,
+    TunnelWsDecision, TunnelWsRequest, TunnelWsUpgradeFn,
 };
 use futures_util::{SinkExt, StreamExt};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
@@ -36,7 +40,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -52,6 +56,8 @@ use crate::session::{ClientOutbound, RemoteHistoryPacer, approx_frame_bytes};
 use crate::web_assets::serve_web_asset;
 
 const MAX_LOGIN_BODY_BYTES: usize = 4096;
+const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const LOGIN_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 const WS_WRITER_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 const WS_SERVER_PING_INTERVAL: Duration = Duration::from_secs(30);
@@ -68,6 +74,25 @@ pub enum RequestTransport<'a> {
     LocalTcp { peer_ip: IpAddr },
     /// In-process Cloudflare Quick Tunnel QUIC `DataStream` (`https://<public_hostname>`).
     CloudflareTunnel { public_hostname: &'a str },
+    /// In-process SSH reverse-forwarded HTTP/1.1 stream (`https://<public_hostname>`).
+    SshTunnel { public_hostname: &'a str },
+}
+
+#[derive(Debug, Clone)]
+enum OwnedRequestTransport {
+    LocalTcp { peer_ip: IpAddr },
+    SshTunnel { public_hostname: String },
+}
+
+impl OwnedRequestTransport {
+    fn as_ref(&self) -> RequestTransport<'_> {
+        match self {
+            Self::LocalTcp { peer_ip } => RequestTransport::LocalTcp { peer_ip: *peer_ip },
+            Self::SshTunnel { public_hostname } => RequestTransport::SshTunnel {
+                public_hostname: public_hostname.as_str(),
+            },
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -176,13 +201,15 @@ struct RequestSecurityContext {
     origin_valid: bool,
     is_https: bool,
     session_cookie: Option<String>,
-    /// True for `RequestTransport::CloudflareTunnel`, enforcing strict `Origin`
-    /// validation BEFORE either Cookie or `X-Remote-Password` authentication.
+    /// True for `RequestTransport::CloudflareTunnel` and `RequestTransport::SshTunnel`,
+    /// enforcing strict `Origin` validation BEFORE either Cookie or `X-Remote-Password`
+    /// authentication.
     require_origin_for_password_ws: bool,
 }
 
 /// In-process [`TunnelOrigin`] implementation bridging Cloudflare Quick Tunnel QUIC
-/// `DataStream`s directly into `dorat-server`'s transport-neutral HTTP/WS handlers.
+/// `DataStream`s and SSH reverse-forwarded HTTP/1.1 streams directly into `dorat-server`'s
+/// transport-neutral HTTP/WS handlers.
 pub struct ServerTunnelOrigin {
     manager: Arc<ServerManager>,
     shutdown_rx: watch::Receiver<bool>,
@@ -221,6 +248,26 @@ impl TunnelOrigin for ServerTunnelOrigin {
         let tunnel_shutting_down = Arc::clone(&self.tunnel_shutting_down);
         Box::pin(async move {
             handle_tunnel_websocket_request(req, manager, shutdown_rx, tunnel_shutting_down)
+        })
+    }
+
+    fn serve_http1_stream(
+        &self,
+        public_hostname: String,
+        stream: TunnelIoStream,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let manager = Arc::clone(&self.manager);
+        let shutdown_rx = self.shutdown_rx.clone();
+        let tunnel_shutting_down = Arc::clone(&self.tunnel_shutting_down);
+        Box::pin(async move {
+            serve_http1_stream(
+                stream,
+                OwnedRequestTransport::SshTunnel { public_hostname },
+                manager,
+                shutdown_rx,
+                tunnel_shutting_down,
+            )
+            .await;
         })
     }
 }
@@ -357,36 +404,68 @@ async fn serve_tcp_connection(
     stream: tokio::net::TcpStream,
     peer_addr: SocketAddr,
     manager: Arc<ServerManager>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
     http_shutting_down: Arc<AtomicBool>,
 ) {
     let _ = stream.set_nodelay(true);
+    serve_http1_stream(
+        stream,
+        OwnedRequestTransport::LocalTcp {
+            peer_ip: peer_addr.ip(),
+        },
+        manager,
+        shutdown_rx,
+        http_shutting_down,
+    )
+    .await;
+}
+
+async fn serve_http1_stream<S>(
+    stream: S,
+    transport: OwnedRequestTransport,
+    manager: Arc<ServerManager>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    shutting_down: Arc<AtomicBool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let io = TokioIo::new(stream);
-    let peer_ip = peer_addr.ip();
+    let svc_transport = transport.clone();
     let svc_mgr = Arc::clone(&manager);
     let svc_shutdown = shutdown_rx.clone();
-    let svc_http_shutting_down = Arc::clone(&http_shutting_down);
+    let svc_shutting_down = Arc::clone(&shutting_down);
 
     let service = service_fn(move |req: Request<Incoming>| {
+        let req_transport = svc_transport.clone();
         let mgr = Arc::clone(&svc_mgr);
         let ws_shutdown = svc_shutdown.clone();
-        let ws_http_shutting_down = Arc::clone(&svc_http_shutting_down);
+        let ws_shutting_down = Arc::clone(&svc_shutting_down);
         async move {
             Ok::<Response<Full<Bytes>>, Infallible>(
-                handle_http_request(req, peer_ip, mgr, ws_shutdown, ws_http_shutting_down).await,
+                handle_http_request(
+                    req,
+                    req_transport.as_ref(),
+                    mgr,
+                    ws_shutdown,
+                    ws_shutting_down,
+                )
+                .await,
             )
         }
     });
 
     let mut builder = http1::Builder::new();
-    builder.keep_alive(true);
+    builder
+        .keep_alive(true)
+        .timer(TokioTimer::new())
+        .header_read_timeout(HTTP_HEADER_READ_TIMEOUT);
     let conn = builder.serve_connection(io, service).with_upgrades();
     let mut conn = pin!(conn);
 
     tokio::select! {
         res = conn.as_mut() => {
             if let Err(e) = res {
-                tracing::debug!(peer = %peer_addr, error = %e, "remote HTTP connection closed with error");
+                tracing::debug!(?transport, error = %e, "remote HTTP connection closed with error");
             }
         }
         _ = wait_for_shutdown(&mut shutdown_rx) => {
@@ -398,14 +477,14 @@ async fn serve_tcp_connection(
 
 async fn handle_http_request(
     req: Request<Incoming>,
-    peer_ip: IpAddr,
+    transport: RequestTransport<'_>,
     manager: Arc<ServerManager>,
     shutdown_rx: watch::Receiver<bool>,
     http_shutting_down: Arc<AtomicBool>,
 ) -> Response<Full<Bytes>> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
-    let sec = extract_security_context(req.headers(), RequestTransport::LocalTcp { peer_ip }, &manager);
+    let sec = extract_security_context(req.headers(), transport, &manager);
 
     let resp = match path.as_str() {
         "/_remote/status" => handle_remote_status(&method, &sec, &manager),
@@ -622,6 +701,22 @@ fn extract_security_context(
                 require_origin_for_password_ws: true,
             }
         }
+        RequestTransport::SshTunnel { public_hostname } => {
+            let sentinel_ip = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+            let origin_valid = match single_header_str(headers, &header::ORIGIN) {
+                Ok(origin) => validate_tunnel_origin(origin, public_hostname),
+                Err(()) => false,
+            };
+
+            RequestSecurityContext {
+                peer_ip: sentinel_ip,
+                client_ip: sentinel_ip,
+                origin_valid,
+                is_https: true,
+                session_cookie,
+                require_origin_for_password_ws: true,
+            }
+        }
     }
 }
 
@@ -762,15 +857,23 @@ async fn handle_tcp_remote_login(
         return json_error_response(StatusCode::FORBIDDEN, "forbidden origin");
     }
 
-    let collected = match Limited::new(req.into_body(), MAX_LOGIN_BODY_BYTES)
-        .collect()
-        .await
+    let collected = match tokio::time::timeout(
+        LOGIN_BODY_READ_TIMEOUT,
+        Limited::new(req.into_body(), MAX_LOGIN_BODY_BYTES).collect(),
+    )
+    .await
     {
-        Ok(c) => c.to_bytes(),
-        Err(_) => {
+        Ok(Ok(c)) => c.to_bytes(),
+        Ok(Err(_)) => {
             return json_error_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "login request body too large",
+            );
+        }
+        Err(_) => {
+            return json_error_response(
+                StatusCode::REQUEST_TIMEOUT,
+                "login request body timed out",
             );
         }
     };

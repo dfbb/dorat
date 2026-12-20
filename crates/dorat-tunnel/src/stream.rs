@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
@@ -95,6 +95,13 @@ pub enum TunnelWsDecision {
     },
 }
 
+/// Bidirectional async byte stream for in-process HTTP/1.1 + WebSocket tunnel bridging.
+pub trait TunnelBiStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> TunnelBiStream for T {}
+
+/// Boxed bidirectional tunnel stream handed to [`TunnelOrigin::serve_http1_stream`].
+pub type TunnelIoStream = Box<dyn TunnelBiStream>;
+
 /// In-process origin handler seam implemented by `dorat-server`.
 pub trait TunnelOrigin: Send + Sync + 'static {
     fn handle_http(
@@ -106,6 +113,15 @@ pub trait TunnelOrigin: Send + Sync + 'static {
         &self,
         req: TunnelWsRequest,
     ) -> Pin<Box<dyn Future<Output = TunnelWsDecision> + Send>>;
+
+    /// Serves a raw HTTP/1.1 + WebSocket stream delivered over a reverse SSH tunnel channel.
+    fn serve_http1_stream(
+        &self,
+        _public_hostname: String,
+        _stream: TunnelIoStream,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async {})
+    }
 }
 
 /// Runs the `accept_bi()` serving loop for an established, registered QUIC connection

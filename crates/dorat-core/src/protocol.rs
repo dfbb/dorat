@@ -159,6 +159,26 @@ pub struct TunnelLogEntry {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelProvider {
+    Cloudflare,
+    TunnlGg,
+    TunlOnline,
+    LocalhostRun,
+}
+
+impl TunnelProvider {
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Cloudflare => "Cloudflare",
+            Self::TunnlGg => "tunnl.gg",
+            Self::TunlOnline => "tunl.online",
+            Self::LocalhostRun => "localhost.run",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum RemoteTunnelState {
@@ -170,6 +190,8 @@ pub enum RemoteTunnelState {
         detail: String,
     },
     Connected {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<TunnelProvider>,
         public_url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         edge_colo: Option<String>,
@@ -177,6 +199,8 @@ pub enum RemoteTunnelState {
         rtt_ms: Option<u32>,
     },
     Reconnecting {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<TunnelProvider>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         public_url: Option<String>,
         stage: TunnelStage,

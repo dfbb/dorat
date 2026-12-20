@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -59,8 +60,9 @@ use crate::modals::{
     build_theme_swatches, compute_modal_layout, confirm_quit_remaining_secs,
 };
 use crate::render_scene::{
-    SceneFrame, SceneRenderOpts, build_scene_with_opts, cursor_alpha_at, effective_cursor_step_ms,
-    tab_status_anim_frame_at_elapsed_scaled, tab_status_anim_step_ms_scaled,
+    SceneFrame, SceneRenderOpts, UiFontMetrics, build_scene_with_opts, cursor_alpha_at,
+    effective_cursor_step_ms, tab_status_anim_frame_at_elapsed_scaled,
+    tab_status_anim_step_ms_scaled,
 };
 use crate::runtime::ClientAction;
 use crate::text_field::TextFieldState;
@@ -486,6 +488,7 @@ pub struct WindowSessionView {
     pub ui_font_preview: Option<String>,
     pub ui_cell_w: f32,
     pub ui_cell_h: f32,
+    pub ui_font_metrics: Arc<UiFontMetrics>,
     pub active_popover: PopoverKind,
     pub active_modal: ActiveModal,
     pub inline_tab_rename: Option<InlineTabRename>,
@@ -625,6 +628,7 @@ impl WindowSessionView {
             ui_font_preview: None,
             ui_cell_w: ui_metrics.char_w,
             ui_cell_h: ui_metrics.cell_h,
+            ui_font_metrics: Arc::new(UiFontMetrics::fallback(ui_metrics.char_w, ui_metrics.cell_h)),
             active_popover: PopoverKind::None,
             active_modal,
             inline_tab_rename: None,
@@ -4346,8 +4350,16 @@ impl WindowSessionView {
             || self.ui_metrics_measured_for_size != Some(self.local_config.ui_font_size)
         {
             let ui = UiMetrics::from_font_size(self.local_config.ui_font_size);
-            self.ui_cell_w = ui.char_w;
-            self.ui_cell_h = ui.cell_h;
+            if size_changed && old_ui_font_size > 0.0 {
+                let ratio = self.local_config.ui_font_size / old_ui_font_size;
+                self.ui_font_metrics = Arc::new(self.ui_font_metrics.scaled(ratio));
+                self.ui_cell_w = self.ui_font_metrics.cell_w;
+                self.ui_cell_h = self.ui_font_metrics.cell_h;
+            } else {
+                self.ui_cell_w = ui.char_w;
+                self.ui_cell_h = ui.cell_h;
+                self.ui_font_metrics = Arc::new(UiFontMetrics::fallback(ui.char_w, ui.cell_h));
+            }
             if size_changed {
                 self.ui_metrics_measured_for_size = None;
             }
@@ -4722,10 +4734,25 @@ impl WindowSessionView {
         {
             return false;
         }
-        let changed = (self.ui_cell_w - ui_cell_w).abs() > 0.005
-            || (self.ui_cell_h - ui_cell_h).abs() > 0.005;
-        self.ui_cell_w = ui_cell_w;
-        self.ui_cell_h = ui_cell_h;
+        self.set_ui_font_metrics_table(UiFontMetrics::fallback(ui_cell_w, ui_cell_h))
+    }
+
+    /// Records the full measured per-character logical advance table for the active UI font,
+    /// bumping `dirty_gen` and returning `true` whenever metrics or advance table hash changed.
+    pub fn set_ui_font_metrics_table(&mut self, metrics: UiFontMetrics) -> bool {
+        if !metrics.cell_w.is_finite()
+            || !metrics.cell_h.is_finite()
+            || metrics.cell_w <= 0.0
+            || metrics.cell_h <= 0.0
+        {
+            return false;
+        }
+        let changed = (self.ui_cell_w - metrics.cell_w).abs() > 0.005
+            || (self.ui_cell_h - metrics.cell_h).abs() > 0.005
+            || self.ui_font_metrics.metrics_hash() != metrics.metrics_hash();
+        self.ui_cell_w = metrics.cell_w;
+        self.ui_cell_h = metrics.cell_h;
+        self.ui_font_metrics = Arc::new(metrics);
         self.ui_metrics_measured_for_size = Some(self.local_config.ui_font_size);
         if changed {
             self.mark_dirty();
@@ -5428,6 +5455,7 @@ impl WindowSessionView {
                 hovered_target: self.hovered_target.as_ref(),
                 ui_char_advance: self.ui_cell_w,
                 ui_line_height: ui_line_h,
+                ui_font_metrics: Some(&self.ui_font_metrics),
                 power_tier: self.power_tier,
             };
             compute_modal_layout(&input)
@@ -5569,6 +5597,7 @@ impl WindowSessionView {
             metrics: self.metrics,
             ui_cell_w: Some(self.ui_cell_w),
             ui_cell_h: Some(self.ui_cell_h),
+            ui_font_metrics: Some(Arc::clone(&self.ui_font_metrics)),
             initial_sync_complete: self.first_snapshot_applied,
         }
     }
@@ -5697,6 +5726,7 @@ impl WindowSessionView {
                 ui_cell_w: self.ui_cell_w,
                 ui_cell_h: self.ui_cell_h,
                 ui_font_size: self.local_config.ui_font_size,
+                ui_font_metrics: Some(Arc::clone(&self.ui_font_metrics)),
                 cursor_alpha,
                 scroll_offset_px,
                 status_anim_scale,

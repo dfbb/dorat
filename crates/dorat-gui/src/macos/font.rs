@@ -4,6 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
+use std::sync::Arc;
 
 use objc2_core_foundation::{
     CFArray, CFAttributedString, CFData, CFDictionary, CFIndex, CFNumber, CFRange, CFRetained,
@@ -15,11 +16,11 @@ use objc2_core_graphics::{
 };
 use objc2_core_text::{
     CTFont, CTFontCollection, CTFontDescriptor, CTFontManagerCreateFontDescriptorsFromData,
-    CTFontOrientation, CTFontSymbolicTraits, CTLine, CTLineBoundsOptions, CTRun,
-    kCTFontAttributeName, kCTFontFamilyNameAttribute, kCTFontSymbolicTrait,
+    CTFontOrientation, CTFontSymbolicTraits, CTLine, CTLineBoundsOptions, CTLineTruncationType,
+    CTRun, kCTFontAttributeName, kCTFontFamilyNameAttribute, kCTFontSymbolicTrait,
     kCTFontTraitsAttribute,
 };
-use dorat_client::rasterize_procedural_mask;
+use dorat_client::{UiFontMetrics, rasterize_procedural_mask};
 use dorat_core::is_nerd_font_symbol;
 use smallvec::SmallVec;
 
@@ -126,6 +127,41 @@ struct GlyphKey {
     height_px: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ShapedUiLineKey {
+    text: String,
+    bold: bool,
+    size_q: u32,
+    trunc_w_q: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct UiGlyphKey {
+    face_id: u32,
+    glyph_id: CGGlyph,
+    synth_bold: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ShapedUiGlyph {
+    pub face_id: u32,
+    pub glyph_id: CGGlyph,
+    pub synth_bold: bool,
+    pub pos_x_pt: f32,
+    pub pos_y_pt: f32,
+    pub advance_pt: f32,
+    pub is_color: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShapedUiLine {
+    pub effective_pt: f32,
+    pub ascent_px: f32,
+    pub descent_px: f32,
+    pub width_pt: f32,
+    pub glyphs: Vec<ShapedUiGlyph>,
+}
+
 #[derive(Debug, Clone)]
 struct Shelf {
     y: u32,
@@ -226,8 +262,14 @@ pub struct CoreTextFontAtlas {
     bold_italic: StyledFace,
     symbols_font: Option<CFRetained<CTFont>>,
     metrics: FontMetrics,
+    ui_font_metrics: UiFontMetrics,
     cache: HashMap<GlyphKey, AtlasEntry>,
     procedural_cache: HashMap<(char, u32, u32), AtlasEntry>,
+    ui_scaled_faces: HashMap<(bool, u32), (StyledFace, f32, f32)>,
+    ui_face_pool: Vec<(CFRetained<CTFont>, f32)>,
+    ui_face_map: HashMap<(String, u32), u32>,
+    ui_glyph_cache: HashMap<UiGlyphKey, AtlasEntry>,
+    ui_line_cache: HashMap<ShapedUiLineKey, Arc<ShapedUiLine>>,
     gray_packer: ShelfPacker,
     color_packer: ShelfPacker,
     pending_uploads: Vec<AtlasUpload>,
@@ -272,6 +314,7 @@ impl CoreTextFontAtlas {
             };
         let symbols_font = resolve_symbols_font(font_size_pt);
         let metrics = measure_metrics(&regular.font, font_size_pt, scale_factor);
+        let ui_font_metrics = measure_ui_font_metrics(&regular, &bold, metrics);
 
         Ok(Self {
             family: resolved_name,
@@ -281,8 +324,14 @@ impl CoreTextFontAtlas {
             bold_italic,
             symbols_font,
             metrics,
+            ui_font_metrics,
             cache: HashMap::with_capacity(512),
             procedural_cache: HashMap::new(),
+            ui_scaled_faces: HashMap::new(),
+            ui_face_pool: Vec::new(),
+            ui_face_map: HashMap::new(),
+            ui_glyph_cache: HashMap::with_capacity(256),
+            ui_line_cache: HashMap::with_capacity(128),
             gray_packer: ShelfPacker::new(INITIAL_ATLAS_SIZE),
             color_packer: ShelfPacker::new(INITIAL_ATLAS_SIZE),
             pending_uploads: Vec::new(),
@@ -300,6 +349,11 @@ impl CoreTextFontAtlas {
 
     pub fn metrics(&self) -> FontMetrics {
         self.metrics
+    }
+
+    /// Returns the measured per-character logical advance table for this font at `scale = 1.0`.
+    pub fn ui_font_metrics(&self) -> &UiFontMetrics {
+        &self.ui_font_metrics
     }
 
     pub fn gray_atlas_size(&self) -> u32 {
@@ -735,6 +789,7 @@ impl CoreTextFontAtlas {
             // Reached MAX_ATLAS_SIZE (4096x4096): rewind only the saturated surface cleanly.
             let is_color = kind == AtlasKind::Color;
             self.cache.retain(|_, v| v.is_color != is_color);
+            self.ui_glyph_cache.retain(|_, v| v.is_color != is_color);
             if kind == AtlasKind::Gray {
                 self.procedural_cache.clear();
             }
@@ -753,6 +808,375 @@ impl CoreTextFontAtlas {
                 }
             }
         }
+    }
+    /// Looks up or creates a scaled primary `CTFont` for `(bold, size_q)` where `size_q` is
+    /// quarter-points (`(effective_pt * 4.0).round()`), returning `(font, synthetic_bold, ascent_px, descent_px)`.
+    fn ensure_scaled_ui_face(&mut self, bold: bool, size_q: u32) -> (CFRetained<CTFont>, bool, f32, f32) {
+        if let Some((face, asc, desc)) = self.ui_scaled_faces.get(&(bold, size_q)) {
+            return (face.font.clone(), face.synthetic_bold, *asc, *desc);
+        }
+        let effective_pt = (size_q as f32 / 4.0).clamp(4.0, 128.0);
+        let base = self.face_for(bold, false);
+        let scaled = unsafe {
+            base.font
+                .copy_with_attributes(f64::from(effective_pt), ptr::null(), None)
+        };
+        let scale_factor = self.metrics.scale_factor;
+        let ascent_px = (unsafe { scaled.ascent() } as f32).max(1.0) * scale_factor;
+        let descent_px = (unsafe { scaled.descent() } as f32).max(0.0) * scale_factor;
+        let synth = base.synthetic_bold;
+        self.ui_scaled_faces.insert(
+            (bold, size_q),
+            (
+                StyledFace {
+                    font: scaled.clone(),
+                    synthetic_bold: synth,
+                },
+                ascent_px,
+                descent_px,
+            ),
+        );
+        (scaled, synth, ascent_px, descent_px)
+    }
+
+    fn intern_ui_face(&mut self, font: CFRetained<CTFont>) -> u32 {
+        let ps = unsafe { font.post_script_name() }.to_string();
+        let pt = (unsafe { font.size() } as f32).max(1.0);
+        let pt_q = (pt * 4.0).round() as u32;
+        let key = (ps, pt_q);
+        if let Some(&id) = self.ui_face_map.get(&key) {
+            return id;
+        }
+        let id = self.ui_face_pool.len() as u32;
+        self.ui_face_pool.push((font, pt));
+        self.ui_face_map.insert(key, id);
+        id
+    }
+
+    /// Shapes a complete UI text string with CoreText `CTLine` at exact `font_size_pt * scale`
+    /// (preserving authentic monospace pitch, proportional widths, GPOS kerning, combining
+    /// marks, CJK/Emoji fallback, and optional `"…"` end truncation), cached by `(text, bold, size, max_w)`.
+    pub fn shape_ui_text_run(
+        &mut self,
+        text: &str,
+        bold: bool,
+        scale: f32,
+        max_w: f32,
+        ellipsis: bool,
+    ) -> Arc<ShapedUiLine> {
+        let s = if scale.is_finite() && scale > 0.05 {
+            scale
+        } else {
+            1.0
+        };
+        let effective_pt = ((self.metrics.font_size_pt * s) * 4.0)
+            .round()
+            .clamp(16.0, 512.0)
+            / 4.0;
+        let size_q = (effective_pt * 4.0).round() as u32;
+        let trunc_w_q = if ellipsis && max_w.is_finite() && max_w > 0.0 {
+            (max_w * 4.0).round().max(1.0) as u32
+        } else {
+            0
+        };
+
+        let cache_key = ShapedUiLineKey {
+            text: text.to_string(),
+            bold,
+            size_q,
+            trunc_w_q,
+        };
+        if let Some(cached) = self.ui_line_cache.get(&cache_key) {
+            return Arc::clone(cached);
+        }
+
+        let (scaled_font, primary_synth_bold, ascent_px, descent_px) =
+            self.ensure_scaled_ui_face(bold, size_q);
+        if text.is_empty() {
+            let empty = Arc::new(ShapedUiLine {
+                effective_pt,
+                ascent_px,
+                descent_px,
+                width_pt: 0.0,
+                glyphs: Vec::new(),
+            });
+            return empty;
+        }
+
+        let cf_str = CFString::from_str(text);
+        let font_key: &CFString = unsafe { kCTFontAttributeName };
+        let font_val: &CFType = scaled_font.as_ref();
+        let attrs: CFRetained<CFDictionary<CFString, CFType>> =
+            CFDictionary::from_slices(&[font_key], &[font_val]);
+        let Some(attr_str) =
+            (unsafe { CFAttributedString::new(None, Some(&cf_str), Some(attrs.as_opaque())) })
+        else {
+            return Arc::new(ShapedUiLine {
+                effective_pt,
+                ascent_px,
+                descent_px,
+                width_pt: 0.0,
+                glyphs: Vec::new(),
+            });
+        };
+
+        let mut line = unsafe { CTLine::with_attributed_string(&attr_str) };
+        let mut line_w_pt = unsafe {
+            line.typographic_bounds(ptr::null_mut(), ptr::null_mut(), ptr::null_mut())
+        } as f32;
+
+        if trunc_w_q != 0 && line_w_pt > max_w + 0.25 {
+            let ell_cf = CFString::from_str("\u{2026}");
+            let ell_line = unsafe {
+                CFAttributedString::new(None, Some(&ell_cf), Some(attrs.as_opaque()))
+                    .map(|a| CTLine::with_attributed_string(&a))
+            };
+            if let Some(ell) = ell_line {
+                let ell_w = unsafe {
+                    ell.typographic_bounds(ptr::null_mut(), ptr::null_mut(), ptr::null_mut())
+                } as f32;
+                if max_w < ell_w {
+                    let empty = Arc::new(ShapedUiLine {
+                        effective_pt,
+                        ascent_px,
+                        descent_px,
+                        width_pt: 0.0,
+                        glyphs: Vec::new(),
+                    });
+                    if self.ui_line_cache.len() >= 512 {
+                        self.ui_line_cache.clear();
+                    }
+                    self.ui_line_cache.insert(cache_key, Arc::clone(&empty));
+                    return empty;
+                }
+                if let Some(trunc) = unsafe {
+                    line.truncated_line(f64::from(max_w), CTLineTruncationType::End, Some(&ell))
+                } {
+                    line = trunc;
+                    line_w_pt = unsafe {
+                        line.typographic_bounds(ptr::null_mut(), ptr::null_mut(), ptr::null_mut())
+                    } as f32;
+                }
+            }
+        }
+
+        let utf16_buf: Vec<u16> = text.encode_utf16().collect();
+        let runs_array: CFRetained<CFArray> = unsafe { line.glyph_runs() };
+        let run_count = runs_array.count();
+        let mut out_glyphs: Vec<ShapedUiGlyph> = Vec::with_capacity(text.chars().count());
+
+        for i in 0..run_count {
+            let raw_ptr = unsafe { runs_array.value_at_index(i) };
+            if raw_ptr.is_null() {
+                continue;
+            }
+            let run: &CTRun = unsafe { &*(raw_ptr.cast::<CTRun>()) };
+            let gcount = unsafe { run.glyph_count() };
+            if gcount <= 0 {
+                continue;
+            }
+            let count = gcount as usize;
+            let range = CFRange {
+                location: 0,
+                length: gcount,
+            };
+
+            let mut glyphs = vec![0 as CGGlyph; count];
+            let mut positions = vec![CGPoint::ZERO; count];
+            let mut advances = vec![CGSize::ZERO; count];
+            unsafe {
+                run.glyphs(range, NonNull::new_unchecked(glyphs.as_mut_ptr()));
+                run.positions(range, NonNull::new_unchecked(positions.as_mut_ptr()));
+                run.advances(range, NonNull::new_unchecked(advances.as_mut_ptr()));
+            }
+
+            let run_font: CFRetained<CTFont> = unsafe {
+                let run_attrs = run.attributes();
+                let raw_font = run_attrs.value(ptr::from_ref(font_key).cast::<c_void>());
+                if !raw_font.is_null() {
+                    let cf_ty: &CFType = &*(raw_font.cast::<CFType>());
+                    cf_ty
+                        .downcast_ref::<CTFont>()
+                        .map(CFRetained::from)
+                        .unwrap_or_else(|| scaled_font.clone())
+                } else {
+                    scaled_font.clone()
+                }
+            };
+
+            let traits = unsafe { run_font.symbolic_traits() };
+            let is_color = traits.contains(CTFontSymbolicTraits::TraitColorGlyphs);
+            let run_synth_bold = primary_synth_bold && !is_color;
+            let face_id = self.intern_ui_face(run_font.clone());
+
+            let has_notdef = glyphs.contains(&0);
+            let mut string_indices = if has_notdef {
+                let mut idx = vec![0 as CFIndex; count];
+                unsafe {
+                    run.string_indices(range, NonNull::new_unchecked(idx.as_mut_ptr()));
+                }
+                idx
+            } else {
+                Vec::new()
+            };
+
+            for j in 0..count {
+                let mut gid = glyphs[j];
+                let mut g_face_id = face_id;
+                let mut g_color = is_color;
+                let mut g_synth = run_synth_bold;
+
+                if gid == 0
+                    && let Some(&str_idx) = string_indices.get(j)
+                    && str_idx >= 0
+                    && (str_idx as usize) < utf16_buf.len()
+                {
+                    let u_idx = str_idx as usize;
+                    let ch_opt = decode_utf16_at(&utf16_buf, u_idx);
+                    if let Some(ch) = ch_opt {
+                        if is_nerd_font_symbol(ch)
+                            && let Some(sym) = self.symbols_font.as_deref()
+                        {
+                            let sym_scaled = unsafe {
+                                sym.copy_with_attributes(f64::from(effective_pt), ptr::null(), None)
+                            };
+                            if let Some(sym_gid) = font_glyph_for_char(&sym_scaled, ch) {
+                                gid = sym_gid;
+                                g_face_id = self.intern_ui_face(sym_scaled);
+                                g_color = false;
+                                g_synth = false;
+                            }
+                        }
+                        if gid == 0 {
+                            let mut buf = [0u8; 4];
+                            let s_ch = ch.encode_utf8(&mut buf);
+                            let cf_ch = CFString::from_str(s_ch);
+                            let fb = unsafe {
+                                scaled_font.for_string(
+                                    &cf_ch,
+                                    CFRange {
+                                        location: 0,
+                                        length: ch.len_utf16() as CFIndex,
+                                    },
+                                )
+                            };
+                            if let Some(fb_gid) = font_glyph_for_char(&fb, ch) {
+                                let fb_traits = unsafe { fb.symbolic_traits() };
+                                g_color =
+                                    fb_traits.contains(CTFontSymbolicTraits::TraitColorGlyphs);
+                                g_synth = primary_synth_bold && !g_color;
+                                gid = fb_gid;
+                                g_face_id = self.intern_ui_face(fb);
+                            }
+                        }
+                    }
+                }
+                let _ = &mut string_indices;
+
+                out_glyphs.push(ShapedUiGlyph {
+                    face_id: g_face_id,
+                    glyph_id: gid,
+                    synth_bold: g_synth,
+                    pos_x_pt: positions[j].x as f32,
+                    pos_y_pt: positions[j].y as f32,
+                    advance_pt: advances[j].width as f32,
+                    is_color: g_color,
+                });
+            }
+        }
+
+        let shaped = Arc::new(ShapedUiLine {
+            effective_pt,
+            ascent_px,
+            descent_px,
+            width_pt: line_w_pt.max(0.0),
+            glyphs: out_glyphs,
+        });
+        if self.ui_line_cache.len() >= 512 {
+            self.ui_line_cache.clear();
+        }
+        self.ui_line_cache
+            .insert(cache_key, Arc::clone(&shaped));
+        shaped
+    }
+
+    /// Looks up or rasterizes an individual shaped UI glyph `(face_id, glyph_id, synth_bold)`
+    /// at exact 1:1 physical pixels into the UI grayscale or color atlas.
+    pub fn get_or_insert_ui_glyph(
+        &mut self,
+        face_id: u32,
+        glyph_id: CGGlyph,
+        is_color: bool,
+        synth_bold: bool,
+    ) -> Option<AtlasEntry> {
+        let key = UiGlyphKey {
+            face_id,
+            glyph_id,
+            synth_bold,
+        };
+        if let Some(&entry) = self.ui_glyph_cache.get(&key) {
+            return Some(entry);
+        }
+        let (font, pt) = self.ui_face_pool.get(face_id as usize)?.clone();
+        let raster = rasterize_single_ct_glyph(
+            &font,
+            glyph_id,
+            is_color,
+            synth_bold,
+            pt,
+            self.metrics.scale_factor,
+        )?;
+        let asc = (unsafe { font.ascent() } as f32).max(1.0) * self.metrics.scale_factor;
+        let desc = (unsafe { font.descent() } as f32).max(0.0) * self.metrics.scale_factor;
+        if raster.width_px == 0 || raster.height_px == 0 {
+            let empty = AtlasEntry {
+                atlas_x: 0,
+                atlas_y: 0,
+                width_px: 0,
+                height_px: 0,
+                bearing_x_px: raster.bearing_x_px,
+                bearing_y_px: raster.bearing_y_px,
+                advance_px: raster.advance_px,
+                ascent_px: asc,
+                descent_px: desc,
+                is_color: raster.is_color,
+                is_mask: false,
+                fallback_per_cell: false,
+            };
+            self.ui_glyph_cache.insert(key, empty);
+            return Some(empty);
+        }
+
+        let kind = if raster.is_color {
+            AtlasKind::Color
+        } else {
+            AtlasKind::Gray
+        };
+        let (atlas_x, atlas_y) = self.pack_with_grow(kind, raster.width_px, raster.height_px)?;
+        self.pending_uploads.push(AtlasUpload {
+            kind,
+            x: atlas_x,
+            y: atlas_y,
+            w: raster.width_px,
+            h: raster.height_px,
+            bytes: raster.pixels,
+        });
+        let entry = AtlasEntry {
+            atlas_x,
+            atlas_y,
+            width_px: raster.width_px,
+            height_px: raster.height_px,
+            bearing_x_px: raster.bearing_x_px,
+            bearing_y_px: raster.bearing_y_px,
+            advance_px: raster.advance_px,
+            ascent_px: asc,
+            descent_px: desc,
+            is_color: raster.is_color,
+            is_mask: false,
+            fallback_per_cell: false,
+        };
+        self.ui_glyph_cache.insert(key, entry);
+        Some(entry)
     }
 }
 
@@ -1218,6 +1642,250 @@ fn measure_metrics(font: &CTFont, font_size_pt: f32, scale_factor: f32) -> FontM
         scale_factor,
         font_size_pt,
     }
+}
+
+fn decode_utf16_at(utf16: &[u16], idx: usize) -> Option<char> {
+    let first = *utf16.get(idx)?;
+    if (0xD800..=0xDBFF).contains(&first)
+        && let Some(&second) = utf16.get(idx + 1)
+        && (0xDC00..=0xDFFF).contains(&second)
+    {
+        let cp = 0x10000 + (((u32::from(first) - 0xD800) << 10) | (u32::from(second) - 0xDC00));
+        return char::from_u32(cp);
+    }
+    char::from_u32(u32::from(first))
+}
+
+fn measure_str_advance_pt(base_font: &CTFont, text: &str) -> f32 {
+    let utf16_len = text.encode_utf16().count() as CFIndex;
+    if utf16_len <= 0 {
+        return 0.0;
+    }
+    let cf_str = CFString::from_str(text);
+    let fb_font = unsafe {
+        base_font.for_string(
+            &cf_str,
+            CFRange {
+                location: 0,
+                length: utf16_len,
+            },
+        )
+    };
+    let font_key: &CFString = unsafe { kCTFontAttributeName };
+    let font_val: &CFType = fb_font.as_ref();
+    let attrs: CFRetained<CFDictionary<CFString, CFType>> =
+        CFDictionary::from_slices(&[font_key], &[font_val]);
+    let Some(attr_str) =
+        (unsafe { CFAttributedString::new(None, Some(&cf_str), Some(attrs.as_opaque())) })
+    else {
+        return 0.0;
+    };
+    let line = unsafe { CTLine::with_attributed_string(&attr_str) };
+    (unsafe { line.typographic_bounds(ptr::null_mut(), ptr::null_mut(), ptr::null_mut()) } as f32)
+        .max(0.0)
+}
+
+fn measure_ascii_advances(font: &CTFont, fallback_w: f32) -> [f32; 95] {
+    let mut chars_u16 = [0u16; 95];
+    for (i, slot) in chars_u16.iter_mut().enumerate() {
+        *slot = (0x20 + i) as u16;
+    }
+    let mut glyphs = [0 as CGGlyph; 95];
+    let mut advances = [CGSize::ZERO; 95];
+    unsafe {
+        font.glyphs_for_characters(
+            NonNull::new_unchecked(chars_u16.as_mut_ptr()),
+            NonNull::new_unchecked(glyphs.as_mut_ptr()),
+            95,
+        );
+        font.advances_for_glyphs(
+            CTFontOrientation::Horizontal,
+            NonNull::new_unchecked(glyphs.as_mut_ptr()),
+            advances.as_mut_ptr(),
+            95,
+        );
+    }
+    let mut out = [fallback_w; 95];
+    for i in 0..95 {
+        let w = advances[i].width as f32;
+        if glyphs[i] != 0 && w.is_finite() && w > 0.0 {
+            out[i] = w;
+        } else {
+            let ch = (0x20 + i as u8) as char;
+            let mut buf = [0u8; 4];
+            let measured = measure_str_advance_pt(font, ch.encode_utf8(&mut buf));
+            if measured.is_finite() && measured > 0.0 {
+                out[i] = measured;
+            }
+        }
+    }
+    out
+}
+
+fn measure_ui_font_metrics(
+    regular: &StyledFace,
+    bold: &StyledFace,
+    metrics: FontMetrics,
+) -> UiFontMetrics {
+    let fallback_w = metrics.cell_w_pt();
+    let ascii_regular = measure_ascii_advances(&regular.font, fallback_w);
+    let ascii_bold = measure_ascii_advances(&bold.font, fallback_w);
+    let m_adv = ascii_regular[(b'M' - 0x20) as usize];
+    let i_adv = ascii_regular[(b'i' - 0x20) as usize];
+    let zero_adv = ascii_regular[(b'0' - 0x20) as usize];
+    let is_monospace = (m_adv - i_adv).abs() <= 0.05;
+    let cell_w = if zero_adv.is_finite() && zero_adv > 0.0 {
+        zero_adv
+    } else {
+        fallback_w
+    };
+    let cell_h = metrics.cell_h_pt();
+    let wide_advance = measure_str_advance_pt(&regular.font, "中").max(cell_w);
+    let bullet_advance = measure_str_advance_pt(&regular.font, "\u{2022}").max(cell_w * 0.4);
+    let ellipsis_advance = measure_str_advance_pt(&regular.font, "\u{2026}").max(cell_w * 0.4);
+
+    UiFontMetrics {
+        cell_w,
+        cell_h,
+        is_monospace,
+        ascii_regular,
+        ascii_bold,
+        wide_advance,
+        bullet_advance,
+        ellipsis_advance,
+    }
+}
+
+fn rasterize_single_ct_glyph(
+    font: &CTFont,
+    glyph_id: CGGlyph,
+    is_color: bool,
+    synthetic_bold: bool,
+    font_size_pt: f32,
+    scale_factor: f32,
+) -> Option<RasterizedGlyph> {
+    let mut advance = [CGSize::ZERO; 1];
+    let mut rect = [CGRect::ZERO; 1];
+    let g_arr = [glyph_id];
+    unsafe {
+        font.advances_for_glyphs(
+            CTFontOrientation::Horizontal,
+            NonNull::new_unchecked(g_arr.as_ptr() as *mut CGGlyph),
+            advance.as_mut_ptr(),
+            1,
+        );
+        font.bounding_rects_for_glyphs(
+            CTFontOrientation::Default,
+            NonNull::new_unchecked(g_arr.as_ptr() as *mut CGGlyph),
+            rect.as_mut_ptr(),
+            1,
+        );
+    }
+    let advance_px = (advance[0].width as f32).max(0.0) * scale_factor;
+    if rect[0].size.width <= 0.0 || rect[0].size.height <= 0.0 {
+        return Some(RasterizedGlyph {
+            width_px: 0,
+            height_px: 0,
+            bearing_x_px: 0.0,
+            bearing_y_px: 0.0,
+            advance_px,
+            is_color,
+            pixels: Vec::new(),
+        });
+    }
+
+    let stroke_pt = if synthetic_bold && !is_color {
+        f64::from(font_size_pt) * 0.02
+    } else {
+        0.0
+    };
+    let rx0 = rect[0].origin.x - stroke_pt * 0.5;
+    let ry0 = rect[0].origin.y - stroke_pt * 0.5;
+    let rx1 = rx0 + rect[0].size.width + stroke_pt;
+    let ry1 = ry0 + rect[0].size.height + stroke_pt;
+
+    let s = f64::from(scale_factor);
+    let x0 = (rx0 * s).floor();
+    let y0 = (ry0 * s).floor();
+    let x1 = (rx1 * s).ceil();
+    let y1 = (ry1 * s).ceil();
+    let gw = (x1 - x0).max(0.0) as u32;
+    let gh = (y1 - y0).max(0.0) as u32;
+    if gw == 0 || gh == 0 || gw > MAX_GLYPH_BITMAP_DIM || gh > MAX_GLYPH_BITMAP_DIM {
+        return Some(RasterizedGlyph {
+            width_px: 0,
+            height_px: 0,
+            bearing_x_px: x0 as f32,
+            bearing_y_px: y0 as f32,
+            advance_px,
+            is_color,
+            pixels: Vec::new(),
+        });
+    }
+
+    let bytes_per_row = (gw as usize) * 4;
+    let mut bgra = vec![0u8; bytes_per_row * (gh as usize)];
+    let colorspace = CGColorSpace::new_device_rgb()?;
+    let bitmap_info =
+        CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+
+    let ctx = unsafe {
+        CGBitmapContextCreate(
+            bgra.as_mut_ptr().cast::<c_void>(),
+            gw as usize,
+            gh as usize,
+            8,
+            bytes_per_row,
+            Some(&colorspace),
+            bitmap_info,
+        )
+    }?;
+
+    CGContext::set_allows_antialiasing(Some(&ctx), true);
+    CGContext::set_should_antialias(Some(&ctx), true);
+    CGContext::set_allows_font_smoothing(Some(&ctx), true);
+    CGContext::set_should_smooth_fonts(Some(&ctx), false);
+    CGContext::set_rgb_fill_color(Some(&ctx), 1.0, 1.0, 1.0, 1.0);
+    if stroke_pt > 0.0 {
+        CGContext::set_rgb_stroke_color(Some(&ctx), 1.0, 1.0, 1.0, 1.0);
+        CGContext::set_text_drawing_mode(Some(&ctx), CGTextDrawingMode::FillStroke);
+        CGContext::set_line_width(Some(&ctx), stroke_pt);
+    }
+    CGContext::scale_ctm(Some(&ctx), s, s);
+
+    let pos = [CGPoint {
+        x: -x0 / s,
+        y: -y0 / s,
+    }];
+    unsafe {
+        font.draw_glyphs(
+            NonNull::new_unchecked(g_arr.as_ptr() as *mut CGGlyph),
+            NonNull::new_unchecked(pos.as_ptr() as *mut CGPoint),
+            1,
+            &ctx,
+        );
+    }
+    drop(ctx);
+
+    let pixels = if is_color {
+        bgra
+    } else {
+        let mut gray = Vec::with_capacity((gw as usize) * (gh as usize));
+        for px in bgra.as_chunks::<4>().0 {
+            gray.push(px[3]);
+        }
+        gray
+    };
+
+    Some(RasterizedGlyph {
+        width_px: gw,
+        height_px: gh,
+        bearing_x_px: x0 as f32,
+        bearing_y_px: y0 as f32,
+        advance_px,
+        is_color,
+        pixels,
+    })
 }
 
 struct ShapedRun {

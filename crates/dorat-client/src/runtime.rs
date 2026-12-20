@@ -47,7 +47,7 @@ use crate::modals::{
     ActiveModal, ContextMenuAction, FontBrowserTarget, ModalAction, RemoteLoginReturn,
     RemoteStopReason, SettingsCategory, SettingsFieldId, format_tunnel_log_entry,
 };
-use crate::render_scene::SceneFrame;
+use crate::render_scene::{SceneFrame, UiFontMetrics};
 use crate::session_view::{ClientViewError, ViewEffects, WindowSessionView};
 use crate::text_field::TextFieldKeyResult;
 use crate::transport::{
@@ -195,6 +195,7 @@ pub struct RenderKey {
     pub cell_h_bits: u32,
     pub ui_cell_w_q: u32,
     pub ui_cell_h_q: u32,
+    pub ui_font_metrics_hash: u64,
     pub preedit: Option<String>,
     pub config_gen: u64,
     pub status_anim_sig: u64,
@@ -230,6 +231,7 @@ impl RenderKey {
         cell_h: f32,
         ui_cell_w: f32,
         ui_cell_h: f32,
+        ui_font_metrics_hash: u64,
         preedit: Option<&str>,
         config_gen: u64,
         status_anim_sig: u64,
@@ -244,6 +246,7 @@ impl RenderKey {
             cell_h_bits: cell_h.to_bits(),
             ui_cell_w_q: quantize_ui_metric(ui_cell_w),
             ui_cell_h_q: quantize_ui_metric(ui_cell_h),
+            ui_font_metrics_hash,
             preedit: preedit.filter(|s| !s.is_empty()).map(str::to_string),
             config_gen,
             status_anim_sig,
@@ -592,13 +595,14 @@ impl ClientRuntime {
         now: Instant,
     ) -> RenderKey {
         let _ = self.advance_frame_timers_at(now);
-        let (config_gen, status_anim_sig, ui_cell_w, ui_cell_h, scroll_offset_px) = {
+        let (config_gen, status_anim_sig, ui_cell_w, ui_cell_h, ui_metrics_hash, scroll_offset_px) = {
             let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
             (
                 view.config_gen(),
                 view.status_anim_signature_at(now),
                 view.ui_cell_w,
                 view.ui_cell_h,
+                view.ui_font_metrics.metrics_hash(),
                 view.active_scroll_offset_px(),
             )
         };
@@ -611,6 +615,7 @@ impl ClientRuntime {
             cell_h,
             ui_cell_w,
             ui_cell_h,
+            ui_metrics_hash,
             preedit,
             config_gen,
             status_anim_sig,
@@ -706,6 +711,7 @@ impl ClientRuntime {
             cell_h,
             view.ui_cell_w,
             view.ui_cell_h,
+            view.ui_font_metrics.metrics_hash(),
             preedit,
             view.config_gen(),
             view.status_anim_signature_at(now),
@@ -3455,6 +3461,17 @@ impl ClientRuntime {
         let dirtied = self
             .shared
             .with_view_mut(|view| view.set_ui_font_metrics(ui_cell_w, ui_cell_h));
+        if dirtied {
+            self.shared.push_action(ClientAction::Redraw);
+            self.shared.wake();
+        }
+    }
+
+    /// Updates the full measured per-character logical advance table for the active UI font.
+    pub fn set_ui_font_metrics_table(&self, metrics: UiFontMetrics) {
+        let dirtied = self
+            .shared
+            .with_view_mut(|view| view.set_ui_font_metrics_table(metrics));
         if dirtied {
             self.shared.push_action(ClientAction::Redraw);
             self.shared.wake();
