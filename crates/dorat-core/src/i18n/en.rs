@@ -137,6 +137,7 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::SettingsRemoteCloudflareConnecting => "Tunnel: Connecting...",
         StrKey::SettingsRemoteCloudflareNone => "Tunnel: \u{2014}",
         StrKey::SettingsRemoteCopyUrl => "Copy URL",
+        StrKey::SettingsRemoteCopyFixedUrl => "Copy Fixed Access URL",
         StrKey::SettingsRemoteCopyToken => "Copy Token",
         StrKey::SettingsRemotePasswordLabel => "Current Password (min {min} chars)",
         StrKey::SettingsRemotePasswordPlaceholder => "Minimum {min} characters",
@@ -295,6 +296,8 @@ pub const fn lookup(key: StrKey) -> &'static str {
             "Copied public URL with active saved password (unsaved password edits not applied — click Apply / Save first)"
         }
         StrKey::RuntimeCopiedPublicUrl => "Copied public URL (with token)",
+        StrKey::RuntimeCopiedFixedUrl => "Copied fixed access URL to clipboard.",
+        StrKey::RuntimeFixedUrlError => "Failed to generate fixed access URL: {detail}",
         StrKey::RuntimeCopiedTokenUnsaved => {
             "Copied active saved password (unsaved password edits not applied — click Apply / Save first)"
         }
