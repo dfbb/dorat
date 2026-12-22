@@ -620,7 +620,7 @@ fn escape_json_for_script(value: &str) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
-const BOOTSTRAP_CSS: &str = r#":root{color-scheme:dark;--bg:#0d1117;--surface:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--accent-fg:#0d1117;--danger:#f85149}*{box-sizing:border-box}html,body{margin:0;padding:0;width:100%;height:100%;background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif}.boot-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}.boot-card{width:100%;max-width:380px;background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:24px;box-shadow:0 16px 48px rgba(0,0,0,.38)}.boot-brand{display:flex;align-items:center;gap:10px;margin-bottom:8px}.boot-dot{width:10px;height:10px;border-radius:50%;background:var(--accent);flex:none}.boot-title{margin:0;font-size:18px;font-weight:650;letter-spacing:.2px}.boot-sub{margin:0 0 18px;color:var(--muted);font-size:13px;line-height:1.45}.boot-label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px}.boot-input{width:100%;padding:10px 12px;border-radius:9px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-size:14px;outline:none}.boot-input:focus{border-color:var(--accent)}.boot-btn{width:100%;margin-top:12px;padding:10px 14px;border:0;border-radius:9px;background:var(--accent);color:var(--accent-fg);font-size:14px;font-weight:600;cursor:pointer}.boot-btn:disabled{opacity:.55;cursor:default}.boot-btn-sec{background:transparent;color:var(--fg);border:1px solid var(--border)}.boot-err{margin:12px 0 0;color:var(--danger);font-size:13px;line-height:1.4}.boot-meta{margin:14px 0 0;font-size:11px;color:var(--muted);word-break:break-all}[hidden]{display:none!important}"#;
+const BOOTSTRAP_CSS: &str = r#"#dorat-boot-root{color-scheme:dark;--bg:#0d1117;--surface:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--accent-fg:#0d1117;--danger:#f85149;background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif}*{box-sizing:border-box}html,body{margin:0;padding:0;width:100%;height:100%;background:#0d1117;color:#e6edf3}.boot-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}.boot-card{width:100%;max-width:380px;background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:24px;box-shadow:0 16px 48px rgba(0,0,0,.38)}.boot-brand{display:flex;align-items:center;gap:10px;margin-bottom:8px}.boot-dot{width:10px;height:10px;border-radius:50%;background:var(--accent);flex:none}.boot-title{margin:0;font-size:18px;font-weight:650;letter-spacing:.2px}.boot-sub{margin:0 0 18px;color:var(--muted);font-size:13px;line-height:1.45}.boot-label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px}.boot-input{width:100%;padding:10px 12px;border-radius:9px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-size:14px;outline:none}.boot-input:focus{border-color:var(--accent)}.boot-btn{width:100%;margin-top:12px;padding:10px 14px;border:0;border-radius:9px;background:var(--accent);color:var(--accent-fg);font-size:14px;font-weight:600;cursor:pointer}.boot-btn:disabled{opacity:.55;cursor:default}.boot-btn-sec{background:transparent;color:var(--fg);border:1px solid var(--border)}.boot-err{margin:12px 0 0;color:var(--danger);font-size:13px;line-height:1.4}.boot-meta{margin:14px 0 0;font-size:11px;color:var(--muted);word-break:break-all}[hidden]{display:none!important}"#;
 
 const BOOTSTRAP_BODY: &str = r#"<main id="dorat-boot-root" class="boot-wrap"><section class="boot-card" aria-label="Dorat Remote"><div class="boot-brand"><span class="boot-dot" aria-hidden="true"></span><h1 class="boot-title">Dorat Remote</h1></div><p id="dorat-boot-status" class="boot-sub">Discovering host endpoint...</p><form id="dorat-boot-form" hidden><label class="boot-label" for="dorat-boot-pw">Remote Password</label><input id="dorat-boot-pw" class="boot-input" type="password" autocomplete="current-password" placeholder="Enter remote password" required /><button id="dorat-boot-submit" class="boot-btn" type="submit">Connect</button></form><button id="dorat-boot-retry" class="boot-btn boot-btn-sec" type="button" hidden>Retry</button><p id="dorat-boot-error" class="boot-err" role="alert" hidden></p><p id="dorat-boot-meta" class="boot-meta" hidden></p></section></main>"#;
 
@@ -648,12 +648,14 @@ var CFG=__DORAT_CFG_JSON__;
 var DOMAIN="dorat-fixed-url-v1";
 var EXP_SKEW=60;
 var TS_FUTURE_SKEW=300;
+var FETCH_TIMEOUT_MS=8000;
 var state={origin:null,canonicalUrl:null,provider:null,sessionToken:null,theme:null,hydrated:false};
 var cachedPassword=null;
 var cachedKey=null;
 var webCryptoMode=null;
 var enc=new TextEncoder();
 var ui={
+  root:document.getElementById("dorat-boot-root"),
   status:document.getElementById("dorat-boot-status"),
   form:document.getElementById("dorat-boot-form"),
   pw:document.getElementById("dorat-boot-pw"),
@@ -665,24 +667,38 @@ var ui={
 function setStatus(t){if(ui.status)ui.status.textContent=t;}
 function setError(t){if(!ui.err)return;if(t){ui.err.textContent=t;ui.err.hidden=false;}else{ui.err.textContent="";ui.err.hidden=true;}}
 function setMeta(t){if(!ui.meta)return;if(t){ui.meta.textContent=t;ui.meta.hidden=false;}else{ui.meta.textContent="";ui.meta.hidden=true;}}
+function fetchWithTimeout(url,opts,ms){
+  var timeoutMs=ms||FETCH_TIMEOUT_MS;
+  if(typeof AbortController!=="function"){
+    return fetch(url,opts);
+  }
+  var ctrl=new AbortController();
+  var timer=setTimeout(function(){ctrl.abort();},timeoutMs);
+  var merged={};
+  if(opts){for(var k in opts){if(Object.prototype.hasOwnProperty.call(opts,k))merged[k]=opts[k];}}
+  merged.signal=ctrl.signal;
+  return fetch(url,merged).then(function(res){clearTimeout(timer);return res;},function(err){clearTimeout(timer);throw err;});
+}
 function applyTheme(theme){
   if(!theme||typeof theme!=="object")return;
   state.theme=theme;
-  var r=document.documentElement.style;
-  if(typeof theme.background==="string")r.setProperty("--bg",theme.background);
-  if(typeof theme.foreground==="string")r.setProperty("--fg",theme.foreground);
-  if(Array.isArray(theme.palette)&&typeof theme.palette[4]==="string")r.setProperty("--accent",theme.palette[4]);
-  if(Array.isArray(theme.palette)&&typeof theme.palette[1]==="string")r.setProperty("--danger",theme.palette[1]);
-  if(theme.is_dark===false){
-    r.setProperty("--surface","rgba(255,255,255,0.82)");
-    r.setProperty("--border","rgba(0,0,0,0.16)");
-    r.setProperty("--muted","rgba(0,0,0,0.62)");
-    r.setProperty("--accent-fg","#ffffff");
-  }else{
-    r.setProperty("--surface","rgba(255,255,255,0.05)");
-    r.setProperty("--border","rgba(255,255,255,0.14)");
-    r.setProperty("--muted","rgba(255,255,255,0.62)");
-    r.setProperty("--accent-fg","#0d1117");
+  if(ui.root&&ui.root.style){
+    var r=ui.root.style;
+    if(typeof theme.background==="string")r.setProperty("--bg",theme.background);
+    if(typeof theme.foreground==="string")r.setProperty("--fg",theme.foreground);
+    if(Array.isArray(theme.palette)&&typeof theme.palette[4]==="string")r.setProperty("--accent",theme.palette[4]);
+    if(Array.isArray(theme.palette)&&typeof theme.palette[1]==="string")r.setProperty("--danger",theme.palette[1]);
+    if(theme.is_dark===false){
+      r.setProperty("--surface","rgba(255,255,255,0.82)");
+      r.setProperty("--border","rgba(0,0,0,0.16)");
+      r.setProperty("--muted","rgba(0,0,0,0.62)");
+      r.setProperty("--accent-fg","#ffffff");
+    }else{
+      r.setProperty("--surface","rgba(255,255,255,0.05)");
+      r.setProperty("--border","rgba(255,255,255,0.14)");
+      r.setProperty("--muted","rgba(255,255,255,0.62)");
+      r.setProperty("--accent-fg","#0d1117");
+    }
   }
   var m=document.querySelector('meta[name="theme-color"]');
   if(m&&typeof theme.background==="string")m.setAttribute("content",theme.background);
@@ -816,7 +832,7 @@ async function discoverEndpoint(){
   var pkBytes=b64uDecode(CFG.publicKeyB64);
   if(pkBytes.length!==32)throw new Error("Invalid embedded public key");
   var pollUrl=CFG.ntfyBase.replace(/\/+$/,"")+"/"+encodeURIComponent(CFG.topicId)+"/json?poll=1&since=12h";
-  var res=await fetch(pollUrl,{cache:"no-store",mode:"cors"});
+  var res=await fetchWithTimeout(pollUrl,{cache:"no-store",mode:"cors"});
   if(!res.ok)throw new Error("ntfy poll failed (HTTP "+res.status+")");
   var text=await res.text();
   var lines=text.split(/\r?\n/);
@@ -850,24 +866,15 @@ async function discoverEndpoint(){
   if(!best)throw new Error("No valid signed tunnel endpoint found. Ensure Dorat Remote Access is running.");
   return best;
 }
-function updateBaseHref(origin){
-  var base=document.getElementById("__dorat_base__");
-  if(!base){
-    base=document.createElement("base");
-    base.id="__dorat_base__";
-    document.head.insertBefore(base,document.head.firstChild);
-  }
-  base.setAttribute("href",origin+"/");
-}
 async function fetchStatus(origin){
-  var res=await fetch(origin+"/_remote/status",{cache:"no-store",mode:"cors"});
+  var res=await fetchWithTimeout(origin+"/_remote/status",{cache:"no-store",mode:"cors"});
   if(!res.ok)throw new Error("Host status failed (HTTP "+res.status+")");
   var data=await res.json();
   if(data&&data.theme)applyTheme(data.theme);
   return data;
 }
 async function login(origin,password){
-  var res=await fetch(origin+"/_remote/login",{
+  var res=await fetchWithTimeout(origin+"/_remote/login",{
     method:"POST",
     mode:"cors",
     credentials:"omit",
@@ -879,6 +886,8 @@ async function login(origin,password){
     state.sessionToken=null;
     var e=new Error("Invalid remote password.");
     e.code="AUTH_INVALID";
+    e.status=401;
+    e.authError=true;
     throw e;
   }
   if(res.status===429){
@@ -936,7 +945,11 @@ async function hydrateApp(origin){
   if(!res.ok)throw new Error("Failed to load Dorat web app (HTTP "+res.status+")");
   var html=await res.text();
   var doc=new DOMParser().parseFromString(html,"text/html");
-  updateBaseHref(origin);
+  var docTheme=doc.documentElement&&doc.documentElement.getAttribute?doc.documentElement.getAttribute("data-theme"):null;
+  if(!docTheme)docTheme=(state.theme&&state.theme.is_dark===false)?"light":"dark";
+  if(document.documentElement&&document.documentElement.setAttribute){
+    document.documentElement.setAttribute("data-theme",docTheme);
+  }
   var stylePromises=[];
   var headNodes=Array.prototype.slice.call(doc.head.children);
   for(var i=0;i<headNodes.length;i++){
@@ -959,10 +972,15 @@ async function hydrateApp(origin){
       continue;
     }
     if(tag==="meta"){
+      var metaId=node.getAttribute("id");
       var name=node.getAttribute("name");
-      if(name){
-        var existing=document.head.querySelector('meta[name="'+name+'"]');
-        if(existing){existing.setAttribute("content",node.getAttribute("content")||"");continue;}
+      var existing=null;
+      if(metaId)existing=document.getElementById(metaId);
+      if(!existing&&name)existing=document.head.querySelector('meta[name="'+name+'"]');
+      if(existing){
+        if(metaId)existing.setAttribute("id",metaId);
+        existing.setAttribute("content",node.getAttribute("content")||"");
+        continue;
       }
       document.head.appendChild(document.importNode(node,true));
       continue;
@@ -971,11 +989,13 @@ async function hydrateApp(origin){
       document.head.appendChild(document.importNode(node,true));
     }
   }
-  var bootStyle=document.getElementById("__livecodes_styles__")||document.getElementById("__dorat_boot_style__");
   if(stylePromises.length){
     await Promise.race([Promise.all(stylePromises),new Promise(function(r){setTimeout(r,2500);})]);
   }
-  if(bootStyle)bootStyle.remove();
+  var liveBootStyle=document.getElementById("__livecodes_styles__");
+  if(liveBootStyle)liveBootStyle.remove();
+  var standaloneBootStyle=document.getElementById("__dorat_boot_style__");
+  if(standaloneBootStyle)standaloneBootStyle.remove();
   var bodyClone=doc.body.cloneNode(true);
   var scripts=Array.prototype.slice.call(bodyClone.querySelectorAll("script"));
   for(var s=0;s<scripts.length;s++)scripts[s].remove();
@@ -1007,24 +1027,31 @@ async function hydrateApp(origin){
   }
 }
 async function resolveEndpoint(opts){
-  var force=opts&&opts.forceRefresh;
+  var force=!!(opts&&opts.forceRefresh);
+  var isReconnect=!!(opts&&opts.isReconnect);
   var pw=(opts&&typeof opts.password==="string")?opts.password:cachedPassword;
   var prevOrigin=state.origin;
-  if(force||!state.origin){
-    var ep=await discoverEndpoint();
-    state.origin=ep.origin;
-    state.canonicalUrl=ep.canonical;
-    state.provider=ep.provider;
-    updateBaseHref(ep.origin);
-    if(ep.origin!==prevOrigin)state.sessionToken=null;
+  var discovered=false;
+  if(force||isReconnect||!state.origin){
+    try{
+      var ep=await discoverEndpoint();
+      discovered=true;
+      state.origin=ep.origin;
+      state.canonicalUrl=ep.canonical;
+      state.provider=ep.provider;
+      if(ep.origin!==prevOrigin)state.sessionToken=null;
+    }catch(discErr){
+      if(force||!state.origin)throw discErr;
+    }
   }
-  try{await fetchStatus(state.origin);}catch(statusErr){
-    if(!force){
+  try{
+    await fetchStatus(state.origin);
+  }catch(statusErr){
+    if(!force&&!discovered){
       var retryEp=await discoverEndpoint();
       state.origin=retryEp.origin;
       state.canonicalUrl=retryEp.canonical;
       state.provider=retryEp.provider;
-      updateBaseHref(retryEp.origin);
       if(retryEp.origin!==prevOrigin)state.sessionToken=null;
       await fetchStatus(state.origin);
     }else{
@@ -1032,7 +1059,12 @@ async function resolveEndpoint(opts){
     }
   }
   if(!state.sessionToken){
-    if(!pw)throw new Error("Password required.");
+    if(!pw){
+      var authErr=new Error("Password required.");
+      authErr.status=401;
+      authErr.authError=true;
+      throw authErr;
+    }
     await login(state.origin,pw);
   }
   return{
@@ -1045,6 +1077,7 @@ async function resolveEndpoint(opts){
 var bootstrap={
   getSessionToken:function(){return state.sessionToken;},
   setSessionToken:function(t){state.sessionToken=(typeof t==="string"&&t)?t:null;},
+  setPassword:function(pw){cachedPassword=(typeof pw==="string"&&pw)?pw:null;},
   getTheme:function(){return state.theme;},
   clearCredentials:function(){cachedPassword=null;state.sessionToken=null;},
   resolveEndpoint:resolveEndpoint

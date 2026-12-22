@@ -331,6 +331,9 @@ fn test_livecodes_url_determinism_and_no_secrets_embedded() {
     assert!(html.contains("X-Dorat-Bootstrap"));
     assert!(html.contains("dorat-fixed-url-v1"));
     assert!(html.contains("since=12h"));
+    assert!(!html.contains("__dorat_base__"), "must not inject cross-origin <base>");
+    assert!(html.contains("#dorat-boot-root{"), "bootstrap CSS must scope vars to #dorat-boot-root");
+    assert!(!html.contains(":root{"), "bootstrap CSS must not pollute :root");
 }
 
 #[test]
@@ -511,6 +514,8 @@ assert.equal(config.tools.status, "none");
 assert.equal(config.markup.language, "html");
 assert.equal(config.style.language, "css");
 assert.equal(config.script.language, "javascript");
+assert.ok(!config.script.content.includes("__dorat_base__"), "must not inject cross-origin <base>");
+assert.ok(config.style.content.startsWith("#dorat-boot-root{"), "bootstrap CSS must scope vars to #dorat-boot-root");
 assert.ok(!configJson.includes(data.seedB64), "seed must never appear in LiveCodes payload");
 
 // 3. Execute bootstrap JS in both WebCrypto-Ed25519 mode and pure-JS BigInt fallback mode
@@ -524,7 +529,10 @@ const ndjson = [
 ].join("\n");
 
 async function runBootstrapTest(disableWebCryptoEd25519) {
+  const rootStyleVars = {};
+  const docStyleVars = {};
   const els = {
+    "dorat-boot-root": { style: { setProperty(k, v) { rootStyleVars[k] = v; } } },
     "dorat-boot-status": { textContent: "", hidden: false },
     "dorat-boot-form": { hidden: true, addEventListener() {} },
     "dorat-boot-pw": { value: "", focus() {} },
@@ -541,7 +549,12 @@ async function runBootstrapTest(disableWebCryptoEd25519) {
       appendChild(el) { headChildren.push(el); },
       querySelector() { return null; },
     },
-    documentElement: { style: { setProperty() {} } },
+    documentElement: {
+      attrs: {},
+      setAttribute(k, v) { this.attrs[k] = v; },
+      getAttribute(k) { return this.attrs[k]; },
+      style: { setProperty(k, v) { docStyleVars[k] = v; } },
+    },
     getElementById(id) { return els[id] || headChildren.find((x) => x.id === id) || null; },
     querySelector() { return null; },
     createElement(tag) {
@@ -560,17 +573,27 @@ async function runBootstrapTest(disableWebCryptoEd25519) {
         : realCrypto.subtle.verify.bind(realCrypto.subtle),
     },
   };
+  let loginStatus = 200;
+  let ntfyFail = false;
+  let ntfyPolls = 0;
   const calls = [];
   const mockFetch = async (url, opts) => {
     calls.push({ url, opts });
     if (url.includes("/json?poll=1&since=12h")) {
+      ntfyPolls++;
+      assert.ok(opts && opts.signal, "discoverEndpoint must attach AbortSignal timeout");
+      if (ntfyFail) throw new Error("ntfy down");
       return { ok: true, status: 200, text: async () => ndjson };
     }
     if (url.endsWith("/_remote/status")) {
+      assert.ok(opts && opts.signal, "fetchStatus must attach AbortSignal timeout");
       return { ok: true, status: 200, json: async () => ({ ok: true, theme: { name: "Test", is_dark: true, background: "#112233", foreground: "#ddeeff", palette: ["#000","#f00","#0f0","#ff0","#00f","#f0f","#0ff","#fff"] } }) };
     }
     if (url.endsWith("/_remote/login")) {
       assert.equal(opts.headers["X-Dorat-Bootstrap"], "1");
+      if (loginStatus === 401) {
+        return { ok: false, status: 401, json: async () => ({ ok: false }) };
+      }
       return { ok: true, status: 200, json: async () => ({ ok: true, session_token: "tok-test-123" }) };
     }
     throw new Error("unexpected fetch: " + url);
@@ -580,6 +603,7 @@ async function runBootstrapTest(disableWebCryptoEd25519) {
     window: {},
     crypto: mockCrypto,
     fetch: mockFetch,
+    AbortController,
     URL,
     TextEncoder,
     Uint8Array,
@@ -600,16 +624,60 @@ async function runBootstrapTest(disableWebCryptoEd25519) {
   };
   vm.runInNewContext(config.script.content, sandbox);
   await new Promise((r) => setTimeout(r, 80));
-  assert.ok(sandbox.window.__DORAT_BOOTSTRAP__, "bootstrap global missing");
-  const resolved = await sandbox.window.__DORAT_BOOTSTRAP__.resolveEndpoint({ password: "secret-password-123" });
+  const boot = sandbox.window.__DORAT_BOOTSTRAP__;
+  assert.ok(boot, "bootstrap global missing");
+  // Theme vars scoped strictly to #dorat-boot-root, never documentElement
+  assert.equal(rootStyleVars["--bg"], "#112233");
+  assert.equal(Object.keys(docStyleVars).length, 0, "applyTheme must not write CSS vars to documentElement");
+  assert.equal("password" in boot, false, "password must never be readable on bootstrap global");
+  assert.equal(typeof boot.setPassword, "function");
+
+  // 1. Resolve with password succeeds
+  const resolved = await boot.resolveEndpoint({ password: "secret-password-123" });
   assert.equal(resolved.apiBase, "https://new-tunnel.tunnl.gg");
   assert.equal(resolved.wsUrl, "wss://new-tunnel.tunnl.gg/ws");
   assert.equal(resolved.sessionToken, "tok-test-123");
   assert.equal(resolved.theme.background, "#112233");
-  assert.equal(sandbox.window.__DORAT_BOOTSTRAP__.apiBase, "https://new-tunnel.tunnl.gg");
-  assert.equal(sandbox.window.__DORAT_BOOTSTRAP__.sessionToken, "tok-test-123");
-  sandbox.window.__DORAT_BOOTSTRAP__.setSessionToken("tok-rotated");
-  assert.equal(sandbox.window.__DORAT_BOOTSTRAP__.getSessionToken(), "tok-rotated");
+  assert.equal(boot.apiBase, "https://new-tunnel.tunnl.gg");
+  assert.equal(boot.sessionToken, "tok-test-123");
+  boot.setSessionToken("tok-rotated");
+  assert.equal(boot.getSessionToken(), "tok-rotated");
+
+  // 2. isReconnect polls ntfy first even when origin is cached
+  const pollsBeforeReconnect = ntfyPolls;
+  const reconnected = await boot.resolveEndpoint({ isReconnect: true });
+  assert.ok(ntfyPolls > pollsBeforeReconnect, "isReconnect must poll ntfy first");
+  assert.equal(reconnected.apiBase, "https://new-tunnel.tunnl.gg");
+
+  // 3. Transient ntfy failure during isReconnect falls back to reachable cached origin
+  ntfyFail = true;
+  const fallbackRes = await boot.resolveEndpoint({ isReconnect: true });
+  assert.equal(fallbackRes.apiBase, "https://new-tunnel.tunnl.gg");
+  ntfyFail = false;
+
+  // 4. clearCredentials + resolveEndpoint with no password throws status=401 & authError=true
+  boot.clearCredentials();
+  let noPwErr = null;
+  try { await boot.resolveEndpoint({ isReconnect: true }); } catch (e) { noPwErr = e; }
+  assert.ok(noPwErr, "expected auth error when password cleared");
+  assert.equal(noPwErr.status, 401);
+  assert.equal(noPwErr.authError, true);
+
+  // 5. setPassword + HTTP 401 from /_remote/login throws status=401 & authError=true & code=AUTH_INVALID
+  boot.setPassword("wrong-password");
+  loginStatus = 401;
+  let badPwErr = null;
+  try { await boot.resolveEndpoint({ isReconnect: true }); } catch (e) { badPwErr = e; }
+  assert.ok(badPwErr, "expected auth error on HTTP 401");
+  assert.equal(badPwErr.status, 401);
+  assert.equal(badPwErr.authError, true);
+  assert.equal(badPwErr.code, "AUTH_INVALID");
+  loginStatus = 200;
+
+  // 6. setPassword with new valid password recovers on next resolveEndpoint
+  boot.setPassword("rotated-password-456");
+  const recovered = await boot.resolveEndpoint({ isReconnect: true });
+  assert.equal(recovered.sessionToken, "tok-test-123");
 }
 
 (async () => {
