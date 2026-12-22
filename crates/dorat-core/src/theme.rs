@@ -42,6 +42,61 @@ impl GhosttyTheme {
     pub fn is_dark(&self) -> bool {
         is_dark_rgb(self.background)
     }
+
+    /// Converts this resolved theme into a JSON-serializable web terminal payload.
+    ///
+    /// Formats all colors as lowercase `#rrggbb` and computes `is_dark` from
+    /// `self.background` using BT.709 relative luminance
+    /// (`0.2126 * r + 0.7152 * g + 0.0722 * b < 128.0`).
+    pub fn to_web_payload(&self, name: &str) -> WebThemePayload {
+        let bg = self.background;
+        let fg = self.foreground;
+        let cursor = self.cursor_color.unwrap_or(fg);
+        let cursor_text = self.cursor_text.unwrap_or(bg);
+        let selection_bg = match self.selection_background {
+            SelectionColor::Rgb(c) => c,
+            SelectionColor::CellForeground => fg,
+            SelectionColor::CellBackground => bg,
+            SelectionColor::Default => blend_rgb(bg, fg, 0.25),
+        };
+        let selection_fg = match self.selection_foreground {
+            SelectionColor::Rgb(c) => c,
+            SelectionColor::CellForeground => fg,
+            SelectionColor::CellBackground => bg,
+            SelectionColor::Default => fg,
+        };
+        let is_dark =
+            0.2126 * f64::from(bg.r) + 0.7152 * f64::from(bg.g) + 0.0722 * f64::from(bg.b) < 128.0;
+        WebThemePayload {
+            name: name.to_string(),
+            is_dark,
+            background: rgb_to_hex(bg),
+            foreground: rgb_to_hex(fg),
+            cursor: rgb_to_hex(cursor),
+            cursor_text: rgb_to_hex(cursor_text),
+            selection_bg: rgb_to_hex(selection_bg),
+            selection_fg: rgb_to_hex(selection_fg),
+            palette: std::array::from_fn(|i| rgb_to_hex(self.palette[i])),
+        }
+    }
+}
+
+/// JSON-serializable terminal theme payload synced to remote web clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebThemePayload {
+    pub name: String,
+    pub is_dark: bool,
+    pub background: String,
+    pub foreground: String,
+    pub cursor: String,
+    pub cursor_text: String,
+    pub selection_bg: String,
+    pub selection_fg: String,
+    pub palette: [String; 16],
+}
+
+fn rgb_to_hex(rgb: Rgb) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb.r, rgb.g, rgb.b)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,6 +1,7 @@
 pub mod attachment;
 pub mod builtin_themes;
 pub mod config;
+pub mod fixed_url;
 pub mod grid;
 pub mod history_crypto;
 pub mod history_format;

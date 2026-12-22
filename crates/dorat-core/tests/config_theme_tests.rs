@@ -1575,3 +1575,88 @@ smooth_scroll = "yes"
     assert_eq!(reloaded.cursor_blink, CursorBlinkMode::Blink);
     assert!(!reloaded.smooth_scroll);
 }
+
+#[test]
+fn test_web_theme_payload_and_protocol_sync() {
+    use dorat_core::protocol::{PROTOCOL_VERSION, ServerControl, WireFrame};
+    use dorat_core::theme::WebThemePayload;
+
+    let dark = resolve_theme_spec("Catppuccin Mocha", true, &[]);
+    let dark_payload = dark.to_web_payload("Catppuccin Mocha");
+    assert_eq!(dark_payload.name, "Catppuccin Mocha");
+    assert!(dark_payload.is_dark);
+    assert!(dark_payload.background.starts_with('#'));
+    assert_eq!(dark_payload.background.len(), 7);
+    assert_eq!(dark_payload.background, dark_payload.background.to_lowercase());
+    assert_eq!(dark_payload.foreground, dark_payload.foreground.to_lowercase());
+    assert_eq!(dark_payload.cursor, dark_payload.cursor.to_lowercase());
+    assert_eq!(dark_payload.cursor_text, dark_payload.cursor_text.to_lowercase());
+    assert_eq!(dark_payload.selection_bg, dark_payload.selection_bg.to_lowercase());
+    assert_eq!(dark_payload.selection_fg, dark_payload.selection_fg.to_lowercase());
+    assert_eq!(dark_payload.palette.len(), 16);
+    for entry in &dark_payload.palette {
+        assert!(entry.starts_with('#') && entry.len() == 7);
+        assert_eq!(entry, &entry.to_lowercase());
+    }
+
+    let light = resolve_theme_spec("Catppuccin Latte", false, &[]);
+    let light_payload = light.to_web_payload("Catppuccin Latte");
+    assert_eq!(light_payload.name, "Catppuccin Latte");
+    assert!(!light_payload.is_dark);
+
+    // JSON round-trip of WebThemePayload
+    let json = serde_json::to_string(&dark_payload).unwrap();
+    let back: WebThemePayload = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, dark_payload);
+
+    // Welcome with theme serializes and round-trips cleanly
+    let welcome = ServerControl::Welcome {
+        protocol_version: PROTOCOL_VERSION,
+        vt_build_id: "vt-test".to_string(),
+        server_version: "0.1.7".to_string(),
+        server_pid: 123,
+        server_instance_id: "inst-1".to_string(),
+        resize_pull_scrollback: true,
+        scrollback_max_bytes: 1024,
+        continuation_max_bytes: 512,
+        is_local: false,
+        conpty_fallback: false,
+        client_id: 9,
+        search_url_template: None,
+        auto_attached_tab_id: None,
+        server_os: Some("linux".to_string()),
+        max_attachment_bytes: None,
+        theme: Some(dark_payload.clone()),
+    };
+    let frame = WireFrame::server_control(&welcome).unwrap();
+    assert_eq!(frame.parse_server_control().unwrap(), Some(welcome));
+
+    // Welcome with theme: None omits the `theme` field for backwards compatibility
+    let welcome_no_theme = ServerControl::Welcome {
+        protocol_version: PROTOCOL_VERSION,
+        vt_build_id: "vt-test".to_string(),
+        server_version: "0.1.7".to_string(),
+        server_pid: 123,
+        server_instance_id: "inst-1".to_string(),
+        resize_pull_scrollback: true,
+        scrollback_max_bytes: 1024,
+        continuation_max_bytes: 512,
+        is_local: false,
+        conpty_fallback: false,
+        client_id: 9,
+        search_url_template: None,
+        auto_attached_tab_id: None,
+        server_os: None,
+        max_attachment_bytes: None,
+        theme: None,
+    };
+    let raw_json = serde_json::to_string(&welcome_no_theme).unwrap();
+    assert!(!raw_json.contains("\"theme\""));
+
+    // ThemeChanged round-trips cleanly
+    let changed = ServerControl::ThemeChanged {
+        theme: light_payload,
+    };
+    let changed_frame = WireFrame::server_control(&changed).unwrap();
+    assert_eq!(changed_frame.parse_server_control().unwrap(), Some(changed));
+}

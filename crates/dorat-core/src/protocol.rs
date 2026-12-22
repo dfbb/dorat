@@ -8,6 +8,7 @@ use flate2::write::DeflateEncoder;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::theme::WebThemePayload;
 use crate::workspace::{PaneRuntimeStatus, TabAgentStatus, TabId, TabMeta, Workspace, WorkspaceId};
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -999,6 +1000,8 @@ pub enum ServerControl {
         server_os: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_attachment_bytes: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        theme: Option<WebThemePayload>,
     },
     StateSnapshot {
         workspaces: Vec<Workspace>,
@@ -1122,5 +1125,10 @@ pub enum ServerControl {
     ServerShuttingDown {
         #[serde(default)]
         reason: String,
+    },
+    /// Broadcast when the host terminal's resolved theme changes (e.g. config reload or
+    /// OS appearance transition).
+    ThemeChanged {
+        theme: WebThemePayload,
     },
 }

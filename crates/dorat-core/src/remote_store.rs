@@ -5,7 +5,10 @@ use std::sync::atomic::{Ordering, compiler_fence};
 
 use serde::{Deserialize, Serialize};
 
+use crate::fixed_url::FixedUrlIdentity;
+
 const REMOTE_LOGIN_FILE: &str = "remote_login.enc";
+const FIXED_URL_IDENTITY_FILE: &str = "fixed_url_identity.json";
 #[cfg(not(windows))]
 const REMOTE_KEY_FILE: &str = ".remote_key";
 
@@ -166,6 +169,146 @@ pub fn clear_remembered_remote_url(state_dir: &Path) -> Result<(), RemoteStoreEr
     match fs::remove_file(&enc_path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(RemoteStoreError::Io(e)),
+    }
+}
+
+/// Loads the persisted `FixedUrlIdentity` from `state_dir/fixed_url_identity.json` if present.
+///
+/// Re-verifies the Ed25519 public key against the stored seed on load and enforces private
+/// `0600` permissions on Unix. Returns `Ok(None)` when the file does not exist yet.
+/// Returns `Err` if an existing identity file is corrupt or fails key verification so a
+/// permanent user bookmark is never silently overwritten.
+pub fn load_fixed_url_identity(
+    state_dir: &Path,
+) -> Result<Option<FixedUrlIdentity>, RemoteStoreError> {
+    let path = state_dir.join(FIXED_URL_IDENTITY_FILE);
+    let mut raw = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(RemoteStoreError::Io(e)),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    let parsed: Result<FixedUrlIdentity, _> = serde_json::from_slice(&raw);
+    zeroize_bytes(&mut raw);
+    let identity = parsed.map_err(|e| RemoteStoreError::Serialize(e.to_string()))?;
+    identity
+        .validate()
+        .map_err(|e| RemoteStoreError::Crypto(format!("invalid fixed URL identity: {e}")))?;
+    Ok(Some(identity))
+}
+
+/// Loads `state_dir/fixed_url_identity.json` if it already exists, or atomically creates and
+/// persists a new identity with private `0600` permissions without ever overwriting an existing
+/// file (even under concurrent first-start races).
+pub fn load_or_create_fixed_url_identity(
+    state_dir: &Path,
+) -> Result<FixedUrlIdentity, RemoteStoreError> {
+    if let Some(existing) = load_fixed_url_identity(state_dir)? {
+        return Ok(existing);
+    }
+
+    ensure_state_dir(state_dir)?;
+    let identity = FixedUrlIdentity::generate()
+        .map_err(|e| RemoteStoreError::Crypto(format!("failed to generate identity: {e}")))?;
+    let mut json = serde_json::to_vec_pretty(&identity)
+        .map_err(|e| RemoteStoreError::Serialize(e.to_string()))?;
+    json.push(b'\n');
+
+    let write_res = write_file_create_new_atomic_private(
+        state_dir,
+        FIXED_URL_IDENTITY_FILE,
+        &json,
+    );
+    zeroize_bytes(&mut json);
+
+    match write_res {
+        Ok(true) => Ok(identity),
+        Ok(false) => load_fixed_url_identity(state_dir)?.ok_or_else(|| {
+            RemoteStoreError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "fixed URL identity disappeared after concurrent creation",
+            ))
+        }),
+        Err(e) => Err(e),
+    }
+}
+
+/// Writes `data` to a private `0600` temporary file in `dir`, syncs it, and installs it at
+/// `dir/file_name` via `hard_link` so an existing file is NEVER overwritten.
+/// Returns `Ok(true)` if newly installed, `Ok(false)` if `file_name` already existed.
+fn write_file_create_new_atomic_private(
+    dir: &Path,
+    file_name: &str,
+    data: &[u8],
+) -> Result<bool, RemoteStoreError> {
+    let pid = std::process::id();
+    let mut created: Option<(PathBuf, fs::File)> = None;
+
+    for attempt in 0u32..32 {
+        let mut rand_bytes = [0u8; 8];
+        if getrandom::fill(&mut rand_bytes).is_err() {
+            rand_bytes = (u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15)).to_le_bytes();
+        }
+        let suffix = u64::from_le_bytes(rand_bytes);
+        let tmp_path = dir.join(format!(".{file_name}.tmp.{pid}.{suffix:016x}"));
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        match opts.open(&tmp_path) {
+            Ok(file) => {
+                created = Some((tmp_path, file));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(RemoteStoreError::Io(e)),
+        }
+    }
+
+    let (tmp_path, mut tmp_file) = created.ok_or_else(|| {
+        RemoteStoreError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to create unique temporary fixed URL identity file",
+        ))
+    })?;
+
+    let write_res = (|| -> io::Result<()> {
+        tmp_file.write_all(data)?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(RemoteStoreError::Io(e));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(RemoteStoreError::Io(e));
+        }
+    }
+
+    let final_path = dir.join(file_name);
+    let link_res = fs::hard_link(&tmp_path, &final_path);
+    let _ = fs::remove_file(&tmp_path);
+    match link_res {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         Err(e) => Err(RemoteStoreError::Io(e)),
     }
 }

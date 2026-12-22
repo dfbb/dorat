@@ -989,6 +989,7 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
             auto_attached_tab_id: Some("tab-1".to_string()),
             server_os: Some("macos".to_string()),
             max_attachment_bytes: Some(10 * 1024 * 1024),
+            theme: None,
         },
         ServerControl::StateSnapshot {
             workspaces: vec![Workspace {
@@ -1148,6 +1149,7 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
             auto_attached_tab_id: None,
             server_os: None,
             max_attachment_bytes: None,
+            theme: None,
         }
     );
 
