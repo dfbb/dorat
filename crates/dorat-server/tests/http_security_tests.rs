@@ -1312,7 +1312,9 @@ async fn test_http_listener_rebind_sends_close_code_away_and_logout_sends_policy
     )
     .await;
     assert_eq!(st_status, StatusCode::OK);
-    assert_eq!(st_body.as_ref(), br#"{"authenticated":true}"#);
+    let st_json: serde_json::Value = serde_json::from_slice(&st_body).expect("status JSON");
+    assert_eq!(st_json["authenticated"], true);
+    assert!(st_json["theme"].is_object());
 
     let ws_req2 = build_ws_request(addr2, &[("Origin", &origin2), ("Cookie", &cookie_pair)]);
     let (mut ws2, _) = connect_async(ws_req2).await.expect("connect WS #2");
@@ -1466,7 +1468,10 @@ async fn test_tunnel_http_origin_and_secure_cookie() {
         ))
         .await;
     assert_eq!(status_resp.status, StatusCode::OK);
-    assert_eq!(status_resp.body.as_ref(), br#"{"authenticated":true}"#);
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&status_resp.body).expect("status JSON");
+    assert_eq!(status_json["authenticated"], true);
+    assert!(status_json["theme"].is_object());
 
     // 2. Wrong scheme, wrong host, non-443 port, null, or missing Origin -> 403 Forbidden.
     for bad_origin in [

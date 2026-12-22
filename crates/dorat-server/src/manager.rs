@@ -17,6 +17,7 @@ use dorat_core::config::{
     default_config_path, effective_scrollback_max_bytes, ensure_remote_password_populated,
     load_config_lenient,
 };
+use dorat_core::fixed_url::FixedUrlIdentity;
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
 use dorat_core::history_crypto::{HistoryCipherProvider, HistoryKeyStore, KeyStoreMode};
 use dorat_core::history_format::{
@@ -30,10 +31,11 @@ use dorat_core::protocol::{
     ResizeReason, ServerControl, TabGridSize, TunnelLogEntry, TunnelLogLevel, WireFrame,
     read_ipc_frame, write_ipc_frame,
 };
+use dorat_core::remote_store::load_or_create_fixed_url_identity;
 use dorat_core::security::{
     AuthGuard, TrustedProxy, validate_password_strength,
 };
-use dorat_core::theme::{resolve_theme_spec, resolve_theme_watch_targets};
+use dorat_core::theme::{WebThemePayload, resolve_theme_spec, resolve_theme_watch_targets};
 use dorat_core::workspace::{
     PaneRuntimeStatus, StoreError, TabAgentStatus, TabId, TabMeta, Workspace, WorkspaceId,
     WorkspaceStore, cwd_display_leaf, parse_osc7_uri_to_local_path,
@@ -56,6 +58,9 @@ use crate::agent_status::{TrackerTimerHint, is_real_user_pty_input};
 use crate::closed_tabs::{ClosedLocalTabs, ClosedTabEntry, is_remote_or_multiplexer_process};
 use crate::history::{CaptureCallback, CaptureOutcome, HistoryWriter, StateSaveCallback};
 use crate::http::{RemoteHttpHandle, ServerTunnelOrigin, spawn_remote_http};
+use crate::ntfy_sync::{
+    HttpsNtfyPublisher, NtfyPublisher, NtfySyncConfig, NtfySyncHandle, NtfySyncTarget,
+};
 use crate::session::{
     CONTINUATION_MAX_BYTES, ClientOutbound, ClientSender, IDLE_COMPRESS_AFTER,
     MAX_GLOBAL_SNAPSHOT_BYTES, SnapshotBudget, TabSession, TabStatusUpdate, create_client_outbound,
@@ -328,6 +333,10 @@ pub struct ServerManager {
     remote_tunnel_state: Mutex<RemoteTunnelState>,
     remote_tunnel_logs: Mutex<VecDeque<TunnelLogEntry>>,
     tunnel_spawner: Mutex<TunnelSpawner>,
+    fixed_url_identity: Mutex<Option<FixedUrlIdentity>>,
+    ntfy_publisher: Mutex<Arc<dyn NtfyPublisher>>,
+    ntfy_sync_config: Mutex<NtfySyncConfig>,
+    ntfy_sync: Mutex<Option<NtfySyncHandle>>,
     config_watcher: Mutex<Option<ConfigWatcherHandle>>,
     shutdown_flag: AtomicBool,
     shutdown_notify: Arc<Notify>,
@@ -524,6 +533,10 @@ impl ServerManager {
                 remote_tunnel_state: Mutex::new(RemoteTunnelState::Disabled),
                 remote_tunnel_logs: Mutex::new(VecDeque::with_capacity(MAX_TUNNEL_LOG_ENTRIES)),
                 tunnel_spawner: Mutex::new(tunnel_spawner),
+                fixed_url_identity: Mutex::new(None),
+                ntfy_publisher: Mutex::new(Arc::new(HttpsNtfyPublisher::default())),
+                ntfy_sync_config: Mutex::new(NtfySyncConfig::default()),
+                ntfy_sync: Mutex::new(None),
                 config_watcher: Mutex::new(None),
                 shutdown_flag: AtomicBool::new(false),
                 shutdown_notify: Arc::new(Notify::new()),
@@ -700,6 +713,14 @@ impl ServerManager {
 
                 if self.opts.enable_remote_http && self.remote_http.lock().await.is_none() {
                     self.rebind_remote_http(&cfg.remote).await;
+                }
+                if let Err(err) = self.ensure_fixed_url_identity() {
+                    tracing::warn!(error = %err, "failed to load or create fixed URL identity");
+                    self.append_tunnel_log(TunnelLogEntry {
+                        timestamp_secs: unix_now_secs(),
+                        level: TunnelLogLevel::Warn,
+                        message: format!("Fixed URL identity error: {err}"),
+                    });
                 }
                 if self.opts.enable_cloudflare_tunnel {
                     self.ensure_remote_tunnel_running().await;
@@ -977,6 +998,8 @@ impl ServerManager {
 
         // 1. Update theme colors, effective scrollback byte budget, dynamic `screen_max_lines`,
         //    and `HistoryWriter` settings across all authoritative terminals.
+        let old_web_theme = self.resolve_web_theme(&old_cfg);
+        let new_web_theme = self.resolve_web_theme(&new_cfg);
         let vt_theme = self.resolve_vt_theme(&new_cfg);
         let effective_sb = effective_scrollback_max_bytes(&new_cfg);
         let tabs: Vec<Arc<TabSession>> = self
@@ -1097,6 +1120,14 @@ impl ServerManager {
             }
 
             // NEVER restart an already-running tunnel when only password or local port changes.
+            if let Err(err) = self.ensure_fixed_url_identity() {
+                tracing::warn!(error = %err, "failed to load or create fixed URL identity");
+                self.append_tunnel_log(TunnelLogEntry {
+                    timestamp_secs: unix_now_secs(),
+                    level: TunnelLogLevel::Warn,
+                    message: format!("Fixed URL identity error: {err}"),
+                });
+            }
             if self.opts.enable_cloudflare_tunnel {
                 self.ensure_remote_tunnel_running().await;
             } else {
@@ -1104,7 +1135,13 @@ impl ServerManager {
             }
         }
 
-        // 4. Keep external theme directory/file watches synchronized with the latest config.
+        // 4. Broadcast web theme change after auth/session revocation so kicked clients never
+        //    receive stale post-rotation control frames, then sync external theme watches.
+        if old_web_theme != new_web_theme {
+            self.broadcast_control(&ServerControl::ThemeChanged {
+                theme: new_web_theme,
+            });
+        }
         self.sync_config_watches(&new_cfg, false);
     }
 
@@ -1121,6 +1158,7 @@ impl ServerManager {
     }
 
     async fn stop_remote_tunnel(&self) {
+        self.stop_ntfy_sync();
         self.remote_tunnel_gen.fetch_add(1, Ordering::AcqRel);
         let mut guard = self.remote_tunnel.lock().await;
         if let Some(running) = guard.take() {
@@ -1128,6 +1166,167 @@ impl ServerManager {
             let _ = running.shutdown_tx.send(true);
             running.handle.shutdown().await;
         }
+    }
+
+    fn stop_ntfy_sync(&self) {
+        let mut guard = self.ntfy_sync.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut handle) = guard.take() {
+            handle.stop();
+        }
+    }
+
+    /// Overrides the `ntfy` publisher used for dynamic fixed-URL announcements (for tests).
+    pub fn set_ntfy_publisher(&self, publisher: Arc<dyn NtfyPublisher>) {
+        *self
+            .ntfy_publisher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = publisher;
+        self.stop_ntfy_sync();
+        let state = self
+            .remote_tunnel_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.sync_ntfy_for_state(&state);
+    }
+
+    /// Overrides the `ntfy` sync timing/base URL configuration (for tests).
+    pub fn set_ntfy_sync_config(&self, cfg: NtfySyncConfig) {
+        *self
+            .ntfy_sync_config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = cfg;
+        self.stop_ntfy_sync();
+        let state = self
+            .remote_tunnel_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.sync_ntfy_for_state(&state);
+    }
+
+    /// Returns the currently loaded [`FixedUrlIdentity`], if initialized.
+    pub fn fixed_url_identity(&self) -> Option<FixedUrlIdentity> {
+        self.fixed_url_identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Returns the permanent LiveCodes bootstrap URL if the identity has been initialized.
+    pub fn fixed_url(&self) -> Option<String> {
+        self.fixed_url_identity().map(|id| id.livecodes_url())
+    }
+
+    /// Loads or creates the device's permanent [`FixedUrlIdentity`] inside `self.opts.state_dir`.
+    pub fn ensure_fixed_url_identity(&self) -> Result<FixedUrlIdentity, String> {
+        {
+            let guard = self
+                .fixed_url_identity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref existing) = *guard {
+                return Ok(existing.clone());
+            }
+        }
+        let identity = load_or_create_fixed_url_identity(&self.opts.state_dir)
+            .map_err(|e| sanitize_tunnel_log_message(&e.to_string()))?;
+        let mut guard = self
+            .fixed_url_identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(identity.clone());
+        Ok(identity)
+    }
+
+    fn sync_ntfy_for_state(&self, state: &RemoteTunnelState) {
+        if self.is_shutting_down() {
+            self.stop_ntfy_sync();
+            return;
+        }
+        match state {
+            RemoteTunnelState::Connected {
+                provider,
+                public_url,
+                ..
+            } => {
+                let target = NtfySyncTarget {
+                    public_url: public_url.clone(),
+                    provider: provider
+                        .map(|p| p.display_name())
+                        .unwrap_or("unknown")
+                        .to_string(),
+                };
+                let guard = self.ntfy_sync.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref handle) = *guard {
+                    handle.update_target(Some(target));
+                    return;
+                }
+                drop(guard);
+
+                let identity = match self.ensure_fixed_url_identity() {
+                    Ok(id) => id,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "cannot start ntfy sync: fixed URL identity unavailable");
+                        self.append_tunnel_log(TunnelLogEntry {
+                            timestamp_secs: unix_now_secs(),
+                            level: TunnelLogLevel::Warn,
+                            message: format!("Fixed URL identity error: {err}"),
+                        });
+                        return;
+                    }
+                };
+                let publisher = self
+                    .ntfy_publisher
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let sync_cfg = self
+                    .ntfy_sync_config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let weak_mgr = Weak::clone(&self.self_weak);
+                let on_log: Arc<dyn Fn(TunnelLogEntry) + Send + Sync> = Arc::new(move |entry| {
+                    if let Some(mgr) = weak_mgr.upgrade() {
+                        mgr.append_tunnel_log(entry);
+                    }
+                });
+                let Ok(rt) = tokio::runtime::Handle::try_current() else {
+                    tracing::debug!("skipping ntfy sync spawn outside Tokio runtime");
+                    return;
+                };
+                let _enter = rt.enter();
+                let handle = NtfySyncHandle::spawn(identity, publisher, sync_cfg, on_log);
+                handle.update_target(Some(target));
+                let mut guard = self.ntfy_sync.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(handle);
+            }
+            RemoteTunnelState::Disabled => {
+                self.stop_ntfy_sync();
+            }
+            RemoteTunnelState::Connecting { .. }
+            | RemoteTunnelState::Reconnecting { .. }
+            | RemoteTunnelState::Error { .. } => {
+                let guard = self.ntfy_sync.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref handle) = *guard {
+                    handle.update_target(None);
+                }
+            }
+        }
+    }
+
+    fn append_tunnel_log(&self, entry: TunnelLogEntry) {
+        let logs = {
+            let mut logs_guard = self
+                .remote_tunnel_logs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            push_tunnel_log_entry(&mut logs_guard, entry);
+            logs_guard.iter().cloned().collect::<Vec<_>>()
+        };
+        let (state, _) = self.remote_tunnel_snapshot();
+        self.broadcast_remote_tunnel_status(&state, &logs);
     }
 
     async fn ensure_remote_tunnel_running(self: &Arc<Self>) {
@@ -1225,15 +1424,18 @@ impl ServerManager {
                 false
             }
         };
-        if changed && broadcast {
-            let logs: Vec<TunnelLogEntry> = self
-                .remote_tunnel_logs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .cloned()
-                .collect();
-            self.broadcast_remote_tunnel_status(&new_state, &logs);
+        if changed {
+            self.sync_ntfy_for_state(&new_state);
+            if broadcast {
+                let logs: Vec<TunnelLogEntry> = self
+                    .remote_tunnel_logs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .cloned()
+                    .collect();
+                self.broadcast_remote_tunnel_status(&new_state, &logs);
+            }
         }
     }
 
@@ -1276,16 +1478,7 @@ impl ServerManager {
                 self.set_remote_tunnel_state(new_state, true);
             }
             TunnelEvent::Log(entry) => {
-                let logs = {
-                    let mut logs_guard = self
-                        .remote_tunnel_logs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    push_tunnel_log_entry(&mut logs_guard, entry);
-                    logs_guard.iter().cloned().collect::<Vec<_>>()
-                };
-                let (state, _) = self.remote_tunnel_snapshot();
-                self.broadcast_remote_tunnel_status(&state, &logs);
+                self.append_tunnel_log(entry);
             }
         }
     }
@@ -1704,6 +1897,7 @@ impl ServerManager {
             h.abort();
         }
 
+        self.stop_ntfy_sync();
         self.history_writer.stop_without_compacting();
         self.closed_tabs
             .lock()
@@ -2782,6 +2976,7 @@ impl ServerManager {
             auto_attached_tab_id: auto_attached_tab_id.clone(),
             server_os: Some(std::env::consts::OS.to_string()),
             max_attachment_bytes: Some(MAX_ATTACHMENT_BYTES),
+            theme: Some(self.resolve_web_theme(&cfg)),
         };
         sender.enqueue_control(&welcome);
         self.send_state_snapshot_to(client_id);
@@ -3123,6 +3318,8 @@ impl ServerManager {
             return;
         }
         let cfg = self.config();
+        let old_web_theme = self.resolve_web_theme_with_mode(&cfg, prev);
+        let new_web_theme = self.resolve_web_theme_with_mode(&cfg, dark);
         let vt_theme = self.resolve_vt_theme(&cfg);
         let effective_sb = effective_scrollback_max_bytes(&cfg);
         let tabs: Vec<Arc<TabSession>> = self
@@ -3134,6 +3331,11 @@ impl ServerManager {
             .collect();
         for tab in tabs {
             let _ = tab.apply_config_update(&vt_theme, effective_sb, cfg.history.screen_max_lines);
+        }
+        if old_web_theme != new_web_theme {
+            self.broadcast_control(&ServerControl::ThemeChanged {
+                theme: new_web_theme,
+            });
         }
     }
 
@@ -5002,6 +5204,24 @@ impl ServerManager {
         let extra_dirs = self.theme_extra_dirs();
         let theme = resolve_theme_spec(&cfg.theme, is_dark, &extra_dirs);
         ghostty_theme_to_vt(&theme)
+    }
+
+    fn resolve_web_theme_with_mode(&self, cfg: &Config, is_dark: bool) -> WebThemePayload {
+        let extra_dirs = self.theme_extra_dirs();
+        let theme = resolve_theme_spec(&cfg.theme, is_dark, &extra_dirs);
+        theme.to_web_payload(&theme.name)
+    }
+
+    /// Resolves `cfg.theme` into a serializable [`WebThemePayload`] using the active host appearance.
+    pub fn resolve_web_theme(&self, cfg: &Config) -> WebThemePayload {
+        let is_dark = self.is_dark.load(Ordering::Acquire);
+        self.resolve_web_theme_with_mode(cfg, is_dark)
+    }
+
+    /// Resolves the server's currently active configuration theme into a [`WebThemePayload`].
+    pub fn current_web_theme(&self) -> WebThemePayload {
+        let cfg = self.config();
+        self.resolve_web_theme(&cfg)
     }
 
     fn set_active_workspace_id(&self, ws_id: Option<WorkspaceId>) {

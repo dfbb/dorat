@@ -518,13 +518,16 @@ dependencies = [
  "libc",
  "notify",
  "regex-lite",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "toml",
  "tracing",
+ "webpki-roots",
  "windows 0.61.3",
 ]
 

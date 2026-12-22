@@ -21,6 +21,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use dorat_core::config::RemoteConfig;
+use dorat_core::fixed_url::{
+    LIVECODES_BASE_URL, LIVECODES_GH_PAGES_SANDBOX_ORIGIN, LIVECODES_SANDBOX_ORIGIN,
+};
 use dorat_core::protocol::{
     ClientControl, ClientKind, MAX_FRAME_LEN, ProtocolError, WireFrame, decode_wire_packet,
     encode_wire_packet, try_encode_frame,
@@ -66,6 +69,12 @@ const WS_BATCH_MAX_FRAMES: usize = 64;
 const WS_BATCH_MAX_BYTES: usize = 192 * 1024;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const IS_DIRECT_TLS: bool = false;
+const BOOTSTRAP_HEADER_NAME: &str = "x-dorat-bootstrap";
+const WS_SUBPROTOCOL_V1: &str = "dorat.v1";
+const WS_SUBPROTOCOL_TOKEN_PREFIX: &str = "dorat.token.";
+const CORS_ALLOW_METHODS: &str = "GET, HEAD, POST, OPTIONS";
+const CORS_ALLOW_HEADERS: &str = "Content-Type, Authorization, X-Dorat-Bootstrap";
+const CORS_MAX_AGE: &str = "86400";
 
 /// Explicit transport provenance for HTTP and WebSocket security policy evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,7 +207,11 @@ impl WsAuth {
 struct RequestSecurityContext {
     peer_ip: IpAddr,
     client_ip: IpAddr,
+    origin_header: Option<String>,
     origin_valid: bool,
+    bootstrap_origin_valid: bool,
+    has_bootstrap_header: bool,
+    bearer_token: Option<String>,
     is_https: bool,
     session_cookie: Option<String>,
     /// True for `RequestTransport::CloudflareTunnel` and `RequestTransport::SshTunnel`,
@@ -487,9 +500,33 @@ async fn handle_http_request(
     let sec = extract_security_context(req.headers(), transport, &manager);
 
     let resp = match path.as_str() {
-        "/_remote/status" => handle_remote_status(&method, &sec, &manager),
-        "/_remote/login" => handle_tcp_remote_login(req, &method, &sec, &manager).await,
-        "/_remote/logout" => handle_remote_logout(&method, &sec, &manager),
+        "/_remote/status" => {
+            if method == Method::OPTIONS && sec.bootstrap_origin_valid {
+                handle_cors_preflight(&sec)
+            } else {
+                let mut r = handle_remote_status(&method, &sec, &manager);
+                apply_bootstrap_cors_headers(&mut r, &sec);
+                r
+            }
+        }
+        "/_remote/login" => {
+            if method == Method::OPTIONS && sec.bootstrap_origin_valid {
+                handle_cors_preflight(&sec)
+            } else {
+                let mut r = handle_tcp_remote_login(req, &method, &sec, &manager).await;
+                apply_bootstrap_cors_headers(&mut r, &sec);
+                r
+            }
+        }
+        "/_remote/logout" => {
+            if method == Method::OPTIONS && sec.bootstrap_origin_valid {
+                handle_cors_preflight(&sec)
+            } else {
+                let mut r = handle_remote_logout(&method, &sec, &manager);
+                apply_bootstrap_cors_headers(&mut r, &sec);
+                r
+            }
+        }
         "/ws" => {
             return into_hyper_response(handle_ws_upgrade(
                 req,
@@ -501,9 +538,25 @@ async fn handle_http_request(
             ));
         }
         p if p.starts_with("/_remote/") => {
-            json_error_response(StatusCode::NOT_FOUND, "unknown remote endpoint")
+            if method == Method::OPTIONS && sec.bootstrap_origin_valid {
+                handle_cors_preflight(&sec)
+            } else {
+                let mut r = json_error_response(StatusCode::NOT_FOUND, "unknown remote endpoint");
+                apply_bootstrap_cors_headers(&mut r, &sec);
+                r
+            }
         }
-        _ => handle_static_asset(&method, &path, req.headers()),
+        _ => {
+            if method == Method::OPTIONS && sec.bootstrap_origin_valid && is_static_web_asset_path(&path) {
+                handle_cors_preflight(&sec)
+            } else {
+                let mut r = handle_static_asset(&method, &path, req.headers());
+                if is_static_web_asset_path(&path) {
+                    apply_bootstrap_cors_headers(&mut r, &sec);
+                }
+                r
+            }
+        }
     };
     into_hyper_response(resp)
 }
@@ -522,9 +575,33 @@ fn handle_tunnel_http_request(
     );
 
     match path.as_str() {
-        "/_remote/status" => handle_remote_status(&req.method, &sec, manager),
-        "/_remote/login" => handle_tunnel_remote_login(&req.method, req.body, &sec, manager),
-        "/_remote/logout" => handle_remote_logout(&req.method, &sec, manager),
+        "/_remote/status" => {
+            if req.method == Method::OPTIONS && sec.bootstrap_origin_valid {
+                handle_cors_preflight(&sec)
+            } else {
+                let mut r = handle_remote_status(&req.method, &sec, manager);
+                apply_bootstrap_cors_headers(&mut r, &sec);
+                r
+            }
+        }
+        "/_remote/login" => {
+            if req.method == Method::OPTIONS && sec.bootstrap_origin_valid {
+                handle_cors_preflight(&sec)
+            } else {
+                let mut r = handle_tunnel_remote_login(&req.method, req.body, &sec, manager);
+                apply_bootstrap_cors_headers(&mut r, &sec);
+                r
+            }
+        }
+        "/_remote/logout" => {
+            if req.method == Method::OPTIONS && sec.bootstrap_origin_valid {
+                handle_cors_preflight(&sec)
+            } else {
+                let mut r = handle_remote_logout(&req.method, &sec, manager);
+                apply_bootstrap_cors_headers(&mut r, &sec);
+                r
+            }
+        }
         "/ws" => {
             if req.method != Method::GET {
                 return method_not_allowed("GET");
@@ -535,9 +612,28 @@ fn handle_tunnel_http_request(
             json_error_response(StatusCode::BAD_REQUEST, "invalid websocket upgrade request")
         }
         p if p.starts_with("/_remote/") => {
-            json_error_response(StatusCode::NOT_FOUND, "unknown remote endpoint")
+            if req.method == Method::OPTIONS && sec.bootstrap_origin_valid {
+                handle_cors_preflight(&sec)
+            } else {
+                let mut r = json_error_response(StatusCode::NOT_FOUND, "unknown remote endpoint");
+                apply_bootstrap_cors_headers(&mut r, &sec);
+                r
+            }
         }
-        _ => handle_static_asset(&req.method, &path, &req.headers),
+        _ => {
+            if req.method == Method::OPTIONS
+                && sec.bootstrap_origin_valid
+                && is_static_web_asset_path(&path)
+            {
+                handle_cors_preflight(&sec)
+            } else {
+                let mut r = handle_static_asset(&req.method, &path, &req.headers);
+                if is_static_web_asset_path(&path) {
+                    apply_bootstrap_cors_headers(&mut r, &sec);
+                }
+                r
+            }
+        }
     }
 }
 
@@ -565,7 +661,7 @@ fn handle_tunnel_websocket_request(
         &manager,
     );
 
-    let ws_auth = match authenticate_ws_request(&req.headers, &sec, &manager) {
+    let (ws_auth, selected_subprotocol) = match authenticate_ws_request(&req.headers, &sec, &manager) {
         Ok(auth) => auth,
         Err(resp) => return TunnelWsDecision::Reject(resp),
     };
@@ -598,7 +694,7 @@ fn handle_tunnel_websocket_request(
         ));
     }
 
-    let response = build_ws_switching_protocols_response(&accept_key);
+    let response = build_ws_switching_protocols_response(&accept_key, selected_subprotocol);
     let guard = RegisteredClientGuard {
         manager: Arc::clone(&manager),
         client_id,
@@ -638,6 +734,18 @@ fn extract_security_context(
     manager: &ServerManager,
 ) -> RequestSecurityContext {
     let session_cookie = joined_cookie_header(headers).and_then(|c| extract_session_cookie(&c));
+    let origin_header = single_header_str(headers, &header::ORIGIN)
+        .ok()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let bootstrap_origin_valid = is_allowed_bootstrap_origin(origin_header.as_deref());
+    let has_bootstrap_header = single_header_str_by_name(headers, BOOTSTRAP_HEADER_NAME)
+        .ok()
+        .flatten()
+        .is_some_and(|v| v.trim() == "1");
+    let bearer_token = extract_bearer_token(headers);
 
     match transport {
         RequestTransport::LocalTcp { peer_ip } => {
@@ -673,7 +781,11 @@ fn extract_security_context(
             RequestSecurityContext {
                 peer_ip,
                 client_ip,
+                origin_header,
                 origin_valid,
+                bootstrap_origin_valid,
+                has_bootstrap_header,
+                bearer_token,
                 is_https,
                 session_cookie,
                 require_origin_for_password_ws: false,
@@ -695,7 +807,11 @@ fn extract_security_context(
             RequestSecurityContext {
                 peer_ip: sentinel_ip,
                 client_ip,
+                origin_header,
                 origin_valid,
+                bootstrap_origin_valid,
+                has_bootstrap_header,
+                bearer_token,
                 is_https: true,
                 session_cookie,
                 require_origin_for_password_ws: true,
@@ -711,13 +827,220 @@ fn extract_security_context(
             RequestSecurityContext {
                 peer_ip: sentinel_ip,
                 client_ip: sentinel_ip,
+                origin_header,
                 origin_valid,
+                bootstrap_origin_valid,
+                has_bootstrap_header,
+                bearer_token,
                 is_https: true,
                 session_cookie,
                 require_origin_for_password_ws: true,
             }
         }
     }
+}
+
+/// Validates whether an HTTP `Origin` header matches an allowed LiveCodes bootstrap sandbox.
+///
+/// Strictly permits only HTTPS port 443 origins without userinfo/path/query/fragment:
+/// - `https://livecodes-sandbox.pages.dev` (`LIVECODES_SANDBOX_ORIGIN`)
+/// - `https://live-codes.github.io` (`LIVECODES_GH_PAGES_SANDBOX_ORIGIN`)
+/// - `https://livecodes.io` (`LIVECODES_BASE_URL`)
+/// - `https://<single-dns-label>.livecodes-sandbox.pages.dev`
+pub fn is_allowed_bootstrap_origin(origin: Option<&str>) -> bool {
+    let Some(raw) = origin else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Some((scheme, authority)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return false;
+    }
+    if authority.bytes().filter(|&b| b == b':').count() > 1 {
+        return false;
+    }
+    let (host, port) = if let Some((h, p_str)) = authority.split_once(':') {
+        let Ok(p) = p_str.parse::<u16>() else {
+            return false;
+        };
+        if p == 0 {
+            return false;
+        }
+        (h, p)
+    } else {
+        (authority, 443u16)
+    };
+    if port != 443 || host.is_empty() {
+        return false;
+    }
+
+    let lower = host.to_ascii_lowercase();
+    let sandbox_host = LIVECODES_SANDBOX_ORIGIN
+        .strip_prefix("https://")
+        .unwrap_or("livecodes-sandbox.pages.dev");
+    let gh_pages_host = LIVECODES_GH_PAGES_SANDBOX_ORIGIN
+        .strip_prefix("https://")
+        .unwrap_or("live-codes.github.io");
+    let base_host = LIVECODES_BASE_URL
+        .strip_prefix("https://")
+        .unwrap_or("livecodes.io");
+
+    if lower == sandbox_host || lower == gh_pages_host || lower == base_host {
+        return true;
+    }
+
+    let suffix = format!(".{sandbox_host}");
+    if let Some(sublabel) = lower.strip_suffix(&suffix) {
+        return is_valid_single_dns_label(sublabel);
+    }
+
+    false
+}
+
+fn is_valid_single_dns_label(label: &str) -> bool {
+    if label.is_empty() || label.len() > 63 {
+        return false;
+    }
+    let bytes = label.as_bytes();
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+}
+
+fn is_static_web_asset_path(path: &str) -> bool {
+    matches!(path, "/" | "/index.html" | "/style.css")
+        || path.starts_with("/js/")
+        || path.starts_with("/vendor/")
+        || path.ends_with(".svg")
+}
+
+fn handle_cors_preflight(sec: &RequestSecurityContext) -> TunnelHttpResponse {
+    let mut headers = HeaderMap::new();
+    if let Some(ref origin) = sec.origin_header
+        && let Ok(val) = HeaderValue::from_str(origin)
+    {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+    }
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static(CORS_ALLOW_METHODS),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static(CORS_ALLOW_HEADERS),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static(CORS_MAX_AGE),
+    );
+    headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    TunnelHttpResponse::new(StatusCode::NO_CONTENT, headers, Bytes::new())
+}
+
+fn apply_bootstrap_cors_headers(resp: &mut TunnelHttpResponse, sec: &RequestSecurityContext) {
+    if !sec.bootstrap_origin_valid {
+        return;
+    }
+    if let Some(ref origin) = sec.origin_header
+        && let Ok(val) = HeaderValue::from_str(origin)
+    {
+        resp.headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+        append_vary_origin(&mut resp.headers);
+    }
+    // Zero-CSRF invariant: never emit Access-Control-Allow-Credentials.
+    resp.headers.remove(header::ACCESS_CONTROL_ALLOW_CREDENTIALS);
+}
+
+fn append_vary_origin(headers: &mut HeaderMap) {
+    if let Some(existing) = headers.get(header::VARY).and_then(|v| v.to_str().ok()) {
+        if existing
+            .split(',')
+            .any(|tok| tok.trim().eq_ignore_ascii_case("origin"))
+        {
+            return;
+        }
+        let merged = format!("{existing}, Origin");
+        if let Ok(val) = HeaderValue::from_str(&merged) {
+            headers.insert(header::VARY, val);
+        }
+    } else {
+        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    }
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
+    let raw = single_header_str(headers, &header::AUTHORIZATION).ok()??;
+    let trimmed = raw.trim();
+    let (scheme, token) = trimmed.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    if token.is_empty()
+        || token
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    Some(token.to_string())
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WsSubprotocols {
+    has_dorat_v1: bool,
+    token: Option<String>,
+    duplicate_token: bool,
+}
+
+fn parse_ws_subprotocols(headers: &HeaderMap) -> WsSubprotocols {
+    let mut out = WsSubprotocols::default();
+    for val in headers.get_all(header::SEC_WEBSOCKET_PROTOCOL) {
+        let Ok(s) = val.to_str() else {
+            continue;
+        };
+        for raw_item in s.split(',') {
+            let item = raw_item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if item == WS_SUBPROTOCOL_V1 {
+                out.has_dorat_v1 = true;
+            } else if let Some(tok) = item.strip_prefix(WS_SUBPROTOCOL_TOKEN_PREFIX) {
+                if tok.is_empty()
+                    || tok
+                        .bytes()
+                        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                {
+                    out.duplicate_token = true;
+                } else if out.token.is_some() {
+                    out.duplicate_token = true;
+                } else {
+                    out.token = Some(tok.to_string());
+                }
+            }
+        }
+    }
+    out
 }
 
 fn parse_cf_connecting_ip(raw: &str) -> Option<IpAddr> {
@@ -835,11 +1158,29 @@ fn handle_remote_status(
     if method != Method::GET {
         return method_not_allowed("GET");
     }
-    let authenticated = sec
-        .session_cookie
-        .as_deref()
-        .is_some_and(|tok| manager.auth_guard().validate_session(tok));
-    let body = format!("{{\"authenticated\":{authenticated}}}");
+    let auth = manager.auth_guard();
+    let authenticated = if sec.bootstrap_origin_valid {
+        // Zero-CSRF: cross-origin bootstrap never authenticates via cookies.
+        sec.bearer_token
+            .as_deref()
+            .is_some_and(|tok| auth.validate_session(tok))
+    } else if sec.origin_header.is_some() && !sec.origin_valid {
+        false
+    } else {
+        sec.session_cookie
+            .as_deref()
+            .is_some_and(|tok| auth.validate_session(tok))
+            || sec
+                .bearer_token
+                .as_deref()
+                .is_some_and(|tok| auth.validate_session(tok))
+    };
+    let theme = manager.current_web_theme();
+    let body = serde_json::json!({
+        "authenticated": authenticated,
+        "theme": theme,
+    })
+    .to_string();
     json_response(StatusCode::OK, body)
 }
 
@@ -852,7 +1193,7 @@ async fn handle_tcp_remote_login(
     if method != Method::POST {
         return method_not_allowed("POST");
     }
-    if !sec.origin_valid {
+    if !(sec.origin_valid || (sec.bootstrap_origin_valid && sec.has_bootstrap_header)) {
         tracing::debug!(peer_ip = %sec.peer_ip, "rejected /_remote/login due to invalid or missing Origin");
         return json_error_response(StatusCode::FORBIDDEN, "forbidden origin");
     }
@@ -890,7 +1231,7 @@ fn handle_tunnel_remote_login(
     if method != Method::POST {
         return method_not_allowed("POST");
     }
-    if !sec.origin_valid {
+    if !(sec.origin_valid || (sec.bootstrap_origin_valid && sec.has_bootstrap_header)) {
         tracing::debug!(client_ip = %sec.client_ip, "rejected tunnel /_remote/login due to invalid or missing Origin");
         return json_error_response(StatusCode::FORBIDDEN, "forbidden origin");
     }
@@ -929,10 +1270,21 @@ fn finish_remote_login(
                     );
                 }
             };
-            let cookie = format_session_cookie(&token, sec.is_https);
-            let mut resp = json_response(StatusCode::OK, r#"{"ok":true}"#.to_string());
-            if let Ok(val) = HeaderValue::from_str(&cookie) {
-                resp.headers.insert(header::SET_COOKIE, val);
+            let body = if sec.has_bootstrap_header {
+                serde_json::json!({
+                    "ok": true,
+                    "session_token": token,
+                })
+                .to_string()
+            } else {
+                r#"{"ok":true}"#.to_string()
+            };
+            let mut resp = json_response(StatusCode::OK, body);
+            if sec.origin_valid {
+                let cookie = format_session_cookie(&token, sec.is_https);
+                if let Ok(val) = HeaderValue::from_str(&cookie) {
+                    resp.headers.insert(header::SET_COOKIE, val);
+                }
             }
             resp
         }
@@ -959,21 +1311,30 @@ fn handle_remote_logout(
     if method != Method::POST {
         return method_not_allowed("POST");
     }
-    if !sec.origin_valid {
+    if !(sec.origin_valid || sec.bootstrap_origin_valid) {
         tracing::debug!(peer_ip = %sec.peer_ip, "rejected /_remote/logout due to invalid or missing Origin");
         return json_error_response(StatusCode::FORBIDDEN, "forbidden origin");
     }
 
-    if let Some(ref token) = sec.session_cookie {
+    if sec.origin_valid
+        && let Some(ref token) = sec.session_cookie
+    {
         manager.auth_guard().revoke_session(token);
         let kicked = manager.kick_remote_clients(Some(token));
-        tracing::debug!(kicked, "logged out remote session and disconnected active WebSockets");
+        tracing::debug!(kicked, "logged out remote cookie session and disconnected active WebSockets");
+    }
+    if let Some(ref token) = sec.bearer_token {
+        manager.auth_guard().revoke_session(token);
+        let kicked = manager.kick_remote_clients(Some(token));
+        tracing::debug!(kicked, "logged out remote bearer session and disconnected active WebSockets");
     }
 
-    let clear_cookie = format_clear_session_cookie(sec.is_https);
     let mut resp = json_response(StatusCode::OK, r#"{"ok":true}"#.to_string());
-    if let Ok(val) = HeaderValue::from_str(&clear_cookie) {
-        resp.headers.insert(header::SET_COOKIE, val);
+    if sec.origin_valid {
+        let clear_cookie = format_clear_session_cookie(sec.is_https);
+        if let Ok(val) = HeaderValue::from_str(&clear_cookie) {
+            resp.headers.insert(header::SET_COOKIE, val);
+        }
     }
     resp
 }
@@ -982,28 +1343,26 @@ fn authenticate_ws_request(
     headers: &HeaderMap,
     sec: &RequestSecurityContext,
     manager: &ServerManager,
-) -> Result<WsAuth, TunnelHttpResponse> {
-    // Over CloudflareTunnel, strict Origin validation runs UNIFORMLY before checking
-    // either Cookie or X-Remote-Password (even when X-Remote-Password is provided).
-    if sec.require_origin_for_password_ws && !sec.origin_valid {
-        tracing::debug!(
-            client_ip = %sec.client_ip,
-            "rejected tunnel /ws due to invalid or missing Origin"
-        );
-        return Err(json_error_response(StatusCode::FORBIDDEN, "forbidden origin"));
-    }
+) -> Result<(WsAuth, Option<&'static str>), TunnelHttpResponse> {
+    let subprotocols = parse_ws_subprotocols(headers);
 
-    // Dual-path authentication:
-    // 1. If X-Remote-Password header is present -> verify with rate limiting and NEVER fall back to Cookie!
-    // 2. Otherwise -> require strict Origin + valid session Cookie.
+    // 1. If X-Remote-Password header is present -> strict Origin check on tunnels,
+    //    verify password with rate limiting, and NEVER fall back to Cookie or subprotocol!
     if headers.contains_key(REMOTE_PASSWORD_HEADER) {
+        if sec.require_origin_for_password_ws && !sec.origin_valid {
+            tracing::debug!(
+                client_ip = %sec.client_ip,
+                "rejected tunnel /ws due to invalid or missing Origin"
+            );
+            return Err(json_error_response(StatusCode::FORBIDDEN, "forbidden origin"));
+        }
         let candidate = match single_header_str_by_name(headers, REMOTE_PASSWORD_HEADER) {
             Ok(Some(pw)) => pw,
             // Duplicate or non-UTF-8 password headers must still fail auth + count against rate limits.
             _ => "",
         };
         match manager.auth_guard().verify_password(sec.client_ip, candidate) {
-            AuthResult::Allowed => Ok(WsAuth::RemoteDesktop),
+            AuthResult::Allowed => Ok((WsAuth::RemoteDesktop, None)),
             AuthResult::InvalidPassword => {
                 tracing::debug!(
                     client_ip = %sec.client_ip,
@@ -1023,7 +1382,38 @@ fn authenticate_ws_request(
                 Err(rate_limited_response(retry_after_secs))
             }
         }
+    } else if subprotocols.duplicate_token || subprotocols.token.is_some() {
+        // 2. Subprotocol token auth (`dorat.token.<session_token>`) allowed for both
+        //    same-origin and verified LiveCodes bootstrap origins; NEVER falls back to Cookie!
+        if !(sec.origin_valid || sec.bootstrap_origin_valid) {
+            tracing::debug!(
+                peer_ip = %sec.peer_ip,
+                "rejected subprotocol /ws due to invalid or missing Origin"
+            );
+            return Err(json_error_response(StatusCode::FORBIDDEN, "forbidden origin"));
+        }
+        if subprotocols.duplicate_token {
+            return Err(json_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid websocket subprotocol token",
+            ));
+        }
+        let Some(token) = subprotocols.token else {
+            return Err(json_error_response(
+                StatusCode::UNAUTHORIZED,
+                "missing session token",
+            ));
+        };
+        if !manager.auth_guard().validate_session(&token) {
+            return Err(json_error_response(
+                StatusCode::UNAUTHORIZED,
+                "invalid or expired session",
+            ));
+        }
+        let selected = subprotocols.has_dorat_v1.then_some(WS_SUBPROTOCOL_V1);
+        Ok((WsAuth::Web { session_token: token }, selected))
     } else {
+        // 3. Cookie auth strictly requires exact same-origin validation (never bootstrap origins).
         if !sec.origin_valid {
             tracing::debug!(peer_ip = %sec.peer_ip, "rejected cookie /ws due to invalid or missing Origin");
             return Err(json_error_response(StatusCode::FORBIDDEN, "forbidden origin"));
@@ -1040,9 +1430,13 @@ fn authenticate_ws_request(
                 "invalid or expired session",
             ));
         }
-        Ok(WsAuth::Web {
-            session_token: token.clone(),
-        })
+        let selected = subprotocols.has_dorat_v1.then_some(WS_SUBPROTOCOL_V1);
+        Ok((
+            WsAuth::Web {
+                session_token: token.clone(),
+            },
+            selected,
+        ))
     }
 }
 
@@ -1058,10 +1452,11 @@ fn handle_ws_upgrade(
         return method_not_allowed("GET");
     }
 
-    let ws_auth = match authenticate_ws_request(req.headers(), sec, &manager) {
-        Ok(auth) => auth,
-        Err(resp) => return resp,
-    };
+    let (ws_auth, selected_subprotocol) =
+        match authenticate_ws_request(req.headers(), sec, &manager) {
+            Ok(auth) => auth,
+            Err(resp) => return resp,
+        };
 
     // Validate RFC 6455 upgrade headers (requiring hop-by-hop Connection/Upgrade on LocalTcp).
     let ws_key = match validate_ws_upgrade_headers(req.headers(), true) {
@@ -1119,15 +1514,23 @@ fn handle_ws_upgrade(
         }
     });
 
-    build_ws_switching_protocols_response(&accept_key)
+    build_ws_switching_protocols_response(&accept_key, selected_subprotocol)
 }
 
-fn build_ws_switching_protocols_response(accept_key: &str) -> TunnelHttpResponse {
+fn build_ws_switching_protocols_response(
+    accept_key: &str,
+    selected_subprotocol: Option<&str>,
+) -> TunnelHttpResponse {
     let mut headers = HeaderMap::new();
     headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
     headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
     if let Ok(val) = HeaderValue::from_str(accept_key) {
         headers.insert(header::SEC_WEBSOCKET_ACCEPT, val);
+    }
+    if let Some(proto) = selected_subprotocol
+        && let Ok(val) = HeaderValue::from_str(proto)
+    {
+        headers.insert(header::SEC_WEBSOCKET_PROTOCOL, val);
     }
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
