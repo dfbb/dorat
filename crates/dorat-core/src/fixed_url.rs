@@ -832,8 +832,17 @@ async function verifyEd25519(pkBytes,msgBytes,sigBytes){
   return ed25519VerifyFallback(pkBytes,msgBytes,sigBytes);
 }
 async function discoverEndpoint(){
-  var pkBytes=b64uDecode(CFG.publicKeyB64);
-  if(pkBytes.length!==32)throw new Error("Invalid embedded public key");
+  var pkBytes;
+  try{pkBytes=b64uDecode(CFG.publicKeyB64);}catch(_e){
+    var badPkErr=new Error("Invalid embedded public key");
+    badPkErr.code="FATAL_CONFIG";
+    throw badPkErr;
+  }
+  if(pkBytes.length!==32){
+    var badLenErr=new Error("Invalid embedded public key");
+    badLenErr.code="FATAL_CONFIG";
+    throw badLenErr;
+  }
   var pollUrl=CFG.ntfyBase.replace(/\/+$/,"")+"/"+encodeURIComponent(CFG.topicId)+"/json?poll=1&since=12h";
   var res=await fetchWithTimeout(pollUrl,{cache:"no-store",mode:"cors"});
   if(!res.ok)throw new Error("ntfy poll failed (HTTP "+res.status+")");
@@ -1130,15 +1139,19 @@ async function initDiscovery(opts){
     ui.pw.focus();
   }catch(err){
     if(state.hydrated)return;
-    if(err&&err.code==="NO_ENDPOINT"){
+    state.origin=null;
+    state.canonicalUrl=null;
+    state.provider=null;
+    ui.retry.hidden=false;
+    setError(err&&err.message?err.message:String(err));
+    if(err&&err.code==="FATAL_CONFIG"){
+      setStatus("Could not reach Dorat host.");
+    }else if(err&&err.code==="NO_ENDPOINT"){
       setStatus("Waiting for Dorat host to publish tunnel endpoint...");
-      setError(err.message);
-      ui.retry.hidden=false;
       pollTimer=setTimeout(function(){pollTimer=null;initDiscovery({background:true});},AUTO_POLL_INTERVAL_MS);
     }else{
-      setStatus("Could not reach Dorat host.");
-      setError(err&&err.message?err.message:String(err));
-      ui.retry.hidden=false;
+      setStatus("Waiting for Dorat host to become reachable...");
+      pollTimer=setTimeout(function(){pollTimer=null;initDiscovery({background:true});},AUTO_POLL_INTERVAL_MS);
     }
   }
 }

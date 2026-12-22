@@ -765,10 +765,92 @@ async function runAutoPollAndSkewTest() {
   assert.equal(sandbox.window.__DORAT_BOOTSTRAP__.apiBase, "https://skew-tunnel.tunnl.gg");
 }
 
+async function runStaleEndpointAutoPollTest() {
+  let pollAttempt = 0;
+  let scheduledDelays = [];
+  const els = {
+    "dorat-boot-root": { style: { setProperty() {} } },
+    "dorat-boot-status": { textContent: "", hidden: false },
+    "dorat-boot-form": { hidden: true, addEventListener() {} },
+    "dorat-boot-pw": { value: "", focus() {} },
+    "dorat-boot-submit": { disabled: false },
+    "dorat-boot-retry": { hidden: true, addEventListener() {} },
+    "dorat-boot-error": { textContent: "", hidden: true },
+    "dorat-boot-meta": { textContent: "", hidden: true },
+  };
+  const doc = {
+    head: { firstChild: null, insertBefore() {}, appendChild() {}, querySelector() { return null; } },
+    documentElement: { attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; }, style: { setProperty() {} } },
+    getElementById(id) { return els[id] || null; },
+    querySelector() { return null; },
+    createElement(tag) { return { tag, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; } }; },
+  };
+  const mockFetch = async (url) => {
+    if (url.includes("/json?poll=1&since=12h")) {
+      pollAttempt++;
+      const ann = pollAttempt === 1 ? data.older : data.newer;
+      return { ok: true, status: 200, text: async () => JSON.stringify({ event: "message", message: JSON.stringify(ann) }) };
+    }
+    if (url === "https://old-tunnel.trycloudflare.com/_remote/status") {
+      throw new Error("Failed to fetch (stale tunnel / DNS propagating)");
+    }
+    if (url === "https://new-tunnel.tunnl.gg/_remote/status") {
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    throw new Error("unexpected fetch: " + url);
+  };
+  const fastTimeout = (fn, ms) => {
+    if (ms === 3000) {
+      scheduledDelays.push(ms);
+      return setTimeout(fn, 20);
+    }
+    return setTimeout(fn, ms);
+  };
+  const sandbox = {
+    document: doc,
+    window: {},
+    crypto: globalThis.crypto,
+    fetch: mockFetch,
+    AbortController,
+    URL,
+    TextEncoder,
+    Uint8Array,
+    BigInt,
+    atob,
+    JSON,
+    Math,
+    Number,
+    Array,
+    Object,
+    Promise,
+    Error,
+    RegExp,
+    Date,
+    setTimeout: fastTimeout,
+    clearTimeout,
+    encodeURIComponent,
+  };
+  vm.runInNewContext(config.script.content, sandbox);
+  await new Promise((r) => setTimeout(r, 12));
+  assert.equal(pollAttempt, 1);
+  assert.equal(sandbox.window.__DORAT_BOOTSTRAP__.apiBase, null, "must clear stale state.origin on fetchStatus failure");
+  assert.equal(els["dorat-boot-retry"].hidden, false, "retry button must stay visible while retrying");
+  assert.ok(els["dorat-boot-status"].textContent.includes("become reachable"), els["dorat-boot-status"].textContent);
+  assert.deepEqual(scheduledDelays, [3000], "must auto-retry every 3000ms on transient fetchStatus failure");
+
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(pollAttempt, 2, "must re-poll ntfy after stale fetchStatus failure");
+  assert.equal(els["dorat-boot-form"].hidden, false, "login form must appear after discovering new tunnel");
+  assert.equal(els["dorat-boot-retry"].hidden, true, "retry button must hide after recovery");
+  assert.equal(els["dorat-boot-error"].textContent, "");
+  assert.equal(sandbox.window.__DORAT_BOOTSTRAP__.apiBase, "https://new-tunnel.tunnl.gg");
+}
+
 (async () => {
   await runBootstrapTest(false);
   await runBootstrapTest(true);
   await runAutoPollAndSkewTest();
+  await runStaleEndpointAutoPollTest();
   console.log("OK");
 })().catch((e) => {
   console.error(e);
