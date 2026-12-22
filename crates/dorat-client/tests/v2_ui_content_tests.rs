@@ -147,6 +147,7 @@ impl MockWsHarness {
                     auto_attached_tab_id: None,
                     server_os: None,
                     max_attachment_bytes: None,
+                    theme: None,
                 })
                 .unwrap();
                 let _ = sink.send(Message::Binary(encode_frame(&welcome))).await;
@@ -2928,6 +2929,7 @@ fn test_settings_remote_login_logout_flip_and_save_on_success_remembered_url() {
                                 auto_attached_tab_id: None,
                                 server_os: None,
                                 max_attachment_bytes: None,
+                                theme: None,
                             }).unwrap();
                             let snap = WireFrame::server_control(&ServerControl::StateSnapshot {
                                 workspaces: vec![make_workspace("ws-ok", Some("RemoteOk"), &["t1"])],
@@ -5360,4 +5362,472 @@ fn test_hover_multibyte_utf8_cjk_box_drawing_never_panics() {
             );
         }
     }
+}
+
+#[test]
+fn test_settings_remote_renders_independent_copy_fixed_url_button_zh_and_en() {
+    use dorat_core::protocol::{RemoteTunnelState, TunnelProvider, TunnelStage};
+
+    let rects_overlap = |a: &dorat_client::RectF, b: &dorat_client::RectF| -> bool {
+        a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+    };
+    let rect_inside = |inner: &dorat_client::RectF, outer: &dorat_client::RectF| -> bool {
+        inner.x >= outer.x - 0.01
+            && inner.y >= outer.y - 0.01
+            && inner.x + inner.w <= outer.x + outer.w + 0.01
+            && inner.y + inner.h <= outer.y + outer.h + 0.01
+    };
+
+    for (pref, lang, expected_label, card_title) in [
+        (
+            LanguagePreference::Fixed(Language::ZhCn),
+            Language::ZhCn,
+            "复制固定访问网址",
+            t(Language::ZhCn, StrKey::SettingsRemoteAccessCardTitle),
+        ),
+        (
+            LanguagePreference::Fixed(Language::En),
+            Language::En,
+            "Copy Fixed Access URL",
+            t(Language::En, StrKey::SettingsRemoteAccessCardTitle),
+        ),
+    ] {
+        let mut cfg = Config::default();
+        cfg.language = pref;
+        cfg.remote.enabled = true;
+        cfg.remote.password = "valid-remote-password-123".to_string();
+
+        let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
+        let _ = view.open_settings();
+        if let ActiveModal::Settings { category, .. } = &mut view.active_modal {
+            *category = SettingsCategory::Remote;
+        }
+
+        // Connected state: all 3 copy buttons enabled, non-overlapping, inside Remote Access card.
+        view.remote_tunnel = RemoteTunnelState::Connected {
+            provider: Some(TunnelProvider::Cloudflare),
+            public_url: "https://demo.trycloudflare.com".to_string(),
+            edge_colo: Some("SJC".to_string()),
+            rtt_ms: Some(32),
+        };
+        let scene = view
+            .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+            .expect("build scene");
+        let modal = scene.chrome.modal.as_ref().expect("settings modal");
+        let card = modal
+            .scroll_cards
+            .iter()
+            .find(|c| c.title.as_deref() == Some(card_title))
+            .expect("remote access card");
+
+        let copy_url_btn = modal
+            .scroll_buttons
+            .iter()
+            .find(|b| b.target == ModalAction::CopyPublicUrl)
+            .expect("CopyPublicUrl button");
+        let copy_tok_btn = modal
+            .scroll_buttons
+            .iter()
+            .find(|b| b.target == ModalAction::CopyRemoteToken)
+            .expect("CopyRemoteToken button");
+        let copy_fixed_btn = modal
+            .scroll_buttons
+            .iter()
+            .find(|b| b.target == ModalAction::CopyFixedUrl)
+            .expect("CopyFixedUrl button");
+
+        assert_eq!(copy_fixed_btn.label, expected_label);
+        assert_eq!(copy_fixed_btn.label, t(lang, StrKey::SettingsRemoteCopyFixedUrl));
+        assert_eq!(copy_fixed_btn.ui_icon, Some(UiIconId::Copy));
+        assert!(copy_url_btn.enabled);
+        assert!(copy_tok_btn.enabled);
+        assert!(copy_fixed_btn.enabled);
+
+        assert!(rect_inside(&copy_url_btn.rect, &card.rect));
+        assert!(rect_inside(&copy_tok_btn.rect, &card.rect));
+        assert!(rect_inside(&copy_fixed_btn.rect, &card.rect));
+        assert!(!rects_overlap(&copy_url_btn.rect, &copy_tok_btn.rect));
+        assert!(!rects_overlap(&copy_url_btn.rect, &copy_fixed_btn.rect));
+        assert!(!rects_overlap(&copy_tok_btn.rect, &copy_fixed_btn.rect));
+        assert!(
+            copy_fixed_btn.rect.y >= copy_url_btn.rect.y + copy_url_btn.rect.h - 0.01,
+            "CopyFixedUrl should sit below CopyPublicUrl row"
+        );
+
+        // Connecting / Reconnecting / Disabled with active password: CopyFixedUrl stays enabled.
+        for tunnel_state in [
+            RemoteTunnelState::Connecting {
+                stage: TunnelStage::ConnectingQuic,
+                progress_pct: 40,
+                detail: "connecting".to_string(),
+            },
+            RemoteTunnelState::Reconnecting {
+                provider: Some(TunnelProvider::TunnlGg),
+                stage: TunnelStage::Backoff,
+                progress_pct: 15,
+                attempt: 2,
+                public_url: None,
+                last_error: "dropped".to_string(),
+            },
+            RemoteTunnelState::Disabled,
+        ] {
+            view.remote_tunnel = tunnel_state;
+            let s = view
+                .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+                .expect("build scene");
+            let m = s.chrome.modal.as_ref().expect("modal");
+            let fixed = m
+                .scroll_buttons
+                .iter()
+                .find(|b| b.target == ModalAction::CopyFixedUrl)
+                .expect("CopyFixedUrl button");
+            let pub_btn = m
+                .scroll_buttons
+                .iter()
+                .find(|b| b.target == ModalAction::CopyPublicUrl)
+                .expect("CopyPublicUrl button");
+            assert!(fixed.enabled, "CopyFixedUrl must stay enabled regardless of tunnel state");
+            assert!(!pub_btn.enabled, "CopyPublicUrl must stay disabled without public URL");
+        }
+
+        // Empty password disables CopyFixedUrl (and CopyRemoteToken).
+        view.local_config.remote.password.clear();
+        let s_empty = view
+            .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+            .expect("build scene");
+        let m_empty = s_empty.chrome.modal.as_ref().expect("modal");
+        assert!(
+            m_empty
+                .scroll_buttons
+                .iter()
+                .any(|b| b.target == ModalAction::CopyFixedUrl && !b.enabled)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_copy_fixed_url_emits_livecodes_url_and_stays_stable_across_providers_and_restarts() {
+    use dorat_core::local_ipc_endpoint;
+    use dorat_core::protocol::{
+        RemoteTunnelState, TunnelProvider, TunnelStage, read_ipc_frame, write_ipc_frame,
+    };
+
+    let unique = format!(
+        "dorat-fixed-url-btn-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let tmp_dir = std::path::PathBuf::from("/tmp").join(&unique);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir tmp");
+    let config_path = tmp_dir.join("config.toml");
+    let sock_path = local_ipc_endpoint(&tmp_dir);
+    if let Some(parent) = sock_path.parent() {
+        std::fs::create_dir_all(parent).expect("mkdir sock parent");
+    }
+
+    let (status_tx, mut status_rx) = tokio::sync::mpsc::unbounded_channel::<RemoteTunnelState>();
+    let server_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = server_rt
+        .block_on(async { tokio::net::UnixListener::bind(&sock_path).expect("bind uds") });
+
+    let server = std::thread::spawn(move || {
+        server_rt.block_on(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let _ = read_ipc_frame(&mut stream).await;
+            let welcome = WireFrame::server_control(&ServerControl::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                vt_build_id: vt_build_id().to_string(),
+                server_version: dorat_core::DORAT_BUILD_VERSION.to_string(),
+                server_pid: 9001,
+                server_instance_id: "fixed-url-inst".to_string(),
+                resize_pull_scrollback: true,
+                scrollback_max_bytes: 1024 * 1024,
+                continuation_max_bytes: 65536,
+                is_local: true,
+                conpty_fallback: false,
+                client_id: 1,
+                search_url_template: None,
+                auto_attached_tab_id: None,
+                server_os: None,
+                max_attachment_bytes: None,
+                theme: None,
+            })
+            .unwrap();
+            write_ipc_frame(&mut stream, &welcome).await.unwrap();
+
+            while let Some(state) = status_rx.recv().await {
+                let frame = WireFrame::server_control(&ServerControl::RemoteTunnelStatus {
+                    state,
+                    logs: Vec::new(),
+                })
+                .unwrap();
+                if write_ipc_frame(&mut stream, &frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+    });
+
+    let mut cfg = Config::default();
+    cfg.language = LanguagePreference::Fixed(Language::En);
+    cfg.remote.enabled = true;
+    cfg.remote.password = "valid-remote-password-123".to_string();
+
+    let runtime = ClientRuntime::spawn(
+        Endpoint::Local {
+            state_dir: tmp_dir.clone(),
+        },
+        ClientKind::LocalDesktop,
+        config_path.clone(),
+        cfg.clone(),
+        Arc::new(|| {}),
+    )
+    .expect("spawn runtime");
+
+    runtime.handle_hit_target(HitTarget::SettingsButton, (1024.0, 684.0), (8.0, 16.0));
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+
+    let wait_for_label = |rt: &ClientRuntime, needle: &str| {
+        let mut found = false;
+        for _ in 0..100 {
+            let scene = rt
+                .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+                .expect("scene")
+                .scene;
+            if let Some(m) = scene.chrome.modal.as_ref()
+                && m.scroll_labels.iter().any(|l| l.text.contains(needle))
+            {
+                found = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(found, "timed out waiting for tunnel label containing {needle:?}");
+    };
+
+    let trigger_copy_fixed = |rt: &ClientRuntime| -> String {
+        let _ = rt.poll_actions();
+        rt.handle_hit_target(
+            HitTarget::ModalItem(ModalAction::CopyFixedUrl),
+            (1024.0, 684.0),
+            (8.0, 16.0),
+        );
+        let actions = rt.poll_actions();
+        actions
+            .into_iter()
+            .find_map(|a| match a {
+                ClientAction::CopyClipboard(s) => Some(s),
+                _ => None,
+            })
+            .expect("CopyFixedUrl must emit ClientAction::CopyClipboard")
+    };
+
+    // 1. Initial Cloudflare connection.
+    status_tx
+        .send(RemoteTunnelState::Connected {
+            provider: Some(TunnelProvider::Cloudflare),
+            public_url: "https://one.trycloudflare.com".to_string(),
+            edge_colo: Some("SJC".to_string()),
+            rtt_ms: Some(25),
+        })
+        .unwrap();
+    wait_for_label(&runtime, "https://one.trycloudflare.com");
+
+    let url_cf = trigger_copy_fixed(&runtime);
+    assert!(
+        url_cf.starts_with("https://livecodes.io/?mode=result#code/"),
+        "expected LiveCodes result URL, got {url_cf}"
+    );
+    let scene_notice = runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .expect("scene")
+        .scene;
+    let notice_modal = scene_notice.chrome.modal.as_ref().expect("modal");
+    let expected_notice = t(Language::En, StrKey::RuntimeCopiedFixedUrl);
+    assert!(
+        notice_modal
+            .static_labels
+            .iter()
+            .any(|l| l.text.contains(expected_notice)),
+        "expected copied notice {expected_notice:?}, got {:?}",
+        notice_modal.static_labels
+    );
+
+    // 2. Provider switches and disconnects must yield the exact same LiveCodes URL.
+    let states = [
+        (
+            RemoteTunnelState::Connected {
+                provider: Some(TunnelProvider::TunnlGg),
+                public_url: "https://two.tunnl.gg".to_string(),
+                edge_colo: None,
+                rtt_ms: Some(30),
+            },
+            "https://two.tunnl.gg",
+        ),
+        (
+            RemoteTunnelState::Connected {
+                provider: Some(TunnelProvider::TunlOnline),
+                public_url: "https://three.tunl.online".to_string(),
+                edge_colo: None,
+                rtt_ms: Some(40),
+            },
+            "https://three.tunl.online",
+        ),
+        (
+            RemoteTunnelState::Connected {
+                provider: Some(TunnelProvider::LocalhostRun),
+                public_url: "https://four.lhr.life".to_string(),
+                edge_colo: None,
+                rtt_ms: Some(50),
+            },
+            "https://four.lhr.life",
+        ),
+        (
+            RemoteTunnelState::Reconnecting {
+                provider: Some(TunnelProvider::Cloudflare),
+                stage: TunnelStage::Backoff,
+                progress_pct: 10,
+                attempt: 1,
+                public_url: None,
+                last_error: "network reset".to_string(),
+            },
+            "Reconnecting",
+        ),
+        (
+            RemoteTunnelState::Disabled,
+            t(Language::En, StrKey::SettingsRemoteStatusStarting),
+        ),
+    ];
+    for (state, marker) in states {
+        status_tx.send(state).unwrap();
+        wait_for_label(&runtime, marker);
+        let url_next = trigger_copy_fixed(&runtime);
+        assert_eq!(url_next, url_cf, "fixed URL changed after state {marker}");
+    }
+
+    drop(status_tx);
+    drop(runtime);
+    let _ = server.join();
+
+    // 3. Simulated Dorat restart: fresh ClientRuntime with same state_dir yields identical URL.
+    let restarted = ClientRuntime::spawn(
+        Endpoint::Local {
+            state_dir: tmp_dir.clone(),
+        },
+        ClientKind::LocalDesktop,
+        config_path.clone(),
+        cfg.clone(),
+        Arc::new(|| {}),
+    )
+    .expect("spawn restarted runtime");
+    restarted.handle_hit_target(HitTarget::SettingsButton, (1024.0, 684.0), (8.0, 16.0));
+    restarted.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let url_restarted = trigger_copy_fixed(&restarted);
+    assert_eq!(url_restarted, url_cf, "fixed URL must persist across client restart");
+    drop(restarted);
+
+    // 4. Empty password emits no clipboard action and displays empty-password notice.
+    let mut cfg_empty_pw = cfg.clone();
+    cfg_empty_pw.remote.password.clear();
+    let empty_pw_rt = ClientRuntime::spawn(
+        Endpoint::Local {
+            state_dir: tmp_dir.clone(),
+        },
+        ClientKind::LocalDesktop,
+        config_path.clone(),
+        cfg_empty_pw,
+        Arc::new(|| {}),
+    )
+    .expect("spawn empty pw runtime");
+    empty_pw_rt.handle_hit_target(HitTarget::SettingsButton, (1024.0, 684.0), (8.0, 16.0));
+    empty_pw_rt.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let _ = empty_pw_rt.poll_actions();
+    empty_pw_rt.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::CopyFixedUrl),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    assert!(
+        !empty_pw_rt
+            .poll_actions()
+            .iter()
+            .any(|a| matches!(a, ClientAction::CopyClipboard(_)))
+    );
+    drop(empty_pw_rt);
+
+    // 5. Corrupt identity file shows RuntimeFixedUrlError without overwriting or copying.
+    let corrupt_dir = std::env::temp_dir().join(format!("{unique}-corrupt"));
+    let _ = std::fs::remove_dir_all(&corrupt_dir);
+    std::fs::create_dir_all(&corrupt_dir).expect("mkdir corrupt");
+    std::fs::write(corrupt_dir.join("fixed_url_identity.json"), b"{not valid json")
+        .expect("write corrupt identity");
+    let corrupt_rt = ClientRuntime::spawn(
+        Endpoint::Local {
+            state_dir: corrupt_dir.clone(),
+        },
+        ClientKind::LocalDesktop,
+        corrupt_dir.join("config.toml"),
+        cfg,
+        Arc::new(|| {}),
+    )
+    .expect("spawn corrupt runtime");
+    corrupt_rt.handle_hit_target(HitTarget::SettingsButton, (1024.0, 684.0), (8.0, 16.0));
+    corrupt_rt.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    let _ = corrupt_rt.poll_actions();
+    corrupt_rt.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::CopyFixedUrl),
+        (1024.0, 684.0),
+        (8.0, 16.0),
+    );
+    assert!(
+        !corrupt_rt
+            .poll_actions()
+            .iter()
+            .any(|a| matches!(a, ClientAction::CopyClipboard(_)))
+    );
+    let err_scene = corrupt_rt
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .expect("scene")
+        .scene;
+    let err_modal = err_scene.chrome.modal.as_ref().expect("modal");
+    let err_prefix = t(Language::En, StrKey::RuntimeFixedUrlError)
+        .split("{detail}")
+        .next()
+        .unwrap();
+    assert!(
+        err_modal
+            .static_labels
+            .iter()
+            .any(|l| l.text.contains(err_prefix)),
+        "expected error notice starting with {err_prefix:?}, got {:?}",
+        err_modal.static_labels
+    );
+    drop(corrupt_rt);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = std::fs::remove_dir_all(&corrupt_dir);
 }

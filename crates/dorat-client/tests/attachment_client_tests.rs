@@ -152,6 +152,7 @@ impl AttachmentTestHarness {
                     auto_attached_tab_id: None,
                     server_os: Some("linux".to_string()),
                     max_attachment_bytes,
+                    theme: None,
                 })
                 .unwrap();
                 let _ = ws.send(Message::Binary(encode_frame(&welcome))).await;

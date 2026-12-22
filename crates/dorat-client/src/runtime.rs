@@ -23,6 +23,7 @@ use dorat_core::config::{
     SshHostValidationError, load_config_lenient, update_config_in_place_batch,
     validate_and_normalize_ssh_host,
 };
+use dorat_core::fixed_url::build_livecodes_fixed_url;
 use dorat_core::grid::compute_desktop_target_grid;
 use dorat_core::i18n::{Language, StrKey, t, tf};
 use dorat_core::icons::pick_random_workspace_icon_id;
@@ -31,6 +32,7 @@ use dorat_core::power::PowerTier;
 use dorat_core::protocol::{
     ClientControl, ClientKind, MAX_WIRE_BATCH_FRAMES, ProtocolError, RemoteTunnelState, WireFrame,
 };
+use dorat_core::remote_store::load_or_create_fixed_url_identity;
 use dorat_core::security::{
     MIN_REMOTE_PASSWORD_LEN, NormalizedRemoteUrl, SecurityError, format_remote_url_with_token,
     generate_remote_password, parse_remote_host_with_token,
@@ -1519,6 +1521,35 @@ impl ClientRuntime {
                         );
                     } else {
                         set_settings_notice(view, t(lang, StrKey::RuntimeCopiedToken));
+                    }
+                }
+            }
+            ModalAction::CopyFixedUrl => {
+                if !view.is_remote {
+                    let lang = view.resolved_language();
+                    let active_pw = view.local_config.remote.password.clone();
+                    if active_pw.is_empty() {
+                        set_settings_notice(view, t(lang, StrKey::RuntimeRemotePasswordEmpty));
+                        return;
+                    }
+                    let state_dir = view.state_dir();
+                    match load_or_create_fixed_url_identity(state_dir) {
+                        Ok(identity) => {
+                            let url = build_livecodes_fixed_url(&identity);
+                            actions.push(ClientAction::CopyClipboard(url));
+                            set_settings_notice(view, t(lang, StrKey::RuntimeCopiedFixedUrl));
+                        }
+                        Err(e) => {
+                            let err_str = e.to_string();
+                            set_settings_notice(
+                                view,
+                                tf(
+                                    lang,
+                                    StrKey::RuntimeFixedUrlError,
+                                    &[("detail", err_str.as_str())],
+                                ),
+                            );
+                        }
                     }
                 }
             }

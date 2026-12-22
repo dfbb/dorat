@@ -746,6 +746,7 @@ pub enum ModalAction {
     LogoutFromRemoteHost,
     CopyPublicUrl,
     CopyRemoteToken,
+    CopyFixedUrl,
     RetryRemoteTunnel,
     RegenerateRemotePassword,
     CopyTunnelLog,
@@ -3036,6 +3037,18 @@ fn build_settings_modal(
                     enabled: has_active_password,
                     active: false,
                     hovered: is_modal_hovered(input.hovered_target, &ModalAction::CopyRemoteToken),
+                    danger: false,
+                    ui_icon: Some(UiIconId::Copy),
+                    checkbox: None,
+                });
+                cy += row_h + gap;
+                scroll_buttons.push(ModalButtonVisual {
+                    rect: RectF::new(pad, cy, inner_w, row_h),
+                    label: t(lang, StrKey::SettingsRemoteCopyFixedUrl).to_string(),
+                    target: ModalAction::CopyFixedUrl,
+                    enabled: has_active_password,
+                    active: false,
+                    hovered: is_modal_hovered(input.hovered_target, &ModalAction::CopyFixedUrl),
                     danger: false,
                     ui_icon: Some(UiIconId::Copy),
                     checkbox: None,

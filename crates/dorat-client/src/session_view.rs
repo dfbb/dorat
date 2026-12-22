@@ -1876,6 +1876,7 @@ impl WindowSessionView {
                 auto_attached_tab_id,
                 server_os,
                 max_attachment_bytes,
+                theme: _,
             } => {
                 if protocol_version != PROTOCOL_VERSION {
                     return Err(ClientViewError::ProtocolVersionMismatch {
@@ -2484,6 +2485,7 @@ impl WindowSessionView {
                 effects.actions.push(ClientAction::Redraw);
             }
             ServerControl::Pong { .. } => {}
+            ServerControl::ThemeChanged { .. } => {}
             ServerControl::ServerShuttingDown { reason } => {
                 if self.is_remote {
                     let stop_reason = match reason.as_str() {
