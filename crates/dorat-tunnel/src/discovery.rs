@@ -2,7 +2,7 @@
 //! with automatic system DNS fallback (`region1/2.v2.argotunnel.com:7844`).
 
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,14 +22,39 @@ pub const DOT_SERVER_ADDR: SocketAddr =
 pub const DOT_SNI: &str = "cloudflare-dns.com";
 /// Timeout for DoT SRV query (connect + TLS + read).
 pub const DOT_TIMEOUT: Duration = Duration::from_secs(8);
+/// Public DoT resolvers rotated across DNS readiness polls to avoid single-resolver
+/// negative-cache pinning when `*.trycloudflare.com` records take a moment to propagate.
+pub const PUBLIC_DOT_RESOLVERS: &[(SocketAddr, &str)] = &[
+    (
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 853),
+        "cloudflare-dns.com",
+    ),
+    (
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)), 853),
+        "cloudflare-dns.com",
+    ),
+    (
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 853),
+        "dns.google",
+    ),
+    (
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 4, 4)), 853),
+        "dns.google",
+    ),
+];
+/// Per-attempt timeout for public hostname DNS readiness probes.
+pub const PUBLIC_DNS_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 /// Fallback regional edge CNAMEs used if DoT `1.1.1.1:853` is unreachable.
 pub const FALLBACK_EDGE_TARGETS: &[(&str, u16)] = &[
     ("region1.v2.argotunnel.com", 7844),
     ("region2.v2.argotunnel.com", 7844),
 ];
 
+const DNS_TYPE_A: u16 = 1;
+const DNS_TYPE_AAAA: u16 = 28;
 const DNS_TYPE_SRV: u16 = 33;
 const DNS_CLASS_IN: u16 = 1;
+const DNS_RCODE_NXDOMAIN: u16 = 3;
 const MAX_DNS_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_DNS_NAME_JUMPS: usize = 16;
 const MAX_DNS_NAME_LEN: usize = 255;
@@ -43,8 +68,8 @@ pub struct SrvRecord {
     pub target: String,
 }
 
-/// Encodes an RFC 1035 DNS query packet asking for `SRV` (`QTYPE=33`, `QCLASS=1`, `RD=1`).
-pub fn encode_srv_query(id: u16, name: &str) -> Vec<u8> {
+/// Encodes an RFC 1035 DNS query packet for the given `qtype` (`QCLASS=IN`, `RD=1`).
+fn encode_dns_query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
     let mut buf = Vec::with_capacity(12 + name.len() + 6);
     // Header: ID, Flags (RD=1 -> 0x0100), QDCOUNT=1, AN/NS/AR=0
     buf.extend_from_slice(&id.to_be_bytes());
@@ -66,10 +91,109 @@ pub fn encode_srv_query(id: u16, name: &str) -> Vec<u8> {
     }
     buf.push(0); // Root label terminator
 
-    // QTYPE = SRV (33), QCLASS = IN (1)
-    buf.extend_from_slice(&DNS_TYPE_SRV.to_be_bytes());
+    // QTYPE, QCLASS = IN (1)
+    buf.extend_from_slice(&qtype.to_be_bytes());
     buf.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
     buf
+}
+
+/// Encodes an RFC 1035 DNS query packet asking for `SRV` (`QTYPE=33`, `QCLASS=1`, `RD=1`).
+pub fn encode_srv_query(id: u16, name: &str) -> Vec<u8> {
+    encode_dns_query(id, name, DNS_TYPE_SRV)
+}
+
+/// Encodes an RFC 1035 DNS query packet asking for `A` (`QTYPE=1`, `QCLASS=1`, `RD=1`).
+pub fn encode_a_query(id: u16, name: &str) -> Vec<u8> {
+    encode_dns_query(id, name, DNS_TYPE_A)
+}
+
+/// Decodes an RFC 1035 DNS response packet containing `A` / `AAAA` address answers.
+///
+/// Returns `Ok(Vec::new())` on `NXDOMAIN` (`RCODE=3`) or `NOERROR` with zero address records
+/// so callers can distinguish clean negative answers from transport/protocol failures.
+pub fn decode_ip_response(packet: &[u8], expected_id: u16) -> Result<Vec<IpAddr>, TunnelError> {
+    if packet.len() < 12 {
+        return Err(TunnelError::Discovery(
+            "DNS response shorter than 12-byte header".to_string(),
+        ));
+    }
+
+    let id = u16::from_be_bytes([packet[0], packet[1]]);
+    if id != expected_id {
+        return Err(TunnelError::Discovery(format!(
+            "DNS response ID mismatch: expected 0x{expected_id:04x}, got 0x{id:04x}"
+        )));
+    }
+
+    let flags = u16::from_be_bytes([packet[2], packet[3]]);
+    if (flags & 0x8000) == 0 {
+        return Err(TunnelError::Discovery(
+            "DNS packet is not a response (QR=0)".to_string(),
+        ));
+    }
+    let rcode = flags & 0x000f;
+    if rcode == DNS_RCODE_NXDOMAIN {
+        return Ok(Vec::new());
+    }
+    if rcode != 0 {
+        return Err(TunnelError::Discovery(format!(
+            "DNS server returned error RCODE {rcode}"
+        )));
+    }
+
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+    let ancount = u16::from_be_bytes([packet[6], packet[7]]) as usize;
+
+    let mut offset = 12usize;
+    for _ in 0..qdcount {
+        let _ = decode_dns_name(packet, &mut offset)?;
+        if offset + 4 > packet.len() {
+            return Err(TunnelError::Discovery(
+                "truncated DNS question section".to_string(),
+            ));
+        }
+        offset += 4;
+    }
+
+    let mut addrs = Vec::new();
+    for _ in 0..ancount {
+        let _ = decode_dns_name(packet, &mut offset)?;
+        if offset + 10 > packet.len() {
+            return Err(TunnelError::Discovery(
+                "truncated DNS answer header".to_string(),
+            ));
+        }
+        let rtype = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
+        let rclass = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
+        let rdlength = u16::from_be_bytes([packet[offset + 8], packet[offset + 9]]) as usize;
+        offset += 10;
+
+        let rdata_end = offset
+            .checked_add(rdlength)
+            .filter(|&end| end <= packet.len())
+            .ok_or_else(|| {
+                TunnelError::Discovery("DNS answer RDATA extends past end of packet".to_string())
+            })?;
+
+        if rclass == DNS_CLASS_IN {
+            if rtype == DNS_TYPE_A && rdlength == 4 {
+                addrs.push(IpAddr::V4(Ipv4Addr::new(
+                    packet[offset],
+                    packet[offset + 1],
+                    packet[offset + 2],
+                    packet[offset + 3],
+                )));
+            } else if rtype == DNS_TYPE_AAAA && rdlength == 16 {
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&packet[offset..offset + 16]);
+                addrs.push(IpAddr::V6(Ipv6Addr::from(octets)));
+            }
+        }
+
+        offset = rdata_end;
+    }
+
+    Ok(addrs)
 }
 
 /// Decodes an RFC 1035 DNS response packet, validating the transaction ID,
@@ -361,20 +485,87 @@ async fn resolve_targets(targets: &[(String, u16)]) -> Vec<SocketAddr> {
     interleave_region_addrs(per_region)
 }
 
-async fn query_dot_srv(srv_name: &str) -> Result<Vec<SrvRecord>, TunnelError> {
-    tokio::time::timeout(DOT_TIMEOUT, query_dot_srv_inner(srv_name))
-        .await
-        .map_err(|_| TunnelError::Discovery("DoT SRV query timed out".to_string()))?
+/// Probes whether `hostname` resolves to at least one `A`/`AAAA` record using rotating public
+/// DoT resolvers (`1.1.1.1`, `1.0.0.1`, `8.8.8.8`, `8.8.4.4`).
+///
+/// Clean `NXDOMAIN`/`NODATA` responses return `Ok(Vec::new())` without touching system DNS (so
+/// local OS negative caches are never poisoned). Only transport-level DoT failures fall back to
+/// `tokio::net::lookup_host`.
+pub async fn probe_public_hostname_dns(
+    hostname: &str,
+    attempt: usize,
+) -> Result<Vec<IpAddr>, TunnelError> {
+    let (resolver_addr, sni) = PUBLIC_DOT_RESOLVERS[attempt % PUBLIC_DOT_RESOLVERS.len()];
+    match query_dot_ip(resolver_addr, sni, hostname, DNS_TYPE_A).await {
+        Ok(ips) if !ips.is_empty() => Ok(ips),
+        Ok(_) => {
+            // DoT reached the resolver and got NXDOMAIN/NODATA for A; check AAAA on the same
+            // resolver in case an IPv6-only record was published.
+            match query_dot_ip(resolver_addr, sni, hostname, DNS_TYPE_AAAA).await {
+                Ok(v6) => Ok(v6),
+                Err(_) => Ok(Vec::new()),
+            }
+        }
+        Err(dot_err) => {
+            tracing::debug!(
+                host = %hostname,
+                resolver = %resolver_addr,
+                error = %dot_err,
+                "DoT public hostname probe failed; falling back to system DNS"
+            );
+            match tokio::time::timeout(PUBLIC_DNS_PROBE_TIMEOUT, lookup_host((hostname, 443))).await
+            {
+                Ok(Ok(addrs)) => Ok(addrs.map(|a| a.ip()).collect()),
+                Ok(Err(_)) => Ok(Vec::new()),
+                Err(_) => Err(dot_err),
+            }
+        }
+    }
 }
 
-async fn query_dot_srv_inner(srv_name: &str) -> Result<Vec<SrvRecord>, TunnelError> {
-    crate::quic::ensure_crypto_provider();
+async fn query_dot_ip(
+    resolver_addr: SocketAddr,
+    sni: &str,
+    hostname: &str,
+    qtype: u16,
+) -> Result<Vec<IpAddr>, TunnelError> {
+    let mut id_bytes = [0u8; 2];
+    getrandom::fill(&mut id_bytes)
+        .map_err(|e| TunnelError::Discovery(format!("failed to generate DNS query ID: {e}")))?;
+    let query_id = u16::from_be_bytes(id_bytes);
+    let query = encode_dns_query(query_id, hostname, qtype);
+    let resp = send_dot_query(resolver_addr, sni, &query, PUBLIC_DNS_PROBE_TIMEOUT).await?;
+    decode_ip_response(&resp, query_id)
+}
 
+async fn query_dot_srv(srv_name: &str) -> Result<Vec<SrvRecord>, TunnelError> {
     let mut id_bytes = [0u8; 2];
     getrandom::fill(&mut id_bytes)
         .map_err(|e| TunnelError::Discovery(format!("failed to generate DNS query ID: {e}")))?;
     let query_id = u16::from_be_bytes(id_bytes);
     let query = encode_srv_query(query_id, srv_name);
+    let resp = send_dot_query(DOT_SERVER_ADDR, DOT_SNI, &query, DOT_TIMEOUT).await?;
+    decode_srv_response(&resp, query_id)
+}
+
+async fn send_dot_query(
+    server_addr: SocketAddr,
+    sni: &str,
+    query: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, TunnelError> {
+    tokio::time::timeout(timeout, send_dot_query_inner(server_addr, sni, query))
+        .await
+        .map_err(|_| TunnelError::Discovery(format!("DoT query to {server_addr} timed out")))?
+}
+
+async fn send_dot_query_inner(
+    server_addr: SocketAddr,
+    sni: &str,
+    query: &[u8],
+) -> Result<Vec<u8>, TunnelError> {
+    crate::quic::ensure_crypto_provider();
+
     let query_len = u16::try_from(query.len())
         .map_err(|_| TunnelError::Discovery("DNS query exceeds u16::MAX".to_string()))?;
 
@@ -388,12 +579,12 @@ async fn query_dot_srv_inner(srv_name: &str) -> Result<Vec<SrvRecord>, TunnelErr
             .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(tls_config));
 
-    let tcp = TcpStream::connect(DOT_SERVER_ADDR)
+    let tcp = TcpStream::connect(server_addr)
         .await
         .map_err(|e| TunnelError::Discovery(format!("DoT TCP connect failed: {e}")))?;
     let _ = tcp.set_nodelay(true);
 
-    let server_name = ServerName::try_from(DOT_SNI)
+    let server_name = ServerName::try_from(sni.to_string())
         .map_err(|e| TunnelError::TlsConfig(format!("invalid DoT SNI: {e}")))?;
     let mut tls = connector
         .connect(server_name, tcp)
@@ -403,7 +594,7 @@ async fn query_dot_srv_inner(srv_name: &str) -> Result<Vec<SrvRecord>, TunnelErr
     // RFC 7858 TCP/DoT 2-byte big-endian length prefix.
     let mut frame = Vec::with_capacity(2 + query.len());
     frame.extend_from_slice(&query_len.to_be_bytes());
-    frame.extend_from_slice(&query);
+    frame.extend_from_slice(query);
     tls.write_all(&frame)
         .await
         .map_err(|e| TunnelError::Discovery(format!("DoT write failed: {e}")))?;
@@ -427,7 +618,7 @@ async fn query_dot_srv_inner(srv_name: &str) -> Result<Vec<SrvRecord>, TunnelErr
         .await
         .map_err(|e| TunnelError::Discovery(format!("DoT read body failed: {e}")))?;
 
-    decode_srv_response(&resp, query_id)
+    Ok(resp)
 }
 
 #[cfg(test)]
@@ -573,5 +764,61 @@ mod tests {
         ]);
 
         assert_eq!(result, vec![r1_v4_a, r2_v4_a, r1_v4_b, r1_v6, r2_v6]);
+    }
+
+    #[test]
+    fn test_a_query_encode_and_decode_valid_and_nxdomain() {
+        let query_id = 0x77BB;
+        let query = encode_a_query(query_id, "demo.trycloudflare.com");
+        assert_eq!(&query[0..2], &query_id.to_be_bytes());
+        assert_eq!(&query[query.len() - 4..query.len() - 2], &1u16.to_be_bytes());
+        assert_eq!(&query[query.len() - 2..], &1u16.to_be_bytes());
+
+        // Valid response with 1 A record and 1 AAAA record
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&query_id.to_be_bytes());
+        resp.extend_from_slice(&0x8180u16.to_be_bytes()); // QR=1, NOERROR
+        resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        resp.extend_from_slice(&2u16.to_be_bytes()); // ANCOUNT=2
+        resp.extend_from_slice(&0u16.to_be_bytes());
+        resp.extend_from_slice(&0u16.to_be_bytes());
+        encode_label(&mut resp, "demo");
+        encode_label(&mut resp, "trycloudflare");
+        encode_label(&mut resp, "com");
+        resp.push(0);
+        resp.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        resp.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+
+        // Answer 1: A 104.16.231.132
+        resp.extend_from_slice(&0xC00Cu16.to_be_bytes());
+        resp.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        resp.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        resp.extend_from_slice(&300u32.to_be_bytes());
+        resp.extend_from_slice(&4u16.to_be_bytes());
+        resp.extend_from_slice(&[104, 16, 231, 132]);
+
+        // Answer 2: AAAA 2606:4700::1
+        resp.extend_from_slice(&0xC00Cu16.to_be_bytes());
+        resp.extend_from_slice(&DNS_TYPE_AAAA.to_be_bytes());
+        resp.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        resp.extend_from_slice(&300u32.to_be_bytes());
+        resp.extend_from_slice(&16u16.to_be_bytes());
+        resp.extend_from_slice(&Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1).octets());
+
+        let ips = decode_ip_response(&resp, query_id).expect("valid A/AAAA decode");
+        assert_eq!(
+            ips,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(104, 16, 231, 132)),
+                IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1)),
+            ]
+        );
+
+        // NXDOMAIN (RCODE=3) returns empty Vec cleanly rather than an error
+        let mut nx = vec![0u8; 12];
+        nx[0..2].copy_from_slice(&query_id.to_be_bytes());
+        nx[2..4].copy_from_slice(&0x8183u16.to_be_bytes()); // QR=1, RCODE=3 (NXDOMAIN)
+        let nx_ips = decode_ip_response(&nx, query_id).expect("NXDOMAIN decodes to empty");
+        assert!(nx_ips.is_empty());
     }
 }

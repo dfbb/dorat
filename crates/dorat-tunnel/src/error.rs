@@ -38,6 +38,10 @@ pub enum TunnelError {
     #[error("edge discovery failed: {0}")]
     Discovery(String),
 
+    /// Provisioned public tunnel hostname did not resolve in DNS before timeout.
+    #[error("public tunnel hostname {hostname} failed DNS readiness check: {detail}")]
+    PublicDnsNotReady { hostname: String, detail: String },
+
     /// Fatal TLS / root CA configuration failure.
     #[error("TLS configuration error: {0}")]
     TlsConfig(String),

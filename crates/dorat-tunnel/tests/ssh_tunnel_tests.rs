@@ -395,6 +395,9 @@ fn race_timings() -> SupervisorTimings {
         ssh_attempt_timeout: Duration::from_millis(400),
         ssh_keepalive_interval: Duration::from_secs(25),
         ssh_keepalive_max: 3,
+        public_dns_initial_delay: Duration::from_millis(5),
+        public_dns_poll_interval: Duration::from_millis(15),
+        public_dns_timeout: Duration::from_millis(90),
     }
 }
 
@@ -2231,6 +2234,212 @@ async fn test_discover_public_hostname_isolates_fragmented_stdout_from_stderr() 
     assert_eq!(session.public_url(), "https://split-ok.tunnl.gg:443");
     session.shutdown().await;
     server_task.abort();
+}
+
+type DnsProbeFn = Arc<dyn Fn(&str, usize) -> Result<bool, TunnelError> + Send + Sync>;
+
+struct DnsProbeRaceBackend {
+    inner: RaceBackend,
+    dns_probe: DnsProbeFn,
+}
+
+impl TunnelBackend for DnsProbeRaceBackend {
+    fn provision(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<QuickTunnelCredentials, TunnelError>> + Send>> {
+        self.inner.provision()
+    }
+
+    fn discover_edge_addrs(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, TunnelError>> + Send>> {
+        self.inner.discover_edge_addrs()
+    }
+
+    fn ssh_providers(&self) -> Vec<Arc<dyn SshTunnelProvider>> {
+        self.inner.ssh_providers()
+    }
+
+    fn extra_root_certs_pem(&self) -> Option<Vec<u8>> {
+        self.inner.extra_root_certs_pem()
+    }
+
+    fn timings(&self) -> SupervisorTimings {
+        self.inner.timings()
+    }
+
+    fn verify_public_dns_enabled(&self) -> bool {
+        true
+    }
+
+    fn probe_public_hostname_dns(
+        &self,
+        hostname: &str,
+        attempt: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, TunnelError>> + Send>> {
+        let res = (self.dns_probe)(hostname, attempt);
+        Box::pin(async move { res })
+    }
+}
+
+/// Regression: when Cloudflare `registerConnection` succeeds but the assigned
+/// `*.trycloudflare.com` hostname remains `NXDOMAIN`, the supervisor must NOT advertise
+/// the dead Cloudflare URL and must automatically promote the ready SSH fallback tunnel.
+#[tokio::test]
+async fn test_race_cloudflare_nxdomain_falls_back_to_ssh() {
+    let cert = generate_mock_edge_cert();
+    let (ep, edge_addr) = bind_mock_edge_endpoint(cert.server_config);
+    let edge_task = tokio::spawn(async move {
+        let conn = ep.accept().await.unwrap().await.unwrap();
+        let (mut s, mut r) = conn.accept_bi().await.unwrap();
+        perform_mock_control_handshake(
+            &mut s,
+            &mut r,
+            ConnectionResponse::ConnectionDetails(ConnectionDetails {
+                uuid: vec![9; 16],
+                location_name: "SIN".to_string(),
+                tunnel_is_remotely_managed: false,
+            }),
+        )
+        .await;
+        let _ = conn.closed().await;
+    });
+
+    let ssh_stats = MockSshStats::new();
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let probe_calls_ref = Arc::clone(&probe_calls);
+    let backend = Arc::new(DnsProbeRaceBackend {
+        inner: RaceBackend {
+            provision_fn: Box::new(|_| {
+                Box::pin(async { Ok(sample_creds("dead-nxdomain.trycloudflare.com", 9)) })
+            }),
+            provision_calls: Arc::new(AtomicUsize::new(0)),
+            edge_addrs: vec![edge_addr],
+            cert_pem: Some(cert.cert_pem),
+            timings: race_timings(),
+            ssh_providers: vec![MockSshProvider::new(
+                TunnelProvider::TunnlGg,
+                Arc::clone(&ssh_stats),
+                |_| MockSshBehavior::SucceedAfter {
+                    delay: Duration::from_millis(20),
+                    hostname: "fallback-ok.tunnl.gg".to_string(),
+                    close_after: None,
+                },
+            )],
+        },
+        dns_probe: Arc::new(move |host, _attempt| {
+            assert_eq!(host, "dead-nxdomain.trycloudflare.com");
+            probe_calls_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(false) // simulate persistent NXDOMAIN
+        }),
+    });
+
+    let collector = EventCollector::new();
+    let handle =
+        spawn_quick_tunnel_with_backend(Arc::new(NoopOrigin), backend, collector.callback());
+
+    let connected = collector
+        .wait_for_state(Duration::from_secs(3), |s| {
+            matches!(s, RemoteTunnelState::Connected { .. })
+        })
+        .await;
+    assert!(matches!(
+        connected,
+        RemoteTunnelState::Connected {
+            provider: Some(TunnelProvider::TunnlGg),
+            ref public_url,
+            ..
+        } if public_url == "https://fallback-ok.tunnl.gg:443"
+    ));
+
+    let states = collector.states();
+    assert!(
+        !states.iter().any(|s| matches!(
+            s,
+            RemoteTunnelState::Connected { public_url, .. }
+            if public_url.contains("dead-nxdomain.trycloudflare.com")
+        )),
+        "NXDOMAIN Cloudflare URL must never be advertised as Connected: {states:?}"
+    );
+    assert!(
+        probe_calls.load(Ordering::SeqCst) >= 1,
+        "DNS readiness probe must have been invoked"
+    );
+    assert!(ssh_stats.activated.load(Ordering::SeqCst));
+
+    handle.shutdown().await;
+    edge_task.abort();
+}
+
+/// Regression: when Cloudflare `*.trycloudflare.com` DNS propagates on the second poll
+/// (after an initial NXDOMAIN), Cloudflare still wins the race and aborts SSH standby.
+#[tokio::test]
+async fn test_race_cloudflare_dns_propagates_on_second_probe_wins_over_ssh() {
+    let cert = generate_mock_edge_cert();
+    let (ep, edge_addr) = bind_mock_edge_endpoint(cert.server_config);
+    let edge_task = tokio::spawn(async move {
+        let conn = ep.accept().await.unwrap().await.unwrap();
+        let (mut s, mut r) = conn.accept_bi().await.unwrap();
+        perform_mock_control_handshake(
+            &mut s,
+            &mut r,
+            ConnectionResponse::ConnectionDetails(ConnectionDetails {
+                uuid: vec![10; 16],
+                location_name: "NRT".to_string(),
+                tunnel_is_remotely_managed: false,
+            }),
+        )
+        .await;
+        let _ = conn.closed().await;
+    });
+
+    let ssh_stats = MockSshStats::new();
+    let backend = Arc::new(DnsProbeRaceBackend {
+        inner: RaceBackend {
+            provision_fn: Box::new(|_| {
+                Box::pin(async { Ok(sample_creds("ready-second-try.trycloudflare.com", 10)) })
+            }),
+            provision_calls: Arc::new(AtomicUsize::new(0)),
+            edge_addrs: vec![edge_addr],
+            cert_pem: Some(cert.cert_pem),
+            timings: race_timings(),
+            ssh_providers: vec![MockSshProvider::new(
+                TunnelProvider::TunnlGg,
+                Arc::clone(&ssh_stats),
+                |_| MockSshBehavior::SucceedAfter {
+                    delay: Duration::from_millis(5),
+                    hostname: "standby-unused.tunnl.gg".to_string(),
+                    close_after: None,
+                },
+            )],
+        },
+        dns_probe: Arc::new(|host, attempt| {
+            assert_eq!(host, "ready-second-try.trycloudflare.com");
+            Ok(attempt >= 1)
+        }),
+    });
+
+    let collector = EventCollector::new();
+    let handle =
+        spawn_quick_tunnel_with_backend(Arc::new(NoopOrigin), backend, collector.callback());
+
+    let connected = collector
+        .wait_for_state(Duration::from_secs(3), |s| {
+            matches!(s, RemoteTunnelState::Connected { .. })
+        })
+        .await;
+    assert!(matches!(
+        connected,
+        RemoteTunnelState::Connected {
+            provider: Some(TunnelProvider::Cloudflare),
+            ref public_url,
+            ..
+        } if public_url == "https://ready-second-try.trycloudflare.com:443"
+    ));
+    assert!(!ssh_stats.activated.load(Ordering::SeqCst));
+
+    handle.shutdown().await;
+    edge_task.abort();
 }
 
 // ============================================================================

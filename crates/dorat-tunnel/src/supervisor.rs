@@ -71,6 +71,9 @@ pub struct SupervisorTimings {
     pub ssh_attempt_timeout: Duration,
     pub ssh_keepalive_interval: Duration,
     pub ssh_keepalive_max: usize,
+    pub public_dns_initial_delay: Duration,
+    pub public_dns_poll_interval: Duration,
+    pub public_dns_timeout: Duration,
 }
 
 impl Default for SupervisorTimings {
@@ -94,6 +97,9 @@ impl Default for SupervisorTimings {
             ssh_attempt_timeout: Duration::from_secs(12),
             ssh_keepalive_interval: Duration::from_secs(25),
             ssh_keepalive_max: 3,
+            public_dns_initial_delay: Duration::from_millis(1200),
+            public_dns_poll_interval: Duration::from_millis(1500),
+            public_dns_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -125,6 +131,23 @@ pub trait TunnelBackend: Send + Sync + 'static {
     fn timings(&self) -> SupervisorTimings {
         SupervisorTimings::default()
     }
+
+    /// Whether freshly provisioned Cloudflare `*.trycloudflare.com` hostnames should be verified
+    /// for DNS propagation before declaring `Connected`. Defaults to `false` so hermetic offline
+    /// mock-edge tests skip live DNS; [`DefaultTunnelBackend`] returns `true`.
+    fn verify_public_dns_enabled(&self) -> bool {
+        false
+    }
+
+    /// Single DNS readiness probe for a provisioned Cloudflare hostname (`attempt` is 0-based).
+    /// Returns `Ok(true)` once at least one IP address resolves, `Ok(false)` on `NXDOMAIN`/empty.
+    fn probe_public_hostname_dns(
+        &self,
+        _hostname: &str,
+        _attempt: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, TunnelError>> + Send>> {
+        Box::pin(async { Ok(true) })
+    }
 }
 
 /// Production `TunnelBackend` targeting live `api.trycloudflare.com`, Cloudflare Edge,
@@ -147,6 +170,22 @@ impl TunnelBackend for DefaultTunnelBackend {
 
     fn ssh_providers(&self) -> Vec<Arc<dyn SshTunnelProvider>> {
         default_ssh_providers()
+    }
+
+    fn verify_public_dns_enabled(&self) -> bool {
+        true
+    }
+
+    fn probe_public_hostname_dns(
+        &self,
+        hostname: &str,
+        attempt: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, TunnelError>> + Send>> {
+        let hostname = hostname.to_string();
+        Box::pin(async move {
+            let ips = crate::discovery::probe_public_hostname_dns(&hostname, attempt).await?;
+            Ok(!ips.is_empty())
+        })
     }
 }
 
@@ -831,6 +870,84 @@ async fn run_cloudflare_only_supervisor(mut ctx: SupervisorContext, timings: Sup
                 }
             }
         };
+
+        // Verify DNS propagation on newly provisioned Cloudflare Quick Tunnel hostnames before
+        // advertising Connected (guards against Cloudflare trycloudflare.com NXDOMAIN outages).
+        if reconnect_attempts_with_creds == 0 && ctx.backend.verify_public_dns_enabled() {
+            let verify_detail = format!("Verifying DNS propagation for {}...", creds.hostname);
+            ctx.set_state(RemoteTunnelState::Connecting {
+                stage: TunnelStage::Registering,
+                progress_pct: 92,
+                detail: verify_detail,
+            });
+            let backend_ref = Arc::clone(&ctx.backend);
+            match verify_cloudflare_public_dns(
+                &backend_ref,
+                &creds.hostname,
+                &timings,
+                &mut ctx.shutdown_rx,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(err) => {
+                    graceful_close_cloudflare(quic_conn, rpc, timings.graceful_unregister_timeout)
+                        .await;
+                    if ctx.is_shutdown() {
+                        break 'supervisor;
+                    }
+                    last_error_msg = sanitize_log_message(&err.to_string());
+                    ctx.log(
+                        TunnelLogLevel::Warn,
+                        format!(
+                            "Cloudflare hostname {} failed DNS readiness ({last_error_msg}); re-provisioning",
+                            creds.hostname
+                        ),
+                    );
+                    current_creds = None;
+                    edge_addrs.clear();
+                    next_edge_idx = 0;
+                    reconnect_attempts_with_creds = 0;
+                    edupconn_rotations = 0;
+                    consecutive_failed_cycles = consecutive_failed_cycles.saturating_add(1);
+                    if consecutive_failed_cycles >= timings.max_provision_failures_before_error {
+                        let error_msg = sanitize_log_message(&format!(
+                            "Unable to establish Cloudflare tunnel: {last_error_msg}"
+                        ));
+                        ctx.log(TunnelLogLevel::Error, &error_msg);
+                        ctx.set_state(RemoteTunnelState::Error {
+                            message: error_msg,
+                            retry_in_secs: Some(timings.outage_retry_in_secs),
+                        });
+                        match ctx.sleep_interruptible(timings.outage_probe_interval).await {
+                            WaitOutcome::Shutdown => break 'supervisor,
+                            WaitOutcome::ManualRetry => {
+                                ctx.log(TunnelLogLevel::Info, "Manual retry requested");
+                                consecutive_failed_cycles = 0;
+                            }
+                            WaitOutcome::Elapsed => {}
+                        }
+                    } else {
+                        ctx.set_state(RemoteTunnelState::Reconnecting {
+                            provider: None,
+                            public_url: None,
+                            stage: TunnelStage::Backoff,
+                            progress_pct: 15,
+                            attempt: consecutive_failed_cycles,
+                            last_error: last_error_msg.clone(),
+                        });
+                        match ctx.sleep_interruptible(timings.reprovision_cooldown).await {
+                            WaitOutcome::Shutdown => break 'supervisor,
+                            WaitOutcome::ManualRetry => {
+                                ctx.log(TunnelLogLevel::Info, "Manual retry requested");
+                            }
+                            WaitOutcome::Elapsed => {}
+                        }
+                    }
+                    continue 'supervisor;
+                }
+            }
+        }
 
         // ====================================================================
         // Connected! Serve incoming QUIC DataStreams
@@ -1595,6 +1712,29 @@ async fn run_cloudflare_single_pass(
 
         match register_cloudflare_connection(&quic_conn, &creds, 0, timings.rpc_timeout).await {
             Ok((details, rpc)) => {
+                if backend.verify_public_dns_enabled() {
+                    let _ = progress_tx.send(CfProgressEvent::Stage {
+                        stage: TunnelStage::Registering,
+                        progress_pct: 92,
+                        detail: format!("Verifying DNS propagation for {}...", creds.hostname),
+                    });
+                    if let Err(err) = verify_cloudflare_public_dns(
+                        &backend,
+                        &creds.hostname,
+                        &timings,
+                        &mut shutdown_rx,
+                    )
+                    .await
+                    {
+                        graceful_close_cloudflare(
+                            quic_conn,
+                            rpc,
+                            timings.graceful_unregister_timeout,
+                        )
+                        .await;
+                        return Err(err);
+                    }
+                }
                 let edge_colo = if details.location_name.trim().is_empty() {
                     None
                 } else {
@@ -1627,6 +1767,90 @@ async fn run_cloudflare_single_pass(
             Err(err) => {
                 quic_conn.close();
                 return Err(err);
+            }
+        }
+    }
+}
+
+async fn verify_cloudflare_public_dns(
+    backend: &Arc<dyn TunnelBackend>,
+    hostname: &str,
+    timings: &SupervisorTimings,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<(), TunnelError> {
+    if !backend.verify_public_dns_enabled() {
+        return Ok(());
+    }
+
+    let deadline = tokio::time::Instant::now() + timings.public_dns_timeout;
+    if !timings.public_dns_initial_delay.is_zero() {
+        let initial_wait = timings
+            .public_dns_initial_delay
+            .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        if !initial_wait.is_zero() {
+            tokio::select! {
+                _ = tokio::time::sleep(initial_wait) => {}
+                _ = wait_shutdown(shutdown_rx) => {
+                    return Err(TunnelError::QuicConnection("shutdown requested".into()));
+                }
+            }
+        }
+    }
+
+    let mut attempt = 0usize;
+    let mut last_detail = "NXDOMAIN (no DNS A/AAAA records)".to_string();
+
+    loop {
+        if *shutdown_rx.borrow() {
+            return Err(TunnelError::QuicConnection("shutdown requested".into()));
+        }
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() && attempt > 0 {
+            return Err(TunnelError::PublicDnsNotReady {
+                hostname: hostname.to_string(),
+                detail: last_detail,
+            });
+        }
+
+        let probe_budget = remaining.max(Duration::from_millis(1));
+        let probe_res = tokio::select! {
+            res = tokio::time::timeout(probe_budget, backend.probe_public_hostname_dns(hostname, attempt)) => res,
+            _ = wait_shutdown(shutdown_rx) => {
+                return Err(TunnelError::QuicConnection("shutdown requested".into()));
+            }
+        };
+
+        match probe_res {
+            Ok(Ok(true)) => return Ok(()),
+            Ok(Ok(false)) => {
+                last_detail = "NXDOMAIN (no DNS A/AAAA records)".to_string();
+            }
+            Ok(Err(err)) => {
+                last_detail = sanitize_log_message(&err.to_string());
+            }
+            Err(_) => {
+                return Err(TunnelError::PublicDnsNotReady {
+                    hostname: hostname.to_string(),
+                    detail: last_detail,
+                });
+            }
+        }
+
+        attempt = attempt.saturating_add(1);
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(TunnelError::PublicDnsNotReady {
+                hostname: hostname.to_string(),
+                detail: last_detail,
+            });
+        }
+
+        let sleep_dur = timings.public_dns_poll_interval.min(remaining);
+        tokio::select! {
+            _ = tokio::time::sleep(sleep_dur) => {}
+            _ = wait_shutdown(shutdown_rx) => {
+                return Err(TunnelError::QuicConnection("shutdown requested".into()));
             }
         }
     }
