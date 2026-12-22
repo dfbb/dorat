@@ -647,10 +647,59 @@ function defaultWsUrl() {
     return `${proto}//${loc.host}/ws`;
 }
 
+function deriveWsUrlFromApiBase(apiBase) {
+    if (typeof apiBase !== "string" || !apiBase.trim()) {
+        return null;
+    }
+    try {
+        const u = new URL(apiBase.trim());
+        const wsProto = u.protocol === "https:" ? "wss:" : "ws:";
+        return `${wsProto}//${u.host}/ws`;
+    } catch {
+        return null;
+    }
+}
+
+function readBootstrapObject(explicitBootstrap) {
+    if (explicitBootstrap && typeof explicitBootstrap === "object") {
+        return explicitBootstrap;
+    }
+    const winBoot = globalThis.__DORAT_BOOTSTRAP__;
+    if (winBoot && typeof winBoot === "object") {
+        return winBoot;
+    }
+    return null;
+}
+
+function readBootstrapToken(boot, getSessionToken, staticToken) {
+    if (typeof getSessionToken === "function") {
+        const tok = getSessionToken();
+        if (typeof tok === "string" && tok.length > 0) {
+            return tok;
+        }
+    }
+    if (typeof staticToken === "string" && staticToken.length > 0) {
+        return staticToken;
+    }
+    if (boot) {
+        if (typeof boot.getSessionToken === "function") {
+            const tok = boot.getSessionToken();
+            if (typeof tok === "string" && tok.length > 0) {
+                return tok;
+            }
+        }
+        if (typeof boot.sessionToken === "string" && boot.sessionToken.length > 0) {
+            return boot.sessionToken;
+        }
+    }
+    return null;
+}
+
 /**
  * Create a resilient binary WebSocket client for dorat's /ws endpoint.
  * Handles Hello handshake, ping/pong heartbeats, exponential-backoff auto-reconnect
- * with explicit `isReconnect` tracking, and auth-loss detection.
+ * with explicit `isReconnect` tracking, auth-loss detection, and optional fixed-URL
+ * bootstrap resolution (`resolveConnection` / `window.__DORAT_BOOTSTRAP__`).
  */
 export function createWsClient({
     url,
@@ -660,6 +709,11 @@ export function createWsClient({
     maxReconnectMs = 15000,
     pingIntervalMs = 20000,
     pongTimeoutMs = 10000,
+    sessionToken,
+    getSessionToken,
+    bootstrap,
+    resolveConnection,
+    onEndpointChange,
     checkAuth,
     onStatusChange,
     onWelcome,
@@ -820,6 +874,13 @@ export function createWsClient({
             }
         }
 
+        scheduleReconnect(gen);
+    }
+
+    function scheduleReconnect(gen) {
+        if (!shouldReconnect || gen !== generation) {
+            return;
+        }
         const delay = computeBackoffMs(reconnectAttempt, baseReconnectMs, maxReconnectMs);
         reconnectAttempt += 1;
         setStatus("reconnecting");
@@ -873,21 +934,14 @@ export function createWsClient({
         dispatchWireFrames(frames, isReconnect, isCurrent);
     }
 
-    function openSocket() {
-        if (!WebSocketImpl) {
-            throw new Error("WebSocket is not available in this environment");
-        }
-        clearTimers();
-        const gen = ++generation;
-        currentConnIsReconnect = everConnected;
-        setStatus(currentConnIsReconnect ? "reconnecting" : "connecting");
-
-        const targetUrl = typeof url === "function" ? url() : (url || defaultWsUrl());
-        const sock = new WebSocketImpl(targetUrl);
+    function openSocketWithEndpoint(targetUrl, resolvedToken, gen, connIsReconnect) {
+        const sock =
+            typeof resolvedToken === "string" && resolvedToken.length > 0
+                ? new WebSocketImpl(targetUrl, ["dorat.v1", `dorat.token.${resolvedToken}`])
+                : new WebSocketImpl(targetUrl);
         sock.binaryType = "arraybuffer";
         ws = sock;
 
-        const connIsReconnect = currentConnIsReconnect;
         const isCurrent = () => ws === sock && gen === generation;
         let decodeChain = Promise.resolve();
         let pendingAsyncFrames = 0;
@@ -1001,6 +1055,78 @@ export function createWsClient({
             }
             finalizeClose();
         });
+    }
+
+    function openSocket() {
+        if (!WebSocketImpl) {
+            throw new Error("WebSocket is not available in this environment");
+        }
+        clearTimers();
+        const gen = ++generation;
+        currentConnIsReconnect = everConnected;
+        const connIsReconnect = currentConnIsReconnect;
+        setStatus(connIsReconnect ? "reconnecting" : "connecting");
+
+        const boot = readBootstrapObject(bootstrap);
+        const resolver =
+            typeof resolveConnection === "function"
+                ? () => resolveConnection({ isReconnect: connIsReconnect })
+                : typeof boot?.resolveEndpoint === "function"
+                  ? () => boot.resolveEndpoint({ isReconnect: connIsReconnect })
+                  : null;
+
+        if (!resolver) {
+            const fallbackUrl =
+                typeof url === "function"
+                    ? url()
+                    : url || deriveWsUrlFromApiBase(boot?.apiBase) || defaultWsUrl();
+            const fallbackToken = readBootstrapToken(boot, getSessionToken, sessionToken);
+            openSocketWithEndpoint(fallbackUrl, fallbackToken, gen, connIsReconnect);
+            return;
+        }
+
+        Promise.resolve()
+            .then(() => resolver())
+            .then((resolved) => {
+                if (!shouldReconnect || gen !== generation) {
+                    return;
+                }
+                const resolvedApiBase =
+                    typeof resolved?.apiBase === "string" && resolved.apiBase.trim()
+                        ? resolved.apiBase.trim().replace(/\/+$/, "")
+                        : typeof boot?.apiBase === "string" && boot.apiBase.trim()
+                          ? boot.apiBase.trim().replace(/\/+$/, "")
+                          : null;
+                const targetUrl =
+                    (typeof resolved?.wsUrl === "string" && resolved.wsUrl.trim()) ||
+                    deriveWsUrlFromApiBase(resolvedApiBase) ||
+                    (typeof url === "function" ? url() : url || defaultWsUrl());
+                const token =
+                    (typeof resolved?.sessionToken === "string" && resolved.sessionToken.length > 0
+                        ? resolved.sessionToken
+                        : null) || readBootstrapToken(boot, getSessionToken, sessionToken);
+                if (typeof onEndpointChange === "function") {
+                    onEndpointChange({
+                        wsUrl: targetUrl,
+                        sessionToken: token,
+                        apiBase: resolvedApiBase,
+                    });
+                }
+                openSocketWithEndpoint(targetUrl, token, gen, connIsReconnect);
+            })
+            .catch((err) => {
+                if (!shouldReconnect || gen !== generation) {
+                    return;
+                }
+                if (err?.authError || err?.status === 401) {
+                    shouldReconnect = false;
+                    setStatus("disconnected");
+                    onAuthLost?.({ code: 4401, reason: err?.message || "unauthorized" });
+                    return;
+                }
+                onError?.(err);
+                scheduleReconnect(gen);
+            });
     }
 
     function connect() {

@@ -12,7 +12,7 @@ const STORAGE_KEY_FONT_SIZE = "dorat_web_font_size";
 const DEFAULT_FONT_SIZE = 14;
 const MIN_FONT_SIZE = 10;
 const MAX_FONT_SIZE = 24;
-const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Monaco, "Cascadia Mono", Consolas, monospace';
+const FONT_FAMILY = '"JetBrains Mono", ui-monospace, "SF Mono", Menlo, Monaco, "Cascadia Mono", Consolas, monospace';
 
 /**
  * Bounded client-side pending write queue high-water mark (8 MiB).
@@ -78,6 +78,101 @@ const LIGHT_TERM_THEME = {
     brightCyan: "#3192aa",
     brightWhite: "#8c959f",
 };
+
+const ANSI_THEME_KEYS = Object.freeze([
+    "black",
+    "red",
+    "green",
+    "yellow",
+    "blue",
+    "magenta",
+    "cyan",
+    "white",
+    "brightBlack",
+    "brightRed",
+    "brightGreen",
+    "brightYellow",
+    "brightBlue",
+    "brightMagenta",
+    "brightCyan",
+    "brightWhite",
+]);
+
+function normalizeThemeColor(value) {
+    if (typeof value !== "string") {
+        return null;
+    }
+    const trimmed = value.trim();
+    if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) {
+        return trimmed.toLowerCase();
+    }
+    if (/^#[0-9a-fA-F]{3}$/.test(trimmed)) {
+        const [, r, g, b] = trimmed;
+        return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+    }
+    if (/^rgba?\(\s*[\d.]+\s*,\s*[\d.]+\s*,\s*[\d.]+(\s*,\s*[\d.]+)?\s*\)$/i.test(trimmed)) {
+        return trimmed;
+    }
+    return null;
+}
+
+function isDarkHexColor(hex) {
+    if (typeof hex !== "string" || !/^#[0-9a-f]{6}$/i.test(hex)) {
+        return true;
+    }
+    const r = parseInt(hex.slice(1, 3), 16);
+    const g = parseInt(hex.slice(3, 5), 16);
+    const b = parseInt(hex.slice(5, 7), 16);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b < 128;
+}
+
+/**
+ * Convert a server `WebThemePayload` into an xterm.js `ITheme` object.
+ * Returns `null` if `themePayload` is not an object.
+ */
+export function buildXtermThemeFromPayload(themePayload) {
+    if (!themePayload || typeof themePayload !== "object") {
+        return null;
+    }
+    const bg = normalizeThemeColor(themePayload.background);
+    const isDark =
+        typeof themePayload.is_dark === "boolean"
+            ? themePayload.is_dark
+            : bg
+              ? isDarkHexColor(bg)
+              : true;
+    const base = isDark ? DARK_TERM_THEME : LIGHT_TERM_THEME;
+    const theme = {
+        ...base,
+        background: bg || base.background,
+        foreground: normalizeThemeColor(themePayload.foreground) || base.foreground,
+        cursor: normalizeThemeColor(themePayload.cursor) || base.cursor,
+        cursorAccent:
+            normalizeThemeColor(themePayload.cursor_text) ||
+            normalizeThemeColor(themePayload.cursorAccent) ||
+            bg ||
+            base.cursorAccent,
+        selectionBackground:
+            normalizeThemeColor(themePayload.selection_bg) ||
+            normalizeThemeColor(themePayload.selectionBackground) ||
+            base.selectionBackground,
+    };
+    const selFg =
+        normalizeThemeColor(themePayload.selection_fg) ||
+        normalizeThemeColor(themePayload.selectionForeground);
+    if (selFg) {
+        theme.selectionForeground = selFg;
+    }
+    if (Array.isArray(themePayload.palette)) {
+        for (let i = 0; i < ANSI_THEME_KEYS.length; i += 1) {
+            const c = normalizeThemeColor(themePayload.palette[i]);
+            if (c) {
+                theme[ANSI_THEME_KEYS[i]] = c;
+            }
+        }
+    }
+    return theme;
+}
 
 function normalizeCsiParam(p) {
     return Array.isArray(p) ? p[0] : p;
@@ -314,6 +409,7 @@ export function createTerminalPane({
 
     let fontSize = readStoredFontSize();
     let darkMode = Boolean(isDark);
+    let activeServerTheme = null;
     let terminal = null;
     let fitAddon = null;
     let suppressorHandle = null;
@@ -528,7 +624,12 @@ export function createTerminalPane({
                 document.fonts.ready
                     .then(() => {
                         if (!disposed) {
+                            terminal?._core?._charSizeService?.measure?.();
+                            terminal?._core?._renderService?.clear?.();
                             applyViewportTransform();
+                            if (terminal && typeof terminal.refresh === "function") {
+                                terminal.refresh(0, Math.max(0, (terminal.rows || 1) - 1));
+                            }
                         }
                     })
                     .catch(() => {});
@@ -551,7 +652,7 @@ export function createTerminalPane({
             scrollback: 5000,
             cursorBlink: true,
             allowProposedApi: false,
-            theme: darkMode ? DARK_TERM_THEME : LIGHT_TERM_THEME,
+            theme: activeServerTheme || (darkMode ? DARK_TERM_THEME : LIGHT_TERM_THEME),
         });
         terminal = inst;
         fitAddon = new FitAddonImpl();
@@ -1113,9 +1214,28 @@ export function createTerminalPane({
 
     function setDarkMode(nextDark) {
         darkMode = Boolean(nextDark);
-        if (terminal) {
+        if (terminal && !activeServerTheme) {
             terminal.options.theme = darkMode ? DARK_TERM_THEME : LIGHT_TERM_THEME;
         }
+    }
+
+    function setServerTheme(themePayload) {
+        const xtermTheme = buildXtermThemeFromPayload(themePayload);
+        if (!xtermTheme) {
+            return null;
+        }
+        activeServerTheme = xtermTheme;
+        darkMode =
+            typeof themePayload.is_dark === "boolean"
+                ? themePayload.is_dark
+                : isDarkHexColor(xtermTheme.background);
+        if (terminal) {
+            terminal.options.theme = xtermTheme;
+            if (typeof terminal.refresh === "function") {
+                terminal.refresh(0, Math.max(0, (terminal.rows || 1) - 1));
+            }
+        }
+        return xtermTheme;
     }
 
     function resetSessionState() {
@@ -1208,6 +1328,9 @@ export function createTerminalPane({
         setFontSize,
         getFontSize: () => fontSize,
         setDarkMode,
+        setServerTheme,
+        getServerTheme: () => (activeServerTheme ? { ...activeServerTheme } : null),
+        getFontFamily: () => FONT_FAMILY,
         getCurrentTabId: () => currentTabId,
         getAuthoritativeSize: () => ({ cols: authoritativeCols, rows: authoritativeRows }),
         getLastSeq: (tabId) => lastSeqByTab.get(tabId),

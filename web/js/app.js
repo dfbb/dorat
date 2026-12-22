@@ -1738,6 +1738,208 @@ export function handleServerShuttingDown(
     return reasonText;
 }
 
+function parseHexRgb(value) {
+    if (typeof value !== "string") {
+        return null;
+    }
+    const trimmed = value.trim();
+    if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) {
+        return {
+            r: parseInt(trimmed.slice(1, 3), 16),
+            g: parseInt(trimmed.slice(3, 5), 16),
+            b: parseInt(trimmed.slice(5, 7), 16),
+        };
+    }
+    if (/^#[0-9a-fA-F]{3}$/.test(trimmed)) {
+        return {
+            r: parseInt(trimmed[1] + trimmed[1], 16),
+            g: parseInt(trimmed[2] + trimmed[2], 16),
+            b: parseInt(trimmed[3] + trimmed[3], 16),
+        };
+    }
+    return null;
+}
+
+function rgbToHex({ r, g, b }) {
+    const clamp = (n) => Math.max(0, Math.min(255, Math.round(n)));
+    return (
+        "#" +
+        clamp(r).toString(16).padStart(2, "0") +
+        clamp(g).toString(16).padStart(2, "0") +
+        clamp(b).toString(16).padStart(2, "0")
+    );
+}
+
+function mixRgb(a, b, t) {
+    const k = Math.max(0, Math.min(1, t));
+    return {
+        r: a.r + (b.r - a.r) * k,
+        g: a.g + (b.g - a.g) * k,
+        b: a.b + (b.b - a.b) * k,
+    };
+}
+
+/**
+ * Derive chrome CSS variables from a server `WebThemePayload` so `#login-view`
+ * and `#app-view` visibly match the Dorat desktop client's Ghostty theme.
+ */
+export function deriveThemeCssVars(themePayload) {
+    if (!themePayload || typeof themePayload !== "object") {
+        return null;
+    }
+    const bgRgb = parseHexRgb(themePayload.background);
+    if (!bgRgb) {
+        return null;
+    }
+    const isDark =
+        typeof themePayload.is_dark === "boolean"
+            ? themePayload.is_dark
+            : 0.2126 * bgRgb.r + 0.7152 * bgRgb.g + 0.0722 * bgRgb.b < 128;
+    const fgRgb =
+        parseHexRgb(themePayload.foreground) ||
+        (isDark ? { r: 230, g: 237, b: 243 } : { r: 31, g: 35, b: 40 });
+    const bg = rgbToHex(bgRgb);
+    const fg = rgbToHex(fgRgb);
+    const surfaceRgb = mixRgb(bgRgb, fgRgb, isDark ? 0.05 : 0.04);
+    const surface2Rgb = mixRgb(bgRgb, fgRgb, isDark ? 0.1 : 0.08);
+    const surfaceHoverRgb = mixRgb(bgRgb, fgRgb, isDark ? 0.15 : 0.12);
+    const borderRgb = mixRgb(bgRgb, fgRgb, isDark ? 0.18 : 0.16);
+    const textMutedRgb = mixRgb(fgRgb, bgRgb, isDark ? 0.38 : 0.36);
+    const glowSeed =
+        (Array.isArray(themePayload.palette) && parseHexRgb(themePayload.palette[4])) ||
+        parseHexRgb(themePayload.cursor) ||
+        fgRgb;
+    const loginGlowRgb = mixRgb(bgRgb, glowSeed, isDark ? 0.16 : 0.1);
+
+    const cssVars = {
+        "--bg": bg,
+        "--surface": rgbToHex(surfaceRgb),
+        "--surface-2": rgbToHex(surface2Rgb),
+        "--surface-hover": rgbToHex(surfaceHoverRgb),
+        "--border": rgbToHex(borderRgb),
+        "--text": fg,
+        "--text-muted": rgbToHex(textMutedRgb),
+        "--login-glow": rgbToHex(loginGlowRgb),
+        "--restore-bg": `rgba(${Math.round(surface2Rgb.r)}, ${Math.round(surface2Rgb.g)}, ${Math.round(surface2Rgb.b)}, ${isDark ? "0.86" : "0.88"})`,
+    };
+
+    return {
+        name: typeof themePayload.name === "string" ? themePayload.name : "",
+        isDark,
+        background: bg,
+        foreground: fg,
+        cssVars,
+    };
+}
+
+/**
+ * Apply a server `WebThemePayload` to the document root, theme-color meta tag,
+ * and active xterm.js terminal pane.
+ */
+export function applyServerTheme(
+    themePayload,
+    {
+        doc = globalThis.document,
+        themeColorMeta = null,
+        terminalPane = null,
+    } = {},
+) {
+    const derived = deriveThemeCssVars(themePayload);
+    if (!derived) {
+        return null;
+    }
+
+    const rootEl = doc?.documentElement;
+    if (rootEl) {
+        if (!rootEl.dataset) {
+            rootEl.dataset = {};
+        }
+        rootEl.dataset.theme = derived.isDark ? "dark" : "light";
+        if (rootEl.style && typeof rootEl.style.setProperty === "function") {
+            for (const [prop, value] of Object.entries(derived.cssVars)) {
+                rootEl.style.setProperty(prop, value);
+            }
+        }
+    }
+
+    const metaEl =
+        themeColorMeta ||
+        (typeof doc?.getElementById === "function" ? doc.getElementById("theme-color-meta") : null);
+    if (metaEl) {
+        metaEl.content = derived.background;
+    }
+    const colorSchemeMeta =
+        typeof doc?.querySelector === "function" ? doc.querySelector('meta[name="color-scheme"]') : null;
+    if (colorSchemeMeta) {
+        colorSchemeMeta.content = derived.isDark ? "dark" : "light";
+    }
+
+    terminalPane?.setServerTheme?.(themePayload);
+    return derived;
+}
+
+/**
+ * Resolve a fetch URL and init options for either normal same-origin cookie mode
+ * or fixed-URL bootstrap mode (`window.__DORAT_BOOTSTRAP__`).
+ */
+export function resolveBootstrapRequest(
+    path,
+    init = {},
+    bootstrap = globalThis.__DORAT_BOOTSTRAP__,
+    { apiBaseOverride = null, tokenOverride = null, isLogin = false } = {},
+) {
+    const boot = bootstrap && typeof bootstrap === "object" ? bootstrap : null;
+    if (!boot) {
+        return {
+            url: path,
+            init: {
+                credentials: "same-origin",
+                ...init,
+            },
+        };
+    }
+
+    const rawBase =
+        typeof apiBaseOverride === "string" && apiBaseOverride.trim()
+            ? apiBaseOverride
+            : typeof boot.apiBase === "string"
+              ? boot.apiBase
+              : "";
+    const trimmedBase = rawBase.trim().replace(/\/+$/, "");
+    const resolvedUrl =
+        trimmedBase && typeof path === "string" && path.startsWith("/")
+            ? `${trimmedBase}${path}`
+            : path;
+
+    const rawToken =
+        typeof tokenOverride === "string" && tokenOverride.length > 0
+            ? tokenOverride
+            : typeof boot.getSessionToken === "function"
+              ? boot.getSessionToken()
+              : boot.sessionToken;
+    const token = typeof rawToken === "string" && rawToken.length > 0 ? rawToken : null;
+
+    const headers = { ...(init?.headers || {}) };
+    if (token && !Object.keys(headers).some((k) => k.toLowerCase() === "authorization")) {
+        headers.Authorization = `Bearer ${token}`;
+    }
+    if (
+        (isLogin || path === "/_remote/login") &&
+        !Object.keys(headers).some((k) => k.toLowerCase() === "x-dorat-bootstrap")
+    ) {
+        headers["X-Dorat-Bootstrap"] = "1";
+    }
+
+    return {
+        url: resolvedUrl,
+        init: {
+            ...init,
+            credentials: "omit",
+            headers,
+        },
+    };
+}
+
 function initApp() {
     const hashToken =
         typeof window !== "undefined"
@@ -1855,16 +2057,48 @@ function initApp() {
     setLanguage(resolveLanguage(browserLanguages));
     applyDomTranslations(document);
 
-    const darkMediaQuery = globalThis.matchMedia?.("(prefers-color-scheme: dark)") ?? null;
+    let currentThemeIsDark = true;
+    let currentThemeBg = "#0d1117";
+    let currentThemePayload = null;
+    let activeBootstrapApiBase = null;
+    let activeBootstrapSessionToken = null;
+
+    function getBootstrap() {
+        const winBoot = globalThis.__DORAT_BOOTSTRAP__;
+        return winBoot && typeof winBoot === "object" ? winBoot : null;
+    }
+
+    function captureBootstrapToken(token) {
+        const normalized = typeof token === "string" && token.length > 0 ? token : null;
+        activeBootstrapSessionToken = normalized;
+        const boot = getBootstrap();
+        if (boot && typeof boot.setSessionToken === "function") {
+            boot.setSessionToken(normalized);
+        }
+    }
 
     function isDarkPreferred() {
-        return darkMediaQuery ? darkMediaQuery.matches : true;
+        return currentThemeIsDark;
     }
 
     function syncThemeColorMeta() {
         if (dom.themeColorMeta) {
-            dom.themeColorMeta.content = isDarkPreferred() ? "#0d1117" : "#ffffff";
+            dom.themeColorMeta.content = currentThemeBg || (currentThemeIsDark ? "#0d1117" : "#ffffff");
         }
+    }
+
+    function applyThemeFromServer(themePayload) {
+        const applied = applyServerTheme(themePayload, {
+            doc: document,
+            themeColorMeta: dom.themeColorMeta,
+            terminalPane,
+        });
+        if (applied) {
+            currentThemePayload = themePayload;
+            currentThemeIsDark = applied.isDark;
+            currentThemeBg = applied.background;
+        }
+        return applied;
     }
 
     function syncViewportHeight() {
@@ -1906,13 +2140,27 @@ function initApp() {
     }
 
     async function fetchRemoteStatus() {
-        const resp = await fetch("/_remote/status", {
-            method: "GET",
-            credentials: "same-origin",
-            cache: "no-store",
-        });
+        const req = resolveBootstrapRequest(
+            "/_remote/status",
+            { method: "GET", cache: "no-store" },
+            getBootstrap(),
+            {
+                apiBaseOverride: activeBootstrapApiBase,
+                tokenOverride: activeBootstrapSessionToken,
+            },
+        );
+        const resp = await fetch(req.url, req.init);
         if (resp.status === 401) {
-            return { authenticated: false, status: null };
+            let unauthJson = null;
+            try {
+                unauthJson = await resp.json();
+            } catch {
+                unauthJson = null;
+            }
+            if (unauthJson?.theme) {
+                applyThemeFromServer(unauthJson.theme);
+            }
+            return { authenticated: false, status: unauthJson };
         }
         if (!resp.ok) {
             throw await readErrorDetails(
@@ -1926,33 +2174,61 @@ function initApp() {
         } catch {
             json = null;
         }
+        if (json?.theme) {
+            applyThemeFromServer(json.theme);
+        }
         const authenticated =
             json && typeof json.authenticated === "boolean" ? json.authenticated : true;
         return { authenticated, status: json };
     }
 
     async function postLogin(password) {
-        const resp = await fetch("/_remote/login", {
-            method: "POST",
-            credentials: "same-origin",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ password }),
-        });
+        const boot = getBootstrap();
+        const req = resolveBootstrapRequest(
+            "/_remote/login",
+            {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ password }),
+            },
+            boot,
+            {
+                apiBaseOverride: activeBootstrapApiBase,
+                tokenOverride: activeBootstrapSessionToken,
+                isLogin: true,
+            },
+        );
+        const resp = await fetch(req.url, req.init);
         if (!resp.ok) {
             throw await readErrorDetails(resp, t("login.failed_status", { status: resp.status }));
         }
+        let json = null;
         try {
-            return await resp.json();
+            json = await resp.json();
         } catch {
-            return { ok: true };
+            json = { ok: true };
         }
+        if (boot && typeof json?.session_token === "string" && json.session_token.length > 0) {
+            captureBootstrapToken(json.session_token);
+        }
+        return json || { ok: true };
     }
 
     async function postLogout() {
-        const resp = await fetch("/_remote/logout", {
-            method: "POST",
-            credentials: "same-origin",
-        });
+        const boot = getBootstrap();
+        const req = resolveBootstrapRequest(
+            "/_remote/logout",
+            { method: "POST" },
+            boot,
+            {
+                apiBaseOverride: activeBootstrapApiBase,
+                tokenOverride: activeBootstrapSessionToken,
+            },
+        );
+        const resp = await fetch(req.url, req.init);
+        if (boot) {
+            captureBootstrapToken(null);
+        }
         if (!resp.ok && resp.status !== 401) {
             throw await readErrorDetails(resp, t("login.logout_failed", { status: resp.status }));
         }
@@ -3006,6 +3282,9 @@ function initApp() {
                     vtBuildId: msg.vt_build_id ?? "",
                     serverPid: msg.server_pid ?? null,
                 };
+                if (msg.theme) {
+                    applyThemeFromServer(msg.theme);
+                }
                 terminalPane?.handleServerWelcome(msg);
                 state.pendingReconnectAttach = Boolean(isReconnect);
                 if (!isReconnect) {
@@ -3013,6 +3292,18 @@ function initApp() {
                 }
                 if (state.settingsModalOpen) {
                     renderSettingsModalContent();
+                }
+                break;
+            }
+            case "theme_changed": {
+                if (msg.theme) {
+                    applyThemeFromServer(msg.theme);
+                }
+                break;
+            }
+            case "config_updated": {
+                if (msg.theme) {
+                    applyThemeFromServer(msg.theme);
                 }
                 break;
             }
@@ -3289,6 +3580,24 @@ function initApp() {
         if (!wsClient) {
             wsClient = createWsClient({
                 getDark: isDarkPreferred,
+                getSessionToken: () => {
+                    if (activeBootstrapSessionToken) {
+                        return activeBootstrapSessionToken;
+                    }
+                    const boot = getBootstrap();
+                    if (typeof boot?.getSessionToken === "function") {
+                        return boot.getSessionToken() || null;
+                    }
+                    return boot?.sessionToken || null;
+                },
+                onEndpointChange({ apiBase, sessionToken }) {
+                    if (typeof apiBase === "string" && apiBase.trim()) {
+                        activeBootstrapApiBase = apiBase.trim().replace(/\/+$/, "");
+                    }
+                    if (typeof sessionToken === "string" && sessionToken.length > 0) {
+                        activeBootstrapSessionToken = sessionToken;
+                    }
+                },
                 checkAuth: async () => {
                     const res = await fetchRemoteStatus();
                     return res.authenticated;
@@ -3343,6 +3652,9 @@ function initApp() {
                     void copyToClipboard(text);
                 },
             });
+            if (currentThemePayload) {
+                terminalPane.setServerTheme(currentThemePayload);
+            }
         }
 
         wsClient.connect();
@@ -3858,18 +4170,6 @@ function initApp() {
         }
     });
 
-    if (darkMediaQuery) {
-        const onSchemeChange = () => {
-            const dark = isDarkPreferred();
-            syncThemeColorMeta();
-            terminalPane?.setDarkMode(dark);
-            if (wsClient?.isConnected()) {
-                wsClient.setAppearance(dark);
-            }
-        };
-        darkMediaQuery.addEventListener?.("change", onSchemeChange);
-    }
-
     globalThis.addEventListener("resize", () => {
         syncViewportHeight();
         closeContextMenu();
@@ -3924,6 +4224,9 @@ function initApp() {
                 fetchStatus: fetchRemoteStatus,
                 login: postLogin,
             });
+            if (auth.status?.status?.theme) {
+                applyThemeFromServer(auth.status.status.theme);
+            }
             if (auth.authenticated) {
                 startSession();
             } else {
