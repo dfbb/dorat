@@ -18,6 +18,9 @@ import {
     createWsClient,
     encodeControlFrame,
 } from "../js/ws.js";
+import {
+    resolveSpriteRequest,
+} from "../js/icons.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.resolve(__dirname, "..");
@@ -479,4 +482,42 @@ test("createWsClient uses RFC 6455 subprotocol bearer auth and re-resolves dynam
     assert.equal(endpointUpdates[1].apiBase, "https://new-host.tunnl.gg");
 
     client.disconnect();
+});
+
+test("resolveSpriteRequest and app.js sync bootstrap credentials and cross-origin sprite URLs", () => {
+    // Same-origin mode remains unchanged
+    assert.deepEqual(resolveSpriteRequest("./ui-icons-sprite.svg", null), {
+        url: "./ui-icons-sprite.svg",
+        credentials: "same-origin",
+    });
+
+    // Cross-origin bootstrap mode resolves relative ./ sprites against apiBase with omit
+    assert.deepEqual(
+        resolveSpriteRequest("./ui-icons-sprite.svg", { apiBase: "https://tunnel.example.com/" }),
+        {
+            url: "https://tunnel.example.com/ui-icons-sprite.svg",
+            credentials: "omit",
+        },
+    );
+    assert.deepEqual(
+        resolveSpriteRequest("./icons-sprite.svg", { apiBase: "https://tunnel.example.com" }),
+        {
+            url: "https://tunnel.example.com/icons-sprite.svg",
+            credentials: "omit",
+        },
+    );
+    assert.deepEqual(
+        resolveSpriteRequest("https://other.example/x.svg", { apiBase: "https://tunnel.example.com" }),
+        {
+            url: "https://other.example/x.svg",
+            credentials: "same-origin",
+        },
+    );
+
+    const appJs = fs.readFileSync(path.join(WEB_DIR, "js/app.js"), "utf8");
+    assert.match(appJs, /boot\.setPassword\?\.\(password\)|typeof boot\.setPassword === "function"/);
+    assert.match(appJs, /boot\.clearCredentials\(\)/);
+    assert.match(appJs, /onAuthLost\(info\)\s*\{\s*clearBootstrapCredentials\(\);/);
+    assert.match(appJs, /notificationManager\.withdrawAll\(\);\s*clearBootstrapCredentials\(\);/);
+    assert.match(appJs, /async function postLogout\(\)[\s\S]*?clearBootstrapCredentials\(\);/);
 });

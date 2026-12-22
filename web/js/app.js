@@ -2077,6 +2077,19 @@ function initApp() {
         }
     }
 
+    function clearBootstrapCredentials() {
+        activeBootstrapSessionToken = null;
+        const boot = getBootstrap();
+        if (!boot) {
+            return;
+        }
+        if (typeof boot.clearCredentials === "function") {
+            boot.clearCredentials();
+        } else if (typeof boot.setSessionToken === "function") {
+            boot.setSessionToken(null);
+        }
+    }
+
     function isDarkPreferred() {
         return currentThemeIsDark;
     }
@@ -2208,8 +2221,13 @@ function initApp() {
         } catch {
             json = { ok: true };
         }
-        if (boot && typeof json?.session_token === "string" && json.session_token.length > 0) {
-            captureBootstrapToken(json.session_token);
+        if (boot) {
+            if (typeof json?.session_token === "string" && json.session_token.length > 0) {
+                captureBootstrapToken(json.session_token);
+            }
+            if (typeof boot.setPassword === "function") {
+                boot.setPassword(password);
+            }
         }
         return json || { ok: true };
     }
@@ -2227,7 +2245,7 @@ function initApp() {
         );
         const resp = await fetch(req.url, req.init);
         if (boot) {
-            captureBootstrapToken(null);
+            clearBootstrapCredentials();
         }
         if (!resp.ok && resp.status !== 401) {
             throw await readErrorDetails(resp, t("login.logout_failed", { status: resp.status }));
@@ -3624,6 +3642,7 @@ function initApp() {
                     terminalPane?.handleWireFrame(frame);
                 },
                 onAuthLost(info) {
+                    clearBootstrapCredentials();
                     teardownSession(resolveAuthLostMessage(info));
                 },
             });
@@ -3667,6 +3686,7 @@ function initApp() {
         wsConnectionGen += 1;
         attachmentTracker.cancelAll("teardown");
         notificationManager.withdrawAll();
+        clearBootstrapCredentials();
         wsClient?.disconnect();
         terminalPane?.resetSessionState();
         closeContextMenu();

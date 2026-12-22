@@ -255,6 +255,22 @@ let spriteLoadPromise = null;
 let uiSpriteLoadPromise = null;
 let statusSpriteLoadPromise = null;
 
+export function resolveSpriteRequest(spriteUrl, bootstrap = globalThis.__DORAT_BOOTSTRAP__) {
+    const boot = bootstrap && typeof bootstrap === "object" ? bootstrap : null;
+    const rawBase =
+        typeof boot?.apiBase === "string" ? boot.apiBase.trim().replace(/\/+$/, "") : "";
+    if (rawBase && typeof spriteUrl === "string" && spriteUrl.startsWith("./")) {
+        return {
+            url: `${rawBase}/${spriteUrl.slice(2)}`,
+            credentials: "omit",
+        };
+    }
+    return {
+        url: spriteUrl,
+        credentials: "same-origin",
+    };
+}
+
 function loadSvgSpriteIntoDocument({
     containerId,
     spriteUrl,
@@ -279,13 +295,14 @@ function loadSvgSpriteIntoDocument({
     }
 
     const promise = (async () => {
-        const resp = await fetchImpl(spriteUrl, {
+        const spriteReq = resolveSpriteRequest(spriteUrl);
+        const resp = await fetchImpl(spriteReq.url, {
             method: "GET",
-            credentials: "same-origin",
+            credentials: spriteReq.credentials,
             cache: "force-cache",
         });
         if (!resp.ok) {
-            throw new Error(`Failed to load icon sprite ${spriteUrl} (${resp.status})`);
+            throw new Error(`Failed to load icon sprite ${spriteReq.url} (${resp.status})`);
         }
         const svgText = await resp.text();
         if (doc.getElementById(containerId)) {
