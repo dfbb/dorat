@@ -646,14 +646,17 @@ fn build_bootstrap_js(topic_id: &str, public_key_b64: &str, ntfy_base_url: &str)
 "use strict";
 var CFG=__DORAT_CFG_JSON__;
 var DOMAIN="dorat-fixed-url-v1";
-var EXP_SKEW=60;
-var TS_FUTURE_SKEW=300;
+var EXP_SKEW=300;
+var TS_FUTURE_SKEW=900;
 var FETCH_TIMEOUT_MS=8000;
+var AUTO_POLL_INTERVAL_MS=3000;
 var state={origin:null,canonicalUrl:null,provider:null,sessionToken:null,theme:null,hydrated:false};
 var cachedPassword=null;
 var cachedKey=null;
 var webCryptoMode=null;
+var pollTimer=null;
 var enc=new TextEncoder();
+function clearPollTimer(){if(pollTimer!==null){clearTimeout(pollTimer);pollTimer=null;}}
 var ui={
   root:document.getElementById("dorat-boot-root"),
   status:document.getElementById("dorat-boot-status"),
@@ -838,32 +841,48 @@ async function discoverEndpoint(){
   var lines=text.split(/\r?\n/);
   var nowSec=Math.floor(Date.now()/1000);
   var best=null;
+  var msgCount=0;
+  var rejected={json:0,schema:0,time:0,url:0,sig:0};
   for(var i=0;i<lines.length;i++){
     var ln=lines[i].trim();
     if(!ln)continue;
     var evt;
     try{evt=JSON.parse(ln);}catch(_e){continue;}
     if(!evt||evt.event!=="message"||typeof evt.message!=="string")continue;
+    msgCount++;
     var ann;
-    try{ann=JSON.parse(evt.message);}catch(_e){continue;}
-    if(!ann||ann.v!==1||ann.topic!==CFG.topicId)continue;
-    if(typeof ann.provider!=="string"||!ann.provider||ann.provider.length>64||/[\s\x00-\x1f\x7f]/.test(ann.provider))continue;
-    if(!Number.isSafeInteger(ann.ts)||!Number.isSafeInteger(ann.exp)||ann.ts<0||ann.exp<ann.ts)continue;
-    if(ann.exp<nowSec-EXP_SKEW||ann.ts>nowSec+TS_FUTURE_SKEW)continue;
+    try{ann=JSON.parse(evt.message);}catch(_e){rejected.json++;continue;}
+    if(!ann||ann.v!==1||ann.topic!==CFG.topicId){rejected.schema++;continue;}
+    if(typeof ann.provider!=="string"||!ann.provider||ann.provider.length>64||/[\s\x00-\x1f\x7f]/.test(ann.provider)){rejected.schema++;continue;}
+    if(!Number.isSafeInteger(ann.ts)||!Number.isSafeInteger(ann.exp)||ann.ts<0||ann.exp<ann.ts){rejected.schema++;continue;}
+    if(ann.exp<nowSec-EXP_SKEW||ann.ts>nowSec+TS_FUTURE_SKEW){rejected.time++;continue;}
     var norm=normalizeTunnelUrl(ann.url);
-    if(!norm)continue;
+    if(!norm){rejected.url++;continue;}
     var sigBytes;
-    try{sigBytes=b64uDecode(ann.sig);}catch(_e){continue;}
-    if(sigBytes.length!==64)continue;
+    try{sigBytes=b64uDecode(ann.sig);}catch(_e){rejected.sig++;continue;}
+    if(sigBytes.length!==64){rejected.sig++;continue;}
     if(best&&(ann.ts<best.ts||(ann.ts===best.ts&&ann.exp<=best.exp)))continue;
     var canonicalMsg=DOMAIN+"\n"+ann.topic+"\n"+norm.canonical+"\n"+ann.provider+"\n"+ann.ts+"\n"+ann.exp;
     var valid=false;
     try{valid=await verifyEd25519(pkBytes,enc.encode(canonicalMsg),sigBytes);}catch(_e){valid=false;}
     if(valid){
       best={origin:norm.origin,canonical:norm.canonical,provider:ann.provider,ts:ann.ts,exp:ann.exp};
+    }else{
+      rejected.sig++;
     }
   }
-  if(!best)throw new Error("No valid signed tunnel endpoint found. Ensure Dorat Remote Access is running.");
+  if(!best){
+    var parts=[];
+    if(rejected.json)parts.push("json="+rejected.json);
+    if(rejected.schema)parts.push("schema="+rejected.schema);
+    if(rejected.time)parts.push("time="+rejected.time);
+    if(rejected.url)parts.push("url="+rejected.url);
+    if(rejected.sig)parts.push("sig="+rejected.sig);
+    var detail="messages="+msgCount+(parts.length?", rejected: "+parts.join(", "):"");
+    var noEpErr=new Error("No valid signed tunnel endpoint found ("+detail+"). Ensure Dorat Remote Access is running.");
+    noEpErr.code="NO_ENDPOINT";
+    throw noEpErr;
+  }
   return best;
 }
 async function fetchStatus(origin){
@@ -1085,31 +1104,48 @@ var bootstrap={
 Object.defineProperty(bootstrap,"apiBase",{get:function(){return state.origin;},enumerable:true});
 Object.defineProperty(bootstrap,"sessionToken",{get:function(){return state.sessionToken;},enumerable:true});
 window.__DORAT_BOOTSTRAP__=bootstrap;
-async function initDiscovery(){
-  setError("");
-  ui.retry.hidden=true;
-  ui.form.hidden=true;
-  setStatus("Discovering host endpoint...");
+async function initDiscovery(opts){
+  var background=!!(opts&&opts.background);
+  clearPollTimer();
+  if(state.hydrated)return;
+  if(!background){
+    setError("");
+    ui.retry.hidden=true;
+    ui.form.hidden=true;
+    setStatus("Discovering host endpoint...");
+  }
   try{
     var ep=await discoverEndpoint();
+    if(state.hydrated)return;
     state.origin=ep.origin;
     state.canonicalUrl=ep.canonical;
     state.provider=ep.provider;
     setMeta(ep.provider+" · "+ep.origin);
     setStatus("Checking host status...");
     await fetchStatus(ep.origin);
+    setError("");
+    ui.retry.hidden=true;
     setStatus("Enter your remote password to connect.");
     ui.form.hidden=false;
     ui.pw.focus();
   }catch(err){
-    setStatus("Could not reach Dorat host.");
-    setError(err&&err.message?err.message:String(err));
-    ui.retry.hidden=false;
+    if(state.hydrated)return;
+    if(err&&err.code==="NO_ENDPOINT"){
+      setStatus("Waiting for Dorat host to publish tunnel endpoint...");
+      setError(err.message);
+      ui.retry.hidden=false;
+      pollTimer=setTimeout(function(){pollTimer=null;initDiscovery({background:true});},AUTO_POLL_INTERVAL_MS);
+    }else{
+      setStatus("Could not reach Dorat host.");
+      setError(err&&err.message?err.message:String(err));
+      ui.retry.hidden=false;
+    }
   }
 }
 if(ui.retry)ui.retry.addEventListener("click",function(){initDiscovery();});
 if(ui.form)ui.form.addEventListener("submit",async function(ev){
   ev.preventDefault();
+  clearPollTimer();
   var pw=ui.pw.value;
   if(!pw)return;
   ui.submit.disabled=true;

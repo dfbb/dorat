@@ -380,6 +380,9 @@ fn test_lz_string_and_bootstrap_js_roundtrip_with_node() {
     let mut tampered = newer.clone();
     tampered.url = "https://evil.example.com:443".to_string();
     tampered.ts = now + 10;
+    let future_skew_valid = id
+        .sign_announcement("https://skew-tunnel.tunnl.gg", "tunnl.gg", now + 600)
+        .unwrap();
 
     let payload = serde_json::json!({
         "samples": samples,
@@ -391,6 +394,7 @@ fn test_lz_string_and_bootstrap_js_roundtrip_with_node() {
         "older": older,
         "newer": newer,
         "tampered": tampered,
+        "futureSkewValid": future_skew_valid,
     });
 
     // Reference lz-string decompressFromEncodedURIComponent + execute bootstrap script in mock DOM
@@ -680,9 +684,91 @@ async function runBootstrapTest(disableWebCryptoEd25519) {
   assert.equal(recovered.sessionToken, "tok-test-123");
 }
 
+async function runAutoPollAndSkewTest() {
+  let pollAttempt = 0;
+  let scheduledDelays = [];
+  const els = {
+    "dorat-boot-root": { style: { setProperty() {} } },
+    "dorat-boot-status": { textContent: "", hidden: false },
+    "dorat-boot-form": { hidden: true, addEventListener() {} },
+    "dorat-boot-pw": { value: "", focus() {} },
+    "dorat-boot-submit": { disabled: false },
+    "dorat-boot-retry": { hidden: true, addEventListener() {} },
+    "dorat-boot-error": { textContent: "", hidden: true },
+    "dorat-boot-meta": { textContent: "", hidden: true },
+  };
+  const doc = {
+    head: { firstChild: null, insertBefore() {}, appendChild() {}, querySelector() { return null; } },
+    documentElement: { attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; }, style: { setProperty() {} } },
+    getElementById(id) { return els[id] || null; },
+    querySelector() { return null; },
+    createElement(tag) { return { tag, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; } }; },
+  };
+  const mockFetch = async (url) => {
+    if (url.includes("/json?poll=1&since=12h")) {
+      pollAttempt++;
+      if (pollAttempt === 1) {
+        return { ok: true, status: 200, text: async () => "" };
+      }
+      const skewedLine = JSON.stringify({ event: "message", message: JSON.stringify(data.futureSkewValid) });
+      return { ok: true, status: 200, text: async () => skewedLine };
+    }
+    if (url.endsWith("/_remote/status")) {
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    throw new Error("unexpected fetch: " + url);
+  };
+  const fastTimeout = (fn, ms) => {
+    if (ms === 3000) {
+      scheduledDelays.push(ms);
+      return setTimeout(fn, 20);
+    }
+    return setTimeout(fn, ms);
+  };
+  const sandbox = {
+    document: doc,
+    window: {},
+    crypto: globalThis.crypto,
+    fetch: mockFetch,
+    AbortController,
+    URL,
+    TextEncoder,
+    Uint8Array,
+    BigInt,
+    atob,
+    JSON,
+    Math,
+    Number,
+    Array,
+    Object,
+    Promise,
+    Error,
+    RegExp,
+    Date,
+    setTimeout: fastTimeout,
+    clearTimeout,
+    encodeURIComponent,
+  };
+  vm.runInNewContext(config.script.content, sandbox);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(pollAttempt, 1);
+  assert.equal(els["dorat-boot-retry"].hidden, false, "retry button must stay visible while waiting");
+  assert.ok(els["dorat-boot-status"].textContent.includes("Waiting for Dorat host"), els["dorat-boot-status"].textContent);
+  assert.ok(els["dorat-boot-error"].textContent.includes("messages=0"), els["dorat-boot-error"].textContent);
+  assert.deepEqual(scheduledDelays, [3000], "must auto-poll every 3000ms on NO_ENDPOINT");
+
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(pollAttempt, 2, "must auto-poll and recover without user click");
+  assert.equal(els["dorat-boot-form"].hidden, false, "login form must appear after auto-discovery");
+  assert.equal(els["dorat-boot-retry"].hidden, true, "retry button must hide after auto-discovery");
+  assert.equal(els["dorat-boot-error"].textContent, "");
+  assert.equal(sandbox.window.__DORAT_BOOTSTRAP__.apiBase, "https://skew-tunnel.tunnl.gg");
+}
+
 (async () => {
   await runBootstrapTest(false);
   await runBootstrapTest(true);
+  await runAutoPollAndSkewTest();
   console.log("OK");
 })().catch((e) => {
   console.error(e);
