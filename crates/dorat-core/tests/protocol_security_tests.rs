@@ -911,6 +911,10 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
             tab_id: "tab-1".to_string(),
             new_index: 2,
         },
+        ClientControl::MoveTabToWorkspace {
+            tab_id: "tab-1".to_string(),
+            target_workspace_id: "ws-2".to_string(),
+        },
         ClientControl::RestartTab {
             tab_id: "tab-1".to_string(),
         },

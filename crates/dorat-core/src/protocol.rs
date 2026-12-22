@@ -922,6 +922,10 @@ pub enum ClientControl {
         tab_id: TabId,
         new_index: usize,
     },
+    MoveTabToWorkspace {
+        tab_id: TabId,
+        target_workspace_id: WorkspaceId,
+    },
     RestartTab {
         tab_id: TabId,
     },

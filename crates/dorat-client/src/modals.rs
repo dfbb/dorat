@@ -29,9 +29,10 @@ use dorat_core::protocol::{
 };
 use dorat_core::security::MIN_REMOTE_PASSWORD_LEN;
 use dorat_core::theme::resolve_themes_batch;
-use dorat_core::workspace::{CloseTabGuardInfo, TabAgentStatus, TabId, WorkspaceId};
+use dorat_core::workspace::{CloseTabGuardInfo, TabAgentStatus, TabId, Workspace, WorkspaceId};
 
 use crate::chrome::{HitTarget, RectF, UiMetrics};
+use crate::render_scene::IconAtlasKind;
 use std::borrow::Cow;
 use crate::render_scene::UiFontMetrics;
 use crate::text_field::TextFieldState;
@@ -665,20 +666,72 @@ pub struct InlineTabRename {
     pub field: TextFieldState,
 }
 
-/// Actions offered by the right-click selection context menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Target kind for the self-drawn right-click context menu.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ContextMenuKind {
+    /// Terminal text selection right-click menu (`Copy`, `Search`).
+    #[default]
+    Selection,
+    /// Topbar tab right-click menu (`New`, `Rename`, `Move to` -> hover workspace list).
+    Tab {
+        tab_id: TabId,
+        source_workspace_id: WorkspaceId,
+    },
+}
+
+/// Actions offered by the right-click context menu (terminal selection or topbar tab).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextMenuAction {
     Copy,
     Search,
+    TabNew,
+    TabRename,
+    TabMoveToSubmenu,
+    TabMoveToWorkspace(WorkspaceId),
 }
 
-/// State of the self-drawn right-click selection context menu.
+/// State of the self-drawn right-click context menu.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextMenuState {
     pub x: f32,
     pub y: f32,
     pub selected_text: String,
     pub hovered_idx: Option<usize>,
+    pub kind: ContextMenuKind,
+    pub submenu_open: bool,
+    pub submenu_hovered_idx: Option<usize>,
+    pub submenu_scroll_y: f32,
+}
+
+impl ContextMenuState {
+    pub fn selection(x: f32, y: f32, selected_text: String) -> Self {
+        Self {
+            x,
+            y,
+            selected_text,
+            hovered_idx: None,
+            kind: ContextMenuKind::Selection,
+            submenu_open: false,
+            submenu_hovered_idx: None,
+            submenu_scroll_y: 0.0,
+        }
+    }
+
+    pub fn tab(x: f32, y: f32, tab_id: TabId, source_workspace_id: WorkspaceId) -> Self {
+        Self {
+            x,
+            y,
+            selected_text: String::new(),
+            hovered_idx: None,
+            kind: ContextMenuKind::Tab {
+                tab_id,
+                source_workspace_id,
+            },
+            submenu_open: false,
+            submenu_hovered_idx: None,
+            submenu_scroll_y: 0.0,
+        }
+    }
 }
 
 /// Quick-pick presets for Ghostty-style `minimum_contrast` in Settings -> Appearance.
@@ -1014,8 +1067,12 @@ impl ModalLayout {
 pub struct ContextMenuItemLayout {
     pub rect: RectF,
     pub label: String,
+    pub trailing_label: Option<String>,
     pub ui_icon: UiIconId,
+    pub icon_index: u8,
+    pub icon_atlas: IconAtlasKind,
     pub action: ContextMenuAction,
+    pub enabled: bool,
     pub hovered: bool,
 }
 
@@ -1023,14 +1080,47 @@ pub struct ContextMenuItemLayout {
 pub struct ContextMenuLayout {
     pub rect: RectF,
     pub items: Vec<ContextMenuItemLayout>,
+    pub submenu_rect: Option<RectF>,
+    pub submenu_bridge_rect: Option<RectF>,
+    pub submenu_items: Vec<ContextMenuItemLayout>,
+    pub submenu_scroll_y: f32,
+    pub submenu_content_h: f32,
 }
 
 impl ContextMenuLayout {
+    pub fn max_submenu_scroll(&self) -> f32 {
+        match self.submenu_rect {
+            Some(sub) => (self.submenu_content_h - sub.h).max(0.0),
+            None => 0.0,
+        }
+    }
+
     pub fn hit_test(&self, x: f32, y: f32) -> HitTarget {
+        if let Some(sub_rect) = self.submenu_rect
+            && sub_rect.contains(x, y)
+        {
+            for item in &self.submenu_items {
+                if item.rect.contains(x, y) {
+                    if item.enabled {
+                        return HitTarget::ContextMenuItem(item.action.clone());
+                    }
+                    return HitTarget::ModalSurface;
+                }
+            }
+            return HitTarget::ModalSurface;
+        }
         for item in &self.items {
             if item.rect.contains(x, y) {
-                return HitTarget::ContextMenuItem(item.action);
+                if item.enabled {
+                    return HitTarget::ContextMenuItem(item.action.clone());
+                }
+                return HitTarget::ModalSurface;
             }
+        }
+        if let Some(bridge) = self.submenu_bridge_rect
+            && bridge.contains(x, y)
+        {
+            return HitTarget::ContextMenuItem(ContextMenuAction::TabMoveToSubmenu);
         }
         if self.rect.contains(x, y) {
             HitTarget::ModalSurface
@@ -1358,13 +1448,29 @@ pub fn compute_context_menu_layout_with_ui_metrics(
     ui_font: &UiFontMetrics,
     ui_row_h: f32,
 ) -> ContextMenuLayout {
-    let copy_label = t(lang, StrKey::CommonCopy);
-    let search_label = t(lang, StrKey::CommonSearch);
-    let max_lbl_w = ui_font
-        .measure_text(copy_label, false, 0.9)
-        .max(ui_font.measure_text(search_label, false, 0.9));
-    let desired_w = (max_lbl_w + 56.0).max(176.0);
-    let w = desired_w.min((win_w - 16.0).max(120.0));
+    compute_context_menu_layout_with_workspaces(
+        menu,
+        &[],
+        win_w,
+        win_h,
+        hovered_target,
+        lang,
+        ui_font,
+        ui_row_h,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_context_menu_layout_with_workspaces(
+    menu: &ContextMenuState,
+    workspaces: &[Workspace],
+    win_w: f32,
+    win_h: f32,
+    hovered_target: Option<&HitTarget>,
+    lang: Language,
+    ui_font: &UiFontMetrics,
+    ui_row_h: f32,
+) -> ContextMenuLayout {
     let item_h = if ui_row_h.is_finite() {
         ui_row_h.max(28.0)
     } else {
@@ -1372,45 +1478,253 @@ pub fn compute_context_menu_layout_with_ui_metrics(
     };
     let pad = 6.0_f32;
     let gap = 4.0_f32;
-    let h = pad * 2.0 + item_h * 2.0 + gap;
 
-    let x = if menu.x + w + 8.0 > win_w {
-        (menu.x - w).max(8.0).min((win_w - w - 8.0).max(0.0))
-    } else {
-        menu.x.max(8.0)
-    };
-    let y = if menu.y + h + 8.0 > win_h {
-        (menu.y - h).max(8.0).min((win_h - h - 8.0).max(0.0))
-    } else {
-        menu.y.max(8.0)
-    };
+    match &menu.kind {
+        ContextMenuKind::Selection => {
+            let copy_label = t(lang, StrKey::CommonCopy);
+            let search_label = t(lang, StrKey::CommonSearch);
+            let max_lbl_w = ui_font
+                .measure_text(copy_label, false, 0.9)
+                .max(ui_font.measure_text(search_label, false, 0.9));
+            let desired_w = (max_lbl_w + 56.0).max(176.0);
+            let w = desired_w.min((win_w - 16.0).max(120.0));
+            let h = pad * 2.0 + item_h * 2.0 + gap;
 
-    let inner_w = (w - pad * 2.0).max(0.0);
-    let copy_rect = RectF::new(x + pad, y + pad, inner_w, item_h);
-    let search_rect = RectF::new(x + pad, y + pad + item_h + gap, inner_w, item_h);
+            let x = if menu.x + w + 8.0 > win_w {
+                (menu.x - w).max(8.0).min((win_w - w - 8.0).max(0.0))
+            } else {
+                menu.x.max(8.0)
+            };
+            let y = if menu.y + h + 8.0 > win_h {
+                (menu.y - h).max(8.0).min((win_h - h - 8.0).max(0.0))
+            } else {
+                menu.y.max(8.0)
+            };
 
-    let items = vec![
-        ContextMenuItemLayout {
-            rect: copy_rect,
-            label: copy_label.to_string(),
-            ui_icon: UiIconId::Copy,
-            action: ContextMenuAction::Copy,
-            hovered: menu.hovered_idx == Some(0)
-                || hovered_target == Some(&HitTarget::ContextMenuItem(ContextMenuAction::Copy)),
-        },
-        ContextMenuItemLayout {
-            rect: search_rect,
-            label: search_label.to_string(),
-            ui_icon: UiIconId::Search,
-            action: ContextMenuAction::Search,
-            hovered: menu.hovered_idx == Some(1)
-                || hovered_target == Some(&HitTarget::ContextMenuItem(ContextMenuAction::Search)),
-        },
-    ];
+            let inner_w = (w - pad * 2.0).max(0.0);
+            let copy_rect = RectF::new(x + pad, y + pad, inner_w, item_h);
+            let search_rect = RectF::new(x + pad, y + pad + item_h + gap, inner_w, item_h);
 
-    ContextMenuLayout {
-        rect: RectF::new(x, y, w, h),
-        items,
+            let items = vec![
+                ContextMenuItemLayout {
+                    rect: copy_rect,
+                    label: copy_label.to_string(),
+                    trailing_label: None,
+                    ui_icon: UiIconId::Copy,
+                    icon_index: UiIconId::Copy.index(),
+                    icon_atlas: IconAtlasKind::Ui,
+                    action: ContextMenuAction::Copy,
+                    enabled: true,
+                    hovered: menu.hovered_idx == Some(0)
+                        || hovered_target
+                            == Some(&HitTarget::ContextMenuItem(ContextMenuAction::Copy)),
+                },
+                ContextMenuItemLayout {
+                    rect: search_rect,
+                    label: search_label.to_string(),
+                    trailing_label: None,
+                    ui_icon: UiIconId::Search,
+                    icon_index: UiIconId::Search.index(),
+                    icon_atlas: IconAtlasKind::Ui,
+                    action: ContextMenuAction::Search,
+                    enabled: true,
+                    hovered: menu.hovered_idx == Some(1)
+                        || hovered_target
+                            == Some(&HitTarget::ContextMenuItem(ContextMenuAction::Search)),
+                },
+            ];
+
+            ContextMenuLayout {
+                rect: RectF::new(x, y, w, h),
+                items,
+                submenu_rect: None,
+                submenu_bridge_rect: None,
+                submenu_items: Vec::new(),
+                submenu_scroll_y: 0.0,
+                submenu_content_h: 0.0,
+            }
+        }
+        ContextMenuKind::Tab {
+            source_workspace_id,
+            ..
+        } => {
+            let new_label = t(lang, StrKey::TabMenuNew);
+            let rename_label = t(lang, StrKey::TabMenuRename);
+            let move_label = t(lang, StrKey::TabMenuMoveTo);
+            let max_lbl_w = ui_font
+                .measure_text(new_label, false, 0.9)
+                .max(ui_font.measure_text(rename_label, false, 0.9))
+                .max(ui_font.measure_text(move_label, false, 0.9) + 16.0);
+            let desired_w = (max_lbl_w + 56.0).max(168.0);
+            let w = desired_w.min((win_w - 16.0).max(120.0));
+            let h = pad * 2.0 + item_h * 3.0 + gap * 2.0;
+
+            let x = if menu.x + w + 8.0 > win_w {
+                (menu.x - w).max(8.0).min((win_w - w - 8.0).max(0.0))
+            } else {
+                menu.x.max(8.0)
+            };
+            let y = if menu.y + h + 8.0 > win_h {
+                (menu.y - h).max(8.0).min((win_h - h - 8.0).max(0.0))
+            } else {
+                menu.y.max(8.0)
+            };
+
+            let inner_w = (w - pad * 2.0).max(0.0);
+            let new_rect = RectF::new(x + pad, y + pad, inner_w, item_h);
+            let rename_rect = RectF::new(x + pad, y + pad + item_h + gap, inner_w, item_h);
+            let move_rect = RectF::new(x + pad, y + pad + (item_h + gap) * 2.0, inner_w, item_h);
+
+            let items = vec![
+                ContextMenuItemLayout {
+                    rect: new_rect,
+                    label: new_label.to_string(),
+                    trailing_label: None,
+                    ui_icon: UiIconId::Plus,
+                    icon_index: UiIconId::Plus.index(),
+                    icon_atlas: IconAtlasKind::Ui,
+                    action: ContextMenuAction::TabNew,
+                    enabled: true,
+                    hovered: menu.hovered_idx == Some(0)
+                        || hovered_target
+                            == Some(&HitTarget::ContextMenuItem(ContextMenuAction::TabNew)),
+                },
+                ContextMenuItemLayout {
+                    rect: rename_rect,
+                    label: rename_label.to_string(),
+                    trailing_label: None,
+                    ui_icon: UiIconId::Rename,
+                    icon_index: UiIconId::Rename.index(),
+                    icon_atlas: IconAtlasKind::Ui,
+                    action: ContextMenuAction::TabRename,
+                    enabled: true,
+                    hovered: menu.hovered_idx == Some(1)
+                        || hovered_target
+                            == Some(&HitTarget::ContextMenuItem(ContextMenuAction::TabRename)),
+                },
+                ContextMenuItemLayout {
+                    rect: move_rect,
+                    label: move_label.to_string(),
+                    trailing_label: Some("›".to_string()),
+                    ui_icon: UiIconId::ExternalLink,
+                    icon_index: UiIconId::ExternalLink.index(),
+                    icon_atlas: IconAtlasKind::Ui,
+                    action: ContextMenuAction::TabMoveToSubmenu,
+                    enabled: true,
+                    hovered: menu.submenu_open
+                        || menu.hovered_idx == Some(2)
+                        || hovered_target
+                            == Some(&HitTarget::ContextMenuItem(
+                                ContextMenuAction::TabMoveToSubmenu,
+                            )),
+                },
+            ];
+
+            let main_rect = RectF::new(x, y, w, h);
+            if !menu.submenu_open || workspaces.is_empty() {
+                return ContextMenuLayout {
+                    rect: main_rect,
+                    items,
+                    submenu_rect: None,
+                    submenu_bridge_rect: None,
+                    submenu_items: Vec::new(),
+                    submenu_scroll_y: 0.0,
+                    submenu_content_h: 0.0,
+                };
+            }
+
+            let mut max_ws_w = 0.0_f32;
+            for ws in workspaces {
+                let label = ws
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(dorat_core::workspace::DEFAULT_WORKSPACE_NAME);
+                max_ws_w = max_ws_w.max(ui_font.measure_text(label, false, 0.9));
+            }
+            let sub_w = (max_ws_w + 68.0)
+                .clamp(168.0, 280.0)
+                .min((win_w - 16.0).max(120.0));
+            let count = workspaces.len();
+            let sub_content_h = pad * 2.0
+                + item_h * (count as f32)
+                + gap * (count.saturating_sub(1) as f32);
+            let max_sub_h = (win_h - 16.0).max(item_h + pad * 2.0);
+            let sub_h = sub_content_h.min(max_sub_h);
+
+            let bridge_gap = 4.0_f32;
+            let right_x = main_rect.right() + bridge_gap;
+            let (sub_x, bridge_x) = if right_x + sub_w + 8.0 <= win_w {
+                (right_x, main_rect.right())
+            } else {
+                let lx = (main_rect.x - sub_w - bridge_gap).max(8.0);
+                (lx, (main_rect.x - bridge_gap).max(0.0))
+            };
+            let desired_sub_y = move_rect.y - pad;
+            let sub_y = desired_sub_y.clamp(8.0, (win_h - sub_h - 8.0).max(8.0));
+            let sub_rect = RectF::new(sub_x, sub_y, sub_w, sub_h);
+            let bridge_top = main_rect.y.min(sub_rect.y);
+            let bridge_bottom = main_rect.bottom().max(sub_rect.bottom());
+            let bridge_rect = RectF::new(
+                bridge_x,
+                bridge_top,
+                bridge_gap,
+                (bridge_bottom - bridge_top).max(item_h),
+            );
+
+            let max_scroll = (sub_content_h - sub_h).max(0.0);
+            let scroll_y = if menu.submenu_scroll_y.is_finite() {
+                menu.submenu_scroll_y.clamp(0.0, max_scroll)
+            } else {
+                0.0
+            };
+            let sub_inner_w = (sub_w - pad * 2.0).max(0.0);
+
+            let mut submenu_items = Vec::with_capacity(count);
+            for (idx, ws) in workspaces.iter().enumerate() {
+                let label = ws
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(dorat_core::workspace::DEFAULT_WORKSPACE_NAME)
+                    .to_string();
+                let is_current = ws.id == *source_workspace_id;
+                let enabled = !is_current;
+                let action = ContextMenuAction::TabMoveToWorkspace(ws.id.clone());
+                let row_y = sub_y + pad + (idx as f32) * (item_h + gap) - scroll_y;
+                let row_rect = RectF::new(sub_x + pad, row_y, sub_inner_w, item_h);
+                let hovered = enabled
+                    && (menu.submenu_hovered_idx == Some(idx)
+                        || hovered_target == Some(&HitTarget::ContextMenuItem(action.clone())));
+                submenu_items.push(ContextMenuItemLayout {
+                    rect: row_rect,
+                    label,
+                    trailing_label: if is_current {
+                        Some("✓".to_string())
+                    } else {
+                        None
+                    },
+                    ui_icon: UiIconId::IconGrid,
+                    icon_index: dorat_core::icons::workspace_icon_index(&ws.icon),
+                    icon_atlas: IconAtlasKind::Workspace,
+                    action,
+                    enabled,
+                    hovered,
+                });
+            }
+
+            ContextMenuLayout {
+                rect: main_rect,
+                items,
+                submenu_rect: Some(sub_rect),
+                submenu_bridge_rect: Some(bridge_rect),
+                submenu_items,
+                submenu_scroll_y: scroll_y,
+                submenu_content_h: sub_content_h,
+            }
+        }
     }
 }
 

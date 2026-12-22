@@ -1495,3 +1495,68 @@ fn test_create_tab_at_mark_restarted_and_tab_close_guard_info() {
     assert_eq!(task_info.program_name, Some("Cargo".into()));
     assert!(task_info.has_running_command);
 }
+
+#[test]
+fn test_move_tab_to_workspace_updates_source_target_and_empty_workspace() {
+    let mut store = WorkspaceStore::new_empty();
+    let (ws1, t1) = store.create_workspace_with_cwd(
+        Some("Frontend".into()),
+        "#89b4fa".into(),
+        "code".into(),
+        Some("/tmp/fe".into()),
+    );
+    let t2 = store.create_tab(&ws1, Some("/tmp/fe/app".into())).unwrap();
+    let (ws2, t3) = store.create_workspace_with_cwd(
+        Some("Backend".into()),
+        "#a6e3a1".into(),
+        "server".into(),
+        Some("/tmp/be".into()),
+    );
+
+    // Same-workspace move is an idempotent no-op.
+    assert_eq!(store.move_tab_to_workspace(&t2, &ws1), Ok(false));
+    assert_eq!(
+        store.workspace(&ws1).unwrap().tab_ids,
+        vec![t1.clone(), t2.clone()]
+    );
+
+    // Error cases leave store untouched.
+    assert_eq!(
+        store.move_tab_to_workspace("missing-tab", &ws2),
+        Err(StoreError::TabNotFound("missing-tab".into()))
+    );
+    assert_eq!(
+        store.move_tab_to_workspace(&t2, "missing-ws"),
+        Err(StoreError::WorkspaceNotFound("missing-ws".into()))
+    );
+
+    // Move active tab t2 from ws1 -> ws2: ws1 falls back to t1, ws2 appends t2 and marks it last_active.
+    assert_eq!(store.move_tab_to_workspace(&t2, &ws2), Ok(true));
+    assert_eq!(store.tab(&t2).unwrap().workspace_id, ws2);
+    assert_eq!(store.workspace(&ws1).unwrap().tab_ids, vec![t1.clone()]);
+    assert_eq!(
+        store.workspace(&ws1).unwrap().last_active_tab_id,
+        Some(t1.clone())
+    );
+    assert_eq!(
+        store.workspace(&ws2).unwrap().tab_ids,
+        vec![t3.clone(), t2.clone()]
+    );
+    assert_eq!(
+        store.workspace(&ws2).unwrap().last_active_tab_id,
+        Some(t2.clone())
+    );
+
+    // Move the last remaining tab t1 out of ws1 -> ws1 stays alive as a 0-tab empty workspace.
+    assert_eq!(store.move_tab_to_workspace(&t1, &ws2), Ok(true));
+    assert!(store.workspace(&ws1).unwrap().tab_ids.is_empty());
+    assert_eq!(store.workspace(&ws1).unwrap().last_active_tab_id, None);
+    assert_eq!(
+        store.workspace(&ws2).unwrap().tab_ids,
+        vec![t3, t2, t1.clone()]
+    );
+    assert_eq!(
+        store.workspace(&ws2).unwrap().last_active_tab_id,
+        Some(t1)
+    );
+}

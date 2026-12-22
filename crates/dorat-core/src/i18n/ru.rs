@@ -414,5 +414,10 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::PowerTierFull => "Полная производительность",
         StrKey::PowerTierReduced => "Сниженный (60 Гц)",
         StrKey::PowerTierSaver => "Экономия заряда",
+
+        // Tab Right-Click Context Menu
+        StrKey::TabMenuNew => "Новая вкладка",
+        StrKey::TabMenuRename => "Переименовать",
+        StrKey::TabMenuMoveTo => "Переместить в",
     }
 }

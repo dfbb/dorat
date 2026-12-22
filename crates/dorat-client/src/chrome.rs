@@ -21,7 +21,7 @@ use dorat_core::workspace::{
 use crate::content_processor::CellSpan;
 use crate::modals::{
     ActiveModal, ContextMenuAction, ContextMenuLayout, ContextMenuState, InlineTabRename,
-    ModalAction, ModalLayout, ModalLayoutInput, compute_context_menu_layout_with_ui_metrics,
+    ModalAction, ModalLayout, ModalLayoutInput, compute_context_menu_layout_with_workspaces,
     compute_modal_layout, measure_button_width_scaled, tunnel_stage_label,
 };
 use crate::render_scene::{IconAtlasKind, UiFontMetrics};
@@ -879,10 +879,11 @@ impl ChromeLayout {
         };
         let modal = compute_modal_layout(&modal_input);
 
-        // Selection context menu layout
+        // Context menu layout (terminal selection or topbar tab right-click + workspace submenu)
         let context_menu = state.context_menu.as_ref().map(|menu| {
-            compute_context_menu_layout_with_ui_metrics(
+            compute_context_menu_layout_with_workspaces(
                 menu,
+                &state.workspaces,
                 win_w,
                 win_h,
                 state.hovered_target.as_ref(),
@@ -921,6 +922,14 @@ impl ChromeLayout {
     /// Returns the terminal viewport rectangle (including top padding below top bar / exit banner).
     pub fn terminal_rect(&self) -> RectF {
         self.terminal_viewport
+    }
+
+    /// Finds the topbar tab pill containing `(x, y)` when no blocking foreground modal is open.
+    pub fn tab_at(&self, x: f32, y: f32) -> Option<&TabChromeItem> {
+        if !x.is_finite() || !y.is_finite() || self.modal.is_some() || !self.topbar_rect.contains(x, y) {
+            return None;
+        }
+        self.tabs.iter().find(|tab| tab.rect.contains(x, y))
     }
 
     /// Hit-tests window-local coordinates `(x, y)` in logical points matching `compute`.

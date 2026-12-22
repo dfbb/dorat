@@ -1257,16 +1257,34 @@ select {
 }
 
 .context-menu-item:hover,
-.context-menu-item:focus-visible {
+.context-menu-item:focus-visible,
+.context-menu-item.is-submenu-open {
     background: var(--accent-bg);
     outline: none;
 }
 
+.context-menu-item:disabled {
+    opacity: 0.48;
+    cursor: default;
+    background: transparent;
+}
+
+.context-submenu {
+    z-index: 121;
+    max-width: 260px;
+    max-height: min(320px, calc(var(--app-height) - 16px));
+    overflow-y: auto;
+}
+
 .context-menu-label {
     flex: 1 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .context-menu-trailing {
+    flex: 0 0 auto;
     opacity: 0.72;
 }
 

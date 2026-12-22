@@ -6,7 +6,7 @@
 //! immediate local theme `.default` override (Decision 4A), Decision 3 desktop auto-resize,
 //! and inverse-scaled mouse/key/paste encoding.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -55,9 +55,10 @@ use crate::content_processor::{
 };
 use crate::local_echo::{EchoMode, LocalEchoState, classify_printable_grapheme};
 use crate::modals::{
-    ActiveModal, ContextMenuState, FontBrowserTarget, InlineTabRename, ModalLayoutInput,
-    RemoteLoginReturn, RemoteStopReason, SettingsCategory, SettingsFields, ThemeFilter,
-    build_theme_swatches, compute_modal_layout, confirm_quit_remaining_secs,
+    ActiveModal, ContextMenuAction, ContextMenuKind, ContextMenuState, FontBrowserTarget,
+    InlineTabRename, ModalLayoutInput, RemoteLoginReturn, RemoteStopReason, SettingsCategory,
+    SettingsFields, ThemeFilter, build_theme_swatches,
+    compute_context_menu_layout_with_workspaces, compute_modal_layout, confirm_quit_remaining_secs,
 };
 use crate::render_scene::{
     SceneFrame, SceneRenderOpts, UiFontMetrics, build_scene_with_opts, cursor_alpha_at,
@@ -519,6 +520,7 @@ pub struct WindowSessionView {
     state_dir: PathBuf,
     has_viewport_metrics: bool,
     pending_auto_attached_tab_id: Option<TabId>,
+    pending_new_tab: Option<(WorkspaceId, HashSet<TabId>)>,
     terminal_ime_active: bool,
     initial_remote_login_completed: bool,
     switching_to_local: bool,
@@ -658,6 +660,7 @@ impl WindowSessionView {
             state_dir: dorat_core::state_dir(),
             has_viewport_metrics: false,
             pending_auto_attached_tab_id: None,
+            pending_new_tab: None,
             terminal_ime_active: false,
             initial_remote_login_completed: !initial_remote_connecting,
             switching_to_local: false,
@@ -1355,7 +1358,47 @@ impl WindowSessionView {
     }
 
     pub fn set_hovered_target(&mut self, target: Option<HitTarget>) -> bool {
-        if self.hovered_target != target {
+        let mut submenu_changed = false;
+        if let Some(menu) = &mut self.context_menu
+            && matches!(menu.kind, ContextMenuKind::Tab { .. })
+        {
+            match &target {
+                Some(HitTarget::ContextMenuItem(ContextMenuAction::TabMoveToSubmenu)) => {
+                    if !menu.submenu_open
+                        || menu.hovered_idx.is_some()
+                        || menu.submenu_hovered_idx.is_some()
+                    {
+                        menu.submenu_open = true;
+                        menu.hovered_idx = None;
+                        menu.submenu_hovered_idx = None;
+                        submenu_changed = true;
+                    }
+                }
+                Some(HitTarget::ContextMenuItem(
+                    ContextMenuAction::TabNew | ContextMenuAction::TabRename,
+                )) => {
+                    if menu.submenu_open
+                        || menu.hovered_idx.is_some()
+                        || menu.submenu_hovered_idx.is_some()
+                    {
+                        menu.submenu_open = false;
+                        menu.hovered_idx = None;
+                        menu.submenu_hovered_idx = None;
+                        menu.submenu_scroll_y = 0.0;
+                        submenu_changed = true;
+                    }
+                }
+                Some(HitTarget::ContextMenuItem(ContextMenuAction::TabMoveToWorkspace(_)))
+                    if menu.hovered_idx.is_some() || menu.submenu_hovered_idx.is_some() =>
+                {
+                    menu.hovered_idx = None;
+                    menu.submenu_hovered_idx = None;
+                    submenu_changed = true;
+                }
+                _ => {}
+            }
+        }
+        if self.hovered_target != target || submenu_changed {
             self.hovered_target = target;
             self.mark_dirty();
             true
@@ -1943,6 +1986,7 @@ impl WindowSessionView {
                     );
                     self.replicas.clear();
                     self.background_lru.clear();
+                    self.pending_new_tab = None;
                     self.sync_hold = SyncOutputHold::None;
                     if let Some(tab_id) = self.viewed_tab_id.clone() {
                         if self.pending_auto_attached_tab_id.as_deref() == Some(tab_id.as_str()) {
@@ -2072,6 +2116,25 @@ impl WindowSessionView {
                     self.viewed_workspace_id = self.workspaces.first().map(|w| w.id.clone());
                 }
 
+                if let Some(ref inline) = self.inline_tab_rename {
+                    let still_in_viewed_ws = self.tabs.get(&inline.tab_id).is_some_and(|t| {
+                        Some(t.workspace_id.as_str()) == self.viewed_workspace_id.as_deref()
+                    });
+                    if !still_in_viewed_ws {
+                        self.inline_tab_rename = None;
+                    }
+                }
+                if let Some(ref menu) = self.context_menu
+                    && let ContextMenuKind::Tab { ref tab_id, .. } = menu.kind
+                {
+                    let still_in_viewed_ws = self.tabs.get(tab_id).is_some_and(|t| {
+                        Some(t.workspace_id.as_str()) == self.viewed_workspace_id.as_deref()
+                    });
+                    if !still_in_viewed_ws {
+                        self.context_menu = None;
+                    }
+                }
+
                 if self.workspaces.is_empty() {
                     if let Some(wrong_tab) = auto_attached {
                         effects.push_control(&ClientControl::DetachTab { tab_id: wrong_tab });
@@ -2079,6 +2142,7 @@ impl WindowSessionView {
                     self.viewed_workspace_id = None;
                     self.viewed_tab_id = None;
                     self.attached_tab_id = None;
+                    self.pending_new_tab = None;
                     self.last_sent_resize = None;
                     self.sync_hold = SyncOutputHold::None;
                     self.clear_url_hover_into(&mut effects.actions);
@@ -2087,23 +2151,53 @@ impl WindowSessionView {
                     return Ok(());
                 }
 
-                let desired_tab = self
-                    .viewed_workspace_id
-                    .as_deref()
-                    .and_then(|wid| self.workspaces.iter().find(|w| w.id == wid))
-                    .and_then(|ws| {
-                        if let Some(cur) = self.viewed_tab_id.as_deref()
-                            && ws.tab_ids.iter().any(|id| id == cur)
-                        {
-                            return Some(cur.to_string());
+                let pending_created_tab =
+                    if let Some((ref pending_ws, ref prev_ids)) = self.pending_new_tab {
+                        if self.viewed_workspace_id.as_deref() == Some(pending_ws.as_str()) {
+                            self.workspaces
+                                .iter()
+                                .find(|w| w.id == *pending_ws)
+                                .and_then(|ws| {
+                                    ws.tab_ids
+                                        .iter()
+                                        .find(|id| !prev_ids.contains(*id))
+                                        .cloned()
+                                })
+                        } else {
+                            None
                         }
-                        if let Some(last) = ws.last_active_tab_id.as_deref()
-                            && ws.tab_ids.iter().any(|id| id == last)
-                        {
-                            return Some(last.to_string());
-                        }
-                        ws.tab_ids.first().cloned()
-                    });
+                    } else {
+                        None
+                    };
+                if pending_created_tab.is_some()
+                    || self
+                        .pending_new_tab
+                        .as_ref()
+                        .is_some_and(|(ws_id, _)| !self.workspaces.iter().any(|w| w.id == *ws_id))
+                {
+                    self.pending_new_tab = None;
+                }
+
+                let desired_tab = if let Some(created) = pending_created_tab {
+                    Some(created)
+                } else {
+                    self.viewed_workspace_id
+                        .as_deref()
+                        .and_then(|wid| self.workspaces.iter().find(|w| w.id == wid))
+                        .and_then(|ws| {
+                            if let Some(cur) = self.viewed_tab_id.as_deref()
+                                && ws.tab_ids.iter().any(|id| id == cur)
+                            {
+                                return Some(cur.to_string());
+                            }
+                            if let Some(last) = ws.last_active_tab_id.as_deref()
+                                && ws.tab_ids.iter().any(|id| id == last)
+                            {
+                                return Some(last.to_string());
+                            }
+                            ws.tab_ids.first().cloned()
+                        })
+                };
 
                 let tab_changed = desired_tab != self.viewed_tab_id;
                 if tab_changed {
@@ -2165,6 +2259,12 @@ impl WindowSessionView {
                         effects.push_control(&ClientControl::DetachTab { tab_id: wrong_tab });
                     }
                     self.attached_tab_id = None;
+                    if tab_changed && self.focused {
+                        effects.push_control(&ClientControl::SetFocus {
+                            tab_id: None,
+                            focused: true,
+                        });
+                    }
                 }
 
                 self.mark_dirty();
@@ -2902,6 +3002,7 @@ impl WindowSessionView {
         self.url_mouse_down = None;
         self.suppressed_url_mouse_down = false;
         self.context_menu = None;
+        self.pending_new_tab = None;
         self.cursor_blink_epoch = Instant::now();
         let mut withdrawn = Vec::new();
         self.withdraw_tab_notification_slots(&tab_id, &mut withdrawn);
@@ -2970,6 +3071,7 @@ impl WindowSessionView {
         self.has_viewport_metrics = true;
         self.active_popover = PopoverKind::None;
         self.context_menu = None;
+        self.pending_new_tab = None;
         self.hovered_url = None;
         self.hovered_url_clickable = false;
         self.url_mouse_down = None;
@@ -3444,12 +3546,11 @@ impl WindowSessionView {
             self.clear_url_hover_into(&mut effects.actions);
             self.left_click_tracker.reset();
             let (ox, oy) = self.last_terminal_viewport_origin;
-            self.context_menu = Some(ContextMenuState {
-                x: ox + input.x_px,
-                y: oy + input.y_px,
+            self.context_menu = Some(ContextMenuState::selection(
+                ox + input.x_px,
+                oy + input.y_px,
                 selected_text,
-                hovered_idx: None,
-            });
+            ));
             self.mark_dirty();
             effects.actions.push(ClientAction::Redraw);
             return effects;
@@ -4905,6 +5006,40 @@ impl WindowSessionView {
         eff
     }
 
+    pub fn record_pending_new_tab(&mut self, ws_id: &str) {
+        if let Some(ws) = self.workspaces.iter().find(|w| w.id == ws_id) {
+            let existing: HashSet<TabId> = ws.tab_ids.iter().cloned().collect();
+            self.pending_new_tab = Some((ws_id.to_string(), existing));
+        } else {
+            self.pending_new_tab = None;
+        }
+    }
+
+    pub fn open_tab_context_menu(&mut self, tab_id: &str, x: f32, y: f32) -> bool {
+        if self.active_modal.is_open() {
+            return false;
+        }
+        let Some(tab) = self.tabs.get(tab_id) else {
+            return false;
+        };
+        let source_ws_id = tab.workspace_id.clone();
+        self.active_popover = PopoverKind::None;
+        self.inline_tab_rename = None;
+        self.pending_delete_workspace = None;
+        self.icon_picker_workspace = None;
+        self.pending_stop_server_confirm = false;
+        self.new_tab_press = None;
+        self.hovered_target = None;
+        self.context_menu = Some(ContextMenuState::tab(
+            x,
+            y,
+            tab_id.to_string(),
+            source_ws_id,
+        ));
+        self.mark_dirty();
+        true
+    }
+
     pub fn begin_inline_tab_rename(&mut self, tab_id: &str) -> bool {
         let Some(tab) = self.tabs.get(tab_id) else {
             return false;
@@ -4950,6 +5085,7 @@ impl WindowSessionView {
         self.active_popover = PopoverKind::None;
         self.context_menu = None;
         self.inline_tab_rename = None;
+        self.pending_new_tab = None;
         self.pending_delete_workspace = None;
         self.icon_picker_workspace = None;
         self.pending_stop_server_confirm = false;
@@ -5405,7 +5541,42 @@ impl WindowSessionView {
     /// or dismisses an open context menu before scroll events can reach the background terminal.
     /// Returns `true` whenever a modal or context menu intercepts the scroll event.
     pub fn handle_modal_scroll(&mut self, x_pt: f32, y_pt: f32, delta_y_pt: f32) -> bool {
-        if self.context_menu.take().is_some() {
+        if self.context_menu.is_some() {
+            let lang = self.resolved_language();
+            let (win_w, win_h) = self.last_win_size;
+            let row_h = UiMetrics::from_font_size(self.local_config.ui_font_size).row_h;
+            let sub_scroll = self.context_menu.as_ref().and_then(|menu| {
+                let layout = compute_context_menu_layout_with_workspaces(
+                    menu,
+                    &self.workspaces,
+                    win_w,
+                    win_h,
+                    self.hovered_target.as_ref(),
+                    lang,
+                    &self.ui_font_metrics,
+                    row_h,
+                );
+                let max_s = layout.max_submenu_scroll();
+                if max_s > 0.5 && layout.submenu_rect.is_some_and(|r| r.contains(x_pt, y_pt)) {
+                    Some(max_s)
+                } else {
+                    None
+                }
+            });
+            if let Some(max_s) = sub_scroll {
+                if delta_y_pt.is_finite()
+                    && delta_y_pt != 0.0
+                    && let Some(menu) = &mut self.context_menu
+                {
+                    let next = (menu.submenu_scroll_y + delta_y_pt).clamp(0.0, max_s);
+                    if (next - menu.submenu_scroll_y).abs() > 0.01 {
+                        menu.submenu_scroll_y = next;
+                        self.mark_dirty();
+                    }
+                }
+                return true;
+            }
+            self.context_menu = None;
             self.mark_dirty();
             return true;
         }

@@ -2812,6 +2812,14 @@ impl WindowState {
                 }
             }
         } else if pressed {
+            if button == MouseButton::Right
+                && let Some(tab_id) = self.last_chrome.tab_at(lx, ly).map(|t| t.tab_id.clone())
+            {
+                if let Some(rt) = &self.runtime {
+                    rt.open_tab_context_menu(&tab_id, lx, ly);
+                }
+                return MouseDeferred::None;
+            }
             if !matches!(target, HitTarget::Terminal) {
                 if matches!(target, HitTarget::ContextMenuBackdrop) {
                     let (view_px, cell_px) = self.terminal_metrics_px();

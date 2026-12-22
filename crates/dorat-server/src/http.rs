@@ -1030,9 +1030,8 @@ fn parse_ws_subprotocols(headers: &HeaderMap) -> WsSubprotocols {
                     || tok
                         .bytes()
                         .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                    || out.token.is_some()
                 {
-                    out.duplicate_token = true;
-                } else if out.token.is_some() {
                     out.duplicate_token = true;
                 } else {
                     out.token = Some(tok.to_string());

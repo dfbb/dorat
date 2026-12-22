@@ -23,7 +23,8 @@ use crate::box_drawing::{box_drawing_rects, is_procedural_mask_glyph};
 use crate::chrome::{ChromeButton, ChromeLayout, RectF, UiMetrics};
 use crate::content_processor::CellSpan;
 use crate::modals::{
-    ContextMenuLayout, ModalButtonVisual, ModalFontRowVisual, ModalIconTileVisual,
+    ContextMenuItemLayout, ContextMenuLayout, ModalButtonVisual, ModalFontRowVisual,
+    ModalIconTileVisual,
     ModalLabelVisual, ModalLayout, ModalProgressBarVisual, ModalSectionCard, ModalSwatchCardVisual,
     ModalTextFieldVisual,
 };
@@ -2636,6 +2637,74 @@ fn emit_modal(
     }
 }
 
+fn emit_context_menu_row(
+    item: &ContextMenuItemLayout,
+    palette: &ChromePalette,
+    ui: &UiRenderMetrics,
+    layer: &mut OverlayLayer,
+) {
+    if item.hovered && item.enabled {
+        layer.quads.push(QuadInstance {
+            x: item.rect.x,
+            y: item.rect.y,
+            w: item.rect.w,
+            h: item.rect.h,
+            color: palette.accent.to_f32_rgba(0.28),
+            radius: 5.0,
+        });
+    }
+    let icon_base = match item.icon_atlas {
+        IconAtlasKind::Workspace => 18.0_f32,
+        _ => 16.0_f32,
+    };
+    let icon_sz = icon_base.min(item.rect.h);
+    let icon_alpha = if item.enabled { 1.0 } else { 0.45 };
+    layer.icons.push(IconInstance {
+        x: item.rect.x + 8.0,
+        y: item.rect.y + (item.rect.h - icon_sz) * 0.5,
+        w: icon_sz,
+        h: icon_sz,
+        icon_index: item.icon_index,
+        alpha: icon_alpha,
+        atlas: item.icon_atlas,
+    });
+    let text_x = item.rect.x + 32.0;
+    let trailing_reserve = if item.trailing_label.is_some() {
+        20.0
+    } else {
+        6.0
+    };
+    let text_color = if item.enabled {
+        palette.fg.to_f32_rgba(1.0)
+    } else {
+        palette.fg_muted.to_f32_rgba(0.75)
+    };
+    emit_ui_text(
+        &item.label,
+        text_x,
+        center_ui_text_y(item.rect, ui.cell_h, 0.9),
+        (item.rect.w - 32.0 - trailing_reserve).max(0.0),
+        text_color,
+        item.hovered && item.enabled,
+        0.9,
+        ui,
+        &mut layer.ui_texts,
+    );
+    if let Some(ref trailing) = item.trailing_label {
+        emit_ui_text(
+            trailing,
+            (item.rect.right() - 16.0).max(text_x),
+            center_ui_text_y(item.rect, ui.cell_h, 0.9),
+            14.0,
+            palette.fg_muted.to_f32_rgba(if item.enabled { 0.9 } else { 0.7 }),
+            false,
+            0.9,
+            ui,
+            &mut layer.ui_texts,
+        );
+    }
+}
+
 fn emit_context_menu(
     menu: &ContextMenuLayout,
     palette: &ChromePalette,
@@ -2645,10 +2714,24 @@ fn emit_context_menu(
     if menu.rect.w <= 0.0 || menu.rect.h <= 0.0 {
         return;
     }
+    let outer = RectF::new(
+        (menu.rect.x - 1.0).max(0.0),
+        (menu.rect.y - 1.0).max(0.0),
+        menu.rect.w + 2.0,
+        menu.rect.h + 2.0,
+    );
     let mut layer = OverlayLayer {
-        clip_rect: Some(menu.rect),
+        clip_rect: Some(outer),
         ..OverlayLayer::default()
     };
+    layer.quads.push(QuadInstance {
+        x: menu.rect.x - 1.0,
+        y: menu.rect.y - 1.0,
+        w: menu.rect.w + 2.0,
+        h: menu.rect.h + 2.0,
+        color: palette.border.to_f32_rgba(0.85),
+        radius: 9.0,
+    });
     layer.quads.push(QuadInstance {
         x: menu.rect.x,
         y: menu.rect.y,
@@ -2658,39 +2741,78 @@ fn emit_context_menu(
         radius: 8.0,
     });
     for item in &menu.items {
-        if item.hovered {
-            layer.quads.push(QuadInstance {
-                x: item.rect.x,
-                y: item.rect.y,
-                w: item.rect.w,
-                h: item.rect.h,
-                color: palette.accent.to_f32_rgba(0.28),
-                radius: 5.0,
-            });
-        }
-        let icon_sz = 16.0_f32.min(item.rect.h);
-        layer.icons.push(IconInstance {
-            x: item.rect.x + 8.0,
-            y: item.rect.y + (item.rect.h - icon_sz) * 0.5,
-            w: icon_sz,
-            h: icon_sz,
-            icon_index: item.ui_icon.index(),
-            alpha: 1.0,
-            atlas: IconAtlasKind::Ui,
-        });
-        emit_ui_text(
-            &item.label,
-            item.rect.x + 30.0,
-            center_ui_text_y(item.rect, ui.cell_h, 0.9),
-            (item.rect.w - 36.0).max(0.0),
-            palette.fg.to_f32_rgba(1.0),
-            item.hovered,
-            0.9,
-            ui,
-            &mut layer.ui_texts,
-        );
+        emit_context_menu_row(item, palette, ui, &mut layer);
     }
     overlay_layers.push(layer);
+
+    if let Some(sub_rect) = menu.submenu_rect
+        && sub_rect.w > 0.0
+        && sub_rect.h > 0.0
+    {
+        let sub_outer = RectF::new(
+            (sub_rect.x - 1.0).max(0.0),
+            (sub_rect.y - 1.0).max(0.0),
+            sub_rect.w + 2.0,
+            sub_rect.h + 2.0,
+        );
+        let mut frame_layer = OverlayLayer {
+            clip_rect: Some(sub_outer),
+            ..OverlayLayer::default()
+        };
+        frame_layer.quads.push(QuadInstance {
+            x: sub_rect.x - 1.0,
+            y: sub_rect.y - 1.0,
+            w: sub_rect.w + 2.0,
+            h: sub_rect.h + 2.0,
+            color: palette.border.to_f32_rgba(0.85),
+            radius: 9.0,
+        });
+        frame_layer.quads.push(QuadInstance {
+            x: sub_rect.x,
+            y: sub_rect.y,
+            w: sub_rect.w,
+            h: sub_rect.h,
+            color: palette.popover_bg.to_f32_rgba(0.99),
+            radius: 8.0,
+        });
+        overlay_layers.push(frame_layer);
+
+        let clip_inner = RectF::new(
+            sub_rect.x + 2.0,
+            sub_rect.y + 4.0,
+            (sub_rect.w - 4.0).max(0.0),
+            (sub_rect.h - 8.0).max(0.0),
+        );
+        let mut items_layer = OverlayLayer {
+            clip_rect: Some(clip_inner),
+            ..OverlayLayer::default()
+        };
+        for item in &menu.submenu_items {
+            if item.rect.y > sub_rect.bottom() + 2.0 || item.rect.bottom() < sub_rect.y - 2.0 {
+                continue;
+            }
+            emit_context_menu_row(item, palette, ui, &mut items_layer);
+        }
+        let max_scroll = menu.max_submenu_scroll();
+        if max_scroll > 0.5 && sub_rect.w >= 16.0 {
+            let track_w = 4.0_f32;
+            let track_x = sub_rect.right() - track_w - 2.0;
+            let track_h = (sub_rect.h - 8.0).max(0.0);
+            let ratio = (sub_rect.h / menu.submenu_content_h.max(1.0)).clamp(0.15, 1.0);
+            let thumb_h = (track_h * ratio).max(14.0).min(track_h);
+            let travel = (track_h - thumb_h).max(0.0);
+            let frac = (menu.submenu_scroll_y / max_scroll).clamp(0.0, 1.0);
+            items_layer.quads.push(QuadInstance {
+                x: track_x,
+                y: sub_rect.y + 4.0 + travel * frac,
+                w: track_w,
+                h: thumb_h,
+                color: palette.fg_muted.to_f32_rgba(0.6),
+                radius: 2.0,
+            });
+        }
+        overlay_layers.push(items_layer);
+    }
 }
 
 fn emit_modal_progress_bar(

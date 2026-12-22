@@ -661,6 +661,11 @@ pub enum StrKey {
     PowerTierFull,
     PowerTierReduced,
     PowerTierSaver,
+
+    // Tab Right-Click Context Menu (3)
+    TabMenuNew,
+    TabMenuRename,
+    TabMenuMoveTo,
 }
 
 impl StrKey {
@@ -1057,6 +1062,10 @@ impl StrKey {
         Self::PowerTierFull,
         Self::PowerTierReduced,
         Self::PowerTierSaver,
+        // Tab Right-Click Context Menu
+        Self::TabMenuNew,
+        Self::TabMenuRename,
+        Self::TabMenuMoveTo,
     ];
 }
 

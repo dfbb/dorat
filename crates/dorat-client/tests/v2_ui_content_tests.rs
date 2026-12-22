@@ -1680,12 +1680,11 @@ fn test_active_tab_content_change_clears_stale_hovered_url_and_context_menu_cons
     assert!(sync_eff.actions.contains(&ClientAction::SetCursorHand(false)));
 
     // Open context menu -> handle_modal_scroll must dismiss it, mark dirty, and return true!
-    view.context_menu = Some(ContextMenuState {
-        x: 100.0,
-        y: 120.0,
-        selected_text: "hello".to_string(),
-        hovered_idx: None,
-    });
+    view.context_menu = Some(ContextMenuState::selection(
+        100.0,
+        120.0,
+        "hello".to_string(),
+    ));
     let before_gen = view.dirty_gen();
     assert!(
         view.handle_modal_scroll(100.0, 120.0, 24.0),
@@ -5392,8 +5391,10 @@ fn test_settings_remote_renders_independent_copy_fixed_url_button_zh_and_en() {
             t(Language::En, StrKey::SettingsRemoteAccessCardTitle),
         ),
     ] {
-        let mut cfg = Config::default();
-        cfg.language = pref;
+        let mut cfg = Config {
+            language: pref,
+            ..Default::default()
+        };
         cfg.remote.enabled = true;
         cfg.remote.password = "valid-remote-password-123".to_string();
 
@@ -5576,8 +5577,10 @@ fn test_copy_fixed_url_emits_livecodes_url_and_stays_stable_across_providers_and
         });
     });
 
-    let mut cfg = Config::default();
-    cfg.language = LanguagePreference::Fixed(Language::En);
+    let mut cfg = Config {
+        language: LanguagePreference::Fixed(Language::En),
+        ..Default::default()
+    };
     cfg.remote.enabled = true;
     cfg.remote.password = "valid-remote-password-123".to_string();
 
@@ -5830,4 +5833,204 @@ fn test_copy_fixed_url_emits_livecodes_url_and_stays_stable_across_providers_and
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let _ = std::fs::remove_dir_all(&corrupt_dir);
+}
+
+#[test]
+fn test_tab_right_click_menu_new_rename_and_hover_move_to_workspace_submenu() {
+    let cfg = Config {
+        language: LanguagePreference::Fixed(Language::ZhCn),
+        ..Default::default()
+    };
+
+    let mut ws1 = make_workspace("ws1", Some("前端"), &["t1", "t2"]);
+    ws1.icon = "code".to_string();
+    let mut ws2 = make_workspace("ws2", Some("后端"), &["t3"]);
+    ws2.icon = "server".to_string();
+    let mut ws3 = make_workspace("ws3", Some("运维"), &[]);
+    ws3.icon = "cloud".to_string();
+
+    let mut t1 = make_tab("t1", "ws1", "zsh");
+    t1.cwd = Some("/tmp/fe-1".to_string());
+    let mut t2 = make_tab("t2", "ws1", "claude");
+    t2.cwd = Some("/tmp/fe-2".to_string());
+    let t3 = make_tab("t3", "ws2", "cargo");
+
+    let h = MockWsHarness::spawn(
+        "tab-ctx-menu",
+        cfg,
+        vec![ws1, ws2, ws3],
+        vec![t1, t2, t3],
+        b"ready\r\n",
+    );
+
+    // Wait for initial snapshot so tabs are visible in ChromeLayout.
+    let mut tab2_center = None;
+    for _ in 0..80 {
+        let scene = h
+            .runtime
+            .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+            .unwrap()
+            .scene;
+        if let Some(tab2) = scene.chrome.tabs.iter().find(|t| t.tab_id == "t2") {
+            let cx = tab2.rect.x + tab2.rect.w * 0.5;
+            let cy = tab2.rect.y + tab2.rect.h * 0.5;
+            assert_eq!(
+                scene.chrome.tab_at(cx, cy).map(|t| t.tab_id.as_str()),
+                Some("t2")
+            );
+            tab2_center = Some((cx, cy));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let (tx, ty) = tab2_center.expect("tab t2 must render in topbar");
+
+    // 1. Right-click tab t2 -> opens 3-item menu ("新增", "改名", "移到") with submenu closed.
+    assert!(h.runtime.open_tab_context_menu("t2", tx, ty));
+    let scene = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap()
+        .scene;
+    let menu = scene.chrome.context_menu.as_ref().expect("tab context menu");
+    assert_eq!(menu.items.len(), 3);
+    assert_eq!(menu.items[0].label, "新增");
+    assert_eq!(menu.items[1].label, "改名");
+    assert_eq!(menu.items[2].label, "移到");
+    assert_eq!(menu.items[2].trailing_label.as_deref(), Some("›"));
+    assert!(menu.submenu_rect.is_none(), "submenu starts closed before hover");
+
+    // 2. Hover "移到" -> workspace submenu opens listing all 3 workspaces; ws1 is disabled ("✓").
+    h.runtime.set_hovered_target(Some(HitTarget::ContextMenuItem(
+        ContextMenuAction::TabMoveToSubmenu,
+    )));
+    let scene = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap()
+        .scene;
+    let menu = scene.chrome.context_menu.as_ref().expect("tab context menu");
+    assert!(menu.submenu_rect.is_some(), "hovering 移到 must open workspace submenu");
+    assert_eq!(menu.submenu_items.len(), 3);
+    assert_eq!(menu.submenu_items[0].label, "前端");
+    assert!(!menu.submenu_items[0].enabled, "current workspace must be disabled");
+    assert_eq!(menu.submenu_items[0].trailing_label.as_deref(), Some("✓"));
+    assert_eq!(menu.submenu_items[1].label, "后端");
+    assert!(menu.submenu_items[1].enabled);
+    assert_eq!(menu.submenu_items[2].label, "运维");
+    assert!(menu.submenu_items[2].enabled);
+
+    // Bridge gap between main menu and submenu keeps TabMoveToSubmenu hit target active!
+    let bridge = menu.submenu_bridge_rect.expect("bridge rect");
+    assert_eq!(
+        scene.chrome.hit_test(bridge.x + bridge.w * 0.5, menu.items[2].rect.y + 4.0),
+        HitTarget::ContextMenuItem(ContextMenuAction::TabMoveToSubmenu)
+    );
+
+    // Hovering "改名" closes the workspace submenu cleanly.
+    h.runtime
+        .set_hovered_target(Some(HitTarget::ContextMenuItem(ContextMenuAction::TabRename)));
+    let scene = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap()
+        .scene;
+    assert!(
+        scene
+            .chrome
+            .context_menu
+            .as_ref()
+            .unwrap()
+            .submenu_rect
+            .is_none(),
+        "hovering another top-level item must close workspace submenu"
+    );
+
+    // 3. Re-hover "移到" and select "后端" (ws2) -> emits MoveTabToWorkspace(t2 -> ws2) and closes menu.
+    h.runtime.set_hovered_target(Some(HitTarget::ContextMenuItem(
+        ContextMenuAction::TabMoveToSubmenu,
+    )));
+    let scene = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap()
+        .scene;
+    let ws2_item = &scene.chrome.context_menu.as_ref().unwrap().submenu_items[1];
+    let hit = scene
+        .chrome
+        .hit_test(ws2_item.rect.x + 12.0, ws2_item.rect.y + 10.0);
+    assert_eq!(
+        hit,
+        HitTarget::ContextMenuItem(ContextMenuAction::TabMoveToWorkspace("ws2".to_string()))
+    );
+    h.runtime.handle_hit_target(hit, (1024.0, 720.0), (8.0, 16.0));
+
+    let mut saw_move = false;
+    for _ in 0..80 {
+        if h.received_controls.lock().unwrap().iter().any(|c| {
+            matches!(
+                c,
+                ClientControl::MoveTabToWorkspace {
+                    tab_id,
+                    target_workspace_id,
+                } if tab_id == "t2" && target_workspace_id == "ws2"
+            )
+        }) {
+            saw_move = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(saw_move, "selecting workspace must emit MoveTabToWorkspace");
+
+    // 4. Right-click t2 -> click "新增" -> emits CreateTab with source_tab_id = Some("t2") & t2's cwd.
+    assert!(h.runtime.open_tab_context_menu("t2", tx, ty));
+    h.runtime.handle_hit_target(
+        HitTarget::ContextMenuItem(ContextMenuAction::TabNew),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+    let mut saw_create = false;
+    for _ in 0..80 {
+        if h.received_controls.lock().unwrap().iter().any(|c| {
+            matches!(
+                c,
+                ClientControl::CreateTab {
+                    workspace_id,
+                    source_tab_id,
+                    cwd,
+                    ..
+                } if workspace_id == "ws1"
+                    && source_tab_id.as_deref() == Some("t2")
+                    && cwd.as_deref() == Some("/tmp/fe-2")
+            )
+        }) {
+            saw_create = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(saw_create, "clicking 新增 must emit CreateTab from t2");
+
+    // 5. Right-click t2 -> click "改名" -> opens inline_tab_rename on t2.
+    assert!(h.runtime.open_tab_context_menu("t2", tx, ty));
+    h.runtime.handle_hit_target(
+        HitTarget::ContextMenuItem(ContextMenuAction::TabRename),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+    let scene = h
+        .runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap()
+        .scene;
+    assert!(scene.chrome.context_menu.is_none());
+    assert_eq!(
+        scene
+            .chrome
+            .inline_tab_rename
+            .as_ref()
+            .map(|r| r.tab_id.as_str()),
+        Some("t2")
+    );
 }

@@ -46,8 +46,9 @@ use tokio::sync::{Notify, mpsc, watch};
 use crate::chrome::{HitTarget, PlatformChrome, PopoverAction, PopoverKind};
 use crate::content_processor::build_search_url;
 use crate::modals::{
-    ActiveModal, ContextMenuAction, FontBrowserTarget, ModalAction, RemoteLoginReturn,
-    RemoteStopReason, SettingsCategory, SettingsFieldId, format_tunnel_log_entry,
+    ActiveModal, ContextMenuAction, ContextMenuKind, FontBrowserTarget, ModalAction,
+    RemoteLoginReturn, RemoteStopReason, SettingsCategory, SettingsFieldId,
+    format_tunnel_log_entry,
 };
 use crate::render_scene::{SceneFrame, UiFontMetrics};
 use crate::session_view::{ClientViewError, ViewEffects, WindowSessionView};
@@ -802,7 +803,12 @@ impl ClientRuntime {
                     }
                 }
                 HitTarget::ContextMenuItem(action) => {
-                    if let Some(menu) = view.context_menu.take() {
+                    if action == ContextMenuAction::TabMoveToSubmenu {
+                        if let Some(menu) = &mut view.context_menu {
+                            menu.submenu_open = true;
+                            view.mark_dirty();
+                        }
+                    } else if let Some(menu) = view.context_menu.take() {
                         match action {
                             ContextMenuAction::Copy => {
                                 if !menu.selected_text.is_empty() {
@@ -830,6 +836,40 @@ impl ClientRuntime {
                                     new_actions.extend(eff.actions);
                                 }
                             }
+                            ContextMenuAction::TabNew => {
+                                if let ContextMenuKind::Tab { tab_id, .. } = menu.kind {
+                                    enqueue_create_tab_from_source(
+                                        view,
+                                        Some(tab_id),
+                                        view_px,
+                                        cell_px,
+                                        None,
+                                        None,
+                                        &mut outbound,
+                                    );
+                                }
+                            }
+                            ContextMenuAction::TabRename => {
+                                if let ContextMenuKind::Tab { tab_id, .. } = menu.kind {
+                                    let _ = view.begin_inline_tab_rename(&tab_id);
+                                }
+                            }
+                            ContextMenuAction::TabMoveToWorkspace(target_workspace_id) => {
+                                if let ContextMenuKind::Tab {
+                                    tab_id,
+                                    source_workspace_id,
+                                } = menu.kind
+                                    && target_workspace_id != source_workspace_id
+                                    && let Ok(f) =
+                                        WireFrame::client_control(&ClientControl::MoveTabToWorkspace {
+                                            tab_id,
+                                            target_workspace_id,
+                                        })
+                                {
+                                    outbound.push(f);
+                                }
+                            }
+                            ContextMenuAction::TabMoveToSubmenu => {}
                         }
                         view.mark_dirty();
                     }
@@ -2944,51 +2984,202 @@ impl ClientRuntime {
                 return (true, view.dirty_gen() != before);
             }
 
-            // 4. Open selection context menu.
-            if let Some(menu) = &mut view.context_menu {
-                match key {
-                    KeyCode::Escape => {
-                        view.context_menu = None;
-                        view.mark_dirty();
-                    }
-                    KeyCode::ArrowUp | KeyCode::ArrowDown => {
-                        menu.hovered_idx = match menu.hovered_idx {
-                            Some(0) => Some(1),
-                            _ => Some(0),
-                        };
-                        view.mark_dirty();
-                    }
-                    KeyCode::Enter => {
-                        let idx = menu.hovered_idx.unwrap_or(0);
-                        let menu = view.context_menu.take().expect("checked some");
-                        if idx == 0 {
-                            if !menu.selected_text.is_empty() {
-                                new_actions.push(ClientAction::CopyClipboard(menu.selected_text));
-                            }
-                        } else if let Some(url) = build_search_url(
-                            &view.local_config.content.search_url_template,
-                            &menu.selected_text,
-                        ) {
-                            new_actions.push(ClientAction::OpenExternalUrl(url));
-                        } else {
-                            let lang = view.resolved_language();
-                            let mut eff = ViewEffects::default();
-                            view.replace_active_modal(
-                                ActiveModal::Notice {
-                                    title: t(lang, StrKey::RuntimeInvalidSearchUrlTitle)
-                                        .to_string(),
-                                    message: t(lang, StrKey::RuntimeInvalidSearchUrlShortBody)
-                                        .to_string(),
-                                },
-                                &mut eff,
-                            );
-                            new_actions.extend(eff.actions);
+            // 4. Open context menu (terminal selection or topbar tab).
+            if view.context_menu.is_some() {
+                let menu_kind = view
+                    .context_menu
+                    .as_ref()
+                    .map(|m| m.kind.clone())
+                    .unwrap_or_default();
+                match menu_kind {
+                    ContextMenuKind::Selection => match key {
+                        KeyCode::Escape => {
+                            view.context_menu = None;
+                            view.mark_dirty();
                         }
-                        view.mark_dirty();
-                    }
-                    _ => {
-                        view.context_menu = None;
-                        view.mark_dirty();
+                        KeyCode::ArrowUp | KeyCode::ArrowDown => {
+                            if let Some(menu) = &mut view.context_menu {
+                                menu.hovered_idx = match menu.hovered_idx {
+                                    Some(0) => Some(1),
+                                    _ => Some(0),
+                                };
+                                view.mark_dirty();
+                            }
+                        }
+                        KeyCode::Enter => {
+                            let idx = view
+                                .context_menu
+                                .as_ref()
+                                .and_then(|m| m.hovered_idx)
+                                .unwrap_or(0);
+                            let menu = view.context_menu.take().expect("checked some");
+                            if idx == 0 {
+                                if !menu.selected_text.is_empty() {
+                                    new_actions.push(ClientAction::CopyClipboard(menu.selected_text));
+                                }
+                            } else if let Some(url) = build_search_url(
+                                &view.local_config.content.search_url_template,
+                                &menu.selected_text,
+                            ) {
+                                new_actions.push(ClientAction::OpenExternalUrl(url));
+                            } else {
+                                let lang = view.resolved_language();
+                                let mut eff = ViewEffects::default();
+                                view.replace_active_modal(
+                                    ActiveModal::Notice {
+                                        title: t(lang, StrKey::RuntimeInvalidSearchUrlTitle)
+                                            .to_string(),
+                                        message: t(lang, StrKey::RuntimeInvalidSearchUrlShortBody)
+                                            .to_string(),
+                                    },
+                                    &mut eff,
+                                );
+                                new_actions.extend(eff.actions);
+                            }
+                            view.mark_dirty();
+                        }
+                        _ => {
+                            view.context_menu = None;
+                            view.mark_dirty();
+                        }
+                    },
+                    ContextMenuKind::Tab {
+                        tab_id,
+                        source_workspace_id,
+                    } => {
+                        let enabled_ws_indices: Vec<usize> = view
+                            .workspaces
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, ws)| {
+                                if ws.id != source_workspace_id {
+                                    Some(i)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        match key {
+                            KeyCode::Escape => {
+                                view.context_menu = None;
+                                view.mark_dirty();
+                            }
+                            KeyCode::ArrowUp | KeyCode::ArrowDown => {
+                                let step: isize = if key == KeyCode::ArrowDown { 1 } else { -1 };
+                                if let Some(menu) = &mut view.context_menu {
+                                    if menu.submenu_open && menu.submenu_hovered_idx.is_some() {
+                                        if !enabled_ws_indices.is_empty() {
+                                            let cur_pos = menu
+                                                .submenu_hovered_idx
+                                                .and_then(|idx| {
+                                                    enabled_ws_indices
+                                                        .iter()
+                                                        .position(|&e| e == idx)
+                                                })
+                                                .unwrap_or(0);
+                                            let len = enabled_ws_indices.len() as isize;
+                                            let next_pos =
+                                                ((cur_pos as isize + step).rem_euclid(len))
+                                                    as usize;
+                                            menu.submenu_hovered_idx =
+                                                Some(enabled_ws_indices[next_pos]);
+                                        }
+                                    } else {
+                                        let next = match menu.hovered_idx {
+                                            Some(i) => {
+                                                ((i as isize + step).rem_euclid(3)) as usize
+                                            }
+                                            None => {
+                                                if step > 0 {
+                                                    0
+                                                } else {
+                                                    2
+                                                }
+                                            }
+                                        };
+                                        menu.hovered_idx = Some(next);
+                                        if next != 2 {
+                                            menu.submenu_open = false;
+                                            menu.submenu_hovered_idx = None;
+                                        }
+                                    }
+                                    view.mark_dirty();
+                                }
+                            }
+                            KeyCode::ArrowRight => {
+                                if let Some(menu) = &mut view.context_menu {
+                                    menu.hovered_idx = Some(2);
+                                    menu.submenu_open = true;
+                                    menu.submenu_hovered_idx = enabled_ws_indices.first().copied();
+                                    view.mark_dirty();
+                                }
+                            }
+                            KeyCode::ArrowLeft => {
+                                if let Some(menu) = &mut view.context_menu
+                                    && menu.submenu_open
+                                {
+                                    menu.submenu_open = false;
+                                    menu.submenu_hovered_idx = None;
+                                    menu.hovered_idx = Some(2);
+                                    view.mark_dirty();
+                                }
+                            }
+                            KeyCode::Enter => {
+                                let sub_choice = view
+                                    .context_menu
+                                    .as_ref()
+                                    .filter(|m| m.submenu_open)
+                                    .and_then(|m| m.submenu_hovered_idx);
+                                let main_idx = view
+                                    .context_menu
+                                    .as_ref()
+                                    .and_then(|m| m.hovered_idx)
+                                    .unwrap_or(0);
+                                if let Some(ws_idx) = sub_choice {
+                                    view.context_menu = None;
+                                    if let Some(ws) = view.workspaces.get(ws_idx)
+                                        && ws.id != source_workspace_id
+                                        && let Ok(f) = WireFrame::client_control(
+                                            &ClientControl::MoveTabToWorkspace {
+                                                tab_id,
+                                                target_workspace_id: ws.id.clone(),
+                                            },
+                                        )
+                                    {
+                                        outbound.push(f);
+                                    }
+                                    view.mark_dirty();
+                                } else if main_idx == 2 {
+                                    if let Some(menu) = &mut view.context_menu {
+                                        menu.submenu_open = true;
+                                        menu.submenu_hovered_idx =
+                                            enabled_ws_indices.first().copied();
+                                        view.mark_dirty();
+                                    }
+                                } else {
+                                    view.context_menu = None;
+                                    let (view_px, cell_px) = view.last_viewport_metrics();
+                                    if main_idx == 0 {
+                                        enqueue_create_tab_from_source(
+                                            view,
+                                            Some(tab_id),
+                                            view_px,
+                                            cell_px,
+                                            None,
+                                            None,
+                                            &mut outbound,
+                                        );
+                                    } else {
+                                        let _ = view.begin_inline_tab_rename(&tab_id);
+                                    }
+                                    view.mark_dirty();
+                                }
+                            }
+                            _ => {
+                                view.context_menu = None;
+                                view.mark_dirty();
+                            }
+                        }
                     }
                 }
                 return (true, view.dirty_gen() != before);
@@ -3570,6 +3761,18 @@ impl ClientRuntime {
         }
     }
 
+    /// Opens the self-drawn tab right-click context menu (`New`, `Rename`, `Move to` -> Workspaces).
+    pub fn open_tab_context_menu(&self, tab_id: &str, x: f32, y: f32) -> bool {
+        let opened = self
+            .shared
+            .with_view_mut(|view| view.open_tab_context_menu(tab_id, x, y));
+        if opened {
+            self.shared.push_action(ClientAction::Redraw);
+            self.shared.wake();
+        }
+        opened
+    }
+
     pub fn send_key(&self, input: KeyInput) {
         let (frame, dirtied) = self.shared.with_view_mut(|view| {
             if view.is_capturing_input_modal() {
@@ -3692,12 +3895,12 @@ impl ClientRuntime {
     }
 
     pub fn create_tab(&self) {
-        let mut outbound = Vec::new();
-        {
-            let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        let outbound = self.shared.with_view_mut(|view| {
+            let mut out = Vec::new();
             let (view_px, cell_px) = view.last_viewport_metrics();
-            enqueue_create_tab(&view, view_px, cell_px, &mut outbound);
-        }
+            enqueue_create_tab(view, view_px, cell_px, &mut out);
+            out
+        });
         self.enqueue_outbound(outbound);
     }
 
@@ -4037,6 +4240,15 @@ impl ClientRuntime {
         }
     }
 
+    pub fn move_tab_to_workspace(&self, tab_id: TabId, target_workspace_id: WorkspaceId) {
+        if let Ok(f) = WireFrame::client_control(&ClientControl::MoveTabToWorkspace {
+            tab_id,
+            target_workspace_id,
+        }) {
+            let _ = self.outbound_tx.send(f);
+        }
+    }
+
     pub fn rename_workspace(&self, workspace_id: impl AsRef<str>, name: Option<String>) {
         let normalized = name.and_then(|s| {
             let t = s.trim();
@@ -4238,7 +4450,7 @@ fn apply_config_patch_in_memory(cfg: &mut Config, patch: ConfigPatch, is_macos: 
 }
 
 fn enqueue_create_tab(
-    view: &WindowSessionView,
+    view: &mut WindowSessionView,
     view_px: (f32, f32),
     cell_px: (f32, f32),
     outbound: &mut Vec<WireFrame>,
@@ -4247,7 +4459,27 @@ fn enqueue_create_tab(
 }
 
 fn enqueue_create_tab_with_options(
-    view: &WindowSessionView,
+    view: &mut WindowSessionView,
+    view_px: (f32, f32),
+    cell_px: (f32, f32),
+    custom_title: Option<String>,
+    initial_command: Option<String>,
+    outbound: &mut Vec<WireFrame>,
+) {
+    enqueue_create_tab_from_source(
+        view,
+        None,
+        view_px,
+        cell_px,
+        custom_title,
+        initial_command,
+        outbound,
+    );
+}
+
+fn enqueue_create_tab_from_source(
+    view: &mut WindowSessionView,
+    explicit_source_tab_id: Option<TabId>,
     view_px: (f32, f32),
     cell_px: (f32, f32),
     custom_title: Option<String>,
@@ -4258,20 +4490,35 @@ fn enqueue_create_tab_with_options(
     let cw = cell_px.0.round().max(1.0) as u32;
     let ch = cell_px.1.round().max(1.0) as u32;
 
-    if let Some(ws_id) = view.viewed_workspace_id.clone() {
+    let target_ws_id = explicit_source_tab_id
+        .as_deref()
+        .and_then(|tid| view.tabs.get(tid))
+        .map(|t| t.workspace_id.clone())
+        .or_else(|| view.viewed_workspace_id.clone());
+
+    if let Some(ws_id) = target_ws_id {
         let source_tab_id = if initial_command.is_some() {
             None
         } else {
-            view.viewed_tab_id
-                .as_deref()
-                .and_then(|tid| view.tabs.get(tid))
-                .filter(|t| t.workspace_id == ws_id)
-                .map(|t| t.id.clone())
+            explicit_source_tab_id
+                .filter(|tid| {
+                    view.tabs
+                        .get(tid)
+                        .is_some_and(|t| t.workspace_id == ws_id)
+                })
+                .or_else(|| {
+                    view.viewed_tab_id
+                        .as_deref()
+                        .and_then(|tid| view.tabs.get(tid))
+                        .filter(|t| t.workspace_id == ws_id)
+                        .map(|t| t.id.clone())
+                })
         };
         let cwd = source_tab_id
             .as_deref()
             .and_then(|tid| view.tabs.get(tid))
             .and_then(|t| t.cwd.clone());
+        view.record_pending_new_tab(&ws_id);
         if let Ok(f) = WireFrame::client_control(&ClientControl::CreateTab {
             workspace_id: ws_id,
             source_tab_id,

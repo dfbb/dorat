@@ -37,13 +37,13 @@ pub use local_echo::{
     classify_printable_grapheme,
 };
 pub use modals::{
-    ActiveModal, ContextMenuAction, ContextMenuItemLayout, ContextMenuLayout, ContextMenuState,
-    FontBrowserTarget, InlineTabRename, MinimumContrastPreset, ModalAction, ModalButtonVisual,
-    ModalFontRowVisual, ModalIconTileVisual, ModalLabelVisual, ModalLayout, ModalLayoutInput,
-    ModalProgressBarVisual, ModalSectionCard, ModalSwatchCardVisual, ModalTextFieldVisual,
-    RemoteLoginReturn, RemoteStopReason, SettingsCategory, SettingsFieldId, SettingsFields,
-    ThemeFilter, ThemeSwatchPreview, build_theme_swatches, clamp_modal_rect,
-    compute_context_menu_layout, compute_modal_layout,
+    ActiveModal, ContextMenuAction, ContextMenuItemLayout, ContextMenuKind, ContextMenuLayout,
+    ContextMenuState, FontBrowserTarget, InlineTabRename, MinimumContrastPreset, ModalAction,
+    ModalButtonVisual, ModalFontRowVisual, ModalIconTileVisual, ModalLabelVisual, ModalLayout,
+    ModalLayoutInput, ModalProgressBarVisual, ModalSectionCard, ModalSwatchCardVisual,
+    ModalTextFieldVisual, RemoteLoginReturn, RemoteStopReason, SettingsCategory, SettingsFieldId,
+    SettingsFields, ThemeFilter, ThemeSwatchPreview, build_theme_swatches, clamp_modal_rect,
+    compute_context_menu_layout, compute_context_menu_layout_with_workspaces, compute_modal_layout,
 };
 pub use render_scene::{
     CURSOR_BLINK_HALF_PERIOD_MS, CURSOR_BREATHING_MIN_ALPHA, CURSOR_BREATHING_PERIOD_MS, GlyphKind,

@@ -215,6 +215,32 @@
             <button id="ctx-copy-btn" class="context-menu-item" type="button" role="menuitem"></button>
             <button id="ctx-search-btn" class="context-menu-item" type="button" role="menuitem"></button>
         </div>
+
+        <div
+            id="tab-context-menu"
+            class="context-menu tab-context-menu"
+            role="menu"
+            aria-label="Tab actions"
+            data-i18n-aria-label="tab.menu_aria"
+            hidden
+        >
+            <button id="tab-ctx-new-btn" class="context-menu-item" type="button" role="menuitem"></button>
+            <button id="tab-ctx-rename-btn" class="context-menu-item" type="button" role="menuitem"></button>
+            <button
+                id="tab-ctx-move-btn"
+                class="context-menu-item has-submenu"
+                type="button"
+                role="menuitem"
+                aria-haspopup="menu"
+                aria-expanded="false"
+            ></button>
+            <div
+                id="tab-context-submenu"
+                class="context-menu context-submenu"
+                role="menu"
+                hidden
+            ></div>
+        </div>
     </div>
 
     <div

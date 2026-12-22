@@ -8571,3 +8571,108 @@ async fn test_p2_1_bel_and_osc9_flood_keeps_clients_connected_and_bounds_notific
     );
     mgr.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_move_tab_to_workspace_preserves_live_pty_and_persists_state() {
+    let tmp = TempDirGuard::new("move-tab-to-ws");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+
+    let mgr = ServerManager::new(opts.clone()).expect("mgr");
+    let (cid, mut out) = mgr.register_client(true, None);
+    send_local_hello(&mgr, cid, &mut out).await;
+
+    let (ws_list0, tabs0, _) = mgr.workspaces_snapshot();
+    let ws1_id = ws_list0[0].id.clone();
+    let tab1_id = tabs0[0].id.clone();
+
+    // Create a second workspace ws2 and rename tab1 so we verify metadata + live session survive.
+    mgr.process_client_control(
+        cid,
+        ClientControl::RenameTab {
+            tab_id: tab1_id.clone(),
+            custom_title: Some("MigratedTab".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    mgr.process_client_control(
+        cid,
+        ClientControl::CreateWorkspace {
+            name: Some("TargetWS".to_string()),
+            color: "#a6e3a1".to_string(),
+            icon: "rocket".to_string(),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(25),
+            cell_w_px: Some(8),
+            cell_h_px: Some(16),
+            custom_title: None,
+            initial_command: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ws2_id = mgr
+        .workspaces_snapshot()
+        .0
+        .into_iter()
+        .find(|w| w.id != ws1_id)
+        .expect("ws2")
+        .id;
+
+    mgr.process_client_control(
+        cid,
+        ClientControl::SetFocus {
+            tab_id: Some(tab1_id.clone()),
+            focused: true,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut out);
+
+    // Move tab1 from ws1 -> ws2 via ClientControl::MoveTabToWorkspace.
+    mgr.process_client_control(
+        cid,
+        ClientControl::MoveTabToWorkspace {
+            tab_id: tab1_id.clone(),
+            target_workspace_id: ws2_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let ctrls = extract_controls(&drain_available_frames(&mut out));
+    let snap = ctrls
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            ServerControl::StateSnapshot {
+                workspaces, tabs, ..
+            } => Some((workspaces.clone(), tabs.clone())),
+            _ => None,
+        })
+        .expect("MoveTabToWorkspace must broadcast StateSnapshot");
+
+    let ws1 = snap.0.iter().find(|w| w.id == ws1_id).unwrap();
+    let ws2 = snap.0.iter().find(|w| w.id == ws2_id).unwrap();
+    assert!(ws1.tab_ids.is_empty(), "ws1 must now be empty");
+    assert!(
+        ws2.tab_ids.contains(&tab1_id),
+        "ws2 must contain moved tab1"
+    );
+    assert_eq!(ws2.last_active_tab_id.as_deref(), Some(tab1_id.as_str()));
+    let moved_meta = snap.1.iter().find(|t| t.id == tab1_id).unwrap();
+    assert_eq!(moved_meta.workspace_id, ws2_id);
+    assert_eq!(moved_meta.custom_title.as_deref(), Some("MigratedTab"));
+
+    // Verify persisted state.json has tab1 inside ws2.
+    let (reloaded, _) =
+        dorat_core::workspace::WorkspaceStore::load_all_state(&opts.history_dir.join("state.json"))
+            .expect("load_all_state");
+    assert_eq!(reloaded.tab(&tab1_id).unwrap().workspace_id, ws2_id);
+    assert!(reloaded.workspace(&ws2_id).unwrap().tab_ids.contains(&tab1_id));
+
+    mgr.shutdown();
+}

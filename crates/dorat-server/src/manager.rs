@@ -2778,6 +2778,50 @@ impl ServerManager {
                     Err(e) => self.send_error_to(client_id, "store_error", e.to_string()),
                 }
             }
+            ClientControl::MoveTabToWorkspace {
+                tab_id,
+                target_workspace_id,
+            } => {
+                let res = {
+                    let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                    store.move_tab_to_workspace(&tab_id, &target_workspace_id)
+                };
+                match res {
+                    Ok(moved) => {
+                        if moved {
+                            let displaced_clients: Vec<u64> = {
+                                let mut clients =
+                                    self.clients.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut displaced = Vec::new();
+                                for (&cid, rec) in clients.iter_mut() {
+                                    if rec.viewed_tab_id.as_deref() == Some(tab_id.as_str())
+                                        && rec.viewed_workspace_id.as_deref()
+                                            != Some(target_workspace_id.as_str())
+                                    {
+                                        rec.viewed_tab_id = None;
+                                        if rec.focused {
+                                            displaced.push(cid);
+                                        }
+                                    }
+                                }
+                                displaced
+                            };
+                            if !displaced_clients.is_empty()
+                                && let Some(tab) = self.tab_session(&tab_id)
+                            {
+                                for cid in displaced_clients {
+                                    tab.set_client_focus(cid, false);
+                                }
+                                self.notify_tab_focus_changed(&tab_id);
+                            }
+                            self.mark_state_dirty();
+                            self.persist_state_now();
+                            self.broadcast_state_snapshot();
+                        }
+                    }
+                    Err(e) => self.send_error_to(client_id, "store_error", e.to_string()),
+                }
+            }
             ClientControl::RestartTab { tab_id } => {
                 self.handle_restart_tab(client_id, &tab_id);
             }

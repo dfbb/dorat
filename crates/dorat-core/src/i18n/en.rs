@@ -484,5 +484,10 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::PowerTierFull => "Full Performance",
         StrKey::PowerTierReduced => "Reduced (60 Hz)",
         StrKey::PowerTierSaver => "Battery Saver",
+
+        // Tab Right-Click Context Menu
+        StrKey::TabMenuNew => "New Tab",
+        StrKey::TabMenuRename => "Rename",
+        StrKey::TabMenuMoveTo => "Move to",
     }
 }

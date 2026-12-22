@@ -3977,7 +3977,11 @@ define_class!(
                         None
                     }
                     HitTarget::Tab(tab_id) => {
-                        if click_count == 2 {
+                        if (mods.0 & (Mods::CTRL | Mods::ALT | Mods::SUPER | Mods::SHIFT))
+                            == Mods::CTRL
+                        {
+                            entry.runtime.open_tab_context_menu(&tab_id, x, y);
+                        } else if click_count == 2 {
                             entry.runtime.begin_inline_tab_rename(&tab_id);
                         } else {
                             // Track tab drag reordering using authoritative runtime workspace id.
@@ -4739,6 +4743,13 @@ impl DoratView {
             let vp = chrome.terminal_viewport;
             match action {
                 MouseAction::Press => {
+                    if button == Some(MouseButton::Right)
+                        && let Some(tab) = chrome.tab_at(x, y)
+                    {
+                        let tab_id = tab.tab_id.clone();
+                        entry.runtime.open_tab_context_menu(&tab_id, x, y);
+                        return;
+                    }
                     let hit = chrome.hit_test(x, y);
                     if hit == HitTarget::ContextMenuBackdrop {
                         entry.runtime.handle_hit_target(

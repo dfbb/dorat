@@ -29,6 +29,9 @@ import {
     formatWorkspaceLabel,
     copyTextToClipboard,
     performCreateTab,
+    performCreateTabFromSource,
+    performMoveTabToWorkspace,
+    computeSubmenuPosition,
 } from "../js/app.js";
 import { createTerminalPane } from "../js/terminal.js";
 
@@ -1516,5 +1519,114 @@ test("shouldConfirmCloseTab and describeCloseTabGuard enforce P1-3 structured cl
     const htmlSrc = fs.readFileSync(path.join(dir, "..", "index.html"), "utf8");
     assert.match(htmlSrc, /id="reopen-tab-btn"/);
     assert.match(htmlSrc, /id="confirm-close-tab-modal"/);
+    assert.match(htmlSrc, /id="tab-context-menu"/);
+    assert.match(htmlSrc, /id="tab-context-submenu"/);
     assert.doesNotMatch(htmlSrc, /https?:\/\//i);
+});
+
+test("tab right-click dispatches onTabContextMenu and pure tab menu helpers emit create/move controls", () => {
+    const timers = createFakeTimerHarness();
+    const { doc, tabListEl, newTabBtnEl, fitBtnEl } = createMockTabStripDom();
+    const state = createInitialViewState();
+    reconcileStateSnapshot(state, {
+        workspaces: [
+            { id: "ws-1", name: "Frontend", icon: "code", tab_ids: ["tab-1", "tab-2"] },
+            { id: "ws-2", name: "Backend", icon: "server", tab_ids: ["tab-3"] },
+        ],
+        tabs: [
+            { id: "tab-1", workspace_id: "ws-1", title: "zsh", cwd: "/tmp/fe1", exit_state: { kind: "running" } },
+            { id: "tab-2", workspace_id: "ws-1", title: "claude", cwd: "/tmp/fe2", exit_state: { kind: "running" } },
+            { id: "tab-3", workspace_id: "ws-2", title: "cargo", cwd: "/tmp/be", exit_state: { kind: "running" } },
+        ],
+        active_workspace_id: "ws-1",
+    });
+
+    const ctxCalls = [];
+    const controller = createTabStripController({
+        state,
+        tabListEl,
+        newTabBtnEl,
+        fitBtnEl,
+        doc,
+        onTabContextMenu: (tabId, x, y) => ctxCalls.push({ tabId, x, y }),
+        now: timers.now,
+        setTimeoutImpl: timers.setTimeoutImpl,
+        clearTimeoutImpl: timers.clearTimeoutImpl,
+    });
+    controller.renderTabStrip();
+
+    const ev = tabListEl.children[1].dispatchEvent({
+        type: "contextmenu",
+        clientX: 240,
+        clientY: 22,
+    });
+    assert.equal(ev.defaultPrevented, true);
+    assert.equal(ev.propagationStopped, true);
+    assert.deepEqual(ctxCalls, [{ tabId: "tab-2", x: 240, y: 22 }]);
+
+    // performCreateTabFromSource prefers the right-clicked tab over viewedTabId.
+    state.viewedTabId = "tab-1";
+    const sent = [];
+    assert.equal(
+        performCreateTabFromSource(
+            state,
+            "ws-1",
+            "tab-2",
+            { cols: 100, rows: 30, cell_w_px: 9, cell_h_px: 18 },
+            (msg) => sent.push(msg),
+        ),
+        true,
+    );
+    assert.deepEqual(sent[0], {
+        type: "create_tab",
+        workspace_id: "ws-1",
+        source_tab_id: "tab-2",
+        cwd: "/tmp/fe2",
+        cols: 100,
+        rows: 30,
+        cell_w_px: 9,
+        cell_h_px: 18,
+    });
+
+    // performMoveTabToWorkspace rejects same-workspace & unknown workspace, emits move_tab_to_workspace otherwise.
+    assert.equal(
+        performMoveTabToWorkspace(state, "tab-2", "ws-1", (msg) => sent.push(msg)),
+        false,
+    );
+    assert.equal(
+        performMoveTabToWorkspace(state, "tab-2", "ws-missing", (msg) => sent.push(msg)),
+        false,
+    );
+    assert.equal(
+        performMoveTabToWorkspace(state, "tab-2", "ws-2", (msg) => sent.push(msg)),
+        true,
+    );
+    assert.deepEqual(sent[1], {
+        type: "move_tab_to_workspace",
+        tab_id: "tab-2",
+        target_workspace_id: "ws-2",
+    });
+
+    // computeSubmenuPosition opens to the right when room exists and flips left near viewport edge.
+    const posRight = computeSubmenuPosition(
+        { left: 100, right: 276, top: 36 },
+        90,
+        180,
+        120,
+        1024,
+        720,
+    );
+    assert.deepEqual(posRight, { left: 280, top: 90 });
+
+    const posFlipped = computeSubmenuPosition(
+        { left: 820, right: 996, top: 36 },
+        660,
+        180,
+        120,
+        1024,
+        720,
+    );
+    assert.deepEqual(posFlipped, { left: 636, top: 592 });
+
+    controller.dispose();
 });

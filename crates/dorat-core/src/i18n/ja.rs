@@ -414,5 +414,10 @@ pub const fn lookup(key: StrKey) -> &'static str {
         StrKey::PowerTierFull => "フルパフォーマンス",
         StrKey::PowerTierReduced => "省電力 (60 Hz)",
         StrKey::PowerTierSaver => "バッテリー節約 (30 Hz)",
+
+        // Tab Right-Click Context Menu
+        StrKey::TabMenuNew => "新しいタブ",
+        StrKey::TabMenuRename => "名前を変更",
+        StrKey::TabMenuMoveTo => "移動",
     }
 }

@@ -1277,6 +1277,69 @@ impl WorkspaceStore {
         Ok(())
     }
 
+    /// Moves an existing tab into `target_ws_id`, appending it at the end of the target
+    /// workspace's `tab_ids`, setting `target_ws.last_active_tab_id = Some(tab_id)`, and
+    /// updating `src_ws.last_active_tab_id` to an adjacent remaining tab (or `None` when empty).
+    ///
+    /// Returns `Ok(false)` without mutating state if `tab_id` is already in `target_ws_id`.
+    pub fn move_tab_to_workspace(
+        &mut self,
+        tab_id: &str,
+        target_ws_id: &str,
+    ) -> Result<bool, StoreError> {
+        let src_ws_id = self
+            .tabs
+            .get(tab_id)
+            .map(|t| t.workspace_id.clone())
+            .ok_or_else(|| StoreError::TabNotFound(tab_id.to_string()))?;
+
+        let target_ws_idx = self
+            .workspaces
+            .iter()
+            .position(|w| w.id == target_ws_id)
+            .ok_or_else(|| StoreError::WorkspaceNotFound(target_ws_id.to_string()))?;
+
+        if src_ws_id == target_ws_id {
+            return Ok(false);
+        }
+
+        let src_ws_idx = self
+            .workspaces
+            .iter()
+            .position(|w| w.id == src_ws_id)
+            .ok_or(StoreError::WorkspaceNotFound(src_ws_id))?;
+
+        {
+            let src_ws = &mut self.workspaces[src_ws_idx];
+            let pos = src_ws.tab_ids.iter().position(|id| id == tab_id);
+            if let Some(p) = pos {
+                src_ws.tab_ids.remove(p);
+            }
+            if src_ws.tab_ids.is_empty() {
+                src_ws.last_active_tab_id = None;
+            } else if src_ws.last_active_tab_id.as_deref() == Some(tab_id)
+                || src_ws.last_active_tab_id.is_none()
+            {
+                let next_idx = pos.unwrap_or(0).min(src_ws.tab_ids.len() - 1);
+                src_ws.last_active_tab_id = Some(src_ws.tab_ids[next_idx].clone());
+            }
+        }
+
+        {
+            let target_ws = &mut self.workspaces[target_ws_idx];
+            if !target_ws.tab_ids.iter().any(|id| id == tab_id) {
+                target_ws.tab_ids.push(tab_id.to_string());
+            }
+            target_ws.last_active_tab_id = Some(tab_id.to_string());
+        }
+
+        if let Some(tab) = self.tabs.get_mut(tab_id) {
+            tab.workspace_id = target_ws_id.to_string();
+        }
+        self.bump_activity(target_ws_id);
+        Ok(true)
+    }
+
     /// Atomically persists ALL workspaces (including unnamed and 0-tab empty workspaces),
     /// active workspace ID, and per-tab metadata (`cols`, `rows`, `cwd`, `title`, `custom_title`)
     /// to `<history_dir>/state.json`.

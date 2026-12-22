@@ -1056,15 +1056,37 @@ export function performCloseActiveTab(targetState, sendControl) {
  * `targetState.viewedTabId` belongs to `workspaceId`.
  */
 export function performCreateTab(targetState, workspaceId, target, sendControl) {
+    return performCreateTabFromSource(targetState, workspaceId, null, target, sendControl);
+}
+
+/**
+ * Emit `create_tab` in `workspaceId`, preferring `explicitSourceTabId` when provided
+ * and present in `workspaceId`, otherwise falling back to `viewedTabId`.
+ */
+export function performCreateTabFromSource(
+    targetState,
+    workspaceId,
+    explicitSourceTabId,
+    target,
+    sendControl,
+) {
     if (!workspaceId) {
         return false;
     }
+    const explicitTab = explicitSourceTabId
+        ? targetState?.tabsById?.get(explicitSourceTabId)
+        : null;
     const activeTab = targetState?.viewedTabId
         ? targetState?.tabsById?.get(targetState.viewedTabId)
         : null;
-    const sourceTabId =
-        activeTab && activeTab.workspace_id === workspaceId ? activeTab.id : null;
-    const cwd = sourceTabId ? (activeTab.cwd ?? null) : null;
+    const chosenTab =
+        explicitTab && explicitTab.workspace_id === workspaceId
+            ? explicitTab
+            : activeTab && activeTab.workspace_id === workspaceId
+              ? activeTab
+              : null;
+    const sourceTabId = chosenTab ? chosenTab.id : null;
+    const cwd = chosenTab ? (chosenTab.cwd ?? null) : null;
     sendControl?.({
         type: "create_tab",
         workspace_id: workspaceId,
@@ -1074,6 +1096,31 @@ export function performCreateTab(targetState, workspaceId, target, sendControl) 
         rows: target?.rows ?? 25,
         cell_w_px: target?.cell_w_px ?? 8,
         cell_h_px: target?.cell_h_px ?? 16,
+    });
+    return true;
+}
+
+/**
+ * Emit `move_tab_to_workspace` when `tabId` exists and is not already in `targetWorkspaceId`.
+ */
+export function performMoveTabToWorkspace(targetState, tabId, targetWorkspaceId, sendControl) {
+    if (!tabId || !targetWorkspaceId) {
+        return false;
+    }
+    const tab = targetState?.tabsById?.get(tabId);
+    if (!tab || tab.workspace_id === targetWorkspaceId) {
+        return false;
+    }
+    const existsWs = Array.isArray(targetState?.workspaces)
+        ? targetState.workspaces.some((w) => w.id === targetWorkspaceId)
+        : false;
+    if (!existsWs) {
+        return false;
+    }
+    sendControl?.({
+        type: "move_tab_to_workspace",
+        tab_id: tabId,
+        target_workspace_id: targetWorkspaceId,
     });
     return true;
 }
@@ -1099,6 +1146,41 @@ export function computeContextMenuPosition(clientX, clientY, menuW, menuH, viewW
     return {
         left: Math.max(margin, Math.round(x)),
         top: Math.max(margin, Math.round(y)),
+    };
+}
+
+/**
+ * Position a flyout submenu beside `parentRect` (preferring right, flipping left near the
+ * viewport edge) while keeping it strictly inside `[margin, view - margin]`.
+ */
+export function computeSubmenuPosition(
+    parentRect,
+    anchorTop,
+    subW,
+    subH,
+    viewW,
+    viewH,
+    gap = 4,
+    margin = 8,
+) {
+    const safeViewW = Math.max(margin * 2, Number(viewW) || 360);
+    const safeViewH = Math.max(margin * 2, Number(viewH) || 360);
+    const safeSubW = Math.max(0, Number(subW) || 176);
+    const safeSubH = Math.max(0, Number(subH) || 76);
+    const pLeft = Number(parentRect?.left) || margin;
+    const pRight = Number(parentRect?.right) || pLeft + 176;
+
+    let left = pRight + gap;
+    if (left + safeSubW + margin > safeViewW) {
+        left = Math.max(margin, pLeft - safeSubW - gap);
+    }
+    let top = Number(anchorTop) || Number(parentRect?.top) || margin;
+    if (top + safeSubH + margin > safeViewH) {
+        top = Math.max(margin, safeViewH - safeSubH - margin);
+    }
+    return {
+        left: Math.max(margin, Math.round(left)),
+        top: Math.max(margin, Math.round(top)),
     };
 }
 
@@ -1173,6 +1255,7 @@ export function createTabStripController({
     onSelectTab = null,
     onCloseTab = null,
     onRenameTab = null,
+    onTabContextMenu = null,
     doc = globalThis.document,
     now = () =>
         typeof globalThis.performance?.now === "function"
@@ -1511,6 +1594,12 @@ export function createTabStripController({
                 closeBtn.addEventListener("click", (e) => {
                     e.stopPropagation();
                     onCloseTab?.(tabId);
+                });
+
+                pill.addEventListener("contextmenu", (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onTabContextMenu?.(tabId, e.clientX, e.clientY);
                 });
 
                 pill.append(selectBtn, closeBtn);
@@ -1988,6 +2077,11 @@ function initApp() {
         contextMenu: document.getElementById("context-menu"),
         ctxCopyBtn: document.getElementById("ctx-copy-btn"),
         ctxSearchBtn: document.getElementById("ctx-search-btn"),
+        tabContextMenu: document.getElementById("tab-context-menu"),
+        tabCtxNewBtn: document.getElementById("tab-ctx-new-btn"),
+        tabCtxRenameBtn: document.getElementById("tab-ctx-rename-btn"),
+        tabCtxMoveBtn: document.getElementById("tab-ctx-move-btn"),
+        tabContextSubmenu: document.getElementById("tab-context-submenu"),
 
         workspaceModal: document.getElementById("workspace-modal"),
         workspaceForm: document.getElementById("workspace-form"),
@@ -2492,6 +2586,30 @@ function initApp() {
             ext.classList?.add("context-menu-trailing");
             dom.ctxSearchBtn.replaceChildren(createUiIconSvg("search", 15), label, ext);
         }
+
+        if (dom.tabCtxNewBtn) {
+            const label = document.createElement("span");
+            label.className = "context-menu-label";
+            label.textContent = t("tab.menu_new");
+            dom.tabCtxNewBtn.replaceChildren(createUiIconSvg("plus", 15), label);
+        }
+
+        if (dom.tabCtxRenameBtn) {
+            const label = document.createElement("span");
+            label.className = "context-menu-label";
+            label.textContent = t("tab.menu_rename");
+            dom.tabCtxRenameBtn.replaceChildren(createUiIconSvg("rename", 15), label);
+        }
+
+        if (dom.tabCtxMoveBtn) {
+            const label = document.createElement("span");
+            label.className = "context-menu-label";
+            label.textContent = t("tab.menu_move_to");
+            const chev = document.createElement("span");
+            chev.className = "context-menu-trailing";
+            chev.textContent = "›";
+            dom.tabCtxMoveBtn.replaceChildren(createUiIconSvg("external-link", 15), label, chev);
+        }
     }
 
     function showLoginView(errorMessage = "") {
@@ -2918,7 +3036,8 @@ function initApp() {
             return;
         }
         closeWorkspacePopover();
-        state.contextMenu = { selectedText };
+        closeContextMenu();
+        state.contextMenu = { kind: "selection", selectedText };
         dom.contextMenu.hidden = false;
 
         const rect = dom.contextMenu.getBoundingClientRect?.() ?? { width: 176, height: 76 };
@@ -2935,13 +3054,149 @@ function initApp() {
         dom.ctxCopyBtn?.focus();
     }
 
-    function closeContextMenu() {
-        if (!state.contextMenu && dom.contextMenu?.hidden) {
+    function closeTabWorkspaceSubmenu() {
+        if (state.contextMenu?.kind === "tab") {
+            state.contextMenu.submenuOpen = false;
+        }
+        if (dom.tabContextSubmenu) {
+            dom.tabContextSubmenu.hidden = true;
+            dom.tabContextSubmenu.replaceChildren();
+        }
+        if (dom.tabCtxMoveBtn) {
+            dom.tabCtxMoveBtn.classList.remove("is-submenu-open");
+            dom.tabCtxMoveBtn.setAttribute("aria-expanded", "false");
+        }
+    }
+
+    function openTabWorkspaceSubmenu({ focusFirst = false } = {}) {
+        if (
+            state.contextMenu?.kind !== "tab" ||
+            !dom.tabContextMenu ||
+            !dom.tabContextSubmenu ||
+            !dom.tabCtxMoveBtn
+        ) {
             return;
         }
+        const { tabId, sourceWorkspaceId } = state.contextMenu;
+        state.contextMenu.submenuOpen = true;
+        dom.tabCtxMoveBtn.classList.add("is-submenu-open");
+        dom.tabCtxMoveBtn.setAttribute("aria-expanded", "true");
+
+        const fragment = document.createDocumentFragment();
+        let firstEnabledBtn = null;
+        for (let i = 0; i < state.workspaces.length; i++) {
+            const ws = state.workspaces[i];
+            const isCurrent = ws.id === sourceWorkspaceId;
+            const wsLabel = formatWorkspaceLabel(ws, i);
+            const iconMeta = resolveWorkspaceIcon(ws.icon);
+
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "context-menu-item";
+            btn.setAttribute("role", "menuitem");
+            btn.disabled = isCurrent;
+
+            const label = document.createElement("span");
+            label.className = "context-menu-label";
+            label.textContent = wsLabel;
+            btn.append(createWorkspaceIconSvg(iconMeta.id, 16), label);
+
+            if (isCurrent) {
+                const check = document.createElement("span");
+                check.className = "context-menu-trailing";
+                check.textContent = "✓";
+                btn.appendChild(check);
+            } else {
+                if (!firstEnabledBtn) {
+                    firstEnabledBtn = btn;
+                }
+                btn.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                    closeContextMenu();
+                    moveTabToWorkspace(tabId, ws.id);
+                });
+            }
+            fragment.appendChild(btn);
+        }
+
+        dom.tabContextSubmenu.replaceChildren(fragment);
+        dom.tabContextSubmenu.hidden = false;
+
+        const parentRect = dom.tabContextMenu.getBoundingClientRect?.() ?? {
+            left: 8,
+            right: 184,
+            top: 8,
+        };
+        const moveBtnRect = dom.tabCtxMoveBtn.getBoundingClientRect?.() ?? {
+            top: parentRect.top,
+        };
+        const subRect = dom.tabContextSubmenu.getBoundingClientRect?.() ?? {
+            width: 176,
+            height: 80,
+        };
+        const pos = computeSubmenuPosition(
+            parentRect,
+            (moveBtnRect.top || parentRect.top) - 5,
+            subRect.width || 176,
+            subRect.height || 80,
+            globalThis.innerWidth || 360,
+            globalThis.innerHeight || 360,
+        );
+        dom.tabContextSubmenu.style.left = `${pos.left}px`;
+        dom.tabContextSubmenu.style.top = `${pos.top}px`;
+
+        if (focusFirst && firstEnabledBtn) {
+            firstEnabledBtn.focus();
+        }
+    }
+
+    function openTabContextMenu(tabId, clientX, clientY) {
+        if (!tabId || !dom.tabContextMenu || !wsClient?.isConnected() || isAnyModalOpen()) {
+            return;
+        }
+        const tab = state.tabsById.get(tabId);
+        if (!tab) {
+            return;
+        }
+        closeWorkspacePopover();
+        closeContextMenu();
+        state.contextMenu = {
+            kind: "tab",
+            tabId,
+            sourceWorkspaceId: tab.workspace_id,
+            submenuOpen: false,
+        };
+        dom.tabContextMenu.hidden = false;
+
+        const rect = dom.tabContextMenu.getBoundingClientRect?.() ?? { width: 176, height: 110 };
+        const pos = computeContextMenuPosition(
+            clientX,
+            clientY,
+            rect.width || 176,
+            rect.height || 110,
+            globalThis.innerWidth || 360,
+            globalThis.innerHeight || 360,
+        );
+        dom.tabContextMenu.style.left = `${pos.left}px`;
+        dom.tabContextMenu.style.top = `${pos.top}px`;
+        dom.tabCtxNewBtn?.focus();
+    }
+
+    function closeContextMenu() {
+        if (
+            !state.contextMenu &&
+            (!dom.contextMenu || dom.contextMenu.hidden) &&
+            (!dom.tabContextMenu || dom.tabContextMenu.hidden)
+        ) {
+            return;
+        }
+        closeTabWorkspaceSubmenu();
         state.contextMenu = null;
         if (dom.contextMenu) {
             dom.contextMenu.hidden = true;
+        }
+        if (dom.tabContextMenu) {
+            dom.tabContextMenu.hidden = true;
         }
     }
 
@@ -3076,7 +3331,12 @@ function initApp() {
         }
     }
 
-    const { renderTabStrip, applyTabStatus, updateStatusIconFramesInPlace } = createTabStripController({
+    const {
+        beginInlineTabRename,
+        renderTabStrip,
+        applyTabStatus,
+        updateStatusIconFramesInPlace,
+    } = createTabStripController({
         state,
         tabListEl: dom.tabList,
         newTabBtnEl: dom.newTabBtn,
@@ -3093,6 +3353,9 @@ function initApp() {
                 tab_id: tabId,
                 custom_title: customTitle,
             });
+        },
+        onTabContextMenu: (tabId, clientX, clientY) => {
+            openTabContextMenu(tabId, clientX, clientY);
         },
         doc: document,
     });
@@ -3273,6 +3536,15 @@ function initApp() {
         if (prevCloseTabId && !state.confirmCloseTabId) {
             closeConfirmCloseTabModal();
         }
+        if (state.contextMenu?.kind === "tab") {
+            const viewedWs = getViewedWorkspace();
+            const viewedTabIds = Array.isArray(viewedWs?.tab_ids) ? viewedWs.tab_ids : [];
+            if (!viewedTabIds.includes(state.contextMenu.tabId)) {
+                closeContextMenu();
+            } else if (state.contextMenu.submenuOpen) {
+                openTabWorkspaceSubmenu();
+            }
+        }
 
         renderAllChrome();
         syncTerminalAttachment();
@@ -3452,7 +3724,7 @@ function initApp() {
         }
     }
 
-    function createTabInWorkspace(workspaceId) {
+    function createTabInWorkspace(workspaceId, explicitSourceTabId = null) {
         if (!workspaceId || !wsClient?.isConnected()) {
             return;
         }
@@ -3466,7 +3738,22 @@ function initApp() {
             cell_w_px: 8,
             cell_h_px: 16,
         };
-        performCreateTab(state, workspaceId, target, (msg) => wsClient.sendControl(msg));
+        performCreateTabFromSource(
+            state,
+            workspaceId,
+            explicitSourceTabId,
+            target,
+            (msg) => wsClient.sendControl(msg),
+        );
+    }
+
+    function moveTabToWorkspace(tabId, targetWorkspaceId) {
+        if (!tabId || !targetWorkspaceId || !wsClient?.isConnected()) {
+            return;
+        }
+        performMoveTabToWorkspace(state, tabId, targetWorkspaceId, (msg) =>
+            wsClient.sendControl(msg),
+        );
     }
 
     function createWorkspace(name, iconId) {
@@ -3757,8 +4044,12 @@ function initApp() {
 
     document.addEventListener("click", (e) => {
         const target = e.target;
-        if (state.contextMenu && dom.contextMenu && !dom.contextMenu.contains(target)) {
-            closeContextMenu();
+        if (state.contextMenu) {
+            const insideSelectionMenu = Boolean(dom.contextMenu?.contains(target));
+            const insideTabMenu = Boolean(dom.tabContextMenu?.contains(target));
+            if (!insideSelectionMenu && !insideTabMenu) {
+                closeContextMenu();
+            }
         }
         if (
             state.popoverOpen &&
@@ -3983,6 +4274,100 @@ function initApp() {
             e.preventDefault();
             closeContextMenu();
             terminalPane?.focus();
+        }
+    });
+
+    dom.tabCtxNewBtn?.addEventListener("pointerenter", () => {
+        if (state.contextMenu?.kind === "tab" && state.contextMenu.submenuOpen) {
+            closeTabWorkspaceSubmenu();
+        }
+    });
+
+    dom.tabCtxRenameBtn?.addEventListener("pointerenter", () => {
+        if (state.contextMenu?.kind === "tab" && state.contextMenu.submenuOpen) {
+            closeTabWorkspaceSubmenu();
+        }
+    });
+
+    dom.tabCtxMoveBtn?.addEventListener("pointerenter", () => {
+        if (state.contextMenu?.kind === "tab") {
+            openTabWorkspaceSubmenu();
+        }
+    });
+
+    dom.tabCtxNewBtn?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const ctx = state.contextMenu?.kind === "tab" ? state.contextMenu : null;
+        closeContextMenu();
+        if (ctx?.sourceWorkspaceId) {
+            createTabInWorkspace(ctx.sourceWorkspaceId, ctx.tabId);
+        }
+    });
+
+    dom.tabCtxRenameBtn?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const ctx = state.contextMenu?.kind === "tab" ? state.contextMenu : null;
+        closeContextMenu();
+        if (ctx?.tabId) {
+            beginInlineTabRename(ctx.tabId);
+        }
+    });
+
+    dom.tabCtxMoveBtn?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (state.contextMenu?.kind === "tab") {
+            openTabWorkspaceSubmenu({ focusFirst: true });
+        }
+    });
+
+    dom.tabContextMenu?.addEventListener("keydown", (e) => {
+        if (state.contextMenu?.kind !== "tab") {
+            return;
+        }
+        const inSubmenu = Boolean(dom.tabContextSubmenu?.contains(document.activeElement));
+        if (e.key === "Escape") {
+            e.preventDefault();
+            closeContextMenu();
+            terminalPane?.focus();
+            return;
+        }
+        if (inSubmenu) {
+            if (e.key === "ArrowLeft") {
+                e.preventDefault();
+                closeTabWorkspaceSubmenu();
+                dom.tabCtxMoveBtn?.focus();
+            } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                e.preventDefault();
+                const items = Array.from(
+                    dom.tabContextSubmenu?.querySelectorAll("button:not(:disabled)") ?? [],
+                );
+                if (items.length > 0) {
+                    const idx = items.indexOf(document.activeElement);
+                    const nextIdx =
+                        e.key === "ArrowDown"
+                            ? (idx + 1) % items.length
+                            : (idx - 1 + items.length) % items.length;
+                    items[nextIdx]?.focus();
+                }
+            }
+            return;
+        }
+        const mainItems = [dom.tabCtxNewBtn, dom.tabCtxRenameBtn, dom.tabCtxMoveBtn].filter(Boolean);
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            const idx = mainItems.indexOf(document.activeElement);
+            const nextIdx =
+                e.key === "ArrowDown"
+                    ? (idx + 1) % mainItems.length
+                    : (idx - 1 + mainItems.length) % mainItems.length;
+            const nextEl = mainItems[nextIdx];
+            if (nextEl !== dom.tabCtxMoveBtn && state.contextMenu.submenuOpen) {
+                closeTabWorkspaceSubmenu();
+            }
+            nextEl?.focus();
+        } else if (e.key === "ArrowRight" && document.activeElement === dom.tabCtxMoveBtn) {
+            e.preventDefault();
+            openTabWorkspaceSubmenu({ focusFirst: true });
         }
     });
 
