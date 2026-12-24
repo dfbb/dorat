@@ -776,17 +776,39 @@ test("desktop pane never scales below 80x25 while mobile pane scales cleanly, an
 
     // 2. Mobile narrow viewport (390x700)
     const mobileDom = makeStageAndMount(390, 700);
+    const mobileTransforms = [];
     const mobilePane = createTerminalPane({
         stageEl: mobileDom.stageEl,
         mountEl: mobileDom.mountEl,
         wsClient,
         allowScale: true,
+        onTransformChange: (tf) => mobileTransforms.push(tf),
         TerminalImpl: AsyncStubTerminal,
         FitAddonImpl: class { activate() {} dispose() {} },
     });
     mobilePane.attachTab("tab-mob", { isReconnect: false });
     assert.match(mobileDom.mountEl.style.transform, /scale\(/);
     assert.equal(mobileDom.stageEl._classes.has("is-mobile-scaled"), true);
+    assert.equal(mobileDom.stageEl._classes.has("is-desktop-scrollable"), false);
+
+    // Zooming in on mobile (A+) must actually enlarge visual cell size and enable stage scrolling
+    const baseTf = mobileTransforms.at(-1);
+    const baseVisualW = baseTf.cellW * baseTf.scale;
+    mobilePane.setFontSize(22);
+    const zoomedTf = mobileTransforms.at(-1);
+    assert.ok(
+        zoomedTf.cellW * zoomedTf.scale > baseVisualW * 1.4,
+        `mobile A+ must visibly enlarge rendered cells (${baseVisualW} -> ${zoomedTf.cellW * zoomedTf.scale})`,
+    );
+    assert.equal(mobileDom.stageEl._classes.has("is-mobile-scaled"), false);
+    assert.equal(mobileDom.stageEl._classes.has("is-desktop-scrollable"), true);
+
+    // Resetting back to 14px restores aspect-fit with non-scrolling stage
+    mobilePane.setFontSize(14);
+    const resetTf = mobileTransforms.at(-1);
+    assert.ok(Math.abs(resetTf.scaledW - 390) < 1, "reset to 14px should fit viewport width again");
+    assert.equal(mobileDom.stageEl._classes.has("is-mobile-scaled"), true);
+    assert.equal(mobileDom.stageEl._classes.has("is-desktop-scrollable"), false);
     mobilePane.dispose();
 });
 

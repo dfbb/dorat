@@ -232,3 +232,44 @@ test("computeTargetGridForClient clamps desktop to >= 80x25 with scale 1 and sca
     assert.equal(mobileSmall.rows, 71);
     assert.ok(Math.abs(mobileSmall.scale - 390 / 640) < 1e-12);
 });
+
+test("computeViewportTransformForClient preserves mobile font zoom factor instead of cancelling A+/A-", () => {
+    // Baseline 14px (cell 8x16) on portrait phone 390x700 with 80x25 grid
+    const base = computeViewportTransformForClient(80, 25, 390, 700, 8, 16, {
+        allowScale: true,
+        zoomFactor: 1,
+    });
+    const baseVisualCellW = base.cellW * base.scale;
+    const baseVisualCellH = base.cellH * base.scale;
+    assert.ok(Math.abs(base.scaledW - 390) < 1e-9);
+
+    // Zoomed in to 21px (1.5x -> cell 12x24): rendered cell size must grow by 1.5x
+    const zoomedIn = computeViewportTransformForClient(80, 25, 390, 700, 12, 24, {
+        allowScale: true,
+        zoomFactor: 1.5,
+    });
+    assert.ok(Math.abs(zoomedIn.scale - base.scale) < 1e-12);
+    assert.ok(Math.abs(zoomedIn.cellW * zoomedIn.scale - baseVisualCellW * 1.5) < 1e-9);
+    assert.ok(Math.abs(zoomedIn.cellH * zoomedIn.scale - baseVisualCellH * 1.5) < 1e-9);
+    assert.ok(zoomedIn.scaledW > 390, "zoomed mobile grid should exceed viewport width so it can scroll");
+    assert.equal(zoomedIn.offsetX, 0, "overflowing horizontal axis must start at left edge");
+
+    // Zoomed out to 10.5px (0.75x -> cell 6x12): rendered cell size shrinks by 0.75x
+    const zoomedOut = computeViewportTransformForClient(80, 25, 390, 700, 6, 12, {
+        allowScale: true,
+        zoomFactor: 0.75,
+    });
+    assert.ok(Math.abs(zoomedOut.scale - base.scale) < 1e-12);
+    assert.ok(Math.abs(zoomedOut.cellW * zoomedOut.scale - baseVisualCellW * 0.75) < 1e-9);
+    assert.ok(zoomedOut.offsetX > 0 && zoomedOut.offsetY > 0);
+
+    // Tablet 800x600 where 14px 80x25 (640x400) already fits 1:1 -> zoomed 22px stays crisp scale=1
+    const tabletZoomed = computeViewportTransformForClient(80, 25, 800, 600, 12.6, 25.2, {
+        allowScale: true,
+        zoomFactor: 22 / 14,
+    });
+    assert.equal(tabletZoomed.scale, 1);
+    assert.equal(tabletZoomed.offsetX, 0);
+    assert.equal(tabletZoomed.offsetY, 0);
+    assert.ok(tabletZoomed.scaledW > 800);
+});

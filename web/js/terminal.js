@@ -11,7 +11,7 @@ import {
 const STORAGE_KEY_FONT_SIZE = "dorat_web_font_size";
 const DEFAULT_FONT_SIZE = 14;
 const MIN_FONT_SIZE = 10;
-const MAX_FONT_SIZE = 24;
+const MAX_FONT_SIZE = 32;
 const FONT_FAMILY = '"JetBrains Mono", ui-monospace, "SF Mono", Menlo, Monaco, "Cascadia Mono", Consolas, monospace';
 
 /**
@@ -516,6 +516,7 @@ export function createTerminalPane({
         const { viewW, viewH } = measureStageSize();
         const { cellW, cellH } = measureCellSize();
         const scalingAllowed = shouldAllowScale();
+        const zoomFactor = fontSize / DEFAULT_FONT_SIZE;
         const tf = computeViewportTransformForClient(
             authoritativeCols,
             authoritativeRows,
@@ -523,11 +524,16 @@ export function createTerminalPane({
             viewH,
             cellW,
             cellH,
-            { allowScale: scalingAllowed },
+            { allowScale: scalingAllowed, zoomFactor },
         );
 
-        stageEl.classList?.toggle("is-mobile-scaled", scalingAllowed);
-        stageEl.classList?.toggle("is-desktop-scrollable", !scalingAllowed);
+        const overflowsViewport =
+            viewW > 0 &&
+            viewH > 0 &&
+            (tf.scaledW > viewW + 0.5 || tf.scaledH > viewH + 0.5);
+
+        stageEl.classList?.toggle("is-mobile-scaled", scalingAllowed && !overflowsViewport);
+        stageEl.classList?.toggle("is-desktop-scrollable", !scalingAllowed || overflowsViewport);
 
         mountEl.style.width = `${Math.ceil(tf.gridW)}px`;
         mountEl.style.height = `${Math.ceil(tf.gridH)}px`;

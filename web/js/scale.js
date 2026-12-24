@@ -229,7 +229,9 @@ export function computeViewportTransform(ptyCols, ptyRows, viewW, viewH, cellW, 
  * Client-aware viewport transform:
  * - When `allowScale === false` (desktop web): NEVER shrinks/scales (`scale` is always 1,
  *   `offsetX = 0`, `offsetY = 0`, `scaledW = gridW`, `scaledH = gridH`).
- * - When `allowScale === true` (mobile web): preserves full aspect-fit scaling.
+ * - When `allowScale === true` (mobile web): computes the aspect-fit scale against the
+ *   baseline font cell size (`cellW / zoomFactor`, `cellH / zoomFactor`) so user font zoom
+ *   (`A+`/`A-`) scales rendered characters linearly instead of being cancelled out by auto-fit.
  */
 export function computeViewportTransformForClient(
     ptyCols,
@@ -238,20 +240,69 @@ export function computeViewportTransformForClient(
     viewH,
     cellW,
     cellH,
-    { allowScale = true } = {},
+    { allowScale = true, zoomFactor = 1 } = {},
 ) {
-    if (allowScale) {
-        return computeViewportTransform(ptyCols, ptyRows, viewW, viewH, cellW, cellH);
-    }
-
     const validCellW = Number.isFinite(cellW) && cellW > 0 ? cellW : 0;
     const validCellH = Number.isFinite(cellH) && cellH > 0 ? cellH : 0;
+
+    if (!allowScale) {
+        if (
+            !Number.isFinite(ptyCols) ||
+            !Number.isFinite(ptyRows) ||
+            ptyCols <= 0 ||
+            ptyRows <= 0 ||
+            validCellW <= 0 ||
+            validCellH <= 0
+        ) {
+            return {
+                offsetX: 0,
+                offsetY: 0,
+                scale: 1,
+                scaledW: 0,
+                scaledH: 0,
+                gridW: 0,
+                gridH: 0,
+                cellW: validCellW,
+                cellH: validCellH,
+                cols: ptyCols > 0 ? Math.floor(ptyCols) : 0,
+                rows: ptyRows > 0 ? Math.floor(ptyRows) : 0,
+            };
+        }
+
+        const cols = Math.floor(ptyCols);
+        const rows = Math.floor(ptyRows);
+        const gridW = cols * validCellW;
+        const gridH = rows * validCellH;
+
+        return {
+            offsetX: 0,
+            offsetY: 0,
+            scale: 1,
+            scaledW: gridW,
+            scaledH: gridH,
+            gridW,
+            gridH,
+            cellW: validCellW,
+            cellH: validCellH,
+            cols,
+            rows,
+        };
+    }
+
+    const safeZoom = Number.isFinite(zoomFactor) && zoomFactor > 0 ? zoomFactor : 1;
+    if (safeZoom === 1) {
+        return computeViewportTransform(ptyCols, ptyRows, viewW, viewH, cellW, cellH);
+    }
 
     if (
         !Number.isFinite(ptyCols) ||
         !Number.isFinite(ptyRows) ||
         ptyCols <= 0 ||
         ptyRows <= 0 ||
+        !Number.isFinite(viewW) ||
+        !Number.isFinite(viewH) ||
+        viewW <= 0 ||
+        viewH <= 0 ||
         validCellW <= 0 ||
         validCellH <= 0
     ) {
@@ -274,13 +325,37 @@ export function computeViewportTransformForClient(
     const rows = Math.floor(ptyRows);
     const gridW = cols * validCellW;
     const gridH = rows * validCellH;
+    const baseGridW = gridW / safeZoom;
+    const baseGridH = gridH / safeZoom;
+
+    if (baseGridW <= viewW && baseGridH <= viewH) {
+        return {
+            offsetX: 0,
+            offsetY: 0,
+            scale: 1,
+            scaledW: gridW,
+            scaledH: gridH,
+            gridW,
+            gridH,
+            cellW: validCellW,
+            cellH: validCellH,
+            cols,
+            rows,
+        };
+    }
+
+    const scale = Math.min(viewW / baseGridW, viewH / baseGridH);
+    const scaledW = gridW * scale;
+    const scaledH = gridH * scale;
+    const offsetX = Math.max(0, (viewW - scaledW) * 0.5);
+    const offsetY = Math.max(0, (viewH - scaledH) * 0.5);
 
     return {
-        offsetX: 0,
-        offsetY: 0,
-        scale: 1,
-        scaledW: gridW,
-        scaledH: gridH,
+        offsetX,
+        offsetY,
+        scale,
+        scaledW,
+        scaledH,
         gridW,
         gridH,
         cellW: validCellW,

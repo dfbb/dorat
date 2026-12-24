@@ -892,6 +892,7 @@ select {
     min-height: 0;
     width: 100%;
     overflow: auto;
+    -webkit-overflow-scrolling: touch;
     scrollbar-width: thin;
     background: var(--bg);
 }
