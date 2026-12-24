@@ -149,6 +149,7 @@ fn test_remote_snapshot_reapplies_local_theme_preserving_dynamic_osc() {
         server_os: None,
         max_attachment_bytes: None,
         theme: None,
+        host_config: None,
     })
     .unwrap();
     view.handle_server_frame(welcome).expect("handle welcome");
@@ -661,6 +662,7 @@ fn test_box_drawing_graphemes_and_version_skew_fallback() {
         server_os: None,
         max_attachment_bytes: None,
         theme: None,
+        host_config: None,
     })
     .unwrap();
     skew_view.handle_server_frame(welcome_skew).unwrap();
@@ -722,6 +724,7 @@ fn test_box_drawing_graphemes_and_version_skew_fallback() {
         server_os: None,
         max_attachment_bytes: None,
         theme: None,
+        host_config: None,
     })
     .unwrap();
     let err = bad_view.handle_server_frame(bad_welcome).unwrap_err();
@@ -754,6 +757,7 @@ fn test_desktop_auto_resize_inverse_mouse_key_paste_and_selection() {
         server_os: None,
         max_attachment_bytes: None,
         theme: None,
+        host_config: None,
     })
     .unwrap();
     view.handle_server_frame(welcome).unwrap();
@@ -1029,6 +1033,7 @@ fn test_client_runtime_background_uds_roundtrip_and_secret_redaction() {
                 server_os: None,
                 max_attachment_bytes: None,
                 theme: None,
+        host_config: None,
             })
             .unwrap();
             write_ipc_frame(&mut stream, &welcome).await.unwrap();
@@ -1307,6 +1312,7 @@ fn test_tab_resized_before_attach_does_not_skip_pty_output() {
             server_os: None,
             max_attachment_bytes: None,
             theme: None,
+        host_config: None,
         })
         .unwrap()
     };
@@ -1848,6 +1854,7 @@ fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize()
                 server_os: None,
                 max_attachment_bytes: None,
                 theme: None,
+        host_config: None,
             })
             .unwrap();
             write_ipc_frame(&mut stream, &welcome).await.unwrap();
@@ -2144,6 +2151,7 @@ fn test_prepare_scene_two_phase_monotonic_contract_and_deferred_present() {
                 server_os: None,
                 max_attachment_bytes: None,
                 theme: None,
+        host_config: None,
             })
             .unwrap();
             sink.send(Message::Binary(encode_frame(&welcome)))
@@ -2554,6 +2562,7 @@ fn test_server_restart_seq_gap_resync_all_ready_fallback_late_detach_and_sync_ou
             server_os: None,
             max_attachment_bytes: None,
             theme: None,
+        host_config: None,
         })
         .unwrap()
     };
@@ -3252,6 +3261,7 @@ fn test_settings_remote_modal_renders_progress_status_latency_error_and_logs() {
                 server_os: None,
                 max_attachment_bytes: None,
                 theme: None,
+        host_config: None,
             })
             .unwrap(),
         )
@@ -3544,6 +3554,7 @@ fn test_modal_actions_copy_url_copy_token_regenerate_retry_copy_log() {
                 server_os: None,
                 max_attachment_bytes: None,
                 theme: None,
+        host_config: None,
             })
             .unwrap();
             write_ipc_frame(&mut stream, &welcome).await.unwrap();
@@ -3960,6 +3971,7 @@ fn test_local_echo_all_seven_scenarios() {
             server_os: None,
             max_attachment_bytes: None,
             theme: None,
+        host_config: None,
         })
         .unwrap();
         let _ = view.handle_server_frame(welcome).unwrap();
@@ -4223,6 +4235,7 @@ fn test_local_echo_all_seven_scenarios() {
                 server_os: None,
                 max_attachment_bytes: None,
                 theme: None,
+        host_config: None,
             })
             .unwrap(),
         )
@@ -4466,6 +4479,7 @@ fn test_zero_rtt_auto_attach_match_and_mismatch_and_hello_flags() {
                 server_os: None,
                 max_attachment_bytes: None,
                 theme: None,
+        host_config: None,
             })
             .unwrap(),
         )
@@ -4525,6 +4539,7 @@ fn test_zero_rtt_auto_attach_match_and_mismatch_and_hello_flags() {
                 server_os: None,
                 max_attachment_bytes: None,
                 theme: None,
+        host_config: None,
             })
             .unwrap(),
         )
@@ -4967,6 +4982,7 @@ fn test_remote_server_stopped_host_disabled_and_ws_1008_revocation_recovery() {
                 server_os: None,
                 max_attachment_bytes: None,
                 theme: None,
+        host_config: None,
             })
             .unwrap();
             let snap = WireFrame::server_control(&ServerControl::StateSnapshot {
@@ -5936,6 +5952,7 @@ fn test_new_tab_action_sends_source_tab_id_only_when_active_tab_in_workspace() {
                 server_os: None,
                 max_attachment_bytes: None,
                 theme: None,
+        host_config: None,
             })
             .unwrap();
             write_ipc_frame(&mut stream, &welcome).await.unwrap();
@@ -6088,6 +6105,7 @@ fn test_state_snapshot_attach_omits_unmeasured_viewport_metrics_and_includes_mea
             server_os: None,
             max_attachment_bytes: None,
             theme: None,
+        host_config: None,
         })
         .unwrap()
     };

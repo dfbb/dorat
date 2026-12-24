@@ -8,8 +8,18 @@ use flate2::write::DeflateEncoder;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::config::{
+    Config, ConfigPatch, HistoryConfig, MAX_HISTORY_SCREEN_MAX_LINES,
+    MAX_HISTORY_SHELL_MAX_ENTRIES, MAX_SCROLLBACK_MAX_BYTES, NotificationPolicy,
+    NotificationsConfig, SshHostConfig, TaskDetectionConfig, TaskFamily,
+    validate_and_normalize_ssh_host,
+};
 use crate::theme::WebThemePayload;
 use crate::workspace::{PaneRuntimeStatus, TabAgentStatus, TabId, TabMeta, Workspace, WorkspaceId};
+
+pub const MAX_REMOTE_SSH_HOSTS: usize = 256;
+pub const MAX_REMOTE_HOST_CONFIG_PATCHES: usize = 64;
+pub const MAX_REMOTE_SHELL_PATH_BYTES: usize = 1024;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
@@ -976,11 +986,215 @@ pub enum ClientControl {
         nonce: u64,
     },
     ClearHistoryCache,
+    UpdateHostConfig {
+        patches: Vec<RemoteHostConfigPatch>,
+    },
     ShutdownServer,
+}
+
+/// Host-authoritative configuration snapshot synchronized from `dorat-server` to clients.
+///
+/// Covers all settings that execute or persist on the server host (SSH quick-connect hosts,
+/// default shell, scrollback/history persistence, agent/task detection, and notification rules).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RemoteHostConfig {
+    pub shell: Option<String>,
+    pub scrollback_max_bytes: usize,
+    pub high_output_threshold_bytes_per_sec: u64,
+    pub history: HistoryConfig,
+    pub notifications: NotificationsConfig,
+    pub tasks: TaskDetectionConfig,
+    pub ssh_hosts: Vec<SshHostConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_dir_display: Option<String>,
+}
+
+impl RemoteHostConfig {
+    /// Extracts all host-authoritative settings from a loaded server [`Config`].
+    pub fn from_config(cfg: &Config, history_dir_display: Option<String>) -> Self {
+        Self {
+            shell: cfg.shell.clone(),
+            scrollback_max_bytes: cfg.scrollback_max_bytes,
+            high_output_threshold_bytes_per_sec: cfg.high_output_threshold_bytes_per_sec,
+            history: cfg.history.clone(),
+            notifications: cfg.notifications.clone(),
+            tasks: cfg.tasks.clone(),
+            ssh_hosts: cfg.ssh_hosts.clone(),
+            history_dir_display,
+        }
+    }
+
+    /// Overlays host-authoritative fields onto a client's effective [`Config`] copy.
+    pub fn apply_to_config(&self, target: &mut Config) {
+        target.shell = self.shell.clone();
+        target.scrollback_max_bytes = self.scrollback_max_bytes;
+        target.high_output_threshold_bytes_per_sec = self.high_output_threshold_bytes_per_sec;
+        target.history = self.history.clone();
+        target.notifications = self.notifications.clone();
+        target.tasks = self.tasks.clone();
+        target.ssh_hosts = self.ssh_hosts.clone();
+    }
+
+    /// Applies a single host-config patch in memory (for optimistic remote UI updates).
+    pub fn apply_patch(&mut self, patch: &RemoteHostConfigPatch) {
+        match patch {
+            RemoteHostConfigPatch::Shell(shell) => self.shell = shell.clone(),
+            RemoteHostConfigPatch::ScrollbackMaxBytes(bytes) => {
+                self.scrollback_max_bytes = (*bytes).min(MAX_SCROLLBACK_MAX_BYTES);
+            }
+            RemoteHostConfigPatch::HistoryEnabled(en) => self.history.enabled = *en,
+            RemoteHostConfigPatch::HistoryEncryptScrollback(en) => {
+                self.history.encrypt_scrollback = *en;
+            }
+            RemoteHostConfigPatch::HistoryScreenMaxLines(lines) => {
+                self.history.screen_max_lines = (*lines).min(MAX_HISTORY_SCREEN_MAX_LINES);
+            }
+            RemoteHostConfigPatch::HistoryShellMaxEntries(entries) => {
+                self.history.shell_max_entries = (*entries).min(MAX_HISTORY_SHELL_MAX_ENTRIES);
+            }
+            RemoteHostConfigPatch::AgentNotificationPolicy(policy) => {
+                self.notifications.agent_policy = *policy;
+            }
+            RemoteHostConfigPatch::TaskNotificationPolicy(policy) => {
+                self.notifications.task_policy = *policy;
+            }
+            RemoteHostConfigPatch::IncludePromptSummary(include) => {
+                self.notifications.include_prompt_summary = *include;
+            }
+            RemoteHostConfigPatch::TaskDetectionEnabled(en) => self.tasks.enabled = *en,
+            RemoteHostConfigPatch::TaskFamilyEnabled { family, enabled } => {
+                self.tasks.set_family_enabled(*family, *enabled);
+            }
+            RemoteHostConfigPatch::SshHosts(hosts) => self.ssh_hosts = hosts.clone(),
+        }
+    }
+}
+
+/// Strict allowlist of host-authoritative settings that an authenticated desktop client may
+/// mutate on a remote `dorat-server` via [`ClientControl::UpdateHostConfig`].
+///
+/// Security invariant: remote-access credentials/ports/listeners (`remote.*`), local client
+/// appearance, and keybindings are intentionally excluded from this enum.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum RemoteHostConfigPatch {
+    Shell(Option<String>),
+    ScrollbackMaxBytes(usize),
+    HistoryEnabled(bool),
+    HistoryEncryptScrollback(bool),
+    HistoryScreenMaxLines(usize),
+    HistoryShellMaxEntries(usize),
+    AgentNotificationPolicy(NotificationPolicy),
+    TaskNotificationPolicy(NotificationPolicy),
+    IncludePromptSummary(bool),
+    TaskDetectionEnabled(bool),
+    TaskFamilyEnabled { family: TaskFamily, enabled: bool },
+    SshHosts(Vec<SshHostConfig>),
+}
+
+impl RemoteHostConfigPatch {
+    /// Converts a host-authoritative [`ConfigPatch`] into a [`RemoteHostConfigPatch`].
+    /// Returns `None` for client-local or local-server-only patches.
+    pub fn from_config_patch(patch: &ConfigPatch) -> Option<Self> {
+        match patch {
+            ConfigPatch::Shell(v) => Some(Self::Shell(v.clone())),
+            ConfigPatch::ScrollbackMaxBytes(v) => Some(Self::ScrollbackMaxBytes(*v)),
+            ConfigPatch::HistoryEnabled(v) => Some(Self::HistoryEnabled(*v)),
+            ConfigPatch::HistoryEncryptScrollback(v) => Some(Self::HistoryEncryptScrollback(*v)),
+            ConfigPatch::HistoryScreenMaxLines(v) => Some(Self::HistoryScreenMaxLines(*v)),
+            ConfigPatch::HistoryShellMaxEntries(v) => Some(Self::HistoryShellMaxEntries(*v)),
+            ConfigPatch::AgentNotificationPolicy(v) => Some(Self::AgentNotificationPolicy(*v)),
+            ConfigPatch::TaskNotificationPolicy(v) => Some(Self::TaskNotificationPolicy(*v)),
+            ConfigPatch::IncludePromptSummary(v) => Some(Self::IncludePromptSummary(*v)),
+            ConfigPatch::TaskDetectionEnabled(v) => Some(Self::TaskDetectionEnabled(*v)),
+            ConfigPatch::TaskFamilyEnabled(family, enabled) => Some(Self::TaskFamilyEnabled {
+                family: *family,
+                enabled: *enabled,
+            }),
+            ConfigPatch::SshHosts(v) => Some(Self::SshHosts(v.clone())),
+            _ => None,
+        }
+    }
+
+    /// Validates and normalizes this remote patch into a [`ConfigPatch`] safe to persist on
+    /// the host server.
+    pub fn into_validated_config_patch(self) -> Result<ConfigPatch, String> {
+        match self {
+            Self::Shell(raw) => {
+                let normalized = match raw {
+                    None => None,
+                    Some(s) => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else if trimmed.len() > MAX_REMOTE_SHELL_PATH_BYTES {
+                            return Err(format!(
+                                "shell path exceeds maximum length ({MAX_REMOTE_SHELL_PATH_BYTES} bytes)"
+                            ));
+                        } else if trimmed.chars().any(|c| c.is_control()) {
+                            return Err("shell path must not contain control characters".to_string());
+                        } else {
+                            Some(trimmed.to_string())
+                        }
+                    }
+                };
+                Ok(ConfigPatch::Shell(normalized))
+            }
+            Self::ScrollbackMaxBytes(bytes) => {
+                if bytes > MAX_SCROLLBACK_MAX_BYTES {
+                    return Err(format!(
+                        "scrollback_max_bytes exceeds maximum ({MAX_SCROLLBACK_MAX_BYTES})"
+                    ));
+                }
+                Ok(ConfigPatch::ScrollbackMaxBytes(bytes))
+            }
+            Self::HistoryEnabled(v) => Ok(ConfigPatch::HistoryEnabled(v)),
+            Self::HistoryEncryptScrollback(v) => Ok(ConfigPatch::HistoryEncryptScrollback(v)),
+            Self::HistoryScreenMaxLines(lines) => {
+                if lines > MAX_HISTORY_SCREEN_MAX_LINES {
+                    return Err(format!(
+                        "history.screen_max_lines exceeds maximum ({MAX_HISTORY_SCREEN_MAX_LINES})"
+                    ));
+                }
+                Ok(ConfigPatch::HistoryScreenMaxLines(lines))
+            }
+            Self::HistoryShellMaxEntries(entries) => {
+                if entries > MAX_HISTORY_SHELL_MAX_ENTRIES {
+                    return Err(format!(
+                        "history.shell_max_entries exceeds maximum ({MAX_HISTORY_SHELL_MAX_ENTRIES})"
+                    ));
+                }
+                Ok(ConfigPatch::HistoryShellMaxEntries(entries))
+            }
+            Self::AgentNotificationPolicy(p) => Ok(ConfigPatch::AgentNotificationPolicy(p)),
+            Self::TaskNotificationPolicy(p) => Ok(ConfigPatch::TaskNotificationPolicy(p)),
+            Self::IncludePromptSummary(v) => Ok(ConfigPatch::IncludePromptSummary(v)),
+            Self::TaskDetectionEnabled(v) => Ok(ConfigPatch::TaskDetectionEnabled(v)),
+            Self::TaskFamilyEnabled { family, enabled } => {
+                Ok(ConfigPatch::TaskFamilyEnabled(family, enabled))
+            }
+            Self::SshHosts(hosts) => {
+                if hosts.len() > MAX_REMOTE_SSH_HOSTS {
+                    return Err(format!(
+                        "ssh_hosts exceeds maximum count ({MAX_REMOTE_SSH_HOSTS})"
+                    ));
+                }
+                let mut normalized = Vec::with_capacity(hosts.len());
+                for host in hosts {
+                    let valid = validate_and_normalize_ssh_host(&host.title, &host.command)
+                        .map_err(|e| format!("invalid ssh host entry: {e:?}"))?;
+                    normalized.push(valid);
+                }
+                Ok(ConfigPatch::SshHosts(normalized))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum ServerControl {
     Welcome {
         protocol_version: u32,
@@ -1006,6 +1220,8 @@ pub enum ServerControl {
         max_attachment_bytes: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         theme: Option<WebThemePayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_config: Option<Box<RemoteHostConfig>>,
     },
     StateSnapshot {
         workspaces: Vec<Workspace>,
@@ -1134,5 +1350,10 @@ pub enum ServerControl {
     /// OS appearance transition).
     ThemeChanged {
         theme: WebThemePayload,
+    },
+    /// Broadcast whenever host-authoritative configuration (SSH hosts, default shell,
+    /// scrollback/history settings, task detection, or notification policies) changes.
+    HostConfigChanged {
+        config: RemoteHostConfig,
     },
 }

@@ -4,12 +4,12 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dorat_core::fixed_url::{
-    ANNOUNCEMENT_EXP_SKEW_SECS, ANNOUNCEMENT_TS_FUTURE_SKEW_SECS, DEFAULT_NTFY_BASE_URL,
-    FixedUrlError, FixedUrlIdentity, LIVECODES_BASE_URL, NTFY_REFRESH_INTERVAL_SECS,
-    SIGNED_RECORD_TTL_SECS, SignedTunnelAnnouncement, build_fixed_bootstrap_html,
-    build_livecodes_fixed_url, compress_to_encoded_uri_component, is_valid_topic_id,
-    normalize_ntfy_base_url, normalize_tunnel_https_url, origin_from_canonical_url,
-    verify_announcement,
+    ANNOUNCEMENT_EXP_SKEW_SECS, ANNOUNCEMENT_TS_FUTURE_SKEW_SECS, DEFAULT_MQTT_BROKER_TLS_ADDR,
+    DEFAULT_MQTT_WSS_URL, DEFAULT_NTFY_BASE_URL, FixedUrlError, FixedUrlIdentity,
+    LIVECODES_BASE_URL, MQTT_TOPIC_PREFIX, NTFY_REFRESH_INTERVAL_SECS, SIGNED_RECORD_TTL_SECS,
+    SignedTunnelAnnouncement, build_fixed_bootstrap_html, build_livecodes_fixed_url,
+    compress_to_encoded_uri_component, is_valid_topic_id, normalize_ntfy_base_url,
+    normalize_tunnel_https_url, origin_from_canonical_url, verify_announcement,
 };
 use dorat_core::remote_store::{load_fixed_url_identity, load_or_create_fixed_url_identity};
 
@@ -45,7 +45,10 @@ impl Drop for TempDir {
 
 #[test]
 fn test_constants_and_identity_generation_redaction() {
-    assert_eq!(DEFAULT_NTFY_BASE_URL, "https://ntfy.sh");
+    assert_eq!(DEFAULT_NTFY_BASE_URL, "https://ntfy2.com");
+    assert_eq!(DEFAULT_MQTT_BROKER_TLS_ADDR, "broker.emqx.io:8883");
+    assert_eq!(DEFAULT_MQTT_WSS_URL, "wss://broker.emqx.io:8084/mqtt");
+    assert_eq!(MQTT_TOPIC_PREFIX, "dorat/fixed-url/");
     assert_eq!(NTFY_REFRESH_INTERVAL_SECS, 3600);
     assert_eq!(SIGNED_RECORD_TTL_SECS, 7200);
 
@@ -58,6 +61,7 @@ fn test_constants_and_identity_generation_redaction() {
     assert!(is_valid_topic_id(&id1.topic_id));
     assert!(id1.topic_id.starts_with("dorat-"));
     assert_eq!(id1.topic_id.len(), "dorat-".len() + 32);
+    assert_eq!(id1.mqtt_topic(), format!("dorat/fixed-url/{}", id1.topic_id));
     id1.validate().expect("generated identity must validate");
 
     assert!(!is_valid_topic_id("dorat-ABCD"));
@@ -165,14 +169,14 @@ fn test_url_and_ntfy_base_normalization() {
     }
 
     assert_eq!(
-        normalize_ntfy_base_url("https://ntfy.sh/").unwrap(),
-        "https://ntfy.sh"
+        normalize_ntfy_base_url("https://ntfy2.com/").unwrap(),
+        "https://ntfy2.com"
     );
     assert_eq!(
         normalize_ntfy_base_url("http://127.0.0.1:8080/").unwrap(),
         "http://127.0.0.1:8080"
     );
-    assert!(normalize_ntfy_base_url("http://ntfy.sh").is_err());
+    assert!(normalize_ntfy_base_url("http://ntfy2.com").is_err());
 }
 
 #[test]
@@ -519,6 +523,7 @@ assert.equal(config.markup.language, "html");
 assert.equal(config.style.language, "css");
 assert.equal(config.script.language, "javascript");
 assert.ok(!config.script.content.includes("__dorat_base__"), "must not inject cross-origin <base>");
+assert.ok(config.script.content.includes("wss://broker.emqx.io:8084/mqtt"), "must embed EMQX MQTT5 WSS backup URL");
 assert.ok(config.style.content.startsWith("#dorat-boot-root{"), "bootstrap CSS must scope vars to #dorat-boot-root");
 assert.ok(!configJson.includes(data.seedB64), "seed must never appear in LiveCodes payload");
 
@@ -846,11 +851,274 @@ async function runStaleEndpointAutoPollTest() {
   assert.equal(sandbox.window.__DORAT_BOOTSTRAP__.apiBase, "https://new-tunnel.tunnl.gg");
 }
 
+function encodeMqttVarint(n) {
+  const out = [];
+  do {
+    let b = n & 0x7f;
+    n >>>= 7;
+    if (n > 0) b |= 0x80;
+    out.push(b);
+  } while (n > 0);
+  return Uint8Array.from(out);
+}
+function encodeMqttPublish(topic, payloadStr) {
+  const te = new TextEncoder();
+  const tb = te.encode(topic);
+  const pb = te.encode(payloadStr);
+  const body = new Uint8Array(2 + tb.length + 1 + pb.length);
+  body[0] = (tb.length >> 8) & 255;
+  body[1] = tb.length & 255;
+  body.set(tb, 2);
+  body[2 + tb.length] = 0; // MQTT 5.0 properties len = 0
+  body.set(pb, 2 + tb.length + 1);
+  const vl = encodeMqttVarint(body.length);
+  const pkt = new Uint8Array(1 + vl.length + body.length);
+  pkt[0] = 0x31; // PUBLISH QoS0 + RETAIN
+  pkt.set(vl, 1);
+  pkt.set(body, 1 + vl.length);
+  return pkt;
+}
+function concatU8(arrs) {
+  const total = arrs.reduce((s, a) => s + a.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const a of arrs) { out.set(a, off); off += a.length; }
+  return out;
+}
+
+async function runMqttFallbackTest(disableWebCryptoEd25519) {
+  const els = {
+    "dorat-boot-root": { style: { setProperty() {} } },
+    "dorat-boot-status": { textContent: "", hidden: false },
+    "dorat-boot-form": { hidden: true, addEventListener() {} },
+    "dorat-boot-pw": { value: "", focus() {} },
+    "dorat-boot-submit": { disabled: false },
+    "dorat-boot-retry": { hidden: true, addEventListener() {} },
+    "dorat-boot-error": { textContent: "", hidden: true },
+    "dorat-boot-meta": { textContent: "", hidden: true },
+  };
+  const doc = {
+    head: { firstChild: null, insertBefore() {}, appendChild() {}, querySelector() { return null; } },
+    documentElement: { attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; }, style: { setProperty() {} } },
+    getElementById(id) { return els[id] || null; },
+    querySelector() { return null; },
+    createElement(tag) { return { tag, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; } }; },
+  };
+  const realCrypto = globalThis.crypto;
+  const mockCrypto = {
+    getRandomValues: realCrypto.getRandomValues.bind(realCrypto),
+    subtle: {
+      digest: realCrypto.subtle.digest.bind(realCrypto.subtle),
+      importKey: disableWebCryptoEd25519
+        ? async () => { throw new Error("Ed25519 unsupported"); }
+        : realCrypto.subtle.importKey.bind(realCrypto.subtle),
+      verify: disableWebCryptoEd25519
+        ? async () => { throw new Error("Ed25519 unsupported"); }
+        : realCrypto.subtle.verify.bind(realCrypto.subtle),
+    },
+  };
+  let mqttUrls = [];
+  let sawConnect = false;
+  let sawSubscribeTopic = null;
+  let sawReqProbeTopic = null;
+  let sawDisconnect = false;
+  class MockWebSocket {
+    constructor(url, protocols) {
+      this.url = url;
+      this.protocols = protocols;
+      this.readyState = 0;
+      this.binaryType = "blob";
+      mqttUrls.push({ url, protocols });
+      setTimeout(() => {
+        this.readyState = 1;
+        if (this.onopen) this.onopen({});
+      }, 2);
+    }
+    send(raw) {
+      const b = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+      const pktType = b[0] >> 4;
+      if (pktType === 1) {
+        // CONNECT: verify protocol "MQTT" + level 5 + CleanStart 0x02
+        sawConnect = true;
+        // Skip fixed header (1 + varint)
+        let off = 1;
+        while (b[off++] & 0x80) {}
+        assert.equal(b[off], 0);
+        assert.equal(b[off + 1], 4);
+        assert.equal(new TextDecoder().decode(b.subarray(off + 2, off + 6)), "MQTT");
+        assert.equal(b[off + 6], 5, "must use MQTT 5.0");
+        assert.equal(b[off + 7], 0x02, "must set Clean Start");
+        // Reply CONNACK Success
+        setTimeout(() => {
+          const connack = new Uint8Array([0x20, 0x03, 0x00, 0x00, 0x00]);
+          if (this.onmessage) this.onmessage({ data: connack.buffer });
+        }, 2);
+      } else if (pktType === 8) {
+        // SUBSCRIBE: parse topic filter
+        let off = 1;
+        while (b[off++] & 0x80) {}
+        off += 2; // packet id
+        while (b[off++] & 0x80) {} // properties len
+        const tlen = (b[off] << 8) | b[off + 1];
+        sawSubscribeTopic = new TextDecoder().decode(b.subarray(off + 2, off + 2 + tlen));
+        // Reply SUBACK only (simulating empty retained store); wait for /req probe!
+        const suback = new Uint8Array([0x90, 0x04, 0x00, 0x01, 0x00, 0x00]);
+        setTimeout(() => {
+          if (this.onmessage) this.onmessage({ data: suback.buffer });
+        }, 2);
+      } else if (pktType === 3) {
+        // PUBLISH probe to dorat/fixed-url/<topicId>/req -> reply tampered + valid signed PUBLISH!
+        let off = 1;
+        while (b[off++] & 0x80) {}
+        const tlen = (b[off] << 8) | b[off + 1];
+        sawReqProbeTopic = new TextDecoder().decode(b.subarray(off + 2, off + 2 + tlen));
+        const pubTampered = encodeMqttPublish(sawSubscribeTopic, JSON.stringify(data.tampered));
+        const pubValid = encodeMqttPublish(sawSubscribeTopic, JSON.stringify(data.newer));
+        const combined = concatU8([pubTampered, pubValid]);
+        setTimeout(() => {
+          if (this.onmessage) this.onmessage({ data: combined.buffer });
+        }, 2);
+      } else if (pktType === 14) {
+        sawDisconnect = true;
+      }
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+  const mockFetch = async (url, opts) => {
+    if (url.includes("ntfy2.com")) {
+      throw new TypeError("Failed to fetch");
+    }
+    if (url.endsWith("/_remote/status")) {
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    if (url.endsWith("/_remote/login")) {
+      assert.equal(opts.headers["X-Dorat-Bootstrap"], "1");
+      return { ok: true, status: 200, json: async () => ({ ok: true, session_token: "tok-mqtt-ok" }) };
+    }
+    throw new Error("unexpected fetch: " + url);
+  };
+  const sandbox = {
+    document: doc,
+    window: {},
+    crypto: mockCrypto,
+    fetch: mockFetch,
+    WebSocket: MockWebSocket,
+    AbortController,
+    URL,
+    TextEncoder,
+    TextDecoder,
+    ArrayBuffer,
+    Uint8Array,
+    BigInt,
+    atob,
+    JSON,
+    Math,
+    Number,
+    Array,
+    Object,
+    Promise,
+    Error,
+    RegExp,
+    Date,
+    setTimeout,
+    clearTimeout,
+    encodeURIComponent,
+  };
+  vm.runInNewContext(config.script.content, sandbox);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(mqttUrls.length, 1, "must fall back to EMQX MQTT WSS when ntfy2.com fails");
+  assert.equal(mqttUrls[0].url, "wss://broker.emqx.io:8084/mqtt");
+  assert.deepEqual(Array.from(mqttUrls[0].protocols), ["mqtt"]);
+  assert.equal(sawConnect, true);
+  assert.equal(sawSubscribeTopic, "dorat/fixed-url/" + data.topicId);
+  assert.equal(sawReqProbeTopic, "dorat/fixed-url/" + data.topicId + "/req");
+  assert.equal(sawDisconnect, true);
+  assert.equal(els["dorat-boot-form"].hidden, false);
+  assert.equal(els["dorat-boot-error"].textContent, "");
+  assert.equal(sandbox.window.__DORAT_BOOTSTRAP__.apiBase, "https://new-tunnel.tunnl.gg");
+
+  const resolved = await sandbox.window.__DORAT_BOOTSTRAP__.resolveEndpoint({ password: "secret" });
+  assert.equal(resolved.apiBase, "https://new-tunnel.tunnl.gg");
+  assert.equal(resolved.sessionToken, "tok-mqtt-ok");
+}
+
+async function runMqttBothFailTest() {
+  let scheduledDelays = [];
+  const els = {
+    "dorat-boot-root": { style: { setProperty() {} } },
+    "dorat-boot-status": { textContent: "", hidden: false },
+    "dorat-boot-form": { hidden: true, addEventListener() {} },
+    "dorat-boot-pw": { value: "", focus() {} },
+    "dorat-boot-submit": { disabled: false },
+    "dorat-boot-retry": { hidden: true, addEventListener() {} },
+    "dorat-boot-error": { textContent: "", hidden: true },
+    "dorat-boot-meta": { textContent: "", hidden: true },
+  };
+  const doc = {
+    head: { firstChild: null, insertBefore() {}, appendChild() {}, querySelector() { return null; } },
+    documentElement: { attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; }, style: { setProperty() {} } },
+    getElementById(id) { return els[id] || null; },
+    querySelector() { return null; },
+    createElement(tag) { return { tag, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; } }; },
+  };
+  class FailingWebSocket {
+    constructor() {
+      setTimeout(() => { if (this.onerror) this.onerror({}); }, 2);
+    }
+    close() {}
+  }
+  const fastTimeout = (fn, ms) => {
+    if (ms === 3000) {
+      scheduledDelays.push(ms);
+      return setTimeout(() => {}, 5000);
+    }
+    return setTimeout(fn, ms);
+  };
+  const sandbox = {
+    document: doc,
+    window: {},
+    crypto: globalThis.crypto,
+    fetch: async () => { throw new TypeError("Failed to fetch"); },
+    WebSocket: FailingWebSocket,
+    AbortController,
+    URL,
+    TextEncoder,
+    TextDecoder,
+    ArrayBuffer,
+    Uint8Array,
+    BigInt,
+    atob,
+    JSON,
+    Math,
+    Number,
+    Array,
+    Object,
+    Promise,
+    Error,
+    RegExp,
+    Date,
+    setTimeout: fastTimeout,
+    clearTimeout,
+    encodeURIComponent,
+  };
+  vm.runInNewContext(config.script.content, sandbox);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(els["dorat-boot-retry"].hidden, false);
+  assert.ok(els["dorat-boot-error"].textContent.includes("ntfy2.com"), els["dorat-boot-error"].textContent);
+  assert.ok(els["dorat-boot-error"].textContent.includes("MQTT backup failed"), els["dorat-boot-error"].textContent);
+  assert.deepEqual(scheduledDelays, [3000]);
+}
+
 (async () => {
   await runBootstrapTest(false);
   await runBootstrapTest(true);
   await runAutoPollAndSkewTest();
   await runStaleEndpointAutoPollTest();
+  await runMqttFallbackTest(false);
+  await runMqttFallbackTest(true);
+  await runMqttBothFailTest();
   console.log("OK");
 })().catch((e) => {
   console.error(e);

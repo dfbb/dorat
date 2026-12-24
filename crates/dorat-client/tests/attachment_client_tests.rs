@@ -153,6 +153,7 @@ impl AttachmentTestHarness {
                     server_os: Some("linux".to_string()),
                     max_attachment_bytes,
                     theme: None,
+                    host_config: None,
                 })
                 .unwrap();
                 let _ = ws.send(Message::Binary(encode_frame(&welcome))).await;

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dorat_core::config::{
-    Config, CursorBlinkMode, CursorStyleConfig, NotificationPolicy, UrlClickMode,
+    Config, CursorBlinkMode, CursorStyleConfig, NotificationPolicy, SshHostConfig, UrlClickMode,
     effective_scrollback_max_bytes, order_available_fonts,
 };
 use dorat_core::grid::{
@@ -25,8 +25,9 @@ use dorat_core::icons::{normalize_workspace_icon_id, workspace_icon_index};
 use dorat_core::keybindings::KeyMods;
 use dorat_core::power::PowerTier;
 use dorat_core::protocol::{
-    ClientControl, ClientKind, PROTOCOL_VERSION, ProtocolError, RemoteTunnelState, ResizeReason,
-    ServerControl, SnapshotPhase, TabGridSize, TunnelLogEntry, WireFrame,
+    ClientControl, ClientKind, PROTOCOL_VERSION, ProtocolError, RemoteHostConfig,
+    RemoteHostConfigPatch, RemoteTunnelState, ResizeReason, ServerControl, SnapshotPhase,
+    TabGridSize, TunnelLogEntry, WireFrame,
 };
 use dorat_core::remote_store::{
     clear_remembered_remote_url, load_remembered_remote_url, save_remembered_remote_url,
@@ -479,6 +480,9 @@ pub struct WindowSessionView {
     pub tab_sizes: BTreeMap<TabId, TabGridSize>,
 
     pub local_config: Config,
+    /// Host-authoritative A-class configuration received from a remote `dorat-server`
+    /// (`Welcome.host_config` / `HostConfigChanged`). Always `None` in local mode.
+    pub remote_host_config: Option<RemoteHostConfig>,
     pub dark_appearance: bool,
     pub resolved_theme: GhosttyTheme,
     pub chrome_palette: ChromePalette,
@@ -620,6 +624,7 @@ impl WindowSessionView {
             tabs: HashMap::new(),
             tab_sizes: BTreeMap::new(),
             local_config,
+            remote_host_config: None,
             dark_appearance,
             resolved_theme,
             chrome_palette,
@@ -1193,7 +1198,7 @@ impl WindowSessionView {
     }
 
     pub fn clamp_ssh_popover_state(&mut self) {
-        let host_count = self.local_config.ssh_hosts.len();
+        let host_count = self.effective_ssh_hosts().len();
         if self.ssh_popover_selected_index > host_count {
             self.ssh_popover_selected_index = host_count;
         }
@@ -1207,7 +1212,7 @@ impl WindowSessionView {
     }
 
     pub fn move_ssh_popover_selection(&mut self, delta: isize) {
-        let host_count = self.local_config.ssh_hosts.len();
+        let host_count = self.effective_ssh_hosts().len();
         let total = host_count + 1; // hosts + pinned Manage button
         let cur = self.ssh_popover_selected_index.min(host_count) as isize;
         let next = (cur + delta).rem_euclid(total as isize) as usize;
@@ -1227,7 +1232,7 @@ impl WindowSessionView {
     }
 
     pub fn scroll_ssh_popover(&mut self, delta_rows: isize) -> bool {
-        let host_count = self.local_config.ssh_hosts.len();
+        let host_count = self.effective_ssh_hosts().len();
         if host_count == 0 || delta_rows == 0 {
             return false;
         }
@@ -1615,7 +1620,9 @@ impl WindowSessionView {
         let fg = tab.and_then(|t| t.runtime_status.foreground_process.as_deref());
         let tab_shell = tab.and_then(|t| t.shell.as_deref());
         let cfg_shell = if self.is_remote {
-            None
+            self.remote_host_config
+                .as_ref()
+                .and_then(|r| r.shell.as_deref())
         } else {
             self.local_config.shell.as_deref()
         };
@@ -1920,6 +1927,7 @@ impl WindowSessionView {
                 server_os,
                 max_attachment_bytes,
                 theme: _,
+                host_config,
             } => {
                 if protocol_version != PROTOCOL_VERSION {
                     return Err(ClientViewError::ProtocolVersionMismatch {
@@ -1958,6 +1966,16 @@ impl WindowSessionView {
                     DEFAULT_CONTINUATION_MAX_BYTES
                 };
                 self.is_remote = !is_local || !self.client_kind.is_local();
+                if self.is_remote {
+                    if let Some(hc) = host_config {
+                        self.apply_remote_host_config(*hc);
+                    } else {
+                        self.remote_host_config = None;
+                        self.clamp_ssh_popover_state();
+                    }
+                } else {
+                    self.remote_host_config = None;
+                }
                 self.conpty_fallback = conpty_fallback;
                 let vt_mismatch = vt_build_id != dorat_vt::vt_build_id();
                 let build_mismatch = self
@@ -2586,6 +2604,12 @@ impl WindowSessionView {
             }
             ServerControl::Pong { .. } => {}
             ServerControl::ThemeChanged { .. } => {}
+            ServerControl::HostConfigChanged { config } => {
+                if self.is_remote {
+                    self.apply_remote_host_config(config);
+                    effects.actions.push(ClientAction::Redraw);
+                }
+            }
             ServerControl::ServerShuttingDown { reason } => {
                 if self.is_remote {
                     let stop_reason = match reason.as_str() {
@@ -4469,29 +4493,150 @@ impl WindowSessionView {
         }
     }
 
+    /// Returns the effective configuration for Settings UI and runtime inspection:
+    /// in local mode this is `local_config`; in remote mode A-class host-authoritative
+    /// fields come from `remote_host_config` (and local `ssh_hosts` are never leaked).
+    pub fn effective_config(&self) -> Config {
+        let mut cfg = self.local_config.clone();
+        if self.is_remote {
+            if let Some(ref remote) = self.remote_host_config {
+                remote.apply_to_config(&mut cfg);
+            } else {
+                cfg.ssh_hosts.clear();
+            }
+        }
+        cfg
+    }
+
+    /// Returns the SSH quick-connect list for the active server (never exposing local SSH
+    /// entries while connected to a remote server).
+    pub fn effective_ssh_hosts(&self) -> &[SshHostConfig] {
+        if self.is_remote {
+            self.remote_host_config
+                .as_ref()
+                .map(|r| r.ssh_hosts.as_slice())
+                .unwrap_or(&[])
+        } else {
+            &self.local_config.ssh_hosts
+        }
+    }
+
+    /// Returns the history directory path label for the active server.
+    pub fn effective_history_dir_display(&self) -> &str {
+        if self.is_remote {
+            self.remote_host_config
+                .as_ref()
+                .and_then(|r| r.history_dir_display.as_deref())
+                .unwrap_or("")
+        } else {
+            &self.history_dir_display
+        }
+    }
+
+    /// Applies an authoritative host config snapshot received from a remote server.
+    pub fn apply_remote_host_config(&mut self, cfg: RemoteHostConfig) {
+        let prev_agent = self
+            .remote_host_config
+            .as_ref()
+            .map(|r| r.notifications.agent_policy);
+        let prev_task = self
+            .remote_host_config
+            .as_ref()
+            .map(|r| r.notifications.task_policy);
+        let next_agent = cfg.notifications.agent_policy;
+        let next_task = cfg.notifications.task_policy;
+
+        self.remote_host_config = Some(cfg);
+        let effective = self.effective_config();
+        let new_eff_sb = effective_scrollback_max_bytes(&effective);
+        self.scrollback_max_bytes = new_eff_sb;
+        for replica in self.replicas.values_mut() {
+            let _ = replica
+                .vt
+                .terminal_mut()
+                .set_scrollback_max_bytes(new_eff_sb);
+        }
+
+        let mut withdrawn = Vec::new();
+        if next_agent == NotificationPolicy::Off && prev_agent != Some(NotificationPolicy::Off) {
+            self.withdraw_all_notification_slots_prefix("dorat-agent-", &mut withdrawn);
+        }
+        if next_task == NotificationPolicy::Off && prev_task != Some(NotificationPolicy::Off) {
+            self.withdraw_all_notification_slots_prefix("dorat-task-", &mut withdrawn);
+        }
+        self.pending_actions.extend(withdrawn);
+
+        let lang = self.resolved_language();
+        let ssh_len = effective.ssh_hosts.len();
+        if let ActiveModal::Settings { fields, .. } = &mut self.active_modal {
+            if fields.focused.is_none() {
+                let prev_edit = fields.editing_ssh_index;
+                let prev_title = fields.ssh_host_title.clone();
+                let prev_cmd = fields.ssh_host_command.clone();
+                **fields = SettingsFields::from_config_localized(&effective, lang);
+                if prev_edit.is_some_and(|idx| idx < ssh_len) {
+                    fields.editing_ssh_index = prev_edit;
+                    fields.ssh_host_title = prev_title;
+                    fields.ssh_host_command = prev_cmd;
+                }
+            } else if fields.editing_ssh_index.is_some_and(|idx| idx >= ssh_len) {
+                fields.reset_ssh_form(lang);
+            }
+        }
+
+        self.clamp_ssh_popover_state();
+        self.mark_dirty();
+    }
+
+    /// Optimistically applies A-class remote patches in memory before the server echoes
+    /// `ServerControl::HostConfigChanged`.
+    pub fn apply_remote_host_config_patches(&mut self, patches: &[RemoteHostConfigPatch]) {
+        if patches.is_empty() {
+            return;
+        }
+        let mut next = self.remote_host_config.clone().unwrap_or_else(|| {
+            RemoteHostConfig {
+                shell: None,
+                scrollback_max_bytes: self.scrollback_max_bytes,
+                high_output_threshold_bytes_per_sec: self
+                    .local_config
+                    .high_output_threshold_bytes_per_sec,
+                history: dorat_core::config::HistoryConfig::default(),
+                notifications: dorat_core::config::NotificationsConfig::default(),
+                tasks: dorat_core::config::TaskDetectionConfig::default(),
+                ssh_hosts: Vec::new(),
+                history_dir_display: None,
+            }
+        });
+        for patch in patches {
+            next.apply_patch(patch);
+        }
+        self.apply_remote_host_config(next);
+    }
+
     /// Updates local configuration, synchronizes effective replica scrollback bytes,
     /// and re-applies resolved local theme to all live replicas.
     pub fn update_local_config(&mut self, config: Config) {
-        let old_eff_sb = effective_scrollback_max_bytes(&self.local_config);
         let old_ui_font_size = self.local_config.ui_font_size;
         let old_blink = self.local_config.cursor_blink;
         self.local_config = config;
         self.sync_ui_font_metrics_from_config(old_ui_font_size);
-        let new_eff_sb = effective_scrollback_max_bytes(&self.local_config);
-        if !self.is_remote || new_eff_sb != old_eff_sb {
-            self.scrollback_max_bytes = new_eff_sb;
+        if !self.is_remote {
+            self.scrollback_max_bytes = effective_scrollback_max_bytes(&self.local_config);
         }
         if self.local_config.cursor_blink != old_blink {
             self.cursor_blink_epoch = Instant::now();
         }
-        let mut withdrawn = Vec::new();
-        if self.local_config.notifications.agent_policy == NotificationPolicy::Off {
-            self.withdraw_all_notification_slots_prefix("dorat-agent-", &mut withdrawn);
+        if !self.is_remote {
+            let mut withdrawn = Vec::new();
+            if self.local_config.notifications.agent_policy == NotificationPolicy::Off {
+                self.withdraw_all_notification_slots_prefix("dorat-agent-", &mut withdrawn);
+            }
+            if self.local_config.notifications.task_policy == NotificationPolicy::Off {
+                self.withdraw_all_notification_slots_prefix("dorat-task-", &mut withdrawn);
+            }
+            self.pending_actions.extend(withdrawn);
         }
-        if self.local_config.notifications.task_policy == NotificationPolicy::Off {
-            self.withdraw_all_notification_slots_prefix("dorat-task-", &mut withdrawn);
-        }
-        self.pending_actions.extend(withdrawn);
         let cfg_snapshot = self.local_config.clone();
         let sb_bytes = self.scrollback_max_bytes;
         let local_echo_enabled = cfg_snapshot.remote.local_echo;
@@ -4514,7 +4659,6 @@ impl WindowSessionView {
     /// iff configuration, resolved theme, or available themes actually changed.
     pub fn reload_local_config(&mut self, config: Config) -> bool {
         let old_cfg = self.local_config.clone();
-        let old_eff_sb = effective_scrollback_max_bytes(&old_cfg);
         let old_ui_font_size = old_cfg.ui_font_size;
         let old_theme = self.resolved_theme.clone();
         let old_available = self.available_themes.clone();
@@ -4532,20 +4676,22 @@ impl WindowSessionView {
             || new_available != old_available;
         if changed {
             self.sync_ui_font_metrics_from_config(old_ui_font_size);
-            if !self.is_remote || new_eff_sb != old_eff_sb {
+            if !self.is_remote {
                 self.scrollback_max_bytes = new_eff_sb;
             }
             if self.local_config.cursor_blink != old_cfg.cursor_blink {
                 self.cursor_blink_epoch = Instant::now();
             }
-            let mut withdrawn = Vec::new();
-            if self.local_config.notifications.agent_policy == NotificationPolicy::Off {
-                self.withdraw_all_notification_slots_prefix("dorat-agent-", &mut withdrawn);
+            if !self.is_remote {
+                let mut withdrawn = Vec::new();
+                if self.local_config.notifications.agent_policy == NotificationPolicy::Off {
+                    self.withdraw_all_notification_slots_prefix("dorat-agent-", &mut withdrawn);
+                }
+                if self.local_config.notifications.task_policy == NotificationPolicy::Off {
+                    self.withdraw_all_notification_slots_prefix("dorat-task-", &mut withdrawn);
+                }
+                self.pending_actions.extend(withdrawn);
             }
-            if self.local_config.notifications.task_policy == NotificationPolicy::Off {
-                self.withdraw_all_notification_slots_prefix("dorat-task-", &mut withdrawn);
-            }
-            self.pending_actions.extend(withdrawn);
             self.resolved_theme = new_theme;
             self.chrome_palette = derive_chrome_palette(&self.resolved_theme);
             self.available_themes = new_available;
@@ -4565,13 +4711,14 @@ impl WindowSessionView {
                 }
             }
             let new_lang = self.local_config.resolved_language();
-            let ssh_len = self.local_config.ssh_hosts.len();
+            let effective_cfg = self.effective_config();
+            let ssh_len = effective_cfg.ssh_hosts.len();
             if let ActiveModal::Settings { fields, .. } = &mut self.active_modal {
                 if fields.focused.is_none() {
                     let prev_edit = fields.editing_ssh_index;
                     let prev_title = fields.ssh_host_title.clone();
                     let prev_cmd = fields.ssh_host_command.clone();
-                    **fields = SettingsFields::from_config_localized(&self.local_config, new_lang);
+                    **fields = SettingsFields::from_config_localized(&effective_cfg, new_lang);
                     if prev_edit.is_some_and(|idx| idx < ssh_len) {
                         fields.editing_ssh_index = prev_edit;
                         fields.ssh_host_title = prev_title;
@@ -4698,6 +4845,7 @@ impl WindowSessionView {
         self.pending_delete_workspace = None;
         self.icon_picker_workspace = None;
         self.pending_stop_server_confirm = false;
+        let effective_cfg = self.effective_config();
         self.replace_active_modal(
             ActiveModal::Settings {
                 category,
@@ -4705,7 +4853,7 @@ impl WindowSessionView {
                 recording_action: None,
                 pending_conflict: None,
                 fields: Box::new(SettingsFields::from_config_localized(
-                    &self.local_config,
+                    &effective_cfg,
                     lang,
                 )),
                 confirm_clear_history: false,
@@ -5363,6 +5511,7 @@ impl WindowSessionView {
         self.replicas.clear();
         self.background_lru.clear();
         self.remote_listening = None;
+        self.remote_host_config = None;
         self.remote_tunnel = RemoteTunnelState::Disabled;
         self.remote_tunnel_logs.clear();
         self.connected_clients = 0;
@@ -5608,6 +5757,8 @@ impl WindowSessionView {
         let (win_w, win_h) = self.last_win_size;
         let ui_line_h = (self.ui_cell_h + 4.5)
             .max(UiMetrics::from_font_size(self.local_config.ui_font_size).line_h);
+        let effective_cfg = self.effective_config();
+        let history_dir_display = self.effective_history_dir_display();
         let layout = {
             let input = ModalLayoutInput {
                 modal: &self.active_modal,
@@ -5620,9 +5771,9 @@ impl WindowSessionView {
                 remote_tunnel: &self.remote_tunnel,
                 remote_tunnel_logs: &self.remote_tunnel_logs,
                 connected_clients: self.connected_clients,
-                history_dir_display: &self.history_dir_display,
+                history_dir_display,
                 history_encryption_paused: self.history_encryption_paused,
-                config: &self.local_config,
+                config: &effective_cfg,
                 resolved_theme_name: &self.resolved_theme.name,
                 status_message: self.status_message.as_deref(),
                 hovered_target: self.hovered_target.as_ref(),
@@ -5743,8 +5894,8 @@ impl WindowSessionView {
             power_tier: self.power_tier,
             ssh_popover_selected_index: self.ssh_popover_selected_index,
             ssh_popover_scroll_offset: self.ssh_popover_scroll_offset,
-            config: self.local_config.clone(),
-            history_dir_display: self.history_dir_display.clone(),
+            config: self.effective_config(),
+            history_dir_display: self.effective_history_dir_display().to_string(),
             is_macos: self.is_macos,
             is_remote: self.is_remote,
             remote_host_label: self.remote_host_label.clone(),

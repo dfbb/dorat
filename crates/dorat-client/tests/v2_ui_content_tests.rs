@@ -148,6 +148,7 @@ impl MockWsHarness {
                     server_os: None,
                     max_attachment_bytes: None,
                     theme: None,
+                    host_config: None,
                 })
                 .unwrap();
                 let _ = sink.send(Message::Binary(encode_frame(&welcome))).await;
@@ -2929,6 +2930,7 @@ fn test_settings_remote_login_logout_flip_and_save_on_success_remembered_url() {
                                 server_os: None,
                                 max_attachment_bytes: None,
                                 theme: None,
+                    host_config: None,
                             }).unwrap();
                             let snap = WireFrame::server_control(&ServerControl::StateSnapshot {
                                 workspaces: vec![make_workspace("ws-ok", Some("RemoteOk"), &["t1"])],
@@ -5560,6 +5562,7 @@ fn test_copy_fixed_url_emits_livecodes_url_and_stays_stable_across_providers_and
                 server_os: None,
                 max_attachment_bytes: None,
                 theme: None,
+                    host_config: None,
             })
             .unwrap();
             write_ipc_frame(&mut stream, &welcome).await.unwrap();
@@ -6033,4 +6036,384 @@ fn test_tab_right_click_menu_new_rename_and_hover_move_to_workspace_submenu() {
             .map(|r| r.tab_id.as_str()),
         Some("t2")
     );
+}
+
+#[test]
+fn test_remote_mode_uses_remote_host_config_and_isolates_local_ssh_and_config() {
+    use dorat_core::config::{
+        HistoryConfig, NotificationPolicy, NotificationsConfig, SshHostConfig, TaskDetectionConfig,
+        TaskFamily, load_config_lenient,
+    };
+    use dorat_core::protocol::{RemoteHostConfig, RemoteHostConfigPatch};
+
+    let mut local_cfg = Config {
+        shell: Some("/bin/local-sh".to_string()),
+        font_size: 14.0,
+        ssh_hosts: vec![SshHostConfig {
+            title: "Local Laptop SSH".to_string(),
+            command: "ssh local@192.168.1.2".to_string(),
+        }],
+        ..Default::default()
+    };
+    local_cfg.history.enabled = true;
+    local_cfg.tasks.tests = true;
+
+    let remote_host_cfg = RemoteHostConfig {
+        shell: Some("/bin/zsh".to_string()),
+        scrollback_max_bytes: 16 * 1024 * 1024,
+        high_output_threshold_bytes_per_sec: 128 * 1024,
+        history: HistoryConfig {
+            enabled: false,
+            encrypt_scrollback: false,
+            screen_max_lines: 4000,
+            shell_max_entries: 1500,
+        },
+        notifications: NotificationsConfig {
+            agent_policy: NotificationPolicy::BlockedOnly,
+            task_policy: NotificationPolicy::BlockedAndDone,
+            include_prompt_summary: true,
+        },
+        tasks: TaskDetectionConfig {
+            enabled: true,
+            prompts: true,
+            tests: false,
+            builds: true,
+            infra: true,
+            transfers: true,
+        },
+        ssh_hosts: vec![SshHostConfig {
+            title: "Remote Bastion".to_string(),
+            command: "ssh ops@bastion.internal".to_string(),
+        }],
+        history_dir_display: Some("/srv/dorat/history".to_string()),
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "dorat-remote-cfg-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cfg_path = tmp_dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        "shell = \"/bin/local-sh\"\nfont_size = 14.0\n\n[[ssh_hosts]]\ntitle = \"Local Laptop SSH\"\ncommand = \"ssh local@192.168.1.2\"\n",
+    )
+    .unwrap();
+
+    let server_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = server_rt.block_on(async {
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()
+    });
+    let addr = listener.local_addr().unwrap();
+
+    let received_controls = Arc::new(std::sync::Mutex::new(Vec::<ClientControl>::new()));
+    let ctrl_clone = Arc::clone(&received_controls);
+    let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel::<ServerControl>();
+    let remote_hc_clone = remote_host_cfg.clone();
+
+    let _server_thread = std::thread::spawn(move || {
+        server_rt.block_on(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
+                return;
+            };
+            let (mut sink, mut stream) = ws.split();
+            let _hello = stream.next().await;
+
+            let welcome = WireFrame::server_control(&ServerControl::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                vt_build_id: vt_build_id().to_string(),
+                server_version: "0.1.8".to_string(),
+                server_pid: 9001,
+                server_instance_id: "inst-remote-cfg".to_string(),
+                resize_pull_scrollback: true,
+                scrollback_max_bytes: 16 * 1024 * 1024,
+                continuation_max_bytes: 65536,
+                is_local: false,
+                conpty_fallback: false,
+                client_id: 42,
+                search_url_template: None,
+                auto_attached_tab_id: None,
+                server_os: Some("linux".to_string()),
+                max_attachment_bytes: None,
+                theme: None,
+                host_config: Some(Box::new(remote_hc_clone)),
+            })
+            .unwrap();
+            let _ = sink.send(Message::Binary(encode_frame(&welcome))).await;
+
+            let snap = WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws1", Some("Remote"), &["t1"])],
+                tabs: vec![make_tab("t1", "ws1", "zsh")],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws1".to_string()),
+                closed_tab_count: 0,
+            })
+            .unwrap();
+            let _ = sink.send(Message::Binary(encode_frame(&snap))).await;
+
+            loop {
+                tokio::select! {
+                    Some(msg) = stream.next() => {
+                        let Ok(Message::Binary(bytes)) = msg else { continue };
+                        if let Ok(frames) = dorat_core::protocol::decode_wire_packet(&bytes) {
+                            for frame in frames {
+                                if let WireFrame::ControlJson(json) = frame
+                                    && let Ok(ctrl) = serde_json::from_str::<ClientControl>(&json)
+                                {
+                                    ctrl_clone.lock().unwrap().push(ctrl);
+                                }
+                            }
+                        }
+                    }
+                    Some(srv_ctrl) = push_rx.recv() => {
+                        let frame = WireFrame::server_control(&srv_ctrl).unwrap();
+                        let _ = sink.send(Message::Binary(encode_frame(&frame))).await;
+                    }
+                    else => break,
+                }
+            }
+        });
+    });
+
+    let url = normalize_remote_host(&format!("127.0.0.1:{}", addr.port()), false).unwrap();
+    let endpoint = Endpoint::Remote {
+        url,
+        password: "test-password-1234".to_string(),
+    };
+    let runtime = ClientRuntime::spawn(
+        endpoint,
+        ClientKind::RemoteDesktop,
+        cfg_path.clone(),
+        local_cfg,
+        Arc::new(|| {}),
+    )
+    .expect("spawn remote ClientRuntime");
+
+    // Wait for remote Welcome + host_config sync.
+    let mut synced = false;
+    for _ in 0..80 {
+        let scene = runtime
+            .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+            .unwrap()
+            .scene;
+        if scene.chrome.tabs.iter().any(|t| t.tab_id == "t1") {
+            synced = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(synced, "remote client must sync Welcome and StateSnapshot");
+
+    let open_ssh_mods = if cfg!(target_os = "macos") {
+        KeyMods {
+            super_key: true,
+            shift: true,
+            ..KeyMods::NONE
+        }
+    } else {
+        KeyMods {
+            ctrl: true,
+            shift: true,
+            ..KeyMods::NONE
+        }
+    };
+
+    // 1. Top-bar SSH popover shows ONLY remote SSH hosts ("Remote Bastion"), NEVER local ("Local Laptop SSH").
+    assert!(runtime.handle_key_event(open_ssh_mods, KeyCode::Char('s'), true));
+    let scene = runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap()
+        .scene;
+    let pop = scene.chrome.popover.as_ref().expect("SSH popover open");
+    assert_eq!(pop.kind, PopoverKind::SshHosts);
+    let ssh_labels: Vec<&str> = pop.items.iter().map(|i| i.label.as_str()).collect();
+    assert!(
+        ssh_labels.contains(&"Remote Bastion"),
+        "remote SSH host must be listed; got {ssh_labels:?}"
+    );
+    assert!(
+        !ssh_labels.contains(&"Local Laptop SSH"),
+        "local SSH host MUST NOT leak into remote mode; got {ssh_labels:?}"
+    );
+
+    // Clicking ConnectSshHost(0) creates a tab running the REMOTE SSH command.
+    runtime.handle_hit_target(
+        HitTarget::PopoverItem(PopoverAction::ConnectSshHost(0)),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+    let mut saw_remote_ssh_tab = false;
+    for _ in 0..60 {
+        if received_controls.lock().unwrap().iter().any(|c| {
+            matches!(
+                c,
+                ClientControl::CreateTab {
+                    custom_title,
+                    initial_command,
+                    ..
+                } if custom_title.as_deref() == Some("Remote Bastion")
+                    && initial_command.as_deref() == Some("ssh ops@bastion.internal")
+            )
+        }) {
+            saw_remote_ssh_tab = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(saw_remote_ssh_tab, "ConnectSshHost(0) must launch remote SSH command");
+
+    // 2. Open Settings -> History: ClearHistoryCache is enabled and remote history dir is shown.
+    runtime.open_settings();
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::History)),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+    let scene = runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .unwrap()
+        .scene;
+    let modal = scene.chrome.modal.as_ref().expect("Settings modal");
+    assert!(
+        modal
+            .scroll_labels
+            .iter()
+            .any(|l| l.text.contains("/srv/dorat/history")),
+        "Settings -> History must display remote history_dir_display"
+    );
+    let clear_btn = modal
+        .scroll_buttons
+        .iter()
+        .find(|b| b.target == ModalAction::RequestClearHistoryCache)
+        .expect("ClearHistoryCache button");
+    assert!(clear_btn.enabled, "ClearHistoryCache must be enabled for RemoteDesktop");
+
+    // 3. Mutating A-class settings (ToggleHistoryEnabled, ToggleTaskFamily(Tests), SetAgentNotificationPolicy)
+    //    emits ClientControl::UpdateHostConfig and does NOT touch local config.toml.
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::ToggleHistoryEnabled),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::ToggleTaskFamily(TaskFamily::Tests)),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SetAgentNotificationPolicy(
+            NotificationPolicy::Off,
+        )),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+
+    // Also add a remote SSH host via Settings -> SSH.
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Ssh)),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::FocusSettingsField(SettingsFieldId::SshHostTitle)),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+    runtime.handle_text_commit("Remote DB");
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::FocusSettingsField(SettingsFieldId::SshHostCommand)),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+    runtime.handle_text_commit("ssh db@10.0.0.9");
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::SaveSshHost),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+
+    let mut saw_history = false;
+    let mut saw_ssh = false;
+    for _ in 0..60 {
+        let guard = received_controls.lock().unwrap();
+        for c in guard.iter() {
+            if let ClientControl::UpdateHostConfig { patches } = c {
+                if patches.contains(&RemoteHostConfigPatch::HistoryEnabled(true)) {
+                    saw_history = true;
+                }
+                if patches.iter().any(|p| {
+                    matches!(p, RemoteHostConfigPatch::SshHosts(hosts) if hosts.len() == 2 && hosts[1].title == "Remote DB")
+                }) {
+                    saw_ssh = true;
+                }
+            }
+        }
+        if saw_history && saw_ssh {
+            break;
+        }
+        drop(guard);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(saw_history, "ToggleHistoryEnabled in remote mode must send UpdateHostConfig");
+    assert!(saw_ssh, "SaveSshHost in remote mode must send UpdateHostConfig with remote list");
+
+    // 4. B-class local setting (FontSizeIncrease) still persists locally without sending UpdateHostConfig.
+    runtime.handle_hit_target(
+        HitTarget::ModalItem(ModalAction::FontSizeIncrease),
+        (1024.0, 720.0),
+        (8.0, 16.0),
+    );
+    let (disk_local, _) = load_config_lenient(&cfg_path);
+    assert_eq!(disk_local.font_size, 15.0, "local B-class FontSizeIncrease must persist locally");
+    assert_eq!(
+        disk_local.shell.as_deref(),
+        Some("/bin/local-sh"),
+        "local shell must remain untouched by remote mode"
+    );
+    assert_eq!(
+        disk_local.ssh_hosts.len(),
+        1,
+        "local ssh_hosts must remain untouched by remote SSH CRUD"
+    );
+    assert_eq!(disk_local.ssh_hosts[0].title, "Local Laptop SSH");
+
+    // 5. Server pushing HostConfigChanged updates remote SSH popover live.
+    let mut updated_remote = remote_host_cfg;
+    updated_remote.ssh_hosts = vec![SshHostConfig {
+        title: "Synced From Server".to_string(),
+        command: "ssh sync@srv".to_string(),
+    }];
+    let _ = push_tx.send(ServerControl::HostConfigChanged {
+        config: updated_remote,
+    });
+    assert!(runtime.handle_key_event(KeyMods::NONE, KeyCode::Escape, true));
+    assert!(runtime.handle_key_event(open_ssh_mods, KeyCode::Char('s'), true));
+    let mut saw_synced = false;
+    for _ in 0..60 {
+        let scene = runtime
+            .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+            .unwrap()
+            .scene;
+        if let Some(pop) = scene.chrome.popover.as_ref()
+            && pop.items.iter().any(|i| i.label == "Synced From Server")
+        {
+            saw_synced = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(saw_synced, "HostConfigChanged must update SSH popover live");
+
+    drop(runtime);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

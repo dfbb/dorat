@@ -19,8 +19,8 @@ pub use ipc::{
 };
 pub use manager::{ServerManager, ServerOpts, ServerStatus, TunnelSpawner};
 pub use ntfy_sync::{
-    HttpsNtfyPublisher, NTFY_RETRY_BACKOFF_SECS, NtfyPublishError, NtfyPublisher, NtfySyncConfig,
-    NtfySyncHandle, NtfySyncTarget,
+    HttpsNtfyPublisher, Mqtt5TlsPublisher, MqttPublisher, NTFY_RETRY_BACKOFF_SECS,
+    NtfyPublishError, NtfyPublisher, NtfySyncConfig, NtfySyncHandle, NtfySyncTarget,
 };
 pub use session::{
     CONTINUATION_GROUND_WAIT, CONTINUATION_MAX_BYTES, ClientOutbound, ClientSender,

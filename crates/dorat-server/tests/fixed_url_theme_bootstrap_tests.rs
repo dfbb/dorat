@@ -7,8 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use dorat_core::fixed_url::{
-    LIVECODES_GH_PAGES_SANDBOX_ORIGIN, LIVECODES_SANDBOX_ORIGIN, SignedTunnelAnnouncement,
-    verify_announcement,
+    DEFAULT_MQTT_BROKER_TLS_ADDR, LIVECODES_GH_PAGES_SANDBOX_ORIGIN, LIVECODES_SANDBOX_ORIGIN,
+    SIGNED_RECORD_TTL_SECS, SignedTunnelAnnouncement, verify_announcement,
 };
 use dorat_core::protocol::{
     ClientControl, ClientKind, PROTOCOL_VERSION, RemoteTunnelState, ServerControl, TunnelLogLevel,
@@ -16,8 +16,8 @@ use dorat_core::protocol::{
 };
 use dorat_core::remote_store::load_fixed_url_identity;
 use dorat_server::{
-    NtfyPublishError, NtfyPublisher, NtfySyncConfig, ServerManager, ServerOpts, ServerTunnelOrigin,
-    is_allowed_bootstrap_origin, spawn_remote_http,
+    MqttPublisher, NtfyPublishError, NtfyPublisher, NtfySyncConfig, ServerManager, ServerOpts,
+    ServerTunnelOrigin, is_allowed_bootstrap_origin, spawn_remote_http,
 };
 use dorat_tunnel::{
     TunnelEvent, TunnelHttpRequest, TunnelOrigin, TunnelWsDecision, TunnelWsRequest,
@@ -138,6 +138,80 @@ impl NtfyPublisher for MockNtfyPublisher {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PublishedMqttRecord {
+    broker_addr: String,
+    topic: String,
+    payload: String,
+    expiry_secs: u32,
+}
+
+struct MockMqttPublisher {
+    records: Mutex<Vec<PublishedMqttRecord>>,
+    failures: Mutex<std::collections::VecDeque<NtfyPublishError>>,
+}
+
+impl MockMqttPublisher {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            records: Mutex::new(Vec::new()),
+            failures: Mutex::new(std::collections::VecDeque::new()),
+        })
+    }
+
+    fn queue_failure(&self, err: NtfyPublishError) {
+        self.failures.lock().unwrap().push_back(err);
+    }
+
+    fn records(&self) -> Vec<PublishedMqttRecord> {
+        self.records.lock().unwrap().clone()
+    }
+}
+
+impl MqttPublisher for MockMqttPublisher {
+    fn publish_retained(
+        &self,
+        broker_addr: String,
+        topic: String,
+        payload: String,
+        expiry_secs: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<(), NtfyPublishError>> + Send>> {
+        self.records.lock().unwrap().push(PublishedMqttRecord {
+            broker_addr,
+            topic,
+            payload,
+            expiry_secs,
+        });
+        let next_err = self.failures.lock().unwrap().pop_front();
+        Box::pin(async move {
+            if let Some(err) = next_err {
+                Err(err)
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+async fn wait_for_mqtt_records(
+    mock: &MockMqttPublisher,
+    min_count: usize,
+) -> Vec<PublishedMqttRecord> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let recs = mock.records();
+        if recs.len() >= min_count {
+            return recs;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {min_count} MQTT publishes (got {})",
+            recs.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -238,8 +312,10 @@ async fn test_ntfy_sync_connect_provider_switch_and_refresh() {
     let mgr = ServerManager::new(dir.opts(false)).expect("ServerManager::new");
     let mock = MockNtfyPublisher::new();
     mgr.set_ntfy_publisher(Arc::clone(&mock) as Arc<dyn NtfyPublisher>);
+    mgr.set_mqtt_publisher(None);
     mgr.set_ntfy_sync_config(NtfySyncConfig {
-        ntfy_base_url: "https://ntfy.sh".to_string(),
+        ntfy_base_url: "https://ntfy2.com".to_string(),
+        mqtt_broker_addr: None,
         refresh_interval: Duration::from_millis(120),
         retry_backoff: vec![Duration::from_millis(20), Duration::from_millis(40)],
     });
@@ -286,7 +362,7 @@ async fn test_ntfy_sync_connect_provider_switch_and_refresh() {
                     .is_ok_and(|a| a.provider == provider.display_name())
             })
             .expect("record for provider switch");
-        assert_eq!(rec.url, format!("https://ntfy.sh/{}", id1.topic_id));
+        assert_eq!(rec.url, format!("https://ntfy2.com/{}", id1.topic_id));
         let ann: SignedTunnelAnnouncement =
             serde_json::from_str(&rec.body).expect("parse announcement");
         let verified_url = verify_announcement(
@@ -335,8 +411,10 @@ async fn test_ntfy_sync_retry_backoff_and_retry_after() {
         retry_after_secs: Some(1),
     });
     mgr.set_ntfy_publisher(Arc::clone(&mock) as Arc<dyn NtfyPublisher>);
+    mgr.set_mqtt_publisher(None);
     mgr.set_ntfy_sync_config(NtfySyncConfig {
-        ntfy_base_url: "https://ntfy.sh".to_string(),
+        ntfy_base_url: "https://ntfy2.com".to_string(),
+        mqtt_broker_addr: None,
         refresh_interval: Duration::from_secs(3600),
         retry_backoff: vec![Duration::from_millis(40), Duration::from_millis(80)],
     });
@@ -374,6 +452,255 @@ async fn test_ntfy_sync_retry_backoff_and_retry_after() {
     }
 
     mgr.shutdown_async().await;
+}
+
+#[tokio::test]
+async fn test_ntfy_sync_emqx_mqtt_backup_fallback_and_dual_publish() {
+    let dir = TestDir::new("ntfy-emqx-backup");
+    dir.write_config(&format!(
+        "[remote]\nenabled = true\nport = 0\npassword = \"{VALID_PASSWORD}\"\n"
+    ));
+
+    let mgr = ServerManager::new(dir.opts(false)).expect("ServerManager::new");
+    let mock_ntfy = MockNtfyPublisher::new();
+    let mock_mqtt = MockMqttPublisher::new();
+    mgr.set_ntfy_publisher(Arc::clone(&mock_ntfy) as Arc<dyn NtfyPublisher>);
+    mgr.set_mqtt_publisher(Some(Arc::clone(&mock_mqtt) as Arc<dyn MqttPublisher>));
+    mgr.set_ntfy_sync_config(NtfySyncConfig {
+        ntfy_base_url: "https://ntfy2.com".to_string(),
+        mqtt_broker_addr: Some(DEFAULT_MQTT_BROKER_TLS_ADDR.to_string()),
+        refresh_interval: Duration::from_secs(3600),
+        retry_backoff: vec![Duration::from_millis(30), Duration::from_millis(60)],
+    });
+    mgr.reload_config().await;
+    let id = mgr.fixed_url_identity().expect("identity initialized");
+
+    // 1. Both ntfy2.com and EMQX MQTT succeed -> dual publish with identical signed payload.
+    mgr.apply_tunnel_event(TunnelEvent::StateChanged(RemoteTunnelState::Connected {
+        provider: Some(TunnelProvider::TunlOnline),
+        public_url: "https://dual.tunl.online".to_string(),
+        edge_colo: None,
+        rtt_ms: None,
+    }));
+    let ntfy_recs = wait_for_records(&mock_ntfy, 1).await;
+    let mqtt_recs = wait_for_mqtt_records(&mock_mqtt, 1).await;
+    assert_eq!(mqtt_recs[0].broker_addr, "broker.emqx.io:8883");
+    assert_eq!(mqtt_recs[0].topic, id.mqtt_topic());
+    assert_eq!(mqtt_recs[0].expiry_secs, SIGNED_RECORD_TTL_SECS as u32);
+    assert_eq!(mqtt_recs[0].payload, ntfy_recs[0].body);
+    let ann: SignedTunnelAnnouncement = serde_json::from_str(&mqtt_recs[0].payload).unwrap();
+    assert_eq!(
+        verify_announcement(&ann, &id.topic_id, &id.ed25519_public_key_b64, unix_now_secs())
+            .unwrap(),
+        "https://dual.tunl.online:443"
+    );
+
+    // 2. Primary ntfy2.com fails (e.g. TLS/DNS unreachable), EMQX MQTT backup succeeds -> fallback succeeds without retry spam.
+    mock_ntfy.queue_failure(NtfyPublishError::Transient {
+        message: "ntfy TLS handshake failed: blocked".to_string(),
+        retry_after_secs: None,
+    });
+    mgr.apply_tunnel_event(TunnelEvent::StateChanged(RemoteTunnelState::Connected {
+        provider: Some(TunnelProvider::Cloudflare),
+        public_url: "https://backup-only.trycloudflare.com".to_string(),
+        edge_colo: None,
+        rtt_ms: None,
+    }));
+    let mqtt_recs2 = wait_for_mqtt_records(&mock_mqtt, 2).await;
+    let ann2: SignedTunnelAnnouncement = serde_json::from_str(&mqtt_recs2[1].payload).unwrap();
+    assert_eq!(
+        verify_announcement(&ann2, &id.topic_id, &id.ed25519_public_key_b64, unix_now_secs())
+            .unwrap(),
+        "https://backup-only.trycloudflare.com:443"
+    );
+    // Ensure no tight retry loop fired when EMQX backup already succeeded.
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    assert_eq!(mock_mqtt.records().len(), 2);
+    let (_, logs) = mgr.remote_tunnel_snapshot();
+    assert!(logs.iter().any(|l| {
+        l.level == TunnelLogLevel::Warn && l.message.contains("using EMQX MQTT backup")
+    }));
+    assert!(logs.iter().any(|l| {
+        l.level == TunnelLogLevel::Info && l.message.contains("via EMQX MQTT")
+    }));
+
+    // 3. Both ntfy2.com and EMQX MQTT fail transiently -> retries after backoff and recovers via EMQX.
+    mock_ntfy.queue_failure(NtfyPublishError::Transient {
+        message: "ntfy down".to_string(),
+        retry_after_secs: None,
+    });
+    mock_mqtt.queue_failure(NtfyPublishError::Transient {
+        message: "emqx transient timeout".to_string(),
+        retry_after_secs: None,
+    });
+    mock_ntfy.queue_failure(NtfyPublishError::Transient {
+        message: "ntfy still down".to_string(),
+        retry_after_secs: None,
+    });
+    mgr.apply_tunnel_event(TunnelEvent::StateChanged(RemoteTunnelState::Connected {
+        provider: Some(TunnelProvider::LocalhostRun),
+        public_url: "https://recovered.lhr.life".to_string(),
+        edge_colo: None,
+        rtt_ms: None,
+    }));
+    let mqtt_recs3 = wait_for_mqtt_records(&mock_mqtt, 4).await;
+    let ann3: SignedTunnelAnnouncement = serde_json::from_str(&mqtt_recs3[3].payload).unwrap();
+    assert_eq!(
+        verify_announcement(&ann3, &id.topic_id, &id.ed25519_public_key_b64, unix_now_secs())
+            .unwrap(),
+        "https://recovered.lhr.life:443"
+    );
+
+    mgr.shutdown_async().await;
+}
+
+#[tokio::test]
+#[ignore = "requires live internet access to broker.emqx.io"]
+async fn test_live_emqx_mqtt5_e2e_publish_and_browser_fallback() {
+    use dorat_core::fixed_url::{FixedUrlIdentity, build_fixed_bootstrap_html};
+    use dorat_server::{Mqtt5TlsPublisher, NtfySyncTarget};
+    use std::process::{Command, Stdio};
+
+    let id = FixedUrlIdentity::generate().expect("generate ephemeral identity");
+    let publisher = Mqtt5TlsPublisher::default();
+
+    // 1. Start the real persistent MQTTS responder on broker.emqx.io:8883 (using webpki-roots).
+    let (target_tx, target_rx) = watch::channel(Some(NtfySyncTarget {
+        public_url: "https://emqx-live-smoke.tunl.online".to_string(),
+        provider: "tunl.online".to_string(),
+    }));
+    let on_log: Arc<dyn Fn(dorat_core::protocol::TunnelLogEntry) + Send + Sync> =
+        Arc::new(|_| {});
+    let responder_fut = publisher
+        .run_responder(
+            DEFAULT_MQTT_BROKER_TLS_ADDR.to_string(),
+            id.clone(),
+            target_rx,
+            on_log,
+        )
+        .expect("Mqtt5TlsPublisher provides live responder");
+    let responder_handle = tokio::spawn(responder_fut);
+
+    // Also verify retained MQTTS publish to broker.emqx.io:8883 succeeds cleanly.
+    let ann = id
+        .sign_announcement(
+            "https://emqx-live-smoke.tunl.online",
+            "tunl.online",
+            unix_now_secs(),
+        )
+        .expect("sign announcement");
+    publisher
+        .publish_retained(
+            DEFAULT_MQTT_BROKER_TLS_ADDR.to_string(),
+            id.mqtt_topic(),
+            serde_json::to_string(&ann).unwrap(),
+            60,
+        )
+        .await
+        .expect("live MQTTS publish to broker.emqx.io:8883");
+
+    // Allow responder to complete TLS handshake + SUBSCRIBE .../req on broker.emqx.io:8883.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    // 2. Run actual generated bootstrap JS in Node.js with ntfy2.com simulated unreachable,
+    //    using Node's real WebSocket to connect to wss://broker.emqx.io:8084/mqtt!
+    let html = build_fixed_bootstrap_html(
+        &id.topic_id,
+        &id.ed25519_public_key_b64,
+        "https://ntfy2.com",
+    );
+    let script_start = html.find("<script>").expect("script tag") + "<script>".len();
+    let script_end = html.rfind("</script>").expect("closing script tag");
+    let bootstrap_js = &html[script_start..script_end];
+
+    let runner = r##"
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const js = fs.readFileSync(0, 'utf8');
+const els = {
+  "dorat-boot-root": { style: { setProperty() {} } },
+  "dorat-boot-status": { textContent: "", hidden: false },
+  "dorat-boot-form": { hidden: true, addEventListener() {} },
+  "dorat-boot-pw": { value: "", focus() {} },
+  "dorat-boot-submit": { disabled: false },
+  "dorat-boot-retry": { hidden: true, addEventListener() {} },
+  "dorat-boot-error": { textContent: "", hidden: true },
+  "dorat-boot-meta": { textContent: "", hidden: true },
+};
+const doc = {
+  head: { firstChild: null, insertBefore() {}, appendChild() {}, querySelector() { return null; } },
+  documentElement: { attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; }, style: { setProperty() {} } },
+  getElementById(id) { return els[id] || null; },
+  querySelector() { return null; },
+  createElement(tag) { return { tag, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; } }; },
+};
+const sandbox = {
+  document: doc, window: {}, crypto: globalThis.crypto, WebSocket: globalThis.WebSocket,
+  fetch: async (url) => {
+    if (url.includes("ntfy2.com")) throw new TypeError("Failed to fetch (simulated ntfy2.com blocked)");
+    if (url === "https://emqx-live-smoke.tunl.online/_remote/status") return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    throw new Error("unexpected fetch: " + url);
+  },
+  AbortController, URL, TextEncoder, TextDecoder, ArrayBuffer, Uint8Array, BigInt,
+  atob, JSON, Math, Number, Array, Object, Promise, Error, RegExp, Date,
+  setTimeout, clearTimeout, encodeURIComponent,
+};
+vm.runInNewContext(js, sandbox);
+(async () => {
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    if (sandbox.window.__DORAT_BOOTSTRAP__ && sandbox.window.__DORAT_BOOTSTRAP__.apiBase) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(sandbox.window.__DORAT_BOOTSTRAP__.apiBase, "https://emqx-live-smoke.tunl.online", "err=" + els["dorat-boot-error"].textContent);
+  console.log("LIVE_EMQX_OK", sandbox.window.__DORAT_BOOTSTRAP__.apiBase);
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+"##;
+
+    let bootstrap_js_owned = bootstrap_js.to_string();
+    let out = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new("node")
+            .arg("-e")
+            .arg(runner)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn node");
+        {
+            use std::io::Write as _;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(bootstrap_js_owned.as_bytes())
+                .unwrap();
+        }
+        child.wait_with_output().expect("wait node")
+    })
+    .await
+    .expect("spawn_blocking node");
+
+    // 3. Stop responder and clean up retained slot on EMQX.
+    let _ = target_tx.send(None);
+    responder_handle.abort();
+    let _ = publisher
+        .publish_retained(
+            DEFAULT_MQTT_BROKER_TLS_ADDR.to_string(),
+            id.mqtt_topic(),
+            String::new(),
+            1,
+        )
+        .await;
+
+    assert!(
+        out.status.success(),
+        "live EMQX bootstrap fallback failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[tokio::test]

@@ -2657,22 +2657,22 @@ fn build_settings_modal(
             });
             cy += 10.0;
 
-            // Card 6: Server & Config
-            let sys_card_y = cy;
-            cy += card_header_h;
-            scroll_buttons.push(ModalButtonVisual {
-                rect: RectF::new(pad, cy, inner_w, row_h),
-                label: t(lang, StrKey::ChromeOpenConfigToml).to_string(),
-                target: ModalAction::OpenConfigFile,
-                enabled: true,
-                active: false,
-                hovered: is_modal_hovered(input.hovered_target, &ModalAction::OpenConfigFile),
-                danger: false,
-                ui_icon: Some(UiIconId::ExternalLink),
-                checkbox: None,
-            });
-            cy += row_h + gap;
+            // Card 6: Server & Config (local server only)
             if !input.is_remote {
+                let sys_card_y = cy;
+                cy += card_header_h;
+                scroll_buttons.push(ModalButtonVisual {
+                    rect: RectF::new(pad, cy, inner_w, row_h),
+                    label: t(lang, StrKey::ChromeOpenConfigToml).to_string(),
+                    target: ModalAction::OpenConfigFile,
+                    enabled: true,
+                    active: false,
+                    hovered: is_modal_hovered(input.hovered_target, &ModalAction::OpenConfigFile),
+                    danger: false,
+                    ui_icon: Some(UiIconId::ExternalLink),
+                    checkbox: None,
+                });
+                cy += row_h + gap;
                 if confirm_stop_server {
                     let half_w = ((inner_w - gap) * 0.5).max(0.0);
                     scroll_buttons.push(ModalButtonVisual {
@@ -2720,13 +2720,11 @@ fn build_settings_modal(
                     });
                 }
                 cy += row_h + pad;
-            } else {
-                cy += pad - gap;
+                scroll_cards.push(ModalSectionCard {
+                    rect: RectF::new(0.0, sys_card_y, content_w, cy - sys_card_y),
+                    title: Some(t(lang, StrKey::SettingsServerConfigCardTitle).to_string()),
+                });
             }
-            scroll_cards.push(ModalSectionCard {
-                rect: RectF::new(0.0, sys_card_y, content_w, cy - sys_card_y),
-                title: Some(t(lang, StrKey::SettingsServerConfigCardTitle).to_string()),
-            });
         }
         SettingsCategory::History => {
             let card_y = cy;
@@ -2882,7 +2880,7 @@ fn build_settings_modal(
                     rect: RectF::new(pad, cy, half_w, row_h),
                     label: t(lang, StrKey::SettingsHistoryConfirmClear).to_string(),
                     target: ModalAction::ConfirmClearHistoryCache,
-                    enabled: !input.is_remote,
+                    enabled: true,
                     active: false,
                     hovered: is_modal_hovered(
                         input.hovered_target,
@@ -2914,7 +2912,7 @@ fn build_settings_modal(
                     rect: RectF::new(pad, cy, clear_w, row_h),
                     label: clear_lbl.to_string(),
                     target: ModalAction::RequestClearHistoryCache,
-                    enabled: !input.is_remote,
+                    enabled: true,
                     active: false,
                     hovered: is_modal_hovered(
                         input.hovered_target,

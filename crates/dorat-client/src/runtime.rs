@@ -30,7 +30,8 @@ use dorat_core::icons::pick_random_workspace_icon_id;
 use dorat_core::keybindings::{KeyActionId, KeyBinding, KeyCode, KeyMods, KeybindingsConfig};
 use dorat_core::power::PowerTier;
 use dorat_core::protocol::{
-    ClientControl, ClientKind, MAX_WIRE_BATCH_FRAMES, ProtocolError, RemoteTunnelState, WireFrame,
+    ClientControl, ClientKind, MAX_WIRE_BATCH_FRAMES, ProtocolError, RemoteHostConfigPatch,
+    RemoteTunnelState, WireFrame,
 };
 use dorat_core::remote_store::load_or_create_fixed_url_identity;
 use dorat_core::security::{
@@ -1168,38 +1169,40 @@ impl ClientRuntime {
                 }
             }
             ModalAction::ToggleHistoryEnabled => {
-                let next = !view.local_config.history.enabled;
-                self.persist_and_apply_config_patch(view, ConfigPatch::HistoryEnabled(next), actions);
+                let next = !view.effective_config().history.enabled;
+                self.persist_and_apply_config_patch_routed(
+                    view,
+                    ConfigPatch::HistoryEnabled(next),
+                    outbound,
+                    actions,
+                );
             }
             ModalAction::RequestClearHistoryCache => {
-                if !view.is_remote
-                    && let ActiveModal::Settings {
-                        confirm_clear_history,
-                        ..
-                    } = &mut view.active_modal
+                if let ActiveModal::Settings {
+                    confirm_clear_history,
+                    ..
+                } = &mut view.active_modal
                 {
                     *confirm_clear_history = true;
                     view.mark_dirty();
                 }
             }
             ModalAction::ConfirmClearHistoryCache => {
-                if !view.is_remote {
-                    let lang = view.resolved_language();
-                    if let ActiveModal::Settings {
-                        confirm_clear_history,
-                        save_feedback,
-                        ..
-                    } = &mut view.active_modal
-                    {
-                        *confirm_clear_history = false;
-                        *save_feedback =
-                            Some(t(lang, StrKey::RuntimeHistoryClearRequested).to_string());
-                    }
-                    if let Ok(f) = WireFrame::client_control(&ClientControl::ClearHistoryCache) {
-                        outbound.push(f);
-                    }
-                    view.mark_dirty();
+                let lang = view.resolved_language();
+                if let ActiveModal::Settings {
+                    confirm_clear_history,
+                    save_feedback,
+                    ..
+                } = &mut view.active_modal
+                {
+                    *confirm_clear_history = false;
+                    *save_feedback =
+                        Some(t(lang, StrKey::RuntimeHistoryClearRequested).to_string());
                 }
+                if let Ok(f) = WireFrame::client_control(&ClientControl::ClearHistoryCache) {
+                    outbound.push(f);
+                }
+                view.mark_dirty();
             }
             ModalAction::CancelClearHistoryCache => {
                 if let ActiveModal::Settings {
@@ -1706,7 +1709,7 @@ impl ClientRuntime {
                 self.persist_and_apply_config_patch(view, ConfigPatch::UrlClickMode(mode), actions);
             }
             ModalAction::SaveSettings => {
-                self.commit_settings_fields(view, actions);
+                self.commit_settings_fields(view, outbound, actions);
             }
             ModalAction::ThemeBrowserFocusSearch => {
                 if let ActiveModal::ThemeBrowser { search_focused, .. } = &mut view.active_modal {
@@ -1934,16 +1937,17 @@ impl ClientRuntime {
                 actions.extend(eff.actions);
             }
             ModalAction::ToggleHistoryEncryptScrollback => {
-                let next = !view.local_config.history.encrypt_scrollback;
-                self.persist_and_apply_config_patch(
+                let next = !view.effective_config().history.encrypt_scrollback;
+                self.persist_and_apply_config_patch_routed(
                     view,
                     ConfigPatch::HistoryEncryptScrollback(next),
+                    outbound,
                     actions,
                 );
             }
             // Track 1: SSH Quick Connect Settings CRUD
             ModalAction::SaveSshHost => {
-                self.save_ssh_host_from_modal(view, actions);
+                self.save_ssh_host_from_modal(view, outbound, actions);
             }
             ModalAction::CancelEditSshHost => {
                 let lang = view.resolved_language();
@@ -1959,7 +1963,7 @@ impl ClientRuntime {
                 }
             }
             ModalAction::EditSshHost(idx) => {
-                if let Some(host) = view.local_config.ssh_hosts.get(idx).cloned()
+                if let Some(host) = view.effective_ssh_hosts().get(idx).cloned()
                     && let ActiveModal::Settings {
                         fields,
                         scroll_y,
@@ -1980,12 +1984,14 @@ impl ClientRuntime {
             }
             ModalAction::DeleteSshHost(idx) => {
                 let lang = view.resolved_language();
-                if idx < view.local_config.ssh_hosts.len() {
-                    let mut next_hosts = view.local_config.ssh_hosts.clone();
+                let current_hosts = view.effective_ssh_hosts();
+                if idx < current_hosts.len() {
+                    let mut next_hosts = current_hosts.to_vec();
                     next_hosts.remove(idx);
-                    if self.persist_and_apply_config_patch(
+                    if self.persist_and_apply_config_patch_routed(
                         view,
                         ConfigPatch::SshHosts(next_hosts),
+                        outbound,
                         actions,
                     ) {
                         if let ActiveModal::Settings { fields, .. } = &mut view.active_modal
@@ -2003,40 +2009,45 @@ impl ClientRuntime {
             }
             // Track 2: Notifications & Task Detection
             ModalAction::SetAgentNotificationPolicy(policy) => {
-                self.persist_and_apply_config_patch(
+                self.persist_and_apply_config_patch_routed(
                     view,
                     ConfigPatch::AgentNotificationPolicy(policy),
+                    outbound,
                     actions,
                 );
             }
             ModalAction::SetTaskNotificationPolicy(policy) => {
-                self.persist_and_apply_config_patch(
+                self.persist_and_apply_config_patch_routed(
                     view,
                     ConfigPatch::TaskNotificationPolicy(policy),
+                    outbound,
                     actions,
                 );
             }
             ModalAction::ToggleIncludePromptSummary => {
-                let next = !view.local_config.notifications.include_prompt_summary;
-                self.persist_and_apply_config_patch(
+                let next = !view.effective_config().notifications.include_prompt_summary;
+                self.persist_and_apply_config_patch_routed(
                     view,
                     ConfigPatch::IncludePromptSummary(next),
+                    outbound,
                     actions,
                 );
             }
             ModalAction::ToggleTaskDetectionEnabled => {
-                let next = !view.local_config.tasks.enabled;
-                self.persist_and_apply_config_patch(
+                let next = !view.effective_config().tasks.enabled;
+                self.persist_and_apply_config_patch_routed(
                     view,
                     ConfigPatch::TaskDetectionEnabled(next),
+                    outbound,
                     actions,
                 );
             }
             ModalAction::ToggleTaskFamily(family) => {
-                let next = !view.local_config.tasks.is_family_enabled(family);
-                self.persist_and_apply_config_patch(
+                let next = !view.effective_config().tasks.is_family_enabled(family);
+                self.persist_and_apply_config_patch_routed(
                     view,
                     ConfigPatch::TaskFamilyEnabled(family, next),
+                    outbound,
                     actions,
                 );
             }
@@ -2114,6 +2125,7 @@ impl ClientRuntime {
     fn save_ssh_host_from_modal(
         &self,
         view: &mut WindowSessionView,
+        outbound: &mut Vec<WireFrame>,
         actions: &mut Vec<ClientAction>,
     ) -> bool {
         let lang = view.resolved_language();
@@ -2129,7 +2141,7 @@ impl ClientRuntime {
             };
         match validate_and_normalize_ssh_host(&title_raw, &cmd_raw) {
             Ok(host) => {
-                let mut next_hosts = view.local_config.ssh_hosts.clone();
+                let mut next_hosts = view.effective_ssh_hosts().to_vec();
                 if let Some(idx) = edit_idx
                     && idx < next_hosts.len()
                 {
@@ -2137,9 +2149,10 @@ impl ClientRuntime {
                 } else {
                     next_hosts.push(host);
                 }
-                if self.persist_and_apply_config_patch(
+                if self.persist_and_apply_config_patch_routed(
                     view,
                     ConfigPatch::SshHosts(next_hosts),
+                    outbound,
                     actions,
                 ) {
                     if let ActiveModal::Settings { fields, .. } = &mut view.active_modal {
@@ -2188,11 +2201,12 @@ impl ClientRuntime {
     fn commit_settings_fields(
         &self,
         view: &mut WindowSessionView,
+        outbound: &mut Vec<WireFrame>,
         actions: &mut Vec<ClientAction>,
     ) {
         let is_remote = view.is_remote;
         let lang = view.resolved_language();
-        let current_cfg = view.local_config.clone();
+        let current_cfg = view.effective_config();
 
         // When on Settings -> SSH, skip an all-empty SSH draft cleanly; otherwise validate
         // and include the SSH host update atomically alongside any other settings patches.
@@ -2316,7 +2330,7 @@ impl ClientRuntime {
 
         match validation {
             Ok(patches) => {
-                if self.persist_and_apply_config_patches(view, &patches, actions)
+                if self.persist_and_apply_config_patches_routed(view, &patches, outbound, actions)
                     && reset_ssh_after
                     && let ActiveModal::Settings { fields, .. } = &mut view.active_modal
                 {
@@ -2564,7 +2578,7 @@ impl ClientRuntime {
             PopoverAction::ConnectSshHost(idx) => {
                 view.active_popover = PopoverKind::None;
                 view.new_tab_press = None;
-                if let Some(host) = view.local_config.ssh_hosts.get(idx).cloned() {
+                if let Some(host) = view.effective_ssh_hosts().get(idx).cloned() {
                     enqueue_create_tab_with_options(
                         view,
                         view_px,
@@ -2585,6 +2599,62 @@ impl ClientRuntime {
                 actions.extend(view.open_settings_category(SettingsCategory::Ssh).actions);
             }
         }
+    }
+
+    fn persist_and_apply_config_patch_routed(
+        &self,
+        view: &mut WindowSessionView,
+        patch: ConfigPatch,
+        outbound: &mut Vec<WireFrame>,
+        actions: &mut Vec<ClientAction>,
+    ) -> bool {
+        self.persist_and_apply_config_patches_routed(view, &[patch], outbound, actions)
+    }
+
+    fn persist_and_apply_config_patches_routed(
+        &self,
+        view: &mut WindowSessionView,
+        patches: &[ConfigPatch],
+        outbound: &mut Vec<WireFrame>,
+        actions: &mut Vec<ClientAction>,
+    ) -> bool {
+        if !view.is_remote {
+            return self.persist_and_apply_config_patches(view, patches, actions);
+        }
+
+        let mut local_patches = Vec::new();
+        let mut remote_patches = Vec::new();
+        for patch in patches {
+            if let Some(rp) = RemoteHostConfigPatch::from_config_patch(patch) {
+                remote_patches.push(rp);
+            } else {
+                local_patches.push(patch.clone());
+            }
+        }
+
+        if !local_patches.is_empty()
+            && !self.persist_and_apply_config_patches(view, &local_patches, actions)
+        {
+            return false;
+        }
+
+        if !remote_patches.is_empty() {
+            let updated_scrollback = remote_patches
+                .iter()
+                .any(|p| matches!(p, RemoteHostConfigPatch::ScrollbackMaxBytes(_)));
+            view.apply_remote_host_config_patches(&remote_patches);
+            if updated_scrollback
+                && let ActiveModal::Settings { fields, .. } = &mut view.active_modal
+            {
+                fields.scrollback_mb_initial = fields.scrollback_mb.text.clone();
+            }
+            if let Ok(frame) = WireFrame::client_control(&ClientControl::UpdateHostConfig {
+                patches: remote_patches,
+            }) {
+                outbound.push(frame);
+            }
+        }
+        true
     }
 
     fn persist_and_apply_config_patch(
@@ -3213,7 +3283,7 @@ impl ClientRuntime {
                     KeyCode::Enter => {
                         let (view_px, cell_px) = view.last_viewport_metrics();
                         let sel = view.ssh_popover_selected_index;
-                        let action = if sel < view.local_config.ssh_hosts.len() {
+                        let action = if sel < view.effective_ssh_hosts().len() {
                             PopoverAction::ConnectSshHost(sel)
                         } else {
                             PopoverAction::OpenSshSettings
@@ -3344,10 +3414,10 @@ impl ClientRuntime {
                                 )
                             ) =>
                         {
-                            self.save_ssh_host_from_modal(view, actions);
+                            self.save_ssh_host_from_modal(view, outbound, actions);
                         }
                         ActiveModal::Settings { .. } => {
-                            self.commit_settings_fields(view, actions);
+                            self.commit_settings_fields(view, outbound, actions);
                         }
                         ActiveModal::ThemeBrowser { .. } => {
                             let (view_px, cell_px) = view.last_viewport_metrics();

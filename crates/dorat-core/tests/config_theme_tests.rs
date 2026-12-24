@@ -1627,6 +1627,7 @@ fn test_web_theme_payload_and_protocol_sync() {
         server_os: Some("linux".to_string()),
         max_attachment_bytes: None,
         theme: Some(dark_payload.clone()),
+        host_config: None,
     };
     let frame = WireFrame::server_control(&welcome).unwrap();
     assert_eq!(frame.parse_server_control().unwrap(), Some(welcome));
@@ -1649,6 +1650,7 @@ fn test_web_theme_payload_and_protocol_sync() {
         server_os: None,
         max_attachment_bytes: None,
         theme: None,
+        host_config: None,
     };
     let raw_json = serde_json::to_string(&welcome_no_theme).unwrap();
     assert!(!raw_json.contains("\"theme\""));

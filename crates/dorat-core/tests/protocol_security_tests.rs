@@ -994,6 +994,7 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
             server_os: Some("macos".to_string()),
             max_attachment_bytes: Some(10 * 1024 * 1024),
             theme: None,
+            host_config: None,
         },
         ServerControl::StateSnapshot {
             workspaces: vec![Workspace {
@@ -1154,6 +1155,7 @@ fn test_control_json_roundtrip_and_authorization_helpers() {
             server_os: None,
             max_attachment_bytes: None,
             theme: None,
+            host_config: None,
         }
     );
 
@@ -2233,4 +2235,132 @@ fn test_tunnel_provider_serde_and_legacy_deserialization() {
     })
     .unwrap();
     assert_eq!(with_provider["provider"], "tunnl_gg");
+}
+
+#[test]
+fn test_remote_host_config_protocol_roundtrip_and_security_boundary() {
+    use dorat_core::config::{
+        Config, ConfigPatch, HistoryConfig, MAX_SCROLLBACK_MAX_BYTES, NotificationPolicy,
+        NotificationsConfig, SshHostConfig, TaskDetectionConfig, TaskFamily,
+    };
+    use dorat_core::protocol::{
+        ClientControl, MAX_REMOTE_SSH_HOSTS, RemoteHostConfig,
+        RemoteHostConfigPatch, ServerControl, WireFrame,
+    };
+
+    let host_cfg = RemoteHostConfig {
+        shell: Some("/bin/zsh".to_string()),
+        scrollback_max_bytes: 16 * 1024 * 1024,
+        high_output_threshold_bytes_per_sec: 128 * 1024,
+        history: HistoryConfig {
+            enabled: true,
+            encrypt_scrollback: true,
+            screen_max_lines: 8000,
+            shell_max_entries: 3000,
+        },
+        notifications: NotificationsConfig {
+            agent_policy: NotificationPolicy::BlockedAndDone,
+            task_policy: NotificationPolicy::Off,
+            include_prompt_summary: false,
+        },
+        tasks: TaskDetectionConfig {
+            enabled: true,
+            prompts: true,
+            tests: false,
+            builds: true,
+            infra: false,
+            transfers: true,
+        },
+        ssh_hosts: vec![SshHostConfig {
+            title: "Prod".to_string(),
+            command: "ssh root@prod.internal".to_string(),
+        }],
+        history_dir_display: Some("/var/lib/dorat/history".to_string()),
+    };
+
+    // Round-trip HostConfigChanged and UpdateHostConfig frames.
+    let changed = ServerControl::HostConfigChanged {
+        config: host_cfg.clone(),
+    };
+    let frame = WireFrame::server_control(&changed).unwrap();
+    assert_eq!(frame.parse_server_control().unwrap(), Some(changed));
+
+    let patches = vec![
+        RemoteHostConfigPatch::Shell(Some("/bin/bash".to_string())),
+        RemoteHostConfigPatch::ScrollbackMaxBytes(4 * 1024 * 1024),
+        RemoteHostConfigPatch::HistoryEnabled(false),
+        RemoteHostConfigPatch::HistoryEncryptScrollback(true),
+        RemoteHostConfigPatch::HistoryScreenMaxLines(2500),
+        RemoteHostConfigPatch::HistoryShellMaxEntries(1500),
+        RemoteHostConfigPatch::AgentNotificationPolicy(NotificationPolicy::Off),
+        RemoteHostConfigPatch::TaskNotificationPolicy(NotificationPolicy::BlockedAndDone),
+        RemoteHostConfigPatch::IncludePromptSummary(false),
+        RemoteHostConfigPatch::TaskDetectionEnabled(false),
+        RemoteHostConfigPatch::TaskFamilyEnabled {
+            family: TaskFamily::Builds,
+            enabled: false,
+        },
+        RemoteHostConfigPatch::SshHosts(vec![SshHostConfig {
+            title: "Staging".to_string(),
+            command: "ssh deploy@staging".to_string(),
+        }]),
+    ];
+    let update = ClientControl::UpdateHostConfig {
+        patches: patches.clone(),
+    };
+    let up_frame = WireFrame::client_control(&update).unwrap();
+    assert_eq!(up_frame.parse_client_control().unwrap(), Some(update));
+
+    // Security boundary: client-local and remote-auth patches MUST NOT convert into RemoteHostConfigPatch.
+    assert!(RemoteHostConfigPatch::from_config_patch(&ConfigPatch::RemotePassword("secret".into())).is_none());
+    assert!(RemoteHostConfigPatch::from_config_patch(&ConfigPatch::RemoteEnabled(false)).is_none());
+    assert!(RemoteHostConfigPatch::from_config_patch(&ConfigPatch::RemotePort(12345)).is_none());
+    assert!(RemoteHostConfigPatch::from_config_patch(&ConfigPatch::Theme("Dracula".into())).is_none());
+    assert!(RemoteHostConfigPatch::from_config_patch(&ConfigPatch::FontSize(18.0)).is_none());
+    assert!(RemoteHostConfigPatch::from_config_patch(&ConfigPatch::ResetAllKeybindings).is_none());
+
+    // Validation rejects control chars, out-of-range sizes, invalid SSH entries, and oversized SSH lists.
+    assert!(
+        RemoteHostConfigPatch::Shell(Some("/bin/zsh\nrm -rf /".to_string()))
+            .into_validated_config_patch()
+            .is_err()
+    );
+    assert!(
+        RemoteHostConfigPatch::ScrollbackMaxBytes(MAX_SCROLLBACK_MAX_BYTES + 1)
+            .into_validated_config_patch()
+            .is_err()
+    );
+    assert!(
+        RemoteHostConfigPatch::SshHosts(vec![SshHostConfig {
+            title: "".to_string(),
+            command: "ssh host".to_string(),
+        }])
+        .into_validated_config_patch()
+        .is_err()
+    );
+    assert!(
+        RemoteHostConfigPatch::SshHosts(
+            (0..=MAX_REMOTE_SSH_HOSTS)
+                .map(|i| SshHostConfig {
+                    title: format!("h{i}"),
+                    command: "ssh h".to_string(),
+                })
+                .collect()
+        )
+        .into_validated_config_patch()
+        .is_err()
+    );
+
+    // apply_to_config overlays A-class fields without clobbering local-only fields.
+    let mut local = Config {
+        theme: "LocalOnlyTheme".to_string(),
+        font_size: 17.5,
+        ..Default::default()
+    };
+    host_cfg.apply_to_config(&mut local);
+    assert_eq!(local.theme, "LocalOnlyTheme");
+    assert_eq!(local.font_size, 17.5);
+    assert_eq!(local.shell.as_deref(), Some("/bin/zsh"));
+    assert_eq!(local.ssh_hosts.len(), 1);
+    assert_eq!(local.ssh_hosts[0].title, "Prod");
 }

@@ -15,7 +15,7 @@ use dorat_core::attachment::{
 use dorat_core::config::{
     Config, ConfigWriteError, MAX_SSH_HOST_COMMAND_BYTES, MAX_SSH_HOST_TITLE_CHARS, RemoteConfig,
     default_config_path, effective_scrollback_max_bytes, ensure_remote_password_populated,
-    load_config_lenient,
+    load_config_lenient, update_config_in_place_batch,
 };
 use dorat_core::fixed_url::FixedUrlIdentity;
 use dorat_core::grid::{MIN_COLS, MIN_ROWS};
@@ -27,9 +27,10 @@ use dorat_core::icons::{
     DEFAULT_WORKSPACE_ICON_ID, normalize_workspace_icon_id, pick_random_workspace_icon_id,
 };
 use dorat_core::protocol::{
-    ClientControl, ClientKind, MAX_TUNNEL_LOG_ENTRIES, PROTOCOL_VERSION, RemoteTunnelState,
-    ResizeReason, ServerControl, TabGridSize, TunnelLogEntry, TunnelLogLevel, WireFrame,
-    read_ipc_frame, write_ipc_frame,
+    ClientControl, ClientKind, MAX_REMOTE_HOST_CONFIG_PATCHES, MAX_TUNNEL_LOG_ENTRIES,
+    PROTOCOL_VERSION, RemoteHostConfig, RemoteHostConfigPatch, RemoteTunnelState, ResizeReason,
+    ServerControl, TabGridSize, TunnelLogEntry, TunnelLogLevel, WireFrame, read_ipc_frame,
+    write_ipc_frame,
 };
 use dorat_core::remote_store::load_or_create_fixed_url_identity;
 use dorat_core::security::{
@@ -59,7 +60,8 @@ use crate::closed_tabs::{ClosedLocalTabs, ClosedTabEntry, is_remote_or_multiplex
 use crate::history::{CaptureCallback, CaptureOutcome, HistoryWriter, StateSaveCallback};
 use crate::http::{RemoteHttpHandle, ServerTunnelOrigin, spawn_remote_http};
 use crate::ntfy_sync::{
-    HttpsNtfyPublisher, NtfyPublisher, NtfySyncConfig, NtfySyncHandle, NtfySyncTarget,
+    HttpsNtfyPublisher, Mqtt5TlsPublisher, MqttPublisher, NtfyPublisher, NtfySyncConfig,
+    NtfySyncHandle, NtfySyncTarget,
 };
 use crate::session::{
     CONTINUATION_MAX_BYTES, ClientOutbound, ClientSender, IDLE_COMPRESS_AFTER,
@@ -335,6 +337,7 @@ pub struct ServerManager {
     tunnel_spawner: Mutex<TunnelSpawner>,
     fixed_url_identity: Mutex<Option<FixedUrlIdentity>>,
     ntfy_publisher: Mutex<Arc<dyn NtfyPublisher>>,
+    mqtt_publisher: Mutex<Option<Arc<dyn MqttPublisher>>>,
     ntfy_sync_config: Mutex<NtfySyncConfig>,
     ntfy_sync: Mutex<Option<NtfySyncHandle>>,
     config_watcher: Mutex<Option<ConfigWatcherHandle>>,
@@ -535,6 +538,7 @@ impl ServerManager {
                 tunnel_spawner: Mutex::new(tunnel_spawner),
                 fixed_url_identity: Mutex::new(None),
                 ntfy_publisher: Mutex::new(Arc::new(HttpsNtfyPublisher::default())),
+                mqtt_publisher: Mutex::new(Some(Arc::new(Mqtt5TlsPublisher::default()))),
                 ntfy_sync_config: Mutex::new(NtfySyncConfig::default()),
                 ntfy_sync: Mutex::new(None),
                 config_watcher: Mutex::new(None),
@@ -1135,11 +1139,19 @@ impl ServerManager {
             }
         }
 
-        // 4. Broadcast web theme change after auth/session revocation so kicked clients never
-        //    receive stale post-rotation control frames, then sync external theme watches.
+        // 4. Broadcast web theme & host-authoritative config changes after auth/session
+        //    revocation so kicked clients never receive stale post-rotation control frames,
+        //    then sync external theme watches.
         if old_web_theme != new_web_theme {
             self.broadcast_control(&ServerControl::ThemeChanged {
                 theme: new_web_theme,
+            });
+        }
+        let old_host_cfg = self.current_remote_host_config(&old_cfg);
+        let new_host_cfg = self.current_remote_host_config(&new_cfg);
+        if old_host_cfg != new_host_cfg {
+            self.broadcast_control(&ServerControl::HostConfigChanged {
+                config: new_host_cfg,
             });
         }
         self.sync_config_watches(&new_cfg, false);
@@ -1179,6 +1191,21 @@ impl ServerManager {
     pub fn set_ntfy_publisher(&self, publisher: Arc<dyn NtfyPublisher>) {
         *self
             .ntfy_publisher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = publisher;
+        self.stop_ntfy_sync();
+        let state = self
+            .remote_tunnel_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.sync_ntfy_for_state(&state);
+    }
+
+    /// Overrides the backup EMQX MQTT5 publisher used for dynamic fixed-URL announcements (for tests).
+    pub fn set_mqtt_publisher(&self, publisher: Option<Arc<dyn MqttPublisher>>) {
+        *self
+            .mqtt_publisher
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = publisher;
         self.stop_ntfy_sync();
@@ -1281,6 +1308,11 @@ impl ServerManager {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
+                let mqtt_publisher = self
+                    .mqtt_publisher
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 let sync_cfg = self
                     .ntfy_sync_config
                     .lock()
@@ -1297,7 +1329,13 @@ impl ServerManager {
                     return;
                 };
                 let _enter = rt.enter();
-                let handle = NtfySyncHandle::spawn(identity, publisher, sync_cfg, on_log);
+                let handle = NtfySyncHandle::spawn_with_backup(
+                    identity,
+                    publisher,
+                    mqtt_publisher,
+                    sync_cfg,
+                    on_log,
+                );
                 handle.update_target(Some(target));
                 let mut guard = self.ntfy_sync.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = Some(handle);
@@ -2356,6 +2394,18 @@ impl ServerManager {
             .is_some_and(|c| c.is_local)
     }
 
+    fn is_client_desktop(&self, client_id: u64) -> bool {
+        self.clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&client_id)
+            .is_some_and(|c| c.hello_done && c.kind.is_desktop())
+    }
+
+    fn current_remote_host_config(&self, cfg: &Config) -> RemoteHostConfig {
+        RemoteHostConfig::from_config(cfg, Some(self.opts.history_dir.display().to_string()))
+    }
+
     /// Processes a single decoded `WireFrame` received from `client_id`.
     pub async fn process_client_frame(
         self: &Arc<Self>,
@@ -2895,6 +2945,9 @@ impl ServerManager {
             ClientControl::ClearHistoryCache => {
                 self.handle_clear_history_cache(client_id).await;
             }
+            ClientControl::UpdateHostConfig { patches } => {
+                self.handle_update_host_config(client_id, patches).await;
+            }
             ClientControl::ReopenClosedTab {
                 workspace_id,
                 cols,
@@ -3021,10 +3074,11 @@ impl ServerManager {
             server_os: Some(std::env::consts::OS.to_string()),
             max_attachment_bytes: Some(MAX_ATTACHMENT_BYTES),
             theme: Some(self.resolve_web_theme(&cfg)),
+            host_config: Some(Box::new(self.current_remote_host_config(&cfg))),
         };
         sender.enqueue_control(&welcome);
         self.send_state_snapshot_to(client_id);
-        if is_local && self.is_history_encryption_paused() {
+        if self.is_client_desktop(client_id) && self.is_history_encryption_paused() {
             sender.enqueue_control(&ServerControl::HistoryEncryptionStatus { paused: true });
         }
 
@@ -3427,12 +3481,62 @@ impl ServerManager {
         }
     }
 
-    async fn handle_clear_history_cache(&self, client_id: u64) {
-        if !self.is_client_local(client_id) {
+    async fn handle_update_host_config(
+        self: &Arc<Self>,
+        client_id: u64,
+        patches: Vec<RemoteHostConfigPatch>,
+    ) {
+        if !self.is_client_desktop(client_id) {
             self.send_error_to(
                 client_id,
                 "forbidden",
-                "ClearHistoryCache is only permitted from local IPC clients",
+                "UpdateHostConfig is only permitted from desktop clients",
+            );
+            return;
+        }
+        if patches.is_empty() {
+            return;
+        }
+        if patches.len() > MAX_REMOTE_HOST_CONFIG_PATCHES {
+            self.send_error_to(
+                client_id,
+                "invalid_config",
+                format!(
+                    "UpdateHostConfig patch batch exceeds maximum ({MAX_REMOTE_HOST_CONFIG_PATCHES})"
+                ),
+            );
+            return;
+        }
+
+        let mut validated = Vec::with_capacity(patches.len());
+        for patch in patches {
+            match patch.into_validated_config_patch() {
+                Ok(cfg_patch) => validated.push(cfg_patch),
+                Err(msg) => {
+                    self.send_error_to(client_id, "invalid_config", msg);
+                    return;
+                }
+            }
+        }
+
+        let current_cfg = self.config();
+        if let Err(err) =
+            update_config_in_place_batch(&self.opts.config_path, &current_cfg, &validated)
+        {
+            tracing::warn!(error = %err, "UpdateHostConfig failed to persist config.toml");
+            self.send_error_to(client_id, "config_save_failed", err.to_string());
+            return;
+        }
+
+        self.reload_config().await;
+    }
+
+    async fn handle_clear_history_cache(&self, client_id: u64) {
+        if !self.is_client_desktop(client_id) {
+            self.send_error_to(
+                client_id,
+                "forbidden",
+                "ClearHistoryCache is only permitted from desktop clients",
             );
             return;
         }
@@ -5435,7 +5539,7 @@ impl ServerManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .filter(|c| c.hello_done && c.is_local)
+            .filter(|c| c.hello_done && c.kind.is_desktop())
             .map(|c| c.sender.clone())
             .collect();
         for sender in senders {

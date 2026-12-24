@@ -8,7 +8,21 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 /// Default public ntfy server base URL used to publish signed tunnel announcements.
-pub const DEFAULT_NTFY_BASE_URL: &str = "https://ntfy.sh";
+pub const DEFAULT_NTFY_BASE_URL: &str = "https://ntfy2.com";
+
+/// Default public EMQX MQTT 5.0 TLS broker address used as backup when `ntfy2.com` is unreachable.
+///
+/// Verified against https://www.emqx.com/zh/mqtt/public-mqtt5-broker (`broker.emqx.io`, TLS port `8883`).
+pub const DEFAULT_MQTT_BROKER_TLS_ADDR: &str = "broker.emqx.io:8883";
+
+/// Default public EMQX MQTT 5.0 WebSocket-over-TLS URL used by the LiveCodes browser bootstrap
+/// as automatic discovery fallback when `ntfy2.com` is unreachable.
+///
+/// Verified against https://www.emqx.com/zh/mqtt/public-mqtt5-broker (`wss://broker.emqx.io:8084/mqtt`).
+pub const DEFAULT_MQTT_WSS_URL: &str = "wss://broker.emqx.io:8084/mqtt";
+
+/// MQTT topic namespace prefix (`dorat/fixed-url/<topic_id>`).
+pub const MQTT_TOPIC_PREFIX: &str = "dorat/fixed-url/";
 
 /// Interval (in seconds) at which the host re-publishes its signed tunnel announcement.
 pub const NTFY_REFRESH_INTERVAL_SECS: u64 = 3600;
@@ -83,7 +97,7 @@ pub enum FixedUrlError {
     InvalidNtfyBaseUrl(String),
 }
 
-/// Persistent per-device identity used to publish signed tunnel endpoint updates to `ntfy.sh`
+/// Persistent per-device identity used to publish signed tunnel endpoint updates to `ntfy2.com`
 /// and generate a permanent, secret-free LiveCodes bootstrap URL.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FixedUrlIdentity {
@@ -105,7 +119,7 @@ impl fmt::Debug for FixedUrlIdentity {
     }
 }
 
-/// Signed tunnel endpoint record published to `ntfy.sh` as JSON.
+/// Signed tunnel endpoint record published to `ntfy2.com` as JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedTunnelAnnouncement {
     /// Schema version (always `1`).
@@ -400,6 +414,11 @@ impl FixedUrlIdentity {
         let base = normalize_ntfy_base_url(ntfy_base_url)?;
         Ok(format!("{base}/{}", self.topic_id))
     }
+
+    /// Returns the MQTT 5.0 topic used for backup signed tunnel announcements.
+    pub fn mqtt_topic(&self) -> String {
+        format!("{MQTT_TOPIC_PREFIX}{}", self.topic_id)
+    }
 }
 
 impl SignedTunnelAnnouncement {
@@ -624,13 +643,19 @@ const BOOTSTRAP_CSS: &str = r#"#dorat-boot-root{color-scheme:dark;--bg:#0d1117;-
 
 const BOOTSTRAP_BODY: &str = r#"<main id="dorat-boot-root" class="boot-wrap"><section class="boot-card" aria-label="Dorat Remote"><div class="boot-brand"><span class="boot-dot" aria-hidden="true"></span><h1 class="boot-title">Dorat Remote</h1></div><p id="dorat-boot-status" class="boot-sub">Discovering host endpoint...</p><form id="dorat-boot-form" hidden><label class="boot-label" for="dorat-boot-pw">Remote Password</label><input id="dorat-boot-pw" class="boot-input" type="password" autocomplete="current-password" placeholder="Enter remote password" required /><button id="dorat-boot-submit" class="boot-btn" type="submit">Connect</button></form><button id="dorat-boot-retry" class="boot-btn boot-btn-sec" type="button" hidden>Retry</button><p id="dorat-boot-error" class="boot-err" role="alert" hidden></p><p id="dorat-boot-meta" class="boot-meta" hidden></p></section></main>"#;
 
-fn build_bootstrap_js(topic_id: &str, public_key_b64: &str, ntfy_base_url: &str) -> String {
+fn build_bootstrap_js(
+    topic_id: &str,
+    public_key_b64: &str,
+    ntfy_base_url: &str,
+    mqtt_wss_url: &str,
+) -> String {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct BootstrapConfig<'a> {
         topic_id: &'a str,
         public_key_b64: &'a str,
         ntfy_base: &'a str,
+        mqtt_wss: &'a str,
     }
 
     let cfg_json = escape_json_for_script(
@@ -638,6 +663,7 @@ fn build_bootstrap_js(topic_id: &str, public_key_b64: &str, ntfy_base_url: &str)
             topic_id,
             public_key_b64,
             ntfy_base: ntfy_base_url,
+            mqtt_wss: mqtt_wss_url,
         })
         .expect("serialize bootstrap config"),
     );
@@ -646,9 +672,12 @@ fn build_bootstrap_js(topic_id: &str, public_key_b64: &str, ntfy_base_url: &str)
 "use strict";
 var CFG=__DORAT_CFG_JSON__;
 var DOMAIN="dorat-fixed-url-v1";
+var MQTT_TOPIC_PREFIX="dorat/fixed-url/";
 var EXP_SKEW=300;
 var TS_FUTURE_SKEW=900;
 var FETCH_TIMEOUT_MS=8000;
+var MQTT_TIMEOUT_MS=8000;
+var MQTT_RETAIN_WAIT_MS=3000;
 var AUTO_POLL_INTERVAL_MS=3000;
 var state={origin:null,canonicalUrl:null,provider:null,sessionToken:null,theme:null,hydrated:false};
 var cachedPassword=null;
@@ -831,6 +860,272 @@ async function verifyEd25519(pkBytes,msgBytes,sigBytes){
   }
   return ed25519VerifyFallback(pkBytes,msgBytes,sigBytes);
 }
+function decodeUtf8(bytes){
+  if(typeof TextDecoder==="function")return new TextDecoder().decode(bytes);
+  var out="";for(var i=0;i<bytes.length;i++)out+=String.fromCharCode(bytes[i]);
+  return out;
+}
+function formatRejectDetail(msgCount,rejected){
+  var parts=[];
+  if(rejected.json)parts.push("json="+rejected.json);
+  if(rejected.schema)parts.push("schema="+rejected.schema);
+  if(rejected.time)parts.push("time="+rejected.time);
+  if(rejected.url)parts.push("url="+rejected.url);
+  if(rejected.sig)parts.push("sig="+rejected.sig);
+  return "messages="+msgCount+(parts.length?", rejected: "+parts.join(", "):"");
+}
+async function verifyAnnouncementJson(rawJson,pkBytes,nowSec,best,rejected){
+  var ann;
+  try{ann=JSON.parse(rawJson);}catch(_e){rejected.json++;return{best:best,ok:false};}
+  if(!ann||ann.v!==1||ann.topic!==CFG.topicId){rejected.schema++;return{best:best,ok:false};}
+  if(typeof ann.provider!=="string"||!ann.provider||ann.provider.length>64||/[\s\x00-\x1f\x7f]/.test(ann.provider)){rejected.schema++;return{best:best,ok:false};}
+  if(!Number.isSafeInteger(ann.ts)||!Number.isSafeInteger(ann.exp)||ann.ts<0||ann.exp<ann.ts){rejected.schema++;return{best:best,ok:false};}
+  if(ann.exp<nowSec-EXP_SKEW||ann.ts>nowSec+TS_FUTURE_SKEW){rejected.time++;return{best:best,ok:false};}
+  var norm=normalizeTunnelUrl(ann.url);
+  if(!norm){rejected.url++;return{best:best,ok:false};}
+  var sigBytes;
+  try{sigBytes=b64uDecode(ann.sig);}catch(_e){rejected.sig++;return{best:best,ok:false};}
+  if(sigBytes.length!==64){rejected.sig++;return{best:best,ok:false};}
+  if(best&&(ann.ts<best.ts||(ann.ts===best.ts&&ann.exp<=best.exp)))return{best:best,ok:false};
+  var canonicalMsg=DOMAIN+"\n"+ann.topic+"\n"+norm.canonical+"\n"+ann.provider+"\n"+ann.ts+"\n"+ann.exp;
+  var valid=false;
+  try{valid=await verifyEd25519(pkBytes,enc.encode(canonicalMsg),sigBytes);}catch(_e){valid=false;}
+  if(valid){
+    return{best:{origin:norm.origin,canonical:norm.canonical,provider:ann.provider,ts:ann.ts,exp:ann.exp},ok:true};
+  }
+  rejected.sig++;
+  return{best:best,ok:false};
+}
+function mqttVarint(n){
+  var out=[];
+  do{var b=n&0x7f;n>>>=7;if(n>0)b|=0x80;out.push(b);}while(n>0);
+  return out;
+}
+function mqttReadVarint(buf,off){
+  var mul=1,val=0,i=off;
+  for(var n=0;n<4;n++){
+    if(i>=buf.length)return null;
+    var b=buf[i++];
+    val+=(b&0x7f)*mul;
+    if((b&0x80)===0)return{val:val,next:i};
+    mul*=128;
+  }
+  return{err:true};
+}
+function mqttStr(s){
+  var b=enc.encode(s);
+  var out=new Uint8Array(2+b.length);
+  out[0]=(b.length>>8)&255;out[1]=b.length&255;out.set(b,2);
+  return out;
+}
+function mqttConcat(parts){
+  var total=0;
+  for(var i=0;i<parts.length;i++)total+=parts[i].length;
+  var out=new Uint8Array(total),off=0;
+  for(var j=0;j<parts.length;j++){out.set(parts[j],off);off+=parts[j].length;}
+  return out;
+}
+function mqttPacket(head,body){
+  return mqttConcat([new Uint8Array([head]),new Uint8Array(mqttVarint(body.length)),body]);
+}
+function randomHex8(){
+  if(typeof crypto!=="undefined"&&typeof crypto.getRandomValues==="function"){
+    var b=new Uint8Array(4);crypto.getRandomValues(b);
+    var s="";for(var i=0;i<4;i++)s+=(b[i]<16?"0":"")+b[i].toString(16);
+    return s;
+  }
+  return Math.floor(Math.random()*0xffffffff).toString(16);
+}
+function discoverFromMqtt(pkBytes,nowSec){
+  return new Promise(function(resolve,reject){
+    var hostLabel=CFG.mqttWss;
+    try{hostLabel=new URL(CFG.mqttWss).host||hostLabel;}catch(_e){}
+    var ws=null,settled=false,subackDone=false,retainTimedOut=false,pendingVerify=0,msgCount=0;
+    var best=null,rejected={json:0,schema:0,time:0,url:0,sig:0};
+    var rxBuf=new Uint8Array(0);
+    var retainTimer=null;
+    var overallTimer=null;
+    function cleanup(){
+      if(overallTimer!==null){clearTimeout(overallTimer);overallTimer=null;}
+      if(retainTimer!==null){clearTimeout(retainTimer);retainTimer=null;}
+    }
+    function closeWs(){
+      if(!ws)return;
+      try{if(ws.readyState===1)ws.send(new Uint8Array([0xe0,0x00]));}catch(_e){}
+      try{ws.close(1000);}catch(_e){}
+    }
+    function finishOk(ep){
+      if(settled)return;settled=true;cleanup();closeWs();resolve(ep);
+    }
+    function finishErr(err){
+      if(settled)return;settled=true;cleanup();closeWs();reject(err);
+    }
+    function finishNoEp(){
+      var err=new Error("No valid signed tunnel endpoint on MQTT ("+formatRejectDetail(msgCount,rejected)+").");
+      err.code="NO_ENDPOINT";
+      finishErr(err);
+    }
+    overallTimer=setTimeout(function(){
+      if(best)finishOk(best);
+      else if(subackDone&&pendingVerify===0)finishNoEp();
+      else finishErr(new Error("MQTT discovery timed out ("+hostLabel+")"));
+    },MQTT_TIMEOUT_MS);
+    try{
+      ws=new WebSocket(CFG.mqttWss,["mqtt"]);
+      ws.binaryType="arraybuffer";
+    }catch(err){
+      finishErr(new Error("MQTT connect failed ("+hostLabel+"): "+(err&&err.message?err.message:String(err))));
+      return;
+    }
+    function handleBytes(chunk){
+      if(settled||!chunk||!chunk.length)return;
+      rxBuf=mqttConcat([rxBuf,chunk]);
+      while(rxBuf.length>=2&&!settled){
+        var head=rxBuf[0];
+        var pktType=head>>4;
+        var flags=head&0x0f;
+        var rv=mqttReadVarint(rxBuf,1);
+        if(!rv)break;
+        if(rv.err){finishErr(new Error("MQTT malformed packet ("+hostLabel+")"));return;}
+        var end=rv.next+rv.val;
+        if(rxBuf.length<end)break;
+        var body=rxBuf.subarray(rv.next,end);
+        rxBuf=rxBuf.subarray(end);
+        if(pktType===2){
+          if(body.length<2||body[1]!==0){
+            finishErr(new Error("MQTT CONNACK rejected ("+hostLabel+", rc="+(body.length>=2?body[1]:-1)+")"));
+            return;
+          }
+          var topicFilter=MQTT_TOPIC_PREFIX+CFG.topicId;
+          var subBody=mqttConcat([new Uint8Array([0,1,0]),mqttStr(topicFilter),new Uint8Array([0])]);
+          try{ws.send(mqttPacket(0x82,subBody));}catch(e){
+            finishErr(new Error("MQTT subscribe failed ("+hostLabel+"): "+(e&&e.message?e.message:String(e))));
+            return;
+          }
+        }else if(pktType===9){
+          if(body.length<3){finishErr(new Error("MQTT malformed SUBACK ("+hostLabel+")"));return;}
+          var sp=mqttReadVarint(body,2);
+          if(!sp||sp.err||sp.next+sp.val>=body.length){finishErr(new Error("MQTT malformed SUBACK ("+hostLabel+")"));return;}
+          var rc=body[sp.next+sp.val];
+          if(rc>=0x80){finishErr(new Error("MQTT SUBSCRIBE rejected ("+hostLabel+", rc="+rc+")"));return;}
+          subackDone=true;
+          var reqBody=mqttConcat([mqttStr(MQTT_TOPIC_PREFIX+CFG.topicId+"/req"),new Uint8Array([0,0x3f])]);
+          try{ws.send(mqttPacket(0x30,reqBody));}catch(_e){}
+          if(retainTimer===null){
+            retainTimer=setTimeout(function(){
+              retainTimedOut=true;
+              if(pendingVerify===0){
+                if(best)finishOk(best);
+                else finishNoEp();
+              }
+            },MQTT_RETAIN_WAIT_MS);
+          }
+        }else if(pktType===3){
+          if(body.length<2)continue;
+          var tlen=(body[0]<<8)|body[1];
+          var pos=2+tlen;
+          if(pos>body.length)continue;
+          var qos=(flags>>1)&3;
+          if(qos>0)pos+=2;
+          if(pos>=body.length)continue;
+          var pp=mqttReadVarint(body,pos);
+          if(!pp||pp.err)continue;
+          var payloadStart=pp.next+pp.val;
+          if(payloadStart>body.length)continue;
+          var payloadStr=decodeUtf8(body.subarray(payloadStart));
+          if(!payloadStr)continue;
+          msgCount++;
+          pendingVerify++;
+          (function(raw){
+            verifyAnnouncementJson(raw,pkBytes,nowSec,best,rejected).then(function(res){
+              pendingVerify--;
+              if(settled)return;
+              if(res.ok){
+                best=res.best;
+                finishOk(best);
+              }else if(subackDone&&retainTimedOut&&pendingVerify===0){
+                if(best)finishOk(best);
+                else finishNoEp();
+              }
+            },function(){
+              pendingVerify--;
+              if(!settled&&subackDone&&retainTimedOut&&pendingVerify===0){
+                if(best)finishOk(best);
+                else finishNoEp();
+              }
+            });
+          })(payloadStr);
+        }else if(pktType===14){
+          if(best)finishOk(best);
+          else if(subackDone&&pendingVerify===0)finishNoEp();
+          else finishErr(new Error("MQTT broker disconnected ("+hostLabel+")"));
+          return;
+        }
+      }
+    }
+    ws.onopen=function(){
+      if(settled)return;
+      var cid="dorat-web-"+randomHex8();
+      var connBody=mqttConcat([mqttStr("MQTT"),new Uint8Array([5,0x02,0,30,0]),mqttStr(cid)]);
+      try{ws.send(mqttPacket(0x10,connBody));}catch(e){
+        finishErr(new Error("MQTT CONNECT send failed ("+hostLabel+"): "+(e&&e.message?e.message:String(e))));
+      }
+    };
+    ws.onmessage=function(ev){
+      if(settled||!ev)return;
+      var d=ev.data;
+      if(d instanceof ArrayBuffer){handleBytes(new Uint8Array(d));}
+      else if(ArrayBuffer.isView(d)){handleBytes(new Uint8Array(d.buffer,d.byteOffset,d.byteLength));}
+      else if(d&&typeof d.arrayBuffer==="function"){
+        d.arrayBuffer().then(function(ab){handleBytes(new Uint8Array(ab));},function(){});
+      }
+    };
+    ws.onerror=function(){
+      if(best)finishOk(best);
+      else finishErr(new Error("MQTT WebSocket error ("+hostLabel+")"));
+    };
+    ws.onclose=function(ev){
+      if(settled)return;
+      if(best)finishOk(best);
+      else if(subackDone&&pendingVerify===0)finishNoEp();
+      else finishErr(new Error("MQTT connection closed ("+hostLabel+", code="+(ev?ev.code:0)+")"));
+    };
+  });
+}
+async function discoverFromNtfy(pkBytes,nowSec){
+  var pollUrl=CFG.ntfyBase.replace(/\/+$/,"")+"/"+encodeURIComponent(CFG.topicId)+"/json?poll=1&since=12h";
+  var res;
+  try{
+    res=await fetchWithTimeout(pollUrl,{cache:"no-store",mode:"cors"});
+  }catch(fetchErr){
+    var hostLabel=CFG.ntfyBase;
+    try{hostLabel=new URL(CFG.ntfyBase).host||hostLabel;}catch(_e){}
+    var msg=fetchErr&&fetchErr.message?fetchErr.message:String(fetchErr);
+    throw new Error("Discovery fetch failed ("+hostLabel+"): "+msg);
+  }
+  if(!res.ok)throw new Error("ntfy poll failed (HTTP "+res.status+")");
+  var text=await res.text();
+  var lines=text.split(/\r?\n/);
+  var best=null;
+  var msgCount=0;
+  var rejected={json:0,schema:0,time:0,url:0,sig:0};
+  for(var i=0;i<lines.length;i++){
+    var ln=lines[i].trim();
+    if(!ln)continue;
+    var evt;
+    try{evt=JSON.parse(ln);}catch(_e){continue;}
+    if(!evt||evt.event!=="message"||typeof evt.message!=="string")continue;
+    msgCount++;
+    var check=await verifyAnnouncementJson(evt.message,pkBytes,nowSec,best,rejected);
+    best=check.best;
+  }
+  if(!best){
+    var noEpErr=new Error("No valid signed tunnel endpoint found ("+formatRejectDetail(msgCount,rejected)+"). Ensure Dorat Remote Access is running.");
+    noEpErr.code="NO_ENDPOINT";
+    throw noEpErr;
+  }
+  return best;
+}
 async function discoverEndpoint(){
   var pkBytes;
   try{pkBytes=b64uDecode(CFG.publicKeyB64);}catch(_e){
@@ -843,59 +1138,35 @@ async function discoverEndpoint(){
     badLenErr.code="FATAL_CONFIG";
     throw badLenErr;
   }
-  var pollUrl=CFG.ntfyBase.replace(/\/+$/,"")+"/"+encodeURIComponent(CFG.topicId)+"/json?poll=1&since=12h";
-  var res=await fetchWithTimeout(pollUrl,{cache:"no-store",mode:"cors"});
-  if(!res.ok)throw new Error("ntfy poll failed (HTTP "+res.status+")");
-  var text=await res.text();
-  var lines=text.split(/\r?\n/);
   var nowSec=Math.floor(Date.now()/1000);
-  var best=null;
-  var msgCount=0;
-  var rejected={json:0,schema:0,time:0,url:0,sig:0};
-  for(var i=0;i<lines.length;i++){
-    var ln=lines[i].trim();
-    if(!ln)continue;
-    var evt;
-    try{evt=JSON.parse(ln);}catch(_e){continue;}
-    if(!evt||evt.event!=="message"||typeof evt.message!=="string")continue;
-    msgCount++;
-    var ann;
-    try{ann=JSON.parse(evt.message);}catch(_e){rejected.json++;continue;}
-    if(!ann||ann.v!==1||ann.topic!==CFG.topicId){rejected.schema++;continue;}
-    if(typeof ann.provider!=="string"||!ann.provider||ann.provider.length>64||/[\s\x00-\x1f\x7f]/.test(ann.provider)){rejected.schema++;continue;}
-    if(!Number.isSafeInteger(ann.ts)||!Number.isSafeInteger(ann.exp)||ann.ts<0||ann.exp<ann.ts){rejected.schema++;continue;}
-    if(ann.exp<nowSec-EXP_SKEW||ann.ts>nowSec+TS_FUTURE_SKEW){rejected.time++;continue;}
-    var norm=normalizeTunnelUrl(ann.url);
-    if(!norm){rejected.url++;continue;}
-    var sigBytes;
-    try{sigBytes=b64uDecode(ann.sig);}catch(_e){rejected.sig++;continue;}
-    if(sigBytes.length!==64){rejected.sig++;continue;}
-    if(best&&(ann.ts<best.ts||(ann.ts===best.ts&&ann.exp<=best.exp)))continue;
-    var canonicalMsg=DOMAIN+"\n"+ann.topic+"\n"+norm.canonical+"\n"+ann.provider+"\n"+ann.ts+"\n"+ann.exp;
-    var valid=false;
-    try{valid=await verifyEd25519(pkBytes,enc.encode(canonicalMsg),sigBytes);}catch(_e){valid=false;}
-    if(valid){
-      best={origin:norm.origin,canonical:norm.canonical,provider:ann.provider,ts:ann.ts,exp:ann.exp};
-    }else{
-      rejected.sig++;
+  var ntfyErr=null;
+  try{
+    return await discoverFromNtfy(pkBytes,nowSec);
+  }catch(err){
+    ntfyErr=err;
+  }
+  if(CFG.mqttWss&&typeof WebSocket==="function"){
+    try{
+      return await discoverFromMqtt(pkBytes,nowSec);
+    }catch(mqttErr){
+      if(ntfyErr&&ntfyErr.code==="NO_ENDPOINT"&&mqttErr&&mqttErr.code==="NO_ENDPOINT"){
+        throw ntfyErr;
+      }
+      var m1=ntfyErr&&ntfyErr.message?ntfyErr.message:String(ntfyErr);
+      var m2=mqttErr&&mqttErr.message?mqttErr.message:String(mqttErr);
+      throw new Error(m1+"; MQTT backup failed: "+m2);
     }
   }
-  if(!best){
-    var parts=[];
-    if(rejected.json)parts.push("json="+rejected.json);
-    if(rejected.schema)parts.push("schema="+rejected.schema);
-    if(rejected.time)parts.push("time="+rejected.time);
-    if(rejected.url)parts.push("url="+rejected.url);
-    if(rejected.sig)parts.push("sig="+rejected.sig);
-    var detail="messages="+msgCount+(parts.length?", rejected: "+parts.join(", "):"");
-    var noEpErr=new Error("No valid signed tunnel endpoint found ("+detail+"). Ensure Dorat Remote Access is running.");
-    noEpErr.code="NO_ENDPOINT";
-    throw noEpErr;
-  }
-  return best;
+  throw ntfyErr;
 }
 async function fetchStatus(origin){
-  var res=await fetchWithTimeout(origin+"/_remote/status",{cache:"no-store",mode:"cors"});
+  var res;
+  try{
+    res=await fetchWithTimeout(origin+"/_remote/status",{cache:"no-store",mode:"cors"});
+  }catch(fetchErr){
+    var msg=fetchErr&&fetchErr.message?fetchErr.message:String(fetchErr);
+    throw new Error("Tunnel host unreachable ("+origin+"): "+msg);
+  }
   if(!res.ok)throw new Error("Host status failed (HTTP "+res.status+")");
   var data=await res.json();
   if(data&&data.theme)applyTheme(data.theme);
@@ -1197,13 +1468,13 @@ initDiscovery();
 }
 
 /// Builds a complete standalone bootstrap HTML document embedding ONLY non-secret discovery
-/// parameters (`topicId`, `publicKeyB64`, `ntfyBase`).
+/// parameters (`topicId`, `publicKeyB64`, `ntfyBase`, `mqttWss`).
 pub fn build_fixed_bootstrap_html(
     topic_id: &str,
     public_key_b64: &str,
     ntfy_base_url: &str,
 ) -> String {
-    let js = build_bootstrap_js(topic_id, public_key_b64, ntfy_base_url);
+    let js = build_bootstrap_js(topic_id, public_key_b64, ntfy_base_url, DEFAULT_MQTT_WSS_URL);
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"UTF-8\" /><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover\" /><meta name=\"color-scheme\" content=\"dark light\" /><meta name=\"theme-color\" content=\"#0d1117\" /><title>Dorat Remote</title><style id=\"__dorat_boot_style__\">{BOOTSTRAP_CSS}</style></head><body>{BOOTSTRAP_BODY}<script>{js}</script></body></html>"
     )
@@ -1244,10 +1515,20 @@ pub fn build_livecodes_fixed_url(identity: &FixedUrlIdentity) -> String {
     build_livecodes_fixed_url_with_base(identity, DEFAULT_NTFY_BASE_URL)
 }
 
-/// Builds the permanent, secret-free LiveCodes URL with an explicit `ntfy_base_url`.
+/// Builds the permanent, secret-free LiveCodes URL with an explicit `ntfy_base_url`
+/// and the default EMQX MQTT5 WSS backup URL ([`DEFAULT_MQTT_WSS_URL`]).
 pub fn build_livecodes_fixed_url_with_base(
     identity: &FixedUrlIdentity,
     ntfy_base_url: &str,
+) -> String {
+    build_livecodes_fixed_url_with_endpoints(identity, ntfy_base_url, DEFAULT_MQTT_WSS_URL)
+}
+
+/// Builds the permanent, secret-free LiveCodes URL with explicit `ntfy_base_url` and `mqtt_wss_url`.
+pub fn build_livecodes_fixed_url_with_endpoints(
+    identity: &FixedUrlIdentity,
+    ntfy_base_url: &str,
+    mqtt_wss_url: &str,
 ) -> String {
     let config = LiveCodesConfig {
         title: "Dorat Remote",
@@ -1274,6 +1555,7 @@ pub fn build_livecodes_fixed_url_with_base(
                 &identity.topic_id,
                 &identity.ed25519_public_key_b64,
                 ntfy_base_url,
+                mqtt_wss_url,
             ),
         },
     };

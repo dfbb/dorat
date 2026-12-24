@@ -8676,3 +8676,195 @@ async fn test_move_tab_to_workspace_preserves_live_pty_and_persists_state() {
 
     mgr.shutdown();
 }
+
+#[tokio::test]
+async fn test_remote_host_config_sync_persistence_and_authorization() {
+    use dorat_core::config::{NotificationPolicy, SshHostConfig, TaskFamily, load_config_lenient};
+    use dorat_core::protocol::RemoteHostConfigPatch;
+
+    let tmp = TempDirGuard::new("remote-host-cfg");
+    let opts = tmp.opts();
+    let config_path = opts.config_path.clone();
+    std::fs::write(
+        &config_path,
+        r#"
+shell = "/bin/zsh"
+scrollback_max_bytes = 12582912
+
+[history]
+enabled = true
+encrypt_scrollback = false
+screen_max_lines = 6000
+shell_max_entries = 2500
+
+[notifications]
+agent_policy = "blocked_only"
+task_policy = "blocked_and_done"
+include_prompt_summary = true
+
+[tasks]
+enabled = true
+tests = true
+
+[[ssh_hosts]]
+title = "Remote Prod"
+command = "ssh deploy@prod.internal"
+"#,
+    )
+    .unwrap();
+
+    let mgr = ServerManager::new(opts.clone()).expect("ServerManager::new");
+
+    // 1. RemoteDesktop Hello receives Welcome.host_config populated from server config.toml.
+    let (rd_id, mut rd_out) = mgr.register_client(false, Some("tok-rd".to_string()));
+    mgr.process_client_control(
+        rd_id,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::RemoteDesktop,
+            vt_build_id: Some(dorat_vt::vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+            supports_compression: true,
+            initial_attach_size: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let init_ctrls = extract_controls(&drain_available_frames(&mut rd_out));
+    let welcome_hc = init_ctrls
+        .iter()
+        .find_map(|c| match c {
+            ServerControl::Welcome { host_config, .. } => host_config.as_deref().cloned(),
+            _ => None,
+        })
+        .expect("Welcome must include host_config");
+    assert_eq!(welcome_hc.shell.as_deref(), Some("/bin/zsh"));
+    assert_eq!(welcome_hc.scrollback_max_bytes, 12 * 1024 * 1024);
+    assert_eq!(welcome_hc.ssh_hosts.len(), 1);
+    assert_eq!(welcome_hc.ssh_hosts[0].title, "Remote Prod");
+    assert_eq!(
+        welcome_hc.history_dir_display.as_deref(),
+        Some(opts.history_dir.display().to_string().as_str())
+    );
+
+    // 2. Web client attempting UpdateHostConfig is rejected with `forbidden`.
+    let (web_id, mut web_out) = mgr.register_client(false, Some("tok-web".to_string()));
+    mgr.process_client_control(
+        web_id,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::Web,
+            vt_build_id: Some("web".to_string()),
+            supports_snapshot: false,
+            dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = drain_available_frames(&mut web_out);
+    mgr.process_client_control(
+        web_id,
+        ClientControl::UpdateHostConfig {
+            patches: vec![RemoteHostConfigPatch::HistoryEnabled(false)],
+        },
+    )
+    .await
+    .unwrap();
+    let web_ctrls = extract_controls(&drain_available_frames(&mut web_out));
+    assert!(
+        web_ctrls
+            .iter()
+            .any(|c| matches!(c, ServerControl::Error { code, .. } if code == "forbidden")),
+        "Web UpdateHostConfig must be rejected with forbidden; got {web_ctrls:?}"
+    );
+
+    // 3. RemoteDesktop sending invalid patch is rejected atomically without modifying config.toml.
+    mgr.process_client_control(
+        rd_id,
+        ClientControl::UpdateHostConfig {
+            patches: vec![RemoteHostConfigPatch::Shell(Some("/bin/zsh\nwhoami".into()))],
+        },
+    )
+    .await
+    .unwrap();
+    let bad_ctrls = extract_controls(&drain_available_frames(&mut rd_out));
+    assert!(
+        bad_ctrls
+            .iter()
+            .any(|c| matches!(c, ServerControl::Error { code, .. } if code == "invalid_config")),
+        "Invalid patch must return invalid_config; got {bad_ctrls:?}"
+    );
+
+    // 4. RemoteDesktop updating A-class settings persists to server config.toml and broadcasts HostConfigChanged.
+    mgr.process_client_control(
+        rd_id,
+        ClientControl::UpdateHostConfig {
+            patches: vec![
+                RemoteHostConfigPatch::Shell(Some("/bin/fish".to_string())),
+                RemoteHostConfigPatch::ScrollbackMaxBytes(4 * 1024 * 1024),
+                RemoteHostConfigPatch::HistoryEnabled(false),
+                RemoteHostConfigPatch::AgentNotificationPolicy(NotificationPolicy::Off),
+                RemoteHostConfigPatch::TaskFamilyEnabled {
+                    family: TaskFamily::Tests,
+                    enabled: false,
+                },
+                RemoteHostConfigPatch::SshHosts(vec![
+                    SshHostConfig {
+                        title: "Remote Prod".to_string(),
+                        command: "ssh deploy@prod.internal".to_string(),
+                    },
+                    SshHostConfig {
+                        title: "Remote DB".to_string(),
+                        command: "ssh db@10.0.0.5".to_string(),
+                    },
+                ]),
+            ],
+        },
+    )
+    .await
+    .unwrap();
+
+    let rd_after = extract_controls(&drain_available_frames(&mut rd_out));
+    let changed = rd_after
+        .iter()
+        .find_map(|c| match c {
+            ServerControl::HostConfigChanged { config } => Some(config.clone()),
+            _ => None,
+        })
+        .expect("UpdateHostConfig must broadcast HostConfigChanged");
+    assert_eq!(changed.shell.as_deref(), Some("/bin/fish"));
+    assert_eq!(changed.scrollback_max_bytes, 4 * 1024 * 1024);
+    assert!(!changed.history.enabled);
+    assert_eq!(changed.notifications.agent_policy, NotificationPolicy::Off);
+    assert!(!changed.tasks.tests);
+    assert_eq!(changed.ssh_hosts.len(), 2);
+    assert_eq!(changed.ssh_hosts[1].title, "Remote DB");
+
+    // Verify server config.toml persisted all updates on disk.
+    let (disk_cfg, warnings) = load_config_lenient(&config_path);
+    assert!(warnings.is_empty(), "unexpected config warnings: {warnings:?}");
+    assert_eq!(disk_cfg.shell.as_deref(), Some("/bin/fish"));
+    assert_eq!(disk_cfg.scrollback_max_bytes, 4 * 1024 * 1024);
+    assert!(!disk_cfg.history.enabled);
+    assert_eq!(disk_cfg.notifications.agent_policy, NotificationPolicy::Off);
+    assert!(!disk_cfg.tasks.tests);
+    assert_eq!(disk_cfg.ssh_hosts.len(), 2);
+
+    // 5. RemoteDesktop is authorized to run ClearHistoryCache on the host.
+    mgr.process_client_control(rd_id, ClientControl::ClearHistoryCache)
+        .await
+        .unwrap();
+    let clear_ctrls = extract_controls(&drain_available_frames(&mut rd_out));
+    assert!(
+        !clear_ctrls
+            .iter()
+            .any(|c| matches!(c, ServerControl::Error { code, .. } if code == "forbidden")),
+        "RemoteDesktop ClearHistoryCache must be permitted; got {clear_ctrls:?}"
+    );
+
+    mgr.shutdown();
+}
