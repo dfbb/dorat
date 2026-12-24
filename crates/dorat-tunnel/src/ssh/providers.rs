@@ -95,17 +95,20 @@ impl SshProviderProfile {
     }
 }
 
-/// Returns the 3 live production SSH fallback providers (`tunnl.gg`, `tunl.online`, `localhost.run`).
+/// Returns the 3 live production SSH fallback providers ordered with browser-direct
+/// (interstitial-free) providers first (`tunl.online`, `localhost.run`), keeping `tunnl.gg`
+/// (whose free tier injects a browser anti-phishing redirect that breaks cross-origin Web
+/// fetches/WSS) as the last-resort fallback.
 pub fn default_ssh_providers() -> Vec<Arc<dyn SshTunnelProvider>> {
     vec![
-        Arc::new(RusshTunnelProvider::from_profile(
-            SshProviderProfile::tunnl_gg(),
-        )),
         Arc::new(RusshTunnelProvider::from_profile(
             SshProviderProfile::tunl_online(),
         )),
         Arc::new(RusshTunnelProvider::from_profile(
             SshProviderProfile::localhost_run(),
+        )),
+        Arc::new(RusshTunnelProvider::from_profile(
+            SshProviderProfile::tunnl_gg(),
         )),
     ]
 }

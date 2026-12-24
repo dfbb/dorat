@@ -639,9 +639,9 @@ fn escape_json_for_script(value: &str) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
-const BOOTSTRAP_CSS: &str = r#"#dorat-boot-root{color-scheme:dark;--bg:#0d1117;--surface:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--accent-fg:#0d1117;--danger:#f85149;background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif}*{box-sizing:border-box}html,body{margin:0;padding:0;width:100%;height:100%;background:#0d1117;color:#e6edf3}.boot-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}.boot-card{width:100%;max-width:380px;background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:24px;box-shadow:0 16px 48px rgba(0,0,0,.38)}.boot-brand{display:flex;align-items:center;gap:10px;margin-bottom:8px}.boot-dot{width:10px;height:10px;border-radius:50%;background:var(--accent);flex:none}.boot-title{margin:0;font-size:18px;font-weight:650;letter-spacing:.2px}.boot-sub{margin:0 0 18px;color:var(--muted);font-size:13px;line-height:1.45}.boot-label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px}.boot-input{width:100%;padding:10px 12px;border-radius:9px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-size:14px;outline:none}.boot-input:focus{border-color:var(--accent)}.boot-btn{width:100%;margin-top:12px;padding:10px 14px;border:0;border-radius:9px;background:var(--accent);color:var(--accent-fg);font-size:14px;font-weight:600;cursor:pointer}.boot-btn:disabled{opacity:.55;cursor:default}.boot-btn-sec{background:transparent;color:var(--fg);border:1px solid var(--border)}.boot-err{margin:12px 0 0;color:var(--danger);font-size:13px;line-height:1.4}.boot-meta{margin:14px 0 0;font-size:11px;color:var(--muted);word-break:break-all}[hidden]{display:none!important}"#;
+const BOOTSTRAP_CSS: &str = r#"#dorat-boot-root{color-scheme:dark;--bg:#0d1117;--surface:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--accent-fg:#0d1117;--danger:#f85149;background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif}*{box-sizing:border-box}html,body{margin:0;padding:0;width:100%;height:100%;background:#0d1117;color:#e6edf3}.boot-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}.boot-card{width:100%;max-width:380px;background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:24px;box-shadow:0 16px 48px rgba(0,0,0,.38)}.boot-brand{display:flex;align-items:center;gap:10px;margin-bottom:8px}.boot-dot{width:10px;height:10px;border-radius:50%;background:var(--accent);flex:none}.boot-title{margin:0;font-size:18px;font-weight:650;letter-spacing:.2px}.boot-sub{margin:0 0 18px;color:var(--muted);font-size:13px;line-height:1.45}.boot-label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px}.boot-input{width:100%;padding:10px 12px;border-radius:9px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-size:14px;outline:none}.boot-input:focus{border-color:var(--accent)}.boot-btn{display:block;width:100%;margin-top:12px;padding:10px 14px;border:0;border-radius:9px;background:var(--accent);color:var(--accent-fg);font-size:14px;font-weight:600;text-align:center;text-decoration:none;cursor:pointer}.boot-btn:disabled{opacity:.55;cursor:default}.boot-btn-sec{background:transparent;color:var(--fg);border:1px solid var(--border)}.boot-err{margin:12px 0 0;color:var(--danger);font-size:13px;line-height:1.4}.boot-meta{margin:14px 0 0;font-size:11px;color:var(--muted);word-break:break-all}[hidden]{display:none!important}"#;
 
-const BOOTSTRAP_BODY: &str = r#"<main id="dorat-boot-root" class="boot-wrap"><section class="boot-card" aria-label="Dorat Remote"><div class="boot-brand"><span class="boot-dot" aria-hidden="true"></span><h1 class="boot-title">Dorat Remote</h1></div><p id="dorat-boot-status" class="boot-sub">Discovering host endpoint...</p><form id="dorat-boot-form" hidden><label class="boot-label" for="dorat-boot-pw">Remote Password</label><input id="dorat-boot-pw" class="boot-input" type="password" autocomplete="current-password" placeholder="Enter remote password" required /><button id="dorat-boot-submit" class="boot-btn" type="submit">Connect</button></form><button id="dorat-boot-retry" class="boot-btn boot-btn-sec" type="button" hidden>Retry</button><p id="dorat-boot-error" class="boot-err" role="alert" hidden></p><p id="dorat-boot-meta" class="boot-meta" hidden></p></section></main>"#;
+const BOOTSTRAP_BODY: &str = r#"<main id="dorat-boot-root" class="boot-wrap"><section class="boot-card" aria-label="Dorat Remote"><div class="boot-brand"><span class="boot-dot" aria-hidden="true"></span><h1 class="boot-title">Dorat Remote</h1></div><p id="dorat-boot-status" class="boot-sub">Discovering host endpoint...</p><form id="dorat-boot-form" hidden><label class="boot-label" for="dorat-boot-pw">Remote Password</label><input id="dorat-boot-pw" class="boot-input" type="password" autocomplete="current-password" placeholder="Enter remote password" required /><button id="dorat-boot-submit" class="boot-btn" type="submit">Connect</button></form><button id="dorat-boot-retry" class="boot-btn boot-btn-sec" type="button" hidden>Retry</button><a id="dorat-boot-open" class="boot-btn" target="_blank" rel="noopener noreferrer" hidden>Open Tunnel Directly</a><p id="dorat-boot-error" class="boot-err" role="alert" hidden></p><p id="dorat-boot-meta" class="boot-meta" hidden></p></section></main>"#;
 
 fn build_bootstrap_js(
     topic_id: &str,
@@ -693,12 +693,14 @@ var ui={
   pw:document.getElementById("dorat-boot-pw"),
   submit:document.getElementById("dorat-boot-submit"),
   retry:document.getElementById("dorat-boot-retry"),
+  open:document.getElementById("dorat-boot-open"),
   err:document.getElementById("dorat-boot-error"),
   meta:document.getElementById("dorat-boot-meta")
 };
 function setStatus(t){if(ui.status)ui.status.textContent=t;}
 function setError(t){if(!ui.err)return;if(t){ui.err.textContent=t;ui.err.hidden=false;}else{ui.err.textContent="";ui.err.hidden=true;}}
 function setMeta(t){if(!ui.meta)return;if(t){ui.meta.textContent=t;ui.meta.hidden=false;}else{ui.meta.textContent="";ui.meta.hidden=true;}}
+function setOpenLink(url){if(!ui.open)return;if(url){ui.open.href=url;ui.open.hidden=false;}else{ui.open.hidden=true;if(typeof ui.open.removeAttribute==="function")ui.open.removeAttribute("href");else ui.open.href="";}}
 function fetchWithTimeout(url,opts,ms){
   var timeoutMs=ms||FETCH_TIMEOUT_MS;
   if(typeof AbortController!=="function"){
@@ -1165,7 +1167,11 @@ async function fetchStatus(origin){
     res=await fetchWithTimeout(origin+"/_remote/status",{cache:"no-store",mode:"cors"});
   }catch(fetchErr){
     var msg=fetchErr&&fetchErr.message?fetchErr.message:String(fetchErr);
-    throw new Error("Tunnel host unreachable ("+origin+"): "+msg);
+    var hint=/\.tunnl\.gg$/i.test(origin)?" (tunnl.gg browser warning blocks cross-origin requests; open the tunnel directly or upgrade Dorat host)":"";
+    var e=new Error("Tunnel host unreachable ("+origin+"): "+msg+hint);
+    e.code="TUNNEL_UNREACHABLE";
+    e.tunnelOrigin=origin;
+    throw e;
   }
   if(!res.ok)throw new Error("Host status failed (HTTP "+res.status+")");
   var data=await res.json();
@@ -1390,6 +1396,7 @@ async function initDiscovery(opts){
   if(state.hydrated)return;
   if(!background){
     setError("");
+    setOpenLink("");
     ui.retry.hidden=true;
     ui.form.hidden=true;
     setStatus("Discovering host endpoint...");
@@ -1404,6 +1411,7 @@ async function initDiscovery(opts){
     setStatus("Checking host status...");
     await fetchStatus(ep.origin);
     setError("");
+    setOpenLink("");
     ui.retry.hidden=true;
     setStatus("Enter your remote password to connect.");
     ui.form.hidden=false;
@@ -1414,6 +1422,7 @@ async function initDiscovery(opts){
     state.canonicalUrl=null;
     state.provider=null;
     ui.retry.hidden=false;
+    setOpenLink(err&&err.code==="TUNNEL_UNREACHABLE"&&err.tunnelOrigin?err.tunnelOrigin:"");
     setError(err&&err.message?err.message:String(err));
     if(err&&err.code==="FATAL_CONFIG"){
       setStatus("Could not reach Dorat host.");

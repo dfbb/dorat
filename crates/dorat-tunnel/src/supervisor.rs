@@ -1880,6 +1880,17 @@ async fn abort_and_shutdown_ssh_tasks(ssh_tasks: &mut JoinSet<SshConnectAttempt>
     }
 }
 
+/// Returns `true` for SSH tunnel providers that forward browser `fetch`/CORS and WebSocket
+/// requests directly without injecting an anti-phishing browser warning redirect.
+///
+/// `tunnl.gg` free tier responds with HTTP 307/303 -> `https://tunnl.gg/#/warning?...` without
+/// `Access-Control-Allow-Origin` whenever `User-Agent` looks like a browser, breaking cross-origin
+/// LiveCodes bootstrap access even though native Dorat clients still connect. Keep `tunnl.gg` as a
+/// last-resort fallback behind `tunl.online` and `localhost.run`.
+fn is_browser_direct_ssh_provider(provider: TunnelProvider) -> bool {
+    !matches!(provider, TunnelProvider::TunnlGg)
+}
+
 async fn race_four_way(
     ctx: &mut SupervisorContext,
     timings: &SupervisorTimings,
@@ -1929,11 +1940,15 @@ async fn race_four_way(
         keepalive_max: timings.ssh_keepalive_max,
     };
     let mut ssh_tasks: JoinSet<SshConnectAttempt> = JoinSet::new();
+    let mut remaining_preferred_ssh: usize = 0;
     for provider in ssh_providers {
         let provider = Arc::clone(provider);
         let origin = Arc::clone(&ctx.origin);
         let cfg = ssh_cfg.clone();
         let kind = provider.provider();
+        if is_browser_direct_ssh_provider(kind) {
+            remaining_preferred_ssh += 1;
+        }
         ssh_tasks.spawn(async move {
             let res = provider.connect(origin, cfg).await;
             (kind, res)
@@ -1941,6 +1956,7 @@ async fn race_four_way(
     }
 
     let mut standby_ssh: Option<Box<dyn SshTunnelSession>> = None;
+    let mut standby_is_preferred = false;
     let mut standby_closed_fut: Option<SshClosedFuture> = None;
     let mut standby_dropped = false;
     let mut cf_failed: Option<TunnelError> = None;
@@ -1988,6 +2004,7 @@ async fn race_four_way(
             }
             closed_res = async { standby_closed_fut.as_mut().expect("standby guarded").await }, if standby_closed_fut.is_some() => {
                 standby_closed_fut = None;
+                standby_is_preferred = false;
                 let dropped_provider = standby_ssh
                     .as_ref()
                     .map(|s| s.provider().display_name())
@@ -2005,7 +2022,7 @@ async fn race_four_way(
                     format!("Standby SSH ({dropped_provider}) dropped during wait window: {msg}"),
                 );
                 last_ssh_err = Some(format!("{dropped_provider}: {msg}"));
-                if cf_failed.is_some() || preference_window_elapsed {
+                if (cf_failed.is_some() || preference_window_elapsed) && ssh_tasks.is_empty() {
                     abort_cf_task(&mut cf_task).await;
                     abort_and_shutdown_ssh_tasks(&mut ssh_tasks).await;
                     return build_cycle_failed(&cf_failed, &last_ssh_err);
@@ -2059,7 +2076,13 @@ async fn race_four_way(
                             ),
                         );
                         cf_failed = Some(err);
-                        if let Some(standby) = standby_ssh.take() {
+                        if standby_ssh.is_some()
+                            && (standby_is_preferred
+                                || remaining_preferred_ssh == 0
+                                || ssh_tasks.is_empty()
+                                || preference_window_elapsed)
+                        {
+                            let standby = standby_ssh.take().expect("standby checked");
                             drop(standby_closed_fut.take());
                             abort_and_shutdown_ssh_tasks(&mut ssh_tasks).await;
                             return RaceWinner::Ssh(standby);
@@ -2074,7 +2097,13 @@ async fn race_four_way(
                         ));
                         ctx.log(TunnelLogLevel::Warn, err.to_string());
                         cf_failed = Some(err);
-                        if let Some(standby) = standby_ssh.take() {
+                        if standby_ssh.is_some()
+                            && (standby_is_preferred
+                                || remaining_preferred_ssh == 0
+                                || ssh_tasks.is_empty()
+                                || preference_window_elapsed)
+                        {
+                            let standby = standby_ssh.take().expect("standby checked");
                             drop(standby_closed_fut.take());
                             abort_and_shutdown_ssh_tasks(&mut ssh_tasks).await;
                             return RaceWinner::Ssh(standby);
@@ -2088,42 +2117,106 @@ async fn race_four_way(
             joined = ssh_tasks.join_next(), if !ssh_tasks.is_empty() => {
                 match joined {
                     Some(Ok((provider, Ok(session)))) => {
-                        if standby_ssh.is_some() {
+                        let preferred = is_browser_direct_ssh_provider(provider);
+                        if preferred {
+                            remaining_preferred_ssh = remaining_preferred_ssh.saturating_sub(1);
+                        }
+                        let can_promote_now = (cf_failed.is_some() || preference_window_elapsed)
+                            && (preferred || remaining_preferred_ssh == 0 || ssh_tasks.is_empty());
+                        if preferred {
+                            if can_promote_now {
+                                drop(standby_closed_fut.take());
+                                if let Some(prev) = standby_ssh.take() {
+                                    prev.shutdown().await;
+                                }
+                                abort_cf_task(&mut cf_task).await;
+                                abort_and_shutdown_ssh_tasks(&mut ssh_tasks).await;
+                                return RaceWinner::Ssh(session);
+                            } else if standby_is_preferred {
+                                session.shutdown().await;
+                            } else {
+                                drop(standby_closed_fut.take());
+                                if let Some(prev) = standby_ssh.take() {
+                                    prev.shutdown().await;
+                                }
+                                ctx.log(
+                                    TunnelLogLevel::Info,
+                                    format!(
+                                        "Standby SSH ready via {} ({}); waiting for Cloudflare...",
+                                        provider.display_name(),
+                                        session.public_url()
+                                    ),
+                                );
+                                standby_closed_fut = Some(session.wait_closed());
+                                standby_ssh = Some(session);
+                                standby_is_preferred = true;
+                                abort_and_shutdown_ssh_tasks(&mut ssh_tasks).await;
+                            }
+                        } else if standby_ssh.is_some() {
                             session.shutdown().await;
-                        } else if cf_failed.is_some() || preference_window_elapsed {
+                        } else if can_promote_now {
                             abort_cf_task(&mut cf_task).await;
                             abort_and_shutdown_ssh_tasks(&mut ssh_tasks).await;
                             return RaceWinner::Ssh(session);
                         } else {
+                            let wait_msg = if remaining_preferred_ssh > 0 {
+                                "waiting for browser-compatible tunnel..."
+                            } else {
+                                "waiting for Cloudflare..."
+                            };
                             ctx.log(
                                 TunnelLogLevel::Info,
                                 format!(
-                                    "Standby SSH ready via {} ({}); waiting for Cloudflare...",
+                                    "Standby SSH ready via {} ({}); {wait_msg}",
                                     provider.display_name(),
                                     session.public_url()
                                 ),
                             );
                             standby_closed_fut = Some(session.wait_closed());
                             standby_ssh = Some(session);
-                            abort_and_shutdown_ssh_tasks(&mut ssh_tasks).await;
+                            standby_is_preferred = false;
+                            if remaining_preferred_ssh == 0 {
+                                abort_and_shutdown_ssh_tasks(&mut ssh_tasks).await;
+                            }
                         }
                     }
                     Some(Ok((provider, Err(err)))) => {
+                        if is_browser_direct_ssh_provider(provider) {
+                            remaining_preferred_ssh = remaining_preferred_ssh.saturating_sub(1);
+                        }
                         let msg = sanitize_log_message(&err.to_string());
                         ctx.log(
                             TunnelLogLevel::Warn,
                             format!("SSH {} failed: {msg}", provider.display_name()),
                         );
                         last_ssh_err = Some(format!("{}: {msg}", provider.display_name()));
-                        if standby_ssh.is_none() && ssh_tasks.is_empty() && cf_failed.is_some() {
-                            return build_cycle_failed(&cf_failed, &last_ssh_err);
+                        if (cf_failed.is_some() || preference_window_elapsed)
+                            && (remaining_preferred_ssh == 0 || ssh_tasks.is_empty())
+                        {
+                            if let Some(standby) = standby_ssh.take() {
+                                drop(standby_closed_fut.take());
+                                abort_cf_task(&mut cf_task).await;
+                                abort_and_shutdown_ssh_tasks(&mut ssh_tasks).await;
+                                return RaceWinner::Ssh(standby);
+                            }
+                            if ssh_tasks.is_empty() && cf_failed.is_some() {
+                                return build_cycle_failed(&cf_failed, &last_ssh_err);
+                            }
                         }
                     }
                     Some(Err(join_err)) => {
                         let msg = sanitize_log_message(&format!("SSH task failed: {join_err}"));
                         last_ssh_err = Some(msg);
-                        if standby_ssh.is_none() && ssh_tasks.is_empty() && cf_failed.is_some() {
-                            return build_cycle_failed(&cf_failed, &last_ssh_err);
+                        if (cf_failed.is_some() || preference_window_elapsed) && ssh_tasks.is_empty()
+                        {
+                            if let Some(standby) = standby_ssh.take() {
+                                drop(standby_closed_fut.take());
+                                abort_cf_task(&mut cf_task).await;
+                                return RaceWinner::Ssh(standby);
+                            }
+                            if cf_failed.is_some() {
+                                return build_cycle_failed(&cf_failed, &last_ssh_err);
+                            }
                         }
                     }
                     None => {}

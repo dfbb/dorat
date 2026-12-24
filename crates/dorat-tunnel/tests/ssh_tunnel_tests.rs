@@ -2442,6 +2442,133 @@ async fn test_race_cloudflare_dns_propagates_on_second_probe_wins_over_ssh() {
     edge_task.abort();
 }
 
+/// When Cloudflare fails and `tunnl.gg` finishes faster than `tunl.online`, the supervisor
+/// parks `tunnl.gg` as a last-resort standby and promotes the browser-direct `tunl.online`
+/// tunnel once it connects (shutting down `tunnl.gg`).
+#[tokio::test]
+async fn test_race_prefers_browser_direct_ssh_over_faster_tunnl_gg() {
+    let s_tunnl = MockSshStats::new();
+    let s_online = MockSshStats::new();
+    let s_lhr = MockSshStats::new();
+
+    let backend = Arc::new(RaceBackend {
+        provision_fn: Box::new(|_| {
+            Box::pin(async { Err(TunnelError::ProvisionNetwork("cf down".into())) })
+        }),
+        provision_calls: Arc::new(AtomicUsize::new(0)),
+        edge_addrs: vec![],
+        cert_pem: None,
+        timings: race_timings(),
+        ssh_providers: vec![
+            MockSshProvider::new(TunnelProvider::TunnlGg, Arc::clone(&s_tunnl), |_| {
+                MockSshBehavior::SucceedAfter {
+                    delay: Duration::from_millis(10),
+                    hostname: "fast-interstitial.tunnl.gg".into(),
+                    close_after: None,
+                }
+            }),
+            MockSshProvider::new(TunnelProvider::TunlOnline, Arc::clone(&s_online), |_| {
+                MockSshBehavior::SucceedAfter {
+                    delay: Duration::from_millis(55),
+                    hostname: "browser-ok.tunl.online".into(),
+                    close_after: None,
+                }
+            }),
+            MockSshProvider::new(TunnelProvider::LocalhostRun, Arc::clone(&s_lhr), |_| {
+                MockSshBehavior::SucceedAfter {
+                    delay: Duration::from_millis(250),
+                    hostname: "slower.lhr.life".into(),
+                    close_after: None,
+                }
+            }),
+        ],
+    });
+
+    let collector = EventCollector::new();
+    let handle =
+        spawn_quick_tunnel_with_backend(Arc::new(NoopOrigin), backend, collector.callback());
+
+    let connected = collector
+        .wait_for_state(Duration::from_secs(2), |s| {
+            matches!(s, RemoteTunnelState::Connected { .. })
+        })
+        .await;
+    assert!(matches!(
+        connected,
+        RemoteTunnelState::Connected {
+            provider: Some(TunnelProvider::TunlOnline),
+            ref public_url,
+            ..
+        } if public_url == "https://browser-ok.tunl.online:443"
+    ));
+    assert!(!s_tunnl.activated.load(Ordering::SeqCst));
+    assert!(s_online.activated.load(Ordering::SeqCst));
+    assert!(!s_lhr.activated.load(Ordering::SeqCst));
+
+    handle.shutdown().await;
+}
+
+/// When Cloudflare and all browser-direct SSH providers (`tunl.online`, `localhost.run`) fail,
+/// the already-connected `tunnl.gg` standby is promoted immediately as last-resort fallback.
+#[tokio::test]
+async fn test_race_falls_back_to_tunnl_gg_when_preferred_ssh_fail() {
+    let s_tunnl = MockSshStats::new();
+    let s_online = MockSshStats::new();
+    let s_lhr = MockSshStats::new();
+
+    let backend = Arc::new(RaceBackend {
+        provision_fn: Box::new(|_| {
+            Box::pin(async { Err(TunnelError::ProvisionNetwork("cf down".into())) })
+        }),
+        provision_calls: Arc::new(AtomicUsize::new(0)),
+        edge_addrs: vec![],
+        cert_pem: None,
+        timings: race_timings(),
+        ssh_providers: vec![
+            MockSshProvider::new(TunnelProvider::TunnlGg, Arc::clone(&s_tunnl), |_| {
+                MockSshBehavior::SucceedAfter {
+                    delay: Duration::from_millis(10),
+                    hostname: "last-resort.tunnl.gg".into(),
+                    close_after: None,
+                }
+            }),
+            MockSshProvider::new(TunnelProvider::TunlOnline, Arc::clone(&s_online), |_| {
+                MockSshBehavior::FailAfter {
+                    delay: Duration::from_millis(35),
+                    msg: "tunl.online down".into(),
+                }
+            }),
+            MockSshProvider::new(TunnelProvider::LocalhostRun, Arc::clone(&s_lhr), |_| {
+                MockSshBehavior::FailAfter {
+                    delay: Duration::from_millis(45),
+                    msg: "localhost.run down".into(),
+                }
+            }),
+        ],
+    });
+
+    let collector = EventCollector::new();
+    let handle =
+        spawn_quick_tunnel_with_backend(Arc::new(NoopOrigin), backend, collector.callback());
+
+    let connected = collector
+        .wait_for_state(Duration::from_secs(2), |s| {
+            matches!(s, RemoteTunnelState::Connected { .. })
+        })
+        .await;
+    assert!(matches!(
+        connected,
+        RemoteTunnelState::Connected {
+            provider: Some(TunnelProvider::TunnlGg),
+            ref public_url,
+            ..
+        } if public_url == "https://last-resort.tunnl.gg:443"
+    ));
+    assert!(s_tunnl.activated.load(Ordering::SeqCst));
+
+    handle.shutdown().await;
+}
+
 // ============================================================================
 // 4. Optional Live 3-Provider SSH Smoke Test
 // ============================================================================

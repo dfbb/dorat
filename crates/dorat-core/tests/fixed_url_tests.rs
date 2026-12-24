@@ -780,6 +780,7 @@ async function runStaleEndpointAutoPollTest() {
     "dorat-boot-pw": { value: "", focus() {} },
     "dorat-boot-submit": { disabled: false },
     "dorat-boot-retry": { hidden: true, addEventListener() {} },
+    "dorat-boot-open": { hidden: true, href: "", removeAttribute(k) { if (k === "href") this.href = ""; } },
     "dorat-boot-error": { textContent: "", hidden: true },
     "dorat-boot-meta": { textContent: "", hidden: true },
   };
@@ -840,6 +841,8 @@ async function runStaleEndpointAutoPollTest() {
   assert.equal(pollAttempt, 1);
   assert.equal(sandbox.window.__DORAT_BOOTSTRAP__.apiBase, null, "must clear stale state.origin on fetchStatus failure");
   assert.equal(els["dorat-boot-retry"].hidden, false, "retry button must stay visible while retrying");
+  assert.equal(els["dorat-boot-open"].hidden, false, "direct open button must appear when tunnel fetch fails");
+  assert.equal(els["dorat-boot-open"].href, "https://old-tunnel.trycloudflare.com", "direct open button must target discovered tunnel origin");
   assert.ok(els["dorat-boot-status"].textContent.includes("become reachable"), els["dorat-boot-status"].textContent);
   assert.deepEqual(scheduledDelays, [3000], "must auto-retry every 3000ms on transient fetchStatus failure");
 
@@ -847,6 +850,7 @@ async function runStaleEndpointAutoPollTest() {
   assert.equal(pollAttempt, 2, "must re-poll ntfy after stale fetchStatus failure");
   assert.equal(els["dorat-boot-form"].hidden, false, "login form must appear after discovering new tunnel");
   assert.equal(els["dorat-boot-retry"].hidden, true, "retry button must hide after recovery");
+  assert.equal(els["dorat-boot-open"].hidden, true, "direct open button must hide after recovery");
   assert.equal(els["dorat-boot-error"].textContent, "");
   assert.equal(sandbox.window.__DORAT_BOOTSTRAP__.apiBase, "https://new-tunnel.tunnl.gg");
 }
