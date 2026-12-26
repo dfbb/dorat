@@ -142,8 +142,8 @@ fn normalize_and_validate_asset_path(raw_path: &str) -> Option<String> {
         segments.push(seg);
     }
 
-    // Never serve test files even when DORAT_WEB_DIR points at the repository's web/ folder.
-    if segments.first().copied() == Some("test") {
+    // Never serve test or bootstrap source files even when DORAT_WEB_DIR points at the repo's web/ folder.
+    if matches!(segments.first().copied(), Some("test" | "bootstrap")) {
         return None;
     }
 

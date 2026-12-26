@@ -12,8 +12,10 @@ pub mod modals;
 pub mod render_scene;
 pub mod runtime;
 pub mod session_view;
+mod settings_panes;
 pub mod text_field;
 pub mod transport;
+pub mod view_input;
 
 pub use box_drawing::{
     BoxRect, MAX_BOX_RECTS, box_drawing_rects, is_box_drawing_or_block, is_powerline,
@@ -23,7 +25,7 @@ pub use chrome::{
     ChromeButton, ChromeLayout, ChromeViewState, EXIT_BANNER_HEIGHT, EmptyStateLayout,
     ExitBannerLayout, HitTarget, PlatformChrome, PopoverAction, PopoverKind, PopoverLayout, RectF,
     TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TabChromeItem,
-    TopBarMetrics, UiMetrics, max_visible_ssh_hosts, min_desktop_window_size,
+    TopBarMetrics, UiMetrics, ViewportGeometry, max_visible_ssh_hosts, min_desktop_window_size,
 };
 pub use content_processor::{
     CellSpan, ContentAction, ContentMatch, LocalFileContext, LogicalLineCache,
@@ -43,7 +45,7 @@ pub use modals::{
     ModalLayoutInput, ModalProgressBarVisual, ModalSectionCard, ModalSwatchCardVisual,
     ModalTextFieldVisual, RemoteLoginReturn, RemoteStopReason, SettingsCategory, SettingsFieldId,
     SettingsFields, ThemeFilter, ThemeSwatchPreview, build_theme_swatches, clamp_modal_rect,
-    compute_context_menu_layout, compute_context_menu_layout_with_workspaces, compute_modal_layout,
+    compute_modal_layout,
 };
 pub use render_scene::{
     CURSOR_BLINK_HALF_PERIOD_MS, CURSOR_BREATHING_MIN_ALPHA, CURSOR_BREATHING_PERIOD_MS, GlyphKind,
@@ -66,4 +68,8 @@ pub use text_field::{TextFieldKeyResult, TextFieldState};
 pub use transport::{
     ClientTransport, Endpoint, ReconnectPolicy, RemoteConnectStage, TransportError,
     TransportReceiver, TransportSender,
+};
+pub use view_input::{
+    ConfigCommit, ConfigCommitPostAction, FixedUrlResult, KeyDownInput, KeyOutcome, RuntimeOp,
+    WindowCommand,
 };

@@ -7,6 +7,7 @@
 
 pub mod api;
 pub mod capnp_wire;
+mod cloudflare_attempt;
 pub mod discovery;
 pub mod error;
 pub mod quic;
@@ -25,5 +26,5 @@ pub use stream::{
 };
 pub use supervisor::{
     DefaultTunnelBackend, QuickTunnelHandle, SupervisorTimings, TunnelBackend, TunnelEvent,
-    spawn_quick_tunnel, spawn_quick_tunnel_with_backend,
+    sanitize_log_message, spawn_quick_tunnel, spawn_quick_tunnel_with_backend,
 };

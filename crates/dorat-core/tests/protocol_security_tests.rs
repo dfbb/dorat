@@ -2244,7 +2244,7 @@ fn test_remote_host_config_protocol_roundtrip_and_security_boundary() {
         NotificationsConfig, SshHostConfig, TaskDetectionConfig, TaskFamily,
     };
     use dorat_core::protocol::{
-        ClientControl, MAX_REMOTE_SSH_HOSTS, RemoteHostConfig,
+        ClientControl, HostConfigPatchError, MAX_REMOTE_SSH_HOSTS, RemoteHostConfig,
         RemoteHostConfigPatch, ServerControl, WireFrame,
     };
 
@@ -2320,25 +2320,28 @@ fn test_remote_host_config_protocol_roundtrip_and_security_boundary() {
     assert!(RemoteHostConfigPatch::from_config_patch(&ConfigPatch::ResetAllKeybindings).is_none());
 
     // Validation rejects control chars, out-of-range sizes, invalid SSH entries, and oversized SSH lists.
-    assert!(
+    assert_eq!(
         RemoteHostConfigPatch::Shell(Some("/bin/zsh\nrm -rf /".to_string()))
-            .into_validated_config_patch()
-            .is_err()
+            .validate()
+            .unwrap_err(),
+        HostConfigPatchError::ShellControlChars
     );
-    assert!(
+    assert_eq!(
         RemoteHostConfigPatch::ScrollbackMaxBytes(MAX_SCROLLBACK_MAX_BYTES + 1)
-            .into_validated_config_patch()
-            .is_err()
+            .validate()
+            .unwrap_err(),
+        HostConfigPatchError::ScrollbackTooLarge
     );
-    assert!(
+    assert_eq!(
         RemoteHostConfigPatch::SshHosts(vec![SshHostConfig {
             title: "".to_string(),
             command: "ssh host".to_string(),
         }])
-        .into_validated_config_patch()
-        .is_err()
+        .validate()
+        .unwrap_err(),
+        HostConfigPatchError::InvalidSshHost(dorat_core::config::SshHostValidationError::Empty)
     );
-    assert!(
+    assert_eq!(
         RemoteHostConfigPatch::SshHosts(
             (0..=MAX_REMOTE_SSH_HOSTS)
                 .map(|i| SshHostConfig {
@@ -2347,8 +2350,9 @@ fn test_remote_host_config_protocol_roundtrip_and_security_boundary() {
                 })
                 .collect()
         )
-        .into_validated_config_patch()
-        .is_err()
+        .validate()
+        .unwrap_err(),
+        HostConfigPatchError::TooManySshHosts
     );
 
     // apply_to_config overlays A-class fields without clobbering local-only fields.
@@ -2363,4 +2367,371 @@ fn test_remote_host_config_protocol_roundtrip_and_security_boundary() {
     assert_eq!(local.shell.as_deref(), Some("/bin/zsh"));
     assert_eq!(local.ssh_hosts.len(), 1);
     assert_eq!(local.ssh_hosts[0].title, "Prod");
+}
+
+#[test]
+fn test_host_config_patch_error_display_matches_v0_1_12() {
+    use dorat_core::config::{
+        MAX_HISTORY_SCREEN_MAX_LINES, MAX_HISTORY_SHELL_MAX_ENTRIES, MAX_SCROLLBACK_MAX_BYTES,
+        SshHostValidationError,
+    };
+    use dorat_core::protocol::{
+        HostConfigPatchError, MAX_REMOTE_HOST_CONFIG_PATCHES, MAX_REMOTE_SHELL_PATH_BYTES,
+        MAX_REMOTE_SSH_HOSTS,
+    };
+
+    assert_eq!(
+        HostConfigPatchError::ShellTooLong.to_string(),
+        format!("shell path exceeds maximum length ({MAX_REMOTE_SHELL_PATH_BYTES} bytes)")
+    );
+    assert_eq!(
+        HostConfigPatchError::ShellControlChars.to_string(),
+        "shell path must not contain control characters"
+    );
+    assert_eq!(
+        HostConfigPatchError::ScrollbackTooLarge.to_string(),
+        format!("scrollback_max_bytes exceeds maximum ({MAX_SCROLLBACK_MAX_BYTES})")
+    );
+    assert_eq!(
+        HostConfigPatchError::HistoryScreenLinesTooLarge.to_string(),
+        format!("history.screen_max_lines exceeds maximum ({MAX_HISTORY_SCREEN_MAX_LINES})")
+    );
+    assert_eq!(
+        HostConfigPatchError::HistoryShellEntriesTooLarge.to_string(),
+        format!("history.shell_max_entries exceeds maximum ({MAX_HISTORY_SHELL_MAX_ENTRIES})")
+    );
+    assert_eq!(
+        HostConfigPatchError::TooManySshHosts.to_string(),
+        format!("ssh_hosts exceeds maximum count ({MAX_REMOTE_SSH_HOSTS})")
+    );
+    assert_eq!(
+        HostConfigPatchError::InvalidSshHost(SshHostValidationError::InvalidChars).to_string(),
+        "invalid ssh host entry: InvalidChars"
+    );
+    assert_eq!(
+        HostConfigPatchError::BatchTooLarge.to_string(),
+        format!("UpdateHostConfig patch batch exceeds maximum ({MAX_REMOTE_HOST_CONFIG_PATCHES})")
+    );
+}
+
+#[test]
+fn test_host_config_patch_validate_batch_and_normalization() {
+    use dorat_core::config::{
+        MAX_HISTORY_SCREEN_MAX_LINES, MAX_HISTORY_SHELL_MAX_ENTRIES, SshHostConfig,
+        SshHostValidationError,
+    };
+    use dorat_core::protocol::{
+        HostConfigPatchError, MAX_REMOTE_HOST_CONFIG_PATCHES, MAX_REMOTE_SHELL_PATH_BYTES,
+        RemoteHostConfigPatch,
+    };
+
+    assert_eq!(
+        RemoteHostConfigPatch::Shell(Some("a".repeat(MAX_REMOTE_SHELL_PATH_BYTES + 1)))
+            .validate()
+            .unwrap_err(),
+        HostConfigPatchError::ShellTooLong
+    );
+    assert_eq!(
+        RemoteHostConfigPatch::HistoryScreenMaxLines(MAX_HISTORY_SCREEN_MAX_LINES + 1)
+            .validate()
+            .unwrap_err(),
+        HostConfigPatchError::HistoryScreenLinesTooLarge
+    );
+    assert_eq!(
+        RemoteHostConfigPatch::HistoryShellMaxEntries(MAX_HISTORY_SHELL_MAX_ENTRIES + 1)
+            .validate()
+            .unwrap_err(),
+        HostConfigPatchError::HistoryShellEntriesTooLarge
+    );
+    assert_eq!(
+        RemoteHostConfigPatch::SshHosts(vec![SshHostConfig {
+            title: "bad\nname".to_string(),
+            command: "ssh host".to_string(),
+        }])
+        .validate()
+        .unwrap_err(),
+        HostConfigPatchError::InvalidSshHost(SshHostValidationError::InvalidChars)
+    );
+
+    let normalized_shell = RemoteHostConfigPatch::Shell(Some("  /bin/fish  ".to_string()))
+        .validate()
+        .unwrap()
+        .into_wire_patch();
+    assert_eq!(
+        normalized_shell,
+        RemoteHostConfigPatch::Shell(Some("/bin/fish".to_string()))
+    );
+
+    let empty_shell = RemoteHostConfigPatch::Shell(Some("   ".to_string()))
+        .validate()
+        .unwrap()
+        .into_wire_patch();
+    assert_eq!(empty_shell, RemoteHostConfigPatch::Shell(None));
+
+    let oversized_batch = (0..=MAX_REMOTE_HOST_CONFIG_PATCHES)
+        .map(|_| RemoteHostConfigPatch::HistoryEnabled(true))
+        .collect();
+    assert_eq!(
+        RemoteHostConfigPatch::validate_batch(oversized_batch).unwrap_err(),
+        HostConfigPatchError::BatchTooLarge
+    );
+
+    let first_err = RemoteHostConfigPatch::validate_batch(vec![
+        RemoteHostConfigPatch::HistoryEnabled(true),
+        RemoteHostConfigPatch::Shell(Some("/bin/sh\x07".to_string())),
+        RemoteHostConfigPatch::ScrollbackMaxBytes(usize::MAX),
+    ])
+    .unwrap_err();
+    assert_eq!(first_err, HostConfigPatchError::ShellControlChars);
+}
+
+#[test]
+fn test_host_config_patch_optimistic_apply_commutes_with_toml_persist_reload() {
+    use dorat_core::config::{
+        Config, MAX_HISTORY_SCREEN_MAX_LINES, MAX_HISTORY_SHELL_MAX_ENTRIES,
+        MAX_SCROLLBACK_MAX_BYTES, MAX_SSH_HOST_COMMAND_BYTES, MAX_SSH_HOST_TITLE_CHARS,
+        NotificationPolicy, SshHostConfig, TaskFamily, load_config_lenient,
+        update_config_in_place_batch,
+    };
+    use dorat_core::protocol::{
+        MAX_REMOTE_SHELL_PATH_BYTES, RemoteHostConfig, RemoteHostConfigPatch,
+    };
+
+    struct XorShift64(u64);
+    impl XorShift64 {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn gen_range(&mut self, upper: usize) -> usize {
+            (self.next_u64() as usize) % upper
+        }
+        fn gen_bool(&mut self) -> bool {
+            self.next_u64() & 1 == 1
+        }
+    }
+
+    const ALPHABET: &[char] = &[
+        'a', 'Z', '0', '/', '-', '_', '.', ':', '@', ' ', '"', '\'', '\\', '#', '[', ']', '=',
+        'é', '中',
+    ];
+
+    fn gen_printable_string(
+        rng: &mut XorShift64,
+        max_bytes: usize,
+        max_chars: usize,
+        require_non_empty_trim: bool,
+    ) -> String {
+        let target_chars = if require_non_empty_trim {
+            1 + rng.gen_range(max_chars.min(48))
+        } else {
+            rng.gen_range(max_chars.min(48) + 1)
+        };
+        let mut s = String::new();
+        for _ in 0..target_chars {
+            let ch = ALPHABET[rng.gen_range(ALPHABET.len())];
+            if s.len() + ch.len_utf8() > max_bytes {
+                break;
+            }
+            s.push(ch);
+        }
+        if require_non_empty_trim && s.trim().is_empty() {
+            s = "h".to_string();
+        }
+        if rng.gen_bool() && s.len() + 4 <= max_bytes && s.chars().count() + 4 <= max_chars {
+            s = format!("  {s}  ");
+        }
+        s
+    }
+
+    fn gen_usize_bound(rng: &mut XorShift64, max: usize) -> usize {
+        match rng.gen_range(5) {
+            0 => 0,
+            1 => 1,
+            2 => max.saturating_sub(1),
+            3 => max,
+            _ => rng.gen_range(max + 1),
+        }
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "dorat-hc-commute-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cfg_path = tmp_dir.join("config.toml");
+
+    const SEED: u64 = 0xD04A_7C0F_1690_A5E5;
+    const SEQUENCES: usize = 256;
+    let mut rng = XorShift64(SEED);
+
+    let mut base_cfg = Config::default();
+    base_cfg.shell = Some("/bin/sh".to_string());
+    let mut optimistic = RemoteHostConfig::from_config(&base_cfg, None);
+    let mut disk_cfg = base_cfg;
+
+    let mut seen_variants: u16 = 0;
+    let mut seen_families: u8 = 0;
+    let mut seen_agent_policies: u8 = 0;
+    let mut seen_task_policies: u8 = 0;
+    let mut seen_shell_none = false;
+    let mut seen_shell_whitespace = false;
+    let mut seen_shell_some = false;
+    let mut seen_ssh_empty = false;
+    let mut seen_ssh_non_empty = false;
+
+    for seq_idx in 0..SEQUENCES {
+        let batch_len = 1 + rng.gen_range(6);
+        let mut raw_batch = Vec::with_capacity(batch_len);
+        for _ in 0..batch_len {
+            let kind = rng.gen_range(12);
+            seen_variants |= 1u16 << kind;
+            let patch = match kind {
+                0 => match rng.gen_range(5) {
+                    0 => {
+                        seen_shell_none = true;
+                        RemoteHostConfigPatch::Shell(None)
+                    }
+                    1 => {
+                        seen_shell_whitespace = true;
+                        RemoteHostConfigPatch::Shell(Some("   ".to_string()))
+                    }
+                    2 => {
+                        seen_shell_some = true;
+                        RemoteHostConfigPatch::Shell(Some(format!(
+                            "  {}  ",
+                            "a".repeat(MAX_REMOTE_SHELL_PATH_BYTES)
+                        )))
+                    }
+                    _ => {
+                        let s = gen_printable_string(
+                            &mut rng,
+                            MAX_REMOTE_SHELL_PATH_BYTES,
+                            MAX_REMOTE_SHELL_PATH_BYTES,
+                            true,
+                        );
+                        seen_shell_some = true;
+                        RemoteHostConfigPatch::Shell(Some(s))
+                    }
+                },
+                1 => RemoteHostConfigPatch::ScrollbackMaxBytes(gen_usize_bound(
+                    &mut rng,
+                    MAX_SCROLLBACK_MAX_BYTES,
+                )),
+                2 => RemoteHostConfigPatch::HistoryEnabled(rng.gen_bool()),
+                3 => RemoteHostConfigPatch::HistoryEncryptScrollback(rng.gen_bool()),
+                4 => RemoteHostConfigPatch::HistoryScreenMaxLines(gen_usize_bound(
+                    &mut rng,
+                    MAX_HISTORY_SCREEN_MAX_LINES,
+                )),
+                5 => RemoteHostConfigPatch::HistoryShellMaxEntries(gen_usize_bound(
+                    &mut rng,
+                    MAX_HISTORY_SHELL_MAX_ENTRIES,
+                )),
+                6 => {
+                    let idx = rng.gen_range(NotificationPolicy::ALL.len());
+                    seen_agent_policies |= 1u8 << idx;
+                    RemoteHostConfigPatch::AgentNotificationPolicy(NotificationPolicy::ALL[idx])
+                }
+                7 => {
+                    let idx = rng.gen_range(NotificationPolicy::ALL.len());
+                    seen_task_policies |= 1u8 << idx;
+                    RemoteHostConfigPatch::TaskNotificationPolicy(NotificationPolicy::ALL[idx])
+                }
+                8 => RemoteHostConfigPatch::IncludePromptSummary(rng.gen_bool()),
+                9 => RemoteHostConfigPatch::TaskDetectionEnabled(rng.gen_bool()),
+                10 => {
+                    let idx = rng.gen_range(TaskFamily::ALL.len());
+                    seen_families |= 1u8 << idx;
+                    RemoteHostConfigPatch::TaskFamilyEnabled {
+                        family: TaskFamily::ALL[idx],
+                        enabled: rng.gen_bool(),
+                    }
+                }
+                11 => {
+                    let count = match rng.gen_range(8) {
+                        0 => 0,
+                        1 => 1,
+                        _ => 2 + rng.gen_range(5),
+                    };
+                    if count == 0 {
+                        seen_ssh_empty = true;
+                    } else {
+                        seen_ssh_non_empty = true;
+                    }
+                    let mut hosts = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        hosts.push(SshHostConfig {
+                            title: gen_printable_string(
+                                &mut rng,
+                                MAX_SSH_HOST_TITLE_CHARS * 4,
+                                MAX_SSH_HOST_TITLE_CHARS,
+                                true,
+                            ),
+                            command: gen_printable_string(
+                                &mut rng,
+                                MAX_SSH_HOST_COMMAND_BYTES,
+                                MAX_SSH_HOST_COMMAND_BYTES,
+                                true,
+                            ),
+                        });
+                    }
+                    RemoteHostConfigPatch::SshHosts(hosts)
+                }
+                _ => unreachable!(),
+            };
+            raw_batch.push(patch);
+        }
+
+        let validated_batch = RemoteHostConfigPatch::validate_batch(raw_batch.clone())
+            .unwrap_or_else(|err| {
+                panic!("seed={SEED:#x} seq={seq_idx}: unexpected validation error {err:?} for {raw_batch:?}")
+            });
+        let mut cfg_patches = Vec::with_capacity(validated_batch.len());
+        for validated in validated_batch {
+            optimistic.apply_patch(&validated);
+            cfg_patches.push(validated.into_config_patch());
+        }
+        update_config_in_place_batch(&cfg_path, &disk_cfg, &cfg_patches).unwrap();
+        let (reloaded, warnings) = load_config_lenient(&cfg_path);
+        assert!(
+            warnings.is_empty(),
+            "seed={SEED:#x} seq={seq_idx}: unexpected warnings {warnings:?} for {raw_batch:?}"
+        );
+        disk_cfg = reloaded;
+        assert_eq!(
+            optimistic,
+            RemoteHostConfig::from_config(&disk_cfg, None),
+            "seed={SEED:#x} seq={seq_idx}: optimistic apply must commute with TOML persist + reload for {raw_batch:?}"
+        );
+    }
+
+    assert_eq!(seen_variants, (1u16 << 12) - 1, "all 12 patch variants must be covered");
+    assert_eq!(
+        seen_families,
+        (1u8 << TaskFamily::ALL.len()) - 1,
+        "all 5 TaskFamily variants must be covered"
+    );
+    assert_eq!(
+        seen_agent_policies,
+        (1u8 << NotificationPolicy::ALL.len()) - 1,
+        "all agent NotificationPolicy variants must be covered"
+    );
+    assert_eq!(
+        seen_task_policies,
+        (1u8 << NotificationPolicy::ALL.len()) - 1,
+        "all task NotificationPolicy variants must be covered"
+    );
+    assert!(seen_shell_none && seen_shell_whitespace && seen_shell_some);
+    assert!(seen_ssh_empty && seen_ssh_non_empty);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

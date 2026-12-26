@@ -1442,3 +1442,443 @@ async fn live_quick_tunnel_smoke() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_cloudflare_only_dns_nxdomain_reprovisions() {
+    struct DnsScriptedBackend {
+        provision_calls: Arc<AtomicUsize>,
+        dns_calls: Arc<AtomicUsize>,
+        edge_addr: SocketAddr,
+        cert_pem: Vec<u8>,
+        timings: SupervisorTimings,
+    }
+    impl TunnelBackend for DnsScriptedBackend {
+        fn provision(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<QuickTunnelCredentials, TunnelError>> + Send>>
+        {
+            let n = self.provision_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let host = format!("dns-{n}.trycloudflare.com");
+            Box::pin(async move { Ok(sample_creds(&host, 0x80 + n as u8)) })
+        }
+        fn discover_edge_addrs(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, TunnelError>> + Send>> {
+            let addr = self.edge_addr;
+            Box::pin(async move { Ok(vec![addr]) })
+        }
+        fn extra_root_certs_pem(&self) -> Option<Vec<u8>> {
+            Some(self.cert_pem.clone())
+        }
+        fn timings(&self) -> SupervisorTimings {
+            self.timings.clone()
+        }
+        fn verify_public_dns_enabled(&self) -> bool {
+            true
+        }
+        fn probe_public_hostname_dns(
+            &self,
+            hostname: &str,
+            _attempt: usize,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, TunnelError>> + Send>> {
+            self.dns_calls.fetch_add(1, Ordering::SeqCst);
+            let ok = hostname.starts_with("dns-2.");
+            Box::pin(async move { Ok(ok) })
+        }
+    }
+
+    let cert = generate_mock_edge_cert();
+    let (live_ep, live_addr) = bind_mock_edge_endpoint(cert.server_config);
+    let edge_task = tokio::spawn(async move {
+        for i in 0..2 {
+            let conn = live_ep.accept().await.unwrap().await.unwrap();
+            let (mut s, mut r) = conn.accept_bi().await.unwrap();
+            let _ = perform_mock_control_handshake(
+                &mut s,
+                &mut r,
+                ConnectionResponse::ConnectionDetails(ConnectionDetails {
+                    uuid: vec![0x81 + i; 16],
+                    location_name: "SJC".to_string(),
+                    tunnel_is_remotely_managed: false,
+                }),
+            )
+            .await;
+            let _ = conn.closed().await;
+        }
+    });
+
+    let provision_calls = Arc::new(AtomicUsize::new(0));
+    let dns_calls = Arc::new(AtomicUsize::new(0));
+    let mut timings = fast_timings();
+    timings.public_dns_initial_delay = Duration::from_millis(5);
+    timings.public_dns_poll_interval = Duration::from_millis(10);
+    timings.public_dns_timeout = Duration::from_millis(35);
+
+    let backend = Arc::new(DnsScriptedBackend {
+        provision_calls: Arc::clone(&provision_calls),
+        dns_calls: Arc::clone(&dns_calls),
+        edge_addr: live_addr,
+        cert_pem: cert.cert_pem,
+        timings,
+    });
+
+    let collector = EventCollector::new();
+    let handle =
+        spawn_quick_tunnel_with_backend(Arc::new(TestOrigin), backend, collector.callback());
+
+    let connected = collector
+        .wait_for_state(Duration::from_secs(3), |s| {
+            matches!(s, RemoteTunnelState::Connected { .. })
+        })
+        .await;
+    assert_eq!(
+        connected,
+        RemoteTunnelState::Connected {
+            provider: Some(dorat_core::protocol::TunnelProvider::Cloudflare),
+            public_url: "https://dns-2.trycloudflare.com:443".to_string(),
+            edge_colo: Some("SJC".to_string()),
+            rtt_ms: match connected {
+                RemoteTunnelState::Connected { rtt_ms, .. } => rtt_ms,
+                _ => None,
+            },
+        }
+    );
+    assert!(provision_calls.load(Ordering::SeqCst) >= 2);
+    assert!(dns_calls.load(Ordering::SeqCst) >= 2);
+
+    handle.shutdown().await;
+    edge_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_multi_provider_second_batch_edge_rotation() {
+    struct FailingSshProvider;
+    impl dorat_tunnel::SshTunnelProvider for FailingSshProvider {
+        fn provider(&self) -> dorat_core::protocol::TunnelProvider {
+            dorat_core::protocol::TunnelProvider::TunlOnline
+        }
+        fn connect(
+            &self,
+            _origin: Arc<dyn TunnelOrigin>,
+            _cfg: dorat_tunnel::SshTunnelConfig,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Box<dyn dorat_tunnel::SshTunnelSession>, TunnelError>>
+                    + Send,
+            >,
+        > {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                Err(TunnelError::SshConnect("slow ssh fail".into()))
+            })
+        }
+    }
+
+    struct MultiBatchBackend {
+        provision_calls: Arc<AtomicUsize>,
+        edge_addrs: Vec<SocketAddr>,
+        cert_pem: Vec<u8>,
+        timings: SupervisorTimings,
+    }
+    impl TunnelBackend for MultiBatchBackend {
+        fn provision(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<QuickTunnelCredentials, TunnelError>> + Send>>
+        {
+            self.provision_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(sample_creds("batch2-multi.trycloudflare.com", 0x91)) })
+        }
+        fn discover_edge_addrs(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, TunnelError>> + Send>> {
+            let addrs = self.edge_addrs.clone();
+            Box::pin(async move { Ok(addrs) })
+        }
+        fn ssh_providers(&self) -> Vec<Arc<dyn dorat_tunnel::SshTunnelProvider>> {
+            vec![Arc::new(FailingSshProvider)]
+        }
+        fn extra_root_certs_pem(&self) -> Option<Vec<u8>> {
+            Some(self.cert_pem.clone())
+        }
+        fn timings(&self) -> SupervisorTimings {
+            self.timings.clone()
+        }
+    }
+
+    let cert = generate_mock_edge_cert();
+    let blackholes: Vec<std::net::UdpSocket> = (0..4)
+        .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").expect("bind blackhole udp"))
+        .collect();
+    let mut edge_addrs: Vec<SocketAddr> = blackholes
+        .iter()
+        .map(|s| s.local_addr().expect("blackhole addr"))
+        .collect();
+    let (live_ep, live_addr) = bind_mock_edge_endpoint(cert.server_config);
+    edge_addrs.push(live_addr);
+
+    let edge_task = tokio::spawn(async move {
+        let conn = live_ep.accept().await.unwrap().await.unwrap();
+        let (mut s, mut r) = conn.accept_bi().await.unwrap();
+        let _ = perform_mock_control_handshake(
+            &mut s,
+            &mut r,
+            ConnectionResponse::ConnectionDetails(ConnectionDetails {
+                uuid: vec![0x91; 16],
+                location_name: "FRA".to_string(),
+                tunnel_is_remotely_managed: false,
+            }),
+        )
+        .await;
+        let _ = conn.closed().await;
+    });
+
+    let provision_calls = Arc::new(AtomicUsize::new(0));
+    let mut timings = fast_timings();
+    timings.quic_handshake_timeout = Duration::from_millis(80);
+    timings.edge_race_stagger = Duration::from_millis(5);
+    timings.cloudflare_preference_window = Duration::from_secs(2);
+
+    let backend = Arc::new(MultiBatchBackend {
+        provision_calls: Arc::clone(&provision_calls),
+        edge_addrs,
+        cert_pem: cert.cert_pem,
+        timings,
+    });
+
+    let collector = EventCollector::new();
+    let handle =
+        spawn_quick_tunnel_with_backend(Arc::new(TestOrigin), backend, collector.callback());
+
+    let connected = collector
+        .wait_for_state(Duration::from_secs(3), |s| {
+            matches!(s, RemoteTunnelState::Connected { .. })
+        })
+        .await;
+    assert!(matches!(
+        connected,
+        RemoteTunnelState::Connected {
+            provider: Some(dorat_core::protocol::TunnelProvider::Cloudflare),
+            edge_colo: Some(ref colo),
+            ..
+        } if colo == "FRA"
+    ));
+    assert_eq!(provision_calls.load(Ordering::SeqCst), 1);
+
+    handle.shutdown().await;
+    edge_task.await.unwrap();
+    drop(blackholes);
+}
+
+#[tokio::test]
+async fn test_permanent_registration_rejection_enters_error_and_waits_for_retry() {
+    let cert = generate_mock_edge_cert();
+    let (live_ep, live_addr) = bind_mock_edge_endpoint(cert.server_config);
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let edge_task = tokio::spawn(async move {
+        for idx in 0..4 {
+            let incoming = tokio::select! {
+                biased;
+                _ = stop_rx.changed() => break,
+                res = tokio::time::timeout(Duration::from_secs(2), live_ep.accept()) => match res {
+                    Ok(Some(incoming)) => incoming,
+                    _ => break,
+                },
+            };
+            let conn = tokio::select! {
+                biased;
+                _ = stop_rx.changed() => break,
+                res = incoming => match res {
+                    Ok(conn) => conn,
+                    Err(_) if idx == 3 => break,
+                    Err(e) => panic!("accept mock edge conn {idx}: {e}"),
+                },
+            };
+            let (mut s, mut r) = tokio::select! {
+                biased;
+                _ = stop_rx.changed() => break,
+                res = conn.accept_bi() => match res {
+                    Ok(bi) => bi,
+                    Err(_) if idx == 3 => break,
+                    Err(e) => panic!("accept mock edge bi {idx}: {e}"),
+                },
+            };
+            let reg_resp = ConnectionResponse::Error(dorat_tunnel::capnp_wire::ConnectionError {
+                cause: "invalid tunnel token".to_string(),
+                retry_after_ns: 0,
+                should_retry: false,
+            });
+            if idx < 3 {
+                let _ = perform_mock_control_handshake(&mut s, &mut r, reg_resp).await;
+                let _ = conn.closed().await;
+            } else {
+                // Attempt 4 may be cancelled mid-handshake when the test shuts down the tunnel.
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break,
+                    _ = perform_mock_control_handshake(&mut s, &mut r, reg_resp) => {
+                        let _ = conn.closed().await;
+                    }
+                }
+            }
+        }
+    });
+
+    let provision_calls = Arc::new(AtomicUsize::new(0));
+    let mut timings = fast_timings();
+    timings.reprovision_cooldown = Duration::from_millis(15);
+    timings.outage_probe_interval = Duration::from_secs(60);
+    timings.outage_retry_in_secs = 60;
+    timings.max_provision_failures_before_error = 3;
+
+    let backend = Arc::new(ScriptedBackend {
+        provision_fn: Box::new(|n| Ok(sample_creds(&format!("perm-{n}.trycloudflare.com"), 0xa1))),
+        provision_calls: Arc::clone(&provision_calls),
+        edge_addrs: vec![live_addr],
+        cert_pem: cert.cert_pem,
+        timings,
+    });
+
+    let collector = EventCollector::new();
+    let handle =
+        spawn_quick_tunnel_with_backend(Arc::new(TestOrigin), backend, collector.callback());
+
+    let err_state = collector
+        .wait_for_state(Duration::from_secs(3), |s| {
+            matches!(s, RemoteTunnelState::Error { .. })
+        })
+        .await;
+    assert!(matches!(
+        err_state,
+        RemoteTunnelState::Error {
+            retry_in_secs: Some(60),
+            ref message,
+        } if message.contains("invalid tunnel token")
+    ));
+    assert_eq!(provision_calls.load(Ordering::SeqCst), 3);
+
+    // Parked in 60s probe wait; trigger_retry immediately initiates a fresh provision cycle.
+    handle.trigger_retry();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while provision_calls.load(Ordering::SeqCst) < 4 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(provision_calls.load(Ordering::SeqCst) >= 4);
+
+    let _ = stop_tx.send(true);
+    handle.shutdown().await;
+    edge_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_fast_reconnect_streams_live_progress_before_connect_resolves() {
+    let cert = generate_mock_edge_cert();
+    let (live_ep, live_addr) = bind_mock_edge_endpoint(cert.server_config);
+    let release_reg = Arc::new(Notify::new());
+    let release_edge = Arc::clone(&release_reg);
+    let edge_task = tokio::spawn(async move {
+        // Connection 1: register cleanly, then close to trigger fast_reconnect_cloudflare.
+        let conn1 = live_ep.accept().await.unwrap().await.unwrap();
+        let (mut s1, mut r1) = conn1.accept_bi().await.unwrap();
+        let _ = perform_mock_control_handshake(
+            &mut s1,
+            &mut r1,
+            ConnectionResponse::ConnectionDetails(ConnectionDetails {
+                uuid: vec![0xb1; 16],
+                location_name: "SJC".to_string(),
+                tunnel_is_remotely_managed: false,
+            }),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        conn1.close(0u32.into(), b"force reconnect");
+
+        // Connection 2: accept bi-stream and pause before returning ConnectionDetails.
+        let conn2 = live_ep.accept().await.unwrap().await.unwrap();
+        let (mut s2, mut r2) = conn2.accept_bi().await.unwrap();
+        release_edge.notified().await;
+        let _ = perform_mock_control_handshake(
+            &mut s2,
+            &mut r2,
+            ConnectionResponse::ConnectionDetails(ConnectionDetails {
+                uuid: vec![0xb2; 16],
+                location_name: "SJC".to_string(),
+                tunnel_is_remotely_managed: false,
+            }),
+        )
+        .await;
+        let _ = conn2.closed().await;
+    });
+
+    let provision_calls = Arc::new(AtomicUsize::new(0));
+    let mut timings = fast_timings();
+    timings.reconnect_backoff_base = Duration::from_millis(10);
+    timings.rpc_timeout = Duration::from_secs(5);
+
+    let backend = Arc::new(ScriptedBackend {
+        provision_fn: Box::new(|_| Ok(sample_creds("live-prog.trycloudflare.com", 0xb1))),
+        provision_calls: Arc::clone(&provision_calls),
+        edge_addrs: vec![live_addr],
+        cert_pem: cert.cert_pem,
+        timings,
+    });
+
+    let collector = EventCollector::new();
+    let handle =
+        spawn_quick_tunnel_with_backend(Arc::new(TestOrigin), backend, collector.callback());
+
+    let _ = collector
+        .wait_for_state(Duration::from_secs(3), |s| {
+            matches!(s, RemoteTunnelState::Connected { .. })
+        })
+        .await;
+
+    // Must observe live Registering stage while conn2 registration is still blocked on release_reg.
+    let reg_state = tokio::time::timeout(
+        Duration::from_millis(800),
+        collector.wait_for_state(Duration::from_millis(800), |s| {
+            matches!(
+                s,
+                RemoteTunnelState::Reconnecting {
+                    stage: TunnelStage::Registering,
+                    progress_pct: 85,
+                    attempt: 1,
+                    ..
+                }
+            )
+        }),
+    )
+    .await;
+
+    // Unblock edge before asserting so shutdown cleans up deterministically on failure too.
+    release_reg.notify_one();
+    assert!(
+        reg_state.is_ok(),
+        "fast_reconnect_cloudflare must stream TunnelStage::Registering while connect_with_cursor is in flight; observed: {:?}",
+        collector.states()
+    );
+
+    // Wait for conn2 to reach Connected again (count == 2).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while collector
+        .states()
+        .iter()
+        .filter(|s| matches!(s, RemoteTunnelState::Connected { .. }))
+        .count()
+        < 2
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        collector
+            .states()
+            .iter()
+            .filter(|s| matches!(s, RemoteTunnelState::Connected { .. }))
+            .count()
+            >= 2
+    );
+    assert_eq!(provision_calls.load(Ordering::SeqCst), 1);
+
+    handle.shutdown().await;
+    edge_task.await.unwrap();
+}

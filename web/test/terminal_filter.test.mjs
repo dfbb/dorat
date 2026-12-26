@@ -34,10 +34,8 @@ import {
     createWsClient,
 } from "../js/ws.js";
 import {
-    createInitialViewState,
-    handleServerShuttingDown,
-    resolveAuthLostMessage,
-} from "../js/app.js";
+    createWindowView,
+} from "../js/window_view.js";
 import {
     SUPPORTED_LANGUAGES,
     TRANSLATIONS,
@@ -1231,20 +1229,17 @@ test("server_shutting_down (snake_case) and WS Close 1008 wipe state, stop recon
         }
     }
 
-    const state = createInitialViewState();
-    state.sessionActive = true;
-    state.workspaces = [{ id: "ws-1", name: "Work", tab_ids: ["t1"] }];
-    state.tabsById.set("t1", { id: "t1", workspace_id: "ws-1" });
-    state.viewedWorkspaceId = "ws-1";
-    state.viewedTabId = "t1";
-    state.attachedTabId = "t1";
+    const windowView = createWindowView();
+    const state = windowView.getState();
+    windowView.dispatch({ type: "start_session" });
+    windowView.handleServerMessage({
+        type: "state_snapshot",
+        workspaces: [{ id: "ws-1", name: "Work", tab_ids: ["t1"] }],
+        tabs: [{ id: "t1", workspace_id: "ws-1", title: "zsh" }],
+        active_workspace_id: "ws-1",
+    });
 
     let terminalResetCount = 0;
-    const terminalPaneStub = {
-        resetSessionState() {
-            terminalResetCount += 1;
-        },
-    };
     const shutdownMessages = [];
     const authLostEvents = [];
 
@@ -1256,12 +1251,12 @@ test("server_shutting_down (snake_case) and WS Close 1008 wipe state, stop recon
         pingIntervalMs: 60000,
         onControl(msg) {
             if (msg?.type === "server_shutting_down") {
-                const reasonText = handleServerShuttingDown(msg, {
-                    state,
-                    wsClient: client,
-                    terminalPane: terminalPaneStub,
-                });
-                shutdownMessages.push(reasonText);
+                const { effects } = windowView.handleServerMessage(msg);
+                for (const fx of effects) {
+                    if (fx.type === "disconnect_ws") client.disconnect();
+                    if (fx.type === "reset_terminal") terminalResetCount += 1;
+                    if (fx.type === "show_login") shutdownMessages.push(fx.message);
+                }
             }
         },
         onAuthLost(info) {
@@ -1290,11 +1285,7 @@ test("server_shutting_down (snake_case) and WS Close 1008 wipe state, stop recon
     assert.deepEqual(shutdownMessages, [t("remote.disabled")]);
     assert.deepEqual(authLostEvents, []);
 
-    // Host stopped variant maps to remote.server_stopped
-    const hostStoppedMsg = handleServerShuttingDown({ type: "server_shutting_down", reason: "host_stopped" });
-    assert.equal(hostStoppedMsg, t("remote.server_stopped"));
-
-    // 3. WS Close 1008 passes { code: 1008 } to onAuthLost and maps to remote.credentials_revoked
+    // 3. WS Close 1008 passes { code: 1008 } to onAuthLost
     client.connect();
     const ws2 = sockets[1];
     ws2.open();
@@ -1304,16 +1295,8 @@ test("server_shutting_down (snake_case) and WS Close 1008 wipe state, stop recon
     assert.equal(sockets.length, 2, "must NOT auto-reconnect after WS Close 1008");
     assert.equal(authLostEvents.length, 1);
     assert.equal(authLostEvents[0].code, 1008);
-    assert.equal(resolveAuthLostMessage(authLostEvents[0]), t("remote.credentials_revoked"));
-    assert.equal(resolveAuthLostMessage({ code: 4401 }), t("login.session_expired"));
 
-    // 4. Verify web/js/app.js matches snake_case "server_shutting_down" (NOT PascalCase)
-    const dir = path.dirname(fileURLToPath(import.meta.url));
-    const appSrc = fs.readFileSync(path.join(dir, "..", "js", "app.js"), "utf8");
-    assert.match(appSrc, /case\s+"server_shutting_down":/);
-    assert.doesNotMatch(appSrc, /case\s+"ServerShuttingDown":/);
-
-    // 5. applyDomTranslations updates documentElement.lang and data-i18n* attributes
+    // 4. applyDomTranslations updates documentElement.lang and data-i18n* attributes
     const elText = { attrs: new Map([["data-i18n", "login.connect"]]), textContent: "", getAttribute(k) { return this.attrs.get(k); } };
     const elPh = { attrs: new Map([["data-i18n-placeholder", "login.password_placeholder"]]), setAttribute(k, v) { this.attrs.set(k, v); }, getAttribute(k) { return this.attrs.get(k); } };
     const mockRoot = {

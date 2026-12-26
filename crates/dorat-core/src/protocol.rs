@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::config::{
     Config, ConfigPatch, HistoryConfig, MAX_HISTORY_SCREEN_MAX_LINES,
     MAX_HISTORY_SHELL_MAX_ENTRIES, MAX_SCROLLBACK_MAX_BYTES, NotificationPolicy,
-    NotificationsConfig, SshHostConfig, TaskDetectionConfig, TaskFamily,
+    NotificationsConfig, SshHostConfig, SshHostValidationError, TaskDetectionConfig, TaskFamily,
     validate_and_normalize_ssh_host,
 };
 use crate::theme::WebThemePayload;
@@ -1036,22 +1036,22 @@ impl RemoteHostConfig {
         target.ssh_hosts = self.ssh_hosts.clone();
     }
 
-    /// Applies a single host-config patch in memory (for optimistic remote UI updates).
-    pub fn apply_patch(&mut self, patch: &RemoteHostConfigPatch) {
-        match patch {
+    /// Applies a validated, normalized host-config patch in memory without clamping.
+    pub fn apply_patch(&mut self, patch: &ValidatedHostConfigPatch) {
+        match &patch.0 {
             RemoteHostConfigPatch::Shell(shell) => self.shell = shell.clone(),
             RemoteHostConfigPatch::ScrollbackMaxBytes(bytes) => {
-                self.scrollback_max_bytes = (*bytes).min(MAX_SCROLLBACK_MAX_BYTES);
+                self.scrollback_max_bytes = *bytes;
             }
             RemoteHostConfigPatch::HistoryEnabled(en) => self.history.enabled = *en,
             RemoteHostConfigPatch::HistoryEncryptScrollback(en) => {
                 self.history.encrypt_scrollback = *en;
             }
             RemoteHostConfigPatch::HistoryScreenMaxLines(lines) => {
-                self.history.screen_max_lines = (*lines).min(MAX_HISTORY_SCREEN_MAX_LINES);
+                self.history.screen_max_lines = *lines;
             }
             RemoteHostConfigPatch::HistoryShellMaxEntries(entries) => {
-                self.history.shell_max_entries = (*entries).min(MAX_HISTORY_SHELL_MAX_ENTRIES);
+                self.history.shell_max_entries = *entries;
             }
             RemoteHostConfigPatch::AgentNotificationPolicy(policy) => {
                 self.notifications.agent_policy = *policy;
@@ -1069,6 +1069,75 @@ impl RemoteHostConfig {
             RemoteHostConfigPatch::SshHosts(hosts) => self.ssh_hosts = hosts.clone(),
         }
     }
+}
+
+/// Sealed, validated and canonically normalized [`RemoteHostConfigPatch`].
+///
+/// Only constructible via [`RemoteHostConfigPatch::validate`] or
+/// [`RemoteHostConfigPatch::validate_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedHostConfigPatch(RemoteHostConfigPatch);
+
+impl ValidatedHostConfigPatch {
+    /// Converts this validated patch into a host-persistable [`ConfigPatch`].
+    pub fn into_config_patch(self) -> ConfigPatch {
+        match self.0 {
+            RemoteHostConfigPatch::Shell(shell) => ConfigPatch::Shell(shell),
+            RemoteHostConfigPatch::ScrollbackMaxBytes(bytes) => {
+                ConfigPatch::ScrollbackMaxBytes(bytes)
+            }
+            RemoteHostConfigPatch::HistoryEnabled(v) => ConfigPatch::HistoryEnabled(v),
+            RemoteHostConfigPatch::HistoryEncryptScrollback(v) => {
+                ConfigPatch::HistoryEncryptScrollback(v)
+            }
+            RemoteHostConfigPatch::HistoryScreenMaxLines(lines) => {
+                ConfigPatch::HistoryScreenMaxLines(lines)
+            }
+            RemoteHostConfigPatch::HistoryShellMaxEntries(entries) => {
+                ConfigPatch::HistoryShellMaxEntries(entries)
+            }
+            RemoteHostConfigPatch::AgentNotificationPolicy(p) => {
+                ConfigPatch::AgentNotificationPolicy(p)
+            }
+            RemoteHostConfigPatch::TaskNotificationPolicy(p) => {
+                ConfigPatch::TaskNotificationPolicy(p)
+            }
+            RemoteHostConfigPatch::IncludePromptSummary(v) => ConfigPatch::IncludePromptSummary(v),
+            RemoteHostConfigPatch::TaskDetectionEnabled(v) => ConfigPatch::TaskDetectionEnabled(v),
+            RemoteHostConfigPatch::TaskFamilyEnabled { family, enabled } => {
+                ConfigPatch::TaskFamilyEnabled(family, enabled)
+            }
+            RemoteHostConfigPatch::SshHosts(hosts) => ConfigPatch::SshHosts(hosts),
+        }
+    }
+
+    /// Returns the normalized wire patch suitable for `ClientControl::UpdateHostConfig`.
+    pub fn into_wire_patch(self) -> RemoteHostConfigPatch {
+        self.0
+    }
+}
+
+/// Typed validation failure for A-class [`RemoteHostConfigPatch`] values and batches.
+///
+/// `Display` reproduces the `v0.1.12` server `invalid_config` error strings byte for byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum HostConfigPatchError {
+    #[error("shell path exceeds maximum length ({MAX_REMOTE_SHELL_PATH_BYTES} bytes)")]
+    ShellTooLong,
+    #[error("shell path must not contain control characters")]
+    ShellControlChars,
+    #[error("scrollback_max_bytes exceeds maximum ({MAX_SCROLLBACK_MAX_BYTES})")]
+    ScrollbackTooLarge,
+    #[error("history.screen_max_lines exceeds maximum ({MAX_HISTORY_SCREEN_MAX_LINES})")]
+    HistoryScreenLinesTooLarge,
+    #[error("history.shell_max_entries exceeds maximum ({MAX_HISTORY_SHELL_MAX_ENTRIES})")]
+    HistoryShellEntriesTooLarge,
+    #[error("ssh_hosts exceeds maximum count ({MAX_REMOTE_SSH_HOSTS})")]
+    TooManySshHosts,
+    #[error("invalid ssh host entry: {0:?}")]
+    InvalidSshHost(SshHostValidationError),
+    #[error("UpdateHostConfig patch batch exceeds maximum ({MAX_REMOTE_HOST_CONFIG_PATCHES})")]
+    BatchTooLarge,
 }
 
 /// Strict allowlist of host-authoritative settings that an authenticated desktop client may
@@ -1117,78 +1186,71 @@ impl RemoteHostConfigPatch {
         }
     }
 
-    /// Validates and normalizes this remote patch into a [`ConfigPatch`] safe to persist on
-    /// the host server.
-    pub fn into_validated_config_patch(self) -> Result<ConfigPatch, String> {
-        match self {
+    /// Validates and canonically normalizes this remote host-config patch.
+    pub fn validate(self) -> Result<ValidatedHostConfigPatch, HostConfigPatchError> {
+        let normalized = match self {
             Self::Shell(raw) => {
-                let normalized = match raw {
+                let shell = match raw {
                     None => None,
                     Some(s) => {
                         let trimmed = s.trim();
                         if trimmed.is_empty() {
                             None
                         } else if trimmed.len() > MAX_REMOTE_SHELL_PATH_BYTES {
-                            return Err(format!(
-                                "shell path exceeds maximum length ({MAX_REMOTE_SHELL_PATH_BYTES} bytes)"
-                            ));
+                            return Err(HostConfigPatchError::ShellTooLong);
                         } else if trimmed.chars().any(|c| c.is_control()) {
-                            return Err("shell path must not contain control characters".to_string());
+                            return Err(HostConfigPatchError::ShellControlChars);
                         } else {
                             Some(trimmed.to_string())
                         }
                     }
                 };
-                Ok(ConfigPatch::Shell(normalized))
+                Self::Shell(shell)
             }
             Self::ScrollbackMaxBytes(bytes) => {
                 if bytes > MAX_SCROLLBACK_MAX_BYTES {
-                    return Err(format!(
-                        "scrollback_max_bytes exceeds maximum ({MAX_SCROLLBACK_MAX_BYTES})"
-                    ));
+                    return Err(HostConfigPatchError::ScrollbackTooLarge);
                 }
-                Ok(ConfigPatch::ScrollbackMaxBytes(bytes))
+                Self::ScrollbackMaxBytes(bytes)
             }
-            Self::HistoryEnabled(v) => Ok(ConfigPatch::HistoryEnabled(v)),
-            Self::HistoryEncryptScrollback(v) => Ok(ConfigPatch::HistoryEncryptScrollback(v)),
             Self::HistoryScreenMaxLines(lines) => {
                 if lines > MAX_HISTORY_SCREEN_MAX_LINES {
-                    return Err(format!(
-                        "history.screen_max_lines exceeds maximum ({MAX_HISTORY_SCREEN_MAX_LINES})"
-                    ));
+                    return Err(HostConfigPatchError::HistoryScreenLinesTooLarge);
                 }
-                Ok(ConfigPatch::HistoryScreenMaxLines(lines))
+                Self::HistoryScreenMaxLines(lines)
             }
             Self::HistoryShellMaxEntries(entries) => {
                 if entries > MAX_HISTORY_SHELL_MAX_ENTRIES {
-                    return Err(format!(
-                        "history.shell_max_entries exceeds maximum ({MAX_HISTORY_SHELL_MAX_ENTRIES})"
-                    ));
+                    return Err(HostConfigPatchError::HistoryShellEntriesTooLarge);
                 }
-                Ok(ConfigPatch::HistoryShellMaxEntries(entries))
-            }
-            Self::AgentNotificationPolicy(p) => Ok(ConfigPatch::AgentNotificationPolicy(p)),
-            Self::TaskNotificationPolicy(p) => Ok(ConfigPatch::TaskNotificationPolicy(p)),
-            Self::IncludePromptSummary(v) => Ok(ConfigPatch::IncludePromptSummary(v)),
-            Self::TaskDetectionEnabled(v) => Ok(ConfigPatch::TaskDetectionEnabled(v)),
-            Self::TaskFamilyEnabled { family, enabled } => {
-                Ok(ConfigPatch::TaskFamilyEnabled(family, enabled))
+                Self::HistoryShellMaxEntries(entries)
             }
             Self::SshHosts(hosts) => {
                 if hosts.len() > MAX_REMOTE_SSH_HOSTS {
-                    return Err(format!(
-                        "ssh_hosts exceeds maximum count ({MAX_REMOTE_SSH_HOSTS})"
-                    ));
+                    return Err(HostConfigPatchError::TooManySshHosts);
                 }
-                let mut normalized = Vec::with_capacity(hosts.len());
+                let mut valid_hosts = Vec::with_capacity(hosts.len());
                 for host in hosts {
                     let valid = validate_and_normalize_ssh_host(&host.title, &host.command)
-                        .map_err(|e| format!("invalid ssh host entry: {e:?}"))?;
-                    normalized.push(valid);
+                        .map_err(HostConfigPatchError::InvalidSshHost)?;
+                    valid_hosts.push(valid);
                 }
-                Ok(ConfigPatch::SshHosts(normalized))
+                Self::SshHosts(valid_hosts)
             }
+            other => other,
+        };
+        Ok(ValidatedHostConfigPatch(normalized))
+    }
+
+    /// Validates and normalizes a batch of remote host-config patches, rejecting oversized
+    /// batches and returning the first validation error.
+    pub fn validate_batch(
+        patches: Vec<Self>,
+    ) -> Result<Vec<ValidatedHostConfigPatch>, HostConfigPatchError> {
+        if patches.len() > MAX_REMOTE_HOST_CONFIG_PATCHES {
+            return Err(HostConfigPatchError::BatchTooLarge);
         }
+        patches.into_iter().map(Self::validate).collect()
     }
 }
 

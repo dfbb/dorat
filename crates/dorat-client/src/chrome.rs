@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use dorat_core::Rgb;
 use dorat_core::config::{Config, DEFAULT_UI_FONT_SIZE, MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE};
-use dorat_core::grid::{MIN_COLS, MIN_ROWS};
+use dorat_core::grid::{MIN_COLS, MIN_ROWS, compute_desktop_target_grid};
 use dorat_core::i18n::{Language, StrKey, t, tf};
 use dorat_core::icons::{UiIconId, resolve_workspace_icon, workspace_icon_index};
 use dorat_core::power::PowerTier;
@@ -21,7 +21,7 @@ use dorat_core::workspace::{
 use crate::content_processor::CellSpan;
 use crate::modals::{
     ActiveModal, ContextMenuAction, ContextMenuLayout, ContextMenuState, InlineTabRename,
-    ModalAction, ModalLayout, ModalLayoutInput, compute_context_menu_layout_with_workspaces,
+    ModalAction, ModalLayout, ModalLayoutInput, compute_context_menu_layout,
     compute_modal_layout, measure_button_width_scaled, tunnel_stage_label,
 };
 use crate::render_scene::{IconAtlasKind, UiFontMetrics};
@@ -436,29 +436,53 @@ const TAB_MIN_W: f32 = 68.0;
 const TAB_CLOSE_SZ: f32 = 18.0;
 const CTRL_GAP: f32 = 4.0;
 
-/// Returns the exact minimum logical window size `(width_pt, height_pt)` required for
-/// `MIN_COLS (80) × MIN_ROWS (25)` unscaled cells plus top bar, terminal padding, and
-/// optional abnormal-exit banner.
-pub fn min_desktop_window_size(
-    metrics: TopBarMetrics,
-    cell_w: f32,
-    cell_h: f32,
-    has_exit_banner: bool,
-) -> (f32, f32) {
+/// Canonical desktop viewport geometry owned by `WindowSessionView` and updated by native shells.
+/// All terminal viewport and grid derivations flow through this type as exact inverses of
+/// [`min_desktop_window_size`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewportGeometry {
+    pub window_size_pt: (f32, f32),
+    pub cell_size_pt: (f32, f32),
+    pub dpi_scale: f32,
+}
+
+impl ViewportGeometry {
+    /// Returns the logical terminal viewport `(width_pt, height_pt)` after subtracting chrome,
+    /// terminal padding, and the optional abnormal-exit banner.
+    pub fn terminal_viewport_pt(
+        &self,
+        metrics: TopBarMetrics,
+        has_exit_banner: bool,
+    ) -> (f32, f32) {
+        let vp_w = (self.window_size_pt.0 - TERMINAL_SIDE_PADDING_PT * 2.0).max(1.0);
+        let vp_h = (self.window_size_pt.1 - chrome_vertical_overhead_pt(metrics, has_exit_banner))
+            .max(1.0);
+        (vp_w, vp_h)
+    }
+
+    /// Returns the unscaled desktop grid `(cols, rows)` enforcing the `80×25` minimum floor.
+    pub fn desktop_grid_size(&self, metrics: TopBarMetrics, has_exit_banner: bool) -> (u16, u16) {
+        let (vp_w, vp_h) = self.terminal_viewport_pt(metrics, has_exit_banner);
+        let cw = if self.cell_size_pt.0.is_finite() && self.cell_size_pt.0 > 0.0 {
+            self.cell_size_pt.0
+        } else {
+            8.0
+        };
+        let ch = if self.cell_size_pt.1.is_finite() && self.cell_size_pt.1 > 0.0 {
+            self.cell_size_pt.1
+        } else {
+            16.0
+        };
+        let target = compute_desktop_target_grid(vp_w, vp_h, cw, ch);
+        (target.cols, target.rows)
+    }
+}
+
+fn chrome_vertical_overhead_pt(metrics: TopBarMetrics, has_exit_banner: bool) -> f32 {
     let bar_h = if metrics.height_pt.is_finite() {
         metrics.height_pt.max(24.0)
     } else {
         TopBarMetrics::default().height_pt
-    };
-    let cw = if cell_w.is_finite() && cell_w > 0.0 {
-        cell_w
-    } else {
-        8.0
-    };
-    let ch = if cell_h.is_finite() && cell_h > 0.0 {
-        cell_h
-    } else {
-        16.0
     };
     let banner_h = if has_exit_banner {
         if metrics.exit_banner_h_pt.is_finite() {
@@ -469,12 +493,30 @@ pub fn min_desktop_window_size(
     } else {
         0.0
     };
+    bar_h + banner_h + TERMINAL_TOP_PADDING_PT + TERMINAL_BOTTOM_PADDING_PT
+}
+
+/// Returns the exact minimum logical window size `(width_pt, height_pt)` required for
+/// `MIN_COLS (80) × MIN_ROWS (25)` unscaled cells plus top bar, terminal padding, and
+/// optional abnormal-exit banner.
+pub fn min_desktop_window_size(
+    metrics: TopBarMetrics,
+    cell_w: f32,
+    cell_h: f32,
+    has_exit_banner: bool,
+) -> (f32, f32) {
+    let cw = if cell_w.is_finite() && cell_w > 0.0 {
+        cell_w
+    } else {
+        8.0
+    };
+    let ch = if cell_h.is_finite() && cell_h > 0.0 {
+        cell_h
+    } else {
+        16.0
+    };
     let min_w = f32::from(MIN_COLS) * cw + TERMINAL_SIDE_PADDING_PT * 2.0;
-    let min_h = bar_h
-        + banner_h
-        + TERMINAL_TOP_PADDING_PT
-        + f32::from(MIN_ROWS) * ch
-        + TERMINAL_BOTTOM_PADDING_PT;
+    let min_h = chrome_vertical_overhead_pt(metrics, has_exit_banner) + f32::from(MIN_ROWS) * ch;
     (min_w, min_h)
 }
 
@@ -881,7 +923,7 @@ impl ChromeLayout {
 
         // Context menu layout (terminal selection or topbar tab right-click + workspace submenu)
         let context_menu = state.context_menu.as_ref().map(|menu| {
-            compute_context_menu_layout_with_workspaces(
+            compute_context_menu_layout(
                 menu,
                 &state.workspaces,
                 win_w,

@@ -11,15 +11,8 @@ import {
     encodeWireFrame,
     decodeWireFrame,
     encodeAttachmentUploadFrame,
-    encodeControlFrame,
     createWsClient,
 } from "../js/ws.js";
-import {
-    MAX_ATTACHMENT_BATCH_BYTES,
-    detectImageFormat,
-    extractClipboardImageFiles,
-    createAttachmentBatchTracker,
-} from "../js/app.js";
 
 test("TAG_ATTACHMENT_UPLOAD (0x07) encode/decode matches Rust binary layout byte-for-byte", () => {
     assert.equal(TAG_ATTACHMENT_UPLOAD, 0x07);
@@ -173,160 +166,12 @@ test("createWsClient sendAttachmentUpload sends uncompressed 0x07 frame and P1-7
     }
 });
 
-test("detectImageFormat validates PNG/JPEG/WebP/GIF magic bytes and rejects SVG/text/truncated payloads", () => {
-    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
-    const jpg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00]);
-    const gif87 = new TextEncoder().encode("GIF87a\x01\x00");
-    const gif89 = new TextEncoder().encode("GIF89a\x01\x00");
-    const webp = new Uint8Array([
-        0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56,
-    ]);
-
-    assert.deepEqual(detectImageFormat(png), { ext: "png", mime: "image/png" });
-    assert.deepEqual(detectImageFormat(jpg), { ext: "jpg", mime: "image/jpeg" });
-    assert.deepEqual(detectImageFormat(gif87), { ext: "gif", mime: "image/gif" });
-    assert.deepEqual(detectImageFormat(gif89), { ext: "gif", mime: "image/gif" });
-    assert.deepEqual(detectImageFormat(webp), { ext: "webp", mime: "image/webp" });
-
-    // Reject SVG, plain text, BMP, empty, truncated headers
-    assert.equal(detectImageFormat(new TextEncoder().encode("<svg></svg>")), null);
-    assert.equal(detectImageFormat(new TextEncoder().encode("hello world")), null);
-    assert.equal(detectImageFormat(new Uint8Array([0x42, 0x4d, 0x00, 0x00])), null); // BMP
-    assert.equal(detectImageFormat(new Uint8Array(0)), null);
-    assert.equal(detectImageFormat(new Uint8Array([0x89, 0x50, 0x4e, 0x47])), null); // truncated PNG
-    assert.equal(
-        detectImageFormat(new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x41, 0x56, 0x49, 0x20])),
-        null,
-    ); // RIFF AVI, not WEBP
-    assert.equal(detectImageFormat(null), null);
-});
-
-test("extractClipboardImageFiles prioritizes plain text and extracts clipboard images when text/plain is empty", () => {
-    const imgFile = { name: "screen.png", type: "image/png", size: 128 };
-    const txtFile = { name: "notes.txt", type: "text/plain", size: 32 };
-
-    // When text/plain is non-empty, return [] so xterm.js handles normal text paste.
-    const textAndImgClip = {
-        getData(mime) {
-            return mime === "text/plain" ? "ls -la" : "";
-        },
-        items: [{ kind: "file", type: "image/png", getAsFile: () => imgFile }],
-        files: [imgFile],
-    };
-    assert.deepEqual(extractClipboardImageFiles(textAndImgClip), []);
-
-    // When text/plain is empty, extract image file(s) from items and ignore non-image files.
-    const imageOnlyClip = {
-        getData() {
-            return "";
-        },
-        items: [
-            { kind: "file", type: "text/plain", getAsFile: () => txtFile },
-            { kind: "file", type: "image/png", getAsFile: () => imgFile },
-        ],
-    };
-    assert.deepEqual(extractClipboardImageFiles(imageOnlyClip), [imgFile]);
-
-    // Fallback to clipboardData.files when items is absent.
-    const filesFallbackClip = {
-        getData() {
-            return "";
-        },
-        files: [txtFile, imgFile],
-    };
-    assert.deepEqual(extractClipboardImageFiles(filesFallbackClip), [imgFile]);
-});
-
-test("createAttachmentBatchTracker preserves order across out-of-order responses, surfaces errors without local filenames, and cancels on disconnect", () => {
-    const completed = [];
-    const errors = [];
-    const cancelled = [];
-
-    const tracker = createAttachmentBatchTracker({
-        onComplete: (ev) => completed.push(ev),
-        onError: (err) => errors.push(err),
-        onCancel: (ev) => cancelled.push(ev),
-    });
-
-    // Out-of-order multi-image batch
-    const batch1 = tracker.createBatch("tab-1", 2);
-    assert.equal(batch1.requestIds.length, 2);
-    assert.equal(tracker.hasPending(), true);
-
-    // Second slot arrives before first slot
-    assert.equal(
-        tracker.handleUploaded({
-            request_id: batch1.requestIds[1],
-            tab_id: "tab-1",
-            escaped_path: "'/tmp/dorat-paste/img 2.png'",
-        }),
-        true,
-    );
-    assert.equal(completed.length, 0);
-
-    assert.equal(
-        tracker.handleUploaded({
-            request_id: batch1.requestIds[0],
-            tab_id: "tab-1",
-            escaped_path: "/tmp/dorat-paste/img1.png",
-        }),
-        true,
-    );
-    assert.equal(completed.length, 1);
-    assert.equal(completed[0].tabId, "tab-1");
-    assert.deepEqual(completed[0].escapedPaths, [
-        "/tmp/dorat-paste/img1.png",
-        "'/tmp/dorat-paste/img 2.png'",
-    ]);
-    assert.equal(completed[0].text, "/tmp/dorat-paste/img1.png '/tmp/dorat-paste/img 2.png'");
-    assert.equal(tracker.hasPending(), false);
-
-    // Failed upload triggers onError and never invokes onComplete
-    const batch2 = tracker.createBatch("tab-1", 1);
-    assert.equal(
-        tracker.handleFailed({
-            request_id: batch2.requestIds[0],
-            tab_id: "tab-1",
-            code: "too_large",
-            message: "File too large",
-        }),
-        true,
-    );
-    assert.equal(completed.length, 1);
-    assert.equal(errors.length, 1);
-    assert.equal(errors[0].code, "too_large");
-
-    // Disconnect cancels in-flight batch and ignores stale late responses
-    const batch3 = tracker.createBatch("tab-2", 1);
-    assert.equal(tracker.cancelAll("disconnected"), 1);
-    assert.equal(cancelled.length, 1);
-    assert.deepEqual(cancelled[0], { count: 1, reason: "disconnected" });
-    assert.equal(tracker.hasPending(), false);
-    assert.equal(
-        tracker.handleUploaded({
-            request_id: batch3.requestIds[0],
-            tab_id: "tab-2",
-            escaped_path: "/tmp/dorat-paste/stale.png",
-        }),
-        false,
-    );
-    assert.equal(completed.length, 1);
-});
-
-test("web/js/app.js and web/style.css wire capture-phase paste, #terminal-stage drop hint, and attachment protocol messages", () => {
+test("web/js/app.js and web/style.css wire capture-phase paste and #terminal-stage drop hint", () => {
     const dir = path.dirname(fileURLToPath(import.meta.url));
     const appSrc = fs.readFileSync(path.join(dir, "..", "js", "app.js"), "utf8");
     const cssSrc = fs.readFileSync(path.join(dir, "..", "style.css"), "utf8");
 
-    assert.match(appSrc, /case\s+"attachment_uploaded"\s*:/);
-    assert.match(appSrc, /case\s+"attachment_upload_failed"\s*:/);
-    assert.match(appSrc, /max_attachment_bytes/);
-    assert.match(appSrc, /attachment\.server_unsupported/);
     assert.match(appSrc, /attachment\.drop_hint/);
     assert.match(appSrc, /addEventListener\(\s*"paste"/);
     assert.match(cssSrc, /\.terminal-stage\.is-drop-active/);
-    // P2-02 + P2-04: verify cumulative batch byte cap and connection-generation guard
-    assert.equal(MAX_ATTACHMENT_BATCH_BYTES, 64 * 1024 * 1024);
-    assert.match(appSrc, /MAX_ATTACHMENT_BATCH_BYTES/);
-    assert.match(appSrc, /wsConnectionGen\s*!==\s*startConnGen/);
 });

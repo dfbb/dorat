@@ -16,51 +16,34 @@ use dorat_core::attachment::{
     escape_path_for_flavor, join_escaped_paths_for_flavor,
 };
 use dorat_core::config::{
-    Config, ConfigPatch, ConfigWriteError, DEFAULT_FONT_SIZE, DEFAULT_MINIMUM_CONTRAST,
-    DEFAULT_UI_FONT_SIZE, MAX_FONT_SIZE, MAX_HISTORY_SCREEN_MAX_LINES,
-    MAX_HISTORY_SHELL_MAX_ENTRIES, MAX_MINIMUM_CONTRAST, MAX_OPACITY, MAX_SCROLLBACK_MAX_BYTES,
-    MAX_UI_FONT_SIZE, MIN_FONT_SIZE, MIN_MINIMUM_CONTRAST, MIN_OPACITY, MIN_UI_FONT_SIZE,
-    SshHostValidationError, load_config_lenient, update_config_in_place_batch,
-    validate_and_normalize_ssh_host,
+    Config, ConfigWriteError, load_config_lenient, update_config_in_place_batch,
 };
 use dorat_core::fixed_url::build_livecodes_fixed_url;
-use dorat_core::grid::compute_desktop_target_grid;
 use dorat_core::i18n::{Language, StrKey, t, tf};
-use dorat_core::icons::pick_random_workspace_icon_id;
-use dorat_core::keybindings::{KeyActionId, KeyBinding, KeyCode, KeyMods, KeybindingsConfig};
+use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods};
 use dorat_core::power::PowerTier;
 use dorat_core::protocol::{
-    ClientControl, ClientKind, MAX_WIRE_BATCH_FRAMES, ProtocolError, RemoteHostConfigPatch,
-    RemoteTunnelState, WireFrame,
+    ClientControl, ClientKind, MAX_WIRE_BATCH_FRAMES, ProtocolError, WireFrame,
 };
-use dorat_core::remote_store::load_or_create_fixed_url_identity;
-use dorat_core::security::{
-    MIN_REMOTE_PASSWORD_LEN, NormalizedRemoteUrl, SecurityError, format_remote_url_with_token,
-    generate_remote_password, parse_remote_host_with_token,
+use dorat_core::remote_store::{
+    clear_remembered_remote_url, load_or_create_fixed_url_identity, load_remembered_remote_url,
+    save_remembered_remote_url,
 };
-use dorat_core::workspace::{TabId, WorkspaceId, tab_close_guard_info};
+use dorat_core::security::NormalizedRemoteUrl;
+use dorat_core::workspace::{TabId, WorkspaceId};
 use dorat_vt::{KeyInput, MouseInput, VtError};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use thiserror::Error;
 use tokio::sync::{Notify, mpsc, watch};
 
-use crate::chrome::{HitTarget, PlatformChrome, PopoverAction, PopoverKind};
-use crate::content_processor::build_search_url;
-use crate::modals::{
-    ActiveModal, ContextMenuAction, ContextMenuKind, FontBrowserTarget, ModalAction,
-    RemoteLoginReturn, RemoteStopReason, SettingsCategory, SettingsFieldId,
-    format_tunnel_log_entry,
-};
+use crate::chrome::{HitTarget, PlatformChrome, ViewportGeometry};
+use crate::modals::RemoteStopReason;
 use crate::render_scene::{SceneFrame, UiFontMetrics};
 use crate::session_view::{ClientViewError, ViewEffects, WindowSessionView};
-use crate::text_field::TextFieldKeyResult;
 use crate::transport::{
     ClientTransport, Endpoint, ReconnectPolicy, TransportError, TransportReceiver,
 };
-
-const WORKSPACE_COLOR_CYCLE: &[&str] = &[
-    "#89b4fa", "#a6e3a1", "#f9e2af", "#f38ba8", "#cba6f7", "#94e2d5", "#fab387",
-];
+use crate::view_input::{FixedUrlResult, KeyDownInput, KeyOutcome, RuntimeOp, WindowCommand};
 const CONFIG_RELOAD_DEBOUNCE: Duration = Duration::from_millis(200);
 const MAX_DIRECT_THEME_FILE_WATCHES: usize = 64;
 const REMOTE_RTT_POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -357,6 +340,7 @@ impl RuntimeShared {
 pub struct ClientRuntime {
     shared: Arc<RuntimeShared>,
     config_path: PathBuf,
+    state_dir: PathBuf,
     attachment_dir_override: Arc<Mutex<Option<PathBuf>>>,
     outbound_tx: mpsc::UnboundedSender<WireFrame>,
     cmd_tx: mpsc::UnboundedSender<TransportCommand>,
@@ -410,7 +394,7 @@ impl ClientRuntime {
         let initial_theme_spec = local_config.theme.clone();
         let view = WindowSessionView::new(client_kind, local_config, true, remote_label)
             .with_config_path(&config_path)
-            .with_state_dir(state_dir);
+            .with_state_dir(state_dir.clone());
         let initial_dirty_gen = view.dirty_gen();
         let shared = Arc::new(RuntimeShared {
             view: Mutex::new(view),
@@ -434,6 +418,9 @@ impl ClientRuntime {
 
         let bg_shared = Arc::clone(&shared);
         let bg_outbound_tx = outbound_tx.clone();
+        let bg_config_path = config_path.clone();
+        let bg_state_dir = state_dir.clone();
+        let bg_cmd_tx = cmd_tx.clone();
         let bg_attach_dir = Arc::clone(&attachment_dir_override);
         let handle = std::thread::Builder::new()
             .name("dorat-client-rt".to_string())
@@ -474,7 +461,10 @@ impl ClientRuntime {
                         endpoint,
                         initial_remote_login_mode,
                         bg_shared,
+                        bg_config_path,
+                        bg_state_dir,
                         bg_outbound_tx,
+                        bg_cmd_tx,
                         outbound_rx,
                         cmd_rx,
                         shutdown_rx,
@@ -493,6 +483,7 @@ impl ClientRuntime {
         Ok(Self {
             shared,
             config_path,
+            state_dir,
             attachment_dir_override,
             outbound_tx,
             cmd_tx,
@@ -743,13 +734,10 @@ impl ClientRuntime {
     /// Updates the hovered UI chrome / popover target, bumping `dirty_gen` and waking GUI
     /// ONLY when the hovered target actually changes.
     pub fn set_hovered_target(&self, target: Option<HitTarget>) {
-        let changed = self
-            .shared
-            .with_view_mut(|view| view.set_hovered_target(target));
-        if changed {
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
+        self.run_view_mutation(|view| {
+            let _ = view.set_hovered_target(target);
+            ((), ViewEffects::default())
+        });
     }
 
     /// Drains all pending `ClientAction`s queued for the native GUI shell.
@@ -762,1951 +750,66 @@ impl ClientRuntime {
     /// Advances active modal timers (e.g. 5-second quit countdown) against `now`.
     /// Returns `true` if any action (such as auto-quit) was emitted.
     pub fn tick_modal_timers_at(&self, now: Instant) -> bool {
-        let actions = self
-            .shared
-            .with_view_mut(|view| view.tick_modal_timers_at(now).actions);
-        let has_actions = !actions.is_empty();
-        if has_actions {
-            self.shared.push_actions(actions);
+        self.run_view_mutation(|view| {
+            let eff = view.tick_modal_timers_at(now);
+            (!eff.actions.is_empty(), eff)
+        })
+    }
+
+    /// Single mutation chokepoint upholding the off-lock I/O invariant:
+    /// 1. Lock once, invoke the `WindowSessionView` interface, unlock.
+    /// 2. Send `outbound` wire frames.
+    /// 3. Run `runtime_ops` off-lock, re-locking once per reconciliation hook and merging effects.
+    /// 4. Push accumulated `actions` to the Window Shell and wake it last.
+    fn run_view_mutation<R>(
+        &self,
+        f: impl FnOnce(&mut WindowSessionView) -> (R, ViewEffects),
+    ) -> R {
+        let (ret, mut effects, dirtied) = self.shared.with_view_mut(|view| {
+            let before = view.dirty_gen();
+            let (r, eff) = f(view);
+            (r, eff, view.dirty_gen() != before)
+        });
+        self.enqueue_outbound(std::mem::take(&mut effects.outbound));
+        let mut all_actions = std::mem::take(&mut effects.actions);
+        let ops_dirtied = run_runtime_ops(
+            &self.shared,
+            &self.config_path,
+            &self.state_dir,
+            &self.outbound_tx,
+            &self.cmd_tx,
+            std::mem::take(&mut effects.runtime_ops),
+            &mut all_actions,
+        );
+        let had_actions = !all_actions.is_empty();
+        if had_actions {
+            self.shared.push_actions(all_actions);
+        }
+        if dirtied || ops_dirtied {
+            self.shared.push_action(ClientAction::Redraw);
+        }
+        if dirtied || ops_dirtied || had_actions {
             self.shared.wake();
         }
-        has_actions
+        ret
     }
 
     /// Handles a clicked chrome, popover, modal, context-menu, or inline-rename `HitTarget`.
-    pub fn handle_hit_target(
-        &self,
-        target: HitTarget,
-        view_px: (f32, f32),
-        cell_px: (f32, f32),
-    ) {
-        let mut outbound = Vec::new();
-        let mut new_actions = Vec::new();
-        let mut trigger_shutdown = false;
-
-        let dirtied = self.shared.with_view_mut(|view| {
-            let before_gen = view.dirty_gen();
-            view.set_viewport_metrics(view_px, cell_px);
-
-            // Clicking anywhere outside an active inline tab rename field cancels editing cleanly.
-            if !matches!(target, HitTarget::InlineTabRenameField(_))
-                && view.inline_tab_rename.is_some()
-            {
-                view.inline_tab_rename = None;
-                view.mark_dirty();
-            }
-
-            match target {
-                HitTarget::InlineTabRenameField(_) => {}
-                HitTarget::ContextMenuBackdrop => {
-                    if view.context_menu.take().is_some() {
-                        view.mark_dirty();
-                    }
-                }
-                HitTarget::ContextMenuItem(action) => {
-                    if action == ContextMenuAction::TabMoveToSubmenu {
-                        if let Some(menu) = &mut view.context_menu {
-                            menu.submenu_open = true;
-                            view.mark_dirty();
-                        }
-                    } else if let Some(menu) = view.context_menu.take() {
-                        match action {
-                            ContextMenuAction::Copy => {
-                                if !menu.selected_text.is_empty() {
-                                    new_actions.push(ClientAction::CopyClipboard(menu.selected_text));
-                                }
-                            }
-                            ContextMenuAction::Search => {
-                                if let Some(url) = build_search_url(
-                                    &view.local_config.content.search_url_template,
-                                    &menu.selected_text,
-                                ) {
-                                    new_actions.push(ClientAction::OpenExternalUrl(url));
-                                } else {
-                                    let lang = view.resolved_language();
-                                    let mut eff = ViewEffects::default();
-                                    view.replace_active_modal(
-                                        ActiveModal::Notice {
-                                            title: t(lang, StrKey::RuntimeInvalidSearchUrlTitle)
-                                                .to_string(),
-                                            message: t(lang, StrKey::RuntimeInvalidSearchUrlBody)
-                                                .to_string(),
-                                        },
-                                        &mut eff,
-                                    );
-                                    new_actions.extend(eff.actions);
-                                }
-                            }
-                            ContextMenuAction::TabNew => {
-                                if let ContextMenuKind::Tab { tab_id, .. } = menu.kind {
-                                    enqueue_create_tab_from_source(
-                                        view,
-                                        Some(tab_id),
-                                        view_px,
-                                        cell_px,
-                                        None,
-                                        None,
-                                        &mut outbound,
-                                    );
-                                }
-                            }
-                            ContextMenuAction::TabRename => {
-                                if let ContextMenuKind::Tab { tab_id, .. } = menu.kind {
-                                    let _ = view.begin_inline_tab_rename(&tab_id);
-                                }
-                            }
-                            ContextMenuAction::TabMoveToWorkspace(target_workspace_id) => {
-                                if let ContextMenuKind::Tab {
-                                    tab_id,
-                                    source_workspace_id,
-                                } = menu.kind
-                                    && target_workspace_id != source_workspace_id
-                                    && let Ok(f) =
-                                        WireFrame::client_control(&ClientControl::MoveTabToWorkspace {
-                                            tab_id,
-                                            target_workspace_id,
-                                        })
-                                {
-                                    outbound.push(f);
-                                }
-                            }
-                            ContextMenuAction::TabMoveToSubmenu => {}
-                        }
-                        view.mark_dirty();
-                    }
-                }
-                HitTarget::ModalBackdrop => {
-                    self.dismiss_modal_if_allowed(view, false, &mut new_actions);
-                }
-                HitTarget::ModalSurface => {}
-                HitTarget::ModalItem(modal_action) => {
-                    self.apply_modal_action(
-                        view,
-                        modal_action,
-                        view_px,
-                        cell_px,
-                        &mut outbound,
-                        &mut new_actions,
-                        &mut trigger_shutdown,
-                    );
-                }
-                HitTarget::WorkspaceButton => {
-                    view.context_menu = None;
-                    view.active_popover = if view.active_popover == PopoverKind::Workspace {
-                        PopoverKind::None
-                    } else {
-                        PopoverKind::Workspace
-                    };
-                    view.pending_delete_workspace = None;
-                    view.icon_picker_workspace = None;
-                    view.pending_stop_server_confirm = false;
-                    view.mark_dirty();
-                }
-                HitTarget::SettingsButton => {
-                    view.context_menu = None;
-                    if matches!(view.active_modal, ActiveModal::Settings { .. }) {
-                        let mut eff = ViewEffects::default();
-                        view.replace_active_modal(ActiveModal::None, &mut eff);
-                        new_actions.extend(eff.actions);
-                    } else {
-                        if let Ok(f) = WireFrame::client_control(&ClientControl::QueryServerStatus) {
-                            outbound.push(f);
-                        }
-                        new_actions.extend(view.open_settings().actions);
-                    }
-                }
-                HitTarget::Tab(tab_id) => {
-                    view.active_popover = PopoverKind::None;
-                    view.context_menu = None;
-                    view.pending_delete_workspace = None;
-                    view.icon_picker_workspace = None;
-                    view.pending_stop_server_confirm = false;
-                    outbound.extend(view.select_tab(tab_id, view_px, cell_px));
-                }
-                HitTarget::TabClose(tab_id) => {
-                    view.active_popover = PopoverKind::None;
-                    view.context_menu = None;
-                    view.icon_picker_workspace = None;
-                    self.request_close_tab(view, tab_id, &mut outbound, &mut new_actions);
-                    view.mark_dirty();
-                }
-                HitTarget::EmptyStateNewTab => {
-                    view.active_popover = PopoverKind::None;
-                    view.context_menu = None;
-                    view.icon_picker_workspace = None;
-                    enqueue_create_tab(view, view_px, cell_px, &mut outbound);
-                    view.mark_dirty();
-                }
-                HitTarget::NewTabButton => {
-                    // Defensive fallback for callers that do not use begin/end_new_tab_press.
-                    view.active_popover = PopoverKind::None;
-                    view.context_menu = None;
-                    view.icon_picker_workspace = None;
-                    enqueue_create_tab(view, view_px, cell_px, &mut outbound);
-                    view.mark_dirty();
-                }
-                HitTarget::ExitBannerRestart(tab_id) => {
-                    if let Ok(f) = WireFrame::client_control(&ClientControl::RestartTab { tab_id }) {
-                        outbound.push(f);
-                    }
-                    view.mark_dirty();
-                }
-                HitTarget::CaptionClose => {
-                    new_actions.push(ClientAction::CloseWindow);
-                }
-                HitTarget::PopoverItem(action) => {
-                    self.apply_popover_action(
-                        view,
-                        action,
-                        view_px,
-                        cell_px,
-                        &mut outbound,
-                        &mut new_actions,
-                        &mut trigger_shutdown,
-                    );
-                }
-                HitTarget::PopoverBackground => {}
-                HitTarget::Terminal
-                | HitTarget::WindowDrag
-                | HitTarget::None
-                | HitTarget::TrafficLights
-                | HitTarget::CaptionMin
-                | HitTarget::CaptionMax => {
-                    if view.active_popover != PopoverKind::None {
-                        view.active_popover = PopoverKind::None;
-                        view.pending_delete_workspace = None;
-                        view.icon_picker_workspace = None;
-                        view.pending_stop_server_confirm = false;
-                        view.mark_dirty();
-                    }
-                    if view.context_menu.take().is_some() {
-                        view.mark_dirty();
-                    }
-                }
-            }
-            view.dirty_gen() != before_gen
-        });
-
-        if trigger_shutdown {
-            self.request_shutdown_server();
-        }
-        self.enqueue_outbound(outbound);
-        let had_actions = !new_actions.is_empty();
-        if had_actions {
-            self.shared.push_actions(new_actions);
-        }
-        if dirtied {
-            self.shared.push_action(ClientAction::Redraw);
-        }
-        if dirtied || had_actions || trigger_shutdown {
-            self.shared.wake();
-        }
+    pub fn handle_hit_target(&self, target: HitTarget) {
+        self.run_view_mutation(|view| ((), view.handle_hit_target(target)));
     }
 
-    fn dismiss_modal_if_allowed(
-        &self,
-        view: &mut WindowSessionView,
-        allow_dangerous_cancel: bool,
-        actions: &mut Vec<ClientAction>,
-    ) {
-        match &view.active_modal {
-            ActiveModal::None => return,
-            ActiveModal::RemoteConnecting { .. }
-            | ActiveModal::RemoteConnectFailed { .. }
-            | ActiveModal::RemoteServerStopped { .. }
-            | ActiveModal::RemoteLogin { .. } => return,
-            ActiveModal::Settings { .. }
-            | ActiveModal::ThemeBrowser { .. }
-            | ActiveModal::FontBrowser { .. }
-            | ActiveModal::ConfirmDeleteWorkspace { .. }
-            | ActiveModal::ConfirmCloseTab { .. }
-            | ActiveModal::ConfirmQuit { .. }
-            | ActiveModal::ConfirmQuitStopServer
-                if !allow_dangerous_cancel =>
-            {
-                return;
-            }
-            _ => {}
-        }
-        let mut eff = ViewEffects::default();
-        view.replace_active_modal(ActiveModal::None, &mut eff);
-        actions.extend(eff.actions);
+    /// Executes a unified [`WindowCommand`] through `WindowSessionView` and `run_view_mutation`.
+    pub fn execute(&self, cmd: WindowCommand) {
+        self.run_view_mutation(|view| ((), view.execute(cmd)));
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn apply_modal_action(
-        &self,
-        view: &mut WindowSessionView,
-        action: ModalAction,
-        view_px: (f32, f32),
-        cell_px: (f32, f32),
-        outbound: &mut Vec<WireFrame>,
-        actions: &mut Vec<ClientAction>,
-        trigger_shutdown: &mut bool,
-    ) {
-        match action {
-            ModalAction::Close | ModalAction::DismissNotice => {
-                self.dismiss_modal_if_allowed(view, true, actions);
-            }
-            ModalAction::SelectSettingsCategory(cat) => {
-                let mut switched_to_remote = false;
-                if let ActiveModal::Settings {
-                    category,
-                    scroll_y,
-                    recording_action,
-                    pending_conflict,
-                    fields,
-                    confirm_clear_history,
-                    confirm_stop_server,
-                    ..
-                } = &mut view.active_modal
-                {
-                    *category = cat;
-                    *scroll_y = 0.0;
-                    *recording_action = None;
-                    *pending_conflict = None;
-                    fields.focused = None;
-                    *confirm_clear_history = false;
-                    *confirm_stop_server = false;
-                    switched_to_remote = cat == SettingsCategory::Remote;
-                    view.mark_dirty();
-                }
-                if switched_to_remote
-                    && !view.is_remote
-                    && let Ok(f) = WireFrame::client_control(&ClientControl::QueryServerStatus)
-                {
-                    outbound.push(f);
-                }
-            }
-            ModalAction::OpenThemeBrowser => {
-                actions.extend(view.open_theme_browser().actions);
-            }
-            ModalAction::OpenFontBrowser => {
-                actions.extend(view.open_font_browser().actions);
-                actions.push(ClientAction::RequestFontList);
-            }
-            ModalAction::OpenUiFontBrowser => {
-                let need_list = view.available_all_fonts.is_empty();
-                actions.extend(view.open_ui_font_browser().actions);
-                if need_list {
-                    actions.push(ClientAction::RequestAllFontList);
-                }
-            }
-            ModalAction::SetLanguage(pref) => {
-                if self.persist_and_apply_config_patch(view, ConfigPatch::Language(pref), actions) {
-                    let new_lang = view.resolved_language();
-                    if let ActiveModal::Settings { fields, .. } = &mut view.active_modal {
-                        fields.refresh_placeholders(new_lang);
-                    }
-                    actions.push(ClientAction::RebuildNativeMenus);
-                }
-            }
-            ModalAction::FontSizeDecrease => {
-                let next = (view.local_config.font_size - 1.0).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
-                self.persist_and_apply_config_patch(view, ConfigPatch::FontSize(next), actions);
-            }
-            ModalAction::FontSizeIncrease => {
-                let next = (view.local_config.font_size + 1.0).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
-                self.persist_and_apply_config_patch(view, ConfigPatch::FontSize(next), actions);
-            }
-            ModalAction::FontSizeReset => {
-                self.persist_and_apply_config_patch(
-                    view,
-                    ConfigPatch::FontSize(DEFAULT_FONT_SIZE),
-                    actions,
-                );
-            }
-            ModalAction::UiFontSizeDecrease => {
-                let next = (view.local_config.ui_font_size - 1.0)
-                    .clamp(MIN_UI_FONT_SIZE, MAX_UI_FONT_SIZE);
-                self.persist_and_apply_config_patch(view, ConfigPatch::UiFontSize(next), actions);
-            }
-            ModalAction::UiFontSizeIncrease => {
-                let next = (view.local_config.ui_font_size + 1.0)
-                    .clamp(MIN_UI_FONT_SIZE, MAX_UI_FONT_SIZE);
-                self.persist_and_apply_config_patch(view, ConfigPatch::UiFontSize(next), actions);
-            }
-            ModalAction::UiFontSizeReset => {
-                self.persist_and_apply_config_patch(
-                    view,
-                    ConfigPatch::UiFontSize(DEFAULT_UI_FONT_SIZE),
-                    actions,
-                );
-            }
-            ModalAction::OpacityDecrease => {
-                let raw = (view.local_config.opacity - 0.05).clamp(MIN_OPACITY, MAX_OPACITY);
-                let next = (raw * 20.0).round() / 20.0;
-                self.persist_and_apply_config_patch(view, ConfigPatch::Opacity(next), actions);
-            }
-            ModalAction::OpacityIncrease => {
-                let raw = (view.local_config.opacity + 0.05).clamp(MIN_OPACITY, MAX_OPACITY);
-                let next = (raw * 20.0).round() / 20.0;
-                self.persist_and_apply_config_patch(view, ConfigPatch::Opacity(next), actions);
-            }
-            ModalAction::SetMinimumContrast(preset) => {
-                self.persist_and_apply_config_patch(
-                    view,
-                    ConfigPatch::MinimumContrast(preset.value()),
-                    actions,
-                );
-            }
-            ModalAction::FocusSettingsField(id) => {
-                if let ActiveModal::Settings {
-                    fields,
-                    recording_action,
-                    ..
-                } = &mut view.active_modal
-                {
-                    *recording_action = None;
-                    fields.focused = Some(id);
-                    view.mark_dirty();
-                }
-            }
-            ModalAction::TogglePasswordReveal => {
-                if let ActiveModal::Settings { fields, .. } = &mut view.active_modal {
-                    fields.remote_password.toggle_reveal();
-                    view.mark_dirty();
-                }
-            }
-            ModalAction::ToggleHistoryEnabled => {
-                let next = !view.effective_config().history.enabled;
-                self.persist_and_apply_config_patch_routed(
-                    view,
-                    ConfigPatch::HistoryEnabled(next),
-                    outbound,
-                    actions,
-                );
-            }
-            ModalAction::RequestClearHistoryCache => {
-                if let ActiveModal::Settings {
-                    confirm_clear_history,
-                    ..
-                } = &mut view.active_modal
-                {
-                    *confirm_clear_history = true;
-                    view.mark_dirty();
-                }
-            }
-            ModalAction::ConfirmClearHistoryCache => {
-                let lang = view.resolved_language();
-                if let ActiveModal::Settings {
-                    confirm_clear_history,
-                    save_feedback,
-                    ..
-                } = &mut view.active_modal
-                {
-                    *confirm_clear_history = false;
-                    *save_feedback =
-                        Some(t(lang, StrKey::RuntimeHistoryClearRequested).to_string());
-                }
-                if let Ok(f) = WireFrame::client_control(&ClientControl::ClearHistoryCache) {
-                    outbound.push(f);
-                }
-                view.mark_dirty();
-            }
-            ModalAction::CancelClearHistoryCache => {
-                if let ActiveModal::Settings {
-                    confirm_clear_history,
-                    ..
-                } = &mut view.active_modal
-                {
-                    *confirm_clear_history = false;
-                    view.mark_dirty();
-                }
-            }
-            ModalAction::StartRecordKeybinding(act) => {
-                if let ActiveModal::Settings {
-                    recording_action,
-                    pending_conflict,
-                    fields,
-                    ..
-                } = &mut view.active_modal
-                {
-                    *recording_action = Some(act);
-                    *pending_conflict = None;
-                    fields.focused = None;
-                    view.mark_dirty();
-                }
-            }
-            ModalAction::CancelRecordKeybinding => {
-                if let ActiveModal::Settings {
-                    recording_action, ..
-                } = &mut view.active_modal
-                {
-                    *recording_action = None;
-                    view.mark_dirty();
-                }
-            }
-            ModalAction::ResetKeybinding(act) => {
-                let def = KeybindingsConfig::default_binding_for(act, view.is_macos);
-                if let ActiveModal::Settings {
-                    recording_action,
-                    pending_conflict,
-                    ..
-                } = &mut view.active_modal
-                {
-                    *recording_action = None;
-                    *pending_conflict = None;
-                }
-                self.persist_and_apply_config_patch(view, ConfigPatch::Keybinding(act, def), actions);
-            }
-            ModalAction::ResetAllKeybindings => {
-                if let ActiveModal::Settings {
-                    recording_action,
-                    pending_conflict,
-                    ..
-                } = &mut view.active_modal
-                {
-                    *recording_action = None;
-                    *pending_conflict = None;
-                }
-                self.persist_and_apply_config_patch(view, ConfigPatch::ResetAllKeybindings, actions);
-            }
-            ModalAction::ConfirmConflictReplace => {
-                let conflict = if let ActiveModal::Settings {
-                    pending_conflict, ..
-                } = &mut view.active_modal
-                {
-                    pending_conflict.take()
-                } else {
-                    None
-                };
-                if let Some((target_act, conflict_act, binding)) = conflict {
-                    self.persist_and_apply_config_patches(
-                        view,
-                        &[
-                            ConfigPatch::Keybinding(conflict_act, None),
-                            ConfigPatch::Keybinding(target_act, Some(binding)),
-                        ],
-                        actions,
-                    );
-                }
-            }
-            ModalAction::CancelConflict => {
-                if let ActiveModal::Settings {
-                    pending_conflict, ..
-                } = &mut view.active_modal
-                {
-                    *pending_conflict = None;
-                    view.mark_dirty();
-                }
-            }
-            ModalAction::ToggleRemoteEnabled => {
-                if !view.is_remote {
-                    let lang = view.resolved_language();
-                    if view.local_config.remote.enabled {
-                        self.persist_and_apply_config_patch(
-                            view,
-                            ConfigPatch::RemoteEnabled(false),
-                            actions,
-                        );
-                    } else {
-                        let pending_pw =
-                            if let ActiveModal::Settings { fields, .. } = &view.active_modal {
-                                fields.remote_password.text.clone()
-                            } else {
-                                view.local_config.remote.password.clone()
-                            };
-                        if pending_pw.is_empty() {
-                            match generate_remote_password() {
-                                Ok(new_pw) => {
-                                    let patches = [
-                                        ConfigPatch::RemotePassword(new_pw.clone()),
-                                        ConfigPatch::RemoteEnabled(true),
-                                    ];
-                                    if self.persist_and_apply_config_patches(
-                                        view, &patches, actions,
-                                    ) {
-                                        if let ActiveModal::Settings { fields, .. } =
-                                            &mut view.active_modal
-                                        {
-                                            fields.remote_password.set_text(&new_pw);
-                                        }
-                                        set_settings_notice(
-                                            view,
-                                            t(lang, StrKey::RuntimeRemoteEnabledGeneratedPw),
-                                        );
-                                    }
-                                }
-                                Err(e) => {
-                                    let err_str = e.to_string();
-                                    set_settings_notice(
-                                        view,
-                                        tf(
-                                            lang,
-                                            StrKey::RuntimeFailedGeneratePassword,
-                                            &[("detail", err_str.as_str())],
-                                        ),
-                                    );
-                                }
-                            }
-                        } else if pending_pw.chars().count() < MIN_REMOTE_PASSWORD_LEN {
-                            let min_str = MIN_REMOTE_PASSWORD_LEN.to_string();
-                            if let ActiveModal::Settings { fields, .. } = &mut view.active_modal {
-                                fields.remote_password.set_error(Some(tf(
-                                    lang,
-                                    StrKey::ValidationPasswordMinOnly,
-                                    &[("min", min_str.as_str())],
-                                )));
-                            }
-                            set_settings_notice(
-                                view,
-                                tf(
-                                    lang,
-                                    StrKey::RuntimeRemotePasswordTooShort,
-                                    &[("min", min_str.as_str())],
-                                ),
-                            );
-                        } else {
-                            let mut patches = Vec::new();
-                            if pending_pw != view.local_config.remote.password {
-                                patches.push(ConfigPatch::RemotePassword(pending_pw));
-                            }
-                            patches.push(ConfigPatch::RemoteEnabled(true));
-                            self.persist_and_apply_config_patches(view, &patches, actions);
-                        }
-                    }
-                }
-            }
-            ModalAction::ToggleRemoteLocalEcho => {
-                let next = !view.local_config.remote.local_echo;
-                self.persist_and_apply_config_patch(
-                    view,
-                    ConfigPatch::RemoteLocalEcho(next),
-                    actions,
-                );
-            }
-            ModalAction::OpenRemoteLoginFromSettings => {
-                actions.extend(
-                    view.open_remote_login(RemoteLoginReturn::SettingsRemote, false)
-                        .actions,
-                );
-            }
-            ModalAction::LogoutFromRemoteHost | ModalAction::SwitchToLocal => {
-                let _ = self.cmd_tx.send(TransportCommand::CancelRemote);
-                actions.extend(view.begin_switch_to_local().actions);
-                actions.push(ClientAction::SwitchToLocalMode);
-            }
-            ModalAction::QuitFromRemoteModal => {
-                let mut eff = ViewEffects::default();
-                view.replace_active_modal(ActiveModal::None, &mut eff);
-                actions.extend(eff.actions);
-                actions.push(ClientAction::QuitGuiOnly);
-            }
-            ModalAction::RetryRemoteConnect => {
-                actions.extend(view.begin_remote_retry().actions);
-                let _ = self.cmd_tx.send(TransportCommand::RetryRemote);
-            }
-            ModalAction::EditRemoteLoginUrl => {
-                actions.extend(
-                    view.open_remote_login(RemoteLoginReturn::ConnectFailed, true)
-                        .actions,
-                );
-            }
-            ModalAction::OpenRemoteLoginFromStopped => {
-                actions.extend(
-                    view.open_remote_login(RemoteLoginReturn::RemoteServerStopped, false)
-                        .actions,
-                );
-            }
-            ModalAction::RemoteLoginFocusUrl => {
-                view.mark_dirty();
-            }
-            ModalAction::ToggleRemoteLoginReveal => {
-                if let ActiveModal::RemoteLogin { url_field, .. } = &mut view.active_modal {
-                    url_field.toggle_reveal();
-                    view.mark_dirty();
-                }
-            }
-            ModalAction::ToggleRememberRemoteLogin => {
-                if let ActiveModal::RemoteLogin { remember, .. } = &mut view.active_modal {
-                    *remember = !*remember;
-                    view.mark_dirty();
-                }
-            }
-            ModalAction::CancelRemoteLogin => {
-                let return_to = match &view.active_modal {
-                    ActiveModal::RemoteLogin { return_to, .. } => Some(*return_to),
-                    _ => None,
-                };
-                match return_to {
-                    Some(RemoteLoginReturn::SettingsRemote) => {
-                        actions.extend(
-                            view.open_settings_category(SettingsCategory::Remote)
-                                .actions,
-                        );
-                    }
-                    Some(RemoteLoginReturn::RemoteServerStopped) => {
-                        actions.extend(view.restore_remote_server_stopped().actions);
-                    }
-                    Some(RemoteLoginReturn::ConnectFailed) => {
-                        actions.extend(view.restore_remote_connect_failed().actions);
-                    }
-                    None => {}
-                }
-            }
-            ModalAction::SubmitRemoteLogin => {
-                let lang = view.resolved_language();
-                let submitted = if let ActiveModal::RemoteLogin {
-                    url_field,
-                    remember,
-                    error_message,
-                    return_to,
-                } = &mut view.active_modal
-                {
-                    let raw = url_field.text.trim().to_string();
-                    if raw.is_empty() {
-                        *error_message = Some(t(lang, StrKey::RemoteLoginErrEmpty).to_string());
-                        view.mark_dirty();
-                        None
-                    } else {
-                        match parse_remote_host_with_token(&raw, false) {
-                            Ok((url, Some(password))) if !password.is_empty() => {
-                                *error_message = None;
-                                Some((raw, url, password, *remember, *return_to))
-                            }
-                            Ok((_, _)) => {
-                                *error_message =
-                                    Some(t(lang, StrKey::RemoteLoginErrMissingToken).to_string());
-                                view.mark_dirty();
-                                None
-                            }
-                            Err(SecurityError::InsecureNonLoopbackHttp { .. }) => {
-                                *error_message =
-                                    Some(t(lang, StrKey::RemoteLoginErrInsecureHttp).to_string());
-                                view.mark_dirty();
-                                None
-                            }
-                            Err(err) => {
-                                let detail = err.to_string();
-                                *error_message = Some(tf(
-                                    lang,
-                                    StrKey::RemoteLoginErrInvalidUrl,
-                                    &[("detail", detail.as_str())],
-                                ));
-                                view.mark_dirty();
-                                None
-                            }
-                        }
-                    }
-                } else {
-                    None
-                };
-
-                if let Some((raw_url, url, password, remember, return_to)) = submitted {
-                    let host_display = url.display_host();
-                    actions.extend(
-                        view.set_pending_remote_login(raw_url, remember, return_to, host_display)
-                            .actions,
-                    );
-                    actions.push(ClientAction::SwitchToRemoteMode { url, password });
-                }
-            }
-            ModalAction::CopyPublicUrl => {
-                if !view.is_remote {
-                    let lang = view.resolved_language();
-                    let public_url = match &view.remote_tunnel {
-                        RemoteTunnelState::Connected { public_url, .. }
-                            if !public_url.is_empty() =>
-                        {
-                            Some(public_url.clone())
-                        }
-                        RemoteTunnelState::Reconnecting {
-                            public_url: Some(url),
-                            ..
-                        } if !url.is_empty() => Some(url.clone()),
-                        _ => None,
-                    };
-                    let Some(public_url) = public_url else {
-                        set_settings_notice(view, t(lang, StrKey::RuntimeTunnelUrlNotReady));
-                        return;
-                    };
-                    let active_pw = view.local_config.remote.password.clone();
-                    if active_pw.is_empty() {
-                        set_settings_notice(view, t(lang, StrKey::RuntimeRemotePasswordEmpty));
-                        return;
-                    }
-                    let has_unsaved_draft = matches!(
-                        &view.active_modal,
-                        ActiveModal::Settings { fields, .. }
-                            if fields.remote_password.text != active_pw
-                    );
-                    let formatted = format_remote_url_with_token(&public_url, &active_pw);
-                    actions.push(ClientAction::CopyClipboard(formatted));
-                    if has_unsaved_draft {
-                        set_settings_notice(
-                            view,
-                            t(lang, StrKey::RuntimeCopiedPublicUrlUnsaved),
-                        );
-                    } else {
-                        set_settings_notice(view, t(lang, StrKey::RuntimeCopiedPublicUrl));
-                    }
-                }
-            }
-            ModalAction::CopyRemoteToken => {
-                if !view.is_remote {
-                    let lang = view.resolved_language();
-                    let active_pw = view.local_config.remote.password.clone();
-                    if active_pw.is_empty() {
-                        set_settings_notice(view, t(lang, StrKey::RuntimeRemotePasswordEmpty));
-                        return;
-                    }
-                    let has_unsaved_draft = matches!(
-                        &view.active_modal,
-                        ActiveModal::Settings { fields, .. }
-                            if fields.remote_password.text != active_pw
-                    );
-                    actions.push(ClientAction::CopyClipboard(active_pw));
-                    if has_unsaved_draft {
-                        set_settings_notice(
-                            view,
-                            t(lang, StrKey::RuntimeCopiedTokenUnsaved),
-                        );
-                    } else {
-                        set_settings_notice(view, t(lang, StrKey::RuntimeCopiedToken));
-                    }
-                }
-            }
-            ModalAction::CopyFixedUrl => {
-                if !view.is_remote {
-                    let lang = view.resolved_language();
-                    let active_pw = view.local_config.remote.password.clone();
-                    if active_pw.is_empty() {
-                        set_settings_notice(view, t(lang, StrKey::RuntimeRemotePasswordEmpty));
-                        return;
-                    }
-                    let state_dir = view.state_dir();
-                    match load_or_create_fixed_url_identity(state_dir) {
-                        Ok(identity) => {
-                            let url = build_livecodes_fixed_url(&identity);
-                            actions.push(ClientAction::CopyClipboard(url));
-                            set_settings_notice(view, t(lang, StrKey::RuntimeCopiedFixedUrl));
-                        }
-                        Err(e) => {
-                            let err_str = e.to_string();
-                            set_settings_notice(
-                                view,
-                                tf(
-                                    lang,
-                                    StrKey::RuntimeFixedUrlError,
-                                    &[("detail", err_str.as_str())],
-                                ),
-                            );
-                        }
-                    }
-                }
-            }
-            ModalAction::RegenerateRemotePassword => {
-                if !view.is_remote {
-                    let lang = view.resolved_language();
-                    match generate_remote_password() {
-                        Ok(new_pw) => {
-                            let patches = [ConfigPatch::RemotePassword(new_pw.clone())];
-                            if self.persist_and_apply_config_patches(view, &patches, actions) {
-                                if let ActiveModal::Settings { fields, .. } = &mut view.active_modal
-                                {
-                                    fields.remote_password.set_text(&new_pw);
-                                }
-                                set_settings_notice(
-                                    view,
-                                    t(lang, StrKey::RuntimeRegeneratedPassword),
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            let err_str = e.to_string();
-                            set_settings_notice(
-                                view,
-                                tf(
-                                    lang,
-                                    StrKey::RuntimeFailedGeneratePassword,
-                                    &[("detail", err_str.as_str())],
-                                ),
-                            );
-                        }
-                    }
-                }
-            }
-            ModalAction::RetryRemoteTunnel => {
-                if !view.is_remote {
-                    let lang = view.resolved_language();
-                    if let Ok(f) = WireFrame::client_control(&ClientControl::RetryRemoteTunnel) {
-                        outbound.push(f);
-                    }
-                    set_settings_notice(view, t(lang, StrKey::RuntimeRetryingTunnel));
-                }
-            }
-            ModalAction::CopyTunnelLog => {
-                if !view.is_remote {
-                    let lang = view.resolved_language();
-                    if view.remote_tunnel_logs.is_empty() {
-                        set_settings_notice(view, t(lang, StrKey::RuntimeNoTunnelLogs));
-                    } else {
-                        let formatted = view
-                            .remote_tunnel_logs
-                            .iter()
-                            .map(format_tunnel_log_entry)
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let count_str = view.remote_tunnel_logs.len().to_string();
-                        actions.push(ClientAction::CopyClipboard(formatted));
-                        set_settings_notice(
-                            view,
-                            tf(
-                                lang,
-                                StrKey::RuntimeCopiedTunnelLogs,
-                                &[("count", count_str.as_str())],
-                            ),
-                        );
-                    }
-                }
-            }
-            ModalAction::FitRemotePty => {
-                let mut eff = ViewEffects::default();
-                view.replace_active_modal(ActiveModal::None, &mut eff);
-                actions.extend(eff.actions);
-                outbound.extend(view.manual_fit(view_px, cell_px));
-            }
-            ModalAction::OpenConfigFile => {
-                actions.push(ClientAction::OpenConfigFile(self.config_path.clone()));
-            }
-            ModalAction::RequestStopServer => {
-                if !view.is_remote
-                    && let ActiveModal::Settings {
-                        confirm_stop_server,
-                        ..
-                    } = &mut view.active_modal
-                {
-                    *confirm_stop_server = true;
-                    view.mark_dirty();
-                }
-            }
-            ModalAction::ConfirmStopServer => {
-                if !view.is_remote {
-                    let mut eff = ViewEffects::default();
-                    view.replace_active_modal(ActiveModal::None, &mut eff);
-                    actions.extend(eff.actions);
-                    *trigger_shutdown = true;
-                }
-            }
-            ModalAction::CancelStopServer => {
-                if let ActiveModal::Settings {
-                    confirm_stop_server,
-                    ..
-                } = &mut view.active_modal
-                {
-                    *confirm_stop_server = false;
-                    view.mark_dirty();
-                }
-            }
-            ModalAction::SetSearchTemplatePreset(tpl) => {
-                if let ActiveModal::Settings { fields, .. } = &mut view.active_modal {
-                    fields.content_search_url_template.set_text(&tpl);
-                }
-                self.persist_and_apply_config_patch(view, ConfigPatch::SearchUrlTemplate(tpl), actions);
-            }
-            ModalAction::SetUrlClickMode(mode) => {
-                self.persist_and_apply_config_patch(view, ConfigPatch::UrlClickMode(mode), actions);
-            }
-            ModalAction::SaveSettings => {
-                self.commit_settings_fields(view, outbound, actions);
-            }
-            ModalAction::ThemeBrowserFocusSearch => {
-                if let ActiveModal::ThemeBrowser { search_focused, .. } = &mut view.active_modal {
-                    *search_focused = true;
-                    view.mark_dirty();
-                }
-            }
-            ModalAction::ThemeBrowserSetFilter(f) => {
-                if let ActiveModal::ThemeBrowser {
-                    filter, scroll_y, ..
-                } = &mut view.active_modal
-                {
-                    *filter = f;
-                    *scroll_y = 0.0;
-                    view.mark_dirty();
-                }
-            }
-            ModalAction::ThemeBrowserShowMore => {
-                if let ActiveModal::ThemeBrowser { show_more, .. } = &mut view.active_modal {
-                    *show_more = true;
-                    view.mark_dirty();
-                }
-            }
-            ModalAction::ThemeBrowserSelectPreview(name) => {
-                let spec_opt = if let ActiveModal::ThemeBrowser {
-                    preview_theme,
-                    search_focused,
-                    ..
-                } = &mut view.active_modal
-                {
-                    *search_focused = false;
-                    let chosen = name.trim().to_string();
-                    *preview_theme = chosen.clone();
-                    Some(chosen)
-                } else {
-                    None
-                };
-                if let Some(spec) = spec_opt {
-                    view.preview_theme_spec(&spec);
-                }
-            }
-            ModalAction::ThemeBrowserConfirm => {
-                let chosen = if let ActiveModal::ThemeBrowser { preview_theme, .. } =
-                    &view.active_modal
-                {
-                    Some(preview_theme.clone())
-                } else {
-                    None
-                };
-                view.active_modal = ActiveModal::None;
-                if let Some(spec) = chosen {
-                    self.persist_and_apply_config_patch(view, ConfigPatch::Theme(spec), actions);
-                } else {
-                    view.mark_dirty();
-                }
-            }
-            ModalAction::ThemeBrowserCancel => {
-                self.dismiss_modal_if_allowed(view, true, actions);
-            }
-            ModalAction::FontBrowserFocusSearch => {
-                if let ActiveModal::FontBrowser { search_focused, .. } = &mut view.active_modal {
-                    *search_focused = true;
-                    view.mark_dirty();
-                }
-            }
-            ModalAction::FontBrowserSelectPreview(font_name) => {
-                // Click-only live preview: emit SetFontPreview / SetUiFontPreview, NEVER ResizeTab!
-                let target_opt = if let ActiveModal::FontBrowser {
-                    target,
-                    preview_font,
-                    search_focused,
-                    ..
-                } = &mut view.active_modal
-                {
-                    *search_focused = false;
-                    *preview_font = font_name.clone();
-                    Some(*target)
-                } else {
-                    None
-                };
-                match target_opt {
-                    Some(FontBrowserTarget::Terminal) => {
-                        view.font_preview = Some(font_name.clone());
-                        view.mark_dirty();
-                        actions.push(ClientAction::SetFontPreview(Some(font_name)));
-                    }
-                    Some(FontBrowserTarget::Ui) => {
-                        view.ui_font_preview = Some(font_name.clone());
-                        view.mark_dirty();
-                        actions.push(ClientAction::SetUiFontPreview(Some(font_name)));
-                    }
-                    None => {}
-                }
-            }
-            ModalAction::FontBrowserConfirm => {
-                let chosen = if let ActiveModal::FontBrowser {
-                    target,
-                    preview_font,
-                    ..
-                } = &view.active_modal
-                {
-                    Some((*target, preview_font.clone()))
-                } else {
-                    None
-                };
-                view.active_modal = ActiveModal::None;
-                match chosen {
-                    Some((FontBrowserTarget::Terminal, font)) => {
-                        view.font_preview = None;
-                        actions.push(ClientAction::SetFontPreview(None));
-                        self.persist_and_apply_config_patch(
-                            view,
-                            ConfigPatch::FontFamily(font),
-                            actions,
-                        );
-                    }
-                    Some((FontBrowserTarget::Ui, font)) => {
-                        view.ui_font_preview = None;
-                        actions.push(ClientAction::SetUiFontPreview(None));
-                        self.persist_and_apply_config_patch(
-                            view,
-                            ConfigPatch::UiFontFamily(font),
-                            actions,
-                        );
-                    }
-                    None => {
-                        view.mark_dirty();
-                    }
-                }
-            }
-            ModalAction::FontBrowserCancel => {
-                self.dismiss_modal_if_allowed(view, true, actions);
-            }
-            ModalAction::WorkspaceRenameFocusField => {}
-            ModalAction::WorkspaceRenameConfirm => {
-                let submitted = if let ActiveModal::WorkspaceRename {
-                    workspace_id,
-                    field,
-                } = &view.active_modal
-                {
-                    let trimmed = field.text.trim();
-                    let name = if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed.to_string())
-                    };
-                    Some((workspace_id.clone(), name))
-                } else {
-                    None
-                };
-                let mut eff = ViewEffects::default();
-                view.replace_active_modal(ActiveModal::None, &mut eff);
-                actions.extend(eff.actions);
-                if let Some((workspace_id, name)) = submitted
-                    && let Ok(f) = WireFrame::client_control(&ClientControl::UpdateWorkspace {
-                        workspace_id,
-                        name: Some(name),
-                        color: None,
-                        icon: None,
-                    })
-                {
-                    outbound.push(f);
-                }
-            }
-            ModalAction::WorkspaceRenameCancel => {
-                let mut eff = ViewEffects::default();
-                view.replace_active_modal(ActiveModal::None, &mut eff);
-                actions.extend(eff.actions);
-            }
-            ModalAction::WorkspaceIconPickerSelect(ws_id, icon_id) => {
-                outbound.extend(view.select_workspace_icon(ws_id, &icon_id));
-            }
-            ModalAction::WorkspaceIconPickerCancel => {
-                let mut eff = ViewEffects::default();
-                view.replace_active_modal(ActiveModal::None, &mut eff);
-                actions.extend(eff.actions);
-            }
-            ModalAction::DeleteWorkspaceConfirm(ws_id) => {
-                let mut eff = ViewEffects::default();
-                view.replace_active_modal(ActiveModal::None, &mut eff);
-                actions.extend(eff.actions);
-                if let Ok(f) =
-                    WireFrame::client_control(&ClientControl::DeleteWorkspace { workspace_id: ws_id })
-                {
-                    outbound.push(f);
-                }
-            }
-            ModalAction::DeleteWorkspaceCancel => {
-                let mut eff = ViewEffects::default();
-                view.replace_active_modal(ActiveModal::None, &mut eff);
-                actions.extend(eff.actions);
-            }
-            ModalAction::QuitKeepServerConfirm => {
-                let mut eff = ViewEffects::default();
-                view.replace_active_modal(ActiveModal::None, &mut eff);
-                actions.extend(eff.actions);
-                actions.push(ClientAction::QuitGuiOnly);
-            }
-            ModalAction::QuitAndStopServerConfirm => {
-                let mut eff = ViewEffects::default();
-                view.replace_active_modal(ActiveModal::None, &mut eff);
-                actions.extend(eff.actions);
-                if view.is_remote {
-                    actions.push(ClientAction::QuitGuiOnly);
-                } else {
-                    *trigger_shutdown = true;
-                }
-            }
-            ModalAction::QuitCancel => {
-                let mut eff = ViewEffects::default();
-                view.replace_active_modal(ActiveModal::None, &mut eff);
-                actions.extend(eff.actions);
-            }
-            ModalAction::QuitStopServerConfirm => {
-                let mut eff = ViewEffects::default();
-                view.replace_active_modal(ActiveModal::None, &mut eff);
-                actions.extend(eff.actions);
-                if !view.is_remote {
-                    *trigger_shutdown = true;
-                }
-            }
-            ModalAction::QuitStopServerCancel => {
-                let mut eff = ViewEffects::default();
-                view.replace_active_modal(ActiveModal::None, &mut eff);
-                actions.extend(eff.actions);
-            }
-            ModalAction::ToggleHistoryEncryptScrollback => {
-                let next = !view.effective_config().history.encrypt_scrollback;
-                self.persist_and_apply_config_patch_routed(
-                    view,
-                    ConfigPatch::HistoryEncryptScrollback(next),
-                    outbound,
-                    actions,
-                );
-            }
-            // Track 1: SSH Quick Connect Settings CRUD
-            ModalAction::SaveSshHost => {
-                self.save_ssh_host_from_modal(view, outbound, actions);
-            }
-            ModalAction::CancelEditSshHost => {
-                let lang = view.resolved_language();
-                if let ActiveModal::Settings {
-                    fields,
-                    save_feedback,
-                    ..
-                } = &mut view.active_modal
-                {
-                    fields.reset_ssh_form(lang);
-                    *save_feedback = None;
-                    view.mark_dirty();
-                }
-            }
-            ModalAction::EditSshHost(idx) => {
-                if let Some(host) = view.effective_ssh_hosts().get(idx).cloned()
-                    && let ActiveModal::Settings {
-                        fields,
-                        scroll_y,
-                        save_feedback,
-                        ..
-                    } = &mut view.active_modal
-                {
-                    fields.ssh_host_title.set_text(&host.title);
-                    fields.ssh_host_title.set_error(None);
-                    fields.ssh_host_command.set_text(&host.command);
-                    fields.ssh_host_command.set_error(None);
-                    fields.editing_ssh_index = Some(idx);
-                    fields.focused = Some(SettingsFieldId::SshHostTitle);
-                    *scroll_y = 0.0;
-                    *save_feedback = None;
-                    view.mark_dirty();
-                }
-            }
-            ModalAction::DeleteSshHost(idx) => {
-                let lang = view.resolved_language();
-                let current_hosts = view.effective_ssh_hosts();
-                if idx < current_hosts.len() {
-                    let mut next_hosts = current_hosts.to_vec();
-                    next_hosts.remove(idx);
-                    if self.persist_and_apply_config_patch_routed(
-                        view,
-                        ConfigPatch::SshHosts(next_hosts),
-                        outbound,
-                        actions,
-                    ) {
-                        if let ActiveModal::Settings { fields, .. } = &mut view.active_modal
-                            && let Some(edit_idx) = fields.editing_ssh_index
-                        {
-                            if edit_idx == idx {
-                                fields.reset_ssh_form(lang);
-                            } else if edit_idx > idx {
-                                fields.editing_ssh_index = Some(edit_idx - 1);
-                            }
-                        }
-                        set_settings_notice(view, t(lang, StrKey::SettingsSshDeletedNotice));
-                    }
-                }
-            }
-            // Track 2: Notifications & Task Detection
-            ModalAction::SetAgentNotificationPolicy(policy) => {
-                self.persist_and_apply_config_patch_routed(
-                    view,
-                    ConfigPatch::AgentNotificationPolicy(policy),
-                    outbound,
-                    actions,
-                );
-            }
-            ModalAction::SetTaskNotificationPolicy(policy) => {
-                self.persist_and_apply_config_patch_routed(
-                    view,
-                    ConfigPatch::TaskNotificationPolicy(policy),
-                    outbound,
-                    actions,
-                );
-            }
-            ModalAction::ToggleIncludePromptSummary => {
-                let next = !view.effective_config().notifications.include_prompt_summary;
-                self.persist_and_apply_config_patch_routed(
-                    view,
-                    ConfigPatch::IncludePromptSummary(next),
-                    outbound,
-                    actions,
-                );
-            }
-            ModalAction::ToggleTaskDetectionEnabled => {
-                let next = !view.effective_config().tasks.enabled;
-                self.persist_and_apply_config_patch_routed(
-                    view,
-                    ConfigPatch::TaskDetectionEnabled(next),
-                    outbound,
-                    actions,
-                );
-            }
-            ModalAction::ToggleTaskFamily(family) => {
-                let next = !view.effective_config().tasks.is_family_enabled(family);
-                self.persist_and_apply_config_patch_routed(
-                    view,
-                    ConfigPatch::TaskFamilyEnabled(family, next),
-                    outbound,
-                    actions,
-                );
-            }
-            // Track 4 + #23: Accidental Close Guard
-            ModalAction::CloseTabConfirm(tab_id) => {
-                let mut eff = ViewEffects::default();
-                view.replace_active_modal(ActiveModal::None, &mut eff);
-                actions.extend(eff.actions);
-                if let Ok(f) = WireFrame::client_control(&ClientControl::CloseTab { tab_id }) {
-                    outbound.push(f);
-                }
-                view.mark_dirty();
-            }
-            ModalAction::CloseTabCancel => {
-                let mut eff = ViewEffects::default();
-                view.replace_active_modal(ActiveModal::None, &mut eff);
-                actions.extend(eff.actions);
-            }
-            ModalAction::SetConfirmCloseTabMode(mode) => {
-                self.persist_and_apply_config_patch(
-                    view,
-                    ConfigPatch::ConfirmCloseTab(mode),
-                    actions,
-                );
-            }
-            // Track 6: Power, Cursor & Smooth Scroll
-            ModalAction::SetCursorStyle(style) => {
-                self.persist_and_apply_config_patch(view, ConfigPatch::CursorStyle(style), actions);
-            }
-            ModalAction::SetCursorBlink(mode) => {
-                self.persist_and_apply_config_patch(view, ConfigPatch::CursorBlink(mode), actions);
-            }
-            ModalAction::ToggleSmoothScroll => {
-                let next = !view.local_config.smooth_scroll;
-                self.persist_and_apply_config_patch(view, ConfigPatch::SmoothScroll(next), actions);
-            }
-            ModalAction::SetPowerSavingMode(mode) => {
-                self.persist_and_apply_config_patch(
-                    view,
-                    ConfigPatch::PowerSavingMode(mode),
-                    actions,
-                );
-            }
-        }
+    /// Single-lock key dispatch combining shortcut recording, text-field capture, modal/menu
+    /// routing, configured keybindings, and optional raw PTY key encoding.
+    pub fn handle_key_down(&self, input: KeyDownInput) -> KeyOutcome {
+        self.run_view_mutation(|view| view.handle_key_down(input))
     }
 
-    fn request_close_tab(
-        &self,
-        view: &mut WindowSessionView,
-        tab_id: TabId,
-        outbound: &mut Vec<WireFrame>,
-        actions: &mut Vec<ClientAction>,
-    ) {
-        if let Some(meta) = view.tabs.get(&tab_id)
-            && let Some(guard) = tab_close_guard_info(meta, view.local_config.confirm_close_tab)
-        {
-            let tab_title = meta.display_title().to_string();
-            let mut eff = ViewEffects::default();
-            view.replace_active_modal(
-                ActiveModal::ConfirmCloseTab {
-                    tab_id,
-                    tab_title,
-                    guard,
-                },
-                &mut eff,
-            );
-            actions.extend(eff.actions);
-            return;
-        }
-        if let Ok(f) = WireFrame::client_control(&ClientControl::CloseTab { tab_id }) {
-            outbound.push(f);
-        }
-    }
-
-    fn save_ssh_host_from_modal(
-        &self,
-        view: &mut WindowSessionView,
-        outbound: &mut Vec<WireFrame>,
-        actions: &mut Vec<ClientAction>,
-    ) -> bool {
-        let lang = view.resolved_language();
-        let (title_raw, cmd_raw, edit_idx) =
-            if let ActiveModal::Settings { fields, .. } = &view.active_modal {
-                (
-                    fields.ssh_host_title.text.clone(),
-                    fields.ssh_host_command.text.clone(),
-                    fields.editing_ssh_index,
-                )
-            } else {
-                return false;
-            };
-        match validate_and_normalize_ssh_host(&title_raw, &cmd_raw) {
-            Ok(host) => {
-                let mut next_hosts = view.effective_ssh_hosts().to_vec();
-                if let Some(idx) = edit_idx
-                    && idx < next_hosts.len()
-                {
-                    next_hosts[idx] = host;
-                } else {
-                    next_hosts.push(host);
-                }
-                if self.persist_and_apply_config_patch_routed(
-                    view,
-                    ConfigPatch::SshHosts(next_hosts),
-                    outbound,
-                    actions,
-                ) {
-                    if let ActiveModal::Settings { fields, .. } = &mut view.active_modal {
-                        fields.reset_ssh_form(lang);
-                    }
-                    set_settings_notice(view, t(lang, StrKey::SettingsSshSavedNotice));
-                    true
-                } else {
-                    false
-                }
-            }
-            Err(err) => {
-                let msg = match err {
-                    SshHostValidationError::Empty => t(lang, StrKey::SettingsSshValidationEmpty),
-                    SshHostValidationError::InvalidChars => {
-                        t(lang, StrKey::SettingsSshValidationInvalidChars)
-                    }
-                    SshHostValidationError::TooLong => {
-                        t(lang, StrKey::SettingsSshValidationTooLong)
-                    }
-                };
-                if let ActiveModal::Settings {
-                    fields,
-                    save_feedback,
-                    ..
-                } = &mut view.active_modal
-                {
-                    if title_raw.trim().is_empty() {
-                        fields.ssh_host_title.set_error(Some(msg.to_string()));
-                    } else {
-                        fields.ssh_host_title.set_error(None);
-                    }
-                    if cmd_raw.trim().is_empty() {
-                        fields.ssh_host_command.set_error(Some(msg.to_string()));
-                    } else {
-                        fields.ssh_host_command.set_error(None);
-                    }
-                    *save_feedback = Some(msg.to_string());
-                }
-                view.mark_dirty();
-                false
-            }
-        }
-    }
-
-    fn commit_settings_fields(
-        &self,
-        view: &mut WindowSessionView,
-        outbound: &mut Vec<WireFrame>,
-        actions: &mut Vec<ClientAction>,
-    ) {
-        let is_remote = view.is_remote;
-        let lang = view.resolved_language();
-        let current_cfg = view.effective_config();
-
-        // When on Settings -> SSH, skip an all-empty SSH draft cleanly; otherwise validate
-        // and include the SSH host update atomically alongside any other settings patches.
-        let mut ssh_patch: Option<ConfigPatch> = None;
-        let mut reset_ssh_after = false;
-        if let ActiveModal::Settings {
-            category: SettingsCategory::Ssh,
-            fields,
-            save_feedback,
-            ..
-        } = &mut view.active_modal
-        {
-            let title_non_empty = !fields.ssh_host_title.text.trim().is_empty();
-            let cmd_non_empty = !fields.ssh_host_command.text.trim().is_empty();
-            if title_non_empty || cmd_non_empty {
-                match validate_and_normalize_ssh_host(
-                    &fields.ssh_host_title.text,
-                    &fields.ssh_host_command.text,
-                ) {
-                    Ok(host) => {
-                        let mut next_hosts = current_cfg.ssh_hosts.clone();
-                        if let Some(idx) = fields.editing_ssh_index
-                            && idx < next_hosts.len()
-                        {
-                            next_hosts[idx] = host;
-                        } else {
-                            next_hosts.push(host);
-                        }
-                        fields.ssh_host_title.set_error(None);
-                        fields.ssh_host_command.set_error(None);
-                        ssh_patch = Some(ConfigPatch::SshHosts(next_hosts));
-                        reset_ssh_after = true;
-                    }
-                    Err(err) => {
-                        let msg = match err {
-                            SshHostValidationError::Empty => {
-                                t(lang, StrKey::SettingsSshValidationEmpty)
-                            }
-                            SshHostValidationError::InvalidChars => {
-                                t(lang, StrKey::SettingsSshValidationInvalidChars)
-                            }
-                            SshHostValidationError::TooLong => {
-                                t(lang, StrKey::SettingsSshValidationTooLong)
-                            }
-                        };
-                        if !title_non_empty {
-                            fields.ssh_host_title.set_error(Some(msg.to_string()));
-                        } else {
-                            fields.ssh_host_title.set_error(None);
-                        }
-                        if !cmd_non_empty {
-                            fields.ssh_host_command.set_error(Some(msg.to_string()));
-                        } else {
-                            fields.ssh_host_command.set_error(None);
-                        }
-                        *save_feedback = Some(msg.to_string());
-                        view.mark_dirty();
-                        return;
-                    }
-                }
-            } else {
-                fields.ssh_host_title.set_error(None);
-                fields.ssh_host_command.set_error(None);
-            }
-        }
-
-        let validation = if let ActiveModal::Settings {
-            fields,
-            save_feedback,
-            ..
-        } = &mut view.active_modal
-        {
-            // When Remote Access is active and the user cleared the password field and clicked
-            // Save, atomically generate a fresh 32-char password immediately so we avoid a
-            // double-write race with the server and keep the focused input synchronized.
-            let mut auto_pw_notice = false;
-            if !is_remote && current_cfg.remote.enabled && fields.remote_password.text.is_empty() {
-                match generate_remote_password() {
-                    Ok(generated) => {
-                        fields.remote_password.set_text(&generated);
-                        auto_pw_notice = true;
-                    }
-                    Err(err) => {
-                        let detail = err.to_string();
-                        *save_feedback = Some(tf(
-                            lang,
-                            StrKey::RuntimeFailedGeneratePassword,
-                            &[("detail", detail.as_str())],
-                        ));
-                        view.mark_dirty();
-                        return;
-                    }
-                }
-            }
-            match fields.validate_and_collect_patches(&current_cfg, is_remote) {
-                Ok(mut patches) => {
-                    if let Some(sp) = ssh_patch {
-                        patches.push(sp);
-                    }
-                    *save_feedback = Some(if auto_pw_notice {
-                        t(lang, StrKey::RuntimeSavedGeneratedPw).to_string()
-                    } else if reset_ssh_after {
-                        t(lang, StrKey::SettingsSshSavedNotice).to_string()
-                    } else {
-                        t(lang, StrKey::CommonSaved).to_string()
-                    });
-                    Ok(patches)
-                }
-                Err(err) => {
-                    *save_feedback = Some(tf(
-                        lang,
-                        StrKey::CommonErrorWithDetail,
-                        &[("detail", err.as_str())],
-                    ));
-                    Err(err)
-                }
-            }
-        } else {
-            return;
-        };
-
-        match validation {
-            Ok(patches) => {
-                if self.persist_and_apply_config_patches_routed(view, &patches, outbound, actions)
-                    && reset_ssh_after
-                    && let ActiveModal::Settings { fields, .. } = &mut view.active_modal
-                {
-                    fields.reset_ssh_form(lang);
-                }
-            }
-            Err(_) => {
-                view.mark_dirty();
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn apply_popover_action(
-        &self,
-        view: &mut WindowSessionView,
-        action: PopoverAction,
-        view_px: (f32, f32),
-        cell_px: (f32, f32),
-        outbound: &mut Vec<WireFrame>,
-        actions: &mut Vec<ClientAction>,
-        trigger_shutdown: &mut bool,
-    ) {
-        match action {
-            PopoverAction::SelectWorkspace(ws_id) => {
-                outbound.extend(view.select_workspace(ws_id, view_px, cell_px));
-            }
-            PopoverAction::CreateWorkspace => {
-                // Keep the workspace dropdown menu open so the newly created workspace appears in place.
-                view.pending_delete_workspace = None;
-                view.icon_picker_workspace = None;
-                let target = compute_desktop_target_grid(view_px.0, view_px.1, cell_px.0, cell_px.1);
-                let used_icons: Vec<&str> =
-                    view.workspaces.iter().map(|w| w.icon.as_str()).collect();
-                let icon = pick_random_workspace_icon_id(&used_icons).to_string();
-                if let Ok(f) = WireFrame::client_control(&ClientControl::CreateWorkspace {
-                    name: None,
-                    color: WORKSPACE_COLOR_CYCLE[0].to_string(),
-                    icon,
-                    cwd: None,
-                    cols: Some(target.cols),
-                    rows: Some(target.rows),
-                    cell_w_px: Some(cell_px.0.round().max(1.0) as u32),
-                    cell_h_px: Some(cell_px.1.round().max(1.0) as u32),
-                    custom_title: None,
-                    initial_command: None,
-                }) {
-                    outbound.push(f);
-                }
-                view.mark_dirty();
-            }
-            PopoverAction::RenameWorkspace(ws_id) => {
-                actions.extend(view.open_workspace_rename(ws_id).actions);
-            }
-            PopoverAction::CycleWorkspaceColor(ws_id) => {
-                if let Some(ws) = view.workspaces.iter().find(|w| w.id == ws_id) {
-                    let cur_idx = WORKSPACE_COLOR_CYCLE
-                        .iter()
-                        .position(|c| c.eq_ignore_ascii_case(&ws.color))
-                        .unwrap_or(0);
-                    let next_color =
-                        WORKSPACE_COLOR_CYCLE[(cur_idx + 1) % WORKSPACE_COLOR_CYCLE.len()];
-                    if let Ok(f) = WireFrame::client_control(&ClientControl::UpdateWorkspace {
-                        workspace_id: ws_id,
-                        name: None,
-                        color: Some(next_color.to_string()),
-                        icon: None,
-                    }) {
-                        outbound.push(f);
-                    }
-                }
-                view.mark_dirty();
-            }
-            PopoverAction::ToggleWorkspaceIconPicker(ws_id) => {
-                actions.extend(view.open_workspace_icon_picker(ws_id).actions);
-            }
-            PopoverAction::SelectWorkspaceIcon(ws_id, icon_id) => {
-                outbound.extend(view.select_workspace_icon(ws_id, &icon_id));
-            }
-            PopoverAction::DeleteWorkspaceRequest(ws_id) => {
-                actions.extend(view.open_delete_workspace_prompt(ws_id).actions);
-            }
-            PopoverAction::DeleteWorkspaceConfirm(ws_id) => {
-                view.pending_delete_workspace = None;
-                view.icon_picker_workspace = None;
-                view.active_popover = PopoverKind::None;
-                if let Ok(f) =
-                    WireFrame::client_control(&ClientControl::DeleteWorkspace { workspace_id: ws_id })
-                {
-                    outbound.push(f);
-                }
-                view.mark_dirty();
-            }
-            PopoverAction::DeleteWorkspaceCancel => {
-                view.pending_delete_workspace = None;
-                view.mark_dirty();
-            }
-            PopoverAction::SelectTheme(name) => {
-                self.persist_and_apply_config_patch(view, ConfigPatch::Theme(name), actions);
-            }
-            PopoverAction::PrevTheme => {
-                if !view.available_themes.is_empty() {
-                    let cur = view
-                        .available_themes
-                        .iter()
-                        .position(|t| t == &view.resolved_theme.name)
-                        .unwrap_or(0);
-                    let next = if cur == 0 {
-                        view.available_themes.len() - 1
-                    } else {
-                        cur - 1
-                    };
-                    let name = view.available_themes[next].clone();
-                    self.persist_and_apply_config_patch(view, ConfigPatch::Theme(name), actions);
-                }
-            }
-            PopoverAction::NextTheme => {
-                if !view.available_themes.is_empty() {
-                    let cur = view
-                        .available_themes
-                        .iter()
-                        .position(|t| t == &view.resolved_theme.name)
-                        .unwrap_or(0);
-                    let next = (cur + 1) % view.available_themes.len();
-                    let name = view.available_themes[next].clone();
-                    self.persist_and_apply_config_patch(view, ConfigPatch::Theme(name), actions);
-                }
-            }
-            PopoverAction::FontSizeDecrease => {
-                let next = (view.local_config.font_size - 1.0).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
-                self.persist_and_apply_config_patch(view, ConfigPatch::FontSize(next), actions);
-            }
-            PopoverAction::FontSizeIncrease => {
-                let next = (view.local_config.font_size + 1.0).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
-                self.persist_and_apply_config_patch(view, ConfigPatch::FontSize(next), actions);
-            }
-            PopoverAction::FontSizeReset => {
-                self.persist_and_apply_config_patch(
-                    view,
-                    ConfigPatch::FontSize(DEFAULT_FONT_SIZE),
-                    actions,
-                );
-            }
-            PopoverAction::OpacityDecrease => {
-                let raw = (view.local_config.opacity - 0.05).clamp(MIN_OPACITY, MAX_OPACITY);
-                let next = (raw * 20.0).round() / 20.0;
-                self.persist_and_apply_config_patch(view, ConfigPatch::Opacity(next), actions);
-            }
-            PopoverAction::OpacityIncrease => {
-                let raw = (view.local_config.opacity + 0.05).clamp(MIN_OPACITY, MAX_OPACITY);
-                let next = (raw * 20.0).round() / 20.0;
-                self.persist_and_apply_config_patch(view, ConfigPatch::Opacity(next), actions);
-            }
-            PopoverAction::ToggleRemoteServer => {
-                if !view.is_remote {
-                    let lang = view.resolved_language();
-                    if view.local_config.remote.enabled {
-                        self.persist_and_apply_config_patch(
-                            view,
-                            ConfigPatch::RemoteEnabled(false),
-                            actions,
-                        );
-                    } else {
-                        let current_pw = view.local_config.remote.password.clone();
-                        if current_pw.is_empty() {
-                            match generate_remote_password() {
-                                Ok(new_pw) => {
-                                    let patches = [
-                                        ConfigPatch::RemotePassword(new_pw.clone()),
-                                        ConfigPatch::RemoteEnabled(true),
-                                    ];
-                                    if self.persist_and_apply_config_patches(
-                                        view, &patches, actions,
-                                    ) {
-                                        if let ActiveModal::Settings { fields, .. } =
-                                            &mut view.active_modal
-                                        {
-                                            fields.remote_password.set_text(&new_pw);
-                                        }
-                                        set_settings_notice(
-                                            view,
-                                            t(lang, StrKey::RuntimeRemoteEnabledGeneratedPw),
-                                        );
-                                    }
-                                }
-                                Err(e) => {
-                                    let err_str = e.to_string();
-                                    set_settings_notice(
-                                        view,
-                                        tf(
-                                            lang,
-                                            StrKey::RuntimeFailedGeneratePassword,
-                                            &[("detail", err_str.as_str())],
-                                        ),
-                                    );
-                                }
-                            }
-                        } else if current_pw.chars().count() < MIN_REMOTE_PASSWORD_LEN {
-                            let min_str = MIN_REMOTE_PASSWORD_LEN.to_string();
-                            set_settings_notice(
-                                view,
-                                tf(
-                                    lang,
-                                    StrKey::RuntimeRemotePasswordTooShort,
-                                    &[("min", min_str.as_str())],
-                                ),
-                            );
-                        } else {
-                            self.persist_and_apply_config_patch(
-                                view,
-                                ConfigPatch::RemoteEnabled(true),
-                                actions,
-                            );
-                        }
-                    }
-                }
-            }
-            PopoverAction::OpenConfigFile => {
-                view.active_popover = PopoverKind::None;
-                view.mark_dirty();
-                actions.push(ClientAction::OpenConfigFile(self.config_path.clone()));
-            }
-            PopoverAction::StopServerRequest => {
-                if !view.is_remote {
-                    view.pending_stop_server_confirm = true;
-                    view.mark_dirty();
-                }
-            }
-            PopoverAction::StopServerConfirm => {
-                if !view.is_remote {
-                    view.pending_stop_server_confirm = false;
-                    view.active_popover = PopoverKind::None;
-                    view.mark_dirty();
-                    *trigger_shutdown = true;
-                }
-            }
-            PopoverAction::StopServerCancel => {
-                view.pending_stop_server_confirm = false;
-                view.mark_dirty();
-            }
-            PopoverAction::FitRemotePty => {
-                view.active_popover = PopoverKind::None;
-                outbound.extend(view.manual_fit(view_px, cell_px));
-            }
-            PopoverAction::ConnectSshHost(idx) => {
-                view.active_popover = PopoverKind::None;
-                view.new_tab_press = None;
-                if let Some(host) = view.effective_ssh_hosts().get(idx).cloned() {
-                    enqueue_create_tab_with_options(
-                        view,
-                        view_px,
-                        cell_px,
-                        Some(host.title),
-                        Some(host.command),
-                        outbound,
-                    );
-                }
-                view.mark_dirty();
-            }
-            PopoverAction::OpenSshSettings => {
-                view.active_popover = PopoverKind::None;
-                view.new_tab_press = None;
-                if let Ok(f) = WireFrame::client_control(&ClientControl::QueryServerStatus) {
-                    outbound.push(f);
-                }
-                actions.extend(view.open_settings_category(SettingsCategory::Ssh).actions);
-            }
-        }
-    }
-
-    fn persist_and_apply_config_patch_routed(
-        &self,
-        view: &mut WindowSessionView,
-        patch: ConfigPatch,
-        outbound: &mut Vec<WireFrame>,
-        actions: &mut Vec<ClientAction>,
-    ) -> bool {
-        self.persist_and_apply_config_patches_routed(view, &[patch], outbound, actions)
-    }
-
-    fn persist_and_apply_config_patches_routed(
-        &self,
-        view: &mut WindowSessionView,
-        patches: &[ConfigPatch],
-        outbound: &mut Vec<WireFrame>,
-        actions: &mut Vec<ClientAction>,
-    ) -> bool {
-        if !view.is_remote {
-            return self.persist_and_apply_config_patches(view, patches, actions);
-        }
-
-        let mut local_patches = Vec::new();
-        let mut remote_patches = Vec::new();
-        for patch in patches {
-            if let Some(rp) = RemoteHostConfigPatch::from_config_patch(patch) {
-                remote_patches.push(rp);
-            } else {
-                local_patches.push(patch.clone());
-            }
-        }
-
-        if !local_patches.is_empty()
-            && !self.persist_and_apply_config_patches(view, &local_patches, actions)
-        {
-            return false;
-        }
-
-        if !remote_patches.is_empty() {
-            let updated_scrollback = remote_patches
-                .iter()
-                .any(|p| matches!(p, RemoteHostConfigPatch::ScrollbackMaxBytes(_)));
-            view.apply_remote_host_config_patches(&remote_patches);
-            if updated_scrollback
-                && let ActiveModal::Settings { fields, .. } = &mut view.active_modal
-            {
-                fields.scrollback_mb_initial = fields.scrollback_mb.text.clone();
-            }
-            if let Ok(frame) = WireFrame::client_control(&ClientControl::UpdateHostConfig {
-                patches: remote_patches,
-            }) {
-                outbound.push(frame);
-            }
-        }
-        true
-    }
-
-    fn persist_and_apply_config_patch(
-        &self,
-        view: &mut WindowSessionView,
-        patch: ConfigPatch,
-        actions: &mut Vec<ClientAction>,
-    ) -> bool {
-        self.persist_and_apply_config_patches(view, &[patch], actions)
-    }
-
-    fn persist_and_apply_config_patches(
-        &self,
-        view: &mut WindowSessionView,
-        patches: &[ConfigPatch],
-        actions: &mut Vec<ClientAction>,
-    ) -> bool {
-        if let Err(e) = update_config_in_place_batch(&self.config_path, &view.local_config, patches)
-        {
-            let lang = view.resolved_language();
-            let err_str = e.to_string();
-            let msg = tf(
-                lang,
-                StrKey::RuntimeConfigSaveFailed,
-                &[("detail", err_str.as_str())],
-            );
-            view.status_message = Some(msg.clone());
-            if let ActiveModal::Settings { save_feedback, .. } = &mut view.active_modal {
-                *save_feedback = Some(msg);
-            }
-            view.mark_dirty();
-            return false;
-        }
-        view.status_message = None;
-        let mut cfg = view.local_config.clone();
-        for patch in patches {
-            apply_config_patch_in_memory(&mut cfg, patch.clone(), view.is_macos);
-        }
-        view.update_local_config(cfg.clone());
-        if patches
-            .iter()
-            .any(|p| matches!(p, ConfigPatch::ScrollbackMaxBytes(_)))
-            && let ActiveModal::Settings { fields, .. } = &mut view.active_modal
-        {
-            fields.scrollback_mb_initial = fields.scrollback_mb.text.clone();
-        }
-        actions.push(ClientAction::ConfigChanged(cfg));
-        true
-    }
-
-    /// Returns `true` when an active modal text field or topbar inline tab rename
-    /// owns text/IME/clipboard input.
     pub fn is_capturing_text_input(&self) -> bool {
         let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
         view.is_capturing_text_input()
@@ -2733,144 +836,33 @@ impl ClientRuntime {
     /// Routes committed text / IME result text (`insertText:`, `WM_CHAR`, `GCS_RESULTSTR`).
     /// Returns `true` when consumed by an active text field or open modal (never leaking to PTY).
     pub fn handle_text_commit(&self, text: &str) -> bool {
-        let (consumed, dirtied) = self.shared.with_view_mut(|view| {
-            let before = view.dirty_gen();
-            if view.is_recording_shortcut() {
-                return (true, false);
-            }
-            if let Some(inline) = &mut view.inline_tab_rename {
-                inline.field.commit_text(text);
-                view.mark_dirty();
-                return (true, view.dirty_gen() != before);
-            }
-            if let Some(field) = view.active_modal.focused_text_field_mut() {
-                field.commit_text(text);
-                view.mark_dirty();
-                return (true, view.dirty_gen() != before);
-            }
-            if view.active_modal.is_open() || view.context_menu.is_some() {
-                return (true, false);
-            }
-            (false, false)
-        });
-        if dirtied {
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
-        consumed
+        self.run_view_mutation(|view| (view.handle_text_commit(text), ViewEffects::default()))
     }
 
     /// Routes IME composition preedit text (`setMarkedText:`, `GCS_COMPSTR`).
     /// Returns `true` when consumed by an active text field or open modal (never leaking to PTY).
     pub fn handle_text_preedit(&self, preedit: &str) -> bool {
-        let (consumed, dirtied) = self.shared.with_view_mut(|view| {
-            let before = view.dirty_gen();
-            if view.is_recording_shortcut() {
-                return (true, false);
-            }
-            if let Some(inline) = &mut view.inline_tab_rename {
-                inline.field.set_preedit(preedit);
-                view.mark_dirty();
-                return (true, view.dirty_gen() != before);
-            }
-            if let Some(field) = view.active_modal.focused_text_field_mut() {
-                field.set_preedit(preedit);
-                view.mark_dirty();
-                return (true, view.dirty_gen() != before);
-            }
-            if view.active_modal.is_open() || view.context_menu.is_some() {
-                return (true, false);
-            }
-            view.set_terminal_ime_active(!preedit.is_empty());
-            (false, view.dirty_gen() != before)
-        });
-        if dirtied {
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
-        consumed
+        self.run_view_mutation(|view| (view.handle_text_preedit(preedit), ViewEffects::default()))
     }
 
     /// Clears active IME preedit (`unmarkText:`, `WM_IME_ENDCOMPOSITION`) without mutating text.
     /// Returns `true` when handled by an active text field or open modal.
     pub fn clear_text_preedit(&self) -> bool {
-        let (consumed, dirtied) = self.shared.with_view_mut(|view| {
-            let before = view.dirty_gen();
-            if let Some(inline) = &mut view.inline_tab_rename {
-                if inline.field.clear_preedit() {
-                    view.mark_dirty();
-                }
-                return (true, view.dirty_gen() != before);
-            }
-            if let Some(field) = view.active_modal.focused_text_field_mut() {
-                if field.clear_preedit() {
-                    view.mark_dirty();
-                }
-                return (true, view.dirty_gen() != before);
-            }
-            if view.active_modal.is_open() || view.context_menu.is_some() {
-                return (true, false);
-            }
-            view.set_terminal_ime_active(false);
-            (false, view.dirty_gen() != before)
-        });
-        if dirtied {
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
-        consumed
+        self.run_view_mutation(|view| (view.clear_text_preedit(), ViewEffects::default()))
     }
 
     /// Routes pasted clipboard text (`Cmd/Ctrl+V`, `pasteClipboard:`).
     /// Returns `true` when consumed by a focused text field or open modal (guaranteeing
     /// password/modal pastes NEVER leak bytes into the background PTY).
     pub fn handle_paste_text(&self, text: &str) -> bool {
-        let (consumed, dirtied) = self.shared.with_view_mut(|view| {
-            let before = view.dirty_gen();
-            if view.is_recording_shortcut() {
-                return (true, false);
-            }
-            if let Some(inline) = &mut view.inline_tab_rename {
-                if inline.field.paste(text) {
-                    view.mark_dirty();
-                }
-                return (true, view.dirty_gen() != before);
-            }
-            if let Some(field) = view.active_modal.focused_text_field_mut() {
-                if field.paste(text) {
-                    view.mark_dirty();
-                }
-                return (true, view.dirty_gen() != before);
-            }
-            if view.active_modal.is_open() || view.context_menu.is_some() {
-                return (true, false);
-            }
-            (false, false)
-        });
-        if dirtied {
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
-        consumed
+        self.run_view_mutation(|view| (view.handle_paste_text(text), ViewEffects::default()))
     }
 
     /// Returns the selected text from either the focused UI text field (never exposing
     /// masked passwords) or the active terminal selection when no modal is open.
     pub fn handle_copy_request(&self) -> Option<String> {
         let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-        if view.is_recording_shortcut() {
-            return None;
-        }
-        if let Some(inline) = &view.inline_tab_rename {
-            return inline.field.copy();
-        }
-        if let Some(field) = view.active_modal.focused_text_field() {
-            return field.copy();
-        }
-        if view.active_modal.is_open() {
-            return None;
-        }
-        view.copy_selection()
+        view.handle_copy_request()
     }
 
     /// Unified keyboard dispatcher for shortcut recording, inline tab rename, open modals,
@@ -2879,1041 +871,149 @@ impl ClientRuntime {
     /// Returns `true` when the key event was consumed by UI or a global shortcut (do NOT
     /// forward to terminal PTY); returns `false` when it should proceed to terminal encoding.
     pub fn handle_key_event(&self, mods: KeyMods, key: KeyCode, is_macos: bool) -> bool {
-        let mut outbound = Vec::new();
-        let mut new_actions = Vec::new();
-        let mut trigger_shutdown = false;
-
-        let (consumed, dirtied) = self.shared.with_view_mut(|view| {
-            let before = view.dirty_gen();
-            view.is_macos = is_macos;
-
-            // 1. Shortcut recorder captures ALL keystrokes.
-            if let ActiveModal::Settings {
-                recording_action: Some(rec_action),
-                ..
-            } = view.active_modal
-            {
-                if key == KeyCode::Escape {
-                    if let ActiveModal::Settings {
-                        recording_action, ..
-                    } = &mut view.active_modal
-                    {
-                        *recording_action = None;
-                        view.mark_dirty();
-                    }
-                    return (true, view.dirty_gen() != before);
-                }
-                if (key == KeyCode::Backspace || key == KeyCode::Delete) && mods.is_empty() {
-                    if let ActiveModal::Settings {
-                        recording_action,
-                        pending_conflict,
-                        ..
-                    } = &mut view.active_modal
-                    {
-                        *recording_action = None;
-                        *pending_conflict = None;
-                    }
-                    self.persist_and_apply_config_patch(
-                        view,
-                        ConfigPatch::Keybinding(rec_action, None),
-                        &mut new_actions,
-                    );
-                    return (true, view.dirty_gen() != before);
-                }
-                let candidate = KeyBinding::new(mods, key);
-                if let Some(conflict) = view
-                    .local_config
-                    .keybindings
-                    .find_conflict(rec_action, candidate)
-                {
-                    if let ActiveModal::Settings {
-                        recording_action,
-                        pending_conflict,
-                        ..
-                    } = &mut view.active_modal
-                    {
-                        *recording_action = None;
-                        *pending_conflict = Some((rec_action, conflict, candidate));
-                        view.mark_dirty();
-                    }
-                } else {
-                    if let ActiveModal::Settings {
-                        recording_action,
-                        pending_conflict,
-                        ..
-                    } = &mut view.active_modal
-                    {
-                        *recording_action = None;
-                        *pending_conflict = None;
-                    }
-                    self.persist_and_apply_config_patch(
-                        view,
-                        ConfigPatch::Keybinding(rec_action, Some(candidate)),
-                        &mut new_actions,
-                    );
-                }
-                return (true, view.dirty_gen() != before);
-            }
-
-            // 2. Inline topbar tab rename captures ALL keystrokes.
-            if view.inline_tab_rename.is_some() {
-                let res = view
-                    .inline_tab_rename
-                    .as_mut()
-                    .expect("checked some")
-                    .field
-                    .handle_key(mods, key, is_macos);
-                match res {
-                    TextFieldKeyResult::Submit => {
-                        if let Some(inline) = view.inline_tab_rename.take() {
-                            let trimmed = inline.field.text.trim();
-                            let custom_title = if trimmed.is_empty() {
-                                None
-                            } else {
-                                Some(trimmed.to_string())
-                            };
-                            if let Ok(f) = WireFrame::client_control(&ClientControl::RenameTab {
-                                tab_id: inline.tab_id,
-                                custom_title,
-                            }) {
-                                outbound.push(f);
-                            }
-                            view.mark_dirty();
-                        }
-                    }
-                    TextFieldKeyResult::Cancel => {
-                        view.inline_tab_rename = None;
-                        view.mark_dirty();
-                    }
-                    TextFieldKeyResult::Copy(text) => {
-                        new_actions.push(ClientAction::CopyClipboard(text));
-                        view.mark_dirty();
-                    }
-                    TextFieldKeyResult::Handled => {
-                        view.mark_dirty();
-                    }
-                    TextFieldKeyResult::RequestPaste | TextFieldKeyResult::Ignored => {}
-                }
-                return (true, view.dirty_gen() != before);
-            }
-
-            // 3. Open foreground modal captures ALL keystrokes (never leaks to PTY), while
-            //    still allowing configured QuitGui / QuitStopServer chords (e.g. Cmd+Q) when
-            //    not recording a shortcut or already inside a quit confirmation modal.
-            if view.active_modal.is_open() {
-                if !matches!(
-                    view.active_modal,
-                    ActiveModal::Settings {
-                        recording_action: Some(_),
-                        ..
-                    } | ActiveModal::ConfirmQuit { .. }
-                        | ActiveModal::ConfirmQuitStopServer
-                ) {
-                    match view.local_config.keybindings.match_binding(mods, key) {
-                        Some(KeyActionId::QuitGui) => {
-                            new_actions.extend(view.open_quit_confirm_at(Instant::now()).actions);
-                            return (true, view.dirty_gen() != before);
-                        }
-                        Some(KeyActionId::QuitStopServer) => {
-                            if view.is_remote {
-                                new_actions.push(ClientAction::QuitGuiOnly);
-                            } else {
-                                new_actions.extend(view.open_quit_stop_server_confirm().actions);
-                            }
-                            return (true, view.dirty_gen() != before);
-                        }
-                        Some(KeyActionId::CloseTab) => {
-                            if let ActiveModal::ConfirmCloseTab { tab_id, .. } = &view.active_modal
-                            {
-                                let tid = tab_id.clone();
-                                let (view_px, cell_px) = view.last_viewport_metrics();
-                                self.apply_modal_action(
-                                    view,
-                                    ModalAction::CloseTabConfirm(tid),
-                                    view_px,
-                                    cell_px,
-                                    &mut outbound,
-                                    &mut new_actions,
-                                    &mut trigger_shutdown,
-                                );
-                                return (true, view.dirty_gen() != before);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                self.handle_modal_key(
-                    view,
-                    mods,
-                    key,
-                    is_macos,
-                    &mut outbound,
-                    &mut new_actions,
-                    &mut trigger_shutdown,
-                );
-                return (true, view.dirty_gen() != before);
-            }
-
-            // 4. Open context menu (terminal selection or topbar tab).
-            if view.context_menu.is_some() {
-                let menu_kind = view
-                    .context_menu
-                    .as_ref()
-                    .map(|m| m.kind.clone())
-                    .unwrap_or_default();
-                match menu_kind {
-                    ContextMenuKind::Selection => match key {
-                        KeyCode::Escape => {
-                            view.context_menu = None;
-                            view.mark_dirty();
-                        }
-                        KeyCode::ArrowUp | KeyCode::ArrowDown => {
-                            if let Some(menu) = &mut view.context_menu {
-                                menu.hovered_idx = match menu.hovered_idx {
-                                    Some(0) => Some(1),
-                                    _ => Some(0),
-                                };
-                                view.mark_dirty();
-                            }
-                        }
-                        KeyCode::Enter => {
-                            let idx = view
-                                .context_menu
-                                .as_ref()
-                                .and_then(|m| m.hovered_idx)
-                                .unwrap_or(0);
-                            let menu = view.context_menu.take().expect("checked some");
-                            if idx == 0 {
-                                if !menu.selected_text.is_empty() {
-                                    new_actions.push(ClientAction::CopyClipboard(menu.selected_text));
-                                }
-                            } else if let Some(url) = build_search_url(
-                                &view.local_config.content.search_url_template,
-                                &menu.selected_text,
-                            ) {
-                                new_actions.push(ClientAction::OpenExternalUrl(url));
-                            } else {
-                                let lang = view.resolved_language();
-                                let mut eff = ViewEffects::default();
-                                view.replace_active_modal(
-                                    ActiveModal::Notice {
-                                        title: t(lang, StrKey::RuntimeInvalidSearchUrlTitle)
-                                            .to_string(),
-                                        message: t(lang, StrKey::RuntimeInvalidSearchUrlShortBody)
-                                            .to_string(),
-                                    },
-                                    &mut eff,
-                                );
-                                new_actions.extend(eff.actions);
-                            }
-                            view.mark_dirty();
-                        }
-                        _ => {
-                            view.context_menu = None;
-                            view.mark_dirty();
-                        }
-                    },
-                    ContextMenuKind::Tab {
-                        tab_id,
-                        source_workspace_id,
-                    } => {
-                        let enabled_ws_indices: Vec<usize> = view
-                            .workspaces
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, ws)| {
-                                if ws.id != source_workspace_id {
-                                    Some(i)
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        match key {
-                            KeyCode::Escape => {
-                                view.context_menu = None;
-                                view.mark_dirty();
-                            }
-                            KeyCode::ArrowUp | KeyCode::ArrowDown => {
-                                let step: isize = if key == KeyCode::ArrowDown { 1 } else { -1 };
-                                if let Some(menu) = &mut view.context_menu {
-                                    if menu.submenu_open && menu.submenu_hovered_idx.is_some() {
-                                        if !enabled_ws_indices.is_empty() {
-                                            let cur_pos = menu
-                                                .submenu_hovered_idx
-                                                .and_then(|idx| {
-                                                    enabled_ws_indices
-                                                        .iter()
-                                                        .position(|&e| e == idx)
-                                                })
-                                                .unwrap_or(0);
-                                            let len = enabled_ws_indices.len() as isize;
-                                            let next_pos =
-                                                ((cur_pos as isize + step).rem_euclid(len))
-                                                    as usize;
-                                            menu.submenu_hovered_idx =
-                                                Some(enabled_ws_indices[next_pos]);
-                                        }
-                                    } else {
-                                        let next = match menu.hovered_idx {
-                                            Some(i) => {
-                                                ((i as isize + step).rem_euclid(3)) as usize
-                                            }
-                                            None => {
-                                                if step > 0 {
-                                                    0
-                                                } else {
-                                                    2
-                                                }
-                                            }
-                                        };
-                                        menu.hovered_idx = Some(next);
-                                        if next != 2 {
-                                            menu.submenu_open = false;
-                                            menu.submenu_hovered_idx = None;
-                                        }
-                                    }
-                                    view.mark_dirty();
-                                }
-                            }
-                            KeyCode::ArrowRight => {
-                                if let Some(menu) = &mut view.context_menu {
-                                    menu.hovered_idx = Some(2);
-                                    menu.submenu_open = true;
-                                    menu.submenu_hovered_idx = enabled_ws_indices.first().copied();
-                                    view.mark_dirty();
-                                }
-                            }
-                            KeyCode::ArrowLeft => {
-                                if let Some(menu) = &mut view.context_menu
-                                    && menu.submenu_open
-                                {
-                                    menu.submenu_open = false;
-                                    menu.submenu_hovered_idx = None;
-                                    menu.hovered_idx = Some(2);
-                                    view.mark_dirty();
-                                }
-                            }
-                            KeyCode::Enter => {
-                                let sub_choice = view
-                                    .context_menu
-                                    .as_ref()
-                                    .filter(|m| m.submenu_open)
-                                    .and_then(|m| m.submenu_hovered_idx);
-                                let main_idx = view
-                                    .context_menu
-                                    .as_ref()
-                                    .and_then(|m| m.hovered_idx)
-                                    .unwrap_or(0);
-                                if let Some(ws_idx) = sub_choice {
-                                    view.context_menu = None;
-                                    if let Some(ws) = view.workspaces.get(ws_idx)
-                                        && ws.id != source_workspace_id
-                                        && let Ok(f) = WireFrame::client_control(
-                                            &ClientControl::MoveTabToWorkspace {
-                                                tab_id,
-                                                target_workspace_id: ws.id.clone(),
-                                            },
-                                        )
-                                    {
-                                        outbound.push(f);
-                                    }
-                                    view.mark_dirty();
-                                } else if main_idx == 2 {
-                                    if let Some(menu) = &mut view.context_menu {
-                                        menu.submenu_open = true;
-                                        menu.submenu_hovered_idx =
-                                            enabled_ws_indices.first().copied();
-                                        view.mark_dirty();
-                                    }
-                                } else {
-                                    view.context_menu = None;
-                                    let (view_px, cell_px) = view.last_viewport_metrics();
-                                    if main_idx == 0 {
-                                        enqueue_create_tab_from_source(
-                                            view,
-                                            Some(tab_id),
-                                            view_px,
-                                            cell_px,
-                                            None,
-                                            None,
-                                            &mut outbound,
-                                        );
-                                    } else {
-                                        let _ = view.begin_inline_tab_rename(&tab_id);
-                                    }
-                                    view.mark_dirty();
-                                }
-                            }
-                            _ => {
-                                view.context_menu = None;
-                                view.mark_dirty();
-                            }
-                        }
-                    }
-                }
-                return (true, view.dirty_gen() != before);
-            }
-
-            // 5. Open popover keyboard handling (SshHosts full nav + Escape closes any popover).
-            if view.active_popover == PopoverKind::SshHosts {
-                if view.local_config.keybindings.match_binding(mods, key)
-                    == Some(KeyActionId::OpenSshMenu)
-                {
-                    view.active_popover = PopoverKind::None;
-                    view.new_tab_press = None;
-                    view.mark_dirty();
-                    return (true, view.dirty_gen() != before);
-                }
-                match key {
-                    KeyCode::Escape => {
-                        view.active_popover = PopoverKind::None;
-                        view.new_tab_press = None;
-                        view.mark_dirty();
-                        return (true, view.dirty_gen() != before);
-                    }
-                    KeyCode::ArrowDown => {
-                        view.move_ssh_popover_selection(1);
-                        return (true, view.dirty_gen() != before);
-                    }
-                    KeyCode::ArrowUp => {
-                        view.move_ssh_popover_selection(-1);
-                        return (true, view.dirty_gen() != before);
-                    }
-                    KeyCode::Enter => {
-                        let (view_px, cell_px) = view.last_viewport_metrics();
-                        let sel = view.ssh_popover_selected_index;
-                        let action = if sel < view.effective_ssh_hosts().len() {
-                            PopoverAction::ConnectSshHost(sel)
-                        } else {
-                            PopoverAction::OpenSshSettings
-                        };
-                        self.apply_popover_action(
-                            view,
-                            action,
-                            view_px,
-                            cell_px,
-                            &mut outbound,
-                            &mut new_actions,
-                            &mut trigger_shutdown,
-                        );
-                        return (true, view.dirty_gen() != before);
-                    }
-                    _ => {}
-                }
-            }
-            if view.active_popover != PopoverKind::None && key == KeyCode::Escape {
-                view.active_popover = PopoverKind::None;
-                view.icon_picker_workspace = None;
-                view.pending_delete_workspace = None;
-                view.mark_dirty();
-                return (true, view.dirty_gen() != before);
-            }
-
-            // 6. Global configurable keybindings (27 actions).
-            if let Some(action) = view.local_config.keybindings.match_binding(mods, key) {
-                let handled = self.dispatch_keybinding_action(
-                    view,
-                    action,
-                    mods,
-                    key,
-                    &mut outbound,
-                    &mut new_actions,
-                );
-                return (handled, view.dirty_gen() != before);
-            }
-
-            (false, false)
+        let outcome = self.handle_key_down(KeyDownInput {
+            mods,
+            key,
+            is_macos,
+            has_marked_text: false,
+            key_input: None,
         });
-
-        if trigger_shutdown {
-            self.request_shutdown_server();
-        }
-        self.enqueue_outbound(outbound);
-        let had_actions = !new_actions.is_empty();
-        if had_actions {
-            self.shared.push_actions(new_actions);
-        }
-        if dirtied {
-            self.shared.push_action(ClientAction::Redraw);
-        }
-        if dirtied || had_actions || trigger_shutdown {
-            self.shared.wake();
-        }
-        consumed
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn handle_modal_key(
-        &self,
-        view: &mut WindowSessionView,
-        mods: KeyMods,
-        key: KeyCode,
-        is_macos: bool,
-        outbound: &mut Vec<WireFrame>,
-        actions: &mut Vec<ClientAction>,
-        trigger_shutdown: &mut bool,
-    ) {
-        if key == KeyCode::Tab
-            && let ActiveModal::Settings {
-                category, fields, ..
-            } = &mut view.active_modal
-        {
-            fields.cycle_focus(*category, view.is_remote);
-            view.mark_dirty();
-            return;
-        }
-
-        if let Some(field) = view.active_modal.focused_text_field_mut() {
-            match field.handle_key(mods, key, is_macos) {
-                TextFieldKeyResult::Handled => {
-                    view.mark_dirty();
-                    return;
-                }
-                TextFieldKeyResult::Copy(text) => {
-                    actions.push(ClientAction::CopyClipboard(text));
-                    view.mark_dirty();
-                    return;
-                }
-                TextFieldKeyResult::Cancel => {
-                    if matches!(view.active_modal, ActiveModal::RemoteLogin { .. }) {
-                        let (view_px, cell_px) = view.last_viewport_metrics();
-                        self.apply_modal_action(
-                            view,
-                            ModalAction::CancelRemoteLogin,
-                            view_px,
-                            cell_px,
-                            outbound,
-                            actions,
-                            trigger_shutdown,
-                        );
-                    } else {
-                        self.dismiss_modal_if_allowed(view, true, actions);
-                    }
-                    return;
-                }
-                TextFieldKeyResult::Submit => {
-                    match &view.active_modal {
-                        ActiveModal::WorkspaceRename { .. } => {
-                            let (view_px, cell_px) = view.last_viewport_metrics();
-                            self.apply_modal_action(
-                                view,
-                                ModalAction::WorkspaceRenameConfirm,
-                                view_px,
-                                cell_px,
-                                outbound,
-                                actions,
-                                trigger_shutdown,
-                            );
-                        }
-                        ActiveModal::Settings { fields, .. }
-                            if matches!(
-                                fields.focused,
-                                Some(
-                                    SettingsFieldId::SshHostTitle | SettingsFieldId::SshHostCommand
-                                )
-                            ) =>
-                        {
-                            self.save_ssh_host_from_modal(view, outbound, actions);
-                        }
-                        ActiveModal::Settings { .. } => {
-                            self.commit_settings_fields(view, outbound, actions);
-                        }
-                        ActiveModal::ThemeBrowser { .. } => {
-                            let (view_px, cell_px) = view.last_viewport_metrics();
-                            self.apply_modal_action(
-                                view,
-                                ModalAction::ThemeBrowserConfirm,
-                                view_px,
-                                cell_px,
-                                outbound,
-                                actions,
-                                trigger_shutdown,
-                            );
-                        }
-                        ActiveModal::FontBrowser { .. } => {
-                            let (view_px, cell_px) = view.last_viewport_metrics();
-                            self.apply_modal_action(
-                                view,
-                                ModalAction::FontBrowserConfirm,
-                                view_px,
-                                cell_px,
-                                outbound,
-                                actions,
-                                trigger_shutdown,
-                            );
-                        }
-                        ActiveModal::RemoteLogin { .. } => {
-                            let (view_px, cell_px) = view.last_viewport_metrics();
-                            self.apply_modal_action(
-                                view,
-                                ModalAction::SubmitRemoteLogin,
-                                view_px,
-                                cell_px,
-                                outbound,
-                                actions,
-                                trigger_shutdown,
-                            );
-                        }
-                        _ => {}
-                    }
-                    return;
-                }
-                TextFieldKeyResult::RequestPaste | TextFieldKeyResult::Ignored => {
-                    return;
-                }
-            }
-        }
-
-        match key {
-            KeyCode::Escape => {
-                let (view_px, cell_px) = view.last_viewport_metrics();
-                match &view.active_modal {
-                    ActiveModal::RemoteLogin { .. } => {
-                        self.apply_modal_action(
-                            view,
-                            ModalAction::CancelRemoteLogin,
-                            view_px,
-                            cell_px,
-                            outbound,
-                            actions,
-                            trigger_shutdown,
-                        );
-                    }
-                    ActiveModal::RemoteConnectFailed { .. } => {
-                        self.apply_modal_action(
-                            view,
-                            ModalAction::QuitFromRemoteModal,
-                            view_px,
-                            cell_px,
-                            outbound,
-                            actions,
-                            trigger_shutdown,
-                        );
-                    }
-                    ActiveModal::RemoteConnecting { .. }
-                    | ActiveModal::RemoteServerStopped { .. } => {}
-                    _ => {
-                        self.dismiss_modal_if_allowed(view, true, actions);
-                    }
-                }
-            }
-            KeyCode::Enter => {
-                let (view_px, cell_px) = view.last_viewport_metrics();
-                let act = match &view.active_modal {
-                    ActiveModal::Notice { .. } => Some(ModalAction::DismissNotice),
-                    ActiveModal::ConfirmDeleteWorkspace { workspace_id, .. } => {
-                        Some(ModalAction::DeleteWorkspaceConfirm(workspace_id.clone()))
-                    }
-                    ActiveModal::ConfirmCloseTab { tab_id, .. } => {
-                        Some(ModalAction::CloseTabConfirm(tab_id.clone()))
-                    }
-                    ActiveModal::ConfirmQuit { .. } => Some(ModalAction::QuitKeepServerConfirm),
-                    ActiveModal::ConfirmQuitStopServer => Some(ModalAction::QuitStopServerConfirm),
-                    ActiveModal::ThemeBrowser { .. } => Some(ModalAction::ThemeBrowserConfirm),
-                    ActiveModal::FontBrowser { .. } => Some(ModalAction::FontBrowserConfirm),
-                    ActiveModal::RemoteConnectFailed { .. }
-                    | ActiveModal::RemoteServerStopped { .. } => Some(ModalAction::SwitchToLocal),
-                    ActiveModal::RemoteLogin { .. } => Some(ModalAction::SubmitRemoteLogin),
-                    _ => None,
-                };
-                if let Some(a) = act {
-                    self.apply_modal_action(
-                        view,
-                        a,
-                        view_px,
-                        cell_px,
-                        outbound,
-                        actions,
-                        trigger_shutdown,
-                    );
-                }
-            }
-            KeyCode::ArrowDown | KeyCode::PageDown => {
-                let step = if key == KeyCode::PageDown { 120.0 } else { 32.0 };
-                let (w, h) = view.last_viewport_metrics().0;
-                let _ = view.handle_modal_scroll(w * 0.5, h * 0.5, step);
-            }
-            KeyCode::ArrowUp | KeyCode::PageUp => {
-                let step = if key == KeyCode::PageUp { -120.0 } else { -32.0 };
-                let (w, h) = view.last_viewport_metrics().0;
-                let _ = view.handle_modal_scroll(w * 0.5, h * 0.5, step);
-            }
-            _ => {}
-        }
-    }
-
-    fn dispatch_keybinding_action(
-        &self,
-        view: &mut WindowSessionView,
-        action: KeyActionId,
-        mods: KeyMods,
-        key: KeyCode,
-        outbound: &mut Vec<WireFrame>,
-        actions: &mut Vec<ClientAction>,
-    ) -> bool {
-        match action {
-            KeyActionId::QuitGui => {
-                actions.extend(view.open_quit_confirm_at(Instant::now()).actions);
-                true
-            }
-            KeyActionId::QuitStopServer => {
-                if view.is_remote {
-                    actions.push(ClientAction::QuitGuiOnly);
-                } else {
-                    actions.extend(view.open_quit_stop_server_confirm().actions);
-                }
-                true
-            }
-            KeyActionId::NewWindow => {
-                actions.push(ClientAction::OpenNewWindow);
-                true
-            }
-            KeyActionId::MinimizeWindow => {
-                actions.push(ClientAction::MinimizeWindow);
-                true
-            }
-            KeyActionId::NewTab => {
-                view.active_popover = PopoverKind::None;
-                let (new_vp, new_cell) = view.viewport_metrics_for_banner(false);
-                enqueue_create_tab(view, new_vp, new_cell, outbound);
-                view.mark_dirty();
-                true
-            }
-            KeyActionId::CloseTab => {
-                // Safe no-op on 0-tab empty workspace; triggers ConfirmCloseTab guard when needed.
-                if let Some(tab_id) = view.viewed_tab_id.clone() {
-                    self.request_close_tab(view, tab_id, outbound, actions);
-                    view.mark_dirty();
-                }
-                true
-            }
-            KeyActionId::ReopenClosedTab => {
-                let (new_vp, new_cell) = view.viewport_metrics_for_banner(false);
-                enqueue_reopen_closed_tab(view, new_vp, new_cell, outbound);
-                true
-            }
-            KeyActionId::OpenSshMenu => {
-                if view.active_popover == PopoverKind::SshHosts {
-                    view.active_popover = PopoverKind::None;
-                    view.new_tab_press = None;
-                    view.mark_dirty();
-                } else {
-                    view.open_ssh_popover();
-                }
-                true
-            }
-            KeyActionId::OpenSettings => {
-                if let Ok(f) = WireFrame::client_control(&ClientControl::QueryServerStatus) {
-                    outbound.push(f);
-                }
-                actions.extend(view.open_settings().actions);
-                true
-            }
-            KeyActionId::ToggleWorkspace => {
-                view.active_popover = if view.active_popover == PopoverKind::Workspace {
-                    PopoverKind::None
-                } else {
-                    PopoverKind::Workspace
-                };
-                view.icon_picker_workspace = None;
-                view.mark_dirty();
-                true
-            }
-            KeyActionId::Copy => {
-                if let Some(text) = view.copy_selection() {
-                    actions.push(ClientAction::CopyClipboard(text));
-                    true
-                } else {
-                    // If user bound Copy to bare Ctrl+C with no selection, let SIGINT reach PTY.
-                    !(mods == KeyMods::CTRL && key == KeyCode::Char('c'))
-                }
-            }
-            KeyActionId::Paste => {
-                // Clipboard read is owned by the native GUI shell (which calls `handle_paste_text`
-                // or `send_paste`); returning `false` lets GUI handle Paste via OS clipboard.
-                false
-            }
-            KeyActionId::FontSizeIncrease => {
-                let next = (view.local_config.font_size + 1.0).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
-                self.persist_and_apply_config_patch(view, ConfigPatch::FontSize(next), actions);
-                true
-            }
-            KeyActionId::FontSizeDecrease => {
-                let next = (view.local_config.font_size - 1.0).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
-                self.persist_and_apply_config_patch(view, ConfigPatch::FontSize(next), actions);
-                true
-            }
-            KeyActionId::FontSizeReset => {
-                self.persist_and_apply_config_patch(
-                    view,
-                    ConfigPatch::FontSize(DEFAULT_FONT_SIZE),
-                    actions,
-                );
-                true
-            }
-            KeyActionId::ScrollPageUp => {
-                let rows = view
-                    .viewed_tab_id
-                    .as_deref()
-                    .and_then(|tid| view.replica_terminal(tid))
-                    .map(|t| t.size().1)
-                    .unwrap_or(25);
-                let _ = view.on_scroll(-(rows.saturating_sub(1).max(1) as isize));
-                true
-            }
-            KeyActionId::ScrollPageDown => {
-                let rows = view
-                    .viewed_tab_id
-                    .as_deref()
-                    .and_then(|tid| view.replica_terminal(tid))
-                    .map(|t| t.size().1)
-                    .unwrap_or(25);
-                let _ = view.on_scroll(rows.saturating_sub(1).max(1) as isize);
-                true
-            }
-            KeyActionId::ResetTerminal => {
-                if let Some(tab_id) = view.viewed_tab_id.clone()
-                    && let Ok(f) =
-                        WireFrame::client_control(&ClientControl::ResetTerminal { tab_id })
-                {
-                    outbound.push(f);
-                    view.mark_dirty();
-                }
-                true
-            }
-            other => {
-                if let Some(idx) = other.tab_index() {
-                    if let Some(tab_id) = view.viewed_workspace_tabs().get(idx).map(|t| t.id.clone())
-                    {
-                        let (tab_vp, tab_cell) = view.viewport_metrics_for_tab(&tab_id);
-                        outbound.extend(view.select_tab(tab_id, tab_vp, tab_cell));
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
-        }
+        !matches!(outcome, KeyOutcome::PassThrough | KeyOutcome::TextInput)
     }
 
     /// Routes mouse-wheel / trackpad scroll deltas (`delta_y_pt > 0` scrolls down) to open
     /// scrollable modals BEFORE terminal hit-testing. Returns `true` when consumed by a modal.
     pub fn handle_modal_scroll(&self, x_pt: f32, y_pt: f32, delta_y_pt: f32) -> bool {
-        let (consumed, dirtied) = self.shared.with_view_mut(|view| {
-            let before = view.dirty_gen();
-            let consumed = view.handle_modal_scroll(x_pt, y_pt, delta_y_pt);
-            (consumed, view.dirty_gen() != before)
-        });
-        if dirtied {
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
-        consumed
+        self.run_view_mutation(|view| {
+            (
+                view.handle_modal_scroll(x_pt, y_pt, delta_y_pt),
+                ViewEffects::default(),
+            )
+        })
     }
 
     /// Resets hovered URL underline and hand cursor (e.g., on `mouseExited:` / `WM_MOUSELEAVE`).
     pub fn clear_url_hover(&self) {
-        let actions = self
-            .shared
-            .with_view_mut(|view| view.clear_url_hover());
-        if !actions.is_empty() {
-            self.shared.push_actions(actions);
-            self.shared.wake();
-        }
+        self.run_view_mutation(|view| {
+            (
+                (),
+                ViewEffects {
+                    actions: view.clear_url_hover(),
+                    ..Default::default()
+                },
+            )
+        });
     }
 
     /// Updates the enumerated system monospace fonts list (used by terminal `FontBrowser`).
     pub fn set_available_fonts(&self, fonts: Vec<String>) {
-        let dirtied = self.shared.with_view_mut(|view| {
-            let before = view.dirty_gen();
+        self.run_view_mutation(|view| {
             view.set_available_fonts(fonts);
-            view.dirty_gen() != before
+            ((), ViewEffects::default())
         });
-        if dirtied {
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
     }
 
     /// Updates the enumerated full system font list (used by UI `FontBrowser`).
     pub fn set_available_all_fonts(&self, fonts: Vec<String>) {
-        let dirtied = self.shared.with_view_mut(|view| {
-            let before = view.dirty_gen();
+        self.run_view_mutation(|view| {
             view.set_available_all_fonts(fonts);
-            view.dirty_gen() != before
+            ((), ViewEffects::default())
         });
-        if dirtied {
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
     }
 
     /// Updates the measured logical UI font cell metrics (`ui_cell_w`, `ui_cell_h` in pt)
     /// reported by the active GUI renderer's UI font atlas.
     pub fn set_ui_font_metrics(&self, ui_cell_w: f32, ui_cell_h: f32) {
-        let dirtied = self
-            .shared
-            .with_view_mut(|view| view.set_ui_font_metrics(ui_cell_w, ui_cell_h));
-        if dirtied {
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
+        self.run_view_mutation(|view| {
+            let _ = view.set_ui_font_metrics(ui_cell_w, ui_cell_h);
+            ((), ViewEffects::default())
+        });
     }
 
     /// Updates the full measured per-character logical advance table for the active UI font.
     pub fn set_ui_font_metrics_table(&self, metrics: UiFontMetrics) {
-        let dirtied = self
-            .shared
-            .with_view_mut(|view| view.set_ui_font_metrics_table(metrics));
-        if dirtied {
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
+        self.run_view_mutation(|view| {
+            let _ = view.set_ui_font_metrics_table(metrics);
+            ((), ViewEffects::default())
+        });
     }
 
     /// Re-evaluates stationary URL hover highlight & hand cursor when modifiers change.
     pub fn on_modifiers_changed(&self, mods: KeyMods) {
-        let actions = self
-            .shared
-            .with_view_mut(|view| view.on_modifiers_changed(mods));
-        if !actions.is_empty() {
-            self.shared.push_actions(actions);
-            self.shared.wake();
-        }
-    }
-
-    /// Requests quitting the app: for local sessions opens the 5-second countdown prompt
-    /// (defaulting to keeping the background server running); for remote sessions quits
-    /// immediately without prompting and without stopping the remote server.
-    pub fn request_quit_app(&self) {
-        let actions = self
-            .shared
-            .with_view_mut(|view| view.open_quit_confirm_at(Instant::now()).actions);
-        if !actions.is_empty() {
-            self.shared.push_actions(actions);
-        }
-        self.shared.push_action(ClientAction::Redraw);
-        self.shared.wake();
-    }
-
-    /// Opens the self-drawn "Quit & Stop Server" confirmation modal (replacing native `NSAlert`).
-    pub fn open_quit_stop_server_confirm(&self) {
-        let eff = self
-            .shared
-            .with_view_mut(|view| view.open_quit_stop_server_confirm());
-        if !eff.actions.is_empty() {
-            self.shared.push_actions(eff.actions);
-        }
-        self.shared.push_action(ClientAction::Redraw);
-        self.shared.wake();
-    }
-
-    /// Opens the macOS-style scrollable self-drawn Settings modal.
-    pub fn open_settings(&self) {
-        if let Ok(f) = WireFrame::client_control(&ClientControl::QueryServerStatus) {
-            let _ = self.outbound_tx.send(f);
-        }
-        let eff = self.shared.with_view_mut(|view| view.open_settings());
-        if !eff.actions.is_empty() {
-            self.shared.push_actions(eff.actions);
-        }
-        self.shared.push_action(ClientAction::Redraw);
-        self.shared.wake();
+        self.run_view_mutation(|view| {
+            (
+                (),
+                ViewEffects {
+                    actions: view.on_modifiers_changed(mods),
+                    ..Default::default()
+                },
+            )
+        });
     }
 
     /// Enters inline double-click rename mode for `tab_id` inside its topbar tab pill.
     pub fn begin_inline_tab_rename(&self, tab_id: &str) {
-        let started = self
-            .shared
-            .with_view_mut(|view| view.begin_inline_tab_rename(tab_id));
-        if started {
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
+        self.run_view_mutation(|view| {
+            let _ = view.begin_inline_tab_rename(tab_id);
+            ((), ViewEffects::default())
+        });
     }
 
     /// Opens the self-drawn tab right-click context menu (`New`, `Rename`, `Move to` -> Workspaces).
     pub fn open_tab_context_menu(&self, tab_id: &str, x: f32, y: f32) -> bool {
-        let opened = self
-            .shared
-            .with_view_mut(|view| view.open_tab_context_menu(tab_id, x, y));
-        if opened {
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
-        opened
+        self.run_view_mutation(|view| {
+            (
+                view.open_tab_context_menu(tab_id, x, y),
+                ViewEffects::default(),
+            )
+        })
     }
 
     pub fn send_key(&self, input: KeyInput) {
-        let (frame, dirtied) = self.shared.with_view_mut(|view| {
+        self.run_view_mutation(|view| {
             if view.is_capturing_input_modal() {
-                return (None, false);
+                return ((), ViewEffects::default());
             }
-            let before = view.dirty_gen();
-            let frame = view.encode_key(input);
-            let dirtied = view.dirty_gen() != before;
-            (frame, dirtied)
+            let outbound = view.encode_key(input).into_iter().collect();
+            (
+                (),
+                ViewEffects {
+                    outbound,
+                    ..Default::default()
+                },
+            )
         });
-        if let Some(f) = frame {
-            let _ = self.outbound_tx.send(f);
-        }
-        if dirtied {
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
     }
 
     /// Encodes and sends a mouse event if terminal mouse reporting consumes it,
     /// while collecting & forwarding all `ViewEffects.actions` (`SetCursorHand`,
     /// `OpenExternalUrl`, `Redraw`, etc.) and waking the GUI event loop.
     pub fn send_mouse(&self, input: MouseInput, view_px: (f32, f32), cell_px: (f32, f32)) -> bool {
-        let (effects, dirtied) = self.shared.with_view_mut(|view| {
-            let before = view.dirty_gen();
+        self.run_view_mutation(|view| {
             let effects = view.encode_mouse_with_effects(input, view_px, cell_px);
-            let dirtied = view.dirty_gen() != before;
-            (effects, dirtied)
-        });
-        let mut sent = false;
-        for f in effects.outbound {
-            if matches!(f, WireFrame::PtyInput { .. }) {
-                if self.outbound_tx.send(f).is_ok() {
-                    sent = true;
-                }
-            } else {
-                let _ = self.outbound_tx.send(f);
-            }
-        }
-        let had_actions = !effects.actions.is_empty();
-        if had_actions {
-            self.shared.push_actions(effects.actions);
-        }
-        if dirtied {
-            self.shared.push_action(ClientAction::Redraw);
-        }
-        if dirtied || had_actions {
-            self.shared.wake();
-        }
-        sent
+            let sent = !self.outbound_tx.is_closed()
+                && effects
+                    .outbound
+                    .iter()
+                    .any(|f| matches!(f, WireFrame::PtyInput { .. }));
+            (sent, effects)
+        })
     }
 
     pub fn send_paste(&self, text: &str) {
-        let (frame, dirtied) = self.shared.with_view_mut(|view| {
+        self.run_view_mutation(|view| {
             if view.is_capturing_input_modal() {
-                return (None, false);
+                return ((), ViewEffects::default());
             }
-            let before = view.dirty_gen();
-            let frame = view.encode_paste(text);
-            let dirtied = view.dirty_gen() != before;
-            (frame, dirtied)
+            let outbound = view.encode_paste(text).into_iter().collect();
+            (
+                (),
+                ViewEffects {
+                    outbound,
+                    ..Default::default()
+                },
+            )
         });
-        if let Some(f) = frame {
-            let _ = self.outbound_tx.send(f);
-        }
-        if dirtied {
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
     }
 
     pub fn copy_selection(&self) -> Option<String> {
@@ -3922,94 +1022,69 @@ impl ClientRuntime {
     }
 
     pub fn on_scroll(&self, delta_lines: isize) {
-        let dirtied = self
-            .shared
-            .with_view_mut(|view| view.on_scroll(delta_lines));
-        if dirtied {
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
+        self.run_view_mutation(|view| {
+            let _ = view.on_scroll(delta_lines);
+            ((), ViewEffects::default())
+        });
+    }
+
+    pub fn set_viewport_geometry(&self, geometry: ViewportGeometry) {
+        self.run_view_mutation(|view| {
+            view.set_viewport_geometry(geometry);
+            ((), ViewEffects::default())
+        });
     }
 
     pub fn on_focus_change(&self, focused: bool, view_px: (f32, f32), cell_px: (f32, f32)) {
-        let outbound = self
-            .shared
-            .with_view_mut(|view| view.on_focus_change(focused, view_px, cell_px));
-        self.enqueue_outbound(outbound);
-        self.shared.push_action(ClientAction::Redraw);
-        self.shared.wake();
+        self.run_view_mutation(|view| {
+            let outbound = view.on_focus_change(focused, view_px, cell_px);
+            (
+                (),
+                ViewEffects {
+                    outbound,
+                    ..Default::default()
+                },
+            )
+        });
     }
 
     pub fn on_window_resize(&self, view_px: (f32, f32), cell_px: (f32, f32)) {
-        let outbound = self
-            .shared
-            .with_view_mut(|view| view.on_window_resize(view_px, cell_px));
-        self.enqueue_outbound(outbound);
-        self.shared.push_action(ClientAction::Redraw);
-        self.shared.wake();
+        self.run_view_mutation(|view| {
+            let outbound = view.on_window_resize(view_px, cell_px);
+            (
+                (),
+                ViewEffects {
+                    outbound,
+                    ..Default::default()
+                },
+            )
+        });
     }
 
     pub fn set_appearance(&self, dark: bool) {
-        let outbound = self
-            .shared
-            .with_view_mut(|view| view.set_appearance(dark));
-        self.enqueue_outbound(outbound);
-        self.shared.push_action(ClientAction::Redraw);
-        self.shared.wake();
+        self.run_view_mutation(|view| {
+            let outbound = view.set_appearance(dark);
+            (
+                (),
+                ViewEffects {
+                    outbound,
+                    ..Default::default()
+                },
+            )
+        });
     }
 
     pub fn update_local_config(&self, config: Config) {
-        self.shared
-            .with_view_mut(|view| view.update_local_config(config.clone()));
-        self.shared.push_action(ClientAction::ConfigChanged(config));
-        self.shared.push_action(ClientAction::Redraw);
-        self.shared.wake();
-    }
-
-    pub fn create_tab(&self) {
-        let outbound = self.shared.with_view_mut(|view| {
-            let mut out = Vec::new();
-            let (view_px, cell_px) = view.last_viewport_metrics();
-            enqueue_create_tab(view, view_px, cell_px, &mut out);
-            out
+        self.run_view_mutation(|view| {
+            view.update_local_config(config.clone());
+            (
+                (),
+                ViewEffects {
+                    actions: vec![ClientAction::ConfigChanged(config)],
+                    ..Default::default()
+                },
+            )
         });
-        self.enqueue_outbound(outbound);
-    }
-
-    pub fn reset_active_terminal(&self) {
-        let tab_id = {
-            let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-            view.viewed_tab_id.clone()
-        };
-        if let Some(tab_id) = tab_id
-            && let Ok(f) = WireFrame::client_control(&ClientControl::ResetTerminal { tab_id })
-        {
-            let _ = self.outbound_tx.send(f);
-        }
-    }
-
-    pub fn close_active_tab(&self) {
-        let mut outbound = Vec::new();
-        let mut actions = Vec::new();
-        let dirtied = self.shared.with_view_mut(|view| {
-            let before = view.dirty_gen();
-            if let Some(tab_id) = view.viewed_tab_id.clone() {
-                self.request_close_tab(view, tab_id, &mut outbound, &mut actions);
-                view.mark_dirty();
-            }
-            view.dirty_gen() != before
-        });
-        self.enqueue_outbound(outbound);
-        let had_actions = !actions.is_empty();
-        if had_actions {
-            self.shared.push_actions(actions);
-        }
-        if dirtied {
-            self.shared.push_action(ClientAction::Redraw);
-        }
-        if dirtied || had_actions {
-            self.shared.wake();
-        }
     }
 
     pub fn closed_tab_count(&self) -> usize {
@@ -4017,100 +1092,57 @@ impl ClientRuntime {
         view.closed_tab_count
     }
 
-    pub fn reopen_closed_tab(&self) {
-        let mut outbound = Vec::new();
-        {
-            let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-            let (view_px, cell_px) = view.viewport_metrics_for_banner(false);
-            enqueue_reopen_closed_tab(&view, view_px, cell_px, &mut outbound);
-        }
-        self.enqueue_outbound(outbound);
-    }
-
     // --- Track 1: `+` Long-Press & SSH Popover Public API ---
 
-    pub fn begin_new_tab_press(&self, view_px: (f32, f32), cell_px: (f32, f32)) -> bool {
-        let started = self
-            .shared
-            .with_view_mut(|view| view.begin_new_tab_press_at(Instant::now(), view_px, cell_px));
-        self.shared.push_action(ClientAction::Redraw);
-        self.shared.wake();
-        started
+    pub fn begin_new_tab_press(&self) -> bool {
+        self.run_view_mutation(|view| {
+            let started = view.begin_new_tab_press_at(Instant::now());
+            (
+                started,
+                ViewEffects {
+                    actions: vec![ClientAction::Redraw],
+                    ..Default::default()
+                },
+            )
+        })
     }
 
     pub fn update_new_tab_press_hover(&self, hit: Option<HitTarget>) -> bool {
-        let changed = self
-            .shared
-            .with_view_mut(|view| view.update_new_tab_press_hover(hit));
-        if changed {
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
-        changed
+        self.run_view_mutation(|view| {
+            let changed = view.update_new_tab_press_hover(hit);
+            (
+                changed,
+                ViewEffects {
+                    actions: if changed {
+                        vec![ClientAction::Redraw]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
+                },
+            )
+        })
     }
 
-    pub fn end_new_tab_press(
-        &self,
-        release_hit: HitTarget,
-        view_px: (f32, f32),
-        cell_px: (f32, f32),
-    ) -> bool {
-        let mut outbound = Vec::new();
-        let mut actions = Vec::new();
-        let mut trigger_shutdown = false;
-        let handled = self.shared.with_view_mut(|view| {
-            let Some(press) = view.new_tab_press.take() else {
-                return false;
-            };
-            if !press.triggered_long_press {
-                if release_hit == HitTarget::NewTabButton {
-                    view.active_popover = PopoverKind::None;
-                    view.context_menu = None;
-                    view.icon_picker_workspace = None;
-                    enqueue_create_tab(view, view_px, cell_px, &mut outbound);
-                    view.mark_dirty();
-                }
-                return true;
-            }
-            // Long-press already opened `PopoverKind::SshHosts`:
-            // - Release on a popover item invokes it immediately and closes the menu.
-            // - Release on `+` keeps the menu open for click/keyboard selection.
-            if let HitTarget::PopoverItem(act) = release_hit {
-                self.apply_popover_action(
-                    view,
-                    act,
-                    view_px,
-                    cell_px,
-                    &mut outbound,
-                    &mut actions,
-                    &mut trigger_shutdown,
-                );
-            }
-            true
-        });
-        if trigger_shutdown {
-            self.request_shutdown_server();
-        }
-        self.enqueue_outbound(outbound);
-        if !actions.is_empty() {
-            self.shared.push_actions(actions);
-        }
-        if handled {
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
-        handled
+    pub fn end_new_tab_press(&self, release_hit: HitTarget) -> bool {
+        self.run_view_mutation(|view| view.end_new_tab_press(release_hit))
     }
 
     pub fn cancel_new_tab_press(&self) -> bool {
-        let cancelled = self
-            .shared
-            .with_view_mut(|view| view.cancel_new_tab_press());
-        if cancelled {
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
-        cancelled
+        self.run_view_mutation(|view| {
+            let cancelled = view.cancel_new_tab_press();
+            (
+                cancelled,
+                ViewEffects {
+                    actions: if cancelled {
+                        vec![ClientAction::Redraw]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
+                },
+            )
+        })
     }
 
     pub fn has_active_new_tab_press(&self) -> bool {
@@ -4187,11 +1219,10 @@ impl ClientRuntime {
     // --- Track 6: Power Tier & Smooth Scroll Public API ---
 
     pub fn set_power_tier(&self, tier: PowerTier) {
-        let changed = self.shared.with_view_mut(|view| view.set_power_tier(tier));
-        if changed {
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
+        self.run_view_mutation(|view| {
+            let _ = view.set_power_tier(tier);
+            ((), ViewEffects::default())
+        });
     }
 
     pub fn power_tier(&self) -> PowerTier {
@@ -4220,46 +1251,41 @@ impl ClientRuntime {
     }
 
     pub fn on_scroll_px(&self, delta_px: f32, cell_h_px: f32) -> bool {
-        let changed = self
-            .shared
-            .with_view_mut(|view| view.on_scroll_px(delta_px, cell_h_px));
-        if changed {
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
-        changed
+        self.run_view_mutation(|view| {
+            let changed = view.on_scroll_px(delta_px, cell_h_px);
+            (
+                changed,
+                ViewEffects {
+                    actions: if changed {
+                        vec![ClientAction::Redraw]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
+                },
+            )
+        })
     }
 
     pub fn on_scroll_wheel_smooth(&self, delta_px: f32, cell_h_px: f32) -> bool {
-        let changed = self
-            .shared
-            .with_view_mut(|view| view.on_scroll_wheel_smooth(delta_px, cell_h_px, Instant::now()));
-        if changed {
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
-        changed
+        self.run_view_mutation(|view| {
+            let changed = view.on_scroll_wheel_smooth(delta_px, cell_h_px, Instant::now());
+            (
+                changed,
+                ViewEffects {
+                    actions: if changed {
+                        vec![ClientAction::Redraw]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
+                },
+            )
+        })
     }
 
     pub fn select_tab_index(&self, index: usize) {
-        let outbound = self.shared.with_view_mut(|view| {
-            let target = view
-                .viewed_workspace_tabs()
-                .get(index)
-                .map(|t| t.id.clone());
-            match target {
-                Some(tab_id) => {
-                    let (view_px, cell_px) = view.viewport_metrics_for_tab(&tab_id);
-                    view.select_tab(tab_id, view_px, cell_px)
-                }
-                None => Vec::new(),
-            }
-        });
-        if !outbound.is_empty() {
-            self.enqueue_outbound(outbound);
-            self.shared.push_action(ClientAction::Redraw);
-            self.shared.wake();
-        }
+        self.execute(WindowCommand::SelectTabIndex(index));
     }
 
     pub fn active_workspace_id(&self) -> Option<String> {
@@ -4353,22 +1379,25 @@ impl ClientRuntime {
     }
 
     pub fn create_workspace(&self, name: Option<String>) {
+        if name.is_none() {
+            self.execute(WindowCommand::CreateWorkspace);
+            return;
+        }
         let mut outbound = Vec::new();
         {
             let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-            let (view_px, cell_px) = view.last_viewport_metrics();
-            let target = compute_desktop_target_grid(view_px.0, view_px.1, cell_px.0, cell_px.1);
+            let (cols, rows, cw, ch) = view.compute_grid_for_banner(false);
             let used_icons: Vec<&str> = view.workspaces.iter().map(|w| w.icon.as_str()).collect();
-            let icon = pick_random_workspace_icon_id(&used_icons).to_string();
+            let icon = dorat_core::icons::pick_random_workspace_icon_id(&used_icons).to_string();
             if let Ok(f) = WireFrame::client_control(&ClientControl::CreateWorkspace {
                 name,
-                color: WORKSPACE_COLOR_CYCLE[0].to_string(),
+                color: "#89b4fa".to_string(),
                 icon,
                 cwd: None,
-                cols: Some(target.cols),
-                rows: Some(target.rows),
-                cell_w_px: Some(cell_px.0.round().max(1.0) as u32),
-                cell_h_px: Some(cell_px.1.round().max(1.0) as u32),
+                cols: Some(cols),
+                rows: Some(rows),
+                cell_w_px: Some(cw),
+                cell_h_px: Some(ch),
                 custom_title: None,
                 initial_command: None,
             }) {
@@ -4443,11 +1472,10 @@ impl ClientRuntime {
     /// Surfaces a connection/startup error directly in the foreground `RemoteConnectFailed`
     /// modal (e.g., when booting the local server fails after clicking `[Switch to Local]`).
     pub fn set_remote_connect_error(&self, summary: String, detail: String, retryable: bool) {
-        self.shared.with_view_mut(|view| {
+        self.run_view_mutation(|view| {
             view.set_explicit_connect_failed(summary, detail, retryable);
+            ((), ViewEffects::default())
         });
-        self.shared.push_action(ClientAction::Redraw);
-        self.shared.wake();
     }
 
     pub fn is_connected(&self) -> bool {
@@ -4477,195 +1505,102 @@ impl Drop for ClientRuntime {
     }
 }
 
-fn apply_config_patch_in_memory(cfg: &mut Config, patch: ConfigPatch, is_macos: bool) {
-    match patch {
-        ConfigPatch::Language(pref) => cfg.language = pref,
-        ConfigPatch::Theme(t) => cfg.theme = t,
-        ConfigPatch::FontFamily(f) => cfg.font_family = f,
-        ConfigPatch::FontSize(sz) => cfg.font_size = sz.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
-        ConfigPatch::UiFontFamily(f) => cfg.ui_font_family = f,
-        ConfigPatch::UiFontSize(sz) => {
-            cfg.ui_font_size = if sz.is_finite() {
-                sz.clamp(MIN_UI_FONT_SIZE, MAX_UI_FONT_SIZE)
-            } else {
-                DEFAULT_UI_FONT_SIZE
-            };
-        }
-        ConfigPatch::Opacity(op) => cfg.opacity = op.clamp(MIN_OPACITY, MAX_OPACITY),
-        ConfigPatch::MinimumContrast(v) => {
-            cfg.minimum_contrast = if v.is_finite() {
-                v.clamp(MIN_MINIMUM_CONTRAST, MAX_MINIMUM_CONTRAST)
-            } else {
-                DEFAULT_MINIMUM_CONTRAST
-            };
-        }
-        ConfigPatch::ScrollbackMaxBytes(b) => {
-            cfg.scrollback_max_bytes = b.min(MAX_SCROLLBACK_MAX_BYTES);
-        }
-        ConfigPatch::Shell(s) => cfg.shell = s,
-        ConfigPatch::ConfirmCloseTab(m) => cfg.confirm_close_tab = m,
-        ConfigPatch::PowerSavingMode(m) => cfg.power_saving_mode = m,
-        ConfigPatch::CursorStyle(s) => cfg.cursor_style = s,
-        ConfigPatch::CursorBlink(b) => cfg.cursor_blink = b,
-        ConfigPatch::SmoothScroll(en) => cfg.smooth_scroll = en,
-        ConfigPatch::HistoryEnabled(en) => cfg.history.enabled = en,
-        ConfigPatch::HistoryEncryptScrollback(en) => cfg.history.encrypt_scrollback = en,
-        ConfigPatch::HistoryScreenMaxLines(l) => {
-            cfg.history.screen_max_lines = l.min(MAX_HISTORY_SCREEN_MAX_LINES);
-        }
-        ConfigPatch::HistoryShellMaxEntries(e) => {
-            cfg.history.shell_max_entries = e.min(MAX_HISTORY_SHELL_MAX_ENTRIES);
-        }
-        ConfigPatch::AgentNotificationPolicy(p) => cfg.notifications.agent_policy = p,
-        ConfigPatch::TaskNotificationPolicy(p) => cfg.notifications.task_policy = p,
-        ConfigPatch::IncludePromptSummary(en) => cfg.notifications.include_prompt_summary = en,
-        ConfigPatch::TaskDetectionEnabled(en) => cfg.tasks.enabled = en,
-        ConfigPatch::TaskFamilyEnabled(fam, en) => cfg.tasks.set_family_enabled(fam, en),
-        ConfigPatch::SearchUrlTemplate(t) => cfg.content.search_url_template = t,
-        ConfigPatch::UrlClickMode(m) => cfg.content.url_click_mode = m,
-        ConfigPatch::RemoteEnabled(en) => cfg.remote.enabled = en,
-        ConfigPatch::RemotePassword(pw) => cfg.remote.password = pw,
-        ConfigPatch::RemotePort(port) => cfg.remote.port = port.max(1),
-        ConfigPatch::RemoteLocalEcho(en) => cfg.remote.local_echo = en,
-        ConfigPatch::Keybinding(action, binding) => cfg.keybindings.set(action, binding),
-        ConfigPatch::ResetAllKeybindings => cfg.keybindings.reset_all(is_macos),
-        ConfigPatch::SshHosts(hosts) => cfg.ssh_hosts = hosts,
-    }
-}
-
-fn enqueue_create_tab(
-    view: &mut WindowSessionView,
-    view_px: (f32, f32),
-    cell_px: (f32, f32),
-    outbound: &mut Vec<WireFrame>,
-) {
-    enqueue_create_tab_with_options(view, view_px, cell_px, None, None, outbound);
-}
-
-fn enqueue_create_tab_with_options(
-    view: &mut WindowSessionView,
-    view_px: (f32, f32),
-    cell_px: (f32, f32),
-    custom_title: Option<String>,
-    initial_command: Option<String>,
-    outbound: &mut Vec<WireFrame>,
-) {
-    enqueue_create_tab_from_source(
-        view,
-        None,
-        view_px,
-        cell_px,
-        custom_title,
-        initial_command,
-        outbound,
-    );
-}
-
-fn enqueue_create_tab_from_source(
-    view: &mut WindowSessionView,
-    explicit_source_tab_id: Option<TabId>,
-    view_px: (f32, f32),
-    cell_px: (f32, f32),
-    custom_title: Option<String>,
-    initial_command: Option<String>,
-    outbound: &mut Vec<WireFrame>,
-) {
-    let target = compute_desktop_target_grid(view_px.0, view_px.1, cell_px.0, cell_px.1);
-    let cw = cell_px.0.round().max(1.0) as u32;
-    let ch = cell_px.1.round().max(1.0) as u32;
-
-    let target_ws_id = explicit_source_tab_id
-        .as_deref()
-        .and_then(|tid| view.tabs.get(tid))
-        .map(|t| t.workspace_id.clone())
-        .or_else(|| view.viewed_workspace_id.clone());
-
-    if let Some(ws_id) = target_ws_id {
-        let source_tab_id = if initial_command.is_some() {
-            None
-        } else {
-            explicit_source_tab_id
-                .filter(|tid| {
-                    view.tabs
-                        .get(tid)
-                        .is_some_and(|t| t.workspace_id == ws_id)
-                })
-                .or_else(|| {
-                    view.viewed_tab_id
-                        .as_deref()
-                        .and_then(|tid| view.tabs.get(tid))
-                        .filter(|t| t.workspace_id == ws_id)
-                        .map(|t| t.id.clone())
-                })
-        };
-        let cwd = source_tab_id
-            .as_deref()
-            .and_then(|tid| view.tabs.get(tid))
-            .and_then(|t| t.cwd.clone());
-        view.record_pending_new_tab(&ws_id);
-        if let Ok(f) = WireFrame::client_control(&ClientControl::CreateTab {
-            workspace_id: ws_id,
-            source_tab_id,
-            cwd,
-            cols: Some(target.cols),
-            rows: Some(target.rows),
-            cell_w_px: Some(cw),
-            cell_h_px: Some(ch),
-            custom_title,
-            initial_command,
-        }) {
-            outbound.push(f);
-        }
-    } else {
-        let used_icons: Vec<&str> = view.workspaces.iter().map(|w| w.icon.as_str()).collect();
-        let icon = pick_random_workspace_icon_id(&used_icons).to_string();
-        if let Ok(f) = WireFrame::client_control(&ClientControl::CreateWorkspace {
-            name: None,
-            color: WORKSPACE_COLOR_CYCLE[0].to_string(),
-            icon,
-            cwd: None,
-            cols: Some(target.cols),
-            rows: Some(target.rows),
-            cell_w_px: Some(cw),
-            cell_h_px: Some(ch),
-            custom_title,
-            initial_command,
-        }) {
-            outbound.push(f);
+fn run_runtime_ops(
+    shared: &Arc<RuntimeShared>,
+    config_path: &Path,
+    state_dir: &Path,
+    outbound_tx: &mpsc::UnboundedSender<WireFrame>,
+    cmd_tx: &mpsc::UnboundedSender<TransportCommand>,
+    ops: Vec<RuntimeOp>,
+    all_actions: &mut Vec<ClientAction>,
+) -> bool {
+    let mut dirtied = false;
+    for op in ops {
+        match op {
+            RuntimeOp::CommitConfig(commit) => {
+                let res = if commit.local_patches().is_empty() {
+                    Ok(())
+                } else {
+                    update_config_in_place_batch(
+                        config_path,
+                        commit.base_config(),
+                        commit.local_patches(),
+                    )
+                };
+                let (eff, d) = shared.with_view_mut(|view| {
+                    let before = view.dirty_gen();
+                    let eff = view.complete_config_commit(commit, res);
+                    (eff, view.dirty_gen() != before)
+                });
+                dirtied |= d;
+                for frame in eff.outbound {
+                    let _ = outbound_tx.send(frame);
+                }
+                all_actions.extend(eff.actions);
+            }
+            RuntimeOp::CopyFixedUrl { state_dir: dir } => {
+                let res = match load_or_create_fixed_url_identity(&dir) {
+                    Ok(identity) => FixedUrlResult::Ok(build_livecodes_fixed_url(&identity)),
+                    Err(e) => FixedUrlResult::Err(e.to_string()),
+                };
+                let (eff, d) = shared.with_view_mut(|view| {
+                    let before = view.dirty_gen();
+                    let eff = view.apply_fixed_url_result(res);
+                    (eff, view.dirty_gen() != before)
+                });
+                dirtied |= d;
+                for frame in eff.outbound {
+                    let _ = outbound_tx.send(frame);
+                }
+                all_actions.extend(eff.actions);
+            }
+            RuntimeOp::LoadRememberedRemoteUrl => {
+                let saved = load_remembered_remote_url(state_dir).ok().flatten();
+                let (eff, d) = shared.with_view_mut(|view| {
+                    let before = view.dirty_gen();
+                    let eff = view.apply_remembered_remote_url(saved);
+                    (eff, view.dirty_gen() != before)
+                });
+                dirtied |= d;
+                for frame in eff.outbound {
+                    let _ = outbound_tx.send(frame);
+                }
+                all_actions.extend(eff.actions);
+            }
+            RuntimeOp::SaveRememberedRemoteUrl { mut raw_url } => {
+                if let Err(err) = save_remembered_remote_url(state_dir, &raw_url) {
+                    tracing::warn!(error = %err, "failed to save remembered remote login");
+                }
+                // Best-effort zeroize after off-lock persistence.
+                unsafe {
+                    for b in raw_url.as_bytes_mut() {
+                        std::ptr::write_volatile(b, 0);
+                    }
+                }
+                std::sync::atomic::compiler_fence(Ordering::SeqCst);
+            }
+            RuntimeOp::ClearRememberedRemoteUrl => {
+                if let Err(err) = clear_remembered_remote_url(state_dir) {
+                    tracing::warn!(error = %err, "failed to clear remembered remote login");
+                }
+            }
+            RuntimeOp::CancelRemote => {
+                let _ = cmd_tx.send(TransportCommand::CancelRemote);
+            }
+            RuntimeOp::RetryRemote => {
+                let _ = cmd_tx.send(TransportCommand::RetryRemote);
+            }
+            RuntimeOp::ShutdownServer => {
+                if !shared.is_remote.load(Ordering::SeqCst) {
+                    shared.shutting_down_server.store(true, Ordering::SeqCst);
+                    if let Ok(f) = WireFrame::client_control(&ClientControl::ShutdownServer) {
+                        let _ = outbound_tx.send(f);
+                    }
+                }
+            }
         }
     }
-}
-
-fn enqueue_reopen_closed_tab(
-    view: &WindowSessionView,
-    view_px: (f32, f32),
-    cell_px: (f32, f32),
-    outbound: &mut Vec<WireFrame>,
-) {
-    if view.closed_tab_count == 0 {
-        return;
-    }
-    let target = compute_desktop_target_grid(view_px.0, view_px.1, cell_px.0, cell_px.1);
-    let cw = cell_px.0.round().max(1.0) as u32;
-    let ch = cell_px.1.round().max(1.0) as u32;
-    if let Ok(f) = WireFrame::client_control(&ClientControl::ReopenClosedTab {
-        workspace_id: view.viewed_workspace_id.clone(),
-        cols: Some(target.cols),
-        rows: Some(target.rows),
-        cell_w_px: Some(cw),
-        cell_h_px: Some(ch),
-    }) {
-        outbound.push(f);
-    }
-}
-
-fn set_settings_notice(view: &mut WindowSessionView, msg: impl Into<String>) {
-    let text = msg.into();
-    view.status_message = Some(text.clone());
-    if let ActiveModal::Settings { save_feedback, .. } = &mut view.active_modal {
-        *save_feedback = Some(text);
-    }
-    view.mark_dirty();
+    dirtied
 }
 
 /// Coalesces consecutive queued `WireFrame::PtyInput` frames for the same `tab_id` up to
@@ -5384,11 +2319,15 @@ fn apply_transport_cmd(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_transport_loop(
     mut endpoint: Endpoint,
     initial_remote_login_mode: bool,
     shared: Arc<RuntimeShared>,
+    config_path: PathBuf,
+    state_dir: PathBuf,
     outbound_tx: mpsc::UnboundedSender<WireFrame>,
+    cmd_tx: mpsc::UnboundedSender<TransportCommand>,
     mut outbound_rx: mpsc::UnboundedReceiver<WireFrame>,
     mut cmd_rx: mpsc::UnboundedReceiver<TransportCommand>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -5805,36 +2744,43 @@ async fn run_transport_loop(
                         Ok(frames) if !frames.is_empty() => {
                             recv_fut = Box::pin(recv_next_batch(rx));
                             attempt = 0;
-                            let (combined_outbound, combined_actions, dirtied, proto_mismatch) =
-                                shared.with_view_mut(|view| {
-                                    let before = view.dirty_gen();
-                                    let mut out = Vec::new();
-                                    let mut acts = Vec::new();
-                                    let mut mismatch = None;
-                                    for frame in frames {
-                                        match view.handle_server_frame(frame) {
-                                            Ok(effects) => {
-                                                out.extend(effects.outbound);
-                                                acts.extend(effects.actions);
-                                            }
-                                            Err(ClientViewError::ProtocolVersionMismatch {
-                                                expected,
-                                                actual,
-                                            }) => {
-                                                mismatch = Some((expected, actual));
-                                                break;
-                                            }
-                                            Err(e) => {
-                                                tracing::warn!(
-                                                    error = %e,
-                                                    "failed to handle server frame"
-                                                );
-                                            }
+                            let (
+                                combined_outbound,
+                                mut combined_actions,
+                                combined_ops,
+                                dirtied,
+                                proto_mismatch,
+                            ) = shared.with_view_mut(|view| {
+                                let before = view.dirty_gen();
+                                let mut out = Vec::new();
+                                let mut acts = Vec::new();
+                                let mut ops = Vec::new();
+                                let mut mismatch = None;
+                                for frame in frames {
+                                    match view.handle_server_frame(frame) {
+                                        Ok(effects) => {
+                                            out.extend(effects.outbound);
+                                            acts.extend(effects.actions);
+                                            ops.extend(effects.runtime_ops);
+                                        }
+                                        Err(ClientViewError::ProtocolVersionMismatch {
+                                            expected,
+                                            actual,
+                                        }) => {
+                                            mismatch = Some((expected, actual));
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!(
+                                                error = %e,
+                                                "failed to handle server frame"
+                                            );
                                         }
                                     }
-                                    shared.is_remote.store(view.is_remote, Ordering::SeqCst);
-                                    (out, acts, view.dirty_gen() != before, mismatch)
-                                });
+                                }
+                                shared.is_remote.store(view.is_remote, Ordering::SeqCst);
+                                (out, acts, ops, view.dirty_gen() != before, mismatch)
+                            });
 
                             if let Some((expected, actual)) = proto_mismatch {
                                 tracing::error!(
@@ -5883,11 +2829,20 @@ async fn run_transport_loop(
                             for out in combined_outbound {
                                 let _ = outbound_tx.send(out);
                             }
+                            let ops_dirtied = run_runtime_ops(
+                                &shared,
+                                &config_path,
+                                &state_dir,
+                                &outbound_tx,
+                                &cmd_tx,
+                                combined_ops,
+                                &mut combined_actions,
+                            );
                             let had_actions = !combined_actions.is_empty();
                             if had_actions {
                                 shared.push_actions(combined_actions);
                             }
-                            if dirtied || had_actions {
+                            if dirtied || ops_dirtied || had_actions {
                                 shared.wake();
                             }
                             if park_requested {
@@ -6439,5 +3394,112 @@ mod theme_path_tests {
         );
         let paths = extract_absolute_theme_paths(spec);
         assert_eq!(paths, vec![expected]);
+    }
+}
+
+#[cfg(test)]
+mod runtime_command_tests {
+    use super::*;
+    use crate::ActiveModal;
+    use std::sync::atomic::AtomicUsize;
+
+    fn make_test_runtime() -> (
+        ClientRuntime,
+        mpsc::UnboundedReceiver<WireFrame>,
+        Arc<AtomicUsize>,
+    ) {
+        let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), false, None);
+        view.viewed_tab_id = Some("tab-1".to_string());
+        let dirty_gen = AtomicU64::new(view.dirty_gen());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let shared = Arc::new(RuntimeShared {
+            view: Mutex::new(view),
+            dirty_gen,
+            is_remote: AtomicBool::new(false),
+            actions: Mutex::new(Vec::new()),
+            shutting_down_server: AtomicBool::new(false),
+            rtt_poll_notify: Notify::new(),
+            waker: Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        });
+        let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (attachment_tx, _attachment_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let rt = ClientRuntime {
+            shared,
+            config_path: PathBuf::from("/tmp/dorat-test-config.toml"),
+            state_dir: PathBuf::from("/tmp/dorat-test-state"),
+            attachment_dir_override: Arc::new(Mutex::new(None)),
+            outbound_tx,
+            cmd_tx,
+            attachment_tx,
+            shutdown_tx,
+            thread: Mutex::new(None),
+        };
+        (rt, outbound_rx, wakes)
+    }
+
+    #[test]
+    fn runtime_commands_route_through_run_view_mutation() {
+        let (rt, mut outbound_rx, wakes) = make_test_runtime();
+
+        // ResetTerminal command emits ResetTerminal, marks dirty, pushes Redraw, and wakes.
+        let gen_before = rt.dirty_gen();
+        rt.execute(WindowCommand::ResetTerminal);
+        let frame = outbound_rx.try_recv().expect("ResetTerminal frame");
+        assert!(matches!(
+            frame.parse_client_control(),
+            Ok(Some(ClientControl::ResetTerminal { ref tab_id })) if tab_id == "tab-1"
+        ));
+        assert!(
+            rt.dirty_gen() > gen_before,
+            "execute(WindowCommand::ResetTerminal) must mark view dirty"
+        );
+        let actions = rt.poll_actions();
+        assert!(
+            actions.iter().any(|a| matches!(a, ClientAction::Redraw)),
+            "execute(WindowCommand::ResetTerminal) must enqueue ClientAction::Redraw"
+        );
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        // OpenSettings emits QueryServerStatus via eff.outbound, opens modal, redraws, wakes.
+        wakes.store(0, Ordering::SeqCst);
+        rt.execute(WindowCommand::OpenSettings(None));
+        let frame = outbound_rx.try_recv().expect("QueryServerStatus frame");
+        assert!(matches!(
+            frame.parse_client_control(),
+            Ok(Some(ClientControl::QueryServerStatus))
+        ));
+        assert!(rt.has_open_modal());
+        assert!(rt.poll_actions().iter().any(|a| matches!(a, ClientAction::Redraw)));
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        // QuitGui and QuitStopServer route through execute.
+        rt.execute(WindowCommand::QuitGui);
+        assert!(matches!(
+            *rt.shared.view.lock().unwrap().overlays.modal(),
+            ActiveModal::ConfirmQuit { .. }
+        ));
+        rt.execute(WindowCommand::QuitStopServer);
+        assert!(matches!(
+            *rt.shared.view.lock().unwrap().overlays.modal(),
+            ActiveModal::ConfirmQuitStopServer
+        ));
+        // Remote QuitStopServer flows through WindowCommand::QuitStopServer -> QuitGuiOnly.
+        {
+            let mut view = rt.shared.view.lock().unwrap();
+            view.is_remote = true;
+        }
+        let _ = rt.poll_actions();
+        rt.execute(WindowCommand::QuitStopServer);
+        assert!(
+            rt.poll_actions()
+                .iter()
+                .any(|a| matches!(a, ClientAction::QuitGuiOnly)),
+            "WindowCommand::QuitStopServer must emit QuitGuiOnly for remote sessions"
+        );
     }
 }

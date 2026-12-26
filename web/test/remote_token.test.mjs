@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import {
     extractHashToken,
     bootstrapRemoteAuth,
-} from "../js/app.js";
+} from "../js/window_view.js";
 
 test("extractHashToken extracts #token= and scrubs hash synchronously via replaceState", () => {
     const replaceCalls = [];

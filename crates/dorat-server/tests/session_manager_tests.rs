@@ -8793,10 +8793,37 @@ command = "ssh deploy@prod.internal"
     .unwrap();
     let bad_ctrls = extract_controls(&drain_available_frames(&mut rd_out));
     assert!(
-        bad_ctrls
-            .iter()
-            .any(|c| matches!(c, ServerControl::Error { code, .. } if code == "invalid_config")),
+        bad_ctrls.iter().any(|c| matches!(
+            c,
+            ServerControl::Error { code, message, .. }
+                if code == "invalid_config"
+                    && message == "shell path must not contain control characters"
+        )),
         "Invalid patch must return invalid_config; got {bad_ctrls:?}"
+    );
+
+    mgr.process_client_control(
+        rd_id,
+        ClientControl::UpdateHostConfig {
+            patches: (0..=dorat_core::protocol::MAX_REMOTE_HOST_CONFIG_PATCHES)
+                .map(|_| RemoteHostConfigPatch::HistoryEnabled(false))
+                .collect(),
+        },
+    )
+    .await
+    .unwrap();
+    let batch_ctrls = extract_controls(&drain_available_frames(&mut rd_out));
+    assert!(
+        batch_ctrls.iter().any(|c| matches!(
+            c,
+            ServerControl::Error { code, message, .. }
+                if code == "invalid_config"
+                    && message == &format!(
+                        "UpdateHostConfig patch batch exceeds maximum ({})",
+                        dorat_core::protocol::MAX_REMOTE_HOST_CONFIG_PATCHES
+                    )
+        )),
+        "Oversized batch must return invalid_config; got {batch_ctrls:?}"
     );
 
     // 4. RemoteDesktop updating A-class settings persists to server config.toml and broadcasts HostConfigChanged.

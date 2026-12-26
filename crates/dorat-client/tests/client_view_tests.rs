@@ -5,13 +5,14 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dorat_client::{
-    ACTIVE_IDLE_TTL, ActiveModal, CellSpan, ChromeLayout, ChromeViewState, ClientAction,
-    ClientRuntime, ClientViewError, EXIT_BANNER_HEIGHT, EchoMode, Endpoint, GlyphKind, HitTarget,
-    IconAtlasKind, IconInstance, MAX_BACKGROUND_LRU_REPLICAS, MAX_LIVE_REPLICAS, ModalAction,
-    PlatformChrome, PopoverAction, PopoverKind, PreparedScene, RectF, RemoteConnectStage,
-    RemoteLoginReturn, RemoteStopReason, RenderKey, STALE_PREDICTION_TIMEOUT, SUPPRESS_COOLDOWN,
-    SceneRenderOpts, SettingsCategory, SettingsFieldId, TERMINAL_BOTTOM_PADDING_PT,
-    TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TextFieldState, TopBarMetrics,
+    ACTIVE_IDLE_TTL, CellSpan, ChromeLayout, ChromeViewState, ClientAction,
+    ClientRuntime, ClientViewError, EXIT_BANNER_HEIGHT, EchoMode, Endpoint, FixedUrlResult,
+    GlyphKind, HitTarget, IconAtlasKind, IconInstance, KeyDownInput, KeyOutcome,
+    MAX_BACKGROUND_LRU_REPLICAS, MAX_LIVE_REPLICAS, ModalAction, PlatformChrome, PopoverAction,
+    PopoverKind, PreparedScene, RectF, RemoteConnectStage, RemoteLoginReturn, RemoteStopReason,
+    RenderKey, RuntimeOp, STALE_PREDICTION_TIMEOUT, SUPPRESS_COOLDOWN, SceneRenderOpts,
+    SettingsCategory, SettingsFieldId, TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT,
+    TERMINAL_TOP_PADDING_PT, TextFieldState, TopBarMetrics, ViewportGeometry, WindowCommand,
     WindowSessionView, box_drawing_rects, build_scene, build_scene_with_opts,
     coalesce_outbound_frames, is_box_drawing_or_block, is_powerline, is_procedural_mask_glyph,
     min_desktop_window_size, rasterize_procedural_mask, snap_terminal_grid,
@@ -152,7 +153,7 @@ fn test_remote_snapshot_reapplies_local_theme_preserving_dynamic_osc() {
         host_config: None,
     })
     .unwrap();
-    view.handle_server_frame(welcome).expect("handle welcome");
+    let _ = view.handle_server_frame(welcome).expect("handle welcome");
     assert!(!view.version_skew_notice);
     assert!(view.conpty_fallback);
     assert!(!view.resize_pull_scrollback);
@@ -187,7 +188,7 @@ fn test_remote_snapshot_reapplies_local_theme_preserving_dynamic_osc() {
     // 3. Deliver SnapshotPhase::Ready for t1 (from dark server with dynamic OSC 10 #112233).
     let (_server1, snap1) = make_server_snapshot_terminal("tab1");
     assert!(!snap1.history_ranges.is_empty(), "snapshot should have scrollback history");
-    view.handle_server_frame(WireFrame::SnapshotChunk {
+    let _ = view.handle_server_frame(WireFrame::SnapshotChunk {
         tab_id: "t1".to_string(),
         sync_id: 1,
         snapshot_seq: 100,
@@ -221,7 +222,7 @@ fn test_remote_snapshot_reapplies_local_theme_preserving_dynamic_osc() {
     );
 
     // 4. Interleave live PtyOutput finishing the mid-CSI BEFORE delivering history chunks!
-    view.handle_server_frame(WireFrame::PtyOutput {
+    let _ = view.handle_server_frame(WireFrame::PtyOutput {
         tab_id: "t1".to_string(),
         seq: 101,
         data: Bytes::from_static(b";60mLIVE"),
@@ -229,7 +230,7 @@ fn test_remote_snapshot_reapplies_local_theme_preserving_dynamic_osc() {
     .expect("interleaved live PtyOutput during snapshot restore");
 
     for range in &snap1.history_ranges {
-        view.handle_server_frame(WireFrame::SnapshotChunk {
+        let _ = view.handle_server_frame(WireFrame::SnapshotChunk {
             tab_id: "t1".to_string(),
             sync_id: 1,
             snapshot_seq: 100,
@@ -238,7 +239,7 @@ fn test_remote_snapshot_reapplies_local_theme_preserving_dynamic_osc() {
         })
         .expect("decode history chunk");
     }
-    view.handle_server_frame(WireFrame::SnapshotChunk {
+    let _ = view.handle_server_frame(WireFrame::SnapshotChunk {
         tab_id: "t1".to_string(),
         sync_id: 1,
         snapshot_seq: 100,
@@ -268,7 +269,7 @@ fn test_remote_snapshot_reapplies_local_theme_preserving_dynamic_osc() {
     // 5. Switch across t2, t3, t4, t5 -> verify LRU caps live replicas at <= 3 and emits DetachTab!
     let mut detached_tabs = Vec::new();
     for (idx, tid) in ["t2", "t3", "t4", "t5"].iter().enumerate() {
-        let out = view.select_tab((*tid).to_string(), (960.0, 600.0), (8.0, 16.0));
+        let out = view.select_tab((*tid).to_string());
         for f in out {
             if let Ok(Some(ClientControl::DetachTab { tab_id })) = f.parse_client_control() {
                 detached_tabs.push(tab_id);
@@ -665,7 +666,7 @@ fn test_box_drawing_graphemes_and_version_skew_fallback() {
         host_config: None,
     })
     .unwrap();
-    skew_view.handle_server_frame(welcome_skew).unwrap();
+    let _ = skew_view.handle_server_frame(welcome_skew).unwrap();
     assert!(skew_view.version_skew_notice);
     assert!(!skew_view.prefer_snapshot());
 
@@ -687,7 +688,7 @@ fn test_box_drawing_graphemes_and_version_skew_fallback() {
     );
 
     // FormatterSync fallback restores content cleanly.
-    skew_view
+    let _ = skew_view
         .handle_server_frame(WireFrame::FormatterSync {
             tab_id: "tab1".to_string(),
             sync_id: 1,
@@ -760,7 +761,7 @@ fn test_desktop_auto_resize_inverse_mouse_key_paste_and_selection() {
         host_config: None,
     })
     .unwrap();
-    view.handle_server_frame(welcome).unwrap();
+    let _ = view.handle_server_frame(welcome).unwrap();
 
     let state = WireFrame::server_control(&ServerControl::StateSnapshot {
         workspaces: vec![make_workspace("w1", None, &["t1"])],
@@ -778,10 +779,10 @@ fn test_desktop_auto_resize_inverse_mouse_key_paste_and_selection() {
         closed_tab_count: 0,
     })
     .unwrap();
-    view.handle_server_frame(state).unwrap();
+    let _ = view.handle_server_frame(state).unwrap();
 
     // Restore a 160x45 terminal via FormatterSync containing text + mode 9001 + mode 2004 + SGR mouse.
-    view.handle_server_frame(WireFrame::FormatterSync {
+    let _ = view.handle_server_frame(WireFrame::FormatterSync {
         tab_id: "t1".to_string(),
         sync_id: 1,
         seq: 1,
@@ -887,7 +888,7 @@ fn test_desktop_auto_resize_inverse_mouse_key_paste_and_selection() {
     // Non-desktop Web client still uses aspect-fit inverse-scaled mouse mapping:
     // 160x45 inside 800x600 (8x16) -> scale=0.625, offset_y=75.0
     let mut web_view = WindowSessionView::new(ClientKind::Web, Config::default(), true, None);
-    web_view
+    let _ = web_view
         .handle_server_frame(
             WireFrame::server_control(&ServerControl::StateSnapshot {
                 workspaces: vec![make_workspace("w1", None, &["t1"])],
@@ -899,7 +900,7 @@ fn test_desktop_auto_resize_inverse_mouse_key_paste_and_selection() {
             .unwrap(),
         )
         .unwrap();
-    web_view
+    let _ = web_view
         .handle_server_frame(WireFrame::FormatterSync {
             tab_id: "t1".to_string(),
             sync_id: 1,
@@ -1174,10 +1175,7 @@ fn test_client_runtime_background_uds_roundtrip_and_secret_redaction() {
 
     // Click FontSizeIncrease in settings popover -> preserves comment in config.toml + emits ConfigChanged!
     runtime.handle_hit_target(
-        HitTarget::PopoverItem(PopoverAction::FontSizeIncrease),
-        (1024.0, 684.0),
-        (8.0, 16.0),
-    );
+        HitTarget::PopoverItem(PopoverAction::FontSizeIncrease));
     let updated_toml = std::fs::read_to_string(&config_path).unwrap();
     assert!(updated_toml.contains("# user comment kept"));
     assert!(updated_toml.contains("14"));
@@ -1345,10 +1343,10 @@ fn test_tab_resized_before_attach_does_not_skip_pty_output() {
         })
         .unwrap()
     };
-    view.handle_server_frame(state()).unwrap();
+    let _ = view.handle_server_frame(state()).unwrap();
 
     // Populate warm replica at last_seq = 100.
-    view.handle_server_frame(WireFrame::FormatterSync {
+    let _ = view.handle_server_frame(WireFrame::FormatterSync {
         tab_id: "t1".to_string(),
         sync_id: 1,
         seq: 100,
@@ -1361,10 +1359,10 @@ fn test_tab_resized_before_attach_does_not_skip_pty_output() {
 
     // 2. Simulate disconnect & reconnect.
     view.on_disconnected();
-    view.handle_server_frame(make_welcome(2)).unwrap();
+    let _ = view.handle_server_frame(make_welcome(2)).unwrap();
 
     // Before StateSnapshot triggers AttachTab, another client resizes t1 -> broadcast TabResized(seq=103).
-    view.handle_server_frame(
+    let _ = view.handle_server_frame(
         WireFrame::server_control(&ServerControl::TabResized {
             tab_id: "t1".to_string(),
             cols: 110,
@@ -1400,13 +1398,13 @@ fn test_tab_resized_before_attach_does_not_skip_pty_output() {
     );
 
     // 4. Subsequent PtyOutput(101..102) MUST be applied and not dropped!
-    view.handle_server_frame(WireFrame::PtyOutput {
+    let _ = view.handle_server_frame(WireFrame::PtyOutput {
         tab_id: "t1".to_string(),
         seq: 101,
         data: Bytes::from_static(b"ALPHA"),
     })
     .unwrap();
-    view.handle_server_frame(WireFrame::PtyOutput {
+    let _ = view.handle_server_frame(WireFrame::PtyOutput {
         tab_id: "t1".to_string(),
         seq: 102,
         data: Bytes::from_static(b"BETA"),
@@ -1462,12 +1460,9 @@ fn test_client_runtime_hot_reloads_config_and_unlocks_remote_toggle() {
     .expect("spawn ClientRuntime");
 
     // Open Settings modal and switch to Remote category; verify Remote Access toggle is ENABLED even when empty.
-    runtime.handle_hit_target(HitTarget::SettingsButton, (1024.0, 684.0), (8.0, 16.0));
+    runtime.handle_hit_target(HitTarget::SettingsButton);
     runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)),
-        (1024.0, 684.0),
-        (8.0, 16.0),
-    );
+        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)));
     let scene_before = runtime
         .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
         .expect("scene before hot reload")
@@ -1709,7 +1704,7 @@ fn test_ui_scale_independence_topbar_hierarchy_and_terminal_top_padding() {
 
     // 3. Terminal top padding aligns build_scene glyph placement with inverse mouse mapping.
     let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
-    view.handle_server_frame(
+    let _ = view.handle_server_frame(
         WireFrame::server_control(&ServerControl::StateSnapshot {
             workspaces: vec![make_workspace("w1", Some("Work"), &["t1"])],
             tabs: vec![make_tab("t1", "w1", "Shell")],
@@ -1720,7 +1715,7 @@ fn test_ui_scale_independence_topbar_hierarchy_and_terminal_top_padding() {
         .unwrap(),
     )
     .unwrap();
-    view.handle_server_frame(WireFrame::FormatterSync {
+    let _ = view.handle_server_frame(WireFrame::FormatterSync {
         tab_id: "t1".to_string(),
         sync_id: 1,
         seq: 1,
@@ -1770,15 +1765,11 @@ fn test_ui_scale_independence_topbar_hierarchy_and_terminal_top_padding() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize() {
-    use dorat_core::local_ipc_endpoint;
-    use dorat_core::protocol::{read_ipc_frame, write_ipc_frame};
-
     // 1. select_tab must NOT send a redundant ResizeTab after AttachTab with DesktopTabSwitch.
     let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
-    view.handle_server_frame(
+    let _ = view.handle_server_frame(
         WireFrame::server_control(&ServerControl::StateSnapshot {
             workspaces: vec![make_workspace("ws1", Some("Work"), &["t1", "t2"])],
             tabs: vec![make_tab("t1", "ws1", "One"), make_tab("t2", "ws1", "Two")],
@@ -1789,7 +1780,7 @@ fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize()
         .unwrap(),
     )
     .unwrap();
-    let switch_frames = view.select_tab("t2".to_string(), (960.0, 600.0), (8.0, 16.0));
+    let switch_frames = view.select_tab("t2".to_string());
     assert!(
         switch_frames.iter().any(|f| matches!(
             f.parse_client_control().ok().flatten(),
@@ -1809,169 +1800,43 @@ fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize()
         "select_tab must not send a redundant ResizeTab right after AttachTab"
     );
 
-    // 2. ClientRuntime: active_workspace_id(), PromptRenameWorkspace, rename_workspace(&str),
-    // rename_tab(&str), and send_mouse(...) -> bool.
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "dorat-client-rename-mouse-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let sock_path = local_ipc_endpoint(&tmp_dir);
-    std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
-    let config_path = tmp_dir.join("config.toml");
-    std::fs::write(&config_path, "language = \"en\"\nfont_size = 13\n").unwrap();
-
-    let server_rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let listener = server_rt.block_on(async {
-        tokio::net::UnixListener::bind(&sock_path).expect("bind test uds")
-    });
-
-    let received_controls = Arc::new(std::sync::Mutex::new(Vec::<ClientControl>::new()));
-    let recv_ctrl_clone = Arc::clone(&received_controls);
-    let (enable_mouse_tx, enable_mouse_rx) = tokio::sync::oneshot::channel::<()>();
-
-    let server_thread = std::thread::spawn(move || {
-        server_rt.block_on(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let _hello = read_ipc_frame(&mut stream).await.unwrap().unwrap();
-            let welcome = WireFrame::server_control(&ServerControl::Welcome {
-                protocol_version: PROTOCOL_VERSION,
-                vt_build_id: vt_build_id().to_string(),
-                server_version: "0.1.0".to_string(),
-                server_pid: 999,
-                server_instance_id: "inst-uds-2".to_string(),
-                resize_pull_scrollback: true,
-                scrollback_max_bytes: 8 * 1024 * 1024,
-                continuation_max_bytes: 65536,
-                is_local: true,
-                conpty_fallback: false,
-                client_id: 1,
-                search_url_template: None,
-                auto_attached_tab_id: None,
-                server_os: None,
-                max_attachment_bytes: None,
-                theme: None,
-        host_config: None,
-            })
-            .unwrap();
-            write_ipc_frame(&mut stream, &welcome).await.unwrap();
-
-            let snap = WireFrame::server_control(&ServerControl::StateSnapshot {
+    // 2. WindowSessionView seam: viewed_workspace_id, mouse reporting outbound bool-equivalent,
+    // WorkspaceRename modal open/cancel/confirm, and inline tab rename commit.
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, english_config(), true, None);
+    let _ = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
                 workspaces: vec![make_workspace("ws-a", Some("Alpha"), &["tab-a"])],
                 tabs: vec![make_tab("tab-a", "ws-a", "Shell")],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: None,
                 closed_tab_count: 0,
             })
-            .unwrap();
-            write_ipc_frame(&mut stream, &snap).await.unwrap();
+            .unwrap(),
+        )
+        .unwrap();
+    let _ = view
+        .handle_server_frame(WireFrame::FormatterSync {
+            tab_id: "tab-a".to_string(),
+            sync_id: 1,
+            seq: 1,
+            cols: 80,
+            rows: 25,
+            data: Bytes::from_static(b"PLAIN"),
+        })
+        .unwrap();
+    let init_scene = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .expect("PLAIN scene");
+    let init_txt: String = init_scene
+        .glyphs
+        .iter()
+        .flat_map(|g| g.grapheme.iter().copied())
+        .collect();
+    assert!(init_txt.contains("PLAIN"), "expected PLAIN state");
+    assert_eq!(view.viewed_workspace_id.as_deref(), Some("ws-a"));
 
-            write_ipc_frame(
-                &mut stream,
-                &WireFrame::FormatterSync {
-                    tab_id: "tab-a".to_string(),
-                    sync_id: 1,
-                    seq: 1,
-                    cols: 80,
-                    rows: 25,
-                    data: Bytes::from_static(b"PLAIN"),
-                },
-            )
-            .await
-            .unwrap();
-
-            let mut mouse_rx = Some(enable_mouse_rx);
-            loop {
-                tokio::select! {
-                    biased;
-                    res = async {
-                        match mouse_rx.as_mut() {
-                            Some(rx) => rx.await.ok(),
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        mouse_rx = None;
-                        if res.is_some() {
-                            let _ = write_ipc_frame(
-                                &mut stream,
-                                &WireFrame::PtyOutput {
-                                    tab_id: "tab-a".to_string(),
-                                    seq: 2,
-                                    data: Bytes::from_static(b"\x1b[?1000h\x1b[?1006hMOUSE"),
-                                },
-                            )
-                            .await;
-                        }
-                    }
-                    frame = read_ipc_frame(&mut stream) => {
-                        match frame {
-                            Ok(Some(f)) => {
-                                if let Ok(Some(ctrl)) = f.parse_client_control() {
-                                    let stop = matches!(ctrl, ClientControl::ShutdownServer);
-                                    recv_ctrl_clone.lock().unwrap().push(ctrl);
-                                    if stop {
-                                        break;
-                                    }
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
-                }
-            }
-        });
-    });
-
-    let runtime = ClientRuntime::spawn(
-        Endpoint::Local {
-            state_dir: tmp_dir.clone(),
-        },
-        ClientKind::LocalDesktop,
-        config_path,
-        english_config(),
-        Arc::new(|| {}),
-    )
-    .expect("spawn runtime");
-
-    // Wait for initial render.
-    let mut ready = false;
-    let mut submitted_gen = 0u64;
-    let mut submitted_key: Option<RenderKey> = None;
-    for _ in 0..100 {
-        if let Some(prepared) = runtime.prepare_scene(
-            PlatformChrome::MacOs,
-            1024.0,
-            720.0,
-            2.0,
-            8.0,
-            16.0,
-            None,
-            submitted_gen,
-            submitted_key.as_ref(),
-            false,
-        ) {
-            submitted_gen = prepared.dirty_gen;
-            submitted_key = Some(prepared.key);
-            let txt: String = prepared
-                .scene
-                .glyphs
-                .iter()
-                .flat_map(|g| g.grapheme.iter().copied())
-                .collect();
-            if txt.contains("PLAIN") {
-                ready = true;
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(ready, "runtime did not reach PLAIN state");
-    assert_eq!(runtime.active_workspace_id().as_deref(), Some("ws-a"));
-
-    // Mouse wheel when terminal mouse reporting is OFF -> send_mouse returns false!
+    // Mouse wheel when terminal mouse reporting is OFF -> no PtyInput emitted.
     let wheel_input = MouseInput {
         action: MouseAction::Press,
         button: Some(MouseButton::WheelUp),
@@ -1984,61 +1849,51 @@ fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize()
         cell_h_px: 16,
         any_button_pressed: false,
     };
+    let plain_mouse_eff = view.encode_mouse_with_effects(wheel_input, (640.0, 400.0), (8.0, 16.0));
     assert!(
-        !runtime.send_mouse(wheel_input, (640.0, 400.0), (8.0, 16.0)),
-        "send_mouse must return false when mouse reporting is inactive"
+        !plain_mouse_eff
+            .outbound
+            .iter()
+            .any(|f| matches!(f, WireFrame::PtyInput { .. })),
+        "encode_mouse_with_effects must not emit PtyInput when mouse reporting is inactive"
     );
 
-    // Enable SGR mouse reporting on the tab and wait for frame.
-    let _ = enable_mouse_tx.send(());
-    let mut mouse_enabled = false;
-    for _ in 0..100 {
-        if let Some(prepared) = runtime.prepare_scene(
-            PlatformChrome::MacOs,
-            1024.0,
-            720.0,
-            2.0,
-            8.0,
-            16.0,
-            None,
-            submitted_gen,
-            submitted_key.as_ref(),
-            false,
-        ) {
-            submitted_gen = prepared.dirty_gen;
-            submitted_key = Some(prepared.key);
-            let txt: String = prepared
-                .scene
-                .glyphs
-                .iter()
-                .flat_map(|g| g.grapheme.iter().copied())
-                .collect();
-            if txt.contains("MOUSE") {
-                mouse_enabled = true;
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(mouse_enabled, "runtime did not apply ?1000h/?1006h");
+    // Enable SGR mouse reporting on the tab.
+    let _ = view
+        .handle_server_frame(WireFrame::PtyOutput {
+            tab_id: "tab-a".to_string(),
+            seq: 2,
+            data: Bytes::from_static(b"\x1b[?1000h\x1b[?1006hMOUSE"),
+        })
+        .unwrap();
+    let mouse_scene = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .expect("MOUSE scene");
+    let mouse_txt: String = mouse_scene
+        .glyphs
+        .iter()
+        .flat_map(|g| g.grapheme.iter().copied())
+        .collect();
+    assert!(mouse_txt.contains("MOUSE"), "view did not apply ?1000h/?1006h");
 
-    // Now send_mouse(WheelUp) MUST return true!
+    // Now encode_mouse_with_effects(WheelUp) MUST emit PtyInput!
+    let active_mouse_eff =
+        view.encode_mouse_with_effects(wheel_input, (640.0, 400.0), (8.0, 16.0));
     assert!(
-        runtime.send_mouse(wheel_input, (640.0, 400.0), (8.0, 16.0)),
-        "send_mouse must return true when terminal mouse reporting encodes a frame"
+        active_mouse_eff
+            .outbound
+            .iter()
+            .any(|f| matches!(f, WireFrame::PtyInput { .. })),
+        "encode_mouse_with_effects must emit PtyInput when terminal mouse reporting is active"
     );
 
     // Click Workspace popover rename button -> opens self-drawn WorkspaceRename modal (zero OS dialog).
-    let _ = runtime.poll_actions();
-    runtime.handle_hit_target(
-        HitTarget::PopoverItem(PopoverAction::RenameWorkspace("ws-a".to_string())),
-        (640.0, 400.0),
-        (8.0, 16.0),
-    );
-    let rename_scene = runtime
-        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
-        .expect("rename modal scene")
-        .scene;
+    let _ = view.handle_hit_target(HitTarget::PopoverItem(PopoverAction::RenameWorkspace(
+        "ws-a".to_string(),
+    )));
+    let rename_scene = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .expect("rename modal scene");
     let rename_modal = rename_scene
         .chrome
         .modal
@@ -2046,61 +1901,56 @@ fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize()
         .expect("WorkspaceRename modal must open");
     assert_eq!(rename_modal.title, "Rename Workspace");
     assert_eq!(rename_modal.static_fields[0].field.text, "Alpha");
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::WorkspaceRenameCancel),
-        (640.0, 400.0),
-        (8.0, 16.0),
+    let _ = view.handle_hit_target(HitTarget::ModalItem(ModalAction::WorkspaceRenameCancel));
+    assert!(
+        view.build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+            .unwrap()
+            .chrome
+            .modal
+            .is_none(),
+        "WorkspaceRenameCancel must close modal"
     );
 
-    // Call rename_workspace(&str, ...) and rename_tab(&str, ...).
-    runtime.rename_workspace("ws-a", Some("Backend".to_string()));
-    runtime.rename_tab("tab-a", Some("Editor".to_string()));
+    // Re-open rename modal, commit "Backend", and verify exact UpdateWorkspace frame (no '*').
+    let _ = view.handle_hit_target(HitTarget::PopoverItem(PopoverAction::RenameWorkspace(
+        "ws-a".to_string(),
+    )));
+    assert!(view.handle_text_commit("Backend"));
+    let ws_eff = view.handle_hit_target(HitTarget::ModalItem(ModalAction::WorkspaceRenameConfirm));
+    assert!(ws_eff.outbound.iter().any(|f| matches!(
+        f.parse_client_control().ok().flatten(),
+        Some(ClientControl::UpdateWorkspace {
+            ref workspace_id,
+            name: Some(Some(ref n)),
+            ..
+        }) if workspace_id == "ws-a" && n == "Backend"
+    )));
+    assert!(!ws_eff.outbound.iter().any(|f| matches!(
+        f.parse_client_control().ok().flatten(),
+        Some(ClientControl::UpdateWorkspace {
+            name: Some(Some(ref n)),
+            ..
+        }) if n.ends_with('*')
+    )));
 
-    let mut saw_both = false;
-    for _ in 0..100 {
-        let ctrls = received_controls.lock().unwrap();
-        let has_ws = ctrls.iter().any(|c| {
-            matches!(
-                c,
-                ClientControl::UpdateWorkspace {
-                    workspace_id,
-                    name: Some(Some(n)),
-                    ..
-                } if workspace_id == "ws-a" && n == "Backend"
-            )
-        });
-        let has_tab = ctrls.iter().any(|c| {
-            matches!(
-                c,
-                ClientControl::RenameTab {
-                    tab_id,
-                    custom_title: Some(t),
-                } if tab_id == "tab-a" && t == "Editor"
-            )
-        });
-        let has_bogus_star = ctrls.iter().any(|c| {
-            matches!(
-                c,
-                ClientControl::UpdateWorkspace {
-                    name: Some(Some(n)),
-                    ..
-                } if n.ends_with('*')
-            )
-        });
-        assert!(!has_bogus_star, "must never emit mechanical '*' workspace rename");
-        if has_ws && has_tab {
-            saw_both = true;
-            break;
-        }
-        drop(ctrls);
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(saw_both, "expected UpdateWorkspace(Backend) and RenameTab(Editor)");
-
-    runtime.request_shutdown_server();
-    drop(runtime);
-    server_thread.join().unwrap();
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    // Begin inline tab rename, commit "Editor", press Enter, and verify RenameTab frame.
+    assert!(view.begin_inline_tab_rename("tab-a"));
+    assert!(view.handle_text_commit("Editor"));
+    let (outcome, tab_eff) = view.handle_key_down(KeyDownInput {
+        mods: dorat_core::keybindings::KeyMods::default(),
+        key: dorat_core::keybindings::KeyCode::Enter,
+        is_macos: true,
+        has_marked_text: false,
+        key_input: None,
+    });
+    assert_eq!(outcome, KeyOutcome::Consumed);
+    assert!(tab_eff.outbound.iter().any(|f| matches!(
+        f.parse_client_control().ok().flatten(),
+        Some(ClientControl::RenameTab {
+            ref tab_id,
+            custom_title: Some(ref t),
+        }) if tab_id == "tab-a" && t == "Editor"
+    )));
 }
 
 #[test]
@@ -2380,7 +2230,7 @@ fn test_prepare_scene_two_phase_monotonic_contract_and_deferred_present() {
 #[test]
 fn test_send_key_and_send_paste_in_scrollback_bump_dirty_gen_and_scroll_bounds() {
     let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
-    view.handle_server_frame(
+    let _ = view.handle_server_frame(
         WireFrame::server_control(&ServerControl::StateSnapshot {
             workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
             tabs: vec![make_tab("t1", "ws1", "Shell")],
@@ -2396,7 +2246,7 @@ fn test_send_key_and_send_paste_in_scrollback_bump_dirty_gen_and_scroll_bounds()
     for i in 0..120 {
         content.push_str(&format!("scroll-row-{i:03}\r\n"));
     }
-    view.handle_server_frame(WireFrame::FormatterSync {
+    let _ = view.handle_server_frame(WireFrame::FormatterSync {
         tab_id: "t1".to_string(),
         sync_id: 1,
         seq: 1,
@@ -2458,7 +2308,7 @@ fn test_send_key_and_send_paste_in_scrollback_bump_dirty_gen_and_scroll_bounds()
 #[test]
 fn test_tab_resized_metadata_only_pty_resize_event_dedup_and_metrics_isolation() {
     let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
-    view.handle_server_frame(
+    let _ = view.handle_server_frame(
         WireFrame::server_control(&ServerControl::StateSnapshot {
             workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
             tabs: vec![make_tab("t1", "ws1", "Shell")],
@@ -2469,7 +2319,7 @@ fn test_tab_resized_metadata_only_pty_resize_event_dedup_and_metrics_isolation()
         .unwrap(),
     )
     .unwrap();
-    view.handle_server_frame(WireFrame::FormatterSync {
+    let _ = view.handle_server_frame(WireFrame::FormatterSync {
         tab_id: "t1".to_string(),
         sync_id: 1,
         seq: 10,
@@ -2481,7 +2331,7 @@ fn test_tab_resized_metadata_only_pty_resize_event_dedup_and_metrics_isolation()
     assert_eq!(view.replica_terminal("t1").unwrap().size(), (80, 25));
 
     // Control-plane TabResized updates tab_sizes metadata ONLY and NEVER resizes the replica VT!
-    view.handle_server_frame(
+    let _ = view.handle_server_frame(
         WireFrame::server_control(&ServerControl::TabResized {
             tab_id: "t1".to_string(),
             cols: 120,
@@ -2505,7 +2355,7 @@ fn test_tab_resized_metadata_only_pty_resize_event_dedup_and_metrics_isolation()
     assert_eq!(view.replica_last_seq("t1"), Some(10));
 
     // Ordered data-plane PtyResizeEvent DOES resize the replica VT and advances last_seq!
-    view.handle_server_frame(WireFrame::PtyResizeEvent {
+    let _ = view.handle_server_frame(WireFrame::PtyResizeEvent {
         tab_id: "t1".to_string(),
         seq: 11,
         cols: 120,
@@ -2568,9 +2418,9 @@ fn test_server_restart_seq_gap_resync_all_ready_fallback_late_detach_and_sync_ou
     };
 
     // 1. Initial connection + warm replica on t1 (seq=50).
-    view.handle_server_frame(make_welcome(42, "inst-A", 1))
+    let _ = view.handle_server_frame(make_welcome(42, "inst-A", 1))
         .unwrap();
-    view.handle_server_frame(
+    let _ = view.handle_server_frame(
         WireFrame::server_control(&ServerControl::StateSnapshot {
             workspaces: vec![make_workspace("ws1", Some("Work"), &["t1", "t2"])],
             tabs: vec![make_tab("t1", "ws1", "One"), make_tab("t2", "ws1", "Two")],
@@ -2581,7 +2431,7 @@ fn test_server_restart_seq_gap_resync_all_ready_fallback_late_detach_and_sync_ou
         .unwrap(),
     )
     .unwrap();
-    view.handle_server_frame(WireFrame::FormatterSync {
+    let _ = view.handle_server_frame(WireFrame::FormatterSync {
         tab_id: "t1".to_string(),
         sync_id: 1,
         seq: 50,
@@ -2613,7 +2463,7 @@ fn test_server_restart_seq_gap_resync_all_ready_fallback_late_detach_and_sync_ou
     );
 
     // 3. Sequence gap on PtyOutput drops replica and requests AttachTab { last_seq: None, prefer_snapshot: true }.
-    view.handle_server_frame(WireFrame::FormatterSync {
+    let _ = view.handle_server_frame(WireFrame::FormatterSync {
         tab_id: "t1".to_string(),
         sync_id: 2,
         seq: 10,
@@ -2662,7 +2512,7 @@ fn test_server_restart_seq_gap_resync_all_ready_fallback_late_detach_and_sync_ou
     )));
 
     // 5. ResyncRequired with empty tab_id invalidates ALL replicas (visible + background LRU) and re-attaches active tab.
-    view.handle_server_frame(WireFrame::FormatterSync {
+    let _ = view.handle_server_frame(WireFrame::FormatterSync {
         tab_id: "t1".to_string(),
         sync_id: 4,
         seq: 20,
@@ -2671,8 +2521,8 @@ fn test_server_restart_seq_gap_resync_all_ready_fallback_late_detach_and_sync_ou
         data: Bytes::from_static(b"T1"),
     })
     .unwrap();
-    let _ = view.select_tab("t2".to_string(), (960.0, 600.0), (8.0, 16.0));
-    view.handle_server_frame(WireFrame::FormatterSync {
+    let _ = view.select_tab("t2".to_string());
+    let _ = view.handle_server_frame(WireFrame::FormatterSync {
         tab_id: "t2".to_string(),
         sync_id: 5,
         seq: 30,
@@ -2706,7 +2556,7 @@ fn test_server_restart_seq_gap_resync_all_ready_fallback_late_detach_and_sync_ou
     )));
 
     // 6. Late FormatterSync for an unsubscribed/detached tab is dropped and never resurrects a zombie replica.
-    view.handle_server_frame(WireFrame::FormatterSync {
+    let _ = view.handle_server_frame(WireFrame::FormatterSync {
         tab_id: "t-zombie".to_string(),
         sync_id: 99,
         seq: 1,
@@ -2718,7 +2568,7 @@ fn test_server_restart_seq_gap_resync_all_ready_fallback_late_detach_and_sync_ou
     assert!(!view.has_replica("t-zombie"));
 
     // 7. DEC Mode 2026 Synchronized Output holds non-forced renders up to 150ms and clears on ?2026l.
-    view.handle_server_frame(WireFrame::FormatterSync {
+    let _ = view.handle_server_frame(WireFrame::FormatterSync {
         tab_id: "t2".to_string(),
         sync_id: 6,
         seq: 40,
@@ -2729,7 +2579,7 @@ fn test_server_restart_seq_gap_resync_all_ready_fallback_late_detach_and_sync_ou
     .unwrap();
     let t0 = Instant::now();
     assert!(!view.is_sync_output_held(t0));
-    view.handle_server_frame(WireFrame::PtyOutput {
+    let _ = view.handle_server_frame(WireFrame::PtyOutput {
         tab_id: "t2".to_string(),
         seq: 41,
         data: Bytes::from_static(b"\x1b[?2026hMIDFRAME"),
@@ -2741,7 +2591,7 @@ fn test_server_restart_seq_gap_resync_all_ready_fallback_late_detach_and_sync_ou
         !view.is_sync_output_held(Instant::now() + Duration::from_millis(200)),
         "sync output hold must clear after 150ms safety deadline"
     );
-    view.handle_server_frame(WireFrame::PtyOutput {
+    let _ = view.handle_server_frame(WireFrame::PtyOutput {
         tab_id: "t2".to_string(),
         seq: 42,
         data: Bytes::from_static(b"END\x1b[?2026l"),
@@ -2816,7 +2666,7 @@ fn test_icon_only_workspace_button_and_64_icon_picker() {
     ws2.icon = "rocket".to_string();
 
     let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
-    view.handle_server_frame(
+    let _ = view.handle_server_frame(
         WireFrame::server_control(&ServerControl::StateSnapshot {
             workspaces: vec![ws1, ws2],
             tabs: vec![make_tab("t1", "ws-1", "Sh1"), make_tab("t2", "ws-2", "Sh2")],
@@ -2858,7 +2708,7 @@ fn test_icon_only_workspace_button_and_64_icon_picker() {
     );
 
     // 2. Switching active workspace immediately switches workspace_button.icon_index to ws-2 ("rocket" = 7).
-    let _ = view.select_workspace("ws-2".to_string(), (1024.0, 680.0), (8.0, 16.0));
+    let _ = view.select_workspace("ws-2".to_string());
     let scene2 = view
         .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
         .unwrap();
@@ -2874,7 +2724,7 @@ fn test_icon_only_workspace_button_and_64_icon_picker() {
     assert_eq!(ws_icons2[0].icon_index, rocket_idx);
 
     // 3. Clicking workspace icon opens foreground WorkspaceIconPicker modal (NEVER inline in popover).
-    view.active_popover = PopoverKind::Workspace;
+    let _ = view.handle_hit_target(HitTarget::WorkspaceButton);
     view.toggle_workspace_icon_picker("ws-2".to_string());
     let scene_picker = view
         .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
@@ -2959,7 +2809,13 @@ fn test_icon_only_workspace_button_and_64_icon_picker() {
     // 4. Selecting an icon emits ClientControl::UpdateWorkspace { icon: Some(...) } and closes modal!
     let out = view.select_workspace_icon("ws-2".to_string(), "brain");
     assert!(view.icon_picker_workspace.is_none());
-    assert!(!view.active_modal.is_open());
+    assert!(
+        view.build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+            .unwrap()
+            .chrome
+            .modal
+            .is_none()
+    );
     assert!(out.iter().any(|f| matches!(
         f.parse_client_control().ok().flatten(),
         Some(ClientControl::UpdateWorkspace {
@@ -2981,8 +2837,11 @@ fn test_icon_only_workspace_button_and_64_icon_picker() {
 #[test]
 fn test_remote_tunnel_status_update_does_not_redraw_when_settings_closed() {
     let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
-    assert_eq!(view.active_modal, ActiveModal::None);
-    assert_eq!(view.active_popover, PopoverKind::None);
+    let init_scene = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .unwrap();
+    assert!(init_scene.chrome.modal.is_none());
+    assert!(init_scene.chrome.popover.is_none());
     assert!(!view.needs_remote_rtt_poll());
 
     let before_gen = view.dirty_gen();
@@ -3044,7 +2903,7 @@ fn test_remote_tunnel_status_update_does_not_redraw_when_settings_closed() {
     assert!(!status_eff.actions.contains(&ClientAction::Redraw));
 
     // Even when Settings is open on a DIFFERENT category (Appearance), tunnel updates must not redraw.
-    let _ = view.open_settings();
+    let _ = view.execute(WindowCommand::OpenSettings(None));
     let appearance_gen = view.dirty_gen();
     let connecting_frame = WireFrame::server_control(&ServerControl::RemoteTunnelStatus {
         state: RemoteTunnelState::Connecting {
@@ -3064,10 +2923,7 @@ fn test_remote_tunnel_status_update_does_not_redraw_when_settings_closed() {
 #[test]
 fn test_remote_tunnel_status_redraws_and_enables_rtt_poll_when_settings_remote_open() {
     let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
-    let _ = view.open_settings();
-    if let ActiveModal::Settings { category, .. } = &mut view.active_modal {
-        *category = SettingsCategory::Remote;
-    }
+    let _ = view.execute(WindowCommand::OpenSettings(Some(SettingsCategory::Remote)));
     assert!(
         !view.needs_remote_rtt_poll(),
         "RTT poll must remain false until tunnel reaches Connected"
@@ -3151,30 +3007,13 @@ fn test_remote_tunnel_status_redraws_and_enables_rtt_poll_when_settings_remote_o
     assert!(rtt_eff.actions.contains(&ClientAction::Redraw));
 
     // Switching category away from Remote disables RTT polling immediately.
-    if let ActiveModal::Settings { category, .. } = &mut view.active_modal {
-        *category = SettingsCategory::Appearance;
-    }
+    let _ = view.handle_hit_target(HitTarget::ModalItem(ModalAction::SelectSettingsCategory(
+        SettingsCategory::Appearance,
+    )));
     assert!(!view.needs_remote_rtt_poll());
 
-    // Closing modal and opening Settings Popover still redraws on tunnel updates, without RTT poll.
-    view.active_modal = ActiveModal::None;
-    view.active_popover = PopoverKind::Settings;
-    let pop_gen = view.dirty_gen();
-    let pop_frame = WireFrame::server_control(&ServerControl::RemoteTunnelStatus {
-        state: RemoteTunnelState::Reconnecting {
-            provider: Some(TunnelProvider::Cloudflare),
-            public_url: Some("https://live-ui.trycloudflare.com".to_string()),
-            stage: TunnelStage::ConnectingQuic,
-            progress_pct: 65,
-            attempt: 1,
-            last_error: "edge reset".to_string(),
-        },
-        logs,
-    })
-    .unwrap();
-    let pop_eff = view.handle_server_frame(pop_frame).unwrap();
-    assert!(view.dirty_gen() > pop_gen);
-    assert!(pop_eff.actions.contains(&ClientAction::Redraw));
+    // Closing modal stops RTT polling cleanly.
+    let _ = view.handle_hit_target(HitTarget::ModalItem(ModalAction::Close));
     assert!(!view.needs_remote_rtt_poll());
 
     // Remote desktop client must never poll local RTT even if Settings -> Remote is open.
@@ -3184,10 +3023,7 @@ fn test_remote_tunnel_status_redraws_and_enables_rtt_poll_when_settings_remote_o
         true,
         Some("https://host.trycloudflare.com".to_string()),
     );
-    let _ = remote_view.open_settings();
-    if let ActiveModal::Settings { category, .. } = &mut remote_view.active_modal {
-        *category = SettingsCategory::Remote;
-    }
+    let _ = remote_view.execute(WindowCommand::OpenSettings(Some(SettingsCategory::Remote)));
     remote_view.remote_tunnel = connected;
     assert!(!remote_view.needs_remote_rtt_poll());
 }
@@ -3197,10 +3033,7 @@ fn test_settings_remote_modal_renders_progress_status_latency_error_and_logs() {
     let mut cfg = english_config();
     cfg.remote.password.clear();
     let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
-    let _ = view.open_settings();
-    if let ActiveModal::Settings { category, .. } = &mut view.active_modal {
-        *category = SettingsCategory::Remote;
-    }
+    let _ = view.execute(WindowCommand::OpenSettings(Some(SettingsCategory::Remote)));
 
     // 1. Disabled + empty password: no progress bar, 2 clean cards (Remote Access + Tunnel Log),
     //    zero proxy/bind-address fields, Remote Access toggle ENABLED.
@@ -3242,7 +3075,7 @@ fn test_settings_remote_modal_renders_progress_status_latency_error_and_logs() {
     );
     // Also verify build-version skew notice fires for stale server_version while keeping snapshot compat.
     let mut skew_check = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
-    skew_check
+    let _ = skew_check
         .handle_server_frame(
             WireFrame::server_control(&ServerControl::Welcome {
                 protocol_version: PROTOCOL_VERSION,
@@ -3481,216 +3314,129 @@ fn test_settings_remote_modal_renders_progress_status_latency_error_and_logs() {
 #[cfg(unix)]
 #[test]
 fn test_modal_actions_copy_url_copy_token_regenerate_retry_copy_log() {
-    use dorat_core::local_ipc_endpoint;
-    use dorat_core::protocol::{read_ipc_frame, write_ipc_frame};
     use dorat_core::security::format_remote_url_with_token;
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "dorat-cf-modal-actions-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let config_path = tmp_dir.join("config.toml");
     let custom_pw = "my+pass&100%#ok";
-    std::fs::write(
-        &config_path,
-        format!("language = \"en\"\n\n[remote]\nenabled = true\npassword = \"{custom_pw}\"\n"),
-    )
-    .unwrap();
-
-    let sock_path = local_ipc_endpoint(&tmp_dir);
-    std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
-    let saw_retry = Arc::new(AtomicUsize::new(0));
-    let saw_retry_srv = Arc::clone(&saw_retry);
-
-    let srv_logs = vec![
-        TunnelLogEntry {
-            timestamp_secs: 3_661,
-            level: TunnelLogLevel::Info,
-            message: "Assigned https://demo.trycloudflare.com".to_string(),
-        },
-        TunnelLogEntry {
-            timestamp_secs: 3_662,
-            level: TunnelLogLevel::Warn,
-            message: "Retrying alternate edge".to_string(),
-        },
-        TunnelLogEntry {
-            timestamp_secs: 3_663,
-            level: TunnelLogLevel::Error,
-            message: "Transient timeout".to_string(),
-        },
-    ];
-
-    let server_rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let listener = server_rt
-        .block_on(async { tokio::net::UnixListener::bind(&sock_path).expect("bind uds") });
-
-    let server = std::thread::spawn(move || {
-        server_rt.block_on(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept");
-            // Read Hello
-            let _ = read_ipc_frame(&mut stream).await;
-            let welcome = WireFrame::server_control(&ServerControl::Welcome {
-                protocol_version: PROTOCOL_VERSION,
-                vt_build_id: vt_build_id().to_string(),
-                server_version: "0.1.0".to_string(),
-                server_pid: 99,
-                server_instance_id: "srv-cf-test".to_string(),
-                resize_pull_scrollback: true,
-                scrollback_max_bytes: 1024 * 1024,
-                continuation_max_bytes: 65536,
-                is_local: true,
-                conpty_fallback: false,
-                client_id: 1,
-                search_url_template: None,
-                auto_attached_tab_id: None,
-                server_os: None,
-                max_attachment_bytes: None,
-                theme: None,
-        host_config: None,
-            })
-            .unwrap();
-            write_ipc_frame(&mut stream, &welcome).await.unwrap();
-
-            let tunnel_status = WireFrame::server_control(&ServerControl::RemoteTunnelStatus {
+    let mut initial_cfg = english_config();
+    initial_cfg.remote.enabled = true;
+    initial_cfg.remote.password = custom_pw.to_string();
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, initial_cfg, true, None);
+    let _ = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::RemoteTunnelStatus {
                 state: RemoteTunnelState::Connected {
                     provider: Some(TunnelProvider::Cloudflare),
                     public_url: "https://demo.trycloudflare.com".to_string(),
                     edge_colo: Some("SJC".to_string()),
                     rtt_ms: Some(38),
                 },
-                logs: srv_logs,
+                logs: vec![
+                    TunnelLogEntry {
+                        timestamp_secs: 3_661,
+                        level: TunnelLogLevel::Info,
+                        message: "Assigned https://demo.trycloudflare.com".to_string(),
+                    },
+                    TunnelLogEntry {
+                        timestamp_secs: 3_662,
+                        level: TunnelLogLevel::Warn,
+                        message: "Retrying alternate edge".to_string(),
+                    },
+                    TunnelLogEntry {
+                        timestamp_secs: 3_663,
+                        level: TunnelLogLevel::Error,
+                        message: "Transient timeout".to_string(),
+                    },
+                ],
             })
-            .unwrap();
-            write_ipc_frame(&mut stream, &tunnel_status).await.unwrap();
+            .unwrap(),
+        )
+        .unwrap();
 
-            while let Ok(Some(frame)) = read_ipc_frame(&mut stream).await {
-                if let Ok(Some(ClientControl::RetryRemoteTunnel)) = frame.parse_client_control() {
-                    saw_retry_srv.fetch_add(1, Ordering::SeqCst);
-                    break;
-                }
-            }
-        });
-    });
-
-    let mut initial_cfg = english_config();
-    initial_cfg.remote.enabled = true;
-    initial_cfg.remote.password = custom_pw.to_string();
-
-    let runtime = ClientRuntime::spawn(
-        Endpoint::Local {
-            state_dir: tmp_dir.clone(),
-        },
-        ClientKind::LocalDesktop,
-        config_path.clone(),
-        initial_cfg,
-        Arc::new(|| {}),
-    )
-    .expect("spawn runtime");
-
-    // Open Settings -> Remote and wait until RemoteTunnelStatus arrives from mock server.
-    runtime.handle_hit_target(HitTarget::SettingsButton, (1024.0, 684.0), (8.0, 16.0));
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)),
-        (1024.0, 684.0),
-        (8.0, 16.0),
+    let _ = view.handle_hit_target(HitTarget::SettingsButton);
+    let _ = view.handle_hit_target(HitTarget::ModalItem(ModalAction::SelectSettingsCategory(
+        SettingsCategory::Remote,
+    )));
+    let scene = view
+        .build_scene_at_scaled(
+            PlatformChrome::MacOs,
+            1024.0,
+            720.0,
+            2.0,
+            8.0,
+            16.0,
+            None,
+            Instant::now(),
+        )
+        .unwrap();
+    assert!(
+        scene
+            .chrome
+            .modal
+            .as_ref()
+            .unwrap()
+            .scroll_labels
+            .iter()
+            .any(|l| l.text.contains("https://demo.trycloudflare.com"))
     );
-    let mut connected_in_ui = false;
-    for _ in 0..100 {
-        let scene = runtime
-            .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
-            .expect("scene")
-            .scene;
-        if let Some(m) = scene.chrome.modal.as_ref()
-            && m.scroll_labels
-                .iter()
-                .any(|l| l.text.contains("https://demo.trycloudflare.com"))
-        {
-            connected_in_ui = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(connected_in_ui, "RemoteTunnelStatus did not propagate to UI");
-    let _ = runtime.poll_actions();
 
     // 1. CopyPublicUrl: percent-encodes custom password with + & % #
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::CopyPublicUrl),
-        (1024.0, 684.0),
-        (8.0, 16.0),
-    );
+    let eff_url = view.handle_hit_target(HitTarget::ModalItem(ModalAction::CopyPublicUrl));
     let expected_url = format_remote_url_with_token("https://demo.trycloudflare.com", custom_pw);
-    let actions = runtime.poll_actions();
     assert!(
-        actions
+        eff_url
+            .actions
             .iter()
-            .any(|a| matches!(a, ClientAction::CopyClipboard(s) if s == &expected_url)),
-        "expected CopyPublicUrl to copy percent-encoded URL {expected_url}, got {actions:?}"
+            .any(|a| matches!(a, ClientAction::CopyClipboard(s) if s == &expected_url))
     );
 
     // 2. Unsaved password draft: CopyPublicUrl still copies active saved password and warns!
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::FocusSettingsField(SettingsFieldId::RemotePassword)),
-        (1024.0, 684.0),
-        (8.0, 16.0),
-    );
-    assert!(runtime.handle_text_commit("-unsaved"));
-    let _ = runtime.poll_actions();
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::CopyPublicUrl),
-        (1024.0, 684.0),
-        (8.0, 16.0),
-    );
-    let actions_draft = runtime.poll_actions();
+    let _ = view.handle_hit_target(HitTarget::ModalItem(ModalAction::FocusSettingsField(
+        SettingsFieldId::RemotePassword,
+    )));
+    assert!(view.handle_text_commit("-unsaved"));
+    let eff_draft = view.handle_hit_target(HitTarget::ModalItem(ModalAction::CopyPublicUrl));
     assert!(
-        actions_draft
+        eff_draft
+            .actions
             .iter()
-            .any(|a| matches!(a, ClientAction::CopyClipboard(s) if s == &expected_url)),
-        "CopyPublicUrl must copy active saved password even when unsaved draft exists"
+            .any(|a| matches!(a, ClientAction::CopyClipboard(s) if s == &expected_url))
     );
-    let scene_warn = runtime
-        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
-        .unwrap()
-        .scene;
-    let warn_modal = scene_warn.chrome.modal.as_ref().unwrap();
+    let scene_warn = view
+        .build_scene_at_scaled(
+            PlatformChrome::MacOs,
+            1024.0,
+            720.0,
+            2.0,
+            8.0,
+            16.0,
+            None,
+            Instant::now(),
+        )
+        .unwrap();
     assert!(
-        warn_modal
+        scene_warn
+            .chrome
+            .modal
+            .as_ref()
+            .unwrap()
             .static_labels
             .iter()
-            .any(|l| l.text.contains("unsaved") && l.text.contains("active saved")),
-        "expected unsaved-draft warning in settings footer, got {:?}",
-        warn_modal.static_labels
+            .any(|l| l.text.contains("unsaved") && l.text.contains("active saved"))
     );
 
     // 3. CopyRemoteToken: copies active saved password
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::CopyRemoteToken),
-        (1024.0, 684.0),
-        (8.0, 16.0),
-    );
-    let actions_tok = runtime.poll_actions();
+    let eff_tok = view.handle_hit_target(HitTarget::ModalItem(ModalAction::CopyRemoteToken));
     assert!(
-        actions_tok
+        eff_tok
+            .actions
             .iter()
             .any(|a| matches!(a, ClientAction::CopyClipboard(s) if s == custom_pw))
     );
 
     // 4. CopyTunnelLog: formats all stored tunnel logs
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::CopyTunnelLog),
-        (1024.0, 684.0),
-        (8.0, 16.0),
-    );
-    let actions_log = runtime.poll_actions();
-    let copied_log = actions_log
+    let eff_log = view.handle_hit_target(HitTarget::ModalItem(ModalAction::CopyTunnelLog));
+    let copied_log = eff_log
+        .actions
         .iter()
         .find_map(|a| match a {
             ClientAction::CopyClipboard(s) => Some(s.clone()),
@@ -3701,27 +3447,45 @@ fn test_modal_actions_copy_url_copy_token_regenerate_retry_copy_log() {
     assert!(copied_log.contains("01:01:02 [WARN] Retrying alternate edge"));
     assert!(copied_log.contains("01:01:03 [ERR] Transient timeout"));
 
-    // 5. RegenerateRemotePassword: writes 32-char password to config.toml and updates fields.remote_password
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::RegenerateRemotePassword),
-        (1024.0, 684.0),
-        (8.0, 16.0),
+    // 5. RegenerateRemotePassword: emits CommitConfig (no ConfigChanged until commit succeeds)
+    let eff_regen =
+        view.handle_hit_target(HitTarget::ModalItem(ModalAction::RegenerateRemotePassword));
+    assert!(
+        !eff_regen
+            .actions
+            .iter()
+            .any(|a| matches!(a, ClientAction::ConfigChanged(_)))
     );
-    let regen_actions = runtime.poll_actions();
-    let regen_pw = runtime.current_config().remote.password;
+    assert_eq!(view.local_config.remote.password, custom_pw);
+    let commit = eff_regen
+        .runtime_ops
+        .into_iter()
+        .find_map(|op| match op {
+            RuntimeOp::CommitConfig(c) => Some(c),
+            _ => None,
+        })
+        .expect("expected RuntimeOp::CommitConfig");
+    let committed_eff = view.complete_config_commit(commit, Ok(()));
+    let regen_pw = view.local_config.remote.password.clone();
     assert_eq!(regen_pw.len(), REMOTE_PASSWORD_GENERATED_LEN);
     assert_ne!(regen_pw, custom_pw);
     assert!(validate_password_strength(&regen_pw).is_ok());
-    assert!(regen_actions.iter().any(|a| matches!(
+    assert!(committed_eff.actions.iter().any(|a| matches!(
         a,
         ClientAction::ConfigChanged(c) if c.remote.password == regen_pw
     )));
-    let disk_toml = std::fs::read_to_string(&config_path).unwrap();
-    assert!(disk_toml.contains(&regen_pw));
-    let scene_regen = runtime
-        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
-        .unwrap()
-        .scene;
+    let scene_regen = view
+        .build_scene_at_scaled(
+            PlatformChrome::MacOs,
+            1024.0,
+            720.0,
+            2.0,
+            8.0,
+            16.0,
+            None,
+            Instant::now(),
+        )
+        .unwrap();
     let pw_field = scene_regen
         .chrome
         .modal
@@ -3733,142 +3497,86 @@ fn test_modal_actions_copy_url_copy_token_regenerate_retry_copy_log() {
         .expect("RemotePassword field");
     assert_eq!(pw_field.field.text, regen_pw);
 
-    // 6. RetryRemoteTunnel: emits ClientControl::RetryRemoteTunnel over IPC
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::RetryRemoteTunnel),
-        (1024.0, 684.0),
-        (8.0, 16.0),
-    );
-    for _ in 0..100 {
-        if saw_retry.load(Ordering::SeqCst) > 0 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(
-        saw_retry.load(Ordering::SeqCst),
-        1,
-        "RetryRemoteTunnel must send ClientControl::RetryRemoteTunnel"
-    );
-
-    runtime.close();
-    let _ = server.join();
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    // 6. RetryRemoteTunnel: emits ClientControl::RetryRemoteTunnel
+    let eff_retry = view.handle_hit_target(HitTarget::ModalItem(ModalAction::RetryRemoteTunnel));
+    assert!(eff_retry.outbound.iter().any(|f| matches!(
+        f.parse_client_control().ok().flatten(),
+        Some(ClientControl::RetryRemoteTunnel)
+    )));
 }
 
 #[test]
 fn test_toggle_remote_enabled_auto_generates_password_and_rejects_short_draft() {
-    let base_id = format!(
-        "dorat-cf-toggle-autogen-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let tmp_dir = std::env::temp_dir().join(format!("{base_id}-modal"));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let config_path = tmp_dir.join("config.toml");
-    std::fs::write(&config_path, "[remote]\nenabled = false\npassword = \"\"\n").unwrap();
-
-    let runtime = ClientRuntime::spawn(
-        Endpoint::Local {
-            state_dir: tmp_dir.clone(),
-        },
-        ClientKind::LocalDesktop,
-        config_path.clone(),
-        Config::default(),
-        Arc::new(|| {}),
-    )
-    .expect("spawn runtime");
+    let mut cfg = english_config();
+    cfg.remote.enabled = false;
+    cfg.remote.password.clear();
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg.clone(), true, None);
 
     // 1. Open Settings -> Remote with empty password; type short non-empty draft -> MUST reject!
-    runtime.handle_hit_target(HitTarget::SettingsButton, (1024.0, 684.0), (8.0, 16.0));
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)),
-        (1024.0, 684.0),
-        (8.0, 16.0),
-    );
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::FocusSettingsField(SettingsFieldId::RemotePassword)),
-        (1024.0, 684.0),
-        (8.0, 16.0),
-    );
-    assert!(runtime.handle_text_commit("too-short"));
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::ToggleRemoteEnabled),
-        (1024.0, 684.0),
-        (8.0, 16.0),
-    );
-    assert!(
-        !runtime.current_config().remote.enabled,
-        "explicit non-empty <12-char password draft must be rejected"
-    );
+    let _ = view.handle_hit_target(HitTarget::SettingsButton);
+    let _ = view.handle_hit_target(HitTarget::ModalItem(ModalAction::SelectSettingsCategory(
+        SettingsCategory::Remote,
+    )));
+    let _ = view.handle_hit_target(HitTarget::ModalItem(ModalAction::FocusSettingsField(
+        SettingsFieldId::RemotePassword,
+    )));
+    assert!(view.handle_text_commit("too-short"));
+    let eff_short = view.handle_hit_target(HitTarget::ModalItem(ModalAction::ToggleRemoteEnabled));
+    assert!(eff_short.runtime_ops.is_empty());
+    assert!(!view.local_config.remote.enabled);
 
     // 2. Reopen Settings -> Remote (empty password) and click ToggleRemoteEnabled -> auto-generates 32-char password!
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::Close),
-        (1024.0, 684.0),
-        (8.0, 16.0),
-    );
-    runtime.handle_hit_target(HitTarget::SettingsButton, (1024.0, 684.0), (8.0, 16.0));
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)),
-        (1024.0, 684.0),
-        (8.0, 16.0),
-    );
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::ToggleRemoteEnabled),
-        (1024.0, 684.0),
-        (8.0, 16.0),
-    );
-    let cfg_modal = runtime.current_config();
-    assert!(cfg_modal.remote.enabled);
-    assert_eq!(cfg_modal.remote.password.len(), REMOTE_PASSWORD_GENERATED_LEN);
-    assert!(validate_password_strength(&cfg_modal.remote.password).is_ok());
-    let disk_toml = std::fs::read_to_string(&config_path).unwrap();
-    assert!(disk_toml.contains(&cfg_modal.remote.password));
-    assert!(disk_toml.contains("enabled = true"));
+    let _ = view.handle_hit_target(HitTarget::ModalItem(ModalAction::Close));
+    let _ = view.handle_hit_target(HitTarget::SettingsButton);
+    let _ = view.handle_hit_target(HitTarget::ModalItem(ModalAction::SelectSettingsCategory(
+        SettingsCategory::Remote,
+    )));
+    let eff_gen = view.handle_hit_target(HitTarget::ModalItem(ModalAction::ToggleRemoteEnabled));
+    let commit = eff_gen
+        .runtime_ops
+        .into_iter()
+        .find_map(|op| match op {
+            RuntimeOp::CommitConfig(c) => Some(c),
+            _ => None,
+        })
+        .expect("expected CommitConfig");
+    let _ = view.complete_config_commit(commit, Ok(()));
+    assert!(view.local_config.remote.enabled);
+    assert_eq!(view.local_config.remote.password.len(), REMOTE_PASSWORD_GENERATED_LEN);
+    assert!(validate_password_strength(&view.local_config.remote.password).is_ok());
 
-    // Turning Remote Access back Off succeeds immediately.
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::ToggleRemoteEnabled),
-        (1024.0, 684.0),
-        (8.0, 16.0),
-    );
-    assert!(!runtime.current_config().remote.enabled);
-    runtime.close();
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    // Turning Remote Access back Off commits cleanly.
+    let eff_off = view.handle_hit_target(HitTarget::ModalItem(ModalAction::ToggleRemoteEnabled));
+    let commit_off = eff_off
+        .runtime_ops
+        .into_iter()
+        .find_map(|op| match op {
+            RuntimeOp::CommitConfig(c) => Some(c),
+            _ => None,
+        })
+        .expect("expected CommitConfig for off");
+    let _ = view.complete_config_commit(commit_off, Ok(()));
+    assert!(!view.local_config.remote.enabled);
 
     // 3. PopoverAction::ToggleRemoteServer with empty password also auto-generates 32-char password + enables!
-    let tmp_dir_pop = std::env::temp_dir().join(format!("{base_id}-popover"));
-    std::fs::create_dir_all(&tmp_dir_pop).unwrap();
-    let config_path_pop = tmp_dir_pop.join("config.toml");
-    std::fs::write(&config_path_pop, "[remote]\nenabled = false\npassword = \"\"\n").unwrap();
-    let runtime_pop = ClientRuntime::spawn(
-        Endpoint::Local {
-            state_dir: tmp_dir_pop.clone(),
-        },
-        ClientKind::LocalDesktop,
-        config_path_pop.clone(),
-        Config::default(),
-        Arc::new(|| {}),
-    )
-    .expect("spawn popover runtime");
-    runtime_pop.handle_hit_target(
-        HitTarget::PopoverItem(PopoverAction::ToggleRemoteServer),
-        (1024.0, 684.0),
-        (8.0, 16.0),
+    let mut pop_view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
+    let eff_pop =
+        pop_view.handle_hit_target(HitTarget::PopoverItem(PopoverAction::ToggleRemoteServer));
+    let pop_commit = eff_pop
+        .runtime_ops
+        .into_iter()
+        .find_map(|op| match op {
+            RuntimeOp::CommitConfig(c) => Some(c),
+            _ => None,
+        })
+        .expect("expected CommitConfig from popover");
+    let _ = pop_view.complete_config_commit(pop_commit, Ok(()));
+    assert!(pop_view.local_config.remote.enabled);
+    assert_eq!(
+        pop_view.local_config.remote.password.len(),
+        REMOTE_PASSWORD_GENERATED_LEN
     );
-    let cfg_pop = runtime_pop.current_config();
-    assert!(cfg_pop.remote.enabled);
-    assert_eq!(cfg_pop.remote.password.len(), REMOTE_PASSWORD_GENERATED_LEN);
-    assert!(validate_password_strength(&cfg_pop.remote.password).is_ok());
-    let disk_pop = std::fs::read_to_string(&config_path_pop).unwrap();
-    assert!(disk_pop.contains(&cfg_pop.remote.password));
-    assert!(disk_pop.contains("enabled = true"));
-    runtime_pop.close();
-    let _ = std::fs::remove_dir_all(&tmp_dir_pop);
+    assert!(validate_password_strength(&pop_view.local_config.remote.password).is_ok());
 }
 
 #[test]
@@ -4385,7 +4093,7 @@ fn test_local_echo_all_seven_scenarios() {
     assert_eq!(view_ime.active_local_echo_mode(), Some(EchoMode::Probing));
 
     // Settings -> Remote renders ToggleRemoteLocalEcho button in BOTH local and remote modes.
-    let _ = view_ime.open_settings_category(SettingsCategory::Remote);
+    let _ = view_ime.execute(WindowCommand::OpenSettings(Some(SettingsCategory::Remote)));
     let remote_settings_scene = view_ime
         .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
         .unwrap();
@@ -4411,32 +4119,47 @@ fn test_zero_rtt_auto_attach_match_and_mismatch_and_hello_flags() {
         true,
         Some("https://zero-rtt.example.com".to_string()),
     );
-    assert!(matches!(
-        view.active_modal,
-        ActiveModal::RemoteConnecting {
-            stage: RemoteConnectStage::Dialing,
-            progress_pct: 20,
-            ..
-        }
-    ));
+    assert!(
+        (view
+            .build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+            .unwrap()
+            .chrome
+            .modal
+            .unwrap()
+            .static_progress_bars[0]
+            .progress
+            - 0.20)
+            .abs()
+            < 0.01
+    );
     view.set_remote_connect_stage(RemoteConnectStage::Authenticating);
-    assert!(matches!(
-        view.active_modal,
-        ActiveModal::RemoteConnecting {
-            stage: RemoteConnectStage::Authenticating,
-            progress_pct: 55,
-            ..
-        }
-    ));
+    assert!(
+        (view
+            .build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+            .unwrap()
+            .chrome
+            .modal
+            .unwrap()
+            .static_progress_bars[0]
+            .progress
+            - 0.55)
+            .abs()
+            < 0.01
+    );
     view.set_remote_connect_stage(RemoteConnectStage::Syncing);
-    assert!(matches!(
-        view.active_modal,
-        ActiveModal::RemoteConnecting {
-            stage: RemoteConnectStage::Syncing,
-            progress_pct: 85,
-            ..
-        }
-    ));
+    assert!(
+        (view
+            .build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+            .unwrap()
+            .chrome
+            .modal
+            .unwrap()
+            .static_progress_bars[0]
+            .progress
+            - 0.85)
+            .abs()
+            < 0.01
+    );
     let hello_before = view.hello_frame().parse_client_control().unwrap().unwrap();
     assert!(matches!(
         hello_before,
@@ -4511,7 +4234,13 @@ fn test_zero_rtt_auto_attach_match_and_mismatch_and_hello_flags() {
         "matching auto_attached_tab_id must preserve SetFocus"
     );
     // RemoteConnecting modal was auto-dismissed on first StateSnapshot!
-    assert!(matches!(view.active_modal, ActiveModal::None));
+    assert!(
+        view.build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+            .unwrap()
+            .chrome
+            .modal
+            .is_none()
+    );
 
     // 4. Mismatched auto_attached_tab_id: emits DetachTab for wrong tab AND AttachTab for viewed tab!
     let mut view_mis = WindowSessionView::new(
@@ -4833,10 +4562,7 @@ fn test_remote_connecting_fast_fail_401_and_cancel_dialing() {
     let _ = rt_hung.poll_actions();
 
     rt_hung.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::SwitchToLocal),
-        (1024.0, 680.0),
-        (8.0, 16.0),
-    );
+        HitTarget::ModalItem(ModalAction::SwitchToLocal));
     let actions = rt_hung.poll_actions();
     assert!(
         actions.contains(&ClientAction::SwitchToLocalMode),
@@ -4923,15 +4649,12 @@ fn test_remote_server_stopped_host_disabled_and_ws_1008_revocation_recovery() {
         assert_eq!(view.live_replica_count(), 0);
         assert_eq!(view.active_workspace_icon_index(), None);
         assert!(eff.actions.contains(&ClientAction::ParkRemoteTransport));
-        assert!(matches!(
-            view.active_modal,
-            ActiveModal::RemoteServerStopped { reason, .. } if reason == expected_reason
-        ));
         let scene = view
             .build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
             .unwrap();
         let modal = scene.chrome.modal.expect("RemoteServerStopped modal");
         assert_eq!(modal.title, t(Language::En, expected_title_key));
+        let _ = expected_reason;
         assert!(modal
             .static_buttons
             .iter()
@@ -5059,10 +4782,7 @@ fn test_remote_server_stopped_host_disabled_and_ws_1008_revocation_recovery() {
 
     // Click [Login to Remote] -> opens RemoteLogin; click [Cancel] -> returns to RemoteServerStopped!
     rt.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::OpenRemoteLoginFromStopped),
-        (1024.0, 680.0),
-        (8.0, 16.0),
-    );
+        HitTarget::ModalItem(ModalAction::OpenRemoteLoginFromStopped));
     let prep_login = rt
         .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
         .unwrap();
@@ -5072,10 +4792,7 @@ fn test_remote_server_stopped_host_disabled_and_ws_1008_revocation_recovery() {
     );
     let _ = RemoteLoginReturn::RemoteServerStopped;
     rt.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::CancelRemoteLogin),
-        (1024.0, 680.0),
-        (8.0, 16.0),
-    );
+        HitTarget::ModalItem(ModalAction::CancelRemoteLogin));
     let prep_back = rt
         .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
         .unwrap();
@@ -5091,7 +4808,6 @@ fn test_remote_server_stopped_host_disabled_and_ws_1008_revocation_recovery() {
 
 #[test]
 fn test_carbon_review_edit_url_cancel_open_settings_guard_and_local_host_label() {
-    use dorat_client::modals::ActiveModal;
 
     // 1. Carbon Important #1: RemoteConnectFailed -> [Edit URL] -> [Cancel] must restore
     //    RemoteConnectFailed (never drop into Settings or blank parked remote window).
@@ -5102,9 +4818,27 @@ fn test_carbon_review_edit_url_cancel_open_settings_guard_and_local_host_label()
         Some("https://bad-host.example.com".to_string()),
     );
     // Carbon Important #2: open_settings() must NOT overwrite RemoteConnecting.
-    assert!(matches!(view.active_modal, ActiveModal::RemoteConnecting { .. }));
-    let _ = view.open_settings();
-    assert!(matches!(view.active_modal, ActiveModal::RemoteConnecting { .. }));
+    let modal_is_connecting = |v: &mut WindowSessionView| {
+        v.build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+            .unwrap()
+            .chrome
+            .modal
+            .is_some_and(|m| !m.static_progress_bars.is_empty())
+    };
+    let modal_has_edit_url = |v: &mut WindowSessionView| {
+        v.build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+            .unwrap()
+            .chrome
+            .modal
+            .is_some_and(|m| {
+                m.static_buttons
+                    .iter()
+                    .any(|b| b.target == ModalAction::EditRemoteLoginUrl)
+            })
+    };
+    assert!(modal_is_connecting(&mut view));
+    let _ = view.execute(WindowCommand::OpenSettings(None));
+    assert!(modal_is_connecting(&mut view));
 
     // Transition into RemoteConnectFailed (as after in-app login failure with can_edit_url = true).
     let _ = view.set_pending_remote_login(
@@ -5118,42 +4852,51 @@ fn test_carbon_review_edit_url_cancel_open_settings_guard_and_local_host_label()
         "Unauthorized".to_string(),
         false,
     );
-    assert!(matches!(
-        view.active_modal,
-        ActiveModal::RemoteConnectFailed {
-            can_edit_url: true,
-            ..
-        }
-    ));
+    assert!(modal_has_edit_url(&mut view));
 
     // Carbon Important #2: open_settings() must NOT overwrite RemoteConnectFailed.
-    let _ = view.open_settings();
-    assert!(matches!(view.active_modal, ActiveModal::RemoteConnectFailed { .. }));
+    let _ = view.execute(WindowCommand::OpenSettings(None));
+    assert!(modal_has_edit_url(&mut view));
 
     // Open RemoteLogin via Edit URL with RemoteLoginReturn::ConnectFailed.
-    let _ = view.open_remote_login(RemoteLoginReturn::ConnectFailed, true);
-    assert!(matches!(
-        view.active_modal,
-        ActiveModal::RemoteLogin {
-            return_to: RemoteLoginReturn::ConnectFailed,
-            ..
-        }
-    ));
+    let _ = view.handle_hit_target(HitTarget::ModalItem(ModalAction::EditRemoteLoginUrl));
+    assert!(
+        view.build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+            .unwrap()
+            .chrome
+            .modal
+            .is_some_and(|m| m.title == t(Language::En, StrKey::RemoteLoginTitle))
+    );
     // Carbon Important #2: open_settings() must NOT overwrite RemoteLogin.
-    let _ = view.open_settings();
-    assert!(matches!(view.active_modal, ActiveModal::RemoteLogin { .. }));
+    let _ = view.execute(WindowCommand::OpenSettings(None));
+    assert!(
+        view.build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+            .unwrap()
+            .chrome
+            .modal
+            .is_some_and(|m| m.title == t(Language::En, StrKey::RemoteLoginTitle))
+    );
 
     // Cancelling RemoteLogin returns directly to RemoteConnectFailed.
     let _ = view.restore_remote_connect_failed();
-    assert!(matches!(
-        view.active_modal,
-        ActiveModal::RemoteConnectFailed {
-            ref host_display,
-            ref summary,
-            can_edit_url: true,
-            ..
-        } if host_display == "https://bad-host.example.com" && summary == "Authentication failed"
-    ));
+    let failed_modal = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome
+        .modal
+        .unwrap();
+    assert!(
+        failed_modal
+            .static_labels
+            .iter()
+            .any(|l| l.text.contains("https://bad-host.example.com"))
+    );
+    assert!(
+        failed_modal
+            .static_labels
+            .iter()
+            .any(|l| l.text.contains("Authentication failed"))
+    );
 
     // 2. Carbon Minor #2: [Switch to Local] failure shows Local Server, not stale remote host.
     let _ = view.begin_switch_to_local();
@@ -5162,13 +4905,18 @@ fn test_carbon_review_edit_url_cancel_open_settings_guard_and_local_host_label()
         String::new(),
         false,
     );
-    assert!(matches!(
-        view.active_modal,
-        ActiveModal::RemoteConnectFailed {
-            ref host_display,
-            ..
-        } if host_display == t(Language::En, StrKey::CommonLocalServer)
-    ));
+    let local_failed = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome
+        .modal
+        .unwrap();
+    assert!(
+        local_failed
+            .static_labels
+            .iter()
+            .any(|l| l.text.contains(t(Language::En, StrKey::CommonLocalServer)))
+    );
 }
 
 fn make_synth_cell(
@@ -5907,59 +5655,12 @@ fn test_nerd_symbol_borrowing_safety() {
 #[cfg(unix)]
 #[test]
 fn test_new_tab_action_sends_source_tab_id_only_when_active_tab_in_workspace() {
-    use dorat_core::local_ipc_endpoint;
-    use dorat_core::protocol::{read_ipc_frame, write_ipc_frame};
-
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "dorat-client-create-tab-src-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let sock_path = local_ipc_endpoint(&tmp_dir);
-    std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
-    let config_path = tmp_dir.join("config.toml");
-    std::fs::write(&config_path, "language = \"en\"\nfont_size = 13\n").unwrap();
-
-    let server_rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let listener = server_rt.block_on(async {
-        tokio::net::UnixListener::bind(&sock_path).expect("bind test uds")
-    });
-
-    let received_controls = Arc::new(std::sync::Mutex::new(Vec::<ClientControl>::new()));
-    let recv_ctrl_clone = Arc::clone(&received_controls);
-
-    let server_thread = std::thread::spawn(move || {
-        server_rt.block_on(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let _hello = read_ipc_frame(&mut stream).await.unwrap().unwrap();
-            let welcome = WireFrame::server_control(&ServerControl::Welcome {
-                protocol_version: PROTOCOL_VERSION,
-                vt_build_id: vt_build_id().to_string(),
-                server_version: "0.1.0".to_string(),
-                server_pid: 999,
-                server_instance_id: "inst-uds-create-tab".to_string(),
-                resize_pull_scrollback: true,
-                scrollback_max_bytes: 8 * 1024 * 1024,
-                continuation_max_bytes: 65536,
-                is_local: true,
-                conpty_fallback: false,
-                client_id: 1,
-                search_url_template: None,
-                auto_attached_tab_id: None,
-                server_os: None,
-                max_attachment_bytes: None,
-                theme: None,
-        host_config: None,
-            })
-            .unwrap();
-            write_ipc_frame(&mut stream, &welcome).await.unwrap();
-
-            let mut tab1 = make_tab("tab1", "ws1", "Shell");
-            tab1.cwd = Some("/tmp/ws1-proj".to_string());
-            let snap = WireFrame::server_control(&ServerControl::StateSnapshot {
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, english_config(), true, None);
+    let mut tab1 = make_tab("tab1", "ws1", "Shell");
+    tab1.cwd = Some("/tmp/ws1-proj".to_string());
+    let _ = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
                 workspaces: vec![
                     make_workspace("ws1", Some("Work"), &["tab1"]),
                     make_workspace("ws2", Some("Empty"), &[]),
@@ -5969,117 +5670,46 @@ fn test_new_tab_action_sends_source_tab_id_only_when_active_tab_in_workspace() {
                 active_workspace_id: Some("ws1".to_string()),
                 closed_tab_count: 0,
             })
-            .unwrap();
-            write_ipc_frame(&mut stream, &snap).await.unwrap();
-
-            while let Ok(Some(frame)) = read_ipc_frame(&mut stream).await {
-                if let Ok(Some(ctrl)) = frame.parse_client_control() {
-                    let stop = matches!(ctrl, ClientControl::ShutdownServer);
-                    recv_ctrl_clone.lock().unwrap().push(ctrl);
-                    if stop {
-                        break;
-                    }
-                }
-            }
-        });
-    });
-
-    let runtime = ClientRuntime::spawn(
-        Endpoint::Local {
-            state_dir: tmp_dir.clone(),
-        },
-        ClientKind::LocalDesktop,
-        config_path,
-        english_config(),
-        Arc::new(|| {}),
-    )
-    .expect("spawn runtime");
-
-    // Wait until initial StateSnapshot sets active workspace to ws1 and attaches tab1.
-    let mut ready = false;
-    for _ in 0..100 {
-        let _ = runtime.prepare_scene(
-            PlatformChrome::MacOs,
-            1024.0,
-            720.0,
-            2.0,
-            8.0,
-            16.0,
-            None,
-            0,
-            None,
-            false,
-        );
-        if runtime.active_workspace_id().as_deref() == Some("ws1") {
-            let ctrls = received_controls.lock().unwrap();
-            if ctrls.iter().any(|c| matches!(c, ClientControl::AttachTab { tab_id, .. } if tab_id == "tab1")) {
-                ready = true;
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(ready, "runtime did not attach tab1 in ws1");
+            .unwrap(),
+        )
+        .unwrap();
 
     // 1. Triggering New Tab when ws1 has active tab1 emits source_tab_id: Some("tab1").
-    runtime.create_tab();
-    let mut saw_ws1_create = false;
-    for _ in 0..100 {
-        let ctrls = received_controls.lock().unwrap();
-        if let Some(ClientControl::CreateTab {
-            workspace_id,
-            source_tab_id,
-            cwd,
+    let eff1 = view.execute(WindowCommand::NewTab {
+        source_tab_id: None,
+        custom_title: None,
+        initial_command: None,
+    });
+    assert!(eff1.outbound.iter().any(|f| matches!(
+        f.parse_client_control().ok().flatten(),
+        Some(ClientControl::CreateTab {
+            ref workspace_id,
+            ref source_tab_id,
+            ref cwd,
             ..
-        }) = ctrls.iter().find(|c| {
-            matches!(c, ClientControl::CreateTab { workspace_id, .. } if workspace_id == "ws1")
-        }) {
-            assert_eq!(workspace_id, "ws1");
-            assert_eq!(source_tab_id.as_deref(), Some("tab1"));
-            assert_eq!(cwd.as_deref(), Some("/tmp/ws1-proj"));
-            saw_ws1_create = true;
-            break;
-        }
-        drop(ctrls);
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(saw_ws1_create, "expected CreateTab for ws1");
+        }) if workspace_id == "ws1"
+            && source_tab_id.as_deref() == Some("tab1")
+            && cwd.as_deref() == Some("/tmp/ws1-proj")
+    )));
 
     // 2. Switch to empty workspace ws2 (viewed_tab_id = None), then trigger New Tab -> source_tab_id: None, cwd: None.
-    runtime.handle_hit_target(
-        HitTarget::PopoverItem(PopoverAction::SelectWorkspace("ws2".to_string())),
-        (1024.0, 720.0),
-        (8.0, 16.0),
-    );
-    assert_eq!(runtime.active_workspace_id().as_deref(), Some("ws2"));
-
-    runtime.create_tab();
-    let mut saw_ws2_create = false;
-    for _ in 0..100 {
-        let ctrls = received_controls.lock().unwrap();
-        if let Some(ClientControl::CreateTab {
-            workspace_id,
-            source_tab_id,
-            cwd,
+    let _ = view.handle_hit_target(HitTarget::PopoverItem(PopoverAction::SelectWorkspace(
+        "ws2".to_string(),
+    )));
+    let eff2 = view.execute(WindowCommand::NewTab {
+        source_tab_id: None,
+        custom_title: None,
+        initial_command: None,
+    });
+    assert!(eff2.outbound.iter().any(|f| matches!(
+        f.parse_client_control().ok().flatten(),
+        Some(ClientControl::CreateTab {
+            ref workspace_id,
+            source_tab_id: None,
+            cwd: None,
             ..
-        }) = ctrls.iter().find(|c| {
-            matches!(c, ClientControl::CreateTab { workspace_id, .. } if workspace_id == "ws2")
-        }) {
-            assert_eq!(workspace_id, "ws2");
-            assert_eq!(*source_tab_id, None);
-            assert_eq!(*cwd, None);
-            saw_ws2_create = true;
-            break;
-        }
-        drop(ctrls);
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(saw_ws2_create, "expected CreateTab for ws2");
-
-    runtime.request_shutdown_server();
-    drop(runtime);
-    let _ = server_thread.join();
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+        }) if workspace_id == "ws2"
+    )));
 }
 
 #[test]
@@ -6963,7 +6593,7 @@ fn new_tab_long_press_state_machine_and_zero_idle_timers() {
     let t0 = Instant::now();
 
     // 1. Short press arms timer, cancels cleanly when dragged away before 350ms.
-    assert!(view.begin_new_tab_press_at(t0, (800.0, 600.0), (8.0, 16.0)));
+    assert!(view.begin_new_tab_press_at(t0));
     assert_eq!(
         view.next_modal_timer_delay_ms_at(t0),
         Some(NEW_TAB_LONG_PRESS_DELAY.as_millis() as u64 + 1)
@@ -6972,23 +6602,41 @@ fn new_tab_long_press_state_machine_and_zero_idle_timers() {
     assert!(view.new_tab_press.is_none());
     assert_eq!(view.next_modal_timer_delay_ms_at(t0), None);
     let _ = view.tick_modal_timers_at(t0 + Duration::from_millis(400));
-    assert_eq!(view.active_popover, PopoverKind::None);
+    assert!(
+        view.build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+            .unwrap()
+            .chrome
+            .popover
+            .is_none()
+    );
 
     // 2. Hold past 350ms opens SshHosts popover and clears modal timer to None (zero idle).
-    assert!(view.begin_new_tab_press_at(t0, (800.0, 600.0), (8.0, 16.0)));
+    assert!(view.begin_new_tab_press_at(t0));
     let eff = view.tick_modal_timers_at(t0 + NEW_TAB_LONG_PRESS_DELAY);
     assert!(eff.actions.contains(&ClientAction::Redraw));
-    assert_eq!(view.active_popover, PopoverKind::SshHosts);
+    assert!(
+        view.build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+            .unwrap()
+            .chrome
+            .popover
+            .is_some_and(|p| p.kind == PopoverKind::SshHosts)
+    );
     assert!(view.new_tab_press.as_ref().unwrap().triggered_long_press);
     assert_eq!(view.next_modal_timer_delay_ms_at(t0 + NEW_TAB_LONG_PRESS_DELAY), None);
 
     // 3. Clicking `+` while SshHosts popover is already open closes it without arming timer.
-    assert!(!view.begin_new_tab_press_at(t0 + Duration::from_secs(1), (800.0, 600.0), (8.0, 16.0)));
-    assert_eq!(view.active_popover, PopoverKind::None);
+    assert!(!view.begin_new_tab_press_at(t0 + Duration::from_secs(1)));
+    assert!(
+        view.build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+            .unwrap()
+            .chrome
+            .popover
+            .is_none()
+    );
     assert!(view.new_tab_press.is_none());
 
     // 4. Focus loss cancels active press cleanly.
-    assert!(view.begin_new_tab_press_at(t0, (800.0, 600.0), (8.0, 16.0)));
+    assert!(view.begin_new_tab_press_at(t0));
     assert!(view.cancel_new_tab_press());
     assert!(!view.cancel_new_tab_press());
     assert!(view.new_tab_press.is_none());
@@ -7000,7 +6648,7 @@ fn test_notification_slot_tracked_and_withdrawn_on_focus_tab_switch_status_clear
     use dorat_core::workspace::{PaneRuntimeStatus, TaskState};
 
     let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
-    view.handle_server_frame(
+    let _ = view.handle_server_frame(
         WireFrame::server_control(&ServerControl::StateSnapshot {
             workspaces: vec![make_workspace("ws1", Some("Work"), &["t1", "t2"])],
             tabs: vec![make_tab("t1", "ws1", "codex"), make_tab("t2", "ws1", "build")],
@@ -7067,7 +6715,7 @@ fn test_notification_slot_tracked_and_withdrawn_on_focus_tab_switch_status_clear
     ])));
 
     // 3. Switching to t2 withdraws remaining task slot via pending_actions.
-    let _ = view.select_tab("t2".to_string(), (800.0, 600.0), (8.0, 16.0));
+    let _ = view.select_tab("t2".to_string());
     let pending = view.drain_pending_actions();
     assert!(pending.contains(&ClientAction::WithdrawNotifications(vec![
         "dorat-task-t2".to_string()
@@ -7130,8 +6778,8 @@ fn test_state_snapshot_tracks_closed_tab_count_and_tab_reopened_switches_request
         closed_tab_count: 2,
     })
     .unwrap();
-    requester.handle_server_frame(snap.clone()).unwrap();
-    other_win.handle_server_frame(snap).unwrap();
+    let _ = requester.handle_server_frame(snap.clone()).unwrap();
+    let _ = other_win.handle_server_frame(snap).unwrap();
     assert_eq!(requester.closed_tab_count, 2);
     assert_eq!(other_win.closed_tab_count, 2);
 
@@ -7144,8 +6792,8 @@ fn test_state_snapshot_tracks_closed_tab_count_and_tab_reopened_switches_request
         closed_tab_count: 1,
     })
     .unwrap();
-    requester.handle_server_frame(snap2.clone()).unwrap();
-    other_win.handle_server_frame(snap2).unwrap();
+    let _ = requester.handle_server_frame(snap2.clone()).unwrap();
+    let _ = other_win.handle_server_frame(snap2).unwrap();
 
     let eff = requester
         .handle_server_frame(
@@ -7250,10 +6898,26 @@ fn test_confirm_close_tab_structured_rows_and_auto_dismiss_when_tab_vanishes() {
 
     // When a subsequent StateSnapshot omits `t1`, the modal auto-dismisses cleanly.
     let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
-    let mut eff = dorat_client::ViewEffects::default();
-    view.replace_active_modal(modal, &mut eff);
-    assert!(matches!(view.active_modal, ActiveModal::ConfirmCloseTab { .. }));
-    view.handle_server_frame(
+    let _ = view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
+            tabs: vec![tab],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let _ = view.execute(WindowCommand::CloseTab(Some("t1".to_string())));
+    assert!(
+        view.build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+            .unwrap()
+            .chrome
+            .modal
+            .is_some()
+    );
+    let _ = view.handle_server_frame(
         WireFrame::server_control(&ServerControl::StateSnapshot {
             workspaces: vec![make_workspace("ws1", Some("Work"), &[])],
             tabs: vec![],
@@ -7264,14 +6928,18 @@ fn test_confirm_close_tab_structured_rows_and_auto_dismiss_when_tab_vanishes() {
         .unwrap(),
     )
     .unwrap();
-    assert!(matches!(view.active_modal, ActiveModal::None));
+    assert!(
+        view.build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+            .unwrap()
+            .chrome
+            .modal
+            .is_none()
+    );
 }
 
 #[test]
 fn cursor_breathing_alpha_saver_downgrade_and_zero_idle_timers() {
-    use dorat_client::{
-        ActiveModal, PopoverKind, cursor_alpha_at, effective_cursor_step_ms,
-    };
+    use dorat_client::{cursor_alpha_at, effective_cursor_step_ms};
     use dorat_core::config::CursorBlinkMode;
     use dorat_core::power::PowerTier;
 
@@ -7293,7 +6961,7 @@ fn cursor_breathing_alpha_saver_downgrade_and_zero_idle_timers() {
     };
     let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
     let now = Instant::now();
-    view.handle_server_frame(
+    let _ = view.handle_server_frame(
         WireFrame::server_control(&ServerControl::StateSnapshot {
             workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
             tabs: vec![make_tab("t1", "ws1", "shell")],
@@ -7304,7 +6972,7 @@ fn cursor_breathing_alpha_saver_downgrade_and_zero_idle_timers() {
         .unwrap(),
     )
     .unwrap();
-    view.handle_server_frame(WireFrame::FormatterSync {
+    let _ = view.handle_server_frame(WireFrame::FormatterSync {
         tab_id: "t1".to_string(),
         sync_id: 1,
         seq: 1,
@@ -7336,26 +7004,18 @@ fn cursor_breathing_alpha_saver_downgrade_and_zero_idle_timers() {
 
     // Popover open (P2-2) => pauses blink
     view.focused = true;
-    view.active_popover = PopoverKind::SshHosts;
+    let _ = view.execute(WindowCommand::ToggleSshPopover);
     assert_eq!(view.next_animation_delay_ms_at(now), None);
     assert_eq!(view.status_anim_signature_at(now), 0);
 
-    // Modal open => pauses blink
-    view.active_popover = PopoverKind::None;
-    let mut eff = dorat_client::ViewEffects::default();
-    view.replace_active_modal(
-        ActiveModal::Notice {
-            title: "t".to_string(),
-            message: "m".to_string(),
-        },
-        &mut eff,
-    );
+    // Modal open => pauses blink (mutual exclusion automatically closes popover)
+    let _ = view.execute(WindowCommand::OpenSettings(None));
     assert_eq!(view.next_animation_delay_ms_at(now), None);
     assert_eq!(view.status_anim_signature_at(now), 0);
-    view.replace_active_modal(ActiveModal::None, &mut eff);
+    let _ = view.handle_hit_target(HitTarget::ModalItem(ModalAction::Close));
 
     // DECTCEM hidden cursor (\x1b[?25l) => pauses blink
-    view.handle_server_frame(WireFrame::PtyOutput {
+    let _ = view.handle_server_frame(WireFrame::PtyOutput {
         tab_id: "t1".to_string(),
         seq: 2,
         data: Bytes::from_static(b"\x1b[?25l"),
@@ -7372,7 +7032,7 @@ fn power_tier_saver_doubles_status_anim_interval() {
     let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
     let mut tab = make_tab("t1", "ws1", "codex");
     tab.agent_status = TabAgentStatus::Working;
-    view.handle_server_frame(
+    let _ = view.handle_server_frame(
         WireFrame::server_control(&ServerControl::StateSnapshot {
             workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
             tabs: vec![tab],
@@ -7395,7 +7055,7 @@ fn smooth_scroll_overscan_clip_dirty_threshold_and_hard_clamp() {
         ..Config::default()
     };
     let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
-    view.handle_server_frame(
+    let _ = view.handle_server_frame(
         WireFrame::server_control(&ServerControl::StateSnapshot {
             workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
             tabs: vec![make_tab("t1", "ws1", "shell")],
@@ -7412,7 +7072,7 @@ fn smooth_scroll_overscan_clip_dirty_threshold_and_hard_clamp() {
     for i in 0..40 {
         lines.push_str(&format!("line-{i:02}\r\n"));
     }
-    view.handle_server_frame(WireFrame::FormatterSync {
+    let _ = view.handle_server_frame(WireFrame::FormatterSync {
         tab_id: "t1".to_string(),
         sync_id: 1,
         seq: 1,
@@ -7473,7 +7133,7 @@ fn smooth_scroll_overscan_clip_dirty_threshold_and_hard_clamp() {
 
     // 6. Entering alt-screen disables smooth scroll and zeroes offset.
     assert!(view.on_scroll_px(6.0, 16.0));
-    view.handle_server_frame(WireFrame::PtyOutput {
+    let _ = view.handle_server_frame(WireFrame::PtyOutput {
         tab_id: "t1".to_string(),
         seq: 2,
         data: Bytes::from_static(b"\x1b[?1049h"),
@@ -7658,7 +7318,7 @@ fn test_subrow_smooth_scroll_aligns_url_hover_and_selection_hit_test() {
         ..Config::default()
     };
     let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
-    view.handle_server_frame(
+    let _ = view.handle_server_frame(
         WireFrame::server_control(&ServerControl::StateSnapshot {
             workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
             tabs: vec![make_tab("t1", "ws1", "shell")],
@@ -7680,7 +7340,7 @@ fn test_subrow_smooth_scroll_aligns_url_hover_and_selection_hit_test() {
             lines.push_str(&format!("plain-row-{i:02}\r\n"));
         }
     }
-    view.handle_server_frame(WireFrame::FormatterSync {
+    let _ = view.handle_server_frame(WireFrame::FormatterSync {
         tab_id: "t1".to_string(),
         sync_id: 1,
         seq: 1,
@@ -7765,7 +7425,7 @@ fn test_subrow_overscan_strip_does_not_hit_clamped_row0_url_and_decomposed_graph
         ..Config::default()
     };
     let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
-    view.handle_server_frame(
+    let _ = view.handle_server_frame(
         WireFrame::server_control(&ServerControl::StateSnapshot {
             workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
             tabs: vec![make_tab("t1", "ws1", "shell")],
@@ -7784,7 +7444,7 @@ fn test_subrow_overscan_strip_does_not_hit_clamped_row0_url_and_decomposed_graph
             lines.push_str(&format!("filler-{i:02}\r\n"));
         }
     }
-    view.handle_server_frame(WireFrame::FormatterSync {
+    let _ = view.handle_server_frame(WireFrame::FormatterSync {
         tab_id: "t1".to_string(),
         sync_id: 1,
         seq: 1,
@@ -7896,7 +7556,7 @@ fn smooth_scroll_tab_switch_pty_clear_and_discrete_wheel_never_leave_bottom_gap(
         code: 1,
         signal: None,
     };
-    view.handle_server_frame(
+    let _ = view.handle_server_frame(
         WireFrame::server_control(&ServerControl::StateSnapshot {
             workspaces: vec![make_workspace("ws1", Some("Work"), &["t1", "t2"])],
             tabs: vec![make_tab("t1", "ws1", "agy"), t2],
@@ -7914,7 +7574,7 @@ fn smooth_scroll_tab_switch_pty_clear_and_discrete_wheel_never_leave_bottom_gap(
     for i in 0..60 {
         lines.push_str(&format!("agy-line-{i:02}\r\n"));
     }
-    view.handle_server_frame(WireFrame::FormatterSync {
+    let _ = view.handle_server_frame(WireFrame::FormatterSync {
         tab_id: "t1".to_string(),
         sync_id: 1,
         seq: 1,
@@ -7955,7 +7615,7 @@ fn smooth_scroll_tab_switch_pty_clear_and_discrete_wheel_never_leave_bottom_gap(
     assert!(view.on_scroll_px(cell_h_px, cell_h_px));
     assert!(view.on_scroll_px(-20.0, cell_h_px));
     assert!((view.active_scroll_offset_px() + 20.0).abs() < 1e-4);
-    view.handle_server_frame(WireFrame::PtyOutput {
+    let _ = view.handle_server_frame(WireFrame::PtyOutput {
         tab_id: "t1".to_string(),
         seq: 2,
         data: Bytes::from_static(b"\x1b[3J"),
@@ -7986,7 +7646,7 @@ fn smooth_scroll_tab_switch_pty_clear_and_discrete_wheel_never_leave_bottom_gap(
     for i in 0..50 {
         more.push_str(&format!("agy-more-{i:02}\r\n"));
     }
-    view.handle_server_frame(WireFrame::PtyOutput {
+    let _ = view.handle_server_frame(WireFrame::PtyOutput {
         tab_id: "t1".to_string(),
         seq: 3,
         data: Bytes::from(more),
@@ -7995,8 +7655,8 @@ fn smooth_scroll_tab_switch_pty_clear_and_discrete_wheel_never_leave_bottom_gap(
     assert!(view.on_scroll_px(cell_h_px, cell_h_px));
     assert!(view.on_scroll_wheel_smooth(-20.0, cell_h_px, now));
     assert!(view.active_scroll_offset_px() < 0.0);
-    let _ = view.select_tab("t2".to_string(), (960.0, 600.0), (8.0, 15.5));
-    let _ = view.select_tab("t1".to_string(), (960.0, 600.0), (8.0, 15.5));
+    let _ = view.select_tab("t2".to_string());
+    let _ = view.select_tab("t1".to_string());
     assert!(
         view.active_scroll_offset_px().abs() < 1e-4,
         "switching tabs must clear residual scroll_offset_px; got {}",
@@ -8010,126 +7670,90 @@ fn smooth_scroll_tab_switch_pty_clear_and_discrete_wheel_never_leave_bottom_gap(
 }
 
 #[test]
-fn tab_workspace_reopen_and_close_fallback_adjust_exit_banner_viewport_without_row_wobble() {
-    let cfg = Config {
-        ui_font_size: 13.0,
-        ..Config::default()
-    };
-    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
-    let mut exited = make_tab("t_exited", "ws1", "exited");
-    exited.exit_state = TabExitState::ExitedAbnormal {
-        code: 1,
-        signal: None,
-    };
-    let live = make_tab("t_live", "ws1", "agy");
-    let ws2_live = make_tab("t_ws2", "ws2", "ws2-agy");
-    let mut ws2_exited = make_tab("t_ws2_exited", "ws2", "ws2-exited");
-    ws2_exited.exit_state = TabExitState::ExitedAbnormal {
-        code: 2,
-        signal: None,
-    };
-    let mut ws2 = make_workspace("ws2", Some("Other"), &["t_ws2", "t_ws2_exited"]);
-    ws2.last_active_tab_id = Some("t_ws2_exited".to_string());
+fn test_viewport_geometry_dpi_matrix_inverse_of_min_window_size() {
+    let metrics = TopBarMetrics::for_ui_font_size(13.0, false);
+    for &dpi_scale in &[1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+        for &(cell_w_pt, cell_h_pt) in &[(8.0_f32, 16.0_f32), (8.5, 17.5), (10.0, 21.0)] {
+            for &has_exit_banner in &[false, true] {
+                let (min_w_pt, min_h_pt) =
+                    min_desktop_window_size(metrics, cell_w_pt, cell_h_pt, has_exit_banner);
+                let exact = ViewportGeometry {
+                    window_size_pt: (min_w_pt, min_h_pt),
+                    cell_size_pt: (cell_w_pt, cell_h_pt),
+                    dpi_scale,
+                };
+                assert_eq!(
+                    exact.terminal_viewport_pt(metrics, has_exit_banner),
+                    (80.0 * cell_w_pt, 25.0 * cell_h_pt),
+                    "terminal_viewport_pt must invert min_desktop_window_size at {dpi_scale}x"
+                );
+                assert_eq!(
+                    exact.desktop_grid_size(metrics, has_exit_banner),
+                    (80, 25),
+                    "desktop_grid_size must invert min_desktop_window_size at {dpi_scale}x"
+                );
 
-    view.handle_server_frame(
-        WireFrame::server_control(&ServerControl::StateSnapshot {
-            workspaces: vec![make_workspace("ws1", Some("Work"), &["t_live", "t_exited"]), ws2],
-            tabs: vec![live.clone(), exited.clone(), ws2_live.clone(), ws2_exited.clone()],
-            tab_sizes: BTreeMap::new(),
-            active_workspace_id: Some("ws1".to_string()),
-            closed_tab_count: 1,
-        })
-        .unwrap(),
-    )
-    .unwrap();
+                // Smaller-than-minimum windows still clamp to the 80x25 unscaled floor.
+                let undersized = ViewportGeometry {
+                    window_size_pt: (min_w_pt - cell_w_pt * 3.0, min_h_pt - cell_h_pt * 2.0),
+                    cell_size_pt: (cell_w_pt, cell_h_pt),
+                    dpi_scale,
+                };
+                assert_eq!(
+                    undersized.desktop_grid_size(metrics, has_exit_banner),
+                    (80, 25),
+                    "80x25 floor must hold below min window size at {dpi_scale}x"
+                );
 
-    // Window fits exactly 30 rows without exit banner and 29 rows with exit banner (cell_h = 29.5pt).
-    let banner_h = view.metrics.exit_banner_h_pt;
-    let cell_pt = (13.0_f32, 29.5_f32);
-    let full_vp_pt = (1650.0_f32, 30.0 * cell_pt.1 + 5.0);
-    let banner_vp_pt = (full_vp_pt.0, full_vp_pt.1 - banner_h);
-    assert_eq!((full_vp_pt.1 / cell_pt.1).floor() as u16, 30);
-    assert_eq!((banner_vp_pt.1 / cell_pt.1).floor() as u16, 29);
+                // Windows physical-px ceil-rounded minimum also yields exactly 80x25.
+                let win_min_w_pt = (min_w_pt * dpi_scale).ceil() / dpi_scale;
+                let win_min_h_pt = (min_h_pt * dpi_scale).ceil() / dpi_scale;
+                let rounded = ViewportGeometry {
+                    window_size_pt: (win_min_w_pt, win_min_h_pt),
+                    cell_size_pt: (cell_w_pt, cell_h_pt),
+                    dpi_scale,
+                };
+                assert_eq!(
+                    rounded.desktop_grid_size(metrics, has_exit_banner),
+                    (80, 25),
+                    "DPI-rounded minimum must yield 80x25 at {dpi_scale}x"
+                );
+            }
+        }
+    }
+}
 
-    // Build a 2x Retina scene so macOS keeps logical-pt view units (scale=1.0 for banner delta).
-    let _ = view
-        .build_scene_at_scaled(
-            PlatformChrome::MacOs,
-            1683.0,
-            953.0,
-            2.0,
-            cell_pt.0,
-            cell_pt.1,
-            None,
-            Instant::now(),
-        )
-        .unwrap();
+#[test]
+fn test_viewport_geometry_exit_banner_transition_matrix_without_row_wobble() {
+    for &(platform, dpi_scale) in &[
+        (PlatformChrome::MacOs, 1.0_f32),
+        (PlatformChrome::Windows, 1.5_f32),
+    ] {
+        let cfg = Config {
+            ui_font_size: 13.0,
+            ..Config::default()
+        };
+        let is_macos = platform == PlatformChrome::MacOs;
+        let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, is_macos, None);
+        let mut exited = make_tab("t_exited", "ws1", "exited");
+        exited.exit_state = TabExitState::ExitedAbnormal {
+            code: 1,
+            signal: None,
+        };
+        let live = make_tab("t_live", "ws1", "agy");
+        let ws2_live = make_tab("t_ws2", "ws2", "ws2-agy");
+        let mut ws2_exited = make_tab("t_ws2_exited", "ws2", "ws2-exited");
+        ws2_exited.exit_state = TabExitState::ExitedAbnormal {
+            code: 2,
+            signal: None,
+        };
+        let mut ws2 = make_workspace("ws2", Some("Other"), &["t_ws2", "t_ws2_exited"]);
+        ws2.last_active_tab_id = Some("t_ws2_exited".to_string());
 
-    // Focus and switch to the exited tab with its banner-reduced viewport (29 rows).
-    let _ = view.on_focus_change(true, full_vp_pt, cell_pt);
-    let _ = view.select_tab("t_exited".to_string(), banner_vp_pt, cell_pt);
-    assert!(view.active_tab_has_exit_banner());
-    assert!(view.workspace_target_tab_has_exit_banner("ws2"));
-    assert!(!view.workspace_target_tab_has_exit_banner("ws1"));
-
-    // 1. Keyboard/index switch (`Cmd+1` -> `viewport_metrics_for_tab("t_live")`) must restore full
-    //    30 rows immediately on AttachTab instead of emitting a stale 29-row resize wobble.
-    let (live_vp, live_cell) = view.viewport_metrics_for_tab("t_live");
-    assert!((live_vp.1 - full_vp_pt.1).abs() < 0.01);
-    let out = view.select_tab("t_live".to_string(), live_vp, live_cell);
-    let attach_rows = out.iter().find_map(|f| match f.parse_client_control().ok()? {
-        Some(ClientControl::AttachTab { tab_id, rows, .. }) if tab_id == "t_live" => rows,
-        _ => None,
-    });
-    assert_eq!(attach_rows, Some(30), "Cmd+1 from exited tab must attach live tab at 30 rows");
-    assert!(!view.active_tab_has_exit_banner());
-
-    // 2. Switch back to exited tab (29 rows), then receive `TabReopened` for a fresh live tab:
-    //    reopened tab must attach at 30 rows, never inheriting the exited tab's 29 rows.
-    let _ = view.select_tab("t_exited".to_string(), banner_vp_pt, cell_pt);
-    let reopened = make_tab("t_reopened", "ws1", "reopened");
-    view.handle_server_frame(
-        WireFrame::server_control(&ServerControl::StateSnapshot {
-            workspaces: vec![make_workspace(
-                "ws1",
-                Some("Work"),
-                &["t_live", "t_exited", "t_reopened"],
-            )],
-            tabs: vec![live.clone(), exited.clone(), reopened],
-            tab_sizes: BTreeMap::new(),
-            active_workspace_id: Some("ws1".to_string()),
-            closed_tab_count: 0,
-        })
-        .unwrap(),
-    )
-    .unwrap();
-    let eff = view
-        .handle_server_frame(
-            WireFrame::server_control(&ServerControl::TabReopened {
-                workspace_id: "ws1".to_string(),
-                tab_id: "t_reopened".to_string(),
-                closed_tab_count: 0,
-            })
-            .unwrap(),
-        )
-        .unwrap();
-    let reopen_rows = eff
-        .outbound
-        .iter()
-        .find_map(|f| match f.parse_client_control().ok()? {
-            Some(ClientControl::AttachTab { tab_id, rows, .. }) if tab_id == "t_reopened" => rows,
-            _ => None,
-        });
-    assert_eq!(reopen_rows, Some(30), "TabReopened from exited tab must attach at 30 rows");
-
-    // 3. Switch back to exited tab (29 rows), then close it via StateSnapshot fallback to `t_live`:
-    //    auto-attach for fallback `t_live` must use banner-adjusted 30 rows, not stale 29 rows.
-    let _ = view.select_tab("t_exited".to_string(), banner_vp_pt, cell_pt);
-    let close_eff = view
-        .handle_server_frame(
+        let _ = view.handle_server_frame(
             WireFrame::server_control(&ServerControl::StateSnapshot {
-                workspaces: vec![make_workspace("ws1", Some("Work"), &["t_live"])],
-                tabs: vec![live],
+                workspaces: vec![make_workspace("ws1", Some("Work"), &["t_live", "t_exited"]), ws2.clone()],
+                tabs: vec![live.clone(), exited.clone(), ws2_live.clone(), ws2_exited.clone()],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: Some("ws1".to_string()),
                 closed_tab_count: 1,
@@ -8137,33 +7761,74 @@ fn tab_workspace_reopen_and_close_fallback_adjust_exit_banner_viewport_without_r
             .unwrap(),
         )
         .unwrap();
-    let fallback_rows = close_eff
-        .outbound
-        .iter()
-        .find_map(|f| match f.parse_client_control().ok()? {
-            Some(ClientControl::AttachTab { tab_id, rows, .. }) if tab_id == "t_live" => rows,
-            _ => None,
-        });
-    assert_eq!(
-        fallback_rows,
-        Some(30),
-        "closing an exited tab must fallback-attach the live tab at 30 rows"
-    );
 
-    // 4. Windows physical-pixel scaling: at 1.5x DPI, banner adjustment scales by `dpi_scale`.
-    let mut win_view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), false, None);
-    let win_banner_px = win_view.metrics.exit_banner_h_pt * 1.5;
-    let mut win_exited = make_tab("w_exited", "ws1", "exited");
-    win_exited.exit_state = TabExitState::ExitedAbnormal {
-        code: 1,
-        signal: None,
-    };
-    let win_live = make_tab("w_live", "ws1", "live");
-    win_view
-        .handle_server_frame(
+        let metrics = TopBarMetrics::for_ui_font_size(13.0, is_macos);
+        let cell_pt = (13.0_f32, 29.5_f32);
+        let vp_h_full = 30.0 * cell_pt.1 + 5.0;
+        let win_h_pt = vp_h_full
+            + metrics.height_pt
+            + TERMINAL_TOP_PADDING_PT
+            + TERMINAL_BOTTOM_PADDING_PT;
+        let geom = ViewportGeometry {
+            window_size_pt: (1650.0 + TERMINAL_SIDE_PADDING_PT * 2.0, win_h_pt),
+            cell_size_pt: cell_pt,
+            dpi_scale,
+        };
+        assert_eq!(geom.desktop_grid_size(metrics, false), (126, 30));
+        assert_eq!(geom.desktop_grid_size(metrics, true), (126, 29));
+        let expected_cw = (cell_pt.0 * dpi_scale).round().max(1.0) as u32;
+        let expected_ch = (cell_pt.1 * dpi_scale).round().max(1.0) as u32;
+
+        view.set_viewport_geometry(geom);
+        let full_vp_px = (1650.0 * dpi_scale, vp_h_full * dpi_scale);
+        let cell_px = (cell_pt.0 * dpi_scale, cell_pt.1 * dpi_scale);
+        let _ = view.on_focus_change(true, full_vp_px, cell_px);
+
+        let attach_info = |frames: &[WireFrame], target: &str| {
+            frames.iter().find_map(|f| match f.parse_client_control().ok()? {
+                Some(ClientControl::AttachTab {
+                    tab_id,
+                    rows,
+                    cell_w_px,
+                    cell_h_px,
+                    ..
+                }) if tab_id == target => Some((rows, cell_w_px, cell_h_px)),
+                _ => None,
+            })
+        };
+
+        // tab: live -> exited (29) -> live (30)
+        assert_eq!(
+            attach_info(&view.select_tab("t_exited".to_string()), "t_exited"),
+            Some((Some(29), Some(expected_cw), Some(expected_ch)))
+        );
+        assert!(view.active_tab_has_exit_banner());
+        assert_eq!(
+            attach_info(&view.select_tab("t_live".to_string()), "t_live"),
+            Some((Some(30), Some(expected_cw), Some(expected_ch)))
+        );
+        assert!(!view.active_tab_has_exit_banner());
+
+        // workspace: ws1(live, 30) -> ws2(target exited, 29) -> ws1(live, 30)
+        assert_eq!(
+            attach_info(&view.select_workspace("ws2".to_string()), "t_ws2_exited"),
+            Some((Some(29), Some(expected_cw), Some(expected_ch)))
+        );
+        assert_eq!(
+            attach_info(&view.select_workspace("ws1".to_string()), "t_live"),
+            Some((Some(30), Some(expected_cw), Some(expected_ch)))
+        );
+
+        // reopen from exited tab (29) -> fresh live tab attaches at 30 rows
+        let _ = view.select_tab("t_exited".to_string());
+        let reopened = make_tab("t_reopened", "ws1", "reopened");
+        let _ = view.handle_server_frame(
             WireFrame::server_control(&ServerControl::StateSnapshot {
-                workspaces: vec![make_workspace("ws1", Some("Work"), &["w_live", "w_exited"])],
-                tabs: vec![win_live, win_exited],
+                workspaces: vec![
+                    make_workspace("ws1", Some("Work"), &["t_live", "t_exited", "t_reopened"]),
+                    ws2.clone(),
+                ],
+                tabs: vec![live.clone(), exited.clone(), reopened, ws2_live.clone(), ws2_exited.clone()],
                 tab_sizes: BTreeMap::new(),
                 active_workspace_id: Some("ws1".to_string()),
                 closed_tab_count: 0,
@@ -8171,27 +7836,419 @@ fn tab_workspace_reopen_and_close_fallback_adjust_exit_banner_viewport_without_r
             .unwrap(),
         )
         .unwrap();
-    let _ = win_view
+        let reopen_eff = view
+            .handle_server_frame(
+                WireFrame::server_control(&ServerControl::TabReopened {
+                    workspace_id: "ws1".to_string(),
+                    tab_id: "t_reopened".to_string(),
+                    closed_tab_count: 0,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            attach_info(&reopen_eff.outbound, "t_reopened"),
+            Some((Some(30), Some(expected_cw), Some(expected_ch)))
+        );
+
+        // exit + restart via StateSnapshot transitions: live (30) -> exited (29) -> restarted (30)
+        let mut exited_live = live.clone();
+        exited_live.exit_state = TabExitState::ExitedAbnormal {
+            code: 9,
+            signal: None,
+        };
+        let _ = view.select_tab("t_live".to_string());
+        let _ = view.handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws1", Some("Work"), &["t_live", "t_exited"]), ws2.clone()],
+                tabs: vec![exited_live, exited.clone(), ws2_live.clone(), ws2_exited.clone()],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws1".to_string()),
+                closed_tab_count: 0,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(view.active_tab_has_exit_banner());
+        let fit_exited = view.manual_fit();
+        let exited_fit_rows = fit_exited.iter().find_map(|f| match f.parse_client_control().ok()? {
+            Some(ClientControl::ResizeTab { rows, .. }) => Some(rows),
+            _ => None,
+        });
+        assert_eq!(exited_fit_rows, Some(29));
+        let _ = view.handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws1", Some("Work"), &["t_live", "t_exited"]), ws2],
+                tabs: vec![live.clone(), exited.clone(), ws2_live, ws2_exited],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws1".to_string()),
+                closed_tab_count: 0,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!view.active_tab_has_exit_banner());
+        let fit_restarted = view.manual_fit();
+        let restarted_fit_rows = fit_restarted.iter().find_map(|f| match f.parse_client_control().ok()? {
+            Some(ClientControl::ResizeTab { rows, .. }) => Some(rows),
+            _ => None,
+        });
+        assert_eq!(restarted_fit_rows, Some(30));
+
+        // close exited tab fallback -> live tab attaches at 30 rows
+        let _ = view.select_tab("t_exited".to_string());
+        let close_eff = view
+            .handle_server_frame(
+                WireFrame::server_control(&ServerControl::StateSnapshot {
+                    workspaces: vec![make_workspace("ws1", Some("Work"), &["t_live"])],
+                    tabs: vec![live],
+                    tab_sizes: BTreeMap::new(),
+                    active_workspace_id: Some("ws1".to_string()),
+                    closed_tab_count: 1,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            attach_info(&close_eff.outbound, "t_live"),
+            Some((Some(30), Some(expected_cw), Some(expected_ch)))
+        );
+
+        // build_scene_at_scaled never clobbers viewport_geometry
+        let before_geom = view.viewport_geometry();
+        let _ = view
+            .build_scene_at_scaled(platform, 1200.0, 800.0, 2.0, 8.0, 16.0, None, Instant::now())
+            .unwrap();
+        assert_eq!(view.viewport_geometry(), before_geom);
+    }
+}
+
+fn exited_banner_view(config: Config, geom: ViewportGeometry) -> WindowSessionView {
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, config, false, None);
+    let mut exited = make_tab("t_exited", "ws1", "exited");
+    exited.exit_state = TabExitState::ExitedAbnormal {
+        code: 1,
+        signal: None,
+    };
+    let _ = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws1", Some("Work"), &["t_exited"])],
+                tabs: vec![exited],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws1".to_string()),
+                closed_tab_count: 0,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(view.active_tab_has_exit_banner());
+    view.set_viewport_geometry(geom);
+    view
+}
+
+fn banner_test_geometry(dpi_scale: f32) -> ViewportGeometry {
+    let metrics = TopBarMetrics::for_ui_font_size(13.0, false);
+    let cell_pt = (13.0_f32, 29.5_f32);
+    let vp_h_full = 30.0 * cell_pt.1 + 5.0;
+    let geom = ViewportGeometry {
+        window_size_pt: (
+            1650.0 + TERMINAL_SIDE_PADDING_PT * 2.0,
+            vp_h_full + metrics.height_pt + TERMINAL_TOP_PADDING_PT + TERMINAL_BOTTOM_PADDING_PT,
+        ),
+        cell_size_pt: cell_pt,
+        dpi_scale,
+    };
+    assert_eq!(geom.desktop_grid_size(metrics, false).1, 30);
+    assert_eq!(geom.desktop_grid_size(metrics, true).1, 29);
+    geom
+}
+
+#[test]
+fn regression_stale_banner_windows_plus_button_creates_unbannered_grid() {
+    let mut view = exited_banner_view(Config::default(), banner_test_geometry(1.5));
+    assert!(view.begin_new_tab_press_at(Instant::now()));
+    let (handled, eff) = view.end_new_tab_press(HitTarget::NewTabButton);
+    assert!(handled);
+    assert!(eff.outbound.iter().any(|f| matches!(
+        f.parse_client_control().ok().flatten(),
+        Some(ClientControl::CreateTab { rows: Some(30), .. })
+    )));
+}
+
+#[test]
+fn regression_stale_banner_tab_context_menu_new_creates_unbannered_grid() {
+    let mut view = exited_banner_view(Config::default(), banner_test_geometry(1.5));
+    assert!(view.open_tab_context_menu("t_exited", 100.0, 20.0));
+    let eff = view.handle_hit_target(HitTarget::ContextMenuItem(
+        dorat_client::ContextMenuAction::TabNew,
+    ));
+    assert!(eff.outbound.iter().any(|f| matches!(
+        f.parse_client_control().ok().flatten(),
+        Some(ClientControl::CreateTab { rows: Some(30), .. })
+    )));
+}
+
+#[test]
+fn regression_stale_banner_ssh_quick_connect_creates_unbannered_grid() {
+    let mut cfg = Config::default();
+    cfg.ssh_hosts.push(dorat_core::config::SshHostConfig {
+        title: "Prod".to_string(),
+        command: "ssh prod".to_string(),
+    });
+    let mut view = exited_banner_view(cfg, banner_test_geometry(1.5));
+    let eff = view.handle_hit_target(HitTarget::PopoverItem(PopoverAction::ConnectSshHost(0)));
+    assert!(eff.outbound.iter().any(|f| matches!(
+        f.parse_client_control().ok().flatten(),
+        Some(ClientControl::CreateTab {
+            rows: Some(30),
+            initial_command: Some(ref cmd),
+            ..
+        }) if cmd == "ssh prod"
+    )));
+}
+
+#[test]
+fn regression_stale_banner_programmatic_create_tab_and_workspace_unbannered_grid() {
+    let mut view = exited_banner_view(Config::default(), banner_test_geometry(1.5));
+    let tab_eff = view.execute(WindowCommand::NewTab {
+        source_tab_id: None,
+        custom_title: None,
+        initial_command: None,
+    });
+    let ws_eff = view.execute(WindowCommand::CreateWorkspace);
+    assert!(tab_eff.outbound.iter().any(|f| matches!(
+        f.parse_client_control().ok().flatten(),
+        Some(ClientControl::CreateTab { rows: Some(30), .. })
+    )));
+    assert!(ws_eff.outbound.iter().any(|f| matches!(
+        f.parse_client_control().ok().flatten(),
+        Some(ClientControl::CreateWorkspace { rows: Some(30), .. })
+    )));
+}
+
+#[test]
+fn regression_stale_banner_windows_hidpi_modal_page_scroll_uses_logical_center() {
+    let mut view = exited_banner_view(
+        Config::default(),
+        ViewportGeometry {
+            window_size_pt: (900.0, 560.0),
+            cell_size_pt: (8.0, 16.0),
+            dpi_scale: 2.0,
+        },
+    );
+    let _ = view.handle_hit_target(HitTarget::SettingsButton);
+    let _ = view.handle_hit_target(HitTarget::ModalItem(ModalAction::SelectSettingsCategory(
+        SettingsCategory::Appearance,
+    )));
+    let before = view
         .build_scene_at_scaled(
             PlatformChrome::Windows,
-            1200.0,
-            800.0,
-            1.5,
-            12.0,
-            24.0,
+            900.0,
+            560.0,
+            2.0,
+            8.0,
+            16.0,
             None,
             Instant::now(),
         )
         .unwrap();
-    let win_cell_px = (18.0_f32, 36.0_f32);
-    let win_full_px = (1800.0_f32, 30.0 * win_cell_px.1 + 6.0);
-    let win_banner_vp_px = (win_full_px.0, win_full_px.1 - win_banner_px);
-    let _ = win_view.select_tab("w_exited".to_string(), win_banner_vp_px, win_cell_px);
-    let (win_adjusted_vp, _) = win_view.viewport_metrics_for_tab("w_live");
+    let scroll_before = before.chrome.modal.as_ref().map(|m| m.scroll_y).unwrap_or(0.0);
+    let (outcome, _) = view.handle_key_down(KeyDownInput {
+        mods: dorat_core::keybindings::KeyMods::NONE,
+        key: dorat_core::keybindings::KeyCode::PageDown,
+        is_macos: false,
+        has_marked_text: false,
+        key_input: None,
+    });
+    assert_eq!(outcome, KeyOutcome::Consumed);
+    let after = view
+        .build_scene_at_scaled(
+            PlatformChrome::Windows,
+            900.0,
+            560.0,
+            2.0,
+            8.0,
+            16.0,
+            None,
+            Instant::now(),
+        )
+        .unwrap();
+    let scroll_after = after.chrome.modal.as_ref().map(|m| m.scroll_y).unwrap_or(0.0);
     assert!(
-        (win_adjusted_vp.1 - win_full_px.1).abs() < 0.05,
-        "Windows physical-px banner delta must scale by 1.5x DPI: got {} vs expected {}",
-        win_adjusted_vp.1,
-        win_full_px.1
+        scroll_after > scroll_before,
+        "Windows 2.0x HiDPI PageDown must scroll centered modal (before={scroll_before}, after={scroll_after})"
     );
+}
+
+#[test]
+fn test_settings_save_emits_commit_config_without_config_changed_until_commit_succeeds() {
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, english_config(), true, None);
+    let initial_size = view.local_config.font_size;
+    let eff = view.handle_hit_target(HitTarget::ModalItem(ModalAction::FontSizeIncrease));
+    assert!(
+        !eff.actions
+            .iter()
+            .any(|a| matches!(a, ClientAction::ConfigChanged(_))),
+        "save must not emit ConfigChanged before off-lock disk commit completes"
+    );
+    assert_eq!(view.local_config.font_size, initial_size);
+    let commit = eff
+        .runtime_ops
+        .into_iter()
+        .find_map(|op| match op {
+            RuntimeOp::CommitConfig(c) => Some(c),
+            _ => None,
+        })
+        .expect("save must emit RuntimeOp::CommitConfig");
+
+    // Failed write leaves config untouched and never emits ConfigChanged.
+    let fail_eff = view.complete_config_commit(
+        commit.clone(),
+        Err(dorat_core::config::ConfigWriteError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "read-only disk",
+        ))),
+    );
+    assert!(
+        !fail_eff
+            .actions
+            .iter()
+            .any(|a| matches!(a, ClientAction::ConfigChanged(_)))
+    );
+    assert_eq!(view.local_config.font_size, initial_size);
+    assert!(
+        view.status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("read-only disk"))
+    );
+
+    // Succeeded write applies patches and emits ConfigChanged.
+    let ok_eff = view.complete_config_commit(commit, Ok(()));
+    assert!(
+        (view.local_config.font_size - (initial_size + 1.0)).abs() < 0.01
+    );
+    assert!(ok_eff.actions.iter().any(|a| matches!(
+        a,
+        ClientAction::ConfigChanged(c) if (c.font_size - (initial_size + 1.0)).abs() < 0.01
+    )));
+}
+
+#[test]
+fn test_copy_fixed_url_and_remembered_remote_url_emit_runtime_ops_off_lock() {
+    let mut cfg = english_config();
+    cfg.remote.password = "a-strong-password-123".to_string();
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
+
+    // CopyFixedUrl emits RuntimeOp::CopyFixedUrl and reconciles via apply_fixed_url_result.
+    let _ = view.handle_hit_target(HitTarget::SettingsButton);
+    let _ = view.handle_hit_target(HitTarget::ModalItem(ModalAction::SelectSettingsCategory(
+        SettingsCategory::Remote,
+    )));
+    let eff = view.handle_hit_target(HitTarget::ModalItem(ModalAction::CopyFixedUrl));
+    assert!(
+        eff.runtime_ops
+            .iter()
+            .any(|op| matches!(op, RuntimeOp::CopyFixedUrl { .. }))
+    );
+    let ok_eff =
+        view.apply_fixed_url_result(FixedUrlResult::Ok("https://fixed.example/#k".to_string()));
+    assert!(ok_eff.actions.iter().any(|a| matches!(
+        a,
+        ClientAction::CopyClipboard(s) if s == "https://fixed.example/#k"
+    )));
+
+    // Opening RemoteLogin without a draft emits LoadRememberedRemoteUrl and fills on reply.
+    let _ = view.execute(WindowCommand::OpenSettings(Some(SettingsCategory::Remote)));
+    let open_eff =
+        view.handle_hit_target(HitTarget::ModalItem(ModalAction::OpenRemoteLoginFromSettings));
+    assert!(
+        open_eff
+            .runtime_ops
+            .iter()
+            .any(|op| matches!(op, RuntimeOp::LoadRememberedRemoteUrl))
+    );
+    let _ = view.apply_remembered_remote_url(Some("https://saved.example/#token=abc".to_string()));
+    let scene = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .unwrap();
+    let modal = scene.chrome.modal.as_ref().unwrap();
+    assert!(
+        modal
+            .static_fields
+            .iter()
+            .chain(modal.scroll_fields.iter())
+            .any(|f| f.field.text == "https://saved.example/#token=abc"),
+        "expected remembered URL in RemoteLogin field, got static={:?} scroll={:?}",
+        modal.static_fields.iter().map(|f| &f.field.text).collect::<Vec<_>>(),
+        modal.scroll_fields.iter().map(|f| &f.field.text).collect::<Vec<_>>(),
+    );
+}
+
+#[test]
+fn test_window_command_parity_across_input_surfaces() {
+    let make_view = || {
+        let mut v = WindowSessionView::new(ClientKind::LocalDesktop, english_config(), true, None);
+        let _ = v
+            .handle_server_frame(
+                WireFrame::server_control(&ServerControl::StateSnapshot {
+                    workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
+                    tabs: vec![make_tab("t1", "ws1", "Shell")],
+                    tab_sizes: BTreeMap::new(),
+                    active_workspace_id: Some("ws1".to_string()),
+                    closed_tab_count: 0,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        v
+    };
+
+    // FontSizeIncrease: execute == popover == modal == keybinding
+    let mut v1 = make_view();
+    let mut v2 = make_view();
+    let mut v3 = make_view();
+    let mut v4 = make_view();
+    let e1 = v1.execute(WindowCommand::FontSizeIncrease);
+    let e2 = v2.handle_hit_target(HitTarget::PopoverItem(PopoverAction::FontSizeIncrease));
+    let e3 = v3.handle_hit_target(HitTarget::ModalItem(ModalAction::FontSizeIncrease));
+    let (o4, e4) = v4.handle_key_down(KeyDownInput {
+        mods: dorat_core::keybindings::KeyMods::SUPER,
+        key: dorat_core::keybindings::KeyCode::Char('='),
+        is_macos: true,
+        has_marked_text: false,
+        key_input: None,
+    });
+    assert_eq!(o4, KeyOutcome::Consumed);
+    for e in [&e1, &e2, &e3, &e4] {
+        assert_eq!(e.runtime_ops.len(), 1);
+        assert!(matches!(e.runtime_ops[0], RuntimeOp::CommitConfig(_)));
+    }
+
+    // NewTab: execute == HitTarget::NewTabButton == keybinding (Cmd+T)
+    let mut n1 = make_view();
+    let mut n2 = make_view();
+    let mut n3 = make_view();
+    let ne1 = n1.execute(WindowCommand::NewTab {
+        source_tab_id: None,
+        custom_title: None,
+        initial_command: None,
+    });
+    let ne2 = n2.handle_hit_target(HitTarget::NewTabButton);
+    let (no3, ne3) = n3.handle_key_down(KeyDownInput {
+        mods: dorat_core::keybindings::KeyMods::SUPER,
+        key: dorat_core::keybindings::KeyCode::Char('t'),
+        is_macos: true,
+        has_marked_text: false,
+        key_input: None,
+    });
+    assert_eq!(no3, KeyOutcome::Consumed);
+    let extract_create = |eff: &dorat_client::ViewEffects| {
+        eff.outbound
+            .iter()
+            .filter_map(|f| f.parse_client_control().ok().flatten())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(extract_create(&ne1), extract_create(&ne2));
+    assert_eq!(extract_create(&ne1), extract_create(&ne3));
 }

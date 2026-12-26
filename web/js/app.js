@@ -3,12 +3,10 @@ import { createTerminalPane } from "./terminal.js";
 import { mountKeypad } from "./keypad.js";
 import { resolveLanguage, setLanguage, t, applyDomTranslations } from "./i18n.js";
 import {
-    DEFAULT_WORKSPACE_ICON_ID,
     WORKSPACE_ICONS,
     STATUS_FRAMES_PER_STATE,
     resolveWorkspaceIcon,
     pickRandomWorkspaceIconId,
-    normalizeTabAgentStatus,
     statusStepMs,
     ensureIconSpriteLoaded,
     ensureUiIconSpriteLoaded,
@@ -18,171 +16,25 @@ import {
     createStatusIconSvg,
     updateStatusIconSvgFrame,
 } from "./icons.js";
+import {
+    MAX_DROP_BATCH_FILES,
+    createWindowView,
+    extractHashToken,
+    bootstrapRemoteAuth,
+    resolveBootstrapRequest,
+    deriveThemeCssVars,
+} from "./window_view.js";
 
-export const DEFAULT_SEARCH_URL_TEMPLATE = "https://www.google.com/search?q={query}";
-export const MAX_SEARCH_QUERY_BYTES = 2048;
-export const MAX_DROP_BATCH_FILES = 16;
-export const MAX_ATTACHMENT_BATCH_BYTES = 64 * 1024 * 1024;
-export const WORKSPACE_COLORS = Object.freeze([
-    "#89b4fa",
-    "#a6e3a1",
-    "#f9e2af",
-    "#f38ba8",
-    "#cba6f7",
-    "#94e2d5",
-    "#fab387",
-]);
-
+const STORAGE_KEY_FONT_SIZE = "dorat_web_font_size";
 const DEFAULT_WEB_FONT_SIZE = 14;
-const utf8Encoder = new TextEncoder();
 
-/**
- * Validate a search URL template:
- * - Strict `http://` or `https://` scheme allowlist (rejects `javascript:`, `file:`, `data:`, etc.)
- * - Must contain `{query}` placeholder
- * - Must not contain ASCII control characters or whitespace
- * - Must parse as a valid HTTP(S) URL with a non-empty hostname
- */
-export function isValidSearchUrlTemplate(template) {
-    if (typeof template !== "string") {
-        return false;
-    }
-    const trimmed = template.trim();
-    if (!trimmed || !trimmed.includes("{query}")) {
-        return false;
-    }
-    if (/[\u0000-\u0020\u007f]/.test(trimmed)) {
-        return false;
-    }
-    if (!/^https?:\/\//i.test(trimmed)) {
-        return false;
-    }
+function readInitialWebFontSize() {
     try {
-        const probe = new URL(trimmed.replaceAll("{query}", "dorat"));
-        if (probe.protocol !== "http:" && probe.protocol !== "https:") {
-            return false;
-        }
-        return Boolean(probe.hostname);
+        const raw = globalThis.localStorage?.getItem(STORAGE_KEY_FONT_SIZE);
+        return raw != null ? raw : DEFAULT_WEB_FONT_SIZE;
     } catch {
-        return false;
+        return DEFAULT_WEB_FONT_SIZE;
     }
-}
-
-/**
- * Normalize selected text for external search:
- * trim, collapse newlines/whitespace into single spaces, and truncate safely
- * to at most `maxBytes` UTF-8 bytes without splitting multi-byte code points.
- */
-export function normalizeSearchQuery(query, maxBytes = MAX_SEARCH_QUERY_BYTES) {
-    if (typeof query !== "string") {
-        return "";
-    }
-    const collapsed = query.trim().replace(/\s+/g, " ");
-    if (!collapsed) {
-        return "";
-    }
-    if (utf8Encoder.encode(collapsed).byteLength <= maxBytes) {
-        return collapsed;
-    }
-    let out = "";
-    let usedBytes = 0;
-    for (const ch of collapsed) {
-        const chBytes = utf8Encoder.encode(ch).byteLength;
-        if (usedBytes + chBytes > maxBytes) {
-            break;
-        }
-        out += ch;
-        usedBytes += chBytes;
-    }
-    return out.trimEnd();
-}
-
-/**
- * Strict RFC 3986 percent-encoding using `encodeURIComponent` plus escaping `! ' ( ) *`.
- */
-export function encodeRfc3986(input) {
-    return encodeURIComponent(String(input)).replace(
-        /[!'()*]/g,
-        (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
-    );
-}
-
-/**
- * Build a validated external search URL from `template` and raw selected `query`.
- * Returns `null` if the template fails the strict `http://`/`https://` allowlist
- * or if the normalized query is empty.
- */
-export function buildSearchUrl(template, query) {
-    if (!isValidSearchUrlTemplate(template)) {
-        return null;
-    }
-    const normalized = normalizeSearchQuery(query);
-    if (!normalized) {
-        return null;
-    }
-    const encoded = encodeRfc3986(normalized);
-    const url = template.trim().replaceAll("{query}", encoded);
-    if (/[\u0000-\u0020\u007f]/.test(url)) {
-        return null;
-    }
-    try {
-        const parsed = new URL(url);
-        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-            return null;
-        }
-        if (!parsed.hostname) {
-            return null;
-        }
-        return url;
-    } catch {
-        return null;
-    }
-}
-
-/**
- * Resolve `Welcome.search_url_template`, falling back to `DEFAULT_SEARCH_URL_TEMPLATE`
- * only when omitted or blank. Non-empty strings are kept so `buildSearchUrl` enforces
- * the strict `http://`/`https://` scheme allowlist explicitly.
- */
-export function resolveWelcomeSearchTemplate(welcomeMsg) {
-    const raw = welcomeMsg?.search_url_template;
-    if (typeof raw === "string" && raw.trim().length > 0) {
-        return raw.trim();
-    }
-    return DEFAULT_SEARCH_URL_TEMPLATE;
-}
-
-/**
- * Open an external search URL safely in a new tab with `noopener,noreferrer`.
- */
-export function openExternalSearchUrl(template, query, openImpl = globalThis.open) {
-    const url = buildSearchUrl(template, query);
-    if (!url) {
-        return { ok: false, url: null };
-    }
-    if (typeof openImpl === "function") {
-        openImpl(url, "_blank", "noopener,noreferrer");
-    }
-    return { ok: true, url };
-}
-
-/**
- * Normalize an inline tab rename input string: trimmed non-empty string, or `null`
- * to clear custom title and restore shell dynamic title.
- */
-export function normalizeTabCustomTitle(rawTitle) {
-    if (typeof rawTitle !== "string") {
-        return null;
-    }
-    const trimmed = rawTitle.trim();
-    return trimmed.length > 0 ? trimmed : null;
-}
-
-export function formatWorkspaceLabel(ws) {
-    if (ws?.name && ws.name.trim()) {
-        return ws.name.trim();
-    }
-    return "Workspace";
 }
 
 export async function copyTextToClipboard(
@@ -237,1016 +89,8 @@ export async function copyTextToClipboard(
     }
 }
 
-const LEADING_SPINNER_GLYPH_RE =
-    /^(?:[\u2800-\u28FF\u25D0-\u25D3✳✻✦✧✴✸✺✽✶✢✣✤✥][\uFE0E\uFE0F]?)\s+/u;
-const LEADING_STATUS_OR_EMOJI_PREFIX_RE =
-    /^(?:[●○◉◎◌◍✓✔✗✘⚠⏳⌛⚡\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}][\uFE0E\uFE0F]?)\s+/u;
-
-export function sanitizeTabDisplayTitle(raw, stripLeadingEmoji = false) {
-    let cur = typeof raw === "string" ? raw.trim() : "";
-    if (!cur) {
-        return "";
-    }
-    for (let i = 0; i < 4; i += 1) {
-        let next = cur.replace(LEADING_SPINNER_GLYPH_RE, "");
-        if (next === cur && stripLeadingEmoji) {
-            next = cur.replace(LEADING_STATUS_OR_EMOJI_PREFIX_RE, "");
-        }
-        next = next.trimStart();
-        if (!next || next === cur) {
-            break;
-        }
-        cur = next;
-    }
-    return cur;
-}
-
-const TASK_STATE_SET = new Set(["working", "blocked", "done", "error"]);
-const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i;
-
-/**
- * Normalize a raw `PaneRuntimeStatus.task_state` wire string to one of
- * `working | blocked | done | error`, or `"none"`.
- */
-export function normalizeTaskState(raw) {
-    if (typeof raw === "string") {
-        const normalized = raw.trim().toLowerCase();
-        if (TASK_STATE_SET.has(normalized)) {
-            return normalized;
-        }
-    }
-    return "none";
-}
-
-/**
- * Resolve the effective animated status icon state for a tab, matching Rust
- * `TabStatusIcon::resolve` priority:
- * `agent_status != "none"` (highest) > `runtime_status.task_state` (`blocked` / `error` / `done` / `working`) > `"none"`.
- */
-export function resolveTabStatusIcon(tab) {
-    const agentStatus = normalizeTabAgentStatus(tab?.agent_status);
-    if (agentStatus !== "none") {
-        return agentStatus;
-    }
-    const taskState = normalizeTaskState(tab?.runtime_status?.task_state);
-    if (taskState !== "none") {
-        return taskState;
-    }
-    return "none";
-}
-
-/**
- * Detect supported image format strictly from magic bytes (PNG, JPEG, WebP, GIF).
- * Returns `{ ext, mime }` or `null` for unsupported / truncated / non-image payloads.
- */
-export function detectImageFormat(input) {
-    let bytes;
-    if (input instanceof Uint8Array) {
-        bytes = input;
-    } else if (input instanceof ArrayBuffer) {
-        bytes = new Uint8Array(input);
-    } else if (ArrayBuffer.isView(input)) {
-        bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-    } else {
-        return null;
-    }
-    if (bytes.byteLength >= 8) {
-        if (
-            bytes[0] === 0x89 &&
-            bytes[1] === 0x50 &&
-            bytes[2] === 0x4e &&
-            bytes[3] === 0x47 &&
-            bytes[4] === 0x0d &&
-            bytes[5] === 0x0a &&
-            bytes[6] === 0x1a &&
-            bytes[7] === 0x0a
-        ) {
-            return { ext: "png", mime: "image/png" };
-        }
-    }
-    if (bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-        return { ext: "jpg", mime: "image/jpeg" };
-    }
-    if (bytes.byteLength >= 6) {
-        const isGif87 =
-            bytes[0] === 0x47 &&
-            bytes[1] === 0x49 &&
-            bytes[2] === 0x46 &&
-            bytes[3] === 0x38 &&
-            bytes[4] === 0x37 &&
-            bytes[5] === 0x61;
-        const isGif89 =
-            bytes[0] === 0x47 &&
-            bytes[1] === 0x49 &&
-            bytes[2] === 0x46 &&
-            bytes[3] === 0x38 &&
-            bytes[4] === 0x39 &&
-            bytes[5] === 0x61;
-        if (isGif87 || isGif89) {
-            return { ext: "gif", mime: "image/gif" };
-        }
-    }
-    if (bytes.byteLength >= 12) {
-        const isRiff =
-            bytes[0] === 0x52 &&
-            bytes[1] === 0x49 &&
-            bytes[2] === 0x46 &&
-            bytes[3] === 0x46;
-        const isWebp =
-            bytes[8] === 0x57 &&
-            bytes[9] === 0x45 &&
-            bytes[10] === 0x42 &&
-            bytes[11] === 0x50;
-        if (isRiff && isWebp) {
-            return { ext: "webp", mime: "image/webp" };
-        }
-    }
-    return null;
-}
-
-/**
- * Extract clipboard image files from a `ClipboardEvent.clipboardData`.
- * Preserves normal text paste priority: returns `[]` whenever `text/plain` is non-empty.
- */
-export function extractClipboardImageFiles(clipboardData) {
-    if (!clipboardData) {
-        return [];
-    }
-    const plainText =
-        typeof clipboardData.getData === "function"
-            ? clipboardData.getData("text/plain") || ""
-            : "";
-    if (plainText.length > 0) {
-        return [];
-    }
-    const out = [];
-    const seen = new Set();
-    const items = clipboardData.items ? Array.from(clipboardData.items) : [];
-    for (const item of items) {
-        if (!item || item.kind !== "file") {
-            continue;
-        }
-        const itemType = typeof item.type === "string" ? item.type.toLowerCase() : "";
-        const file = typeof item.getAsFile === "function" ? item.getAsFile() : null;
-        if (!file || seen.has(file)) {
-            continue;
-        }
-        const fileType = (typeof file.type === "string" ? file.type : itemType).toLowerCase();
-        if (
-            fileType.startsWith("image/") ||
-            (!fileType && IMAGE_EXT_RE.test(typeof file.name === "string" ? file.name : ""))
-        ) {
-            seen.add(file);
-            out.push(file);
-        }
-    }
-    if (out.length === 0 && clipboardData.files) {
-        for (const file of Array.from(clipboardData.files)) {
-            if (!file || seen.has(file)) {
-                continue;
-            }
-            const fileType = (typeof file.type === "string" ? file.type : "").toLowerCase();
-            if (
-                fileType.startsWith("image/") ||
-                (!fileType && IMAGE_EXT_RE.test(typeof file.name === "string" ? file.name : ""))
-            ) {
-                seen.add(file);
-                out.push(file);
-            }
-        }
-    }
-    return out;
-}
-
-/**
- * Track ordered multi-image attachment upload batches across out-of-order
- * `attachment_uploaded` / `attachment_upload_failed` server responses and disconnects.
- */
-export function createAttachmentBatchTracker({ onComplete, onError, onCancel } = {}) {
-    let nextBatchId = 1;
-    let nextRequestId = 1;
-    const batches = new Map();
-    const requestToSlot = new Map();
-
-    function createBatch(tabId, slotCount) {
-        const count = Math.max(0, Math.floor(Number(slotCount) || 0));
-        if (!tabId || count === 0) {
-            return { batchId: null, requestIds: [] };
-        }
-        const batchId = nextBatchId++;
-        const requestIds = [];
-        for (let i = 0; i < count; i += 1) {
-            const reqId = nextRequestId++;
-            requestIds.push(reqId);
-            requestToSlot.set(reqId, { batchId, slotIndex: i });
-        }
-        batches.set(batchId, {
-            batchId,
-            tabId,
-            requestIds,
-            results: new Array(count).fill(null),
-            settledCount: 0,
-            firstError: null,
-        });
-        return { batchId, requestIds };
-    }
-
-    function finalizeBatchIfReady(batch) {
-        if (batch.settledCount < batch.requestIds.length) {
-            return;
-        }
-        batches.delete(batch.batchId);
-        for (const reqId of batch.requestIds) {
-            requestToSlot.delete(reqId);
-        }
-        const escapedPaths = [];
-        for (const entry of batch.results) {
-            if (entry && entry.ok && entry.escapedPath) {
-                escapedPaths.push(entry.escapedPath);
-            }
-        }
-        if (escapedPaths.length > 0) {
-            onComplete?.({
-                batchId: batch.batchId,
-                tabId: batch.tabId,
-                escapedPaths,
-                text: escapedPaths.join(" "),
-            });
-        }
-        if (batch.firstError) {
-            onError?.(batch.firstError);
-        }
-    }
-
-    function handleUploaded(msg) {
-        const reqId = msg?.request_id;
-        const slot = requestToSlot.get(reqId);
-        if (!slot) {
-            return false;
-        }
-        requestToSlot.delete(reqId);
-        const batch = batches.get(slot.batchId);
-        if (!batch) {
-            return false;
-        }
-        const escapedPath = typeof msg?.escaped_path === "string" ? msg.escaped_path.trim() : "";
-        if (escapedPath) {
-            batch.results[slot.slotIndex] = { ok: true, escapedPath };
-        } else {
-            batch.results[slot.slotIndex] = { ok: false };
-            if (!batch.firstError) {
-                batch.firstError = {
-                    batchId: batch.batchId,
-                    tabId: batch.tabId,
-                    requestId: reqId,
-                    code: "invalid_response",
-                    message: "",
-                };
-            }
-        }
-        batch.settledCount += 1;
-        finalizeBatchIfReady(batch);
-        return true;
-    }
-
-    function handleFailed(msg) {
-        const reqId = msg?.request_id;
-        const slot = requestToSlot.get(reqId);
-        if (!slot) {
-            return false;
-        }
-        requestToSlot.delete(reqId);
-        const batch = batches.get(slot.batchId);
-        if (!batch) {
-            return false;
-        }
-        batch.results[slot.slotIndex] = { ok: false };
-        if (!batch.firstError) {
-            batch.firstError = {
-                batchId: batch.batchId,
-                tabId: batch.tabId,
-                requestId: reqId,
-                code: typeof msg?.code === "string" ? msg.code : "upload_failed",
-                message: typeof msg?.message === "string" ? msg.message : "",
-            };
-        }
-        batch.settledCount += 1;
-        finalizeBatchIfReady(batch);
-        return true;
-    }
-
-    function cancelMatching(predicate, reason) {
-        let cancelledCount = 0;
-        for (const [batchId, batch] of Array.from(batches.entries())) {
-            if (!predicate(batch)) {
-                continue;
-            }
-            batches.delete(batchId);
-            for (const reqId of batch.requestIds) {
-                requestToSlot.delete(reqId);
-            }
-            cancelledCount += 1;
-        }
-        if (cancelledCount > 0) {
-            onCancel?.({ count: cancelledCount, reason });
-        }
-        return cancelledCount;
-    }
-
-    return {
-        createBatch,
-        handleUploaded,
-        handleFailed,
-        cancelForTab(tabId, reason = "tab_switched") {
-            return cancelMatching((batch) => batch.tabId === tabId, reason);
-        },
-        cancelAll(reason = "disconnected") {
-            return cancelMatching(() => true, reason);
-        },
-        hasPending: () => batches.size > 0,
-    };
-}
-
-/**
- * Manage Web `Notification` instances with slot overwrite via `tag: slot_id` and
- * automatic `.close()` withdrawal on tab switch, focus regain, or status clear.
- */
-export function createDesktopNotificationManager({
-    NotificationImpl = () => globalThis.Notification,
-    getViewedTabId = () => null,
-    isDocumentHidden = () => Boolean(globalThis.document?.hidden),
-    isWindowFocused = () =>
-        typeof globalThis.document?.hasFocus === "function"
-            ? Boolean(globalThis.document.hasFocus())
-            : true,
-    onSelectTab = null,
-    onFocusWindow = () => globalThis.focus?.(),
-} = {}) {
-    const activeBySlot = new Map();
-
-    function resolveNotificationCtor() {
-        if (typeof NotificationImpl === "function" && "permission" in NotificationImpl) {
-            return NotificationImpl;
-        }
-        if (typeof NotificationImpl === "function") {
-            return NotificationImpl();
-        }
-        return null;
-    }
-
-    function withdrawSlot(slotKey) {
-        const entry = activeBySlot.get(slotKey);
-        if (!entry) {
-            return false;
-        }
-        activeBySlot.delete(slotKey);
-        try {
-            entry.notification?.close?.();
-        } catch {
-            // Ignore browser Notification.close() errors.
-        }
-        return true;
-    }
-
-    function deliver(msg) {
-        if (!msg || typeof msg !== "object") {
-            return null;
-        }
-        const NotifCtor = resolveNotificationCtor();
-        if (typeof NotifCtor !== "function" || NotifCtor.permission !== "granted") {
-            return null;
-        }
-        const tabId = typeof msg.tab_id === "string" && msg.tab_id ? msg.tab_id : null;
-        const hidden = Boolean(isDocumentHidden?.());
-        const focused = Boolean(isWindowFocused?.());
-        const isForegroundWindow = !hidden && focused;
-        const isBackgroundTab = Boolean(tabId && tabId !== getViewedTabId?.());
-        if (isForegroundWindow && !isBackgroundTab) {
-            return null;
-        }
-
-        const slotKey =
-            typeof msg.slot_id === "string" && msg.slot_id.trim()
-                ? msg.slot_id.trim()
-                : (tabId || "dorat");
-        const subtitle = typeof msg.subtitle === "string" ? msg.subtitle.trim() : "";
-        const rawBody = typeof msg.body === "string" ? msg.body.trim() : "";
-        const body = subtitle && rawBody ? `${subtitle}\n${rawBody}` : subtitle || rawBody;
-        const title = typeof msg.title === "string" && msg.title.trim() ? msg.title.trim() : "dorat";
-
-        const notification = new NotifCtor(title, {
-            body,
-            tag: slotKey,
-        });
-        const entry = { slotKey, tabId, notification };
-        activeBySlot.set(slotKey, entry);
-
-        notification.onclick = () => {
-            onFocusWindow?.();
-            if (tabId) {
-                onSelectTab?.(tabId);
-            }
-            withdrawSlot(slotKey);
-        };
-        notification.onclose = () => {
-            if (activeBySlot.get(slotKey)?.notification === notification) {
-                activeBySlot.delete(slotKey);
-            }
-        };
-        return notification;
-    }
-
-    function withdrawForTab(tabId) {
-        if (!tabId) {
-            return 0;
-        }
-        let closed = 0;
-        for (const [slotKey, entry] of Array.from(activeBySlot.entries())) {
-            if (entry.tabId === tabId || slotKey === tabId) {
-                if (withdrawSlot(slotKey)) {
-                    closed += 1;
-                }
-            }
-        }
-        return closed;
-    }
-
-    function withdrawAll() {
-        let closed = 0;
-        for (const slotKey of Array.from(activeBySlot.keys())) {
-            if (withdrawSlot(slotKey)) {
-                closed += 1;
-            }
-        }
-        return closed;
-    }
-
-    return {
-        deliver,
-        withdrawSlot,
-        withdrawForTab,
-        withdrawAll,
-        getActiveCount: () => activeBySlot.size,
-        getActiveTabIds: () => {
-            const ids = new Set();
-            for (const entry of activeBySlot.values()) {
-                if (entry.tabId) {
-                    ids.add(entry.tabId);
-                }
-            }
-            return Array.from(ids);
-        },
-    };
-}
-
-/**
- * Evaluate structured close-tab guard info matching Rust `tab_close_guard_info`
- * (Blueprint P1-3 / #23) under `RunningProcess` protection.
- *
- * Returns `null` when closing `tab` needs no confirmation (e.g. exited tab or idle shell),
- * or structured Coding Agent / Program (never idle root shell) / Directory details.
- */
-export function describeCloseTabGuard(tab) {
-    if (!tab || tab.exit_state?.kind !== "running") {
-        return null;
-    }
-    const agentStatus = normalizeTabAgentStatus(tab.agent_status);
-    const rt = tab.runtime_status && typeof tab.runtime_status === "object" ? tab.runtime_status : {};
-
-    let activeAgent = null;
-    if (agentStatus === "working" || agentStatus === "blocked" || agentStatus === "idle") {
-        const rawAgentName =
-            typeof rt.active_agent_name === "string" ? rt.active_agent_name.trim() : "";
-        activeAgent = {
-            name: rawAgentName || "Coding Agent",
-            status: agentStatus,
-        };
-    }
-
-    const taskState = normalizeTaskState(rt.task_state);
-    const taskActive = taskState === "working" || taskState === "blocked";
-    const foregroundIsChild = rt.foreground_is_child === true;
-    const shellRunning =
-        typeof rt.shell_state === "string" && rt.shell_state.trim().toLowerCase() === "running";
-    const highOutput = Boolean(rt.high_output);
-    const hasRunningCommand = foregroundIsChild || shellRunning || highOutput || taskActive;
-
-    if (!activeAgent && !hasRunningCommand) {
-        return null;
-    }
-
-    let programName = null;
-    if (foregroundIsChild) {
-        const fg =
-            typeof rt.foreground_process === "string" ? rt.foreground_process.trim() : "";
-        if (fg) {
-            programName = fg;
-        }
-    }
-    if (!programName && taskActive) {
-        const taskName = typeof rt.task_name === "string" ? rt.task_name.trim() : "";
-        if (taskName) {
-            programName = taskName;
-        }
-    }
-
-    const cwd = typeof tab.cwd === "string" && tab.cwd.trim() ? tab.cwd.trim() : null;
-
-    return {
-        activeAgent,
-        programName,
-        hasRunningCommand,
-        cwd,
-        rows: {
-            agent: activeAgent
-                ? t("tab.close_confirm_row_agent", {
-                      agent: activeAgent.name,
-                      status: t(`tab.close_confirm_agent_${activeAgent.status}`),
-                  })
-                : null,
-            program: hasRunningCommand
-                ? t("tab.close_confirm_row_program", {
-                      program: programName || t("tab.close_confirm_program_generic"),
-                  })
-                : null,
-            directory: cwd ? t("tab.close_confirm_row_directory", { cwd }) : null,
-        },
-    };
-}
-
-/**
- * Return `true` iff closing `tab` should prompt with the structured close confirmation modal.
- */
-export function shouldConfirmCloseTab(tab) {
-    return describeCloseTabGuard(tab) !== null;
-}
-
-/**
- * Send `reopen_closed_tab` if there is at least one closed tab on the server stack.
- */
-export function performReopenClosedTab(targetState, target, sendControl) {
-    const count = Number(targetState?.closedTabCount) || 0;
-    if (count <= 0) {
-        return false;
-    }
-    sendControl?.({
-        type: "reopen_closed_tab",
-        workspace_id: targetState?.viewedWorkspaceId ?? null,
-        cols: target?.cols ?? 80,
-        rows: target?.rows ?? 25,
-        cell_w_px: target?.cell_w_px ?? 8,
-        cell_h_px: target?.cell_h_px ?? 16,
-    });
-    return true;
-}
-
-export function formatTabTitle(tab, index = 0) {
-    if (tab?.custom_title && tab.custom_title.trim()) {
-        return tab.custom_title.trim();
-    }
-    if (tab?.title && tab.title.trim()) {
-        const hasStatus = resolveTabStatusIcon(tab) !== "none";
-        const cleaned = sanitizeTabDisplayTitle(tab.title, hasStatus);
-        return cleaned || tab.title.trim();
-    }
-    if (tab?.initial_title && tab.initial_title.trim()) {
-        return tab.initial_title.trim();
-    }
-    if (typeof tab?.cwd === "string" && tab.cwd.trim()) {
-        const trimmed = tab.cwd.trim();
-        const stripped = trimmed.replace(/[\\/]+$/, "");
-        if (!stripped) {
-            return trimmed.startsWith("\\") ? "\\" : "/";
-        }
-        const parts = stripped.split(/[\\/]/).filter(Boolean);
-        if (parts.length > 0) {
-            return parts[parts.length - 1];
-        }
-    }
-    return t("tab.default_name", { index: index + 1 });
-}
-
-/**
- * Create a fresh local view state (independent of desktop windows after initial connect).
- */
-export function createInitialViewState() {
-    return {
-        sessionActive: false,
-        hasReceivedInitialSnapshot: false,
-        workspaces: [],
-        tabsById: new Map(),
-        tabSizes: new Map(),
-        viewedWorkspaceId: null,
-        viewedTabId: null,
-        attachedTabId: null,
-        pendingReconnectAttach: false,
-        pendingNewWorkspacePrevIds: null,
-        pendingNewTabPrevIds: null,
-        pendingNewTabWsId: null,
-        pendingReopenedTabId: null,
-        pendingReopenedWorkspaceId: null,
-        closedTabCount: 0,
-        confirmCloseTabId: null,
-        searchUrlTemplate: DEFAULT_SEARCH_URL_TEMPLATE,
-        serverOs: null,
-        maxAttachmentBytes: 0,
-        serverInfo: null,
-        popoverOpen: false,
-        iconPickerWsId: null,
-        reopenPopoverAfterWorkspaceModal: false,
-        renamingTabId: null,
-        renamingDraftValue: null,
-        renameModalWsId: null,
-        confirmDeleteModalWsId: null,
-        noticeModal: null,
-        settingsModalOpen: false,
-        contextMenu: null,
-        modalSelectedIconId: DEFAULT_WORKSPACE_ICON_ID,
-        modalIconPickerOpen: false,
-    };
-}
-
-/**
- * Reconcile an incoming `StateSnapshot` against local per-client view state:
- * - Honors `StateSnapshot.active_workspace_id` on initial connection.
- * - Preserves independent local workspace focus on subsequent snapshots while that workspace exists.
- * - Supports 0-tab empty workspaces cleanly without switching away or closing the view.
- */
-export function reconcileStateSnapshot(targetState, msg) {
-    const nextWorkspaces = Array.isArray(msg?.workspaces) ? msg.workspaces : [];
-    const nextTabs = Array.isArray(msg?.tabs) ? msg.tabs : [];
-    const nextTabSizes = msg?.tab_sizes && typeof msg.tab_sizes === "object" ? msg.tab_sizes : {};
-    const snapshotActiveWsId =
-        typeof msg?.active_workspace_id === "string" && msg.active_workspace_id.length > 0
-            ? msg.active_workspace_id
-            : null;
-
-    targetState.workspaces = nextWorkspaces;
-    targetState.tabsById.clear();
-    for (const tab of nextTabs) {
-        if (tab?.id) {
-            targetState.tabsById.set(tab.id, {
-                ...tab,
-                agent_status: normalizeTabAgentStatus(tab.agent_status),
-            });
-        }
-    }
-    targetState.tabSizes.clear();
-    for (const [tabId, size] of Object.entries(nextTabSizes)) {
-        if (size && size.cols > 0 && size.rows > 0) {
-            targetState.tabSizes.set(tabId, size);
-        }
-    }
-    targetState.closedTabCount =
-        typeof msg?.closed_tab_count === "number" && msg.closed_tab_count > 0
-            ? Math.floor(msg.closed_tab_count)
-            : 0;
-
-    // If user just created a workspace, switch local view to it automatically.
-    let switchedToCreatedWs = false;
-    if (targetState.pendingReopenedTabId && targetState.tabsById.has(targetState.pendingReopenedTabId)) {
-        const reopenedTab = targetState.tabsById.get(targetState.pendingReopenedTabId);
-        if (
-            reopenedTab?.workspace_id &&
-            nextWorkspaces.some((w) => w.id === reopenedTab.workspace_id)
-        ) {
-            targetState.viewedWorkspaceId = reopenedTab.workspace_id;
-            targetState.viewedTabId = reopenedTab.id;
-            switchedToCreatedWs = true;
-        }
-        targetState.pendingReopenedTabId = null;
-        targetState.pendingReopenedWorkspaceId = null;
-    }
-    if (!switchedToCreatedWs && targetState.pendingNewWorkspacePrevIds) {
-        const createdWs = nextWorkspaces.find((w) => !targetState.pendingNewWorkspacePrevIds.has(w.id));
-        if (createdWs) {
-            targetState.viewedWorkspaceId = createdWs.id;
-            targetState.viewedTabId = createdWs.tab_ids?.[0] ?? null;
-            targetState.pendingNewWorkspacePrevIds = null;
-            switchedToCreatedWs = true;
-        }
-    }
-
-    const isInitialSnapshot = !targetState.hasReceivedInitialSnapshot;
-    targetState.hasReceivedInitialSnapshot = true;
-
-    const hasSnapshotActive =
-        Boolean(snapshotActiveWsId) && nextWorkspaces.some((w) => w.id === snapshotActiveWsId);
-
-    if (!switchedToCreatedWs) {
-        if (isInitialSnapshot && hasSnapshotActive) {
-            // Honor persisted active_workspace_id on first connection.
-            targetState.viewedWorkspaceId = snapshotActiveWsId;
-        } else if (!nextWorkspaces.some((w) => w.id === targetState.viewedWorkspaceId)) {
-            targetState.viewedWorkspaceId = hasSnapshotActive
-                ? snapshotActiveWsId
-                : (nextWorkspaces[0]?.id ?? null);
-        }
-    }
-
-    if (targetState.iconPickerWsId && !nextWorkspaces.some((w) => w.id === targetState.iconPickerWsId)) {
-        targetState.iconPickerWsId = null;
-    }
-    if (targetState.renameModalWsId && !nextWorkspaces.some((w) => w.id === targetState.renameModalWsId)) {
-        targetState.renameModalWsId = null;
-    }
-    if (
-        targetState.confirmDeleteModalWsId &&
-        !nextWorkspaces.some((w) => w.id === targetState.confirmDeleteModalWsId)
-    ) {
-        targetState.confirmDeleteModalWsId = null;
-    }
-    if (targetState.renamingTabId && !targetState.tabsById.has(targetState.renamingTabId)) {
-        targetState.renamingTabId = null;
-        targetState.renamingDraftValue = null;
-    }
-    if (targetState.confirmCloseTabId && !targetState.tabsById.has(targetState.confirmCloseTabId)) {
-        targetState.confirmCloseTabId = null;
-    }
-
-    const ws = nextWorkspaces.find((w) => w.id === targetState.viewedWorkspaceId) ?? null;
-    if (!ws) {
-        targetState.viewedTabId = null;
-        targetState.renamingTabId = null;
-        targetState.renamingDraftValue = null;
-    } else {
-        const wsTabIds = Array.isArray(ws.tab_ids) ? ws.tab_ids : [];
-        if (targetState.renamingTabId && !wsTabIds.includes(targetState.renamingTabId)) {
-            targetState.renamingTabId = null;
-            targetState.renamingDraftValue = null;
-        }
-        // If user just created a tab in this workspace, switch local view to it.
-        if (targetState.pendingNewTabPrevIds && targetState.pendingNewTabWsId === ws.id) {
-            const createdTabId = wsTabIds.find((id) => !targetState.pendingNewTabPrevIds.has(id));
-            if (createdTabId) {
-                targetState.viewedTabId = createdTabId;
-                targetState.pendingNewTabPrevIds = null;
-                targetState.pendingNewTabWsId = null;
-            }
-        }
-        if (wsTabIds.length === 0) {
-            // Preserve 0-tab empty workspace cleanly without closing or switching away.
-            targetState.viewedTabId = null;
-        } else if (!wsTabIds.includes(targetState.viewedTabId)) {
-            targetState.viewedTabId =
-                (ws.last_active_tab_id && wsTabIds.includes(ws.last_active_tab_id)
-                    ? ws.last_active_tab_id
-                    : wsTabIds[0]) ?? null;
-        }
-    }
-
-    return {
-        viewedWorkspaceId: targetState.viewedWorkspaceId,
-        viewedTabId: targetState.viewedTabId,
-        isEmptyWorkspace: Boolean(ws && (!Array.isArray(ws.tab_ids) || ws.tab_ids.length === 0)),
-    };
-}
-
-/**
- * Evaluate whether deleting workspace `ws` is permitted or must display a self-drawn notice:
- * - `ws.tab_ids.length > 0` -> blocked (`kind: "notice"`), instructing user to close all tabs first.
- * - `ws.tab_ids.length === 0` -> permitted (`kind: "confirm"`), requiring self-drawn confirmation modal.
- */
-export function evaluateWorkspaceDelete(ws, index = 0) {
-    const activeTabs = Array.isArray(ws?.tab_ids) ? ws.tab_ids.length : 0;
-    const workspaceName = formatWorkspaceLabel(ws, index);
-    if (activeTabs > 0) {
-        return {
-            allowed: false,
-            kind: "notice",
-            activeTabs,
-            workspaceId: ws?.id ?? null,
-            workspaceName,
-            title: t("workspace.cannot_delete_title"),
-            message:
-                activeTabs === 1
-                    ? t("workspace.cannot_delete_single", { name: workspaceName })
-                    : t("workspace.cannot_delete_plural", {
-                          name: workspaceName,
-                          count: activeTabs,
-                      }),
-        };
-    }
-    return {
-        allowed: true,
-        kind: "confirm",
-        activeTabs: 0,
-        workspaceId: ws?.id ?? null,
-        workspaceName,
-        title: t("workspace.delete_title"),
-        message: t("workspace.delete_confirm_message", { name: workspaceName }),
-    };
-}
-
-/**
- * Execute `CloseTab` for the currently viewed tab.
- * Strictly a no-op when the active workspace has 0 tabs (never closes view or sends empty tab_id).
- */
-export function performCloseActiveTab(targetState, sendControl) {
-    const tabId = targetState?.viewedTabId;
-    if (!tabId || !targetState?.tabsById?.has(tabId)) {
-        return false;
-    }
-    sendControl?.({ type: "close_tab", tab_id: tabId });
-    return true;
-}
-
-/**
- * Execute `CreateTab` for `workspaceId`, passing `source_tab_id` and `cwd` only when
- * `targetState.viewedTabId` belongs to `workspaceId`.
- */
-export function performCreateTab(targetState, workspaceId, target, sendControl) {
-    return performCreateTabFromSource(targetState, workspaceId, null, target, sendControl);
-}
-
-/**
- * Emit `create_tab` in `workspaceId`, preferring `explicitSourceTabId` when provided
- * and present in `workspaceId`, otherwise falling back to `viewedTabId`.
- */
-export function performCreateTabFromSource(
-    targetState,
-    workspaceId,
-    explicitSourceTabId,
-    target,
-    sendControl,
-) {
-    if (!workspaceId) {
-        return false;
-    }
-    const explicitTab = explicitSourceTabId
-        ? targetState?.tabsById?.get(explicitSourceTabId)
-        : null;
-    const activeTab = targetState?.viewedTabId
-        ? targetState?.tabsById?.get(targetState.viewedTabId)
-        : null;
-    const chosenTab =
-        explicitTab && explicitTab.workspace_id === workspaceId
-            ? explicitTab
-            : activeTab && activeTab.workspace_id === workspaceId
-              ? activeTab
-              : null;
-    const sourceTabId = chosenTab ? chosenTab.id : null;
-    const cwd = chosenTab ? (chosenTab.cwd ?? null) : null;
-    sendControl?.({
-        type: "create_tab",
-        workspace_id: workspaceId,
-        source_tab_id: sourceTabId,
-        cwd,
-        cols: target?.cols ?? 80,
-        rows: target?.rows ?? 25,
-        cell_w_px: target?.cell_w_px ?? 8,
-        cell_h_px: target?.cell_h_px ?? 16,
-    });
-    return true;
-}
-
-/**
- * Emit `move_tab_to_workspace` when `tabId` exists and is not already in `targetWorkspaceId`.
- */
-export function performMoveTabToWorkspace(targetState, tabId, targetWorkspaceId, sendControl) {
-    if (!tabId || !targetWorkspaceId) {
-        return false;
-    }
-    const tab = targetState?.tabsById?.get(tabId);
-    if (!tab || tab.workspace_id === targetWorkspaceId) {
-        return false;
-    }
-    const existsWs = Array.isArray(targetState?.workspaces)
-        ? targetState.workspaces.some((w) => w.id === targetWorkspaceId)
-        : false;
-    if (!existsWs) {
-        return false;
-    }
-    sendControl?.({
-        type: "move_tab_to_workspace",
-        tab_id: tabId,
-        target_workspace_id: targetWorkspaceId,
-    });
-    return true;
-}
-
-/**
- * Clamp/flip context menu coordinates so the menu stays completely inside the viewport.
- */
-export function computeContextMenuPosition(clientX, clientY, menuW, menuH, viewW, viewH, margin = 8) {
-    const safeViewW = Math.max(margin * 2, Number(viewW) || 360);
-    const safeViewH = Math.max(margin * 2, Number(viewH) || 360);
-    const safeMenuW = Math.max(0, Number(menuW) || 176);
-    const safeMenuH = Math.max(0, Number(menuH) || 76);
-
-    let x = Number(clientX) || margin;
-    let y = Number(clientY) || margin;
-
-    if (x + safeMenuW + margin > safeViewW) {
-        x = Math.max(margin, safeViewW - safeMenuW - margin);
-    }
-    if (y + safeMenuH + margin > safeViewH) {
-        y = Math.max(margin, safeViewH - safeMenuH - margin);
-    }
-    return {
-        left: Math.max(margin, Math.round(x)),
-        top: Math.max(margin, Math.round(y)),
-    };
-}
-
-/**
- * Position a flyout submenu beside `parentRect` (preferring right, flipping left near the
- * viewport edge) while keeping it strictly inside `[margin, view - margin]`.
- */
-export function computeSubmenuPosition(
-    parentRect,
-    anchorTop,
-    subW,
-    subH,
-    viewW,
-    viewH,
-    gap = 4,
-    margin = 8,
-) {
-    const safeViewW = Math.max(margin * 2, Number(viewW) || 360);
-    const safeViewH = Math.max(margin * 2, Number(viewH) || 360);
-    const safeSubW = Math.max(0, Number(subW) || 176);
-    const safeSubH = Math.max(0, Number(subH) || 76);
-    const pLeft = Number(parentRect?.left) || margin;
-    const pRight = Number(parentRect?.right) || pLeft + 176;
-
-    let left = pRight + gap;
-    if (left + safeSubW + margin > safeViewW) {
-        left = Math.max(margin, pLeft - safeSubW - gap);
-    }
-    let top = Number(anchorTop) || Number(parentRect?.top) || margin;
-    if (top + safeSubH + margin > safeViewH) {
-        top = Math.max(margin, safeViewH - safeSubH - margin);
-    }
-    return {
-        left: Math.max(margin, Math.round(left)),
-        top: Math.max(margin, Math.round(top)),
-    };
-}
-
-/**
- * Apply an incoming `tab_status` control message to `targetState.tabsById`,
- * normalizing `status` to one of the 5 active agent states or `"none"`, and
- * updating `runtime_status` (including `task_state`) when provided.
- */
-export function applyTabStatusMessage(targetState, msg) {
-    if (!msg?.tab_id || !targetState?.tabsById) {
-        return { changed: false, tab: null, status: "none", resolvedStatus: "none" };
-    }
-    const tab = targetState.tabsById.get(msg.tab_id);
-    if (!tab) {
-        return { changed: false, tab: null, status: "none", resolvedStatus: "none" };
-    }
-    const prevStatus = normalizeTabAgentStatus(tab.agent_status);
-    const prevResolved = resolveTabStatusIcon(tab);
-    const nextStatus = normalizeTabAgentStatus(msg.status);
-    tab.agent_status = nextStatus;
-    if (msg.runtime_status && typeof msg.runtime_status === "object") {
-        tab.runtime_status = { ...msg.runtime_status };
-    }
-    const nextResolved = resolveTabStatusIcon(tab);
-    return {
-        changed: prevStatus !== nextStatus || prevResolved !== nextResolved,
-        tab,
-        status: nextStatus,
-        resolvedStatus: nextResolved,
-    };
-}
-
-/**
- * Compute the demand-only animation interval (ms) for visible tabs in the currently
- * viewed workspace: `125` if any visible tab resolves to `working|done|error|blocked`,
- * `250` if only `idle` is visible, or `null` when no visible tab needs animation.
- */
-export function computeActiveStatusAnimIntervalMs(targetState) {
-    const ws = targetState?.workspaces?.find((w) => w.id === targetState.viewedWorkspaceId) ?? null;
-    const tabIds = Array.isArray(ws?.tab_ids) ? ws.tab_ids : [];
-    let hasIdle = false;
-    for (const tabId of tabIds) {
-        const tab = targetState.tabsById?.get(tabId);
-        const step = statusStepMs(resolveTabStatusIcon(tab));
-        if (step === 125) {
-            return 125;
-        }
-        if (step === 250) {
-            hasIdle = true;
-        }
-    }
-    return hasIdle ? 250 : null;
-}
-
-/**
- * Create a tab strip renderer and inline-rename controller that preserves active
- * rename state (`state.renamingTabId`, `state.renamingDraftValue`), focus, and
- * selection range across `renderTabStrip()` DOM re-renders triggered by incoming
- * server updates (`state_snapshot`, `tab_title`, `tab_cwd`, `tab_attention`, `tab_status`, etc.).
- *
- * Animated tab status icons are driven by a single demand-only `setTimeout` ticker
- * that updates existing `<svg class="tab-status-icon"><use href=...>` elements in-place
- * without rebuilding the tab strip DOM or disturbing active inline tab renames.
- */
 export function createTabStripController({
-    state,
+    windowView,
     tabListEl,
     newTabBtnEl = null,
     fitBtnEl = null,
@@ -1264,6 +108,7 @@ export function createTabStripController({
     setTimeoutImpl = (fn, ms) => globalThis.setTimeout(fn, ms),
     clearTimeoutImpl = (id) => globalThis.clearTimeout(id),
 }) {
+    const state = windowView.getState();
     let isRerenderingTabStrip = false;
     let activeRenameInput = null;
     let activeRenameTabId = null;
@@ -1348,8 +193,7 @@ export function createTabStripController({
             return;
         }
         const nowMs = now();
-        const intervalMs = computeActiveStatusAnimIntervalMs(state);
-        if (intervalMs === null) {
+        if (state.statusAnimIntervalMs === null) {
             animEpochMs = null;
             return;
         }
@@ -1358,7 +202,7 @@ export function createTabStripController({
     }
 
     function syncStatusAnimTimer(nowMs = now()) {
-        const intervalMs = computeActiveStatusAnimIntervalMs(state);
+        const intervalMs = state.statusAnimIntervalMs;
         if (intervalMs === null) {
             animEpochMs = null;
             disarmStatusAnimTimer();
@@ -1389,8 +233,7 @@ export function createTabStripController({
             return;
         }
         const nowMs = now();
-        const intervalMs = computeActiveStatusAnimIntervalMs(state);
-        if (intervalMs !== null) {
+        if (state.statusAnimIntervalMs !== null) {
             if (animEpochMs === null) {
                 animEpochMs = nowMs;
             }
@@ -1403,30 +246,25 @@ export function createTabStripController({
         doc.addEventListener("visibilitychange", onVisibilityChange);
     }
 
-    function getInitialRenameValue(tab) {
-        return tab?.custom_title?.trim() || tab?.title?.trim() || "";
-    }
-
     function beginInlineTabRename(tabId) {
         if (!tabId || !state.tabsById.has(tabId) || !isConnected()) {
             return;
         }
         onBeforeBeginRename?.();
-        const tab = state.tabsById.get(tabId);
-        state.renamingTabId = tabId;
-        state.renamingDraftValue = getInitialRenameValue(tab);
+        windowView.dispatch({ type: "begin_tab_rename", tabId, connected: true });
         renderTabStrip();
     }
 
     function commitInlineTabRename(tabId, rawValue) {
-        const customTitle = normalizeTabCustomTitle(rawValue);
-        const tab = state.tabsById.get(tabId);
-        if (tab) {
-            tab.custom_title = customTitle;
+        const { effects } = windowView.dispatch({
+            type: "commit_tab_rename",
+            tabId,
+            rawTitle: rawValue,
+        });
+        const sendFx = effects.find((e) => e.type === "send_control" && e.msg?.type === "rename_tab");
+        if (sendFx) {
+            onRenameTab?.(sendFx.msg.tab_id, sendFx.msg.custom_title);
         }
-        state.renamingTabId = null;
-        state.renamingDraftValue = null;
-        onRenameTab?.(tabId, customTitle);
         renderTabStrip();
     }
 
@@ -1435,8 +273,7 @@ export function createTabStripController({
             state.renamingDraftValue = null;
             return;
         }
-        state.renamingTabId = null;
-        state.renamingDraftValue = null;
+        windowView.dispatch({ type: "cancel_tab_rename" });
         renderTabStrip();
     }
 
@@ -1446,8 +283,7 @@ export function createTabStripController({
         const nodes = [];
         let renameInputToFocus = null;
         const nowMs = now();
-        const activeIntervalMs = computeActiveStatusAnimIntervalMs(state);
-        if (activeIntervalMs === null) {
+        if (state.statusAnimIntervalMs === null) {
             animEpochMs = null;
         } else if (animEpochMs === null) {
             animEpochMs = nowMs;
@@ -1458,14 +294,10 @@ export function createTabStripController({
                 ? tabListEl.querySelector(".tab-rename-input")
                 : activeRenameInput;
         const wasRenamingSameTab = Boolean(
-            prevInput &&
-            state.renamingTabId &&
-            activeRenameTabId === state.renamingTabId,
+            prevInput && state.renamingTabId && activeRenameTabId === state.renamingTabId,
         );
         const prevInputHadFocus = Boolean(
-            prevInput &&
-            state.renamingTabId &&
-            doc?.activeElement === prevInput,
+            prevInput && state.renamingTabId && doc?.activeElement === prevInput,
         );
         let savedSelectionStart = null;
         let savedSelectionEnd = null;
@@ -1485,7 +317,8 @@ export function createTabStripController({
         for (let i = 0; i < tabIds.length; i++) {
             const tabId = tabIds[i];
             const tab = state.tabsById.get(tabId);
-            const status = resolveTabStatusIcon(tab);
+            const status = tab?.statusIcon ?? "none";
+            const displayTitle = tab?.displayTitle ?? t("tab.default_name", { index: i + 1 });
             const isActive = state.viewedTabId === tabId;
             const isExited = tab?.exit_state?.kind === "exited_abnormal";
             const hasAttention = Boolean(tab?.attention) && !isActive;
@@ -1510,7 +343,7 @@ export function createTabStripController({
                 const draftValue =
                     typeof state.renamingDraftValue === "string"
                         ? state.renamingDraftValue
-                        : getInitialRenameValue(tab);
+                        : tab?.custom_title?.trim() || tab?.title?.trim() || "";
                 state.renamingDraftValue = draftValue;
 
                 const input = doc.createElement("input");
@@ -1523,9 +356,7 @@ export function createTabStripController({
 
                 let settled = false;
                 input.addEventListener("input", () => {
-                    if (state.renamingTabId === tabId) {
-                        state.renamingDraftValue = input.value;
-                    }
+                    windowView.dispatch({ type: "update_tab_rename_draft", value: input.value });
                 });
                 input.addEventListener("keydown", (e) => {
                     e.stopPropagation();
@@ -1569,13 +400,11 @@ export function createTabStripController({
                 const selectBtn = doc.createElement("button");
                 selectBtn.type = "button";
                 selectBtn.className = "tab-select-btn";
-                selectBtn.textContent = formatTabTitle(tab, i);
+                selectBtn.textContent = displayTitle;
                 selectBtn.title = tab?.cwd
-                    ? t("tab.title_with_cwd", { title: selectBtn.textContent, cwd: tab.cwd })
-                    : t("tab.title_no_cwd", { title: selectBtn.textContent });
-                selectBtn.addEventListener("click", () => {
-                    onSelectTab?.(tabId);
-                });
+                    ? t("tab.title_with_cwd", { title: displayTitle, cwd: tab.cwd })
+                    : t("tab.title_no_cwd", { title: displayTitle });
+                selectBtn.addEventListener("click", () => onSelectTab?.(tabId));
                 selectBtn.addEventListener("dblclick", (e) => {
                     e.preventDefault();
                     e.stopPropagation();
@@ -1587,10 +416,7 @@ export function createTabStripController({
                 closeBtn.className = "tab-close-btn";
                 closeBtn.appendChild(createUiIconSvg("close", 16, doc));
                 closeBtn.title = t("tab.close_title");
-                closeBtn.setAttribute(
-                    "aria-label",
-                    t("tab.close_aria", { title: selectBtn.textContent }),
-                );
+                closeBtn.setAttribute("aria-label", t("tab.close_aria", { title: displayTitle }));
                 closeBtn.addEventListener("click", (e) => {
                     e.stopPropagation();
                     onCloseTab?.(tabId);
@@ -1626,9 +452,7 @@ export function createTabStripController({
 
         if (state.renamingTabId && renameInputToFocus) {
             const restoredValue =
-                typeof state.renamingDraftValue === "string"
-                    ? state.renamingDraftValue
-                    : "";
+                typeof state.renamingDraftValue === "string" ? state.renamingDraftValue : "";
             renameInputToFocus.value = restoredValue;
             renameInputToFocus.focus();
             if (wasRenamingSameTab) {
@@ -1656,20 +480,24 @@ export function createTabStripController({
     }
 
     function applyTabStatus(msg) {
-        const res = applyTabStatusMessage(state, msg);
-        if (!res.changed) {
-            return res;
-        }
-        const ws = getViewedWorkspace();
-        const isVisible = Boolean(
-            ws && Array.isArray(ws.tab_ids) && ws.tab_ids.includes(msg.tab_id),
-        );
-        if (isVisible) {
+        const prevTab = msg?.tab_id ? state.tabsById.get(msg.tab_id) : null;
+        const prevStatus = prevTab?.agent_status ?? "none";
+        const prevResolved = prevTab?.statusIcon ?? "none";
+        const { effects } = windowView.handleServerMessage(msg);
+        const nextTab = msg?.tab_id ? state.tabsById.get(msg.tab_id) : null;
+        const nextStatus = nextTab?.agent_status ?? "none";
+        const nextResolved = nextTab?.statusIcon ?? "none";
+        if (effects.some((e) => e.type === "render_tab_strip")) {
             renderTabStrip();
-        } else {
+        } else if (effects.some((e) => e.type === "sync_status_anim")) {
             syncStatusAnimTimer();
         }
-        return res;
+        return {
+            changed: prevStatus !== nextStatus || prevResolved !== nextResolved,
+            tab: nextTab,
+            status: nextStatus,
+            resolvedStatus: nextResolved,
+        };
     }
 
     function dispose() {
@@ -1688,243 +516,12 @@ export function createTabStripController({
         applyTabStatus,
         syncStatusAnimTimer,
         updateStatusIconFramesInPlace,
-        getActiveStatusAnimIntervalMs: () => computeActiveStatusAnimIntervalMs(state),
+        getActiveStatusAnimIntervalMs: () => state.statusAnimIntervalMs,
         isStatusAnimTimerArmed: () => animTimerId !== null,
         dispose,
     };
 }
 
-/**
- * Extract `#token=<secret>` from `locationLike.hash` and immediately scrub the fragment
- * from browser address bar and history via `historyLike.replaceState`.
- *
- * Security invariant (Spec §2.3): if `historyLike.replaceState` is unavailable or throws,
- * defensively invoke `locationLike.replace(cleanUrl)` to drop the fragment and return `null`
- * so auto-login aborts rather than keeping `#token=` in browser history.
- */
-export function extractHashToken(locationLike, historyLike) {
-    const hash = locationLike?.hash;
-    if (typeof hash !== "string" || !hash.startsWith("#")) {
-        return null;
-    }
-    const params = new URLSearchParams(hash.slice(1));
-    const token = params.get("token");
-    if (!token) {
-        return null;
-    }
-    const cleanUrl = `${locationLike.pathname || "/"}${locationLike.search || ""}`;
-    if (typeof historyLike?.replaceState !== "function") {
-        try {
-            locationLike?.replace?.(cleanUrl);
-        } catch {
-            // Ignore navigation fallback errors; abort auto-login.
-        }
-        return null;
-    }
-    try {
-        historyLike.replaceState(null, "", cleanUrl);
-    } catch {
-        try {
-            locationLike?.replace?.(cleanUrl);
-        } catch {
-            // Ignore navigation fallback errors; abort auto-login.
-        }
-        return null;
-    }
-    return token;
-}
-
-/**
- * Bootstrap remote web authentication:
- * 1. Probe existing session via `fetchStatus()`. If already authenticated, skip `login`.
- * 2. Otherwise, if `hashToken` is present, silently exchange it via `login(hashToken)`.
- * 3. Never throw on login rejection and never echo or log `hashToken` in error messages.
- */
-export async function bootstrapRemoteAuth({ hashToken, fetchStatus, login } = {}) {
-    const status = await fetchStatus();
-    if (status?.authenticated) {
-        return { authenticated: true, status, errorMessage: null };
-    }
-    if (typeof hashToken === "string" && hashToken.length > 0) {
-        try {
-            await login(hashToken);
-            return { authenticated: true, status, errorMessage: null };
-        } catch (err) {
-            const authFailedText = t("login.auth_failed");
-            let errorMessage =
-                typeof err?.message === "string" && err.message.trim().length > 0
-                    ? err.message.trim()
-                    : authFailedText;
-            if (
-                err?.status === 429 &&
-                typeof err.retryAfter === "number" &&
-                err.retryAfter > 0 &&
-                !errorMessage.includes(String(err.retryAfter))
-            ) {
-                errorMessage = t("login.rate_limited_suffix", {
-                    message: errorMessage.replace(/\.$/, ""),
-                    sec: err.retryAfter,
-                });
-            }
-            let encodedToken = "";
-            try {
-                encodedToken = encodeURIComponent(hashToken);
-            } catch {
-                encodedToken = "";
-            }
-            if (
-                !authFailedText.includes(hashToken) &&
-                (errorMessage.includes(hashToken) ||
-                    (encodedToken.length > 0 && errorMessage.includes(encodedToken)))
-            ) {
-                errorMessage = authFailedText;
-            }
-            return { authenticated: false, status, errorMessage };
-        }
-    }
-    return { authenticated: false, status, errorMessage: null };
-}
-
-/**
- * Resolve the localized login notice shown when the remote server broadcasts
- * `server_shutting_down` (`remote_disabled` vs `host_stopped`).
- */
-export function resolveServerShutdownMessage(msg) {
-    return msg?.reason === "remote_disabled"
-        ? t("remote.disabled")
-        : t("remote.server_stopped");
-}
-
-/**
- * Resolve the localized login notice shown on WebSocket auth loss, distinguishing
- * WS Close `1008` (password change / credential revocation) from normal session expiry.
- */
-export function resolveAuthLostMessage(info) {
-    return info?.code === 1008
-        ? t("remote.credentials_revoked")
-        : t("login.session_expired");
-}
-
-/**
- * Handle an incoming `server_shutting_down` control message by permanently stopping
- * auto-reconnect, clearing all local workspace/tab/terminal state, and returning
- * the localized notice for `#login-view`.
- */
-export function handleServerShuttingDown(
-    msg,
-    { state, wsClient, terminalPane, onTeardown } = {},
-) {
-    const reasonText = resolveServerShutdownMessage(msg);
-    if (typeof onTeardown === "function") {
-        onTeardown(reasonText);
-        return reasonText;
-    }
-    if (state && typeof state === "object") {
-        Object.assign(state, createInitialViewState());
-    }
-    wsClient?.disconnect?.();
-    terminalPane?.resetSessionState?.();
-    return reasonText;
-}
-
-function parseHexRgb(value) {
-    if (typeof value !== "string") {
-        return null;
-    }
-    const trimmed = value.trim();
-    if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) {
-        return {
-            r: parseInt(trimmed.slice(1, 3), 16),
-            g: parseInt(trimmed.slice(3, 5), 16),
-            b: parseInt(trimmed.slice(5, 7), 16),
-        };
-    }
-    if (/^#[0-9a-fA-F]{3}$/.test(trimmed)) {
-        return {
-            r: parseInt(trimmed[1] + trimmed[1], 16),
-            g: parseInt(trimmed[2] + trimmed[2], 16),
-            b: parseInt(trimmed[3] + trimmed[3], 16),
-        };
-    }
-    return null;
-}
-
-function rgbToHex({ r, g, b }) {
-    const clamp = (n) => Math.max(0, Math.min(255, Math.round(n)));
-    return (
-        "#" +
-        clamp(r).toString(16).padStart(2, "0") +
-        clamp(g).toString(16).padStart(2, "0") +
-        clamp(b).toString(16).padStart(2, "0")
-    );
-}
-
-function mixRgb(a, b, t) {
-    const k = Math.max(0, Math.min(1, t));
-    return {
-        r: a.r + (b.r - a.r) * k,
-        g: a.g + (b.g - a.g) * k,
-        b: a.b + (b.b - a.b) * k,
-    };
-}
-
-/**
- * Derive chrome CSS variables from a server `WebThemePayload` so `#login-view`
- * and `#app-view` visibly match the Dorat desktop client's Ghostty theme.
- */
-export function deriveThemeCssVars(themePayload) {
-    if (!themePayload || typeof themePayload !== "object") {
-        return null;
-    }
-    const bgRgb = parseHexRgb(themePayload.background);
-    if (!bgRgb) {
-        return null;
-    }
-    const isDark =
-        typeof themePayload.is_dark === "boolean"
-            ? themePayload.is_dark
-            : 0.2126 * bgRgb.r + 0.7152 * bgRgb.g + 0.0722 * bgRgb.b < 128;
-    const fgRgb =
-        parseHexRgb(themePayload.foreground) ||
-        (isDark ? { r: 230, g: 237, b: 243 } : { r: 31, g: 35, b: 40 });
-    const bg = rgbToHex(bgRgb);
-    const fg = rgbToHex(fgRgb);
-    const surfaceRgb = mixRgb(bgRgb, fgRgb, isDark ? 0.05 : 0.04);
-    const surface2Rgb = mixRgb(bgRgb, fgRgb, isDark ? 0.1 : 0.08);
-    const surfaceHoverRgb = mixRgb(bgRgb, fgRgb, isDark ? 0.15 : 0.12);
-    const borderRgb = mixRgb(bgRgb, fgRgb, isDark ? 0.18 : 0.16);
-    const textMutedRgb = mixRgb(fgRgb, bgRgb, isDark ? 0.38 : 0.36);
-    const glowSeed =
-        (Array.isArray(themePayload.palette) && parseHexRgb(themePayload.palette[4])) ||
-        parseHexRgb(themePayload.cursor) ||
-        fgRgb;
-    const loginGlowRgb = mixRgb(bgRgb, glowSeed, isDark ? 0.16 : 0.1);
-
-    const cssVars = {
-        "--bg": bg,
-        "--surface": rgbToHex(surfaceRgb),
-        "--surface-2": rgbToHex(surface2Rgb),
-        "--surface-hover": rgbToHex(surfaceHoverRgb),
-        "--border": rgbToHex(borderRgb),
-        "--text": fg,
-        "--text-muted": rgbToHex(textMutedRgb),
-        "--login-glow": rgbToHex(loginGlowRgb),
-        "--restore-bg": `rgba(${Math.round(surface2Rgb.r)}, ${Math.round(surface2Rgb.g)}, ${Math.round(surface2Rgb.b)}, ${isDark ? "0.86" : "0.88"})`,
-    };
-
-    return {
-        name: typeof themePayload.name === "string" ? themePayload.name : "",
-        isDark,
-        background: bg,
-        foreground: fg,
-        cssVars,
-    };
-}
-
-/**
- * Apply a server `WebThemePayload` to the document root, theme-color meta tag,
- * and active xterm.js terminal pane.
- */
 export function applyServerTheme(
     themePayload,
     {
@@ -1965,68 +562,6 @@ export function applyServerTheme(
 
     terminalPane?.setServerTheme?.(themePayload);
     return derived;
-}
-
-/**
- * Resolve a fetch URL and init options for either normal same-origin cookie mode
- * or fixed-URL bootstrap mode (`window.__DORAT_BOOTSTRAP__`).
- */
-export function resolveBootstrapRequest(
-    path,
-    init = {},
-    bootstrap = globalThis.__DORAT_BOOTSTRAP__,
-    { apiBaseOverride = null, tokenOverride = null, isLogin = false } = {},
-) {
-    const boot = bootstrap && typeof bootstrap === "object" ? bootstrap : null;
-    if (!boot) {
-        return {
-            url: path,
-            init: {
-                credentials: "same-origin",
-                ...init,
-            },
-        };
-    }
-
-    const rawBase =
-        typeof apiBaseOverride === "string" && apiBaseOverride.trim()
-            ? apiBaseOverride
-            : typeof boot.apiBase === "string"
-              ? boot.apiBase
-              : "";
-    const trimmedBase = rawBase.trim().replace(/\/+$/, "");
-    const resolvedUrl =
-        trimmedBase && typeof path === "string" && path.startsWith("/")
-            ? `${trimmedBase}${path}`
-            : path;
-
-    const rawToken =
-        typeof tokenOverride === "string" && tokenOverride.length > 0
-            ? tokenOverride
-            : typeof boot.getSessionToken === "function"
-              ? boot.getSessionToken()
-              : boot.sessionToken;
-    const token = typeof rawToken === "string" && rawToken.length > 0 ? rawToken : null;
-
-    const headers = { ...(init?.headers || {}) };
-    if (token && !Object.keys(headers).some((k) => k.toLowerCase() === "authorization")) {
-        headers.Authorization = `Bearer ${token}`;
-    }
-    if (
-        (isLogin || path === "/_remote/login") &&
-        !Object.keys(headers).some((k) => k.toLowerCase() === "x-dorat-bootstrap")
-    ) {
-        headers["X-Dorat-Bootstrap"] = "1";
-    }
-
-    return {
-        url: resolvedUrl,
-        init: {
-            ...init,
-            credentials: "omit",
-            headers,
-        },
-    };
 }
 
 function initApp() {
@@ -2151,28 +686,20 @@ function initApp() {
     setLanguage(resolveLanguage(browserLanguages));
     applyDomTranslations(document);
 
-    let currentThemeIsDark = true;
-    let currentThemeBg = "#0d1117";
-    let currentThemePayload = null;
-    let activeBootstrapApiBase = null;
-    let activeBootstrapSessionToken = null;
+    const windowView = createWindowView({ fontSize: readInitialWebFontSize() });
+    const state = windowView.getState();
+
+    let wsClient = null;
+    let terminalPane = null;
+    let keypad = null;
+    const activeNotifications = new Map();
 
     function getBootstrap() {
         const winBoot = globalThis.__DORAT_BOOTSTRAP__;
         return winBoot && typeof winBoot === "object" ? winBoot : null;
     }
 
-    function captureBootstrapToken(token) {
-        const normalized = typeof token === "string" && token.length > 0 ? token : null;
-        activeBootstrapSessionToken = normalized;
-        const boot = getBootstrap();
-        if (boot && typeof boot.setSessionToken === "function") {
-            boot.setSessionToken(normalized);
-        }
-    }
-
     function clearBootstrapCredentials() {
-        activeBootstrapSessionToken = null;
         const boot = getBootstrap();
         if (!boot) {
             return;
@@ -2185,27 +712,24 @@ function initApp() {
     }
 
     function isDarkPreferred() {
-        return currentThemeIsDark;
+        return state.theme ? state.theme.isDark : true;
+    }
+
+    function isForegroundWindow() {
+        return (
+            !document.hidden &&
+            (typeof document.hasFocus !== "function" || document.hasFocus())
+        );
+    }
+
+    function isCoarsePointer() {
+        return Boolean(globalThis.matchMedia?.("(pointer: coarse)")?.matches);
     }
 
     function syncThemeColorMeta() {
         if (dom.themeColorMeta) {
-            dom.themeColorMeta.content = currentThemeBg || (currentThemeIsDark ? "#0d1117" : "#ffffff");
+            dom.themeColorMeta.content = state.theme?.background || (isDarkPreferred() ? "#0d1117" : "#ffffff");
         }
-    }
-
-    function applyThemeFromServer(themePayload) {
-        const applied = applyServerTheme(themePayload, {
-            doc: document,
-            themeColorMeta: dom.themeColorMeta,
-            terminalPane,
-        });
-        if (applied) {
-            currentThemePayload = themePayload;
-            currentThemeIsDark = applied.isDark;
-            currentThemeBg = applied.background;
-        }
-        return applied;
     }
 
     function syncViewportHeight() {
@@ -2246,14 +770,19 @@ function initApp() {
         return err;
     }
 
+    function applyThemeFromServer(themePayload) {
+        const { effects } = windowView.dispatch({ type: "apply_theme", theme: themePayload });
+        executeEffects(effects);
+    }
+
     async function fetchRemoteStatus() {
         const req = resolveBootstrapRequest(
             "/_remote/status",
             { method: "GET", cache: "no-store" },
             getBootstrap(),
             {
-                apiBaseOverride: activeBootstrapApiBase,
-                tokenOverride: activeBootstrapSessionToken,
+                apiBaseOverride: state.bootstrapApiBase,
+                tokenOverride: state.bootstrapSessionToken,
             },
         );
         const resp = await fetch(req.url, req.init);
@@ -2300,8 +829,8 @@ function initApp() {
             },
             boot,
             {
-                apiBaseOverride: activeBootstrapApiBase,
-                tokenOverride: activeBootstrapSessionToken,
+                apiBaseOverride: state.bootstrapApiBase,
+                tokenOverride: state.bootstrapSessionToken,
                 isLogin: true,
             },
         );
@@ -2317,7 +846,9 @@ function initApp() {
         }
         if (boot) {
             if (typeof json?.session_token === "string" && json.session_token.length > 0) {
-                captureBootstrapToken(json.session_token);
+                executeEffects(
+                    windowView.dispatch({ type: "bootstrap_token_captured", token: json.session_token }).effects,
+                );
             }
             if (typeof boot.setPassword === "function") {
                 boot.setPassword(password);
@@ -2333,8 +864,8 @@ function initApp() {
             { method: "POST" },
             boot,
             {
-                apiBaseOverride: activeBootstrapApiBase,
-                tokenOverride: activeBootstrapSessionToken,
+                apiBaseOverride: state.bootstrapApiBase,
+                tokenOverride: state.bootstrapSessionToken,
             },
         );
         const resp = await fetch(req.url, req.init);
@@ -2346,19 +877,12 @@ function initApp() {
         }
     }
 
-    async function copyToClipboard(text) {
+    function copyToClipboard(text) {
         return copyTextToClipboard(text, {
             terminalMountEl: dom.terminalMount,
             onRestoreFocus: () => terminalPane?.focus?.(),
         });
     }
-
-    // Local per-client view state
-    const state = createInitialViewState();
-
-    let wsClient = null;
-    let terminalPane = null;
-    let keypad = null;
 
     function isAnyModalOpen() {
         return Boolean(
@@ -2373,190 +897,49 @@ function initApp() {
         );
     }
 
-    function renderReopenTabButton() {
-        if (!dom.reopenTabBtn) {
-            return;
-        }
-        const count = Number(state.closedTabCount) || 0;
-        const connected = Boolean(wsClient?.isConnected());
-        if (count <= 0) {
-            dom.reopenTabBtn.hidden = true;
-            dom.reopenTabBtn.disabled = true;
-            const label = t("topbar.reopen_closed_tab");
-            dom.reopenTabBtn.title = label;
-            dom.reopenTabBtn.setAttribute("aria-label", label);
-            dom.reopenTabBtn.replaceChildren(createUiIconSvg("history", 15));
-            return;
-        }
-        dom.reopenTabBtn.hidden = false;
-        dom.reopenTabBtn.disabled = !connected;
-        const label = t("topbar.reopen_closed_tab_count", { count });
-        dom.reopenTabBtn.title = label;
-        dom.reopenTabBtn.setAttribute("aria-label", label);
-        const badge = document.createElement("span");
-        badge.className = "reopen-tab-badge";
-        badge.setAttribute("aria-hidden", "true");
-        badge.textContent = String(count);
-        dom.reopenTabBtn.replaceChildren(createUiIconSvg("history", 15), badge);
+    function getLocalTarget() {
+        return (
+            terminalPane?.computeLocalTarget() ?? {
+                cols: 80,
+                rows: 25,
+                cell_w_px: 8,
+                cell_h_px: 16,
+            }
+        );
     }
 
-    const notificationManager = createDesktopNotificationManager({
-        getViewedTabId: () => state.viewedTabId,
-        isDocumentHidden: () => Boolean(document.hidden),
-        isWindowFocused: () => (typeof document.hasFocus === "function" ? document.hasFocus() : true),
-        onSelectTab: (tabId) => selectTab(tabId),
-        onFocusWindow: () => globalThis.focus?.(),
-    });
-    let wsConnectionGen = 0;
-
-    function formatAttachmentErrorMessage(code, message) {
-        if (code === "too_large") {
-            const limitMb = Math.max(
-                1,
-                Math.round((state.maxAttachmentBytes || 10 * 1024 * 1024) / (1024 * 1024)),
-            );
-            return t("attachment.too_large", { limit: limitMb });
+    function withdrawNotificationSlot(slotKey) {
+        const notification = activeNotifications.get(slotKey);
+        if (!notification) {
+            return;
         }
-        if (code === "unsupported_type") {
-            return t("attachment.unsupported_type");
+        activeNotifications.delete(slotKey);
+        try {
+            notification.close?.();
+        } catch {
+            // Ignore browser Notification.close() errors.
         }
-        if (code === "server_unsupported") {
-            return t("attachment.server_unsupported");
-        }
-        return t("attachment.upload_failed", { reason: message || code || "upload_failed" });
     }
 
-    const attachmentTracker = createAttachmentBatchTracker({
-        onComplete({ tabId, text }) {
-            if (!text || tabId !== state.viewedTabId || isAnyModalOpen()) {
-                return;
-            }
-            terminalPane?.paste(`${text} `);
-            if (!globalThis.matchMedia?.("(pointer: coarse)")?.matches) {
-                terminalPane?.focus();
-            }
-        },
-        onError(err) {
-            showErrorBanner(formatAttachmentErrorMessage(err?.code, err?.message));
-        },
-        onCancel({ reason }) {
-            if (reason === "disconnected") {
-                showErrorBanner(t("attachment.upload_cancelled"));
-            }
-        },
-    });
-
-    async function uploadImageFiles(files) {
-        if (!state.sessionActive || !state.viewedTabId || isAnyModalOpen() || !wsClient?.isConnected()) {
+    function showBrowserNotification({ slotKey, tabId, title, body }) {
+        const NotifCtor = globalThis.Notification;
+        if (typeof NotifCtor !== "function" || NotifCtor.permission !== "granted") {
             return;
         }
-        const list = Array.isArray(files) ? files.slice(0, MAX_DROP_BATCH_FILES) : [];
-        if (list.length === 0) {
-            return;
-        }
-        const maxBytes = Number(state.maxAttachmentBytes) || 0;
-        if (maxBytes <= 0) {
-            showErrorBanner(t("attachment.server_unsupported"));
-            return;
-        }
-
-        const targetTabId = state.viewedTabId;
-        const startConnGen = wsConnectionGen;
-        const limitMb = Math.max(1, Math.round(maxBytes / (1024 * 1024)));
-        const batchLimitMb = Math.max(1, Math.round(MAX_ATTACHMENT_BATCH_BYTES / (1024 * 1024)));
-        const validItems = [];
-        let batchBytes = 0;
-        let firstValidationError = null;
-
-        for (const file of list) {
-            if (!file) {
-                continue;
+        const notification = new NotifCtor(title, { body, tag: slotKey });
+        activeNotifications.set(slotKey, notification);
+        notification.onclick = () => {
+            globalThis.focus?.();
+            if (tabId) {
+                executeEffects(windowView.dispatch({ type: "select_tab", tabId }).effects);
             }
-            if (typeof file.size === "number" && file.size > maxBytes) {
-                if (!firstValidationError) {
-                    firstValidationError = t("attachment.too_large", { limit: limitMb });
-                }
-                continue;
+            withdrawNotificationSlot(slotKey);
+        };
+        notification.onclose = () => {
+            if (activeNotifications.get(slotKey) === notification) {
+                activeNotifications.delete(slotKey);
             }
-            let rawBytes;
-            try {
-                rawBytes = new Uint8Array(await file.arrayBuffer());
-            } catch {
-                if (!firstValidationError) {
-                    firstValidationError = t("attachment.upload_failed", { reason: "read_failed" });
-                }
-                continue;
-            }
-            if (rawBytes.byteLength === 0) {
-                if (!firstValidationError) {
-                    firstValidationError = t("attachment.unsupported_type");
-                }
-                continue;
-            }
-            if (rawBytes.byteLength > maxBytes) {
-                if (!firstValidationError) {
-                    firstValidationError = t("attachment.too_large", { limit: limitMb });
-                }
-                continue;
-            }
-            const fmt = detectImageFormat(rawBytes);
-            if (!fmt) {
-                if (!firstValidationError) {
-                    firstValidationError = t("attachment.unsupported_type");
-                }
-                continue;
-            }
-            if (batchBytes + rawBytes.byteLength > MAX_ATTACHMENT_BATCH_BYTES) {
-                if (!firstValidationError) {
-                    firstValidationError = t("attachment.too_large", { limit: batchLimitMb });
-                }
-                continue;
-            }
-            const rawName = typeof file.name === "string" && file.name.trim() ? file.name.trim() : "";
-            const filenameHint = rawName || `clipboard.${fmt.ext}`;
-            batchBytes += rawBytes.byteLength;
-            validItems.push({ bytes: rawBytes, filenameHint });
-        }
-
-        if (validItems.length === 0) {
-            if (firstValidationError && wsConnectionGen === startConnGen) {
-                showErrorBanner(firstValidationError);
-            }
-            return;
-        }
-
-        // Bail if tab switched, modal opened, or disconnected/reconnected while reading blobs.
-        if (
-            wsConnectionGen !== startConnGen ||
-            targetTabId !== state.viewedTabId ||
-            isAnyModalOpen() ||
-            !wsClient?.isConnected()
-        ) {
-            return;
-        }
-        if (firstValidationError) {
-            showErrorBanner(firstValidationError);
-        }
-
-        const { requestIds } = attachmentTracker.createBatch(targetTabId, validItems.length);
-        for (let i = 0; i < validItems.length; i += 1) {
-            const reqId = requestIds[i];
-            const item = validItems[i];
-            const sent = wsClient.sendAttachmentUpload(
-                reqId,
-                targetTabId,
-                item.filenameHint,
-                item.bytes,
-            );
-            if (!sent) {
-                attachmentTracker.handleFailed({
-                    request_id: reqId,
-                    tab_id: targetTabId,
-                    code: "send_failed",
-                    message: t("attachment.upload_cancelled"),
-                });
-            }
-        }
+        };
     }
 
     function renderStaticUiIcons() {
@@ -2570,14 +953,12 @@ function initApp() {
             label.textContent = t("workspace.new");
             dom.wsPopoverNewBtn.replaceChildren(createUiIconSvg("plus", 14), label);
         }
-
         if (dom.ctxCopyBtn) {
             const label = document.createElement("span");
             label.className = "context-menu-label";
             label.textContent = t("context.copy");
             dom.ctxCopyBtn.replaceChildren(createUiIconSvg("copy", 15), label);
         }
-
         if (dom.ctxSearchBtn) {
             const label = document.createElement("span");
             label.className = "context-menu-label";
@@ -2586,21 +967,18 @@ function initApp() {
             ext.classList?.add("context-menu-trailing");
             dom.ctxSearchBtn.replaceChildren(createUiIconSvg("search", 15), label, ext);
         }
-
         if (dom.tabCtxNewBtn) {
             const label = document.createElement("span");
             label.className = "context-menu-label";
             label.textContent = t("tab.menu_new");
             dom.tabCtxNewBtn.replaceChildren(createUiIconSvg("plus", 15), label);
         }
-
         if (dom.tabCtxRenameBtn) {
             const label = document.createElement("span");
             label.className = "context-menu-label";
             label.textContent = t("tab.menu_rename");
             dom.tabCtxRenameBtn.replaceChildren(createUiIconSvg("rename", 15), label);
         }
-
         if (dom.tabCtxMoveBtn) {
             const label = document.createElement("span");
             label.className = "context-menu-label";
@@ -2623,11 +1001,6 @@ function initApp() {
             dom.loginError.hidden = true;
         }
         dom.loginPassword.focus();
-    }
-
-    function showAppView() {
-        dom.loginView.hidden = true;
-        dom.appView.hidden = false;
     }
 
     function showErrorBanner(message) {
@@ -2661,20 +1034,43 @@ function initApp() {
         return state.viewedTabId ? (state.tabsById.get(state.viewedTabId) ?? null) : null;
     }
 
-    function formatIconCaption(iconMeta) {
-        return `${iconMeta.label} · ${iconMeta.category}`;
+    function renderReopenTabButton() {
+        if (!dom.reopenTabBtn) {
+            return;
+        }
+        const count = Number(state.closedTabCount) || 0;
+        const connected = Boolean(wsClient?.isConnected());
+        if (count <= 0) {
+            dom.reopenTabBtn.hidden = true;
+            dom.reopenTabBtn.disabled = true;
+            const label = t("topbar.reopen_closed_tab");
+            dom.reopenTabBtn.title = label;
+            dom.reopenTabBtn.setAttribute("aria-label", label);
+            dom.reopenTabBtn.replaceChildren(createUiIconSvg("history", 15));
+            return;
+        }
+        dom.reopenTabBtn.hidden = false;
+        dom.reopenTabBtn.disabled = !connected;
+        const label = t("topbar.reopen_closed_tab_count", { count });
+        dom.reopenTabBtn.title = label;
+        dom.reopenTabBtn.setAttribute("aria-label", label);
+        const badge = document.createElement("span");
+        badge.className = "reopen-tab-badge";
+        badge.setAttribute("aria-hidden", "true");
+        badge.textContent = String(count);
+        dom.reopenTabBtn.replaceChildren(createUiIconSvg("history", 15), badge);
     }
 
     function buildIconGridElement(selectedIconId, captionEl, onSelect) {
         const activeMeta = resolveWorkspaceIcon(selectedIconId);
+        const formatCaption = (m) => `${m.label} · ${m.category}`;
         if (captionEl) {
-            captionEl.textContent = formatIconCaption(activeMeta);
+            captionEl.textContent = formatCaption(activeMeta);
         }
         const grid = document.createElement("div");
         grid.className = "ws-icon-grid";
         grid.setAttribute("role", "grid");
         grid.setAttribute("aria-label", t("workspace.choose_icon_aria"));
-
         for (const icon of WORKSPACE_ICONS) {
             const btn = document.createElement("button");
             btn.type = "button";
@@ -2686,28 +1082,26 @@ function initApp() {
             btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
             btn.dataset.iconId = icon.id;
             btn.appendChild(createWorkspaceIconSvg(icon.id, 20));
-
             if (captionEl) {
-                const showHovered = () => {
-                    captionEl.textContent = formatIconCaption(icon);
-                };
-                const restoreActive = () => {
-                    captionEl.textContent = formatIconCaption(activeMeta);
-                };
-                btn.addEventListener("mouseenter", showHovered);
-                btn.addEventListener("focus", showHovered);
-                btn.addEventListener("mouseleave", restoreActive);
-                btn.addEventListener("blur", restoreActive);
+                btn.addEventListener("mouseenter", () => {
+                    captionEl.textContent = formatCaption(icon);
+                });
+                btn.addEventListener("focus", () => {
+                    captionEl.textContent = formatCaption(icon);
+                });
+                btn.addEventListener("mouseleave", () => {
+                    captionEl.textContent = formatCaption(activeMeta);
+                });
+                btn.addEventListener("blur", () => {
+                    captionEl.textContent = formatCaption(activeMeta);
+                });
             }
-
             btn.addEventListener("click", (e) => {
                 e.stopPropagation();
                 onSelect(icon.id);
             });
-
             grid.appendChild(btn);
         }
-
         return grid;
     }
 
@@ -2721,9 +1115,8 @@ function initApp() {
         }
         const top = Math.max(8, Math.round(rect.bottom + 6));
         const maxLeft = Math.max(8, (globalThis.innerWidth || 360) - 324);
-        const left = Math.min(maxLeft, Math.max(8, Math.round(rect.left)));
         dom.wsPopover.style.top = `${top}px`;
-        dom.wsPopover.style.left = `${left}px`;
+        dom.wsPopover.style.left = `${Math.min(maxLeft, Math.max(8, Math.round(rect.left)))}px`;
     }
 
     function renderWorkspaceButton() {
@@ -2731,12 +1124,10 @@ function initApp() {
             return;
         }
         const currentWs = getViewedWorkspace();
-        const currentIdx = currentWs ? state.workspaces.indexOf(currentWs) : -1;
         const iconMeta = resolveWorkspaceIcon(currentWs?.icon);
         dom.wsPickerBtn.replaceChildren(createWorkspaceIconSvg(iconMeta.id, 20));
-
         if (currentWs) {
-            const wsLabel = formatWorkspaceLabel(currentWs, Math.max(0, currentIdx));
+            const wsLabel = currentWs.displayLabel || "Workspace";
             const tabCount = Array.isArray(currentWs.tab_ids) ? currentWs.tab_ids.length : 0;
             const tabCountLabel =
                 tabCount === 1
@@ -2748,16 +1139,16 @@ function initApp() {
                 t("workspace.button_aria", { name: wsLabel, tabs: tabCountLabel }),
             );
         } else {
-            const workspacesLabel = t("topbar.workspaces");
-            dom.wsPickerBtn.title = workspacesLabel;
-            dom.wsPickerBtn.setAttribute("aria-label", workspacesLabel);
+            const label = t("topbar.workspaces");
+            dom.wsPickerBtn.title = label;
+            dom.wsPickerBtn.setAttribute("aria-label", label);
         }
         dom.wsPickerBtn.setAttribute("aria-expanded", state.popoverOpen ? "true" : "false");
         dom.wsPickerBtn.classList.toggle("is-open", state.popoverOpen);
     }
 
     function openWorkspacePopover() {
-        closeContextMenu();
+        hideContextMenuDom();
         state.popoverOpen = true;
         renderWorkspaceButton();
         renderWorkspacePopover();
@@ -2779,34 +1170,75 @@ function initApp() {
         }
     }
 
-    function updateWorkspaceIcon(workspaceId, iconId) {
-        const normalized = resolveWorkspaceIcon(iconId).id;
-        const ws = state.workspaces.find((w) => w.id === workspaceId);
-        if (ws) {
-            ws.icon = normalized;
+    function hideTabWorkspaceSubmenuDom() {
+        if (dom.tabContextSubmenu) {
+            dom.tabContextSubmenu.hidden = true;
+            dom.tabContextSubmenu.replaceChildren();
         }
-        wsClient?.sendControl({
-            type: "update_workspace",
-            workspace_id: workspaceId,
-            icon: normalized,
-        });
-        state.iconPickerWsId = null;
-        renderWorkspaceButton();
-        renderWorkspacePopover();
+        if (dom.tabCtxMoveBtn) {
+            dom.tabCtxMoveBtn.classList.remove("is-submenu-open");
+            dom.tabCtxMoveBtn.setAttribute("aria-expanded", "false");
+        }
     }
 
-    function commitWorkspaceRename(workspaceId, nextName) {
-        const trimmed = typeof nextName === "string" ? nextName.trim() : "";
-        const ws = state.workspaces.find((w) => w.id === workspaceId);
-        if (ws) {
-            ws.name = trimmed || null;
+    function hideContextMenuDom() {
+        hideTabWorkspaceSubmenuDom();
+        if (dom.contextMenu) {
+            dom.contextMenu.hidden = true;
         }
-        wsClient?.sendControl({
-            type: "update_workspace",
-            workspace_id: workspaceId,
-            name: trimmed || null,
-        });
-        renderAllChrome();
+        if (dom.tabContextMenu) {
+            dom.tabContextMenu.hidden = true;
+        }
+    }
+
+    function renderTabSubmenuItems(items, { focusFirst = false } = {}) {
+        if (!dom.tabContextSubmenu || !dom.tabCtxMoveBtn) {
+            return;
+        }
+        dom.tabCtxMoveBtn.classList.add("is-submenu-open");
+        dom.tabCtxMoveBtn.setAttribute("aria-expanded", "true");
+        const fragment = document.createDocumentFragment();
+        let firstEnabledBtn = null;
+        const tabId = state.contextMenu?.kind === "tab" ? state.contextMenu.tabId : null;
+        for (const item of items) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "context-menu-item";
+            btn.setAttribute("role", "menuitem");
+            btn.disabled = item.isCurrent;
+            const label = document.createElement("span");
+            label.className = "context-menu-label";
+            label.textContent = item.label;
+            btn.append(createWorkspaceIconSvg(item.iconId, 16), label);
+            if (item.isCurrent) {
+                const check = document.createElement("span");
+                check.className = "context-menu-trailing";
+                check.textContent = "✓";
+                btn.appendChild(check);
+            } else {
+                if (!firstEnabledBtn) {
+                    firstEnabledBtn = btn;
+                }
+                btn.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                    executeEffects(windowView.dispatch({ type: "close_context_menu" }).effects);
+                    executeEffects(
+                        windowView.dispatch({
+                            type: "move_tab_to_workspace",
+                            tabId,
+                            targetWorkspaceId: item.workspaceId,
+                            connected: Boolean(wsClient?.isConnected()),
+                        }).effects,
+                    );
+                });
+            }
+            fragment.appendChild(btn);
+        }
+        dom.tabContextSubmenu.replaceChildren(fragment);
+        dom.tabContextSubmenu.hidden = false;
+        if (focusFirst && firstEnabledBtn) {
+            firstEnabledBtn.focus();
+        }
     }
 
     function openWorkspaceRenameModal(ws) {
@@ -2814,7 +1246,7 @@ function initApp() {
             return;
         }
         closeWorkspacePopover();
-        closeContextMenu();
+        executeEffects(windowView.dispatch({ type: "close_context_menu" }).effects);
         state.renameModalWsId = ws.id;
         dom.wsRenameInput.value = ws.name || "";
         dom.wsRenameModal.hidden = false;
@@ -2833,15 +1265,19 @@ function initApp() {
             return;
         }
         closeWorkspacePopover();
-        closeContextMenu();
+        executeEffects(windowView.dispatch({ type: "close_context_menu" }).effects);
         state.iconPickerWsId = ws.id;
         const iconMeta = resolveWorkspaceIcon(ws.icon);
-        const wsLabel = formatWorkspaceLabel(ws, index);
         if (dom.wsIconModalTitle) {
-            dom.wsIconModalTitle.textContent = t("workspace.choose_icon_for", { name: wsLabel });
+            dom.wsIconModalTitle.textContent = t("workspace.choose_icon_for", {
+                name: ws.displayLabel || "Workspace",
+            });
         }
         const grid = buildIconGridElement(iconMeta.id, dom.wsIconModalCaption, (chosenId) => {
-            updateWorkspaceIcon(ws.id, chosenId);
+            executeEffects(
+                windowView.dispatch({ type: "update_workspace_icon", workspaceId: ws.id, iconId: chosenId })
+                    .effects,
+            );
             closeWorkspaceIconModal();
         });
         dom.wsIconModalGrid.replaceChildren(grid);
@@ -2858,8 +1294,7 @@ function initApp() {
     }
 
     function openNoticeModal(title, message) {
-        closeContextMenu();
-        state.noticeModal = { title, message };
+        executeEffects(windowView.dispatch({ type: "close_context_menu" }).effects);
         dom.noticeTitle.textContent = title || t("common.notice");
         dom.noticeMessage.textContent = message || "";
         dom.noticeModal.hidden = false;
@@ -2871,52 +1306,9 @@ function initApp() {
         dom.noticeModal.hidden = true;
     }
 
-    function openConfirmDeleteModal(decision) {
-        closeWorkspacePopover();
-        closeContextMenu();
-        state.confirmDeleteModalWsId = decision.workspaceId;
-        dom.confirmDeleteTitle.textContent = decision.title;
-        dom.confirmDeleteMessage.textContent = decision.message;
-        dom.confirmDeleteModal.hidden = false;
-        dom.confirmDeleteCancelBtn.focus();
-    }
-
     function closeConfirmDeleteModal() {
         state.confirmDeleteModalWsId = null;
         dom.confirmDeleteModal.hidden = true;
-    }
-
-    function openConfirmCloseTabModal(tab, guard) {
-        if (!tab || !guard || !dom.confirmCloseTabModal) {
-            return;
-        }
-        closeWorkspacePopover();
-        closeContextMenu();
-        state.confirmCloseTabId = tab.id;
-        const tabTitle = formatTabTitle(tab, 0);
-        if (dom.confirmCloseTabTitle) {
-            dom.confirmCloseTabTitle.textContent = t("tab.close_confirm_title");
-        }
-        if (dom.confirmCloseTabPrompt) {
-            dom.confirmCloseTabPrompt.textContent = t("tab.close_confirm_prompt_active", {
-                title: tabTitle,
-            });
-        }
-        if (dom.confirmCloseTabDetails) {
-            const detailItems = [];
-            for (const line of [guard.rows.agent, guard.rows.program, guard.rows.directory]) {
-                if (!line) {
-                    continue;
-                }
-                const li = document.createElement("li");
-                li.className = "close-guard-detail-row";
-                li.textContent = line;
-                detailItems.push(li);
-            }
-            dom.confirmCloseTabDetails.replaceChildren(...detailItems);
-        }
-        dom.confirmCloseTabModal.hidden = false;
-        dom.confirmCloseTabConfirmBtn?.focus();
     }
 
     function closeConfirmCloseTabModal({ restoreFocus = false } = {}) {
@@ -2925,76 +1317,45 @@ function initApp() {
             dom.confirmCloseTabModal.hidden = true;
         }
         dom.confirmCloseTabDetails?.replaceChildren();
-        if (restoreFocus && !globalThis.matchMedia?.("(pointer: coarse)")?.matches) {
+        if (restoreFocus && !isCoarsePointer()) {
             terminalPane?.focus();
         }
     }
 
-    function requestCloseTab(tabId) {
-        if (!tabId || !wsClient?.isConnected()) {
-            return;
-        }
-        const tab = state.tabsById.get(tabId);
-        const guard = describeCloseTabGuard(tab);
-        if (!guard) {
-            wsClient.sendControl({ type: "close_tab", tab_id: tabId });
-            return;
-        }
-        openConfirmCloseTabModal(tab, guard);
+    function openWorkspaceModal({ reopenPopover = false } = {}) {
+        closeWorkspacePopover();
+        executeEffects(windowView.dispatch({ type: "close_context_menu" }).effects);
+        state.reopenPopoverAfterWorkspaceModal = Boolean(reopenPopover);
+        dom.workspaceNameInput.value = "";
+        state.modalSelectedIconId = pickRandomWorkspaceIconId(state.workspaces.map((w) => w.icon));
+        state.modalIconPickerOpen = false;
+        renderWorkspaceModalIconPicker();
+        dom.workspaceModal.hidden = false;
+        dom.workspaceNameInput.focus();
     }
 
-    function executeConfirmedCloseTab() {
-        const tabId = state.confirmCloseTabId;
-        closeConfirmCloseTabModal();
-        if (!tabId || !wsClient?.isConnected()) {
-            return;
-        }
-        wsClient.sendControl({ type: "close_tab", tab_id: tabId });
+    function closeWorkspaceModal() {
+        dom.workspaceModal.hidden = true;
+        dom.workspaceNameInput.value = "";
+        state.modalIconPickerOpen = false;
+        renderWorkspaceModalIconPicker();
     }
 
-    function reopenClosedTab() {
-        if (!wsClient?.isConnected() || (Number(state.closedTabCount) || 0) <= 0) {
-            return false;
-        }
-        const target = terminalPane?.computeLocalTarget() ?? {
-            cols: 80,
-            rows: 25,
-            cell_w_px: 8,
-            cell_h_px: 16,
-        };
-        return performReopenClosedTab(state, target, (msg) => wsClient.sendControl(msg));
+    function openPasteModal() {
+        executeEffects(windowView.dispatch({ type: "close_context_menu" }).effects);
+        dom.pasteTextarea.value = "";
+        dom.pasteModal.hidden = false;
+        dom.pasteTextarea.focus();
     }
 
-    function requestWorkspaceDelete(ws, index) {
-        const decision = evaluateWorkspaceDelete(ws, index);
-        if (!decision.allowed) {
-            closeWorkspacePopover();
-            openNoticeModal(decision.title, decision.message);
-            return;
-        }
-        openConfirmDeleteModal(decision);
-    }
-
-    function confirmWorkspaceDelete() {
-        const workspaceId = state.confirmDeleteModalWsId;
-        closeConfirmDeleteModal();
-        if (!workspaceId || !wsClient?.isConnected()) {
-            return;
-        }
-        const ws = state.workspaces.find((w) => w.id === workspaceId);
-        if (ws && Array.isArray(ws.tab_ids) && ws.tab_ids.length > 0) {
-            const decision = evaluateWorkspaceDelete(ws, state.workspaces.indexOf(ws));
-            openNoticeModal(decision.title, decision.message);
-            return;
-        }
-        wsClient.sendControl({
-            type: "delete_workspace",
-            workspace_id: workspaceId,
-        });
+    function closePasteModal() {
+        dom.pasteModal.hidden = true;
+        dom.pasteTextarea.value = "";
+        terminalPane?.focus();
     }
 
     function renderSettingsModalContent() {
-        const fontSize = terminalPane?.getFontSize?.() ?? DEFAULT_WEB_FONT_SIZE;
+        const fontSize = terminalPane?.getFontSize?.() ?? state.fontSize;
         if (dom.settingsFontValue) {
             dom.settingsFontValue.textContent = `${fontSize}px`;
         }
@@ -3019,7 +1380,7 @@ function initApp() {
 
     function openSettingsModal() {
         closeWorkspacePopover();
-        closeContextMenu();
+        executeEffects(windowView.dispatch({ type: "close_context_menu" }).effects);
         state.settingsModalOpen = true;
         renderSettingsModalContent();
         dom.settingsModal.hidden = false;
@@ -3029,175 +1390,6 @@ function initApp() {
     function closeSettingsModal() {
         state.settingsModalOpen = false;
         dom.settingsModal.hidden = true;
-    }
-
-    function openContextMenu(clientX, clientY, selectedText) {
-        if (!selectedText || !dom.contextMenu) {
-            return;
-        }
-        closeWorkspacePopover();
-        closeContextMenu();
-        state.contextMenu = { kind: "selection", selectedText };
-        dom.contextMenu.hidden = false;
-
-        const rect = dom.contextMenu.getBoundingClientRect?.() ?? { width: 176, height: 76 };
-        const pos = computeContextMenuPosition(
-            clientX,
-            clientY,
-            rect.width || 176,
-            rect.height || 76,
-            globalThis.innerWidth || 360,
-            globalThis.innerHeight || 360,
-        );
-        dom.contextMenu.style.left = `${pos.left}px`;
-        dom.contextMenu.style.top = `${pos.top}px`;
-        dom.ctxCopyBtn?.focus();
-    }
-
-    function closeTabWorkspaceSubmenu() {
-        if (state.contextMenu?.kind === "tab") {
-            state.contextMenu.submenuOpen = false;
-        }
-        if (dom.tabContextSubmenu) {
-            dom.tabContextSubmenu.hidden = true;
-            dom.tabContextSubmenu.replaceChildren();
-        }
-        if (dom.tabCtxMoveBtn) {
-            dom.tabCtxMoveBtn.classList.remove("is-submenu-open");
-            dom.tabCtxMoveBtn.setAttribute("aria-expanded", "false");
-        }
-    }
-
-    function openTabWorkspaceSubmenu({ focusFirst = false } = {}) {
-        if (
-            state.contextMenu?.kind !== "tab" ||
-            !dom.tabContextMenu ||
-            !dom.tabContextSubmenu ||
-            !dom.tabCtxMoveBtn
-        ) {
-            return;
-        }
-        const { tabId, sourceWorkspaceId } = state.contextMenu;
-        state.contextMenu.submenuOpen = true;
-        dom.tabCtxMoveBtn.classList.add("is-submenu-open");
-        dom.tabCtxMoveBtn.setAttribute("aria-expanded", "true");
-
-        const fragment = document.createDocumentFragment();
-        let firstEnabledBtn = null;
-        for (let i = 0; i < state.workspaces.length; i++) {
-            const ws = state.workspaces[i];
-            const isCurrent = ws.id === sourceWorkspaceId;
-            const wsLabel = formatWorkspaceLabel(ws, i);
-            const iconMeta = resolveWorkspaceIcon(ws.icon);
-
-            const btn = document.createElement("button");
-            btn.type = "button";
-            btn.className = "context-menu-item";
-            btn.setAttribute("role", "menuitem");
-            btn.disabled = isCurrent;
-
-            const label = document.createElement("span");
-            label.className = "context-menu-label";
-            label.textContent = wsLabel;
-            btn.append(createWorkspaceIconSvg(iconMeta.id, 16), label);
-
-            if (isCurrent) {
-                const check = document.createElement("span");
-                check.className = "context-menu-trailing";
-                check.textContent = "✓";
-                btn.appendChild(check);
-            } else {
-                if (!firstEnabledBtn) {
-                    firstEnabledBtn = btn;
-                }
-                btn.addEventListener("click", (e) => {
-                    e.stopPropagation();
-                    closeContextMenu();
-                    moveTabToWorkspace(tabId, ws.id);
-                });
-            }
-            fragment.appendChild(btn);
-        }
-
-        dom.tabContextSubmenu.replaceChildren(fragment);
-        dom.tabContextSubmenu.hidden = false;
-
-        const parentRect = dom.tabContextMenu.getBoundingClientRect?.() ?? {
-            left: 8,
-            right: 184,
-            top: 8,
-        };
-        const moveBtnRect = dom.tabCtxMoveBtn.getBoundingClientRect?.() ?? {
-            top: parentRect.top,
-        };
-        const subRect = dom.tabContextSubmenu.getBoundingClientRect?.() ?? {
-            width: 176,
-            height: 80,
-        };
-        const pos = computeSubmenuPosition(
-            parentRect,
-            (moveBtnRect.top || parentRect.top) - 5,
-            subRect.width || 176,
-            subRect.height || 80,
-            globalThis.innerWidth || 360,
-            globalThis.innerHeight || 360,
-        );
-        dom.tabContextSubmenu.style.left = `${pos.left}px`;
-        dom.tabContextSubmenu.style.top = `${pos.top}px`;
-
-        if (focusFirst && firstEnabledBtn) {
-            firstEnabledBtn.focus();
-        }
-    }
-
-    function openTabContextMenu(tabId, clientX, clientY) {
-        if (!tabId || !dom.tabContextMenu || !wsClient?.isConnected() || isAnyModalOpen()) {
-            return;
-        }
-        const tab = state.tabsById.get(tabId);
-        if (!tab) {
-            return;
-        }
-        closeWorkspacePopover();
-        closeContextMenu();
-        state.contextMenu = {
-            kind: "tab",
-            tabId,
-            sourceWorkspaceId: tab.workspace_id,
-            submenuOpen: false,
-        };
-        dom.tabContextMenu.hidden = false;
-
-        const rect = dom.tabContextMenu.getBoundingClientRect?.() ?? { width: 176, height: 110 };
-        const pos = computeContextMenuPosition(
-            clientX,
-            clientY,
-            rect.width || 176,
-            rect.height || 110,
-            globalThis.innerWidth || 360,
-            globalThis.innerHeight || 360,
-        );
-        dom.tabContextMenu.style.left = `${pos.left}px`;
-        dom.tabContextMenu.style.top = `${pos.top}px`;
-        dom.tabCtxNewBtn?.focus();
-    }
-
-    function closeContextMenu() {
-        if (
-            !state.contextMenu &&
-            (!dom.contextMenu || dom.contextMenu.hidden) &&
-            (!dom.tabContextMenu || dom.tabContextMenu.hidden)
-        ) {
-            return;
-        }
-        closeTabWorkspaceSubmenu();
-        state.contextMenu = null;
-        if (dom.contextMenu) {
-            dom.contextMenu.hidden = true;
-        }
-        if (dom.tabContextMenu) {
-            dom.tabContextMenu.hidden = true;
-        }
     }
 
     function renderWorkspacePopover() {
@@ -3211,7 +1403,6 @@ function initApp() {
         if (!state.popoverOpen) {
             return;
         }
-
         if (state.workspaces.length === 0) {
             const empty = document.createElement("div");
             empty.className = "ws-popover-empty";
@@ -3222,20 +1413,17 @@ function initApp() {
 
         const fragment = document.createDocumentFragment();
         const connected = Boolean(wsClient?.isConnected());
-
         for (let i = 0; i < state.workspaces.length; i++) {
             const ws = state.workspaces[i];
-            const isActive = ws.id === state.viewedWorkspaceId;
-            const wsLabel = formatWorkspaceLabel(ws, i);
+            const wsLabel = ws.displayLabel || "Workspace";
             const tabCount = Array.isArray(ws.tab_ids) ? ws.tab_ids.length : 0;
             const iconMeta = resolveWorkspaceIcon(ws.icon);
 
             const group = document.createElement("div");
             group.className = "ws-row-group";
-
             const row = document.createElement("div");
             row.className = "ws-row";
-            row.classList.toggle("is-active", isActive);
+            row.classList.toggle("is-active", ws.id === state.viewedWorkspaceId);
 
             const iconBtn = document.createElement("button");
             iconBtn.type = "button";
@@ -3254,14 +1442,12 @@ function initApp() {
             mainBtn.className = "ws-row-main";
             mainBtn.addEventListener("click", (e) => {
                 e.stopPropagation();
-                selectWorkspace(ws.id);
+                executeEffects(windowView.dispatch({ type: "select_workspace", workspaceId: ws.id }).effects);
                 closeWorkspacePopover();
             });
-
             const nameSpan = document.createElement("span");
             nameSpan.className = "ws-row-name";
             nameSpan.textContent = wsLabel;
-
             mainBtn.append(nameSpan);
             row.appendChild(mainBtn);
 
@@ -3284,24 +1470,23 @@ function initApp() {
             deleteBtn.type = "button";
             deleteBtn.className = "ws-row-action-btn is-danger";
             deleteBtn.title =
-                tabCount > 0
-                    ? t("workspace.close_tabs_before_delete")
-                    : t("workspace.delete_action");
+                tabCount > 0 ? t("workspace.close_tabs_before_delete") : t("workspace.delete_action");
             deleteBtn.setAttribute("aria-label", t("workspace.delete_aria", { name: wsLabel }));
             deleteBtn.appendChild(createUiIconSvg("trash", 15));
             deleteBtn.disabled = !connected;
             deleteBtn.addEventListener("click", (e) => {
                 e.stopPropagation();
-                requestWorkspaceDelete(ws, i);
+                executeEffects(
+                    windowView.dispatch({ type: "request_delete_workspace", workspaceId: ws.id, index: i })
+                        .effects,
+                );
             });
 
             actions.append(renameBtn, deleteBtn);
             row.appendChild(actions);
             group.appendChild(row);
-
             fragment.appendChild(group);
         }
-
         dom.wsPopoverList.replaceChildren(fragment);
     }
 
@@ -3331,35 +1516,6 @@ function initApp() {
         }
     }
 
-    const {
-        beginInlineTabRename,
-        renderTabStrip,
-        applyTabStatus,
-        updateStatusIconFramesInPlace,
-    } = createTabStripController({
-        state,
-        tabListEl: dom.tabList,
-        newTabBtnEl: dom.newTabBtn,
-        fitBtnEl: dom.fitBtn,
-        isConnected: () => Boolean(wsClient?.isConnected()),
-        onBeforeBeginRename: () => closeContextMenu(),
-        onSelectTab: (tabId) => selectTab(tabId),
-        onCloseTab: (tabId) => {
-            requestCloseTab(tabId);
-        },
-        onRenameTab: (tabId, customTitle) => {
-            wsClient?.sendControl({
-                type: "rename_tab",
-                tab_id: tabId,
-                custom_title: customTitle,
-            });
-        },
-        onTabContextMenu: (tabId, clientX, clientY) => {
-            openTabContextMenu(tabId, clientX, clientY);
-        },
-        doc: document,
-    });
-
     function renderExitBanner() {
         const tab = getViewedTab();
         if (!tab || tab.exit_state?.kind !== "exited_abnormal") {
@@ -3382,7 +1538,6 @@ function initApp() {
         if (!state.firstSnapshotApplied || hasTab) {
             return;
         }
-
         const labelSpan = document.createElement("span");
         if (!ws) {
             dom.emptyStateTitle.textContent = t("empty.no_workspaces_title");
@@ -3411,410 +1566,386 @@ function initApp() {
         }
     }
 
-    function syncTerminalAttachment() {
-        if (!terminalPane || !wsClient?.isConnected()) {
-            return;
-        }
-
-        if (!state.viewedTabId) {
-            if (state.attachedTabId) {
-                terminalPane.attachTab(null);
-                state.attachedTabId = null;
+    const {
+        beginInlineTabRename,
+        renderTabStrip,
+        syncStatusAnimTimer,
+        updateStatusIconFramesInPlace,
+    } = createTabStripController({
+        windowView,
+        tabListEl: dom.tabList,
+        newTabBtnEl: dom.newTabBtn,
+        fitBtnEl: dom.fitBtn,
+        isConnected: () => Boolean(wsClient?.isConnected()),
+        onBeforeBeginRename: () => executeEffects(windowView.dispatch({ type: "close_context_menu" }).effects),
+        onSelectTab: (tabId) => executeEffects(windowView.dispatch({ type: "select_tab", tabId }).effects),
+        onCloseTab: (tabId) =>
+            executeEffects(
+                windowView.dispatch({
+                    type: "request_close_tab",
+                    tabId,
+                    connected: Boolean(wsClient?.isConnected()),
+                }).effects,
+            ),
+        onRenameTab: (tabId, customTitle) => {
+            wsClient?.sendControl({ type: "rename_tab", tab_id: tabId, custom_title: customTitle });
+        },
+        onTabContextMenu: (tabId, clientX, clientY) => {
+            if (!dom.tabContextMenu) {
+                return;
             }
-            state.pendingReconnectAttach = false;
-            return;
-        }
+            const rect = dom.tabContextMenu.getBoundingClientRect?.() ?? { width: 176, height: 110 };
+            executeEffects(
+                windowView.dispatch({
+                    type: "open_tab_context_menu",
+                    tabId,
+                    clientX,
+                    clientY,
+                    menuW: rect.width || 176,
+                    menuH: rect.height || 110,
+                    viewW: globalThis.innerWidth || 360,
+                    viewH: globalThis.innerHeight || 360,
+                    connected: Boolean(wsClient?.isConnected()),
+                    isModalOpen: isAnyModalOpen(),
+                }).effects,
+            );
+        },
+        doc: document,
+    });
 
-        const size = state.tabSizes.get(state.viewedTabId) ?? null;
-
-        if (state.pendingReconnectAttach) {
-            state.pendingReconnectAttach = false;
-            state.attachedTabId = state.viewedTabId;
-            // Auto-reconnect NEVER hijacks desktop PTY dimensions.
-            terminalPane.attachTab(state.viewedTabId, {
-                isReconnect: true,
-                authoritativeSize: size,
-            });
-            return;
-        }
-
-        if (state.attachedTabId !== state.viewedTabId) {
-            state.attachedTabId = state.viewedTabId;
-            terminalPane.attachTab(state.viewedTabId, {
-                isReconnect: false,
-                authoritativeSize: size,
-            });
-            return;
-        }
-    }
-
-    function selectWorkspace(workspaceId) {
-        const ws = state.workspaces.find((w) => w.id === workspaceId);
-        if (!ws) {
-            return;
-        }
-        closeContextMenu();
-        state.renamingTabId = null;
-        state.renamingDraftValue = null;
-        const prevTabId = state.viewedTabId;
-        state.viewedWorkspaceId = ws.id;
-        const tabIds = Array.isArray(ws.tab_ids) ? ws.tab_ids : [];
-        const candidateTab =
-            (ws.last_active_tab_id && tabIds.includes(ws.last_active_tab_id)
-                ? ws.last_active_tab_id
-                : tabIds[0]) ?? null;
-        state.viewedTabId = candidateTab;
-        if (prevTabId && prevTabId !== candidateTab) {
-            attachmentTracker.cancelForTab(prevTabId, "tab_switched");
-        }
-        if (candidateTab) {
-            const tab = state.tabsById.get(candidateTab);
-            if (tab) {
-                tab.attention = false;
-            }
-            notificationManager.withdrawForTab(candidateTab);
-        }
-        renderAllChrome();
-        syncTerminalAttachment();
-    }
-
-    function selectTab(tabId) {
-        const tab = state.tabsById.get(tabId);
-        if (!tab) {
-            return;
-        }
-        closeContextMenu();
-        if (state.renamingTabId && state.renamingTabId !== tabId) {
-            state.renamingTabId = null;
-            state.renamingDraftValue = null;
-        }
-        const prevTabId = state.viewedTabId;
-        if (prevTabId && prevTabId !== tabId) {
-            attachmentTracker.cancelForTab(prevTabId, "tab_switched");
-        }
-        state.viewedWorkspaceId = tab.workspace_id;
-        state.viewedTabId = tabId;
-        tab.attention = false;
-        notificationManager.withdrawForTab(tabId);
-        renderAllChrome();
-        syncTerminalAttachment();
-        if (!globalThis.matchMedia?.("(pointer: coarse)")?.matches) {
-            terminalPane?.focus();
-        }
-    }
-
-    function handleStateSnapshot(msg) {
-        const prevRenameWsId = state.renameModalWsId;
-        const prevDeleteWsId = state.confirmDeleteModalWsId;
-        const prevCloseTabId = state.confirmCloseTabId;
-        const prevViewedTabId = state.viewedTabId;
-
-        reconcileStateSnapshot(state, msg);
-
-        for (const tab of state.tabsById.values()) {
-            if (resolveTabStatusIcon(tab) !== "none") {
-                ensureStatusIconSpriteLoaded().catch(() => {});
-                break;
-            }
-        }
-
-        for (const notifTabId of notificationManager.getActiveTabIds()) {
-            if (!state.tabsById.has(notifTabId)) {
-                notificationManager.withdrawForTab(notifTabId);
-            }
-        }
-        if (prevViewedTabId && prevViewedTabId !== state.viewedTabId) {
-            attachmentTracker.cancelForTab(prevViewedTabId, "tab_switched");
-        }
-
-        if (prevRenameWsId && !state.renameModalWsId) {
-            closeWorkspaceRenameModal();
-        }
-        if (prevDeleteWsId && !state.confirmDeleteModalWsId) {
-            closeConfirmDeleteModal();
-        }
-        if (prevCloseTabId && !state.confirmCloseTabId) {
-            closeConfirmCloseTabModal();
-        }
-        if (state.contextMenu?.kind === "tab") {
-            const viewedWs = getViewedWorkspace();
-            const viewedTabIds = Array.isArray(viewedWs?.tab_ids) ? viewedWs.tab_ids : [];
-            if (!viewedTabIds.includes(state.contextMenu.tabId)) {
-                closeContextMenu();
-            } else if (state.contextMenu.submenuOpen) {
-                openTabWorkspaceSubmenu();
-            }
-        }
-
-        renderAllChrome();
-        syncTerminalAttachment();
-    }
-
-    function handleServerControl(msg, { isReconnect }) {
-        if (!msg || typeof msg.type !== "string") {
-            return;
-        }
-
-        switch (msg.type) {
-            case "welcome": {
-                showErrorBanner("");
-                state.searchUrlTemplate = resolveWelcomeSearchTemplate(msg);
-                state.serverOs =
-                    typeof msg.server_os === "string" && msg.server_os.trim()
-                        ? msg.server_os.trim()
-                        : null;
-                state.maxAttachmentBytes =
-                    Number.isInteger(msg.max_attachment_bytes) && msg.max_attachment_bytes > 0
-                        ? msg.max_attachment_bytes
-                        : 0;
-                state.serverInfo = {
-                    serverVersion: msg.server_version ?? "",
-                    vtBuildId: msg.vt_build_id ?? "",
-                    serverPid: msg.server_pid ?? null,
-                };
-                if (msg.theme) {
-                    applyThemeFromServer(msg.theme);
-                }
-                terminalPane?.handleServerWelcome(msg);
-                state.pendingReconnectAttach = Boolean(isReconnect);
-                if (!isReconnect) {
-                    state.attachedTabId = null;
-                }
-                if (state.settingsModalOpen) {
-                    renderSettingsModalContent();
-                }
-                break;
-            }
-            case "theme_changed": {
-                if (msg.theme) {
-                    applyThemeFromServer(msg.theme);
-                }
-                break;
-            }
-            case "config_updated": {
-                if (msg.theme) {
-                    applyThemeFromServer(msg.theme);
-                }
-                break;
-            }
-            case "state_snapshot": {
-                handleStateSnapshot(msg);
-                break;
-            }
-            case "tab_resized": {
-                if (msg.tab_id && msg.cols > 0 && msg.rows > 0) {
-                    state.tabSizes.set(msg.tab_id, {
-                        cols: msg.cols,
-                        rows: msg.rows,
-                        cell_w_px: msg.cell_w_px,
-                        cell_h_px: msg.cell_h_px,
+    function executeEffects(effects) {
+        for (const fx of effects) {
+            switch (fx.type) {
+                case "show_app_view":
+                    dom.loginView.hidden = true;
+                    dom.appView.hidden = false;
+                    break;
+                case "show_login":
+                    if (dom.loginPassword) {
+                        dom.loginPassword.value = "";
+                    }
+                    showLoginView(fx.message || "");
+                    break;
+                case "show_error_banner":
+                    showErrorBanner(fx.message);
+                    break;
+                case "sync_viewport_height":
+                    syncViewportHeight();
+                    break;
+                case "update_ws_status":
+                    updateWsStatusDot(fx.status);
+                    break;
+                case "connect_ws":
+                    ensureTransportAndTerminal();
+                    wsClient.connect();
+                    break;
+                case "disconnect_ws":
+                    wsClient?.disconnect();
+                    break;
+                case "reset_terminal":
+                    terminalPane?.resetSessionState();
+                    break;
+                case "apply_theme":
+                    applyServerTheme(fx.themePayload, {
+                        doc: document,
+                        themeColorMeta: dom.themeColorMeta,
+                        terminalPane,
                     });
-                    terminalPane?.handleTabResized(msg);
-                }
-                break;
-            }
-            case "tab_exited": {
-                const tab = state.tabsById.get(msg.tab_id);
-                if (msg.auto_closed) {
-                    wsClient?.sendControl({ type: "list_state" });
-                } else if (tab) {
-                    tab.exit_state = {
-                        kind: "exited_abnormal",
-                        code: msg.code,
-                        signal: msg.signal ?? null,
-                    };
-                    renderTabStrip();
-                    renderExitBanner();
-                }
-                break;
-            }
-            case "tab_attention": {
-                const tab = state.tabsById.get(msg.tab_id);
-                if (tab) {
-                    tab.attention = Boolean(msg.attention);
-                    renderTabStrip();
-                }
-                if (!msg.attention && msg.tab_id) {
-                    notificationManager.withdrawForTab(msg.tab_id);
-                }
-                break;
-            }
-            case "tab_status": {
-                const res = applyTabStatus(msg);
-                if (res.changed && res.resolvedStatus !== "none") {
-                    ensureStatusIconSpriteLoaded().catch(() => {});
-                }
-                if (
-                    msg.tab_id &&
-                    res.resolvedStatus !== "blocked" &&
-                    res.resolvedStatus !== "done" &&
-                    res.resolvedStatus !== "error"
-                ) {
-                    notificationManager.withdrawForTab(msg.tab_id);
-                }
-                break;
-            }
-            case "desktop_notification": {
-                const tab = state.tabsById.get(msg.tab_id);
-                const isForegroundWindow =
-                    !document.hidden &&
-                    (typeof document.hasFocus !== "function" || document.hasFocus());
-                if (tab && (msg.tab_id !== state.viewedTabId || !isForegroundWindow)) {
-                    tab.attention = true;
-                    renderTabStrip();
-                }
-                notificationManager.deliver(msg);
-                break;
-            }
-            case "tab_reopened": {
-                state.closedTabCount =
-                    typeof msg.closed_tab_count === "number" && msg.closed_tab_count >= 0
-                        ? Math.floor(msg.closed_tab_count)
-                        : Math.max(0, (Number(state.closedTabCount) || 0) - 1);
-                if (msg.tab_id && state.tabsById.has(msg.tab_id)) {
-                    state.pendingReopenedTabId = null;
-                    state.pendingReopenedWorkspaceId = null;
-                    selectTab(msg.tab_id);
-                } else if (msg.tab_id) {
-                    state.pendingReopenedTabId = msg.tab_id;
-                    state.pendingReopenedWorkspaceId = msg.workspace_id ?? null;
-                    renderReopenTabButton();
-                } else {
-                    renderReopenTabButton();
-                }
-                break;
-            }
-            case "attachment_uploaded": {
-                attachmentTracker.handleUploaded(msg);
-                break;
-            }
-            case "attachment_upload_failed": {
-                attachmentTracker.handleFailed(msg);
-                break;
-            }
-            case "clipboard_write": {
-                if (typeof msg.text === "string" && navigator.clipboard?.writeText) {
-                    navigator.clipboard.writeText(msg.text).catch(() => {});
-                }
-                break;
-            }
-            case "resync_required": {
-                terminalPane?.handleResyncRequired(msg);
-                break;
-            }
-            case "server_shutting_down": {
-                handleServerShuttingDown(msg, {
-                    onTeardown: (reasonText) => teardownSession(reasonText),
-                });
-                break;
-            }
-            case "error": {
-                if (msg.code === "workspace_not_empty") {
-                    openNoticeModal(
-                        t("workspace.cannot_delete_title"),
-                        msg.message || t("workspace.cannot_delete_fallback"),
+                    break;
+                case "terminal_welcome":
+                    terminalPane?.handleServerWelcome(fx.msg);
+                    break;
+                case "terminal_resized":
+                    terminalPane?.handleTabResized(fx.msg);
+                    break;
+                case "terminal_resync_required":
+                    terminalPane?.handleResyncRequired(fx.msg);
+                    break;
+                case "attach_terminal":
+                    if (fx.tabId === null) {
+                        terminalPane?.attachTab(null);
+                    } else {
+                        terminalPane?.attachTab(fx.tabId, {
+                            isReconnect: Boolean(fx.isReconnect),
+                            authoritativeSize: fx.authoritativeSize ?? null,
+                        });
+                    }
+                    break;
+                case "sync_terminal_attachment":
+                    if (terminalPane && wsClient?.isConnected()) {
+                        executeEffects(
+                            windowView.dispatch({ type: "sync_terminal_attachment", connected: true }).effects,
+                        );
+                    }
+                    break;
+                case "set_terminal_font_size":
+                    terminalPane?.setFontSize(fx.fontSize);
+                    break;
+                case "paste_terminal":
+                    terminalPane?.paste(fx.text);
+                    if (!fx.focusIfDesktop || !isCoarsePointer()) {
+                        terminalPane?.focus();
+                    }
+                    break;
+                case "focus_terminal":
+                    terminalPane?.focus();
+                    break;
+                case "focus_terminal_if_desktop":
+                    if (!isCoarsePointer()) {
+                        terminalPane?.focus();
+                    }
+                    break;
+                case "send_control":
+                    wsClient?.sendControl(fx.msg);
+                    break;
+                case "send_attachment_upload": {
+                    const sent = wsClient?.sendAttachmentUpload(
+                        fx.requestId,
+                        fx.tabId,
+                        fx.filenameHint,
+                        fx.bytes,
                     );
-                } else {
-                    showErrorBanner(msg.message || msg.code || t("error.server_error"));
+                    if (!sent) {
+                        executeEffects(
+                            windowView.dispatch({
+                                type: "attachment_send_failed",
+                                requestId: fx.requestId,
+                                tabId: fx.tabId,
+                                isModalOpen: isAnyModalOpen(),
+                            }).effects,
+                        );
+                    }
+                    break;
                 }
-                break;
+                case "upload_attachments":
+                    void uploadImageFiles(fx.files);
+                    break;
+                case "clipboard_write":
+                    if (navigator.clipboard?.writeText) {
+                        navigator.clipboard.writeText(fx.text).catch(() => {});
+                    }
+                    break;
+                case "open_url":
+                    if (typeof globalThis.open === "function") {
+                        globalThis.open(fx.url, fx.target, fx.features);
+                    }
+                    break;
+                case "notify":
+                    showBrowserNotification(fx);
+                    break;
+                case "withdraw_notifications":
+                    for (const slotKey of fx.slotKeys ?? []) {
+                        withdrawNotificationSlot(slotKey);
+                    }
+                    break;
+                case "withdraw_all_notifications":
+                    for (const slotKey of Array.from(activeNotifications.keys())) {
+                        withdrawNotificationSlot(slotKey);
+                    }
+                    break;
+                case "sync_bootstrap_token": {
+                    const boot = getBootstrap();
+                    if (boot && typeof boot.setSessionToken === "function") {
+                        boot.setSessionToken(fx.token);
+                    }
+                    break;
+                }
+                case "clear_bootstrap_credentials":
+                    clearBootstrapCredentials();
+                    break;
+                case "ensure_status_sprite":
+                    ensureStatusIconSpriteLoaded().catch(() => {});
+                    break;
+                case "render_all_chrome":
+                    renderAllChrome();
+                    break;
+                case "render_workspace_button":
+                    renderWorkspaceButton();
+                    break;
+                case "render_workspace_popover":
+                    renderWorkspacePopover();
+                    break;
+                case "render_tab_strip":
+                    renderTabStrip();
+                    break;
+                case "sync_status_anim":
+                    syncStatusAnimTimer();
+                    break;
+                case "render_reopen_tab_btn":
+                    renderReopenTabButton();
+                    break;
+                case "render_exit_banner":
+                    renderExitBanner();
+                    break;
+                case "render_settings":
+                    renderSettingsModalContent();
+                    break;
+                case "show_context_menu":
+                    if (dom.contextMenu) {
+                        closeWorkspacePopover();
+                        hideContextMenuDom();
+                        dom.contextMenu.hidden = false;
+                        dom.contextMenu.style.left = `${fx.left}px`;
+                        dom.contextMenu.style.top = `${fx.top}px`;
+                        dom.ctxCopyBtn?.focus();
+                    }
+                    break;
+                case "show_tab_context_menu":
+                    if (dom.tabContextMenu) {
+                        closeWorkspacePopover();
+                        hideContextMenuDom();
+                        dom.tabContextMenu.hidden = false;
+                        dom.tabContextMenu.style.left = `${fx.left}px`;
+                        dom.tabContextMenu.style.top = `${fx.top}px`;
+                        dom.tabCtxNewBtn?.focus();
+                    }
+                    break;
+                case "show_tab_submenu":
+                    renderTabSubmenuItems(fx.items, { focusFirst: fx.focusFirst });
+                    if (dom.tabContextSubmenu) {
+                        dom.tabContextSubmenu.style.left = `${fx.left}px`;
+                        dom.tabContextSubmenu.style.top = `${fx.top}px`;
+                    }
+                    break;
+                case "refresh_tab_submenu":
+                    renderTabSubmenuItems(fx.items);
+                    break;
+                case "hide_tab_submenu":
+                    hideTabWorkspaceSubmenuDom();
+                    break;
+                case "hide_context_menu":
+                    hideContextMenuDom();
+                    break;
+                case "close_workspace_popover":
+                    closeWorkspacePopover();
+                    break;
+                case "open_notice_modal":
+                    openNoticeModal(fx.title, fx.message);
+                    break;
+                case "open_confirm_delete_modal":
+                    closeWorkspacePopover();
+                    hideContextMenuDom();
+                    dom.confirmDeleteTitle.textContent = fx.title;
+                    dom.confirmDeleteMessage.textContent = fx.message;
+                    dom.confirmDeleteModal.hidden = false;
+                    dom.confirmDeleteCancelBtn.focus();
+                    break;
+                case "close_delete_modal":
+                    closeConfirmDeleteModal();
+                    break;
+                case "close_rename_modal":
+                    closeWorkspaceRenameModal();
+                    break;
+                case "open_confirm_close_tab_modal":
+                    if (dom.confirmCloseTabModal) {
+                        closeWorkspacePopover();
+                        hideContextMenuDom();
+                        if (dom.confirmCloseTabTitle) {
+                            dom.confirmCloseTabTitle.textContent = fx.title;
+                        }
+                        if (dom.confirmCloseTabPrompt) {
+                            dom.confirmCloseTabPrompt.textContent = fx.prompt;
+                        }
+                        if (dom.confirmCloseTabDetails) {
+                            const detailItems = fx.detailRows.map((line) => {
+                                const li = document.createElement("li");
+                                li.className = "close-guard-detail-row";
+                                li.textContent = line;
+                                return li;
+                            });
+                            dom.confirmCloseTabDetails.replaceChildren(...detailItems);
+                        }
+                        dom.confirmCloseTabModal.hidden = false;
+                        dom.confirmCloseTabConfirmBtn?.focus();
+                    }
+                    break;
+                case "close_confirm_close_tab_modal":
+                    closeConfirmCloseTabModal({ restoreFocus: Boolean(fx.restoreFocus) });
+                    break;
+                case "close_overlays":
+                    hideContextMenuDom();
+                    closeWorkspacePopover();
+                    closeWorkspaceModal();
+                    closeWorkspaceRenameModal();
+                    closeWorkspaceIconModal();
+                    closeConfirmDeleteModal();
+                    closeConfirmCloseTabModal();
+                    closeNoticeModal();
+                    closeSettingsModal();
+                    closePasteModal();
+                    dom.exitBanner.hidden = true;
+                    break;
+                default:
+                    break;
             }
-            default:
-                break;
         }
     }
 
-    function createTabInWorkspace(workspaceId, explicitSourceTabId = null) {
-        if (!workspaceId || !wsClient?.isConnected()) {
+    async function uploadImageFiles(files) {
+        if (!state.sessionActive || !state.viewedTabId || isAnyModalOpen() || !wsClient?.isConnected()) {
             return;
         }
-        const ws = state.workspaces.find((w) => w.id === workspaceId);
-        state.pendingNewTabPrevIds = new Set(ws?.tab_ids ?? []);
-        state.pendingNewTabWsId = workspaceId;
-
-        const target = terminalPane?.computeLocalTarget() ?? {
-            cols: 80,
-            rows: 25,
-            cell_w_px: 8,
-            cell_h_px: 16,
-        };
-        performCreateTabFromSource(
-            state,
-            workspaceId,
-            explicitSourceTabId,
-            target,
-            (msg) => wsClient.sendControl(msg),
+        const list = Array.isArray(files) ? files.slice(0, MAX_DROP_BATCH_FILES) : [];
+        if (list.length === 0) {
+            return;
+        }
+        const startConnGen = state.connGen;
+        const targetTabId = state.viewedTabId;
+        const staged = [];
+        for (const file of list) {
+            if (!file) {
+                continue;
+            }
+            if (
+                state.maxAttachmentBytes > 0 &&
+                typeof file.size === "number" &&
+                file.size > state.maxAttachmentBytes
+            ) {
+                staged.push({ name: file.name, size: file.size, bytes: null });
+                continue;
+            }
+            try {
+                const bytes = new Uint8Array(await file.arrayBuffer());
+                staged.push({ name: file.name, size: file.size ?? bytes.byteLength, bytes });
+            } catch {
+                staged.push({ name: file.name, size: file.size ?? 0, error: "read_failed" });
+            }
+        }
+        executeEffects(
+            windowView.dispatch({
+                type: "stage_attachments",
+                connGen: startConnGen,
+                targetTabId,
+                files: staged,
+                isModalOpen: isAnyModalOpen(),
+                connected: Boolean(wsClient?.isConnected()),
+            }).effects,
         );
     }
 
-    function moveTabToWorkspace(tabId, targetWorkspaceId) {
-        if (!tabId || !targetWorkspaceId || !wsClient?.isConnected()) {
+    function openTabWorkspaceSubmenu({ focusFirst = false } = {}) {
+        if (state.contextMenu?.kind !== "tab" || !dom.tabContextMenu || !dom.tabCtxMoveBtn) {
             return;
         }
-        performMoveTabToWorkspace(state, tabId, targetWorkspaceId, (msg) =>
-            wsClient.sendControl(msg),
-        );
-    }
-
-    function createWorkspace(name, iconId) {
-        if (!wsClient?.isConnected()) {
-            return;
-        }
-        state.pendingNewWorkspacePrevIds = new Set(state.workspaces.map((w) => w.id));
-        const target = terminalPane?.computeLocalTarget() ?? {
-            cols: 80,
-            rows: 25,
-            cell_w_px: 8,
-            cell_h_px: 16,
+        const parentRect = dom.tabContextMenu.getBoundingClientRect?.() ?? {
+            left: 8,
+            right: 184,
+            top: 8,
         };
-        const trimmed = typeof name === "string" ? name.trim() : "";
-        const chosenIcon =
-            typeof iconId === "string" && iconId.trim()
-                ? resolveWorkspaceIcon(iconId).id
-                : pickRandomWorkspaceIconId(state.workspaces.map((w) => w.icon));
-        wsClient.sendControl({
-            type: "create_workspace",
-            name: trimmed || null,
-            color: WORKSPACE_COLORS[0],
-            icon: chosenIcon,
-            cwd: null,
-            cols: target.cols,
-            rows: target.rows,
-            cell_w_px: target.cell_w_px,
-            cell_h_px: target.cell_h_px,
-        });
-    }
-
-    function openWorkspaceModal({ reopenPopover = false } = {}) {
-        closeWorkspacePopover();
-        closeContextMenu();
-        state.reopenPopoverAfterWorkspaceModal = Boolean(reopenPopover);
-        dom.workspaceNameInput.value = "";
-        state.modalSelectedIconId = pickRandomWorkspaceIconId(state.workspaces.map((w) => w.icon));
-        state.modalIconPickerOpen = false;
-        renderWorkspaceModalIconPicker();
-        dom.workspaceModal.hidden = false;
-        dom.workspaceNameInput.focus();
-    }
-
-    function closeWorkspaceModal() {
-        dom.workspaceModal.hidden = true;
-        dom.workspaceNameInput.value = "";
-        state.modalIconPickerOpen = false;
-        renderWorkspaceModalIconPicker();
-    }
-
-    function openPasteModal() {
-        closeContextMenu();
-        dom.pasteTextarea.value = "";
-        dom.pasteModal.hidden = false;
-        dom.pasteTextarea.focus();
-    }
-
-    function closePasteModal() {
-        dom.pasteModal.hidden = true;
-        dom.pasteTextarea.value = "";
-        terminalPane?.focus();
+        const moveBtnRect = dom.tabCtxMoveBtn.getBoundingClientRect?.() ?? { top: parentRect.top };
+        const subRect = dom.tabContextSubmenu?.getBoundingClientRect?.() ?? { width: 176, height: 80 };
+        executeEffects(
+            windowView.dispatch({
+                type: "open_tab_workspace_submenu",
+                parentRect,
+                anchorTop: (moveBtnRect.top || parentRect.top) - 5,
+                subW: subRect.width || 176,
+                subH: subRect.height || 80,
+                viewW: globalThis.innerWidth || 360,
+                viewH: globalThis.innerHeight || 360,
+                focusFirst,
+            }).effects,
+        );
     }
 
     async function handlePasteRequest() {
@@ -3858,16 +1989,7 @@ function initApp() {
         openPasteModal();
     }
 
-    function startSession() {
-        if (state.sessionActive) {
-            return;
-        }
-        state.sessionActive = true;
-        state.hasReceivedInitialSnapshot = false;
-        showAppView();
-        showErrorBanner("");
-        syncViewportHeight();
-
+    function ensureTransportAndTerminal() {
         if (!keypad) {
             keypad = mountKeypad(dom.keypadContainer, {
                 onSend(seq) {
@@ -3881,13 +2003,12 @@ function initApp() {
                 },
             });
         }
-
         if (!wsClient) {
             wsClient = createWsClient({
                 getDark: isDarkPreferred,
                 getSessionToken: () => {
-                    if (activeBootstrapSessionToken) {
-                        return activeBootstrapSessionToken;
+                    if (state.bootstrapSessionToken) {
+                        return state.bootstrapSessionToken;
                     }
                     const boot = getBootstrap();
                     if (typeof boot?.getSessionToken === "function") {
@@ -3896,45 +2017,33 @@ function initApp() {
                     return boot?.sessionToken || null;
                 },
                 onEndpointChange({ apiBase, sessionToken }) {
-                    if (typeof apiBase === "string" && apiBase.trim()) {
-                        activeBootstrapApiBase = apiBase.trim().replace(/\/+$/, "");
-                    }
-                    if (typeof sessionToken === "string" && sessionToken.length > 0) {
-                        activeBootstrapSessionToken = sessionToken;
-                    }
+                    windowView.dispatch({ type: "bootstrap_endpoint_changed", apiBase, sessionToken });
                 },
-                checkAuth: async () => {
-                    const res = await fetchRemoteStatus();
-                    return res.authenticated;
-                },
+                checkAuth: async () => (await fetchRemoteStatus()).authenticated,
                 onStatusChange(status) {
-                    updateWsStatusDot(status);
-                    if (status === "disconnected" || status === "reconnecting") {
-                        wsConnectionGen += 1;
-                        attachmentTracker.cancelAll("disconnected");
-                    } else if (status === "connected") {
-                        wsConnectionGen += 1;
-                    }
-                    renderTabStrip();
-                    renderReopenTabButton();
-                    renderWorkspacePopover();
-                    if (state.settingsModalOpen) {
-                        renderSettingsModalContent();
-                    }
+                    executeEffects(windowView.dispatch({ type: "connection_status", status }).effects);
                 },
                 onControl(msg, meta) {
-                    handleServerControl(msg, meta);
+                    executeEffects(
+                        windowView.handleServerMessage(msg, {
+                            isReconnect: meta?.isReconnect,
+                            isForegroundWindow: isForegroundWindow(),
+                            isModalOpen: isAnyModalOpen(),
+                        }).effects,
+                    );
                 },
                 onFrame(frame) {
                     terminalPane?.handleWireFrame(frame);
                 },
                 onAuthLost(info) {
                     clearBootstrapCredentials();
-                    teardownSession(resolveAuthLostMessage(info));
+                    executeEffects(
+                        windowView.dispatch({ type: "auth_lost", code: info?.code, reason: info?.reason })
+                            .effects,
+                    );
                 },
             });
         }
-
         if (!terminalPane) {
             terminalPane = createTerminalPane({
                 stageEl: dom.terminalStage,
@@ -3958,41 +2067,15 @@ function initApp() {
                     void copyToClipboard(text);
                 },
             });
-            if (currentThemePayload) {
-                terminalPane.setServerTheme(currentThemePayload);
+            if (state.themePayload) {
+                terminalPane.setServerTheme(state.themePayload);
             }
+            windowView.dispatch({ type: "set_font_size", size: terminalPane.getFontSize() });
         }
-
-        wsClient.connect();
     }
 
-    function teardownSession(loginError = "") {
-        const fresh = createInitialViewState();
-        Object.assign(state, fresh);
-
-        wsConnectionGen += 1;
-        attachmentTracker.cancelAll("teardown");
-        notificationManager.withdrawAll();
-        clearBootstrapCredentials();
-        wsClient?.disconnect();
-        terminalPane?.resetSessionState();
-        closeContextMenu();
-        closeWorkspacePopover();
-        closeWorkspaceModal();
-        closeWorkspaceRenameModal();
-        closeWorkspaceIconModal();
-        closeConfirmDeleteModal();
-        closeConfirmCloseTabModal();
-        closeNoticeModal();
-        closeSettingsModal();
-        closePasteModal();
-        showErrorBanner("");
-        dom.exitBanner.hidden = true;
-        if (dom.loginPassword) {
-            dom.loginPassword.value = "";
-        }
-        renderAllChrome();
-        showLoginView(loginError);
+    function startSession() {
+        executeEffects(windowView.dispatch({ type: "start_session" }).effects);
     }
 
     // Event bindings
@@ -4048,7 +2131,7 @@ function initApp() {
             const insideSelectionMenu = Boolean(dom.contextMenu?.contains(target));
             const insideTabMenu = Boolean(dom.tabContextMenu?.contains(target));
             if (!insideSelectionMenu && !insideTabMenu) {
-                closeContextMenu();
+                executeEffects(windowView.dispatch({ type: "close_context_menu" }).effects);
             }
         }
         if (
@@ -4062,51 +2145,52 @@ function initApp() {
         }
     });
 
-    dom.newTabBtn.addEventListener("click", () => {
+    const handleNewTabClick = () => {
         if (state.viewedWorkspaceId) {
-            createTabInWorkspace(state.viewedWorkspaceId);
+            executeEffects(
+                windowView.dispatch({
+                    type: "create_tab",
+                    workspaceId: state.viewedWorkspaceId,
+                    target: getLocalTarget(),
+                    connected: Boolean(wsClient?.isConnected()),
+                }).effects,
+            );
         } else {
             openWorkspaceModal();
         }
-    });
+    };
+    dom.newTabBtn.addEventListener("click", handleNewTabClick);
+    dom.emptyActionBtn.addEventListener("click", handleNewTabClick);
 
     dom.reopenTabBtn?.addEventListener("click", () => {
-        reopenClosedTab();
-    });
-
-    dom.emptyActionBtn.addEventListener("click", () => {
-        if (state.viewedWorkspaceId) {
-            createTabInWorkspace(state.viewedWorkspaceId);
-        } else {
-            openWorkspaceModal();
-        }
+        executeEffects(
+            windowView.dispatch({
+                type: "reopen_closed_tab",
+                target: getLocalTarget(),
+                connected: Boolean(wsClient?.isConnected()),
+            }).effects,
+        );
     });
 
     dom.fontDecBtn.addEventListener("click", () => {
         if (!terminalPane) return;
-        terminalPane.setFontSize(terminalPane.getFontSize() - 1);
-        if (state.settingsModalOpen) renderSettingsModalContent();
+        executeEffects(windowView.dispatch({ type: "adjust_font_size", delta: -1 }).effects);
     });
-
     dom.fontIncBtn.addEventListener("click", () => {
         if (!terminalPane) return;
-        terminalPane.setFontSize(terminalPane.getFontSize() + 1);
-        if (state.settingsModalOpen) renderSettingsModalContent();
+        executeEffects(windowView.dispatch({ type: "adjust_font_size", delta: 1 }).effects);
     });
-
     dom.fitBtn.addEventListener("click", () => {
         terminalPane?.fitNow();
-        if (!globalThis.matchMedia?.("(pointer: coarse)")?.matches) {
+        if (!isCoarsePointer()) {
             terminalPane?.focus();
         }
     });
-
     dom.wsStatusDot.addEventListener("click", () => {
         if (wsClient && !wsClient.isConnected()) {
             wsClient.reconnectNow();
         }
     });
-
     dom.settingsBtn?.addEventListener("click", (e) => {
         e.stopPropagation();
         if (state.settingsModalOpen) {
@@ -4115,29 +2199,24 @@ function initApp() {
             openSettingsModal();
         }
     });
-
     dom.logoutBtn.addEventListener("click", async () => {
         try {
             await postLogout();
         } catch {
             // Proceed with local teardown even if logout request failed.
         }
-        teardownSession("");
+        executeEffects(windowView.dispatch({ type: "logout" }).effects);
     });
-
     dom.exitRestartBtn.addEventListener("click", () => {
         if (state.viewedTabId) {
             wsClient?.sendControl({ type: "restart_tab", tab_id: state.viewedTabId });
         }
     });
-
-    dom.errorDismissBtn.addEventListener("click", () => {
-        showErrorBanner("");
-    });
+    dom.errorDismissBtn.addEventListener("click", () => showErrorBanner(""));
 
     dom.terminalStage.addEventListener("pointerdown", () => {
         if (state.contextMenu) {
-            closeContextMenu();
+            executeEffects(windowView.dispatch({ type: "close_context_menu" }).effects);
         }
         if (state.viewedTabId && !state.popoverOpen && !isAnyModalOpen()) {
             terminalPane?.focus();
@@ -4150,32 +2229,44 @@ function initApp() {
         if (selectedText.length > 0 && (!mouseTracking || e.shiftKey)) {
             e.preventDefault();
             e.stopPropagation();
-            openContextMenu(e.clientX, e.clientY, selectedText);
+            const rect = dom.contextMenu?.getBoundingClientRect?.() ?? { width: 176, height: 76 };
+            executeEffects(
+                windowView.dispatch({
+                    type: "open_context_menu",
+                    clientX: e.clientX,
+                    clientY: e.clientY,
+                    selectedText,
+                    menuW: rect.width || 176,
+                    menuH: rect.height || 76,
+                    viewW: globalThis.innerWidth || 360,
+                    viewH: globalThis.innerHeight || 360,
+                }).effects,
+            );
         } else {
-            closeContextMenu();
+            executeEffects(windowView.dispatch({ type: "close_context_menu" }).effects);
         }
     });
 
-    // Track 3: Capture-phase clipboard image paste on #terminal-stage.
-    // Normal plain-text paste passes straight through to xterm.js untouched.
     dom.terminalStage.addEventListener(
         "paste",
         (e) => {
             if (!state.sessionActive || !state.viewedTabId || isAnyModalOpen()) {
                 return;
             }
-            const imageFiles = extractClipboardImageFiles(e.clipboardData);
-            if (imageFiles.length === 0) {
+            const { effects } = windowView.dispatch({
+                type: "extract_clipboard_images",
+                clipboardData: e.clipboardData,
+            });
+            if (effects.length === 0) {
                 return;
             }
             e.preventDefault();
             e.stopPropagation();
-            void uploadImageFiles(imageFiles);
+            executeEffects(effects);
         },
         true,
     );
 
-    // Track 3: Drag-and-drop image upload & plain text drop on #terminal-stage.
     let dragEnterDepth = 0;
     function setDropActive(active) {
         const isActive = Boolean(active);
@@ -4187,42 +2278,32 @@ function initApp() {
             delete dom.terminalStage.dataset.dropHint;
         }
     }
-
     dom.terminalStage.addEventListener("dragenter", (e) => {
-        if (!state.sessionActive || !state.viewedTabId || isAnyModalOpen()) {
-            return;
-        }
+        if (!state.sessionActive || !state.viewedTabId || isAnyModalOpen()) return;
         e.preventDefault();
         dragEnterDepth += 1;
         setDropActive(true);
     });
-
     dom.terminalStage.addEventListener("dragover", (e) => {
-        if (!state.sessionActive || !state.viewedTabId || isAnyModalOpen()) {
-            return;
-        }
+        if (!state.sessionActive || !state.viewedTabId || isAnyModalOpen()) return;
         e.preventDefault();
         if (e.dataTransfer) {
             e.dataTransfer.dropEffect = "copy";
         }
         setDropActive(true);
     });
-
     dom.terminalStage.addEventListener("dragleave", () => {
         dragEnterDepth = Math.max(0, dragEnterDepth - 1);
         if (dragEnterDepth === 0) {
             setDropActive(false);
         }
     });
-
     dom.terminalStage.addEventListener("drop", (e) => {
         e.preventDefault();
         e.stopPropagation();
         dragEnterDepth = 0;
         setDropActive(false);
-        if (!state.sessionActive || !state.viewedTabId || isAnyModalOpen()) {
-            return;
-        }
+        if (!state.sessionActive || !state.viewedTabId || isAnyModalOpen()) return;
         const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
         if (files.length > 0) {
             void uploadImageFiles(files);
@@ -4231,7 +2312,7 @@ function initApp() {
         const plainText = e.dataTransfer?.getData?.("text/plain") || "";
         if (plainText) {
             terminalPane?.paste(plainText);
-            if (!globalThis.matchMedia?.("(pointer: coarse)")?.matches) {
+            if (!isCoarsePointer()) {
                 terminalPane?.focus();
             }
         }
@@ -4240,26 +2321,16 @@ function initApp() {
     dom.ctxCopyBtn?.addEventListener("click", async (e) => {
         e.stopPropagation();
         const text = state.contextMenu?.selectedText || "";
-        closeContextMenu();
+        executeEffects(windowView.dispatch({ type: "close_context_menu" }).effects);
         await copyToClipboard(text);
         terminalPane?.focus();
     });
-
     dom.ctxSearchBtn?.addEventListener("click", (e) => {
         e.stopPropagation();
-        const text = state.contextMenu?.selectedText || "";
-        closeContextMenu();
-        const res = openExternalSearchUrl(state.searchUrlTemplate, text);
-        if (!res.ok) {
-            openNoticeModal(
-                t("search.unavailable_title"),
-                t("search.unavailable_desc"),
-            );
-        } else {
-            terminalPane?.focus();
-        }
+        const query = state.contextMenu?.selectedText || "";
+        executeEffects(windowView.dispatch({ type: "close_context_menu" }).effects);
+        executeEffects(windowView.dispatch({ type: "open_search", query }).effects);
     });
-
     dom.contextMenu?.addEventListener("keydown", (e) => {
         if (e.key === "ArrowDown" || e.key === "ArrowUp") {
             e.preventDefault();
@@ -4272,69 +2343,69 @@ function initApp() {
             items[nextIdx]?.focus();
         } else if (e.key === "Escape") {
             e.preventDefault();
-            closeContextMenu();
+            executeEffects(windowView.dispatch({ type: "close_context_menu" }).effects);
             terminalPane?.focus();
         }
     });
 
     dom.tabCtxNewBtn?.addEventListener("pointerenter", () => {
         if (state.contextMenu?.kind === "tab" && state.contextMenu.submenuOpen) {
-            closeTabWorkspaceSubmenu();
+            executeEffects(windowView.dispatch({ type: "close_tab_workspace_submenu" }).effects);
         }
     });
-
     dom.tabCtxRenameBtn?.addEventListener("pointerenter", () => {
         if (state.contextMenu?.kind === "tab" && state.contextMenu.submenuOpen) {
-            closeTabWorkspaceSubmenu();
+            executeEffects(windowView.dispatch({ type: "close_tab_workspace_submenu" }).effects);
         }
     });
-
     dom.tabCtxMoveBtn?.addEventListener("pointerenter", () => {
         if (state.contextMenu?.kind === "tab") {
             openTabWorkspaceSubmenu();
         }
     });
-
     dom.tabCtxNewBtn?.addEventListener("click", (e) => {
         e.stopPropagation();
         const ctx = state.contextMenu?.kind === "tab" ? state.contextMenu : null;
-        closeContextMenu();
+        executeEffects(windowView.dispatch({ type: "close_context_menu" }).effects);
         if (ctx?.sourceWorkspaceId) {
-            createTabInWorkspace(ctx.sourceWorkspaceId, ctx.tabId);
+            executeEffects(
+                windowView.dispatch({
+                    type: "create_tab",
+                    workspaceId: ctx.sourceWorkspaceId,
+                    sourceTabId: ctx.tabId,
+                    target: getLocalTarget(),
+                    connected: Boolean(wsClient?.isConnected()),
+                }).effects,
+            );
         }
     });
-
     dom.tabCtxRenameBtn?.addEventListener("click", (e) => {
         e.stopPropagation();
         const ctx = state.contextMenu?.kind === "tab" ? state.contextMenu : null;
-        closeContextMenu();
+        executeEffects(windowView.dispatch({ type: "close_context_menu" }).effects);
         if (ctx?.tabId) {
             beginInlineTabRename(ctx.tabId);
         }
     });
-
     dom.tabCtxMoveBtn?.addEventListener("click", (e) => {
         e.stopPropagation();
         if (state.contextMenu?.kind === "tab") {
             openTabWorkspaceSubmenu({ focusFirst: true });
         }
     });
-
     dom.tabContextMenu?.addEventListener("keydown", (e) => {
-        if (state.contextMenu?.kind !== "tab") {
-            return;
-        }
+        if (state.contextMenu?.kind !== "tab") return;
         const inSubmenu = Boolean(dom.tabContextSubmenu?.contains(document.activeElement));
         if (e.key === "Escape") {
             e.preventDefault();
-            closeContextMenu();
+            executeEffects(windowView.dispatch({ type: "close_context_menu" }).effects);
             terminalPane?.focus();
             return;
         }
         if (inSubmenu) {
             if (e.key === "ArrowLeft") {
                 e.preventDefault();
-                closeTabWorkspaceSubmenu();
+                executeEffects(windowView.dispatch({ type: "close_tab_workspace_submenu" }).effects);
                 dom.tabCtxMoveBtn?.focus();
             } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                 e.preventDefault();
@@ -4362,7 +2433,7 @@ function initApp() {
                     : (idx - 1 + mainItems.length) % mainItems.length;
             const nextEl = mainItems[nextIdx];
             if (nextEl !== dom.tabCtxMoveBtn && state.contextMenu.submenuOpen) {
-                closeTabWorkspaceSubmenu();
+                executeEffects(windowView.dispatch({ type: "close_tab_workspace_submenu" }).effects);
             }
             nextEl?.focus();
         } else if (e.key === "ArrowRight" && document.activeElement === dom.tabCtxMoveBtn) {
@@ -4378,107 +2449,91 @@ function initApp() {
         const shouldReopen = state.reopenPopoverAfterWorkspaceModal;
         state.reopenPopoverAfterWorkspaceModal = false;
         closeWorkspaceModal();
-        createWorkspace(name, iconId);
+        executeEffects(
+            windowView.dispatch({
+                type: "create_workspace",
+                name,
+                iconId,
+                target: getLocalTarget(),
+                connected: Boolean(wsClient?.isConnected()),
+            }).effects,
+        );
         if (shouldReopen) {
             openWorkspacePopover();
         }
     });
-
     dom.workspaceCancelBtn.addEventListener("click", () => {
         state.reopenPopoverAfterWorkspaceModal = false;
         closeWorkspaceModal();
     });
-
     dom.workspaceModal.addEventListener("click", (e) => {
         if (e.target === dom.workspaceModal) {
             state.reopenPopoverAfterWorkspaceModal = false;
             closeWorkspaceModal();
         }
     });
-
     dom.wsRenameForm.addEventListener("submit", (e) => {
         e.preventDefault();
         const wsId = state.renameModalWsId;
         const nextName = dom.wsRenameInput.value;
         closeWorkspaceRenameModal();
         if (wsId) {
-            commitWorkspaceRename(wsId, nextName);
+            executeEffects(
+                windowView.dispatch({ type: "rename_workspace", workspaceId: wsId, name: nextName }).effects,
+            );
         }
     });
-
-    dom.wsRenameCancelBtn.addEventListener("click", () => {
-        closeWorkspaceRenameModal();
-    });
-
+    dom.wsRenameCancelBtn.addEventListener("click", closeWorkspaceRenameModal);
     dom.wsRenameModal.addEventListener("click", (e) => {
-        if (e.target === dom.wsRenameModal) {
-            closeWorkspaceRenameModal();
-        }
+        if (e.target === dom.wsRenameModal) closeWorkspaceRenameModal();
     });
-
-    dom.confirmDeleteCancelBtn.addEventListener("click", () => {
-        closeConfirmDeleteModal();
-    });
-
+    dom.confirmDeleteCancelBtn.addEventListener("click", closeConfirmDeleteModal);
     dom.confirmDeleteConfirmBtn.addEventListener("click", () => {
-        confirmWorkspaceDelete();
+        executeEffects(
+            windowView.dispatch({
+                type: "confirm_delete_workspace",
+                connected: Boolean(wsClient?.isConnected()),
+            }).effects,
+        );
     });
-
     dom.confirmCloseTabCancelBtn?.addEventListener("click", () => {
-        closeConfirmCloseTabModal({ restoreFocus: true });
+        executeEffects(windowView.dispatch({ type: "cancel_close_tab", restoreFocus: true }).effects);
     });
-
     dom.confirmCloseTabConfirmBtn?.addEventListener("click", () => {
-        executeConfirmedCloseTab();
+        executeEffects(
+            windowView.dispatch({
+                type: "confirm_close_tab",
+                connected: Boolean(wsClient?.isConnected()),
+            }).effects,
+        );
     });
-
     dom.confirmCloseTabModal?.addEventListener("click", (e) => {
         if (e.target === dom.confirmCloseTabModal) {
-            closeConfirmCloseTabModal({ restoreFocus: true });
+            executeEffects(windowView.dispatch({ type: "cancel_close_tab", restoreFocus: true }).effects);
         }
     });
-
-    dom.noticeOkBtn.addEventListener("click", () => {
-        closeNoticeModal();
-    });
-
+    dom.noticeOkBtn.addEventListener("click", closeNoticeModal);
     dom.noticeModal.addEventListener("click", (e) => {
-        if (e.target === dom.noticeModal) {
-            closeNoticeModal();
-        }
+        if (e.target === dom.noticeModal) closeNoticeModal();
     });
-
-    dom.settingsCloseBtn?.addEventListener("click", () => {
-        closeSettingsModal();
-    });
-
-    dom.settingsDoneBtn?.addEventListener("click", () => {
-        closeSettingsModal();
-    });
-
+    dom.settingsCloseBtn?.addEventListener("click", closeSettingsModal);
+    dom.settingsDoneBtn?.addEventListener("click", closeSettingsModal);
     dom.settingsFontDecBtn?.addEventListener("click", () => {
         if (!terminalPane) return;
-        terminalPane.setFontSize(terminalPane.getFontSize() - 1);
-        renderSettingsModalContent();
+        executeEffects(windowView.dispatch({ type: "adjust_font_size", delta: -1 }).effects);
     });
-
     dom.settingsFontIncBtn?.addEventListener("click", () => {
         if (!terminalPane) return;
-        terminalPane.setFontSize(terminalPane.getFontSize() + 1);
-        renderSettingsModalContent();
+        executeEffects(windowView.dispatch({ type: "adjust_font_size", delta: 1 }).effects);
     });
-
     dom.settingsFontResetBtn?.addEventListener("click", () => {
         if (!terminalPane) return;
-        terminalPane.setFontSize(DEFAULT_WEB_FONT_SIZE);
-        renderSettingsModalContent();
+        executeEffects(windowView.dispatch({ type: "reset_font_size" }).effects);
     });
-
     dom.settingsFitBtn?.addEventListener("click", () => {
         terminalPane?.fitNow();
         closeSettingsModal();
     });
-
     dom.pasteForm.addEventListener("submit", (e) => {
         e.preventDefault();
         const text = dom.pasteTextarea.value;
@@ -4487,25 +2542,13 @@ function initApp() {
             terminalPane?.paste(text);
         }
     });
-
-    dom.pasteCancelBtn.addEventListener("click", () => {
-        closePasteModal();
-    });
-
+    dom.pasteCancelBtn.addEventListener("click", closePasteModal);
     dom.pasteModal.addEventListener("click", (e) => {
-        if (e.target === dom.pasteModal) {
-            closePasteModal();
-        }
+        if (e.target === dom.pasteModal) closePasteModal();
     });
-
-    dom.wsIconModalCancelBtn?.addEventListener("click", () => {
-        closeWorkspaceIconModal();
-    });
-
+    dom.wsIconModalCancelBtn?.addEventListener("click", closeWorkspaceIconModal);
     dom.wsIconModal?.addEventListener("click", (e) => {
-        if (e.target === dom.wsIconModal) {
-            closeWorkspaceIconModal();
-        }
+        if (e.target === dom.wsIconModal) closeWorkspaceIconModal();
     });
 
     document.addEventListener("keydown", (e) => {
@@ -4517,17 +2560,24 @@ function initApp() {
         ) {
             e.preventDefault();
             e.stopPropagation();
-            executeConfirmedCloseTab();
+            executeEffects(
+                windowView.dispatch({
+                    type: "confirm_close_tab",
+                    connected: Boolean(wsClient?.isConnected()),
+                }).effects,
+            );
             return;
         }
         if (e.key === "Escape") {
             if (state.contextMenu) {
-                closeContextMenu();
+                executeEffects(windowView.dispatch({ type: "close_context_menu" }).effects);
                 terminalPane?.focus();
             } else if (!dom.noticeModal.hidden) {
                 closeNoticeModal();
             } else if (dom.confirmCloseTabModal && !dom.confirmCloseTabModal.hidden) {
-                closeConfirmCloseTabModal({ restoreFocus: true });
+                executeEffects(
+                    windowView.dispatch({ type: "cancel_close_tab", restoreFocus: true }).effects,
+                );
             } else if (!dom.confirmDeleteModal.hidden) {
                 closeConfirmDeleteModal();
             } else if (!dom.wsRenameModal.hidden) {
@@ -4555,7 +2605,13 @@ function initApp() {
             !e.metaKey &&
             (e.key === "T" || e.key === "t" || e.code === "KeyT")
         ) {
-            if (reopenClosedTab()) {
+            const { effects } = windowView.dispatch({
+                type: "reopen_closed_tab",
+                target: getLocalTarget(),
+                connected: Boolean(wsClient?.isConnected()),
+            });
+            if (effects.length > 0) {
+                executeEffects(effects);
                 e.preventDefault();
                 e.stopPropagation();
             }
@@ -4563,21 +2619,16 @@ function initApp() {
     });
 
     document.addEventListener("visibilitychange", () => {
-        const focused = typeof document.hasFocus !== "function" || document.hasFocus();
-        if (!document.hidden && focused && state.viewedTabId) {
-            notificationManager.withdrawForTab(state.viewedTabId);
+        if (isForegroundWindow()) {
+            executeEffects(windowView.dispatch({ type: "focus_active_tab" }).effects);
         }
     });
-
     globalThis.addEventListener("focus", () => {
-        if (state.viewedTabId) {
-            notificationManager.withdrawForTab(state.viewedTabId);
-        }
+        executeEffects(windowView.dispatch({ type: "focus_active_tab" }).effects);
     });
-
     globalThis.addEventListener("resize", () => {
         syncViewportHeight();
-        closeContextMenu();
+        executeEffects(windowView.dispatch({ type: "close_context_menu" }).effects);
         if (state.popoverOpen) {
             positionWorkspacePopover();
         }
@@ -4589,7 +2640,6 @@ function initApp() {
         }
     });
 
-    // Boot: preload inline SVG sprites (workspace + UI icons) and probe auth via GET /_remote/status
     async function boot() {
         syncThemeColorMeta();
         syncViewportHeight();
@@ -4605,14 +2655,12 @@ function initApp() {
                 }
             })
             .catch(() => {});
-
         ensureUiIconSpriteLoaded()
             .then(() => {
                 renderStaticUiIcons();
                 renderAllChrome();
             })
             .catch(() => {});
-
         ensureStatusIconSpriteLoaded()
             .then(() => {
                 if (!state.renamingTabId) {

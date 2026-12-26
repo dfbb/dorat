@@ -12,12 +12,12 @@ use std::time::{Duration, Instant};
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use dorat_client::{
-    ChromeLayout, ClientAction, ClientRuntime, Endpoint, HitTarget,
-    PlatformChrome, PopoverAction, RectF, RenderKey, SnappedGrid, TERMINAL_BOTTOM_PADDING_PT,
-    TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics, WorkspaceMenuEntry,
+    ChromeLayout, ClientRuntime, Endpoint, HitTarget, KeyDownInput, KeyOutcome, PlatformChrome,
+    PopoverAction, RectF, SnappedGrid, TopBarMetrics, ViewportGeometry, WindowCommand,
+    WorkspaceMenuEntry,
     min_desktop_window_size,
 };
-use dorat_core::config::{Config, load_config_lenient};
+use dorat_core::config::load_config_lenient;
 use dorat_core::history_format::{WindowGeometry, load_window_geometry, save_window_geometry};
 use dorat_core::i18n::{Language, StrKey, t, tf};
 use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods, KeybindingsConfig};
@@ -46,6 +46,11 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::CALayer;
 
+use crate::coordinator::{
+    FontWorkOutcome, FontWorkPlan, FrameInput, FramePlan, HostEffect, HostEffects,
+    LocalEndpointPort, LocalSwitchOutcome, MinWindowSize, PresentOutcome, ScheduledTimer,
+    SceneProbe, ThreadedLocalEndpointAdapter, TimerKind, TimerPlan, WindowCoordinator,
+};
 use crate::icons_atlas::{app_icon_png_for_workspace, resolve_workspace_app_icon_index};
 use crate::macos::metal::MetalRenderer;
 use crate::macos::notifications::MacNotificationCenter;
@@ -87,24 +92,7 @@ struct WindowEntry {
     runtime: Arc<ClientRuntime>,
     renderer: MetalRenderer,
     wake_pending: Arc<AtomicBool>,
-    submitted_gen: u64,
-    submitted_key: Option<RenderKey>,
-    needs_surface_repaint: bool,
-    is_visible: bool,
-    sync_hold_timer_scheduled: bool,
-    status_anim_deadline: Option<Instant>,
-    status_anim_seq: u64,
-    last_present_at: Option<Instant>,
-    frame_pace_deadline: Option<Instant>,
-    frame_pace_seq: u64,
-    bypass_next_frame_pace: bool,
-    deferred_retry_scheduled: Arc<AtomicBool>,
-    last_has_exit_banner: bool,
-    config: Config,
-    preview_font_family: Option<String>,
-    preview_ui_font_family: Option<String>,
-    committed_cell_pt: (f32, f32),
-    preview_resized_dirty: bool,
+    coord: WindowCoordinator,
     preedit: String,
     marked_selected: NSRange,
     ime_handled_keydown: bool,
@@ -112,7 +100,6 @@ struct WindowEntry {
     last_chrome: Option<ChromeLayout>,
     last_snapped_grid: Option<SnappedGrid>,
     last_ime_cursor_rect: Option<RectF>,
-    hand_cursor_active: bool,
     scroll_accum_px: f64,
     drag_tab: Option<(WorkspaceId, TabId)>,
     last_reorder_target: Option<usize>,
@@ -122,21 +109,9 @@ struct WindowEntry {
 }
 
 impl WindowEntry {
-    fn effective_font_family(&self) -> &str {
-        self.preview_font_family
-            .as_deref()
-            .unwrap_or(&self.config.font_family)
-    }
-
-    fn effective_ui_font_family(&self) -> &str {
-        self.preview_ui_font_family
-            .as_deref()
-            .unwrap_or(&self.config.ui_font_family)
-    }
-
     fn committed_cell_pt_for_min_size(&self) -> (f32, f32) {
-        if self.preview_font_family.is_some() {
-            self.committed_cell_pt
+        if self.coord.preview_font_family().is_some() {
+            self.coord.committed_cell_pt()
         } else {
             let m = self.renderer.font_metrics();
             (m.cell_w_pt(), m.cell_h_pt())
@@ -749,7 +724,7 @@ fn sync_native_menus_for_window_opt(
             allow_stop_server: !entry.runtime.is_remote(),
             can_reopen_closed_tab: entry.runtime.closed_tab_count() > 0,
             lang: entry.runtime.resolved_language(),
-            keybindings: entry.config.keybindings.clone(),
+            keybindings: entry.coord.config().keybindings.clone(),
             workspaces: entry.runtime.workspace_menu_entries(),
         };
         if !force && state.applied_menu_signature.as_ref() == Some(&sig) {
@@ -976,7 +951,7 @@ fn focus_existing_window(mtm: MainThreadMarker) -> Option<u64> {
             .filter(|wid| state.windows.contains_key(wid))
             .or_else(|| state.windows.keys().next().copied())?;
         let entry = state.windows.get_mut(&id)?;
-        entry.is_visible = true;
+        entry.coord.set_visible(true);
         state.active_window_id = Some(id);
         Some((id, entry.window.clone()))
     })
@@ -1067,10 +1042,9 @@ fn apply_switch_to_remote(
             url: url.clone(),
             password: password.clone(),
         };
-        state
-            .windows
-            .get(&window_id)
-            .map(|e| Arc::clone(&e.runtime))
+        let entry = state.windows.get_mut(&window_id)?;
+        let _ = entry.coord.begin_remote_switch();
+        Some(Arc::clone(&entry.runtime))
     })
     .flatten();
 
@@ -1082,7 +1056,7 @@ fn apply_switch_to_remote(
     }
 }
 
-fn apply_switch_to_local(window_id: u64) {
+fn apply_switch_to_local(window_id: u64, switch_seq: u64) {
     let info = with_app_state(|state| {
         let entry = state.windows.get(&window_id)?;
         Some((
@@ -1096,51 +1070,77 @@ fn apply_switch_to_local(window_id: u64) {
         return;
     };
 
-    let rt_bg = Arc::clone(&runtime);
-    let spawn_res = std::thread::Builder::new()
-        .name("dorat-local-start".to_string())
-        .spawn(move || {
-            let result = match starter {
-                Some(start_fn) => start_fn(),
-                None => Ok(Endpoint::Local { state_dir }),
-            };
-            match result {
-                Ok(ep) => {
-                    rt_bg.switch_to_local(ep.clone());
-                    DispatchQueue::main().exec_async(move || {
-                        if let Some(mtm) = MainThreadMarker::new() {
-                            with_app_state(|state| {
-                                if let Endpoint::Local { state_dir: ref sd } = ep {
-                                    state.opts.endpoint = GuiEndpoint::Local {
-                                        state_dir: sd.clone(),
-                                    };
-                                }
-                                state.endpoint = ep;
-                                state.client_kind = ClientKind::LocalDesktop;
-                            });
-                            rebuild_menus_for_window(window_id, mtm);
-                            sync_application_icon_for_active_window(mtm);
-                            render_window(window_id, true);
+    let adapter = ThreadedLocalEndpointAdapter::new(starter);
+    let spawn_res = adapter.start_local(
+        switch_seq,
+        state_dir,
+        Box::new(move |done_seq, result| {
+            DispatchQueue::main().exec_async(move || {
+                let mtm = MainThreadMarker::new();
+                let outcome = with_app_state(|state| {
+                    let entry = state.windows.get_mut(&window_id)?;
+                    let outcome = entry.coord.complete_local_switch(done_seq, result);
+                    match &outcome {
+                        LocalSwitchOutcome::ApplyLocal { endpoint, .. } => {
+                            if let Endpoint::Local { state_dir: sd } = endpoint {
+                                state.opts.endpoint = GuiEndpoint::Local {
+                                    state_dir: sd.clone(),
+                                };
+                            }
+                            state.endpoint = endpoint.clone();
+                            state.client_kind = ClientKind::LocalDesktop;
+                            Some((Arc::clone(&entry.runtime), outcome))
                         }
-                    });
-                }
-                Err(msg) => {
-                    let lang = rt_bg.resolved_language();
-                    let summary = tf(lang, StrKey::RemoteErrStartLocalFailed, &[("detail", &msg)]);
-                    rt_bg.set_remote_connect_error(summary, String::new(), false);
-                }
-            }
-        });
+                        LocalSwitchOutcome::Failed(_) => {
+                            Some((Arc::clone(&entry.runtime), outcome))
+                        }
+                        LocalSwitchOutcome::Ignored => None,
+                    }
+                })
+                .flatten();
 
-    if let Err(e) = spawn_res {
-        let lang = runtime.resolved_language();
-        let detail = e.to_string();
-        let summary = tf(
-            lang,
-            StrKey::RemoteErrStartLocalFailed,
-            &[("detail", &detail)],
-        );
-        runtime.set_remote_connect_error(summary, String::new(), false);
+                let Some((rt, outcome)) = outcome else {
+                    return;
+                };
+                match outcome {
+                    LocalSwitchOutcome::ApplyLocal { endpoint, effects } => {
+                        rt.switch_to_local(endpoint);
+                        apply_host_effects_at_depth_0(window_id, effects, mtm);
+                        render_window(window_id, true);
+                    }
+                    LocalSwitchOutcome::Failed(msg) => {
+                        let lang = rt.resolved_language();
+                        let summary =
+                            tf(lang, StrKey::RemoteErrStartLocalFailed, &[("detail", &msg)]);
+                        rt.set_remote_connect_error(summary, String::new(), false);
+                    }
+                    LocalSwitchOutcome::Ignored => {}
+                }
+            });
+        }),
+    );
+
+    if let Err(detail) = spawn_res {
+        let failed = with_app_state(|state| {
+            let entry = state.windows.get_mut(&window_id)?;
+            Some(matches!(
+                entry
+                    .coord
+                    .complete_local_switch(switch_seq, Err(detail.clone())),
+                LocalSwitchOutcome::Failed(_)
+            ))
+        })
+        .flatten()
+        .unwrap_or(false);
+        if failed {
+            let lang = runtime.resolved_language();
+            let summary = tf(
+                lang,
+                StrKey::RemoteErrStartLocalFailed,
+                &[("detail", &detail)],
+            );
+            runtime.set_remote_connect_error(summary, String::new(), false);
+        }
     }
 }
 
@@ -1323,13 +1323,9 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
     view.registerForDraggedTypes(&dragged_types);
 
     window.setContentView(Some(&view));
-    apply_min_window_size(
-        &window,
-        metrics.cell_w_pt(),
-        metrics.cell_h_pt(),
-        local_config.ui_font_size,
-        false,
-    );
+    let cell_pt = (metrics.cell_w_pt(), metrics.cell_h_pt());
+    let coord = WindowCoordinator::new(PlatformChrome::MacOs, local_config, cell_pt);
+    apply_min_window_size(&window, coord.min_window_size(false));
 
     let delegate = DoratWindowDelegate::new(mtm, window_id);
     window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
@@ -1341,13 +1337,16 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
     runtime.set_ui_font_metrics_table(ui_metrics);
 
     let bounds = view.bounds();
-    let vp_pt = compute_terminal_viewport_pt(
-        bounds.size.width as f32,
-        bounds.size.height as f32,
-        local_config.ui_font_size,
+    let geom = coord.viewport_geometry(
+        (bounds.size.width as f32, bounds.size.height as f32),
+        cell_pt,
+        1.0,
+    );
+    let vp_pt = geom.terminal_viewport_pt(
+        TopBarMetrics::for_ui_font_size(coord.config().ui_font_size, true),
         false,
     );
-    let cell_pt = (metrics.cell_w_pt(), metrics.cell_h_pt());
+    runtime.set_viewport_geometry(geom);
     runtime.on_focus_change(true, vp_pt, cell_pt);
 
     let entry = WindowEntry {
@@ -1359,24 +1358,7 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
         runtime,
         renderer,
         wake_pending,
-        submitted_gen: 0,
-        submitted_key: None,
-        needs_surface_repaint: true,
-        is_visible: true,
-        sync_hold_timer_scheduled: false,
-        status_anim_deadline: None,
-        status_anim_seq: 0,
-        last_present_at: None,
-        frame_pace_deadline: None,
-        frame_pace_seq: 0,
-        bypass_next_frame_pace: true,
-        deferred_retry_scheduled: Arc::new(AtomicBool::new(false)),
-        last_has_exit_banner: false,
-        config: local_config,
-        preview_font_family: None,
-        preview_ui_font_family: None,
-        committed_cell_pt: cell_pt,
-        preview_resized_dirty: false,
+        coord,
         preedit: String::new(),
         marked_selected: NSRange::new(0, 0),
         ime_handled_keydown: false,
@@ -1384,7 +1366,6 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
         last_chrome: None,
         last_snapped_grid: None,
         last_ime_cursor_rect: None,
-        hand_cursor_active: false,
         scroll_accum_px: 0.0,
         drag_tab: None,
         last_reorder_target: None,
@@ -1417,42 +1398,34 @@ fn make_window_waker(window_id: u64, wake_pending: Arc<AtomicBool>) -> Arc<dyn F
 
 /// Schedules a single coalesced one-shot main-queue wakeup after ~1 vsync (8ms) when all
 /// `IOSurface` slots are currently held by Metal/WindowServer. Zero timers run while idle.
-fn schedule_deferred_retry(
-    window_id: u64,
-    retry_scheduled: Arc<AtomicBool>,
-    wake_pending: Arc<AtomicBool>,
-) {
-    if retry_scheduled.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let retry_for_cb = Arc::clone(&retry_scheduled);
+fn schedule_deferred_retry(window_id: u64, wake_pending: Arc<AtomicBool>) {
     let when = DispatchTime::NOW.time(DEFERRED_RETRY_NS);
     if DispatchQueue::main()
         .after(when, move || {
-            retry_for_cb.store(false, Ordering::SeqCst);
-            let is_visible = with_app_state(|state| {
-                state.windows.get(&window_id).is_some_and(|e| e.is_visible)
+            let should_wake = with_app_state(|state| {
+                let Some(e) = state.windows.get_mut(&window_id) else {
+                    return false;
+                };
+                e.coord.on_timer(TimerKind::DeferredRetry, None, None)
             })
             .unwrap_or(false);
-            if is_visible && !wake_pending.swap(true, Ordering::SeqCst) {
+            if should_wake && !wake_pending.swap(true, Ordering::SeqCst) {
                 process_window_wake(window_id);
             }
         })
         .is_err()
     {
-        retry_scheduled.store(false, Ordering::SeqCst);
+        with_app_state(|state| {
+            if let Some(e) = state.windows.get_mut(&window_id) {
+                let _ = e.coord.on_timer(TimerKind::DeferredRetry, None, None);
+            }
+        });
     }
 }
 
 /// Schedules a single coalesced one-shot main-queue wakeup for DEC Mode 2026 Synchronized Output
 /// hold expiration (clamped to `1ms..=160ms`).
-fn schedule_sync_hold_wake(entry: &mut WindowEntry, deadline: Instant) {
-    if entry.sync_hold_timer_scheduled || !entry.is_visible {
-        return;
-    }
-    entry.sync_hold_timer_scheduled = true;
-    let window_id = entry.id;
-    let wake_pending = Arc::clone(&entry.wake_pending);
+fn schedule_sync_hold_wake(window_id: u64, wake_pending: Arc<AtomicBool>, deadline: Instant) {
     let delay_ms = deadline
         .saturating_duration_since(Instant::now())
         .as_millis()
@@ -1464,8 +1437,7 @@ fn schedule_sync_hold_wake(entry: &mut WindowEntry, deadline: Instant) {
                 let Some(e) = state.windows.get_mut(&window_id) else {
                     return false;
                 };
-                e.sync_hold_timer_scheduled = false;
-                e.is_visible
+                e.coord.on_timer(TimerKind::SyncHold, None, None)
             })
             .unwrap_or(false);
             if should_wake && !wake_pending.swap(true, Ordering::SeqCst) {
@@ -1474,100 +1446,92 @@ fn schedule_sync_hold_wake(entry: &mut WindowEntry, deadline: Instant) {
         })
         .is_err()
     {
-        entry.sync_hold_timer_scheduled = false;
+        with_app_state(|state| {
+            if let Some(e) = state.windows.get_mut(&window_id) {
+                let _ = e.coord.on_timer(TimerKind::SyncHold, None, None);
+            }
+        });
     }
 }
 
 /// Schedules a coalesced one-shot main-queue wakeup for animated tab status icons or active
-/// modal countdowns (`ConfirmQuit`). Zero timers run when idle; when a window is hidden/occluded,
-/// tab animations pause while modal countdown timers still advance cleanly.
-fn schedule_status_anim_wake(entry: &mut WindowEntry, now: Instant, delay_ms: u64) {
-    let clamped_ms = delay_ms.clamp(1, 1000);
-    let target_deadline = now + Duration::from_millis(clamped_ms);
-    if let Some(existing) = entry.status_anim_deadline
-        && existing <= target_deadline
-    {
-        return;
-    }
-    entry.status_anim_deadline = Some(target_deadline);
-    entry.status_anim_seq = entry.status_anim_seq.wrapping_add(1);
-    let seq = entry.status_anim_seq;
-    let window_id = entry.id;
-    let wake_pending = Arc::clone(&entry.wake_pending);
-    let when = DispatchTime::NOW.time((clamped_ms as i64) * 1_000_000);
-    if DispatchQueue::main()
-        .after(when, move || {
-            let should_wake = with_app_state(|state| {
-                let Some(e) = state.windows.get_mut(&window_id) else {
-                    return false;
-                };
-                if e.status_anim_seq != seq {
-                    return false;
-                }
-                e.status_anim_deadline = None;
-                if e.is_visible {
-                    e.runtime.next_animation_delay_ms().is_some()
-                } else {
-                    e.runtime.next_modal_timer_delay_ms().is_some()
-                }
-            })
-            .unwrap_or(false);
-            if should_wake && !wake_pending.swap(true, Ordering::SeqCst) {
-                process_window_wake(window_id);
-            }
+/// modal countdowns (`ConfirmQuit`).
+fn schedule_status_anim_wake(
+    window_id: u64,
+    wake_pending: Arc<AtomicBool>,
+    timer: ScheduledTimer,
+) {
+    let delay_ms = timer
+        .deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .clamp(1, 1000) as i64;
+    let seq = timer.seq;
+    let when = DispatchTime::NOW.time(delay_ms * 1_000_000);
+    let _ = DispatchQueue::main().after(when, move || {
+        let should_wake = with_app_state(|state| {
+            let Some(e) = state.windows.get_mut(&window_id) else {
+                return false;
+            };
+            let anim = e.runtime.next_animation_delay_ms();
+            let modal = e.runtime.next_modal_timer_delay_ms();
+            e.coord.on_timer(TimerKind::StatusAnim { seq }, anim, modal)
         })
-        .is_err()
-    {
-        entry.status_anim_deadline = None;
-    }
+        .unwrap_or(false);
+        if should_wake && !wake_pending.swap(true, Ordering::SeqCst) {
+            process_window_wake(window_id);
+        }
+    });
 }
 
 fn reconcile_status_anim_wake(entry: &mut WindowEntry, now: Instant) {
-    let delay_ms = if entry.is_visible {
-        entry.runtime.next_animation_delay_ms_at(now)
-    } else {
-        entry.runtime.next_modal_timer_delay_ms_at(now)
-    };
-    if let Some(delay_ms) = delay_ms {
-        schedule_status_anim_wake(entry, now, delay_ms);
+    let mut timers = TimerPlan::default();
+    let anim = entry.runtime.next_animation_delay_ms_at(now);
+    let modal = entry.runtime.next_modal_timer_delay_ms_at(now);
+    entry
+        .coord
+        .reconcile_status_anim_timer(now, anim, modal, &mut timers);
+    if let Some(timer) = timers.status_anim {
+        schedule_status_anim_wake(entry.id, Arc::clone(&entry.wake_pending), timer);
     }
 }
 
 /// Schedules a coalesced one-shot wakeup for continuous frame pacing in `Reduced`/`Saver` tiers.
-fn schedule_frame_pace_wake(entry: &mut WindowEntry, now: Instant, remaining: Duration) {
-    let delay_ns = (remaining.as_nanos() as i64).clamp(1_000_000, 100_000_000);
-    let target_deadline = now + Duration::from_nanos(delay_ns as u64);
-    if let Some(existing) = entry.frame_pace_deadline
-        && existing <= target_deadline
-    {
-        return;
-    }
-    entry.frame_pace_deadline = Some(target_deadline);
-    entry.frame_pace_seq = entry.frame_pace_seq.wrapping_add(1);
-    let seq = entry.frame_pace_seq;
-    let window_id = entry.id;
-    let wake_pending = Arc::clone(&entry.wake_pending);
+fn schedule_frame_pace_wake(
+    window_id: u64,
+    wake_pending: Arc<AtomicBool>,
+    timer: ScheduledTimer,
+) {
+    let delay_ns = timer
+        .deadline
+        .saturating_duration_since(Instant::now())
+        .as_nanos()
+        .clamp(1_000_000, 100_000_000) as i64;
+    let seq = timer.seq;
     let when = DispatchTime::NOW.time(delay_ns);
-    if DispatchQueue::main()
-        .after(when, move || {
-            let should_wake = with_app_state(|state| {
-                let Some(e) = state.windows.get_mut(&window_id) else {
-                    return false;
-                };
-                if e.frame_pace_seq != seq {
-                    return false;
-                }
-                e.frame_pace_deadline = None;
-                e.is_visible
-            })
-            .unwrap_or(false);
-            if should_wake && !wake_pending.swap(true, Ordering::SeqCst) {
-                process_window_wake(window_id);
-            }
+    let _ = DispatchQueue::main().after(when, move || {
+        let should_wake = with_app_state(|state| {
+            let Some(e) = state.windows.get_mut(&window_id) else {
+                return false;
+            };
+            e.coord.on_timer(TimerKind::FramePace { seq }, None, None)
         })
-        .is_err()
-    {
-        entry.frame_pace_deadline = None;
+        .unwrap_or(false);
+        if should_wake && !wake_pending.swap(true, Ordering::SeqCst) {
+            process_window_wake(window_id);
+        }
+    });
+}
+
+fn apply_timer_plan(window_id: u64, wake_pending: &Arc<AtomicBool>, timers: TimerPlan) {
+    if let Some(timer) = timers.frame_pace {
+        schedule_frame_pace_wake(window_id, Arc::clone(wake_pending), timer);
+    }
+    if let Some(deadline) = timers.sync_hold_deadline {
+        schedule_sync_hold_wake(window_id, Arc::clone(wake_pending), deadline);
+    }
+    if let Some(timer) = timers.status_anim {
+        schedule_status_anim_wake(window_id, Arc::clone(wake_pending), timer);
     }
 }
 
@@ -1618,15 +1582,14 @@ fn focus_tab_from_notification(tab_id: TabId) {
             .filter(|id| state.windows.contains_key(id))
             .or_else(|| state.windows.keys().next().copied())?;
         let entry = state.windows.get_mut(&wid)?;
-        entry.is_visible = true;
-        entry.bypass_next_frame_pace = true;
-        let has_banner = entry.runtime.tab_has_exit_banner(&tab_id);
-        let (vp, cell) = entry_viewport_and_cell_for_banner(entry, has_banner);
-        Some((entry.window.clone(), Arc::clone(&entry.runtime), vp, cell))
+        entry.coord.set_visible(true);
+        entry.coord.request_bypass_frame_pace();
+        let geom = entry_viewport_geometry(entry);
+        Some((entry.window.clone(), Arc::clone(&entry.runtime), geom))
     })
     .flatten();
 
-    if let Some((window, rt, vp, cell)) = target {
+    if let Some((window, rt, geom)) = target {
         if window.isMiniaturized() {
             window.deminiaturize(None);
         }
@@ -1636,7 +1599,8 @@ fn focus_tab_from_notification(tab_id: TabId) {
             #[allow(deprecated)]
             app.activateIgnoringOtherApps(true);
         }
-        rt.handle_hit_target(HitTarget::Tab(tab_id), vp, cell);
+        rt.set_viewport_geometry(geom);
+        rt.handle_hit_target(HitTarget::Tab(tab_id));
     }
 }
 
@@ -1690,21 +1654,9 @@ fn discard_ime_marked_text(window_id: u64, view: &DoratView) {
 ///
 /// MUST be invoked outside `with_app_state` because `NSWindow::setContentSize` can
 /// synchronously trigger `windowDidResize:`.
-fn apply_min_window_size(
-    window: &NSWindow,
-    cell_w: f32,
-    cell_h: f32,
-    ui_font_size: f32,
-    has_exit_banner: bool,
-) {
-    let (min_w, min_h) = min_desktop_window_size(
-        TopBarMetrics::for_ui_font_size(ui_font_size, true),
-        cell_w,
-        cell_h,
-        has_exit_banner,
-    );
-    let min_w = f64::from(min_w.ceil());
-    let min_h = f64::from(min_h.ceil());
+fn apply_min_window_size(window: &NSWindow, min: MinWindowSize) {
+    let min_w = f64::from(min.min_w_pt.ceil());
+    let min_h = f64::from(min.min_h_pt.ceil());
     window.setContentMinSize(NSSize::new(min_w, min_h));
 
     let cur_size = window
@@ -1719,27 +1671,188 @@ fn apply_min_window_size(
     }
 }
 
-fn compute_terminal_viewport_pt(
-    win_w: f32,
-    win_h: f32,
-    ui_font_size: f32,
-    has_exit_banner: bool,
-) -> (f32, f32) {
-    let topbar = TopBarMetrics::for_ui_font_size(ui_font_size, true);
-    let topbar_h = topbar.height_pt;
-    let banner_h = if has_exit_banner {
-        topbar.exit_banner_h_pt
-    } else {
-        0.0
-    };
-    let vp_w = (win_w - 2.0 * TERMINAL_SIDE_PADDING_PT).max(1.0);
-    let vp_h = (win_h
-        - topbar_h
-        - banner_h
-        - TERMINAL_TOP_PADDING_PT
-        - TERMINAL_BOTTOM_PADDING_PT)
-        .max(1.0);
-    (vp_w, vp_h)
+fn apply_host_effects_at_depth_0(
+    window_id: u64,
+    effects: HostEffects,
+    mtm: Option<MainThreadMarker>,
+) {
+    for effect in effects {
+        match effect {
+            HostEffect::ApplyMinWindowSize(min) => {
+                let win = with_app_state(|state| {
+                    state.windows.get(&window_id).map(|e| e.window.clone())
+                })
+                .flatten();
+                if let Some(window) = win {
+                    apply_min_window_size(&window, min);
+                }
+            }
+            HostEffect::ApplyWindowOpacity(opacity) => {
+                let target = with_app_state(|state| {
+                    state
+                        .windows
+                        .get(&window_id)
+                        .map(|e| (e.window.clone(), e.layer.clone()))
+                })
+                .flatten();
+                if let Some((window, layer)) = target {
+                    apply_window_opacity(&window, opacity);
+                    layer.setOpaque(opacity >= 0.999);
+                }
+            }
+            HostEffect::ApplyDwmDarkMode => {}
+            HostEffect::SyncViewportResize { has_exit_banner } => {
+                with_app_state(|state| {
+                    if let Some(entry) = state.windows.get(&window_id)
+                        && entry.coord.preview_font_family().is_none()
+                    {
+                        let geom = entry_viewport_geometry(entry);
+                        let vp = geom.terminal_viewport_pt(
+                            TopBarMetrics::for_ui_font_size(
+                                entry.coord.config().ui_font_size,
+                                true,
+                            ),
+                            has_exit_banner,
+                        );
+                        entry.runtime.set_viewport_geometry(geom);
+                        entry.runtime.on_window_resize(vp, geom.cell_size_pt);
+                    }
+                });
+            }
+            HostEffect::CopyClipboard(text) => write_clipboard(&text),
+            HostEffect::Notify {
+                tab_id,
+                title,
+                subtitle,
+                body,
+                slot_id,
+            } => {
+                if let Some(mtm) = mtm {
+                    with_app_state(|state| {
+                        if let Some(center) = state.notification_center.as_ref() {
+                            center.deliver(
+                                mtm,
+                                &tab_id,
+                                &title,
+                                subtitle.as_deref(),
+                                &body,
+                                slot_id.as_deref(),
+                            );
+                        }
+                    });
+                }
+            }
+            HostEffect::WithdrawNotifications(slot_ids) => {
+                with_app_state(|state| {
+                    if let Some(center) = state.notification_center.as_ref() {
+                        center.withdraw(&slot_ids);
+                    }
+                });
+            }
+            HostEffect::Bell => NSBeep(),
+            HostEffect::OpenConfigFile(path) => match Command::new("/usr/bin/open")
+                .arg(&path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, path = %path.display(), "failed to open config file");
+                }
+            },
+            HostEffect::OpenExternalUrl(url) => {
+                if let Err(e) = open_external_url(&url) {
+                    tracing::warn!(error = %e, url = %url, "failed to open external URL");
+                }
+            }
+            HostEffect::OpenLocalPath(path) => {
+                if let Err(err) = open_local_path(&path) {
+                    tracing::warn!(path = %path.display(), error = %err, "failed to open local path");
+                }
+            }
+            HostEffect::RequestFontList => fulfill_font_list_request(window_id),
+            HostEffect::RequestAllFontList => fulfill_all_font_list_request(window_id),
+            HostEffect::SetCursorHand(hand) => {
+                let cursor_target = with_app_state(|state| {
+                    let entry = state.windows.get_mut(&window_id)?;
+                    let changed = entry.coord.set_hand_cursor_active(hand);
+                    Some((entry.window.clone(), entry.view.clone(), changed))
+                })
+                .flatten();
+                if let Some((win, view, changed)) = cursor_target {
+                    if changed {
+                        win.invalidateCursorRectsForView(&view);
+                    }
+                    apply_window_cursor(hand);
+                }
+            }
+            HostEffect::ParkRemoteTransport => {
+                if let Some(rt) =
+                    with_app_state(|s| s.windows.get(&window_id).map(|e| Arc::clone(&e.runtime)))
+                        .flatten()
+                {
+                    rt.park_remote();
+                }
+            }
+            HostEffect::SwitchToRemote { url, password } => {
+                if let Some(mtm) = mtm {
+                    apply_switch_to_remote(window_id, url, password, mtm);
+                }
+            }
+            HostEffect::SwitchToLocal { switch_seq } => {
+                apply_switch_to_local(window_id, switch_seq);
+            }
+            HostEffect::RebuildNativeMenus => {
+                if let Some(mtm) = mtm {
+                    rebuild_menus_for_window(window_id, mtm);
+                }
+            }
+            HostEffect::OpenNewWindow => {
+                if let Some(mtm) = mtm
+                    && let Err(e) = open_new_window(mtm)
+                {
+                    tracing::error!(error = %e, "failed to open new window");
+                }
+            }
+            HostEffect::MinimizeWindow => {
+                if let Some(mtm) = mtm {
+                    sync_application_icon_for_active_window(mtm);
+                }
+                let win =
+                    with_app_state(|s| s.windows.get(&window_id).map(|e| e.window.clone()))
+                        .flatten();
+                if let Some(w) = win {
+                    w.miniaturize(None);
+                }
+            }
+            HostEffect::CloseWindow => {
+                save_window_geometry_now(window_id);
+                let win =
+                    with_app_state(|s| s.windows.get(&window_id).map(|e| e.window.clone()))
+                        .flatten();
+                if let Some(w) = win {
+                    w.performClose(None);
+                }
+            }
+            HostEffect::QuitApp => {
+                if let Some(mtm) = mtm {
+                    save_all_window_geometries();
+                    terminate_application(mtm);
+                }
+            }
+            HostEffect::SyncAppIcon => {
+                if let Some(mtm) = mtm {
+                    sync_application_icon_for_active_window(mtm);
+                }
+            }
+        }
+    }
 }
 
 fn entry_has_exit_banner(entry: &WindowEntry) -> bool {
@@ -1759,15 +1872,9 @@ fn handle_visibility_event(wid: u64, force_repaint: bool) {
             return (false, false);
         };
         let visible = compute_window_visible(&entry.window);
-        let became_visible = visible && !entry.is_visible;
-        entry.is_visible = visible;
-        if force_repaint || became_visible {
-            entry.needs_surface_repaint = true;
-            entry.bypass_next_frame_pace = true;
-        }
-        let wake = visible
-            && (became_visible || force_repaint)
-            && !entry.wake_pending.swap(true, Ordering::SeqCst);
+        let (wake_wanted, became_visible) =
+            entry.coord.on_visibility_change(visible, force_repaint);
+        let wake = wake_wanted && !entry.wake_pending.swap(true, Ordering::SeqCst);
         (wake, became_visible)
     })
     .unwrap_or((false, false));
@@ -1790,73 +1897,46 @@ fn sync_backing_scale_and_min_size(wid: u64) {
         if (new_scale - old_scale).abs() <= 0.01 {
             return None;
         }
-        let family = entry.effective_font_family().to_string();
-        if let Err(e) = entry
-            .renderer
-            .rebuild_font(&family, entry.config.font_size, new_scale)
-        {
+        let family = entry.coord.effective_font_family().to_string();
+        let font_size = entry.coord.config().font_size;
+        let ui_font_size = entry.coord.config().ui_font_size;
+        if let Err(e) = entry.renderer.rebuild_font(&family, font_size, new_scale) {
             tracing::warn!(error = %e, "failed to rebuild font atlas on DPI change");
             return None;
         }
-        let ui_family = entry.effective_ui_font_family().to_string();
-        let ui_metrics_update = match entry.renderer.rebuild_ui_font(
-            &ui_family,
-            entry.config.ui_font_size,
-            new_scale,
-        ) {
-            Ok(()) => {
-                let ui_m = entry.renderer.ui_font_advance_metrics();
-                Some((Arc::clone(&entry.runtime), ui_m))
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to rebuild UI font atlas on DPI change");
-                None
-            }
-        };
+        let ui_family = entry.coord.effective_ui_font_family().to_string();
+        let ui_metrics_update =
+            match entry.renderer.rebuild_ui_font(&ui_family, ui_font_size, new_scale) {
+                Ok(()) => {
+                    let ui_m = entry.renderer.ui_font_advance_metrics();
+                    Some((Arc::clone(&entry.runtime), ui_m))
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to rebuild UI font atlas on DPI change");
+                    None
+                }
+            };
         entry.layer.setContentsScale(f64::from(new_scale));
-        entry.needs_surface_repaint = true;
-        let is_previewing = entry.preview_font_family.is_some();
-        if is_previewing {
-            entry.preview_resized_dirty = true;
+        entry.coord.mark_needs_surface_repaint();
+        if entry.coord.preview_font_family().is_some() {
+            entry.coord.set_preview_resized_dirty(true);
         } else {
             let metrics = entry.renderer.font_metrics();
-            entry.committed_cell_pt = (metrics.cell_w_pt(), metrics.cell_h_pt());
+            entry
+                .coord
+                .set_committed_cell_pt((metrics.cell_w_pt(), metrics.cell_h_pt()));
         }
-        let (min_cell_w_pt, min_cell_h_pt) = entry.committed_cell_pt_for_min_size();
-        Some((
-            entry.window.clone(),
-            min_cell_w_pt,
-            min_cell_h_pt,
-            entry.config.ui_font_size,
-            entry_has_exit_banner(entry),
-            is_previewing,
-            ui_metrics_update,
-        ))
+        let has_exit_banner = entry_has_exit_banner(entry);
+        let effects = entry.coord.reconcile_viewport(has_exit_banner);
+        Some((effects, ui_metrics_update))
     })
     .flatten();
 
-    if let Some((
-        window,
-        cell_w_pt,
-        cell_h_pt,
-        ui_font_size,
-        has_exit_banner,
-        is_previewing,
-        ui_metrics_update,
-    )) = resize_info
-    {
+    if let Some((effects, ui_metrics_update)) = resize_info {
         if let Some((rt, ui_m)) = ui_metrics_update {
             rt.set_ui_font_metrics_table(ui_m);
         }
-        apply_min_window_size(&window, cell_w_pt, cell_h_pt, ui_font_size, has_exit_banner);
-        if !is_previewing {
-            with_app_state(|state| {
-                if let Some(entry) = state.windows.get(&wid) {
-                    let (vp, cell) = entry_viewport_and_cell(entry);
-                    entry.runtime.on_window_resize(vp, cell);
-                }
-            });
-        }
+        apply_host_effects_at_depth_0(wid, effects, None);
     }
 }
 
@@ -1881,240 +1961,27 @@ fn process_window_wake(window_id: u64) {
     };
 
     // Dekker-safe SeqCst: clear `wake_pending` strictly BEFORE reading actions and `dirty_gen`.
-    let actions = with_app_state(|state| {
+    let plan = with_app_state(|state| {
         let entry = state.windows.get_mut(&window_id)?;
         entry.wake_pending.store(false, Ordering::SeqCst);
-        Some(entry.runtime.poll_actions())
+        let actions = entry.runtime.poll_actions();
+        let m = entry.renderer.font_metrics();
+        Some(entry.coord.plan_wake(actions, (m.cell_w_pt(), m.cell_h_pt())))
     })
     .flatten();
 
-    let Some(actions) = actions else {
+    let Some(plan) = plan else {
         return;
     };
 
-    enum NotifyOp {
-        Deliver {
-            tab_id: TabId,
-            title: String,
-            subtitle: Option<String>,
-            body: String,
-            slot_id: Option<String>,
-        },
-        Withdraw(Vec<String>),
+    apply_host_effects_at_depth_0(window_id, plan.pre_effects, Some(mtm));
+
+    if let Some(font_work) = plan.font_work {
+        execute_font_work(window_id, font_work, mtm);
     }
 
-    let mut open_windows = 0usize;
-    let mut close_this = false;
-    let mut minimize_this = false;
-    let mut terminate_app = false;
-    let mut open_config_paths: Vec<PathBuf> = Vec::new();
-    let mut open_external_urls: Vec<String> = Vec::new();
-    let mut open_local_paths: Vec<PathBuf> = Vec::new();
-    let mut copy_texts: Vec<String> = Vec::new();
-    let mut notify_ops: Vec<NotifyOp> = Vec::new();
-    let mut request_font_list = false;
-    let mut request_all_font_list = false;
-    let mut font_preview_update: Option<Option<String>> = None;
-    let mut ui_font_preview_update: Option<Option<String>> = None;
-    let mut cursor_hand_update: Option<bool> = None;
-    let mut ring_bell = false;
-    let mut new_config: Option<Config> = None;
-    let mut switch_to_local = false;
-    let mut switch_to_remote: Option<(NormalizedRemoteUrl, String)> = None;
-    let mut park_remote = false;
-    let mut rebuild_menus = false;
-
-    for action in actions {
-        match action {
-            // Abolished as a redraw gate: rendering is driven unconditionally by
-            // `needs_surface_repaint || runtime.has_pending_render(...)`.
-            ClientAction::Redraw => {}
-            ClientAction::OpenNewWindow => open_windows += 1,
-            ClientAction::CopyClipboard(text) => copy_texts.push(text),
-            ClientAction::Notify {
-                tab_id,
-                title,
-                subtitle,
-                body,
-                slot_id,
-            } => {
-                notify_ops.push(NotifyOp::Deliver {
-                    tab_id,
-                    title,
-                    subtitle,
-                    body,
-                    slot_id,
-                });
-            }
-            ClientAction::WithdrawNotifications(slot_ids) => {
-                if !slot_ids.is_empty() {
-                    notify_ops.push(NotifyOp::Withdraw(slot_ids));
-                }
-            }
-            ClientAction::Bell => ring_bell = true,
-            ClientAction::OpenConfigFile(path) => open_config_paths.push(path),
-            ClientAction::OpenExternalUrl(url) => open_external_urls.push(url),
-            ClientAction::OpenLocalPath(path) => open_local_paths.push(path),
-            ClientAction::RequestFontList => request_font_list = true,
-            ClientAction::RequestAllFontList => request_all_font_list = true,
-            ClientAction::SetFontPreview(opt) => font_preview_update = Some(opt),
-            ClientAction::SetUiFontPreview(opt) => ui_font_preview_update = Some(opt),
-            ClientAction::SetCursorHand(hand) => cursor_hand_update = Some(hand),
-            ClientAction::MinimizeWindow => minimize_this = true,
-            ClientAction::CloseWindow => close_this = true,
-            ClientAction::QuitGuiOnly | ClientAction::QuitAllDone => terminate_app = true,
-            ClientAction::ConfigChanged(cfg) => {
-                new_config = Some(cfg);
-            }
-            ClientAction::SwitchToLocalMode => switch_to_local = true,
-            ClientAction::SwitchToRemoteMode { url, password } => {
-                switch_to_remote = Some((url, password));
-            }
-            ClientAction::ParkRemoteTransport => park_remote = true,
-            ClientAction::RebuildNativeMenus => rebuild_menus = true,
-        }
-    }
-
-    for text in copy_texts {
-        write_clipboard(&text);
-    }
-    if !notify_ops.is_empty() {
-        with_app_state(|state| {
-            if let Some(center) = state.notification_center.as_ref() {
-                for op in notify_ops {
-                    match op {
-                        NotifyOp::Deliver {
-                            tab_id,
-                            title,
-                            subtitle,
-                            body,
-                            slot_id,
-                        } => {
-                            center.deliver(
-                                mtm,
-                                &tab_id,
-                                &title,
-                                subtitle.as_deref(),
-                                &body,
-                                slot_id.as_deref(),
-                            );
-                        }
-                        NotifyOp::Withdraw(slot_ids) => {
-                            center.withdraw(&slot_ids);
-                        }
-                    }
-                }
-            }
-        });
-    }
-    if ring_bell {
-        NSBeep();
-    }
-    for path in open_config_paths {
-        match Command::new("/usr/bin/open")
-            .arg(&path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(mut child) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, path = %path.display(), "failed to open config file");
-            }
-        }
-    }
-    for url in open_external_urls {
-        if let Err(e) = open_external_url(&url) {
-            tracing::warn!(error = %e, url = %url, "failed to open external URL");
-        }
-    }
-    for path in open_local_paths {
-        if let Err(err) = open_local_path(&path) {
-            tracing::warn!(path = %path.display(), error = %err, "failed to open local path");
-        }
-    }
-    if request_font_list {
-        fulfill_font_list_request(window_id);
-    }
-    if request_all_font_list {
-        fulfill_all_font_list_request(window_id);
-    }
-    if let Some(hand) = cursor_hand_update {
-        let cursor_target = with_app_state(|state| {
-            let entry = state.windows.get_mut(&window_id)?;
-            let changed = entry.hand_cursor_active != hand;
-            entry.hand_cursor_active = hand;
-            Some((entry.window.clone(), entry.view.clone(), changed))
-        })
-        .flatten();
-        if let Some((win, view, changed)) = cursor_target {
-            if changed {
-                win.invalidateCursorRectsForView(&view);
-            }
-            apply_window_cursor(hand);
-        }
-    }
-    if let Some(cfg) = new_config {
-        let clear_preview = matches!(font_preview_update, Some(None));
-        if clear_preview {
-            font_preview_update = None;
-        }
-        let clear_ui_preview = matches!(ui_font_preview_update, Some(None));
-        if clear_ui_preview {
-            ui_font_preview_update = None;
-        }
-        apply_config_change(window_id, cfg, clear_preview, clear_ui_preview, mtm);
-    }
-    if let Some(preview_opt) = font_preview_update {
-        apply_font_preview_local(window_id, preview_opt);
-    }
-    if let Some(ui_preview_opt) = ui_font_preview_update {
-        apply_ui_font_preview_local(window_id, ui_preview_opt);
-    }
-    if park_remote
-        && let Some(rt) =
-            with_app_state(|s| s.windows.get(&window_id).map(|e| Arc::clone(&e.runtime))).flatten()
-    {
-        rt.park_remote();
-    }
-    if let Some((url, password)) = switch_to_remote {
-        apply_switch_to_remote(window_id, url, password, mtm);
-    }
-    if switch_to_local {
-        apply_switch_to_local(window_id);
-    }
-    if rebuild_menus {
-        rebuild_menus_for_window(window_id, mtm);
-    }
-    for _ in 0..open_windows {
-        if let Err(e) = open_new_window(mtm) {
-            tracing::error!(error = %e, "failed to open new window");
-        }
-    }
-    if terminate_app {
-        save_all_window_geometries();
-        terminate_application(mtm);
-        return;
-    }
-    if close_this {
-        save_window_geometry_now(window_id);
-        let win = with_app_state(|s| s.windows.get(&window_id).map(|e| e.window.clone())).flatten();
-        if let Some(w) = win {
-            w.performClose(None);
-        }
-        return;
-    }
-    if minimize_this {
-        sync_application_icon_for_active_window(mtm);
-        let win = with_app_state(|s| s.windows.get(&window_id).map(|e| e.window.clone())).flatten();
-        if let Some(w) = win {
-            w.miniaturize(None);
-        }
+    apply_host_effects_at_depth_0(window_id, plan.post_effects, Some(mtm));
+    if plan.exits {
         return;
     }
 
@@ -2174,185 +2041,27 @@ fn fulfill_all_font_list_request(window_id: u64) {
 /// `apply_min_window_size` or sending `ResizeTab` to the server. When preview ends
 /// (`preview_opt == None` without a coalesced `ConfigChanged`), restores the committed font
 /// metrics and re-syncs `on_window_resize` once if the window was resized while previewing.
-fn apply_font_preview_local(window_id: u64, preview_opt: Option<String>) {
-    let restore_resize_info = with_app_state(|state| {
+fn execute_font_work(window_id: u64, plan: FontWorkPlan, mtm: MainThreadMarker) {
+    let commit_out = with_app_state(|state| {
         let entry = state.windows.get_mut(&window_id)?;
-        match preview_opt {
-            Some(font_name) => {
-                if entry.preview_font_family.is_none() {
-                    let m = entry.renderer.font_metrics();
-                    entry.committed_cell_pt = (m.cell_w_pt(), m.cell_h_pt());
-                    entry.preview_resized_dirty = false;
-                }
-                if entry.preview_font_family.as_deref() == Some(font_name.as_str()) {
-                    return None;
-                }
-                entry.preview_font_family = Some(font_name);
-                let target_family = entry.effective_font_family().to_string();
-                let scale = (entry.window.backingScaleFactor() as f32).max(1.0);
-                if let Err(e) =
-                    entry
-                        .renderer
-                        .rebuild_font(&target_family, entry.config.font_size, scale)
-                {
-                    tracing::warn!(
-                        error = %e,
-                        font = %target_family,
-                        "failed to rebuild CoreText font atlas for live preview"
-                    );
-                    return None;
-                }
-                entry.needs_surface_repaint = true;
-                None
-            }
-            None => {
-                let was_previewing = entry.preview_font_family.take().is_some();
-                let resized_during_preview = std::mem::take(&mut entry.preview_resized_dirty);
-                if !was_previewing {
-                    return None;
-                }
-                let target_family = entry.effective_font_family().to_string();
-                let scale = (entry.window.backingScaleFactor() as f32).max(1.0);
-                if let Err(e) =
-                    entry
-                        .renderer
-                        .rebuild_font(&target_family, entry.config.font_size, scale)
-                {
-                    tracing::warn!(
-                        error = %e,
-                        font = %target_family,
-                        "failed to restore CoreText font atlas after live preview"
-                    );
-                    return None;
-                }
-                let metrics = entry.renderer.font_metrics();
-                entry.committed_cell_pt = (metrics.cell_w_pt(), metrics.cell_h_pt());
-                entry.needs_surface_repaint = true;
-                if resized_during_preview {
-                    Some((
-                        entry.window.clone(),
-                        metrics.cell_w_pt(),
-                        metrics.cell_h_pt(),
-                        entry.config.ui_font_size,
-                        entry_has_exit_banner(entry),
-                    ))
-                } else {
-                    None
-                }
-            }
-        }
-    })
-    .flatten();
-
-    if let Some((window, cell_w_pt, cell_h_pt, ui_font_size, has_exit_banner)) =
-        restore_resize_info
-    {
-        apply_min_window_size(&window, cell_w_pt, cell_h_pt, ui_font_size, has_exit_banner);
-        with_app_state(|state| {
-            if let Some(entry) = state.windows.get(&window_id) {
-                let (vp, cell) = entry_viewport_and_cell(entry);
-                entry.runtime.on_window_resize(vp, cell);
-            }
-        });
-    }
-}
-
-/// Applies live click-preview UI font changes locally in `MetalRenderer` and updates
-/// `ClientRuntime::set_ui_font_metrics` WITHOUT calling `apply_min_window_size` or sending
-/// `ResizeTab` to the server.
-fn apply_ui_font_preview_local(window_id: u64, preview_opt: Option<String>) {
-    let ui_metrics_update = with_app_state(|state| {
-        let entry = state.windows.get_mut(&window_id)?;
-        match preview_opt {
-            Some(font_name) => {
-                if entry.preview_ui_font_family.as_deref() == Some(font_name.as_str()) {
-                    return None;
-                }
-                entry.preview_ui_font_family = Some(font_name);
-            }
-            None => {
-                entry.preview_ui_font_family.take()?;
-            }
-        }
-        let target_ui_family = entry.effective_ui_font_family().to_string();
-        let scale = (entry.window.backingScaleFactor() as f32).max(1.0);
-        if let Err(e) = entry.renderer.rebuild_ui_font(
-            &target_ui_family,
-            entry.config.ui_font_size,
-            scale,
-        ) {
-            tracing::warn!(
-                error = %e,
-                font = %target_ui_family,
-                "failed to rebuild CoreText UI font atlas for live preview"
-            );
-            return None;
-        }
-        entry.needs_surface_repaint = true;
-        let ui_m = entry.renderer.ui_font_advance_metrics();
-        Some((Arc::clone(&entry.runtime), ui_m))
-    })
-    .flatten();
-
-    if let Some((rt, ui_m)) = ui_metrics_update {
-        rt.set_ui_font_metrics_table(ui_m);
-    }
-}
-
-fn apply_config_change(
-    window_id: u64,
-    cfg: Config,
-    clear_font_preview: bool,
-    clear_ui_font_preview: bool,
-    mtm: MainThreadMarker,
-) {
-    let outcome = with_app_state(|state| {
-        let menu_handler = state.menu_handler.clone();
-        let entry = state.windows.get_mut(&window_id)?;
-        let allow_stop_server = !entry.runtime.is_remote();
-
-        let family_changed = entry.config.font_family != cfg.font_family;
-        let size_changed = (entry.config.font_size - cfg.font_size).abs() > 0.01;
-        let clearing_preview = clear_font_preview || family_changed;
-        let was_previewing = clearing_preview && entry.preview_font_family.is_some();
-        let had_preview_resize =
-            clearing_preview && std::mem::take(&mut entry.preview_resized_dirty);
-        if clearing_preview {
-            entry.preview_font_family = None;
-        }
-        let font_changed = was_previewing || family_changed || size_changed;
-
-        let ui_family_changed = entry.config.ui_font_family != cfg.ui_font_family;
-        let ui_size_changed = (entry.config.ui_font_size - cfg.ui_font_size).abs() > 0.01;
-        let clearing_ui_preview = clear_ui_font_preview || ui_family_changed;
-        let was_ui_previewing = clearing_ui_preview && entry.preview_ui_font_family.is_some();
-        if clearing_ui_preview {
-            entry.preview_ui_font_family = None;
-        }
-        let ui_font_changed = was_ui_previewing || ui_family_changed || ui_size_changed;
-
-        let keybindings_changed = entry.config.keybindings != cfg.keybindings;
-        let language_changed = entry.config.language != cfg.language;
-
-        apply_window_opacity(&entry.window, cfg.opacity);
-        entry.layer.setOpaque(cfg.opacity >= 0.999);
-        entry.config = cfg.clone();
-        entry.needs_surface_repaint = true;
-
         let scale = (entry.window.backingScaleFactor() as f32).max(1.0);
 
-        let ui_metrics_update = if ui_font_changed {
-            let target_ui_family = entry.effective_ui_font_family().to_string();
+        let mut outcome = FontWorkOutcome::default();
+        let ui_metrics_update = if let Some(ref ui_req) = plan.ui_font {
             match entry
                 .renderer
-                .rebuild_ui_font(&target_ui_family, cfg.ui_font_size, scale)
+                .rebuild_ui_font(&ui_req.family, ui_req.size_pt, scale)
             {
                 Ok(()) => {
                     let ui_m = entry.renderer.ui_font_advance_metrics();
                     Some((Arc::clone(&entry.runtime), ui_m))
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "failed to rebuild CoreText UI font atlas");
+                    tracing::warn!(
+                        error = %e,
+                        font = %ui_req.family,
+                        "failed to rebuild CoreText UI font atlas"
+                    );
                     None
                 }
             }
@@ -2360,121 +2069,59 @@ fn apply_config_change(
             None
         };
 
-        let mut font_resize_info = if font_changed {
-            let target_family = entry.effective_font_family().to_string();
+        if let Some(ref term_req) = plan.terminal_font {
             match entry
                 .renderer
-                .rebuild_font(&target_family, cfg.font_size, scale)
+                .rebuild_font(&term_req.family, term_req.size_pt, scale)
             {
                 Ok(()) => {
-                    if entry.preview_font_family.is_none() {
-                        let metrics = entry.renderer.font_metrics();
-                        entry.committed_cell_pt = (metrics.cell_w_pt(), metrics.cell_h_pt());
-                        Some((
-                            entry.window.clone(),
-                            metrics.cell_w_pt(),
-                            metrics.cell_h_pt(),
-                            cfg.ui_font_size,
-                            entry_has_exit_banner(entry),
-                            true,
-                        ))
-                    } else {
-                        entry.preview_resized_dirty = true;
-                        None
-                    }
+                    let m = entry.renderer.font_metrics();
+                    outcome.terminal_cell_pt = Some((m.cell_w_pt(), m.cell_h_pt()));
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "failed to rebuild CoreText font atlas");
-                    None
+                    tracing::warn!(
+                        error = %e,
+                        font = %term_req.family,
+                        "failed to rebuild CoreText font atlas"
+                    );
                 }
             }
-        } else if had_preview_resize && entry.preview_font_family.is_none() {
-            let metrics = entry.renderer.font_metrics();
-            entry.committed_cell_pt = (metrics.cell_w_pt(), metrics.cell_h_pt());
-            Some((
-                entry.window.clone(),
-                metrics.cell_w_pt(),
-                metrics.cell_h_pt(),
-                cfg.ui_font_size,
-                entry_has_exit_banner(entry),
-                true,
-            ))
-        } else {
-            None
-        };
+        } else if plan.had_preview_resize && entry.coord.preview_font_family().is_none() {
+            let m = entry.renderer.font_metrics();
+            outcome.terminal_cell_pt = Some((m.cell_w_pt(), m.cell_h_pt()));
+        }
 
-        if ui_size_changed && font_resize_info.is_none() {
-            let (min_cw, min_ch) = entry.committed_cell_pt_for_min_size();
-            let notify_resize = entry.preview_font_family.is_none();
-            if !notify_resize {
-                entry.preview_resized_dirty = true;
+        let has_exit_banner = entry_has_exit_banner(entry);
+        let mut effects = HostEffects::new();
+        entry
+            .coord
+            .commit_font_work(&plan, outcome, has_exit_banner, &mut effects);
+
+        if plan.power_mode_changed {
+            let power_mode = entry.coord.config().power_saving_mode;
+            if state.power_policy.mode() != power_mode {
+                let now = Instant::now();
+                let upd = state.power_policy.set_mode(power_mode);
+                apply_power_policy_update_locked(state, upd, now);
             }
-            font_resize_info = Some((
-                entry.window.clone(),
-                min_cw,
-                min_ch,
-                cfg.ui_font_size,
-                entry_has_exit_banner(entry),
-                notify_resize,
-            ));
         }
 
-        let should_rebuild_menu = keybindings_changed || language_changed;
-        let _ = (menu_handler, allow_stop_server);
-        let power_mode = cfg.power_saving_mode;
-
-        if state.power_policy.mode() != power_mode {
-            let now = Instant::now();
-            let upd = state.power_policy.set_mode(power_mode);
-            apply_power_policy_update_locked(state, upd, now);
-        }
-
-        Some((ui_metrics_update, font_resize_info, should_rebuild_menu))
+        Some((ui_metrics_update, effects))
     })
     .flatten();
 
-    let Some((ui_metrics_update, font_resize_info, should_rebuild_menu)) = outcome else {
-        return;
-    };
-
-    if let Some((rt, ui_m)) = ui_metrics_update {
-        rt.set_ui_font_metrics_table(ui_m);
-    }
-
-    if should_rebuild_menu {
-        rebuild_menus_for_window(window_id, mtm);
-    }
-
-    if let Some((window, cell_w_pt, cell_h_pt, ui_font_size, has_exit_banner, notify_resize)) =
-        font_resize_info
-    {
-        apply_min_window_size(&window, cell_w_pt, cell_h_pt, ui_font_size, has_exit_banner);
-        if notify_resize {
-            with_app_state(|state| {
-                if let Some(entry) = state.windows.get(&window_id) {
-                    let (vp, cell) = entry_viewport_and_cell(entry);
-                    entry.runtime.on_window_resize(vp, cell);
-                }
-            });
+    if let Some((ui_metrics_update, effects)) = commit_out {
+        if let Some((rt, ui_m)) = ui_metrics_update {
+            rt.set_ui_font_metrics_table(ui_m);
         }
+        apply_host_effects_at_depth_0(window_id, effects, Some(mtm));
     }
 }
 
 fn render_window(window_id: u64, force: bool) {
-    let min_size_update = with_app_state(|state| {
+    let plan_out = with_app_state(|state| {
         let entry = state.windows.get_mut(&window_id)?;
-        if entry.renderer.take_gpu_error_repaint() || force {
-            entry.needs_surface_repaint = true;
-        }
-        if !entry.is_visible {
-            let now = Instant::now();
-            if entry.runtime.next_modal_timer_delay_ms_at(now).is_some() {
-                entry.runtime.tick_modal_timers_at(now);
-                reconcile_status_anim_wake(entry, now);
-            }
-            return None;
-        }
-
+        let gpu_error_repaint = entry.renderer.take_gpu_error_repaint();
         let bounds = entry.view.bounds();
         let win_w = (bounds.size.width as f32).max(1.0);
         let win_h = (bounds.size.height as f32).max(1.0);
@@ -2489,7 +2136,7 @@ fn render_window(window_id: u64, force: bool) {
         };
 
         let now = Instant::now();
-        let key = entry.runtime.make_render_key_at(
+        let render_key = entry.runtime.make_render_key_at(
             PlatformChrome::MacOs,
             win_w,
             win_h,
@@ -2499,158 +2146,122 @@ fn render_window(window_id: u64, force: bool) {
             preedit,
             now,
         );
-
-        let pending = entry.needs_surface_repaint
-            || entry.runtime.has_pending_render(
-                entry.submitted_gen,
-                entry.submitted_key.as_ref(),
-                &key,
-            );
-        if !pending {
-            reconcile_status_anim_wake(entry, now);
-            return None;
-        }
-
-        let min_interval_ms = entry.runtime.power_tier().targets().min_frame_interval_ms;
-        if min_interval_ms > 0
-            && !force
-            && !entry.bypass_next_frame_pace
-            && let Some(last_at) = entry.last_present_at
-        {
-            let min_interval = Duration::from_millis(min_interval_ms);
-            let elapsed = now.saturating_duration_since(last_at);
-            if elapsed < min_interval {
-                schedule_frame_pace_wake(entry, now, min_interval - elapsed);
-                reconcile_status_anim_wake(entry, now);
-                return None;
-            }
-        }
-
-        let force_prepare = entry.needs_surface_repaint;
-        let prepared = match entry.runtime.prepare_scene_at(
-            PlatformChrome::MacOs,
-            win_w,
-            win_h,
+        let input = FrameInput {
+            win_size_pt: (win_w, win_h),
+            cell_size_pt: (cell_w_pt, cell_h_pt),
             dpi_scale,
-            cell_w_pt,
-            cell_h_pt,
-            preedit,
-            entry.submitted_gen,
-            entry.submitted_key.as_ref(),
-            force_prepare,
-            now,
-        ) {
-            Some(p) => p,
-            None => {
-                if let Some(deadline) = entry.runtime.sync_hold_deadline_at(now) {
-                    schedule_sync_hold_wake(entry, deadline);
-                    reconcile_status_anim_wake(entry, now);
-                    return None;
-                }
-                // Handle the microsecond boundary where a DEC 2026 hold expired right between
-                // `prepare_scene_at` and `sync_hold_deadline_at`.
-                let retry_now = Instant::now();
-                match entry.runtime.prepare_scene_at(
-                    PlatformChrome::MacOs,
-                    win_w,
-                    win_h,
-                    dpi_scale,
-                    cell_w_pt,
-                    cell_h_pt,
-                    preedit,
-                    entry.submitted_gen,
-                    entry.submitted_key.as_ref(),
-                    force_prepare,
-                    retry_now,
-                ) {
-                    Some(p) => p,
-                    None => {
-                        reconcile_status_anim_wake(entry, retry_now);
-                        return None;
+            dirty_gen: entry.runtime.dirty_gen(),
+            render_key,
+            force,
+            gpu_error_repaint,
+            min_frame_interval_ms: entry.runtime.power_tier().targets().min_frame_interval_ms,
+            anim_delay_ms: entry.runtime.next_animation_delay_ms_at(now),
+            modal_timer_delay_ms: entry.runtime.next_modal_timer_delay_ms_at(now),
+        };
+        let submitted_gen = entry.coord.submitted_gen();
+        let submitted_key = entry.coord.submitted_key().cloned();
+        let runtime = Arc::clone(&entry.runtime);
+
+        let frame_plan = entry.coord.plan_frame(input, now, |force_prepare, is_retry| {
+            let probe_now = if is_retry { Instant::now() } else { now };
+            match runtime.prepare_scene_at(
+                PlatformChrome::MacOs,
+                win_w,
+                win_h,
+                dpi_scale,
+                cell_w_pt,
+                cell_h_pt,
+                preedit,
+                submitted_gen,
+                submitted_key.as_ref(),
+                force_prepare,
+                probe_now,
+            ) {
+                Some(p) => SceneProbe::Ready {
+                    dirty_gen: p.dirty_gen,
+                    key: p.key,
+                    has_exit_banner: p.scene.chrome.exit_banner.is_some(),
+                    scene: p.scene,
+                },
+                None => {
+                    if !is_retry
+                        && let Some(deadline) = runtime.sync_hold_deadline_at(probe_now)
+                    {
+                        SceneProbe::HeldUntil(deadline)
+                    } else {
+                        SceneProbe::Empty
                     }
                 }
             }
-        };
+        });
 
-        let scene = prepared.scene;
-        let has_exit_banner = scene.chrome.exit_banner.is_some();
-        let banner_min_update = if has_exit_banner != entry.last_has_exit_banner {
-            entry.last_has_exit_banner = has_exit_banner;
-            let (min_cw, min_ch) = entry.committed_cell_pt_for_min_size();
-            Some((
-                entry.window.clone(),
-                min_cw,
-                min_ch,
-                entry.config.ui_font_size,
-                has_exit_banner,
-            ))
-        } else {
-            None
-        };
-
-        // Read explicit logical-pt IME candidate rect directly from SceneFrame
-        // (covers topbar InlineTabRename, modal fields, and terminal cursor).
-        entry.last_ime_cursor_rect = scene.ime_cursor_rect;
-        entry.last_chrome = Some(scene.chrome.clone());
-        entry.last_snapped_grid = Some(scene.terminal_snapped_grid);
-
-        let opaque = entry.config.opacity >= 0.999;
-        let deferred_wake = make_window_waker(entry.id, Arc::clone(&entry.wake_pending));
-        match entry
-            .renderer
-            .render_to_layer(&scene, &entry.layer, opaque, Some(deferred_wake))
-        {
-            Ok(true) => {
-                entry.submitted_gen = prepared.dirty_gen;
-                entry.submitted_key = Some(prepared.key);
-                entry.needs_surface_repaint = false;
-                entry.last_present_at = Some(now);
-                entry.bypass_next_frame_pace = false;
-                entry.frame_pace_deadline = None;
-            }
-            Ok(false) => {
-                // All IOSurface slots are currently in-flight or held by WindowServer.
-                // Do NOT advance submitted_gen; keep needs_surface_repaint = true and
-                // schedule an 8ms one-shot retry only while the window is visible.
-                entry.needs_surface_repaint = true;
-                if entry.is_visible {
-                    schedule_deferred_retry(
-                        entry.id,
-                        Arc::clone(&entry.deferred_retry_scheduled),
-                        Arc::clone(&entry.wake_pending),
-                    );
+        match frame_plan {
+            FramePlan::Skip(mut timers) => {
+                if timers.tick_modal_timers {
+                    entry.runtime.tick_modal_timers_at(now);
+                    let anim = entry.runtime.next_animation_delay_ms_at(now);
+                    let modal = entry.runtime.next_modal_timer_delay_ms_at(now);
+                    entry
+                        .coord
+                        .reconcile_status_anim_timer(now, anim, modal, &mut timers);
                 }
+                Some((
+                    Arc::clone(&entry.wake_pending),
+                    timers,
+                    false,
+                    HostEffects::new(),
+                    false,
+                ))
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "Metal render_to_layer failed");
-                entry.needs_surface_repaint = true;
-                if entry.is_visible {
-                    schedule_deferred_retry(
-                        entry.id,
-                        Arc::clone(&entry.deferred_retry_scheduled),
-                        Arc::clone(&entry.wake_pending),
-                    );
-                }
+            FramePlan::Present { ticket, scene } => {
+                // Read explicit logical-pt IME candidate rect directly from SceneFrame
+                // (covers topbar InlineTabRename, modal fields, and terminal cursor).
+                entry.last_ime_cursor_rect = scene.ime_cursor_rect;
+                entry.last_chrome = Some(scene.chrome.clone());
+                entry.last_snapped_grid = Some(scene.terminal_snapped_grid);
+
+                let opaque = entry.coord.config().opacity >= 0.999;
+                let deferred_wake = make_window_waker(entry.id, Arc::clone(&entry.wake_pending));
+                let outcome = match entry
+                    .renderer
+                    .render_to_layer(&scene, &entry.layer, opaque, Some(deferred_wake))
+                {
+                    Ok(true) => PresentOutcome::Presented,
+                    Ok(false) => PresentOutcome::DeferredBusy,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Metal render_to_layer failed");
+                        PresentOutcome::DeferredBusy
+                    }
+                };
+                let commit_now = Instant::now();
+                let anim = entry.runtime.next_animation_delay_ms_at(commit_now);
+                let modal = entry.runtime.next_modal_timer_delay_ms_at(commit_now);
+                let committed = entry
+                    .coord
+                    .commit_frame(ticket, outcome, commit_now, anim, modal);
+                Some((
+                    Arc::clone(&entry.wake_pending),
+                    committed.timers,
+                    committed.schedule_deferred_retry,
+                    committed.host_effects,
+                    true,
+                ))
             }
         }
-        reconcile_status_anim_wake(entry, Instant::now());
-        banner_min_update
     })
     .flatten();
 
-    if let Some((window, cell_w_pt, cell_h_pt, ui_font_size, has_exit_banner)) = min_size_update {
-        apply_min_window_size(&window, cell_w_pt, cell_h_pt, ui_font_size, has_exit_banner);
-        with_app_state(|state| {
-            if let Some(entry) = state.windows.get(&window_id)
-                && entry.preview_font_family.is_none()
-            {
-                let (vp, cell) = entry_viewport_and_cell_for_banner(entry, has_exit_banner);
-                entry.runtime.on_window_resize(vp, cell);
-            }
-        });
-    }
-    if let Some(mtm) = MainThreadMarker::new() {
-        sync_application_icon_for_active_window(mtm);
+    if let Some((wake_pending, timers, deferred_retry, host_effects, did_present_attempt)) =
+        plan_out
+    {
+        apply_timer_plan(window_id, &wake_pending, timers);
+        if deferred_retry {
+            schedule_deferred_retry(window_id, wake_pending);
+        }
+        apply_host_effects_at_depth_0(window_id, host_effects, MainThreadMarker::new());
+        if did_present_attempt && let Some(mtm) = MainThreadMarker::new() {
+            sync_application_icon_for_active_window(mtm);
+        }
     }
 }
 
@@ -2898,7 +2509,7 @@ define_class!(
                     state.app_quitting_confirmed = true;
                     return None;
                 }
-                entry.is_visible = true;
+                entry.coord.set_visible(true);
                 Some((entry.window.clone(), Arc::clone(&entry.runtime)))
             })
             .flatten();
@@ -2913,7 +2524,7 @@ define_class!(
                     #[allow(deprecated)]
                     app.activateIgnoringOtherApps(true);
                 }
-                rt.request_quit_app();
+                rt.execute(WindowCommand::QuitGui);
                 NSApplicationTerminateReply::TerminateCancel
             } else {
                 NSApplicationTerminateReply::TerminateNow
@@ -2974,7 +2585,7 @@ define_class!(
                 && !rt.is_recording_shortcut()
                 && !rt.is_capturing_text_input()
             {
-                rt.open_settings();
+                rt.execute(WindowCommand::OpenSettings(None));
             }
         }
 
@@ -2986,7 +2597,7 @@ define_class!(
                 if rt.is_recording_shortcut() {
                     return;
                 }
-                rt.request_quit_app();
+                rt.execute(WindowCommand::QuitGui);
                 return;
             }
             if let Some(mtm) = MainThreadMarker::new() {
@@ -3007,14 +2618,15 @@ define_class!(
             if rt.is_remote() || rt.is_recording_shortcut() {
                 return;
             }
-            rt.open_quit_stop_server_confirm();
+            rt.execute(WindowCommand::QuitStopServer);
         }
 
         #[unsafe(method(newWindow:))]
         fn new_window(&self, _sender: Option<&AnyObject>) {
-            if let Some(rt) = active_runtime()
-                && (rt.is_recording_shortcut() || rt.has_open_modal())
-            {
+            if let Some(rt) = active_runtime() {
+                if !rt.is_recording_shortcut() && !rt.has_open_modal() {
+                    rt.execute(WindowCommand::NewWindow);
+                }
                 return;
             }
             if let Some(mtm) = MainThreadMarker::new()
@@ -3030,7 +2642,11 @@ define_class!(
                 && !rt.is_recording_shortcut()
                 && !rt.has_open_modal()
             {
-                rt.create_tab();
+                rt.execute(WindowCommand::NewTab {
+                    source_tab_id: None,
+                    custom_title: None,
+                    initial_command: None,
+                });
             }
         }
 
@@ -3041,7 +2657,7 @@ define_class!(
                 && !rt.has_open_modal()
             {
                 // Safe no-op on 0-tab empty workspace (never closes window).
-                rt.close_active_tab();
+                rt.execute(WindowCommand::CloseTab(None));
             }
         }
 
@@ -3051,7 +2667,7 @@ define_class!(
                 && !rt.is_recording_shortcut()
                 && !rt.has_open_modal()
             {
-                rt.reopen_closed_tab();
+                rt.execute(WindowCommand::ReopenClosedTab);
             }
         }
 
@@ -3073,17 +2689,13 @@ define_class!(
                 if entry.runtime.is_recording_shortcut() || entry.runtime.has_open_modal() {
                     return None;
                 }
-                let has_banner = entry.runtime.workspace_target_tab_has_exit_banner(&ws_id);
-                let (vp, cell) = entry_viewport_and_cell_for_banner(entry, has_banner);
-                Some((Arc::clone(&entry.runtime), ws_id, vp, cell))
+                let geom = entry_viewport_geometry(entry);
+                Some((Arc::clone(&entry.runtime), ws_id, geom))
             })
             .flatten();
-            if let Some((rt, ws_id, vp, cell)) = target {
-                rt.handle_hit_target(
-                    HitTarget::PopoverItem(PopoverAction::SelectWorkspace(ws_id)),
-                    vp,
-                    cell,
-                );
+            if let Some((rt, ws_id, geom)) = target {
+                rt.set_viewport_geometry(geom);
+                rt.execute(WindowCommand::SelectWorkspace(ws_id));
             }
         }
 
@@ -3097,16 +2709,13 @@ define_class!(
                 if entry.runtime.is_recording_shortcut() || entry.runtime.has_open_modal() {
                     return None;
                 }
-                let (vp, cell) = entry_viewport_and_cell_for_banner(entry, false);
-                Some((Arc::clone(&entry.runtime), vp, cell))
+                let geom = entry_viewport_geometry(entry);
+                Some((Arc::clone(&entry.runtime), geom))
             })
             .flatten();
-            if let Some((rt, vp, cell)) = target {
-                rt.handle_hit_target(
-                    HitTarget::PopoverItem(PopoverAction::CreateWorkspace),
-                    vp,
-                    cell,
-                );
+            if let Some((rt, geom)) = target {
+                rt.set_viewport_geometry(geom);
+                rt.execute(WindowCommand::CreateWorkspace);
             }
         }
 
@@ -3128,55 +2737,37 @@ define_class!(
 
         #[unsafe(method(increaseFontSize:))]
         fn increase_font_size(&self, _sender: Option<&AnyObject>) {
-            trigger_active_popover_action(PopoverAction::FontSizeIncrease);
+            execute_active_menu_command(WindowCommand::FontSizeIncrease, true);
         }
 
         #[unsafe(method(decreaseFontSize:))]
         fn decrease_font_size(&self, _sender: Option<&AnyObject>) {
-            trigger_active_popover_action(PopoverAction::FontSizeDecrease);
+            execute_active_menu_command(WindowCommand::FontSizeDecrease, true);
         }
 
         #[unsafe(method(resetFontSize:))]
         fn reset_font_size(&self, _sender: Option<&AnyObject>) {
-            trigger_active_popover_action(PopoverAction::FontSizeReset);
+            execute_active_menu_command(WindowCommand::FontSizeReset, true);
         }
 
         #[unsafe(method(scrollPageUp:))]
         fn scroll_page_up(&self, _sender: Option<&AnyObject>) {
-            scroll_active_terminal_page(-1);
+            execute_active_menu_command(WindowCommand::ScrollPageUp, false);
         }
 
         #[unsafe(method(scrollPageDown:))]
         fn scroll_page_down(&self, _sender: Option<&AnyObject>) {
-            scroll_active_terminal_page(1);
+            execute_active_menu_command(WindowCommand::ScrollPageDown, false);
         }
 
         #[unsafe(method(resetTerminal:))]
         fn reset_terminal(&self, _sender: Option<&AnyObject>) {
-            if let Some(rt) = active_runtime()
-                && !rt.is_recording_shortcut()
-                && !rt.has_open_modal()
-            {
-                rt.reset_active_terminal();
-            }
+            execute_active_menu_command(WindowCommand::ResetTerminal, false);
         }
 
         #[unsafe(method(minimizeWindow:))]
         fn minimize_window(&self, _sender: Option<&AnyObject>) {
-            let win = with_app_state(|state| {
-                let id = state
-                    .active_window_id
-                    .or_else(|| state.windows.keys().next().copied())?;
-                let entry = state.windows.get(&id)?;
-                if entry.runtime.is_recording_shortcut() || entry.runtime.has_open_modal() {
-                    return None;
-                }
-                Some(entry.window.clone())
-            })
-            .flatten();
-            if let Some(w) = win {
-                w.miniaturize(None);
-            }
+            execute_active_menu_command(WindowCommand::MinimizeWindow, false);
         }
     }
 );
@@ -3198,58 +2789,44 @@ fn active_runtime() -> Option<Arc<ClientRuntime>> {
     .flatten()
 }
 
-fn trigger_active_popover_action(action: PopoverAction) {
-    with_app_state(|state| {
-        let id = state
-            .active_window_id
-            .or_else(|| state.windows.keys().next().copied())?;
-        let entry = state.windows.get(&id)?;
-        if entry.runtime.is_recording_shortcut() || entry.runtime.is_capturing_text_input() {
-            return Some(());
-        }
-        let (vp, cell) = entry_viewport_and_cell(entry);
-        entry
-            .runtime
-            .handle_hit_target(HitTarget::PopoverItem(action), vp, cell);
-        Some(())
-    });
-}
-
-fn scroll_active_terminal_page(direction: isize) {
-    with_app_state(|state| {
+fn execute_active_menu_command(cmd: WindowCommand, sync_geom: bool) {
+    let target = with_app_state(|state| {
         let id = state
             .active_window_id
             .or_else(|| state.windows.keys().next().copied())?;
         let entry = state.windows.get(&id)?;
         if entry.runtime.is_recording_shortcut() || entry.runtime.has_open_modal() {
-            return Some(());
+            return None;
         }
-        let (vp, cell) = entry_viewport_and_cell(entry);
-        let rows = ((vp.1 / cell.1.max(1.0)).floor() as isize)
-            .saturating_sub(1)
-            .max(1);
-        entry.runtime.on_scroll(direction * rows);
-        Some(())
-    });
+        let geom = sync_geom.then(|| entry_viewport_geometry(entry));
+        Some((Arc::clone(&entry.runtime), geom))
+    })
+    .flatten();
+    if let Some((rt, geom)) = target {
+        if let Some(geom) = geom {
+            rt.set_viewport_geometry(geom);
+        }
+        rt.execute(cmd);
+    }
 }
 
-fn entry_viewport_and_cell_for_banner(
-    entry: &WindowEntry,
-    has_exit_banner: bool,
-) -> ((f32, f32), (f32, f32)) {
+fn entry_viewport_geometry(entry: &WindowEntry) -> ViewportGeometry {
     let bounds = entry.view.bounds();
-    let vp = compute_terminal_viewport_pt(
-        bounds.size.width as f32,
-        bounds.size.height as f32,
-        entry.config.ui_font_size,
-        has_exit_banner,
-    );
     let m = entry.renderer.font_metrics();
-    (vp, (m.cell_w_pt(), m.cell_h_pt()))
+    ViewportGeometry {
+        window_size_pt: (bounds.size.width as f32, bounds.size.height as f32),
+        cell_size_pt: (m.cell_w_pt(), m.cell_h_pt()),
+        dpi_scale: 1.0,
+    }
 }
 
 fn entry_viewport_and_cell(entry: &WindowEntry) -> ((f32, f32), (f32, f32)) {
-    entry_viewport_and_cell_for_banner(entry, entry_has_exit_banner(entry))
+    let geom = entry_viewport_geometry(entry);
+    let vp = geom.terminal_viewport_pt(
+        TopBarMetrics::for_ui_font_size(entry.coord.config().ui_font_size, true),
+        entry_has_exit_banner(entry),
+    );
+    (vp, geom.cell_size_pt)
 }
 
 // ---------------------------------------------------------------------------
@@ -3273,21 +2850,29 @@ define_class!(
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _notification: &NSNotification) {
             let wid = self.ivars().window_id.get();
-            with_app_state(|state| {
+            let effects = with_app_state(|state| {
                 state.active_window_id = Some(wid);
-                if let Some(entry) = state.windows.get_mut(&wid) {
-                    if compute_window_visible(&entry.window) {
-                        entry.is_visible = true;
-                    }
-                    entry.bypass_next_frame_pace = true;
-                    let (vp, _) = entry_viewport_and_cell(entry);
-                    let cell = entry.committed_cell_pt_for_min_size();
-                    entry.runtime.on_focus_change(true, vp, cell);
+                let entry = state.windows.get_mut(&wid)?;
+                if compute_window_visible(&entry.window) {
+                    entry.coord.set_visible(true);
                 }
-            });
-            if let Some(mtm) = MainThreadMarker::new() {
-                sync_application_icon_for_active_window(mtm);
-            }
+                let (sync_geom, effects) = entry.coord.on_focus_change(true);
+                let mut geom = entry_viewport_geometry(entry);
+                let cell = entry.committed_cell_pt_for_min_size();
+                geom.cell_size_pt = cell;
+                let vp = geom.terminal_viewport_pt(
+                    TopBarMetrics::for_ui_font_size(entry.coord.config().ui_font_size, true),
+                    entry_has_exit_banner(entry),
+                );
+                if sync_geom {
+                    entry.runtime.set_viewport_geometry(geom);
+                }
+                entry.runtime.on_focus_change(true, vp, cell);
+                Some(effects)
+            })
+            .flatten()
+            .unwrap_or_default();
+            apply_host_effects_at_depth_0(wid, effects, MainThreadMarker::new());
             render_window(wid, false);
         }
 
@@ -3301,10 +2886,18 @@ define_class!(
                 }
                 entry.runtime.set_hovered_target(None);
                 entry.runtime.clear_url_hover();
-                let was_hand = entry.hand_cursor_active;
-                entry.hand_cursor_active = false;
-                let (vp, _) = entry_viewport_and_cell(entry);
+                let was_hand = entry.coord.hand_cursor_active();
+                let (sync_geom, _effects) = entry.coord.on_focus_change(false);
+                let mut geom = entry_viewport_geometry(entry);
                 let cell = entry.committed_cell_pt_for_min_size();
+                geom.cell_size_pt = cell;
+                let vp = geom.terminal_viewport_pt(
+                    TopBarMetrics::for_ui_font_size(entry.coord.config().ui_font_size, true),
+                    entry_has_exit_banner(entry),
+                );
+                if sync_geom {
+                    entry.runtime.set_viewport_geometry(geom);
+                }
                 entry.runtime.on_focus_change(false, vp, cell);
                 Some((entry.window.clone(), entry.view.clone(), was_hand))
             })
@@ -3329,14 +2922,16 @@ define_class!(
         fn window_did_resize(&self, _notification: &NSNotification) {
             let wid = self.ivars().window_id.get();
             with_app_state(|state| {
-                if let Some(entry) = state.windows.get_mut(&wid) {
-                    entry.bypass_next_frame_pace = true;
-                    if entry.preview_font_family.is_some() {
-                        entry.preview_resized_dirty = true;
-                    } else {
-                        let (vp, cell) = entry_viewport_and_cell(entry);
-                        entry.runtime.on_window_resize(vp, cell);
-                    }
+                if let Some(entry) = state.windows.get_mut(&wid)
+                    && entry.coord.on_host_resize()
+                {
+                    let geom = entry_viewport_geometry(entry);
+                    let vp = geom.terminal_viewport_pt(
+                        TopBarMetrics::for_ui_font_size(entry.coord.config().ui_font_size, true),
+                        entry_has_exit_banner(entry),
+                    );
+                    entry.runtime.set_viewport_geometry(geom);
+                    entry.runtime.on_window_resize(vp, geom.cell_size_pt);
                 }
             });
             schedule_debounced_geometry_save(wid);
@@ -3361,7 +2956,7 @@ define_class!(
             let wid = self.ivars().window_id.get();
             with_app_state(|state| {
                 if let Some(entry) = state.windows.get_mut(&wid) {
-                    entry.is_visible = false;
+                    entry.coord.set_visible(false);
                 }
             });
         }
@@ -3396,12 +2991,12 @@ define_class!(
                 if entry.runtime.is_remote() {
                     return None;
                 }
-                entry.is_visible = true;
+                entry.coord.set_visible(true);
                 Some(Arc::clone(&entry.runtime))
             })
             .flatten();
             if let Some(rt) = prompt_rt {
-                rt.request_quit_app();
+                rt.execute(WindowCommand::QuitGui);
                 false
             } else {
                 true
@@ -3516,8 +3111,12 @@ define_class!(
         fn reset_cursor_rects(&self) {
             self.discardCursorRects();
             let wid = self.ivars().window_id.get();
-            let hand = with_app_state(|s| s.windows.get(&wid).is_some_and(|e| e.hand_cursor_active))
-                .unwrap_or(false);
+            let hand = with_app_state(|s| {
+                s.windows
+                    .get(&wid)
+                    .is_some_and(|e| e.coord.hand_cursor_active())
+            })
+            .unwrap_or(false);
             let cursor = if hand {
                 NSCursor::pointingHandCursor()
             } else {
@@ -3529,8 +3128,12 @@ define_class!(
         #[unsafe(method(cursorUpdate:))]
         fn cursor_update(&self, _event: &NSEvent) {
             let wid = self.ivars().window_id.get();
-            let hand = with_app_state(|s| s.windows.get(&wid).is_some_and(|e| e.hand_cursor_active))
-                .unwrap_or(false);
+            let hand = with_app_state(|s| {
+                s.windows
+                    .get(&wid)
+                    .is_some_and(|e| e.coord.hand_cursor_active())
+            })
+            .unwrap_or(false);
             apply_window_cursor(hand);
         }
 
@@ -3585,7 +3188,7 @@ define_class!(
             };
             let rt = with_app_state(|s| {
                 let e = s.windows.get_mut(&wid)?;
-                e.bypass_next_frame_pace = true;
+                e.coord.request_bypass_frame_pace();
                 Some(Arc::clone(&e.runtime))
             })
             .flatten();
@@ -3593,15 +3196,20 @@ define_class!(
                 return false;
             };
 
-            // 1. Active shortcut recorder captures ALL chords before NSMenu.
-            if rt.is_recording_shortcut() {
-                discard_ime_marked_text(wid, self);
-                return rt.handle_key_event(key_mods, key_code, true);
-            }
-
             // Let bare / shift-only keys (e.g. Escape/Return during CJK IME composition) flow
-            // through `keyDown:` -> `interpretKeyEvents:` instead of being intercepted early here.
+            // through `keyDown:` -> `interpretKeyEvents:` unless a shortcut recorder is active.
             if !key_mods.super_key && !key_mods.ctrl && !key_mods.alt {
+                if rt.is_recording_shortcut() {
+                    discard_ime_marked_text(wid, self);
+                    let outcome = rt.handle_key_down(KeyDownInput {
+                        mods: key_mods,
+                        key: key_code,
+                        is_macos: true,
+                        has_marked_text: false,
+                        key_input: None,
+                    });
+                    return outcome == KeyOutcome::Consumed;
+                }
                 return false;
             }
 
@@ -3612,75 +3220,40 @@ define_class!(
             })
             .unwrap_or(false);
 
-            // 2. Focused text field (Settings / masked password / InlineTabRename / Search)
-            //    intercepts Cmd+V/C/X/A/Arrows before NSMenu and prevents PTY/menu leakage.
-            //    When CJK IME has active marked text, let non-Cmd Ctrl/Alt chords flow to
-            //    `keyDown:` -> `interpretKeyEvents:` instead of prematurely wiping preedit.
-            if rt.is_capturing_text_input() {
-                if has_marked && !key_mods.super_key {
-                    return false;
-                }
-                let is_paste = (key_mods == KeyMods::SUPER && key_code == KeyCode::Char('v'))
-                    || rt.match_keybinding(key_mods, key_code) == Some(KeyActionId::Paste);
-                if is_paste {
+            let sigint_key_input = if key_mods == KeyMods::CTRL && key_code == KeyCode::Char('c') {
+                let mods = nsevent_mods_to_ghostty(flags);
+                let ghostty_key = macos_keycode_to_ghostty_key(event.keyCode());
+                Some(build_key_input(event, KeyAction::Press, ghostty_key, mods))
+            } else {
+                None
+            };
+
+            // Single-lock dispatch collapsing shortcut recording, text-field capture, modal/menu
+            // routing, keybinding matching, copy handling, and bare Ctrl+C SIGINT fallback.
+            match rt.handle_key_down(KeyDownInput {
+                mods: key_mods,
+                key: key_code,
+                is_macos: true,
+                has_marked_text: has_marked,
+                key_input: sigint_key_input,
+            }) {
+                KeyOutcome::RequestPaste { text_only } => {
                     discard_ime_marked_text(wid, self);
-                    if let Some(text) = read_clipboard() {
-                        let _ = rt.handle_paste_text(&text);
+                    if text_only {
+                        if let Some(text) = read_clipboard() {
+                            let _ = rt.handle_paste_text(&text);
+                        }
+                    } else {
+                        handle_macos_paste(&rt);
                     }
-                    return true;
+                    true
                 }
-                let is_copy = (key_mods == KeyMods::SUPER && key_code == KeyCode::Char('c'))
-                    || rt.match_keybinding(key_mods, key_code) == Some(KeyActionId::Copy);
-                if is_copy {
+                KeyOutcome::Consumed => {
                     discard_ime_marked_text(wid, self);
-                    if let Some(text) = rt.handle_copy_request() {
-                        write_clipboard(&text);
-                    }
-                    return true;
+                    true
                 }
-                let handled = rt.handle_key_event(key_mods, key_code, true);
-                if handled {
-                    discard_ime_marked_text(wid, self);
-                }
-                return handled;
+                KeyOutcome::TextInput | KeyOutcome::PassThrough => false,
             }
-
-            // 3. Any open foreground modal or context menu captures chords before NSMenu.
-            if rt.has_open_modal() {
-                if has_marked && !key_mods.super_key {
-                    return false;
-                }
-                let handled = rt.handle_key_event(key_mods, key_code, true);
-                if handled {
-                    discard_ime_marked_text(wid, self);
-                }
-                return handled;
-            }
-
-            // 4. Normal terminal mode: dispatch configured keybindings uniformly through
-            //    ClientRuntime (handles Cmd++ / Cmd+Shift+= / numpad equivalents too).
-            if let Some(action) = rt.match_keybinding(key_mods, key_code) {
-                discard_ime_marked_text(wid, self);
-                if action == KeyActionId::Paste {
-                    handle_macos_paste(&rt);
-                    return true;
-                }
-                let handled = rt.handle_key_event(key_mods, key_code, true);
-                if handled {
-                    return true;
-                }
-                // Bare Ctrl+C bound to Copy with no selection must send SIGINT to PTY rather
-                // than falling through to NSMenu::performKeyEquivalent:.
-                if action == KeyActionId::Copy {
-                    let mods = nsevent_mods_to_ghostty(flags);
-                    let ghostty_key = macos_keycode_to_ghostty_key(event.keyCode());
-                    let key_input = build_key_input(event, KeyAction::Press, ghostty_key, mods);
-                    rt.send_key(key_input);
-                    return true;
-                }
-            }
-
-            false
             })()
         }
 
@@ -3701,110 +3274,83 @@ define_class!(
 
             let Some((rt, has_marked)) = with_app_state(|s| {
                 let e = s.windows.get_mut(&wid)?;
-                e.bypass_next_frame_pace = true;
+                e.coord.request_bypass_frame_pace();
                 Some((Arc::clone(&e.runtime), !e.preedit.is_empty()))
             })
             .flatten() else {
                 return;
             };
 
-            // 1. Shortcut recorder captures ALL non-modifier keys immediately.
-            if rt.is_recording_shortcut() {
-                if let Some(kc) = mapped_key {
-                    let _ = rt.handle_key_event(key_mods, kc, true);
-                }
-                return;
-            }
-
             let has_ctrl_or_cmd = flags.contains(NSEventModifierFlags::Control)
                 || flags.contains(NSEventModifierFlags::Command);
             let is_functional = is_non_ime_functional_key(ghostty_key);
 
-            // 2. Focused UI text field (Settings / password / InlineTabRename / WorkspaceRename /
-            //    Search): route typing & IME through interpretKeyEvents:, functional/Cmd chords
-            //    through handle_key_event / clipboard, and NEVER fall through to PTY!
-            if rt.is_capturing_text_input() {
-                if !has_marked && (has_ctrl_or_cmd || is_functional) {
-                    if let Some(kc) = mapped_key {
-                        let is_paste = (key_mods == KeyMods::SUPER && kc == KeyCode::Char('v'))
-                            || rt.match_keybinding(key_mods, kc) == Some(KeyActionId::Paste);
-                        if is_paste {
+            // Single-lock dispatch collapsing shortcut recording, text-field capture, modal/menu
+            // routing, keybinding matching, copy handling, and direct PTY key encoding.
+            if let Some(kc) = mapped_key {
+                let key_input = if !has_marked && (has_ctrl_or_cmd || is_functional) {
+                    Some(build_key_input(event, action, ghostty_key, mods))
+                } else {
+                    None
+                };
+                match rt.handle_key_down(KeyDownInput {
+                    mods: key_mods,
+                    key: kc,
+                    is_macos: true,
+                    has_marked_text: has_marked,
+                    key_input,
+                }) {
+                    KeyOutcome::Consumed => return,
+                    KeyOutcome::RequestPaste { text_only } => {
+                        if text_only {
                             if let Some(text) = read_clipboard() {
                                 let _ = rt.handle_paste_text(&text);
                             }
-                            return;
-                        }
-                        let is_copy = (key_mods == KeyMods::SUPER && kc == KeyCode::Char('c'))
-                            || rt.match_keybinding(key_mods, kc) == Some(KeyActionId::Copy);
-                        if is_copy {
-                            if let Some(text) = rt.handle_copy_request() {
-                                write_clipboard(&text);
-                            }
-                            return;
-                        }
-                        let _ = rt.handle_key_event(key_mods, kc, true);
-                    }
-                    return;
-                }
-
-                with_app_state(|s| {
-                    if let Some(entry) = s.windows.get_mut(&wid) {
-                        entry.ime_handled_keydown = false;
-                        entry.key_text_accumulator = Some(Vec::new());
-                    }
-                });
-                let events = NSArray::from_slice(&[event]);
-                self.interpretKeyEvents(&events);
-
-                let (accumulated, handled, marked_after) = with_app_state(|s| {
-                    let Some(entry) = s.windows.get_mut(&wid) else {
-                        return (Vec::new(), false, false);
-                    };
-                    let acc = entry.key_text_accumulator.take().unwrap_or_default();
-                    (acc, entry.ime_handled_keydown, !entry.preedit.is_empty())
-                })
-                .unwrap_or((Vec::new(), false, false));
-
-                if !accumulated.is_empty() {
-                    for committed in accumulated {
-                        if !committed.is_empty() {
-                            let _ = rt.handle_text_commit(&committed);
                         } else {
-                            let _ = rt.clear_text_preedit();
+                            handle_macos_paste(&rt);
                         }
-                    }
-                } else if !handled
-                    && !has_marked
-                    && !marked_after
-                    && let Some(kc) = mapped_key
-                {
-                    let _ = rt.handle_key_event(key_mods, kc, true);
-                }
-                render_window(wid, false);
-                return;
-            }
-
-            // 3. Open modal or context menu without a focused text field: never leak to PTY.
-            if rt.has_open_modal() {
-                if let Some(kc) = mapped_key {
-                    let _ = rt.handle_key_event(key_mods, kc, true);
-                }
-                return;
-            }
-
-            // 4. Normal terminal mode: check configured keybindings (e.g. Shift+PageUp/Down)
-            //    and Escape popover dismissal when no IME composition is active.
-            if !has_marked && let Some(kc) = mapped_key {
-                if let Some(binding_action) = rt.match_keybinding(key_mods, kc) {
-                    if binding_action == KeyActionId::Paste {
-                        handle_macos_paste(&rt);
                         return;
                     }
-                    if rt.handle_key_event(key_mods, kc, true) {
+                    KeyOutcome::TextInput => {
+                        with_app_state(|s| {
+                            if let Some(entry) = s.windows.get_mut(&wid) {
+                                entry.ime_handled_keydown = false;
+                                entry.key_text_accumulator = Some(Vec::new());
+                            }
+                        });
+                        let events = NSArray::from_slice(&[event]);
+                        self.interpretKeyEvents(&events);
+
+                        let (accumulated, handled, marked_after) = with_app_state(|s| {
+                            let Some(entry) = s.windows.get_mut(&wid) else {
+                                return (Vec::new(), false, false);
+                            };
+                            let acc = entry.key_text_accumulator.take().unwrap_or_default();
+                            (acc, entry.ime_handled_keydown, !entry.preedit.is_empty())
+                        })
+                        .unwrap_or((Vec::new(), false, false));
+
+                        if !accumulated.is_empty() {
+                            for committed in accumulated {
+                                if !committed.is_empty() {
+                                    let _ = rt.handle_text_commit(&committed);
+                                } else {
+                                    let _ = rt.clear_text_preedit();
+                                }
+                            }
+                        } else if !handled && !has_marked && !marked_after {
+                            let _ = rt.handle_key_down(KeyDownInput {
+                                mods: key_mods,
+                                key: kc,
+                                is_macos: true,
+                                has_marked_text: false,
+                                key_input: None,
+                            });
+                        }
+                        render_window(wid, false);
                         return;
                     }
-                } else if kc == KeyCode::Escape && rt.handle_key_event(key_mods, kc, true) {
-                    return;
+                    KeyOutcome::PassThrough => {}
                 }
             }
 
@@ -3920,13 +3466,13 @@ define_class!(
                     };
                 };
                 let had_marked = !entry.preedit.is_empty();
-                entry.bypass_next_frame_pace = true;
+                entry.coord.request_bypass_frame_pace();
                 entry.any_mouse_button_down = true;
                 entry.drag_tab = None;
                 entry.drag_window = None;
                 entry.mouse_in_terminal = false;
 
-                let (vp_size, cell_pt) = entry_viewport_and_cell(entry);
+                let (_vp_size, cell_pt) = entry_viewport_and_cell(entry);
                 let Some(chrome) = entry.last_chrome.clone() else {
                     return MouseDownResult {
                         zoom_window: None,
@@ -3940,7 +3486,8 @@ define_class!(
                     HitTarget::WindowDrag => {
                         entry
                             .runtime
-                            .handle_hit_target(HitTarget::WindowDrag, vp_size, cell_pt);
+                            .set_viewport_geometry(entry_viewport_geometry(entry));
+                        entry.runtime.handle_hit_target(HitTarget::WindowDrag);
                         if click_count == 2 {
                             Some(entry.window.clone())
                         } else {
@@ -3957,7 +3504,8 @@ define_class!(
                         if chrome.popover.is_some() || chrome.inline_tab_rename.is_some() {
                             entry
                                 .runtime
-                                .handle_hit_target(HitTarget::Terminal, vp_size, cell_pt);
+                                .set_viewport_geometry(entry_viewport_geometry(entry));
+                            entry.runtime.handle_hit_target(HitTarget::Terminal);
                         }
                         let vp = chrome.terminal_viewport;
                         let (ox, oy) = entry.terminal_origin_pt(vp);
@@ -3987,51 +3535,51 @@ define_class!(
                             if let Some(ws_id) = entry.runtime.active_workspace_id() {
                                 entry.drag_tab = Some((ws_id, tab_id.clone()));
                             }
-                            let target_banner = entry.runtime.tab_has_exit_banner(&tab_id);
-                            let (tab_vp, tab_cell) =
-                                entry_viewport_and_cell_for_banner(entry, target_banner);
                             entry
                                 .runtime
-                                .handle_hit_target(HitTarget::Tab(tab_id), tab_vp, tab_cell);
+                                .set_viewport_geometry(entry_viewport_geometry(entry));
+                            entry.runtime.handle_hit_target(HitTarget::Tab(tab_id));
                         }
                         None
                     }
                     HitTarget::NewTabButton => {
-                        let (new_vp, new_cell) = entry_viewport_and_cell_for_banner(entry, false);
-                        entry.runtime.begin_new_tab_press(new_vp, new_cell);
+                        entry
+                            .runtime
+                            .set_viewport_geometry(entry_viewport_geometry(entry));
+                        entry.runtime.begin_new_tab_press();
                         reconcile_status_anim_wake(entry, Instant::now());
                         None
                     }
                     HitTarget::EmptyStateNewTab => {
-                        let (new_vp, new_cell) = entry_viewport_and_cell_for_banner(entry, false);
                         entry
                             .runtime
-                            .handle_hit_target(HitTarget::EmptyStateNewTab, new_vp, new_cell);
+                            .set_viewport_geometry(entry_viewport_geometry(entry));
+                        entry.runtime.handle_hit_target(HitTarget::EmptyStateNewTab);
                         None
                     }
                     HitTarget::PopoverItem(PopoverAction::SelectWorkspace(ws_id)) => {
-                        let target_banner =
-                            entry.runtime.workspace_target_tab_has_exit_banner(&ws_id);
-                        let (ws_vp, ws_cell) =
-                            entry_viewport_and_cell_for_banner(entry, target_banner);
-                        entry.runtime.handle_hit_target(
-                            HitTarget::PopoverItem(PopoverAction::SelectWorkspace(ws_id)),
-                            ws_vp,
-                            ws_cell,
-                        );
+                        entry
+                            .runtime
+                            .set_viewport_geometry(entry_viewport_geometry(entry));
+                        entry.runtime.handle_hit_target(HitTarget::PopoverItem(
+                            PopoverAction::SelectWorkspace(ws_id),
+                        ));
                         None
                     }
                     HitTarget::PopoverItem(PopoverAction::CreateWorkspace) => {
-                        let (ws_vp, ws_cell) = entry_viewport_and_cell_for_banner(entry, false);
-                        entry.runtime.handle_hit_target(
-                            HitTarget::PopoverItem(PopoverAction::CreateWorkspace),
-                            ws_vp,
-                            ws_cell,
-                        );
+                        entry
+                            .runtime
+                            .set_viewport_geometry(entry_viewport_geometry(entry));
+                        entry
+                            .runtime
+                            .handle_hit_target(HitTarget::PopoverItem(PopoverAction::CreateWorkspace));
                         None
                     }
                     other => {
-                        entry.runtime.handle_hit_target(other, vp_size, cell_pt);
+                        entry
+                            .runtime
+                            .set_viewport_geometry(entry_viewport_geometry(entry));
+                        entry.runtime.handle_hit_target(other);
                         None
                     }
                 };
@@ -4208,7 +3756,7 @@ define_class!(
                 } else {
                     entry.runtime.clear_url_hover();
                 }
-                Some(entry.hand_cursor_active)
+                Some(entry.coord.hand_cursor_active())
             })
             .flatten();
 
@@ -4224,8 +3772,7 @@ define_class!(
                 let entry = state.windows.get_mut(&wid)?;
                 entry.runtime.set_hovered_target(None);
                 entry.runtime.clear_url_hover();
-                let was_hand = entry.hand_cursor_active;
-                entry.hand_cursor_active = false;
+                let was_hand = entry.coord.set_hand_cursor_active(false);
                 Some((entry.window.clone(), entry.view.clone(), was_hand))
             })
             .flatten();
@@ -4276,7 +3823,9 @@ define_class!(
                 // Track 6: sub-row GPU smooth scrolling on normal scrollback viewports
                 // (bypassing old line-accumulator truncation for precise trackpads and
                 // routing coarse mouse wheels to smooth easing).
-                if entry.config.smooth_scroll && !entry.runtime.is_active_mouse_or_alt_screen() {
+                if entry.coord.config().smooth_scroll
+                    && !entry.runtime.is_active_mouse_or_alt_screen()
+                {
                     let dpi_scale = entry.renderer.font_metrics().scale_factor;
                     let cell_h_px = (cell_pt.1 * dpi_scale).round().max(1.0);
                     if precise {
@@ -4369,7 +3918,7 @@ define_class!(
                 if entry.runtime.is_recording_shortcut() || entry.runtime.has_open_modal() {
                     return None;
                 }
-                entry.bypass_next_frame_pace = true;
+                entry.coord.request_bypass_frame_pace();
                 Some(Arc::clone(&entry.runtime))
             })
             .flatten();
@@ -4410,7 +3959,7 @@ define_class!(
                 let Some(entry) = state.windows.get_mut(&wid) else {
                     return (false, None);
                 };
-                entry.bypass_next_frame_pace = true;
+                entry.coord.request_bypass_frame_pace();
                 entry.preedit.clear();
                 entry.marked_selected = NSRange::new(0, 0);
                 entry.ime_handled_keydown = true;
@@ -4465,7 +4014,7 @@ define_class!(
                 let Some(entry) = state.windows.get_mut(&wid) else {
                     return (false, None);
                 };
-                entry.bypass_next_frame_pace = true;
+                entry.coord.request_bypass_frame_pace();
                 entry.preedit = marked.clone();
                 entry.marked_selected = selected_range;
                 entry.ime_handled_keydown = true;
@@ -4645,7 +4194,8 @@ define_class!(
                     r
                 } else {
                     let topbar_h =
-                        TopBarMetrics::for_ui_font_size(entry.config.ui_font_size, true).height_pt;
+                        TopBarMetrics::for_ui_font_size(entry.coord.config().ui_font_size, true)
+                            .height_pt;
                     let vp = entry
                         .last_chrome
                         .as_ref()
@@ -4741,18 +4291,18 @@ impl DoratView {
             };
             let was_in_terminal = entry.mouse_in_terminal;
             if action == MouseAction::Release {
-                entry.bypass_next_frame_pace = true;
+                entry.coord.request_bypass_frame_pace();
                 entry.drag_tab = None;
                 entry.last_reorder_target = None;
                 entry.drag_window = None;
                 entry.any_mouse_button_down = false;
                 entry.mouse_in_terminal = false;
             } else if action == MouseAction::Press {
-                entry.bypass_next_frame_pace = true;
+                entry.coord.request_bypass_frame_pace();
                 entry.any_mouse_button_down = button_down_state;
             }
 
-            let (vp_size, cell_pt) = entry_viewport_and_cell(entry);
+            let (_vp_size, cell_pt) = entry_viewport_and_cell(entry);
             let Some(chrome) = &entry.last_chrome else {
                 return;
             };
@@ -4761,10 +4311,10 @@ impl DoratView {
                 && entry.runtime.has_active_new_tab_press()
             {
                 let release_hit = chrome.hit_test(x, y);
-                let (new_vp, new_cell) = entry_viewport_and_cell_for_banner(entry, false);
                 entry
                     .runtime
-                    .end_new_tab_press(release_hit, new_vp, new_cell);
+                    .set_viewport_geometry(entry_viewport_geometry(entry));
+                entry.runtime.end_new_tab_press(release_hit);
                 reconcile_status_anim_wake(entry, Instant::now());
                 return;
             }
@@ -4780,11 +4330,12 @@ impl DoratView {
                     }
                     let hit = chrome.hit_test(x, y);
                     if hit == HitTarget::ContextMenuBackdrop {
-                        entry.runtime.handle_hit_target(
-                            HitTarget::ContextMenuBackdrop,
-                            vp_size,
-                            cell_pt,
-                        );
+                        entry
+                            .runtime
+                            .set_viewport_geometry(entry_viewport_geometry(entry));
+                        entry
+                            .runtime
+                            .handle_hit_target(HitTarget::ContextMenuBackdrop);
                         if button != Some(MouseButton::Right) || !vp.contains(x, y) {
                             return;
                         }
@@ -4793,7 +4344,8 @@ impl DoratView {
                     } else if chrome.popover.is_some() || chrome.inline_tab_rename.is_some() {
                         entry
                             .runtime
-                            .handle_hit_target(HitTarget::Terminal, vp_size, cell_pt);
+                            .set_viewport_geometry(entry_viewport_geometry(entry));
+                        entry.runtime.handle_hit_target(HitTarget::Terminal);
                     }
                     entry.mouse_in_terminal = true;
                 }

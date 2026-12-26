@@ -6,6 +6,7 @@ use thiserror::Error;
 pub use dorat_client::Endpoint;
 
 pub mod bundled_fonts;
+pub mod coordinator;
 pub mod icons_atlas;
 pub mod single_instance;
 pub mod win_chrome;

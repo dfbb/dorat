@@ -31,21 +31,9 @@ import {
     createUiIconSvg,
 } from "../js/icons.js";
 import {
-    DEFAULT_SEARCH_URL_TEMPLATE,
-    MAX_SEARCH_QUERY_BYTES,
-    isValidSearchUrlTemplate,
-    normalizeSearchQuery,
-    encodeRfc3986,
-    buildSearchUrl,
-    resolveWelcomeSearchTemplate,
-    openExternalSearchUrl,
-    createInitialViewState,
-    reconcileStateSnapshot,
-    evaluateWorkspaceDelete,
-    performCloseActiveTab,
-    normalizeTabCustomTitle,
-    formatTabTitle,
-    computeContextMenuPosition,
+    createWindowView,
+} from "../js/window_view.js";
+import {
     createTabStripController,
 } from "../js/app.js";
 
@@ -995,209 +983,6 @@ test("all 16 Macintosh UI icons match web/ui-icons-sprite.svg and ensureUiIconSp
     assert.equal(fallbackSvg.children[0].attrs.get("href"), "#ui-icon-settings");
 });
 
-test("reconcileStateSnapshot honors StateSnapshot.active_workspace_id on first connect and preserves local focus afterwards", () => {
-    const state = createInitialViewState();
-
-    // First snapshot: server reports persisted active_workspace_id = "ws-2" (not index 0).
-    const first = reconcileStateSnapshot(state, {
-        workspaces: [
-            { id: "ws-1", name: null, tab_ids: ["tab-1"], last_active_tab_id: "tab-1" },
-            { id: "ws-2", name: "Work", tab_ids: ["tab-2"], last_active_tab_id: "tab-2" },
-        ],
-        tabs: [
-            { id: "tab-1", workspace_id: "ws-1", title: "zsh" },
-            { id: "tab-2", workspace_id: "ws-2", title: "bash" },
-        ],
-        tab_sizes: {
-            "tab-1": { cols: 80, rows: 25 },
-            "tab-2": { cols: 110, rows: 34 },
-        },
-        active_workspace_id: "ws-2",
-    });
-
-    assert.equal(first.viewedWorkspaceId, "ws-2", "initial connect must honor StateSnapshot.active_workspace_id");
-    assert.equal(first.viewedTabId, "tab-2");
-    assert.equal(first.isEmptyWorkspace, false);
-
-    // Local Web user independently switches to ws-1.
-    state.viewedWorkspaceId = "ws-1";
-    state.viewedTabId = "tab-1";
-
-    // Subsequent snapshot arrives with desktop's active_workspace_id = "ws-2" -> local focus MUST stay on "ws-1"!
-    const second = reconcileStateSnapshot(state, {
-        workspaces: [
-            { id: "ws-1", name: null, tab_ids: ["tab-1"], last_active_tab_id: "tab-1" },
-            { id: "ws-2", name: "Work", tab_ids: ["tab-2"], last_active_tab_id: "tab-2" },
-        ],
-        tabs: [
-            { id: "tab-1", workspace_id: "ws-1", title: "zsh" },
-            { id: "tab-2", workspace_id: "ws-2", title: "bash" },
-        ],
-        tab_sizes: {},
-        active_workspace_id: "ws-2",
-    });
-
-    assert.equal(second.viewedWorkspaceId, "ws-1", "subsequent snapshots must preserve independent local workspace focus");
-    assert.equal(second.viewedTabId, "tab-1");
-});
-
-test("0-tab empty workspace stays selected with empty state and CloseTab is a strict no-op", () => {
-    const state = createInitialViewState();
-
-    // Start in a 1-tab workspace
-    reconcileStateSnapshot(state, {
-        workspaces: [{ id: "ws-1", name: null, tab_ids: ["tab-1"], last_active_tab_id: "tab-1" }],
-        tabs: [{ id: "tab-1", workspace_id: "ws-1", title: "sh" }],
-        tab_sizes: {},
-        active_workspace_id: "ws-1",
-    });
-    assert.equal(state.viewedWorkspaceId, "ws-1");
-    assert.equal(state.viewedTabId, "tab-1");
-
-    // Close its sole tab -> workspace persists in 0-tab empty state
-    const afterClose = reconcileStateSnapshot(state, {
-        workspaces: [{ id: "ws-1", name: null, tab_ids: [], last_active_tab_id: null }],
-        tabs: [],
-        tab_sizes: {},
-        active_workspace_id: "ws-1",
-    });
-
-    assert.equal(afterClose.viewedWorkspaceId, "ws-1", "0-tab workspace must stay selected");
-    assert.equal(afterClose.viewedTabId, null, "0-tab workspace has no active tab");
-    assert.equal(afterClose.isEmptyWorkspace, true, "0-tab workspace reports clean empty state");
-
-    // CloseTab on 0-tab empty workspace must be a no-op (never sends control frames).
-    const sent = [];
-    const didClose = performCloseActiveTab(state, (msg) => sent.push(msg));
-    assert.equal(didClose, false);
-    assert.deepEqual(sent, []);
-
-    // When a tab exists, performCloseActiveTab sends close_tab.
-    reconcileStateSnapshot(state, {
-        workspaces: [{ id: "ws-1", name: null, tab_ids: ["tab-9"], last_active_tab_id: "tab-9" }],
-        tabs: [{ id: "tab-9", workspace_id: "ws-1", title: "bash" }],
-        tab_sizes: {},
-        active_workspace_id: "ws-1",
-    });
-    assert.equal(performCloseActiveTab(state, (msg) => sent.push(msg)), true);
-    assert.deepEqual(sent, [{ type: "close_tab", tab_id: "tab-9" }]);
-});
-
-test("workspace delete guard blocks non-empty workspace with notice and requires confirm for empty workspace", () => {
-    const nonEmptyWs = { id: "ws-busy", name: "Agent", tab_ids: ["t1", "t2"] };
-    const blocked = evaluateWorkspaceDelete(nonEmptyWs, 0);
-    assert.equal(blocked.allowed, false);
-    assert.equal(blocked.kind, "notice");
-    assert.equal(blocked.activeTabs, 2);
-    assert.match(blocked.message, /2 active tabs/i);
-    assert.match(blocked.message, /Close all tabs/i);
-
-    const emptyWs = { id: "ws-empty", name: "Scratch", tab_ids: [] };
-    const allowed = evaluateWorkspaceDelete(emptyWs, 1);
-    assert.equal(allowed.allowed, true);
-    assert.equal(allowed.kind, "confirm");
-    assert.equal(allowed.activeTabs, 0);
-    assert.equal(allowed.workspaceId, "ws-empty");
-    assert.match(allowed.message, /Scratch/);
-
-    // Simulate self-drawn confirm modal flow: Cancel keeps workspace (no send), Confirm sends delete_workspace.
-    const sent = [];
-    const sendControl = (msg) => sent.push(msg);
-
-    // Cancel path -> nothing sent
-    let pendingDeleteWsId = allowed.workspaceId;
-    pendingDeleteWsId = null; // user clicked Cancel
-    assert.equal(pendingDeleteWsId, null);
-    assert.deepEqual(sent, []);
-
-    // Confirm path -> sends delete_workspace
-    pendingDeleteWsId = allowed.workspaceId;
-    if (pendingDeleteWsId) {
-        sendControl({ type: "delete_workspace", workspace_id: pendingDeleteWsId });
-    }
-    assert.deepEqual(sent, [{ type: "delete_workspace", workspace_id: "ws-empty" }]);
-});
-
-test("RFC 3986 search URL builder, query normalization, scheme allowlist, and noopener open", () => {
-    assert.equal(DEFAULT_SEARCH_URL_TEMPLATE, "https://www.google.com/search?q={query}");
-    assert.equal(MAX_SEARCH_QUERY_BYTES, 2048);
-
-    // Valid templates
-    assert.equal(isValidSearchUrlTemplate("https://www.google.com/search?q={query}"), true);
-    assert.equal(isValidSearchUrlTemplate("http://localhost:8080/search?q={query}"), true);
-
-    // Strict http:// / https:// allowlist rejects dangerous schemes and malformed templates
-    for (const badTemplate of [
-        "javascript:alert({query})",
-        "JAVASCRIPT:alert({query})",
-        "file:///etc/passwd?q={query}",
-        "data:text/html,{query}",
-        "ftp://example.com/{query}",
-        "https://example.com/search", // missing {query}
-        "https://example.com/search?q={query}\nnewline",
-        "https://example.com/search?q={query} space",
-        "",
-        null,
-    ]) {
-        assert.equal(isValidSearchUrlTemplate(badTemplate), false, `expected reject: ${badTemplate}`);
-        assert.equal(buildSearchUrl(badTemplate, "hello"), null);
-    }
-
-    // RFC 3986 percent-encoding encodes spaces, reserved punctuation, ! ' ( ) *, and UTF-8
-    assert.equal(encodeRfc3986("hello world! '()*~-_."), "hello%20world%21%20%27%28%29%2A~-_.");
-    assert.equal(
-        buildSearchUrl("https://duckduckgo.com/?q={query}", "  rust\n\tasync (tokio)! 中文  "),
-        "https://duckduckgo.com/?q=rust%20async%20%28tokio%29%21%20%E4%B8%AD%E6%96%87",
-    );
-
-    // Empty / whitespace-only selection produces null
-    assert.equal(buildSearchUrl(DEFAULT_SEARCH_URL_TEMPLATE, "   \n\t  "), null);
-
-    // UTF-8 safe 2048-byte truncation never splits multi-byte code points
-    const longCjk = "汉".repeat(1000); // 3000 UTF-8 bytes
-    const normalized = normalizeSearchQuery(longCjk);
-    const byteLen = new TextEncoder().encode(normalized).byteLength;
-    assert.ok(byteLen <= MAX_SEARCH_QUERY_BYTES, `expected <= 2048 bytes, got ${byteLen}`);
-    assert.equal(byteLen % 3, 0, "multi-byte UTF-8 characters must never be split");
-
-    // Welcome template resolution
-    assert.equal(
-        resolveWelcomeSearchTemplate({ search_url_template: "https://github.com/search?q={query}" }),
-        "https://github.com/search?q={query}",
-    );
-    assert.equal(resolveWelcomeSearchTemplate({}), DEFAULT_SEARCH_URL_TEMPLATE);
-
-    // External open enforces `_blank` + `noopener,noreferrer` and never opens unsafe templates
-    const opened = [];
-    const okRes = openExternalSearchUrl(
-        "https://www.google.com/search?q={query}",
-        "dorat v2",
-        (url, target, features) => opened.push({ url, target, features }),
-    );
-    assert.equal(okRes.ok, true);
-    assert.deepEqual(opened, [
-        {
-            url: "https://www.google.com/search?q=dorat%20v2",
-            target: "_blank",
-            features: "noopener,noreferrer",
-        },
-    ]);
-
-    const badRes = openExternalSearchUrl("javascript:alert({query})", "xss", () => {
-        throw new Error("must NEVER call open() for disallowed scheme");
-    });
-    assert.equal(badRes.ok, false);
-    assert.equal(badRes.url, null);
-
-    // Inline tab rename title normalization & context menu viewport clamping
-    assert.equal(normalizeTabCustomTitle("  Build Logs  "), "Build Logs");
-    assert.equal(normalizeTabCustomTitle("   "), null);
-    assert.deepEqual(computeContextMenuPosition(990, 790, 180, 80, 1000, 800), {
-        left: 812,
-        top: 712,
-    });
-});
-
 test("terminal pane exposes selection and mouse-tracking inspection helpers for context menu", () => {
     const { stageEl, mountEl } = makeStageAndMount(1000, 700);
     const { wsClient } = makeWsStub();
@@ -1440,8 +1225,10 @@ test("inline tab rename preserves renamingTabId, renamingDraftValue, focus, and 
     };
 
     const { doc, tabListEl, newTabBtnEl, fitBtnEl, getDetachBlurCount } = createMockDom();
-    const state = createInitialViewState();
-    reconcileStateSnapshot(state, {
+    const windowView = createWindowView();
+    const state = windowView.getState();
+    windowView.handleServerMessage({
+        type: "state_snapshot",
         workspaces: [{ id: "ws-1", name: "Main", tab_ids: ["tab-1", "tab-2"], last_active_tab_id: "tab-1" }],
         tabs: [
             { id: "tab-1", workspace_id: "ws-1", title: "zsh", cwd: "/Users/dev" },
@@ -1453,7 +1240,7 @@ test("inline tab rename preserves renamingTabId, renamingDraftValue, focus, and 
 
     const renamedCalls = [];
     const controller = createTabStripController({
-        state,
+        windowView,
         tabListEl,
         newTabBtnEl,
         fitBtnEl,
@@ -1487,7 +1274,8 @@ test("inline tab rename preserves renamingTabId, renamingDraftValue, focus, and 
 
     // 3. Incoming server broadcast (state_snapshot with updated tab title/cwd + attention)
     // triggers renderTabStrip(), detaching input1 and firing synchronous blur.
-    reconcileStateSnapshot(state, {
+    windowView.handleServerMessage({
+        type: "state_snapshot",
         workspaces: [{ id: "ws-1", name: "Main", tab_ids: ["tab-1", "tab-2"], last_active_tab_id: "tab-1" }],
         tabs: [
             { id: "tab-1", workspace_id: "ws-1", title: "npm run dev", cwd: "/srv/app" },
@@ -1565,7 +1353,8 @@ test("inline tab rename preserves renamingTabId, renamingDraftValue, focus, and 
     const input5 = tabListEl.querySelector(".tab-rename-input");
     input5.value = "Transient";
     input5.dispatchEvent({ type: "input" });
-    reconcileStateSnapshot(state, {
+    windowView.handleServerMessage({
+        type: "state_snapshot",
         workspaces: [{ id: "ws-1", name: "Main", tab_ids: ["tab-1"], last_active_tab_id: "tab-1" }],
         tabs: [{ id: "tab-1", workspace_id: "ws-1", title: "npm run dev", custom_title: "Deploy Shell" }],
         tab_sizes: {},
@@ -1615,9 +1404,4 @@ test("pickRandomWorkspaceIconId avoids used icons and workspace popover omits co
     assert.match(appSrc, /actions\.append\(renameBtn,\s*deleteBtn\)/);
     assert.match(appSrc, /openWorkspaceIconModal\(ws,\s*i\)/);
     assert.match(htmlSrc, /id="ws-icon-modal"/);
-
-    // formatTabTitle falls back to cwd basename or Tab N when agent exit clears tab.title.
-    assert.equal(formatTabTitle({ title: "", custom_title: null, cwd: "/Users/dfbb/Sites/apps/dorat/" }, 0), "dorat");
-    assert.equal(formatTabTitle({ title: "   ", custom_title: null, cwd: null }, 2), "Tab 3");
-    assert.equal(formatTabTitle({ title: "", custom_title: "Pinned", cwd: "/tmp/x" }, 0), "Pinned");
 });

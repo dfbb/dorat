@@ -118,8 +118,8 @@ fn collect_web_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) 
         if rel_parts.is_empty() {
             continue;
         }
-        // Exclude web/test/ (Node unit tests are never shipped in the binary).
-        if rel_parts[0] == "test" {
+        // Exclude web/test/ (Node unit tests) and web/bootstrap/ (embedded via include_str! in dorat-core).
+        if matches!(rel_parts[0], "test" | "bootstrap") {
             continue;
         }
 

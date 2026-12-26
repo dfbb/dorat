@@ -913,35 +913,21 @@ fn test_windows_shell_has_zero_native_dialogs_and_wires_v2_hooks() {
         "handle_modal_scroll",
         "on_modifiers_changed",
         "clear_url_hover",
-        "SetFontPreview",
-        "RequestFontList",
-        "OpenExternalUrl",
-        "MinimizeWindow",
         "ime_cursor_rect",
         "load_window_geometry",
         "save_window_geometry",
         "EnumDisplayMonitors",
         "begin_inline_tab_rename",
         "handle_paste_text",
-        "handle_copy_request",
+        "handle_key_down",
         "handle_text_commit",
         "handle_text_preedit",
         "clear_text_preedit",
         "inline_tab_rename.is_some()",
-        "committed_cell_dip",
-        "preview_resized_dirty",
-        "TIMER_STATUS_ANIM",
-        "arm_status_anim_timer",
-        "disarm_status_anim_timer",
-        "make_render_key_at",
-        "prepare_scene_at",
         "WM_SETICON",
         "DestroyIcon",
         "resolve_workspace_app_icon_index",
         "spawn_with_state_dir",
-        "SwitchToLocalMode",
-        "SwitchToRemoteMode",
-        "ParkRemoteTransport",
         "WM_SINGLE_INSTANCE",
     ] {
         assert!(
@@ -1318,10 +1304,6 @@ fn test_windows_dual_ui_font_atlas_source_integration() {
 
     let window_src = include_str!("../src/windows/window.rs");
     for required in [
-        "preview_ui_font_family",
-        "active_ui_font_family",
-        "RequestAllFontList",
-        "SetUiFontPreview",
         "enumerate_all_fonts",
         "set_available_all_fonts",
         "set_ui_font_metrics",
@@ -1767,7 +1749,6 @@ fn test_windows_wave3_tracks_1_to_7_source_integration() {
         "has_active_new_tab_press",
         "WM_CANCELMODE",
         // Track 2
-        "WithdrawNotifications",
         "notifications::deliver_notification",
         "notifications::withdraw_notifications",
         "notifications::cleanup_window_notifications",
@@ -1790,7 +1771,6 @@ fn test_windows_wave3_tracks_1_to_7_source_integration() {
         "PBT_APMRESUMESUSPEND",
         "TIMER_POWER_DEBOUNCE",
         "TIMER_FRAME_PACE",
-        "bypass_next_frame_pace",
         "SPI_GETWHEELSCROLLLINES",
         "classify_win_wheel_scroll",
         "on_scroll_px",
@@ -1798,7 +1778,6 @@ fn test_windows_wave3_tracks_1_to_7_source_integration() {
         "is_active_mouse_or_alt_screen",
         "set_power_tier",
         // Track 7
-        "OpenLocalPath",
         "open_local_path",
     ] {
         assert!(

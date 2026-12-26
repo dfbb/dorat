@@ -7,9 +7,11 @@ import { fileURLToPath } from "node:url";
 
 import {
     applyServerTheme,
+} from "../js/app.js";
+import {
     deriveThemeCssVars,
     resolveBootstrapRequest,
-} from "../js/app.js";
+} from "../js/window_view.js";
 import {
     buildXtermThemeFromPayload,
     createTerminalPane,
@@ -283,8 +285,6 @@ test("web/index.html defaults to data-theme=dark and web/style.css removes prefe
     assert.doesNotMatch(css, /@media\s*\(\s*prefers-color-scheme:\s*light\s*\)/);
     assert.match(css, /:root\[data-theme="light"\]/);
     assert.doesNotMatch(appJs, /prefers-color-scheme:\s*dark/);
-    assert.match(appJs, /case "theme_changed":/);
-    assert.match(appJs, /if \(msg\.theme\)\s*\{\s*applyThemeFromServer\(msg\.theme\);/);
 });
 
 test("applyServerTheme updates root dataset, CSS vars, meta tags, and terminal.js 16-color theme", () => {
@@ -518,6 +518,25 @@ test("resolveSpriteRequest and app.js sync bootstrap credentials and cross-origi
     assert.match(appJs, /boot\.setPassword\?\.\(password\)|typeof boot\.setPassword === "function"/);
     assert.match(appJs, /boot\.clearCredentials\(\)/);
     assert.match(appJs, /onAuthLost\(info\)\s*\{\s*clearBootstrapCredentials\(\);/);
-    assert.match(appJs, /notificationManager\.withdrawAll\(\);\s*clearBootstrapCredentials\(\);/);
     assert.match(appJs, /async function postLogout\(\)[\s\S]*?clearBootstrapCredentials\(\);/);
+});
+
+test("web font zoom preserves non-default persisted dorat_web_font_size across A+/A-", async () => {
+    const { createWindowView } = await import("../js/window_view.js");
+    const windowView = createWindowView({ fontSize: 20 });
+    assert.equal(windowView.getState().fontSize, 20);
+    const inc = windowView.dispatch({ type: "adjust_font_size", delta: 1 });
+    assert.equal(inc.state.fontSize, 21);
+    assert.deepEqual(inc.effects, [{ type: "set_terminal_font_size", fontSize: 21 }]);
+    const dec = windowView.dispatch({ type: "adjust_font_size", delta: -1 });
+    assert.equal(dec.state.fontSize, 20);
+
+    const appJs = fs.readFileSync(path.join(WEB_DIR, "js/app.js"), "utf8");
+    assert.match(appJs, /dorat_web_font_size/);
+    assert.match(appJs, /createWindowView\(\{\s*fontSize:/);
+    assert.doesNotMatch(appJs, /createWindowView\(\{\s*fontSize:\s*DEFAULT_WEB_FONT_SIZE\s*\}\)/);
+    assert.match(
+        appJs,
+        /terminalPane\s*=\s*createTerminalPane\([\s\S]*?windowView\.dispatch\(\{\s*type:\s*"set_font_size",\s*size:\s*terminalPane\.getFontSize\(\)\s*\}\)/,
+    );
 });

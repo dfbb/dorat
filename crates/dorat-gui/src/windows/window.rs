@@ -10,18 +10,17 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use dorat_client::{
-    ChromeLayout, ChromeViewState, ClientAction, ClientRuntime, Endpoint,
-    HitTarget, PlatformChrome, RenderKey, SceneFrame, SnappedGrid, TERMINAL_BOTTOM_PADDING_PT,
-    TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics, min_desktop_window_size,
+    ChromeLayout, ChromeViewState, ClientRuntime, Endpoint, HitTarget, KeyDownInput, KeyOutcome,
+    PlatformChrome, SceneFrame, SnappedGrid, TopBarMetrics, ViewportGeometry, WindowCommand,
 };
 use dorat_core::attachment::{MAX_CLIPBOARD_RAW_BYTES, MAX_DROP_BATCH_FILES};
 use dorat_core::config::{Config, PowerSavingMode, load_config_lenient};
 use dorat_core::history_format::{WindowGeometry, load_window_geometry, save_window_geometry};
 use dorat_core::i18n::{StrKey, tf};
-use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods};
+use dorat_core::keybindings::KeyMods;
 use dorat_core::power::{PowerPolicyState, PowerTier};
 use dorat_core::protocol::ClientKind;
 use dorat_core::security::NormalizedRemoteUrl;
@@ -79,6 +78,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, HRESULT, PCSTR, PCWSTR, s, w};
 
+use crate::coordinator::{
+    FontWorkOutcome, FontWorkPlan, FrameInput, FramePlan, HostEffect, HostEffects,
+    LocalEndpointPort, LocalSwitchOutcome, PresentOutcome as CoordPresentOutcome, SceneProbe,
+    ThreadedLocalEndpointAdapter, TimerKind, TimerPlan, WindowCoordinator,
+};
 use crate::icons_atlas::{
     APP_ICON_ICO, APP_ICON_PNG_128, app_icon_png_for_workspace, resolve_workspace_app_icon_index,
 };
@@ -97,6 +101,7 @@ use crate::{GuiEndpoint, GuiError, GuiLaunchOpts};
 const WINDOW_CLASS_NAME: PCWSTR = w!("DoratMainWindowClass");
 const WM_WAKE: u32 = WM_APP + 1;
 const WM_SINGLE_INSTANCE: u32 = WM_APP + 2;
+const WM_LOCAL_SWITCH_DONE: u32 = WM_APP + 3;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const TIMER_WAKE_RETRY: usize = 1;
 const TIMER_SYNC_HOLD: usize = 2;
@@ -409,6 +414,7 @@ fn sync_window_taskbar_icon(hwnd: HWND) {
 fn apply_switch_to_remote(hwnd: HWND, url: NormalizedRemoteUrl, password: String) {
     let runtime = unsafe {
         with_state_mut(hwnd, |state| {
+            let _ = state.coord.begin_remote_switch();
             state.opts.endpoint = GuiEndpoint::Remote {
                 url: url.clone(),
                 password: password.clone(),
@@ -423,49 +429,123 @@ fn apply_switch_to_remote(hwnd: HWND, url: NormalizedRemoteUrl, password: String
     sync_window_taskbar_icon(hwnd);
 }
 
-fn apply_switch_to_local(hwnd: HWND) {
+fn apply_switch_to_local(hwnd: HWND, switch_seq: u64) {
     let info = unsafe {
         with_state_ref(hwnd, |state| {
             Some((
                 state.runtime.clone()?,
                 state.opts.ensure_local_server.clone(),
                 state.opts.state_dir.clone(),
+                Arc::clone(&state.alive),
+                Arc::clone(&state.local_switch_results),
             ))
         })
         .flatten()
     };
-    let Some((runtime, starter, state_dir)) = info else {
+    let Some((runtime, starter, state_dir, alive, results)) = info else {
         return;
     };
 
-    let rt_bg = Arc::clone(&runtime);
-    let spawn_res = std::thread::Builder::new()
-        .name("dorat-local-start".to_string())
-        .spawn(move || {
-            let result = match starter {
-                Some(start_fn) => start_fn(),
-                None => Ok(Endpoint::Local { state_dir }),
-            };
-            match result {
-                Ok(ep) => {
-                    rt_bg.switch_to_local(ep);
-                }
-                Err(msg) => {
-                    let lang = rt_bg.resolved_language();
-                    let summary = tf(lang, StrKey::RemoteErrStartLocalFailed, &[("detail", &msg)]);
-                    rt_bg.set_remote_connect_error(summary, String::new(), false);
-                }
+    let hwnd_raw = hwnd.0 as usize;
+    let adapter = ThreadedLocalEndpointAdapter::new(starter);
+    let spawn_res = adapter.start_local(
+        switch_seq,
+        state_dir,
+        Box::new(move |done_seq, result| {
+            if !alive.load(Ordering::SeqCst) {
+                return;
             }
-        });
-    if let Err(e) = spawn_res {
-        let lang = runtime.resolved_language();
-        let detail = e.to_string();
-        let summary = tf(
-            lang,
-            StrKey::RemoteErrStartLocalFailed,
-            &[("detail", &detail)],
-        );
-        runtime.set_remote_connect_error(summary, String::new(), false);
+            results
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((done_seq, result));
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut c_void)),
+                    WM_LOCAL_SWITCH_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }),
+    );
+    if let Err(detail) = spawn_res {
+        let failed = unsafe {
+            with_state_mut(hwnd, |state| {
+                matches!(
+                    state
+                        .coord
+                        .complete_local_switch(switch_seq, Err(detail.clone())),
+                    LocalSwitchOutcome::Failed(_)
+                )
+            })
+            .unwrap_or(false)
+        };
+        if failed {
+            let lang = runtime.resolved_language();
+            let summary = tf(
+                lang,
+                StrKey::RemoteErrStartLocalFailed,
+                &[("detail", &detail)],
+            );
+            runtime.set_remote_connect_error(summary, String::new(), false);
+        }
+    }
+}
+
+fn dispatch_local_switch_done(hwnd: HWND) {
+    let completed = unsafe {
+        with_state_mut(hwnd, |state| {
+            let mut guard = state
+                .local_switch_results
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        })
+        .unwrap_or_default()
+    };
+
+    for (done_seq, result) in completed {
+        let next = unsafe {
+            with_state_mut(hwnd, |state| {
+                let outcome = state.coord.complete_local_switch(done_seq, result);
+                match &outcome {
+                    LocalSwitchOutcome::ApplyLocal { endpoint, .. } => {
+                        if let Endpoint::Local { state_dir } = endpoint {
+                            state.opts.endpoint = GuiEndpoint::Local {
+                                state_dir: state_dir.clone(),
+                            };
+                        }
+                        state.runtime.clone().map(|rt| (rt, outcome))
+                    }
+                    LocalSwitchOutcome::Failed(_) => {
+                        state.runtime.clone().map(|rt| (rt, outcome))
+                    }
+                    LocalSwitchOutcome::Ignored => None,
+                }
+            })
+            .flatten()
+        };
+        let Some((rt, outcome)) = next else {
+            continue;
+        };
+        match outcome {
+            LocalSwitchOutcome::ApplyLocal { endpoint, effects } => {
+                rt.switch_to_local(endpoint);
+                apply_host_effects_at_depth_0(hwnd, effects);
+                let render_effects = unsafe {
+                    with_state_mut(hwnd, |state| state.render_if_needed(true))
+                        .unwrap_or_default()
+                };
+                apply_host_effects_at_depth_0(hwnd, render_effects);
+            }
+            LocalSwitchOutcome::Failed(msg) => {
+                let lang = rt.resolved_language();
+                let summary = tf(lang, StrKey::RemoteErrStartLocalFailed, &[("detail", &msg)]);
+                rt.set_remote_connect_error(summary, String::new(), false);
+            }
+            LocalSwitchOutcome::Ignored => {}
+        }
     }
 }
 
@@ -608,6 +688,8 @@ pub fn spawn_window(opts: GuiLaunchOpts) -> Result<HWND, GuiError> {
         }
         return Err(err);
     }
+    let init_effects = init_res.expect("checked Err above");
+    apply_host_effects_at_depth_0(hwnd, init_effects);
 
     ACTIVE_WINDOWS.with(|list| list.borrow_mut().push(hwnd.0 as isize));
     PRIMARY_WINDOW_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
@@ -810,40 +892,10 @@ fn enforce_min_window_size_if_needed(hwnd: HWND) {
     }
 }
 
-enum NotificationOp {
-    Deliver {
-        title: String,
-        subtitle: Option<String>,
-        body: String,
-        slot_id: Option<String>,
-    },
-    Withdraw(Vec<String>),
-}
-
-#[derive(Default)]
-struct WakeDeferred {
-    open_new_window: bool,
-    close_self: bool,
-    quit_all: bool,
-    minimize_self: bool,
-    enforce_min_size: bool,
-    request_font_list: bool,
-    request_all_font_list: bool,
-    cursor_update: Option<bool>,
-    bell: bool,
-    notification_ops: Vec<NotificationOp>,
-    clipboard_texts: Vec<String>,
-    open_paths: Vec<PathBuf>,
-    open_local_paths: Vec<PathBuf>,
-    external_urls: Vec<String>,
-    switch_to_local: bool,
-    switch_to_remote: Option<(NormalizedRemoteUrl, String)>,
-    park_remote: bool,
-}
+type LocalSwitchResultQueue = Arc<Mutex<Vec<(u64, Result<Endpoint, String>)>>>;
 
 enum KeyDeferred {
     None,
-    CopyClipboard(String),
     PasteClipboard { text_only: bool },
 }
 
@@ -862,11 +914,7 @@ struct NcUpDeferred {
 
 struct WindowState {
     opts: GuiLaunchOpts,
-    config: Config,
-    font_preview: Option<String>,
-    preview_ui_font_family: Option<String>,
-    committed_cell_dip: (f32, f32),
-    preview_resized_dirty: bool,
+    coord: WindowCoordinator,
     hwnd: HWND,
     dpi: u32,
     dpi_scale: f32,
@@ -876,24 +924,21 @@ struct WindowState {
     runtime: Option<Arc<ClientRuntime>>,
     wake_pending: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    local_switch_results: LocalSwitchResultQueue,
     current_app_icon_idx: Option<u8>,
     icon_big: Option<HICON>,
     icon_small: Option<HICON>,
     current_dpi: u32,
 
-    submitted_gen: u64,
-    submitted_key: Option<RenderKey>,
-    needs_surface_repaint: bool,
     occlusion_timer_armed: bool,
     sync_hold_timer_armed: bool,
     status_anim_timer_armed: bool,
+    status_anim_seq: u64,
     power_debounce_timer_armed: bool,
     frame_pace_timer_armed: bool,
+    frame_pace_seq: u64,
     power_policy: PowerPolicyState,
-    last_present_at: Option<Instant>,
-    bypass_next_frame_pace: bool,
     minimized: bool,
-    hand_cursor_active: bool,
     geometry_ready: bool,
     geometry_save_dirty: bool,
     geometry_flushed_on_close: bool,
@@ -905,7 +950,6 @@ struct WindowState {
     last_cursor_dip: (f32, f32, f32, f32),
     last_mouse_px: (f32, f32),
     in_size_move: bool,
-    focused: bool,
     mouse_buttons_down: u8,
     terminal_mouse_captured: bool,
     new_tab_press_captured: bool,
@@ -938,11 +982,7 @@ impl WindowState {
         );
         Self {
             opts,
-            config,
-            font_preview: None,
-            preview_ui_font_family: None,
-            committed_cell_dip: (8.0, 16.0),
-            preview_resized_dirty: false,
+            coord: WindowCoordinator::new(PlatformChrome::Windows, config, (8.0, 16.0)),
             hwnd: HWND::default(),
             dpi: 96,
             dpi_scale: 1.0,
@@ -952,26 +992,23 @@ impl WindowState {
             runtime: None,
             wake_pending: Arc::new(AtomicBool::new(false)),
             alive: Arc::new(AtomicBool::new(true)),
+            local_switch_results: Arc::new(Mutex::new(Vec::new())),
             current_app_icon_idx: None,
             icon_big: None,
             icon_small: None,
             current_dpi: 96,
-            submitted_gen: 0,
-            submitted_key: None,
-            needs_surface_repaint: true,
             occlusion_timer_armed: false,
             sync_hold_timer_armed: false,
             status_anim_timer_armed: false,
+            status_anim_seq: 0,
             power_debounce_timer_armed: false,
             frame_pace_timer_armed: false,
+            frame_pace_seq: 0,
             power_policy: PowerPolicyState::new(
                 power_saving_mode,
                 power::read_system_power_snapshot(),
             ),
-            last_present_at: None,
-            bypass_next_frame_pace: true,
             minimized: false,
-            hand_cursor_active: false,
             geometry_ready: false,
             geometry_save_dirty: false,
             geometry_flushed_on_close: false,
@@ -982,7 +1019,6 @@ impl WindowState {
             last_cursor_dip: (0.0, topbar_metrics.height_pt, 8.0, 16.0),
             last_mouse_px: (0.0, 0.0),
             in_size_move: false,
-            focused: true,
             mouse_buttons_down: 0,
             terminal_mouse_captured: false,
             new_tab_press_captured: false,
@@ -997,18 +1033,6 @@ impl WindowState {
             wheel_accum: 0,
             dragging_tab_id: None,
         }
-    }
-
-    fn active_font_family(&self) -> &str {
-        self.font_preview
-            .as_deref()
-            .unwrap_or(self.config.font_family.as_str())
-    }
-
-    fn active_ui_font_family(&self) -> &str {
-        self.preview_ui_font_family
-            .as_deref()
-            .unwrap_or(self.config.ui_font_family.as_str())
     }
 
     fn sync_ui_font_metrics_to_runtime(&self) {
@@ -1079,7 +1103,7 @@ impl WindowState {
         }
     }
 
-    fn initialize_after_create(&mut self, hwnd: HWND) -> Result<(), GuiError> {
+    fn initialize_after_create(&mut self, hwnd: HWND) -> Result<HostEffects, GuiError> {
         self.hwnd = hwnd;
         self.refresh_dpi_and_client_rect();
 
@@ -1123,7 +1147,7 @@ impl WindowState {
                 client_kind,
                 self.opts.config_path.clone(),
                 self.opts.state_dir.clone(),
-                self.config.clone(),
+                self.coord.config().clone(),
                 waker,
             )
             .map_err(|e| GuiError::Client(e.to_string()))?,
@@ -1134,25 +1158,26 @@ impl WindowState {
             self.phys_w,
             self.phys_h,
             self.dpi_scale,
-            &self.config.font_family,
-            self.config.font_size,
-            &self.config.ui_font_family,
-            self.config.ui_font_size,
+            &self.coord.config().font_family,
+            self.coord.config().font_size,
+            &self.coord.config().ui_font_family,
+            self.coord.config().ui_font_size,
         )?;
         let initial_metrics = renderer.font_metrics();
         let ui_m = renderer.ui_font_advance_metrics();
-        self.committed_cell_dip = (initial_metrics.cell_w_dip, initial_metrics.cell_h_dip);
+        self.coord
+            .set_committed_cell_pt((initial_metrics.cell_w_dip, initial_metrics.cell_h_dip));
         self.renderer = Some(renderer);
 
         runtime.set_ui_font_metrics_table(ui_m);
+        runtime.set_viewport_geometry(self.viewport_geometry());
         let (view_px, cell_px) = self.terminal_metrics_px();
         runtime.on_window_resize(view_px, cell_px);
         self.runtime = Some(runtime);
         self.reconcile_power_immediate();
 
-        self.needs_surface_repaint = true;
-        let _ = self.render_if_needed(true);
-        Ok(())
+        self.coord.mark_needs_surface_repaint();
+        Ok(self.render_if_needed(true))
     }
 
     fn refresh_dpi_and_client_rect(&mut self) {
@@ -1184,14 +1209,6 @@ impl WindowState {
             .unwrap_or((8.0, 16.0))
     }
 
-    fn committed_cell_size_dip(&self) -> (f32, f32) {
-        if self.font_preview.is_some() {
-            self.committed_cell_dip
-        } else {
-            self.cell_size_dip()
-        }
-    }
-
     fn has_exit_banner(&self) -> bool {
         self.runtime.as_ref().map_or(
             self.last_chrome.exit_banner.is_some(),
@@ -1202,42 +1219,26 @@ impl WindowState {
     /// Computes the exact minimum physical window track size `(width_px, height_px)` enforcing
     /// `80×25` unscaled desktop terminal cells plus chrome, padding, and optional exit banner.
     fn min_track_size_px(&self) -> (i32, i32) {
-        let (cell_w_pt, cell_h_pt) = self.committed_cell_size_dip();
-        let (min_w_pt, min_h_pt) = min_desktop_window_size(
-            TopBarMetrics::for_ui_font_size(self.config.ui_font_size, false),
-            cell_w_pt,
-            cell_h_pt,
-            self.has_exit_banner(),
-        );
-        let min_w_px = ((min_w_pt * self.dpi_scale).ceil() as i32).max(100);
-        let min_h_px = ((min_h_pt * self.dpi_scale).ceil() as i32).max(100);
-        (min_w_px, min_h_px)
+        self.coord
+            .min_window_size(self.has_exit_banner())
+            .to_win32_min_track_px(self.dpi_scale)
     }
 
-    /// Computes the exact logical terminal viewport `(w_dip, h_dip)` consistent with
-    /// `ChromeLayout::compute`: subtracts top bar, optional exit banner, top/bottom padding,
-    /// and left/right side padding.
-    fn terminal_viewport_dip_for_banner(&self, has_exit_banner: bool) -> (f32, f32) {
-        let (win_w_dip, win_h_dip) = self.win_size_dip();
-        let topbar = TopBarMetrics::for_ui_font_size(self.config.ui_font_size, false);
-        let bar_h = topbar.height_pt;
-        let banner_h = if has_exit_banner {
-            topbar.exit_banner_h_pt
-        } else {
-            0.0
-        };
-        let term_w_dip = (win_w_dip - TERMINAL_SIDE_PADDING_PT * 2.0).max(1.0);
-        let term_h_dip = (win_h_dip
-            - bar_h
-            - banner_h
-            - TERMINAL_TOP_PADDING_PT
-            - TERMINAL_BOTTOM_PADDING_PT)
-            .max(1.0);
-        (term_w_dip, term_h_dip)
+    fn viewport_geometry(&self) -> ViewportGeometry {
+        self.coord
+            .viewport_geometry(self.win_size_dip(), self.cell_size_dip(), self.dpi_scale)
     }
 
-    fn terminal_metrics_px_for_banner(&self, has_exit_banner: bool) -> ((f32, f32), (f32, f32)) {
-        let (term_w_dip, term_h_dip) = self.terminal_viewport_dip_for_banner(has_exit_banner);
+    fn sync_viewport_geometry(&self) {
+        if let Some(rt) = &self.runtime {
+            rt.set_viewport_geometry(self.viewport_geometry());
+        }
+    }
+
+    fn terminal_metrics_px(&self) -> ((f32, f32), (f32, f32)) {
+        let geom = self.viewport_geometry();
+        let topbar = TopBarMetrics::for_ui_font_size(self.coord.config().ui_font_size, false);
+        let (term_w_dip, term_h_dip) = geom.terminal_viewport_pt(topbar, self.has_exit_banner());
         let view_w_px = (term_w_dip * self.dpi_scale).max(1.0);
         let view_h_px = (term_h_dip * self.dpi_scale).max(1.0);
         let (cell_w_px, cell_h_px) = self
@@ -1251,21 +1252,9 @@ impl WindowState {
         ((view_w_px, view_h_px), (cell_w_px, cell_h_px))
     }
 
-    fn terminal_metrics_px(&self) -> ((f32, f32), (f32, f32)) {
-        self.terminal_metrics_px_for_banner(self.has_exit_banner())
-    }
-
     fn apply_dwm_dark_mode(&self) {
-        let theme = resolve_theme_spec(&self.config.theme, true, &[]);
-        let dark_val: BOOL = BOOL(if theme.is_dark() { 1 } else { 0 });
-        unsafe {
-            let _ = DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &dark_val as *const BOOL as *const c_void,
-                std::mem::size_of::<BOOL>() as u32,
-            );
-        }
+        let is_dark = resolve_theme_spec(&self.coord.config().theme, true, &[]).is_dark();
+        set_dwm_dark_mode(self.hwnd, is_dark);
     }
 
     fn arm_occlusion_timer(&mut self) {
@@ -1356,6 +1345,47 @@ impl WindowState {
         }
     }
 
+    fn apply_timer_plan(&mut self, timers: TimerPlan, now: Instant) {
+        if timers.cancel_frame_pace {
+            self.disarm_frame_pace_timer();
+        }
+        if let Some(timer) = timers.frame_pace {
+            self.frame_pace_seq = timer.seq;
+            let delay_ms = timer
+                .deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, 1000) as u32;
+            self.arm_frame_pace_timer(delay_ms);
+        }
+        if let Some(deadline) = timers.sync_hold_deadline {
+            let delay_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, 1000) as u32;
+            self.arm_sync_hold_timer(delay_ms);
+        }
+        if timers.cancel_status_anim {
+            self.disarm_status_anim_timer();
+        }
+        if let Some(timer) = timers.status_anim {
+            self.status_anim_seq = timer.seq;
+            let delay_ms = timer
+                .deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, 1000) as u32;
+            self.arm_status_anim_timer(delay_ms);
+        }
+        if let Some(arm) = timers.occlusion_poll {
+            if arm {
+                self.arm_occlusion_timer();
+            } else {
+                self.disarm_occlusion_timer();
+            }
+        }
+    }
+
     fn is_window_hidden_or_iconic(&self) -> bool {
         if self.minimized || self.occlusion_timer_armed {
             return true;
@@ -1367,7 +1397,7 @@ impl WindowState {
     }
 
     fn effective_power_tier(&self) -> PowerTier {
-        if self.config.power_saving_mode == PowerSavingMode::Off {
+        if self.coord.config().power_saving_mode == PowerSavingMode::Off {
             return PowerTier::Full;
         }
         if self.is_window_hidden_or_iconic() {
@@ -1428,21 +1458,19 @@ impl WindowState {
     }
 
     fn sync_status_anim_timer(&mut self) {
-        let desired_ms = if self.minimized || self.occlusion_timer_armed {
-            self.runtime
-                .as_ref()
-                .and_then(|rt| rt.next_modal_timer_delay_ms())
-                .map(|ms| ms.clamp(1, 1000) as u32)
-        } else {
-            self.runtime
-                .as_ref()
-                .and_then(|rt| rt.next_animation_delay_ms())
-                .map(|ms| ms.clamp(1, 1000) as u32)
-        };
-        match desired_ms {
-            Some(ms) => self.arm_status_anim_timer(ms),
-            None => self.disarm_status_anim_timer(),
-        }
+        let now = Instant::now();
+        let anim = self
+            .runtime
+            .as_ref()
+            .and_then(|rt| rt.next_animation_delay_ms_at(now));
+        let modal = self
+            .runtime
+            .as_ref()
+            .and_then(|rt| rt.next_modal_timer_delay_ms_at(now));
+        let mut timers = TimerPlan::default();
+        self.coord
+            .reconcile_status_anim_timer(now, anim, modal, &mut timers);
+        self.apply_timer_plan(timers, now);
     }
 
     fn rebuild_renderer(&mut self) -> bool {
@@ -1450,17 +1478,17 @@ impl WindowState {
         // fail with `DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED`.
         self.renderer = None;
         self.refresh_dpi_and_client_rect();
-        let font_family = self.active_font_family().to_string();
-        let ui_font_family = self.active_ui_font_family().to_string();
+        let font_family = self.coord.effective_font_family().to_string();
+        let ui_font_family = self.coord.effective_ui_font_family().to_string();
         match D3d11Renderer::new_with_ui_font(
             self.hwnd,
             self.phys_w,
             self.phys_h,
             self.dpi_scale,
             &font_family,
-            self.config.font_size,
+            self.coord.config().font_size,
             &ui_font_family,
-            self.config.ui_font_size,
+            self.coord.config().ui_font_size,
         ) {
             Ok(renderer) => {
                 let ui_m = renderer.ui_font_advance_metrics();
@@ -1468,11 +1496,12 @@ impl WindowState {
                 if let Some(rt) = &self.runtime {
                     rt.set_ui_font_metrics_table(ui_m);
                 }
-                self.needs_surface_repaint = true;
-                if self.font_preview.is_some() {
-                    self.preview_resized_dirty = true;
+                self.coord.mark_needs_surface_repaint();
+                if self.coord.preview_font_family().is_some() {
+                    self.coord.set_preview_resized_dirty(true);
                 } else {
-                    self.committed_cell_dip = self.cell_size_dip();
+                    self.coord.set_committed_cell_pt(self.cell_size_dip());
+                    self.sync_viewport_geometry();
                     let (view_px, cell_px) = self.terminal_metrics_px();
                     if let Some(rt) = &self.runtime {
                         rt.on_window_resize(view_px, cell_px);
@@ -1487,217 +1516,151 @@ impl WindowState {
         }
     }
 
-    /// Two-phase non-destructive scene preparation & presentation.
+    /// Split-phase non-destructive scene preparation & presentation via [`WindowCoordinator`].
     ///
-    /// Advances `submitted_gen`/`submitted_key` and clears `needs_surface_repaint` ONLY when
-    /// `D3d11Renderer::render()` returns `Ok(PresentOutcome::Presented)`. Returns `true` when
-    /// an abnormal-exit banner newly appeared so the caller can enforce the updated min height
-    /// outside the `RefCell` borrow.
-    fn render_if_needed(&mut self, force: bool) -> bool {
+    /// Returns deferred [`HostEffects`] (e.g. `ApplyMinWindowSize` / `SyncViewportResize` on exit
+    /// banner appearance AND dismissal) to execute strictly after releasing the `RefCell` borrow.
+    #[must_use]
+    fn render_if_needed(&mut self, force: bool) -> HostEffects {
+        let visible = !self.minimized && !self.occlusion_timer_armed;
+        self.coord.set_visible(visible);
         if self.minimized || (!force && self.occlusion_timer_armed) {
             if force {
-                self.needs_surface_repaint = true;
+                self.coord.mark_needs_surface_repaint();
             }
             self.disarm_frame_pace_timer();
             self.sync_status_anim_timer();
-            return false;
+            return HostEffects::new();
         }
 
-        let bypass_pace = std::mem::take(&mut self.bypass_next_frame_pace) || force;
-        let force_render = force || self.needs_surface_repaint;
+        let Some(rt) = self.runtime.clone() else {
+            self.disarm_frame_pace_timer();
+            self.disarm_status_anim_timer();
+            return HostEffects::new();
+        };
+
+        // Allow forced repaint while occluded to probe D3D11 directly.
+        if force && self.occlusion_timer_armed {
+            self.coord.set_visible(true);
+        }
+
         let (win_w_dip, win_h_dip) = self.win_size_dip();
         let (cell_w_dip, cell_h_dip) = self.cell_size_dip();
         let preedit = self.ime_preedit.as_deref();
         let now = Instant::now();
-
-        let min_frame_interval_ms = self.effective_power_tier().targets().min_frame_interval_ms;
-        let pace_delay_ms = if !bypass_pace && min_frame_interval_ms > 0 {
-            self.last_present_at.and_then(|last| {
-                let target = Duration::from_millis(min_frame_interval_ms);
-                let elapsed = now.saturating_duration_since(last);
-                if elapsed < target {
-                    Some((target - elapsed).as_millis().clamp(1, 1000) as u32)
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
+        let render_key = rt.make_render_key_at(
+            PlatformChrome::Windows,
+            win_w_dip,
+            win_h_dip,
+            self.dpi_scale,
+            cell_w_dip,
+            cell_h_dip,
+            preedit,
+            now,
+        );
+        let input = FrameInput {
+            win_size_pt: (win_w_dip, win_h_dip),
+            cell_size_pt: (cell_w_dip, cell_h_dip),
+            dpi_scale: self.dpi_scale,
+            dirty_gen: rt.dirty_gen(),
+            render_key,
+            force,
+            gpu_error_repaint: false,
+            min_frame_interval_ms: self.effective_power_tier().targets().min_frame_interval_ms,
+            anim_delay_ms: rt.next_animation_delay_ms_at(now),
+            modal_timer_delay_ms: rt.next_modal_timer_delay_ms_at(now),
         };
+        let submitted_gen = self.coord.submitted_gen();
+        let submitted_key = self.coord.submitted_key().cloned();
+        let dpi_scale = self.dpi_scale;
 
-        let (prepared, sync_deadline, skipped_clean, deferred_by_pace) = {
-            let Some(rt) = &self.runtime else {
-                self.disarm_frame_pace_timer();
-                self.disarm_status_anim_timer();
-                return false;
-            };
-            if !force_render {
-                let key = rt.make_render_key_at(
-                    PlatformChrome::Windows,
-                    win_w_dip,
-                    win_h_dip,
-                    self.dpi_scale,
-                    cell_w_dip,
-                    cell_h_dip,
-                    preedit,
-                    now,
-                );
-                if !rt.has_pending_render(self.submitted_gen, self.submitted_key.as_ref(), &key) {
-                    (None, None, true, false)
-                } else if pace_delay_ms.is_some() {
-                    (None, None, false, true)
-                } else {
-                    let prepared = rt.prepare_scene_at(
-                        PlatformChrome::Windows,
-                        win_w_dip,
-                        win_h_dip,
-                        self.dpi_scale,
-                        cell_w_dip,
-                        cell_h_dip,
-                        preedit,
-                        self.submitted_gen,
-                        self.submitted_key.as_ref(),
-                        false,
-                        now,
-                    );
-                    let deadline = if prepared.is_none() {
-                        rt.sync_hold_deadline_at(now)
+        let plan = self.coord.plan_frame(input, now, |force_prepare, is_retry| {
+            let probe_now = if is_retry { Instant::now() } else { now };
+            match rt.prepare_scene_at(
+                PlatformChrome::Windows,
+                win_w_dip,
+                win_h_dip,
+                dpi_scale,
+                cell_w_dip,
+                cell_h_dip,
+                preedit,
+                submitted_gen,
+                submitted_key.as_ref(),
+                force_prepare,
+                probe_now,
+            ) {
+                Some(p) => SceneProbe::Ready {
+                    dirty_gen: p.dirty_gen,
+                    key: p.key,
+                    has_exit_banner: p.scene.chrome.exit_banner.is_some(),
+                    scene: p.scene,
+                },
+                None => {
+                    if !is_retry
+                        && let Some(deadline) = rt.sync_hold_deadline_at(probe_now)
+                    {
+                        SceneProbe::HeldUntil(deadline)
                     } else {
-                        None
-                    };
-                    (prepared, deadline, false, false)
+                        SceneProbe::Empty
+                    }
                 }
-            } else if pace_delay_ms.is_some() {
-                (None, None, false, true)
-            } else {
-                let prepared = rt.prepare_scene_at(
-                    PlatformChrome::Windows,
-                    win_w_dip,
-                    win_h_dip,
-                    self.dpi_scale,
-                    cell_w_dip,
-                    cell_h_dip,
-                    preedit,
-                    self.submitted_gen,
-                    self.submitted_key.as_ref(),
-                    true,
-                    now,
-                );
-                let deadline = if prepared.is_none() {
-                    rt.sync_hold_deadline_at(now)
-                } else {
-                    None
-                };
-                (prepared, deadline, false, false)
             }
-        };
+        });
 
-        if deferred_by_pace {
-            if let Some(ms) = pace_delay_ms {
-                self.arm_frame_pace_timer(ms);
+        let (ticket, scene) = match plan {
+            FramePlan::Skip(timers) => {
+                self.apply_timer_plan(timers, now);
+                return HostEffects::new();
             }
-            self.sync_status_anim_timer();
-            return false;
-        }
-
-        if skipped_clean {
-            self.disarm_frame_pace_timer();
-            self.sync_status_anim_timer();
-            return false;
-        }
-
-        let Some(prepared) = prepared else {
-            if let Some(deadline) = sync_deadline {
-                let ms = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .clamp(1, 1000) as u32;
-                self.arm_sync_hold_timer(ms);
-            }
-            self.sync_status_anim_timer();
-            return false;
+            FramePlan::Present { ticket, scene } => (ticket, scene),
         };
 
         self.disarm_sync_hold_timer();
+        let _ = self.coord.on_timer(TimerKind::SyncHold, None, None);
 
-        let had_banner = self.last_chrome.exit_banner.is_some();
-        self.last_chrome = prepared.scene.chrome.clone();
-        self.last_snapped_grid = prepared.scene.terminal_snapped_grid;
-        let now_banner = self.last_chrome.exit_banner.is_some();
-        let banner_appeared = !had_banner && now_banner;
-        if had_banner != now_banner && self.font_preview.is_none() {
-            let (view_px, cell_px) = self.terminal_metrics_px_for_banner(now_banner);
-            if let Some(rt) = &self.runtime {
-                rt.on_window_resize(view_px, cell_px);
-            }
-        }
-        self.update_cursor_anchor_from_scene(&prepared.scene);
+        self.last_chrome = scene.chrome.clone();
+        self.last_snapped_grid = scene.terminal_snapped_grid;
+        self.update_cursor_anchor_from_scene(&scene);
 
         if self.renderer.is_none() && !self.rebuild_renderer() {
-            self.needs_surface_repaint = true;
-            self.arm_occlusion_timer();
-            self.disarm_frame_pace_timer();
+            let commit_now = Instant::now();
+            let committed = self.coord.commit_frame(
+                ticket,
+                CoordPresentOutcome::DeviceLost,
+                commit_now,
+                None,
+                None,
+            );
+            self.apply_timer_plan(committed.timers, commit_now);
             self.sync_power_tier_to_runtime();
-            self.disarm_status_anim_timer();
-            return banner_appeared;
+            return committed.host_effects;
         }
 
         let outcome = self
             .renderer
             .as_mut()
             .expect("renderer ensured above")
-            .render(&prepared.scene);
+            .render(&scene);
 
-        match outcome {
-            Ok(PresentOutcome::Presented) => {
-                self.submitted_gen = prepared.dirty_gen;
-                self.submitted_key = Some(prepared.key);
-                self.needs_surface_repaint = false;
-                self.last_present_at = Some(Instant::now());
-                self.disarm_frame_pace_timer();
-                self.disarm_occlusion_timer();
-                self.sync_power_tier_to_runtime();
-                self.sync_status_anim_timer();
-            }
-            Ok(PresentOutcome::Occluded) => {
-                self.needs_surface_repaint = true;
-                self.disarm_frame_pace_timer();
-                self.arm_occlusion_timer();
-                self.sync_power_tier_to_runtime();
-                self.sync_status_anim_timer();
-            }
+        let coord_outcome = match outcome {
+            Ok(PresentOutcome::Presented) => CoordPresentOutcome::Presented,
+            Ok(PresentOutcome::Occluded) => CoordPresentOutcome::Occluded,
             Ok(PresentOutcome::DeviceLost) | Err(_) => {
                 if let Err(err) = outcome {
                     tracing::warn!(error = %err, "D3D11 frame render failed; rebuilding renderer");
                 } else {
                     tracing::warn!("D3D11 device lost during Present; rebuilding renderer");
                 }
-                self.needs_surface_repaint = true;
                 self.disarm_occlusion_timer();
                 if self.rebuild_renderer() {
                     let retry = self
                         .renderer
                         .as_mut()
                         .expect("rebuilt renderer present")
-                        .render(&prepared.scene);
+                        .render(&scene);
                     match retry {
-                        Ok(PresentOutcome::Presented) => {
-                            self.submitted_gen = prepared.dirty_gen;
-                            self.submitted_key = Some(prepared.key);
-                            self.needs_surface_repaint = false;
-                            self.last_present_at = Some(Instant::now());
-                            self.disarm_frame_pace_timer();
-                            self.disarm_occlusion_timer();
-                            self.sync_power_tier_to_runtime();
-                            self.sync_status_anim_timer();
-                        }
-                        Ok(PresentOutcome::Occluded) => {
-                            self.needs_surface_repaint = true;
-                            self.disarm_frame_pace_timer();
-                            self.arm_occlusion_timer();
-                            self.sync_power_tier_to_runtime();
-                            self.disarm_status_anim_timer();
-                        }
+                        Ok(PresentOutcome::Presented) => CoordPresentOutcome::Presented,
+                        Ok(PresentOutcome::Occluded) => CoordPresentOutcome::Occluded,
                         Ok(PresentOutcome::DeviceLost) | Err(_) => {
                             if let Err(err) = retry {
                                 tracing::warn!(
@@ -1705,23 +1668,33 @@ impl WindowState {
                                     "D3D11 retry render after rebuild failed"
                                 );
                             }
-                            self.needs_surface_repaint = true;
-                            self.disarm_frame_pace_timer();
-                            self.arm_occlusion_timer();
-                            self.sync_power_tier_to_runtime();
-                            self.disarm_status_anim_timer();
+                            CoordPresentOutcome::DeviceLost
                         }
                     }
                 } else {
-                    self.disarm_frame_pace_timer();
-                    self.arm_occlusion_timer();
-                    self.sync_power_tier_to_runtime();
-                    self.disarm_status_anim_timer();
+                    CoordPresentOutcome::DeviceLost
                 }
             }
-        }
+        };
 
-        banner_appeared
+        let commit_now = Instant::now();
+        let (anim, modal) = if matches!(coord_outcome, CoordPresentOutcome::DeviceLost) {
+            (None, None)
+        } else {
+            (
+                rt.next_animation_delay_ms_at(commit_now),
+                rt.next_modal_timer_delay_ms_at(commit_now),
+            )
+        };
+        let committed = self
+            .coord
+            .commit_frame(ticket, coord_outcome, commit_now, anim, modal);
+        self.apply_timer_plan(committed.timers, commit_now);
+        self.sync_power_tier_to_runtime();
+        if matches!(coord_outcome, CoordPresentOutcome::DeviceLost) {
+            self.disarm_status_anim_timer();
+        }
+        committed.host_effects
     }
 
     fn update_cursor_anchor_from_scene(&mut self, scene: &SceneFrame) {
@@ -1736,351 +1709,70 @@ impl WindowState {
         }
     }
 
-    fn apply_font_preview_local(
-        &mut self,
-        preview_opt: Option<String>,
-        deferred: &mut WakeDeferred,
-    ) {
-        match preview_opt {
-            Some(font_name) => {
-                if self.font_preview.is_none() {
-                    self.committed_cell_dip = self.cell_size_dip();
-                    self.preview_resized_dirty = false;
-                }
-                if self.font_preview.as_deref() == Some(font_name.as_str()) {
-                    return;
-                }
-                self.font_preview = Some(font_name);
-                let target_family = self.active_font_family().to_string();
-                if let Some(renderer) = &mut self.renderer
-                    && let Err(err) = renderer.update_font(
-                        &target_family,
-                        self.config.font_size,
+    fn execute_font_work(&mut self, plan: FontWorkPlan) -> HostEffects {
+        if plan.power_mode_changed {
+            let _ = self
+                .power_policy
+                .set_mode(self.coord.config().power_saving_mode);
+            self.sync_power_tier_to_runtime();
+            self.sync_status_anim_timer();
+        }
+
+        let mut outcome = FontWorkOutcome::default();
+        let mut rebuilt_renderer = false;
+        if let Some(ref term_req) = plan.terminal_font {
+            let font_ok = match &mut self.renderer {
+                Some(renderer) => renderer
+                    .update_font(&term_req.family, term_req.size_pt, self.dpi_scale)
+                    .is_ok(),
+                None => false,
+            };
+            if !font_ok {
+                tracing::warn!(
+                    font_family = %term_req.family,
+                    "failed to reload DirectWrite font/atlas; rebuilding D3D11 renderer"
+                );
+                rebuilt_renderer = self.rebuild_renderer();
+                outcome.rebuilt_whole_renderer = rebuilt_renderer;
+            } else {
+                outcome.terminal_cell_pt = Some(self.cell_size_dip());
+            }
+        } else if plan.had_preview_resize && self.coord.preview_font_family().is_none() {
+            outcome.terminal_cell_pt = Some(self.cell_size_dip());
+        }
+
+        if let Some(ref ui_req) = plan.ui_font
+            && !rebuilt_renderer
+        {
+            let ui_ok = match &mut self.renderer {
+                Some(renderer) => {
+                    let res = renderer.update_ui_font(
+                        &ui_req.family,
+                        ui_req.size_pt,
                         self.dpi_scale,
-                    )
-                {
-                    tracing::warn!(
-                        font_family = %target_family,
-                        error = %err,
-                        "failed to update DirectWrite font for preview"
                     );
-                }
-                // Preview must NOT resize the window or emit ResizeTab.
-                self.needs_surface_repaint = true;
-            }
-            None => {
-                let was_previewing = self.font_preview.take().is_some();
-                let resized_during_preview = std::mem::take(&mut self.preview_resized_dirty);
-                if !was_previewing {
-                    return;
-                }
-                let target_family = self.active_font_family().to_string();
-                let font_ok = match &mut self.renderer {
-                    Some(renderer) => renderer
-                        .update_font(&target_family, self.config.font_size, self.dpi_scale)
-                        .is_ok(),
-                    None => false,
-                };
-                if !font_ok {
-                    tracing::warn!(
-                        font_family = %target_family,
-                        "failed to restore DirectWrite font after preview; rebuilding renderer"
-                    );
-                    let _ = self.rebuild_renderer();
-                }
-                self.committed_cell_dip = self.cell_size_dip();
-                if resized_during_preview {
-                    let (view_px, cell_px) = self.terminal_metrics_px();
-                    if let Some(rt) = &self.runtime {
-                        rt.on_window_resize(view_px, cell_px);
-                    }
-                    deferred.enforce_min_size = true;
-                }
-                self.needs_surface_repaint = true;
-            }
-        }
-    }
-
-    fn apply_ui_font_preview_local(&mut self, preview_opt: Option<String>) {
-        match preview_opt {
-            Some(font_name) => {
-                if self.preview_ui_font_family.as_deref() == Some(font_name.as_str()) {
-                    return;
-                }
-                self.preview_ui_font_family = Some(font_name);
-                let target_family = self.active_ui_font_family().to_string();
-                let ui_ok = match &mut self.renderer {
-                    Some(renderer) => {
-                        let res = renderer.update_ui_font(
-                            &target_family,
-                            self.config.ui_font_size,
-                            self.dpi_scale,
+                    if let Err(err) = &res {
+                        tracing::warn!(
+                            ui_font_family = %ui_req.family,
+                            error = %err,
+                            "failed to reload DirectWrite UI font/atlas; rebuilding D3D11 renderer"
                         );
-                        if let Err(err) = &res {
-                            tracing::warn!(
-                                ui_font_family = %target_family,
-                                error = %err,
-                                "failed to update DirectWrite UI font for preview"
-                            );
-                        }
-                        res.is_ok()
                     }
-                    None => false,
-                };
-                if ui_ok {
-                    self.sync_ui_font_metrics_to_runtime();
+                    res.is_ok()
                 }
-                // UI font preview must NEVER resize the window or emit terminal ResizeTab.
-                self.needs_surface_repaint = true;
-            }
-            None => {
-                if self.preview_ui_font_family.take().is_none() {
-                    return;
-                }
-                let target_family = self.active_ui_font_family().to_string();
-                let ui_ok = match &mut self.renderer {
-                    Some(renderer) => renderer
-                        .update_ui_font(&target_family, self.config.ui_font_size, self.dpi_scale)
-                        .is_ok(),
-                    None => false,
-                };
-                if !ui_ok {
-                    tracing::warn!(
-                        ui_font_family = %target_family,
-                        "failed to restore DirectWrite UI font after preview; rebuilding renderer"
-                    );
-                    let _ = self.rebuild_renderer();
-                } else {
-                    self.sync_ui_font_metrics_to_runtime();
-                }
-                self.needs_surface_repaint = true;
-            }
-        }
-    }
-
-    fn handle_wake(&mut self) -> WakeDeferred {
-        // Dekker-safe SeqCst store BEFORE draining actions and reading monotonic `dirty_gen`.
-        self.wake_pending.store(false, Ordering::SeqCst);
-        let actions = match &self.runtime {
-            Some(rt) => rt.poll_actions(),
-            None => Vec::new(),
-        };
-
-        let mut deferred = WakeDeferred::default();
-        let mut font_preview_update: Option<Option<String>> = None;
-        let mut ui_font_preview_update: Option<Option<String>> = None;
-        let mut new_config: Option<Config> = None;
-
-        for action in actions {
-            match action {
-                ClientAction::Redraw => {
-                    // Abolished `Redraw` gate: `render_if_needed(false)` unconditionally checks
-                    // `needs_surface_repaint || runtime.has_pending_render(...)`.
-                }
-                ClientAction::OpenNewWindow => {
-                    deferred.open_new_window = true;
-                }
-                ClientAction::CopyClipboard(text) => {
-                    deferred.clipboard_texts.push(text);
-                }
-                ClientAction::OpenConfigFile(path) => {
-                    deferred.open_paths.push(path);
-                }
-                ClientAction::OpenExternalUrl(url) => {
-                    deferred.external_urls.push(url);
-                }
-                ClientAction::OpenLocalPath(path) => {
-                    deferred.open_local_paths.push(path);
-                }
-                ClientAction::RequestFontList => {
-                    deferred.request_font_list = true;
-                }
-                ClientAction::RequestAllFontList => {
-                    deferred.request_all_font_list = true;
-                }
-                ClientAction::SetFontPreview(opt) => {
-                    font_preview_update = Some(opt);
-                }
-                ClientAction::SetUiFontPreview(opt) => {
-                    ui_font_preview_update = Some(opt);
-                }
-                ClientAction::SetCursorHand(hand) => {
-                    self.hand_cursor_active = hand;
-                    deferred.cursor_update = Some(hand);
-                }
-                ClientAction::MinimizeWindow => {
-                    deferred.minimize_self = true;
-                }
-                ClientAction::Bell => {
-                    deferred.bell = true;
-                }
-                ClientAction::Notify {
-                    tab_id: _,
-                    title,
-                    subtitle,
-                    body,
-                    slot_id,
-                } => {
-                    tracing::info!(%title, %body, slot_id = ?slot_id, "desktop notification");
-                    deferred.notification_ops.push(NotificationOp::Deliver {
-                        title,
-                        subtitle,
-                        body,
-                        slot_id,
-                    });
-                }
-                ClientAction::WithdrawNotifications(slots) => {
-                    if !slots.is_empty() {
-                        deferred
-                            .notification_ops
-                            .push(NotificationOp::Withdraw(slots));
-                    }
-                }
-                ClientAction::ConfigChanged(cfg) => {
-                    new_config = Some(cfg);
-                }
-                ClientAction::CloseWindow => {
-                    deferred.close_self = true;
-                }
-                ClientAction::QuitGuiOnly | ClientAction::QuitAllDone => {
-                    deferred.quit_all = true;
-                }
-                ClientAction::SwitchToLocalMode => {
-                    deferred.switch_to_local = true;
-                }
-                ClientAction::SwitchToRemoteMode { url, password } => {
-                    deferred.switch_to_remote = Some((url, password));
-                }
-                ClientAction::ParkRemoteTransport => {
-                    deferred.park_remote = true;
-                }
-                ClientAction::RebuildNativeMenus => {
-                    // Windows has no native OS menu bar; no-op.
-                }
+                None => false,
+            };
+            if !ui_ok {
+                outcome.rebuilt_whole_renderer = self.rebuild_renderer();
+            } else {
+                self.sync_ui_font_metrics_to_runtime();
             }
         }
 
-        if let Some(new_cfg) = new_config {
-            let clear_preview = matches!(font_preview_update, Some(None));
-            if clear_preview {
-                font_preview_update = None;
-            }
-            let clear_ui_preview = matches!(ui_font_preview_update, Some(None));
-            if clear_ui_preview {
-                ui_font_preview_update = None;
-            }
-            let family_changed = new_cfg.font_family != self.config.font_family;
-            let size_changed = (new_cfg.font_size - self.config.font_size).abs() > 0.01;
-            let clearing_preview = clear_preview || family_changed;
-            let was_previewing = clearing_preview && self.font_preview.is_some();
-            let had_preview_resize =
-                clearing_preview && std::mem::take(&mut self.preview_resized_dirty);
-            if clearing_preview {
-                self.font_preview = None;
-            }
-            let font_changed = was_previewing || family_changed || size_changed;
-
-            let ui_family_changed = new_cfg.ui_font_family != self.config.ui_font_family;
-            let ui_size_changed = (new_cfg.ui_font_size - self.config.ui_font_size).abs() > 0.01;
-            let clearing_ui_preview = clear_ui_preview || ui_family_changed;
-            let was_ui_previewing = clearing_ui_preview && self.preview_ui_font_family.is_some();
-            if clearing_ui_preview {
-                self.preview_ui_font_family = None;
-            }
-            let ui_font_changed = was_ui_previewing || ui_family_changed || ui_size_changed;
-
-            let theme_changed = new_cfg.theme != self.config.theme;
-            let power_mode_changed = new_cfg.power_saving_mode != self.config.power_saving_mode;
-            self.config = new_cfg;
-            if power_mode_changed {
-                let _ = self.power_policy.set_mode(self.config.power_saving_mode);
-                self.sync_power_tier_to_runtime();
-                self.sync_status_anim_timer();
-            }
-
-            let mut rebuilt_renderer = false;
-            let mut needs_viewport_reconcile = false;
-            if font_changed {
-                let active_family = self.active_font_family().to_string();
-                let font_ok = match &mut self.renderer {
-                    Some(renderer) => renderer
-                        .update_font(&active_family, self.config.font_size, self.dpi_scale)
-                        .is_ok(),
-                    None => false,
-                };
-                if !font_ok {
-                    tracing::warn!(
-                        "failed to reload DirectWrite font/atlas; rebuilding D3D11 renderer"
-                    );
-                    rebuilt_renderer = self.rebuild_renderer();
-                }
-                if self.font_preview.is_none() {
-                    self.committed_cell_dip = self.cell_size_dip();
-                    needs_viewport_reconcile = true;
-                } else {
-                    self.preview_resized_dirty = true;
-                }
-            } else if had_preview_resize && self.font_preview.is_none() {
-                self.committed_cell_dip = self.cell_size_dip();
-                needs_viewport_reconcile = true;
-            }
-
-            if ui_font_changed && !rebuilt_renderer {
-                let active_ui_family = self.active_ui_font_family().to_string();
-                let ui_ok = match &mut self.renderer {
-                    Some(renderer) => renderer
-                        .update_ui_font(
-                            &active_ui_family,
-                            self.config.ui_font_size,
-                            self.dpi_scale,
-                        )
-                        .is_ok(),
-                    None => false,
-                };
-                if !ui_ok {
-                    tracing::warn!(
-                        "failed to reload DirectWrite UI font/atlas; rebuilding D3D11 renderer"
-                    );
-                    let _ = self.rebuild_renderer();
-                } else {
-                    self.sync_ui_font_metrics_to_runtime();
-                }
-            }
-
-            if ui_size_changed {
-                if self.font_preview.is_none() {
-                    needs_viewport_reconcile = true;
-                } else {
-                    self.preview_resized_dirty = true;
-                }
-            }
-
-            if needs_viewport_reconcile {
-                let (view_px, cell_px) = self.terminal_metrics_px();
-                if let Some(rt) = &self.runtime {
-                    rt.on_window_resize(view_px, cell_px);
-                }
-                deferred.enforce_min_size = true;
-            }
-            if theme_changed {
-                self.apply_dwm_dark_mode();
-            }
-            // Opacity / theme / font / UI font changes always trigger a repaint through the
-            // two-phase contract without recreating HWND.
-            self.needs_surface_repaint = true;
-        }
-
-        if let Some(preview_opt) = font_preview_update {
-            self.apply_font_preview_local(preview_opt, &mut deferred);
-        }
-        if let Some(ui_preview_opt) = ui_font_preview_update {
-            self.apply_ui_font_preview_local(ui_preview_opt);
-        }
-
-        if !deferred.quit_all && !deferred.close_self && self.render_if_needed(false) {
-            deferred.enforce_min_size = true;
-        }
-        deferred
+        let mut effects = HostEffects::new();
+        self.coord
+            .commit_font_work(&plan, outcome, self.has_exit_banner(), &mut effects);
+        effects
     }
 
     fn handle_nc_calc_size(&self, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -2169,19 +1861,17 @@ impl WindowState {
             self.dpi = new_dpi;
             self.dpi_scale = (new_dpi as f32 / 96.0).max(0.5);
         }
-        let active_family = self.active_font_family().to_string();
-        let active_ui_family = self.active_ui_font_family().to_string();
+        let active_family = self.coord.effective_font_family().to_string();
+        let active_ui_family = self.coord.effective_ui_font_family().to_string();
+        let font_size = self.coord.config().font_size;
+        let ui_font_size = self.coord.config().ui_font_size;
         let fonts_ok = match &mut self.renderer {
             Some(renderer) => {
                 renderer
-                    .update_font(&active_family, self.config.font_size, self.dpi_scale)
+                    .update_font(&active_family, font_size, self.dpi_scale)
                     .is_ok()
                     && renderer
-                        .update_ui_font(
-                            &active_ui_family,
-                            self.config.ui_font_size,
-                            self.dpi_scale,
-                        )
+                        .update_ui_font(&active_ui_family, ui_font_size, self.dpi_scale)
                         .is_ok()
             }
             None => false,
@@ -2192,10 +1882,10 @@ impl WindowState {
         } else {
             self.sync_ui_font_metrics_to_runtime();
         }
-        self.needs_surface_repaint = true;
+        self.coord.mark_needs_surface_repaint();
     }
 
-    fn finish_dpi_change_after_resize(&mut self) -> bool {
+    fn finish_dpi_change_after_resize(&mut self) -> HostEffects {
         self.refresh_dpi_and_client_rect();
         let resize_ok = match &mut self.renderer {
             Some(renderer) => renderer.resize(self.phys_w, self.phys_h).is_ok(),
@@ -2204,38 +1894,39 @@ impl WindowState {
         if !resize_ok {
             let _ = self.rebuild_renderer();
         }
-        if self.font_preview.is_some() {
-            self.preview_resized_dirty = true;
-        } else {
-            self.committed_cell_dip = self.cell_size_dip();
+        if self.coord.on_host_resize() {
+            self.coord.set_committed_cell_pt(self.cell_size_dip());
+            self.sync_viewport_geometry();
             let (view_px, cell_px) = self.terminal_metrics_px();
             if let Some(rt) = &self.runtime {
                 rt.on_window_resize(view_px, cell_px);
             }
         }
-        self.needs_surface_repaint = true;
+        self.coord.mark_needs_surface_repaint();
         self.render_if_needed(true)
     }
 
-    fn handle_size(&mut self, wparam: WPARAM, lparam: LPARAM) -> bool {
+    fn handle_size(&mut self, wparam: WPARAM, lparam: LPARAM) -> HostEffects {
         if wparam.0 == SIZE_MINIMIZED as usize {
             self.minimized = true;
-            self.needs_surface_repaint = true;
+            self.coord.set_visible(false);
+            self.coord.mark_needs_surface_repaint();
             self.disarm_frame_pace_timer();
             self.sync_power_tier_to_runtime();
             self.sync_status_anim_timer();
-            return false;
+            return HostEffects::new();
         }
         let new_w = (lparam.0 & 0xFFFF) as u32;
         let new_h = ((lparam.0 >> 16) & 0xFFFF) as u32;
         if new_w == 0 || new_h == 0 {
-            return false;
+            return HostEffects::new();
         }
         let was_minimized = self.minimized;
         self.minimized = false;
+        self.coord.set_visible(!self.occlusion_timer_armed);
         self.phys_w = new_w;
         self.phys_h = new_h;
-        self.needs_surface_repaint = true;
+        self.coord.mark_needs_surface_repaint();
         if was_minimized {
             self.reconcile_power_immediate();
         }
@@ -2251,9 +1942,8 @@ impl WindowState {
 
         // Report consistent padded terminal viewport metrics to ClientRuntime
         // (suppressed during active font preview to avoid spurious ResizeTab).
-        if self.font_preview.is_some() {
-            self.preview_resized_dirty = true;
-        } else {
+        if self.coord.on_host_resize() {
+            self.sync_viewport_geometry();
             let (view_px, cell_px) = self.terminal_metrics_px();
             if let Some(rt) = &self.runtime {
                 rt.on_window_resize(view_px, cell_px);
@@ -2267,17 +1957,19 @@ impl WindowState {
         self.render_if_needed(true)
     }
 
-    fn handle_focus(&mut self, focused: bool) -> bool {
-        if self.focused == focused {
-            return false;
+    fn handle_focus(&mut self, focused: bool) -> HostEffects {
+        if self.coord.is_focused() == focused {
+            return HostEffects::new();
         }
-        self.focused = focused;
-        self.bypass_next_frame_pace = true;
+        let (sync_geom, mut effects) = self.coord.on_focus_change(focused);
+        let mut geom = self.viewport_geometry();
         let (view_px, mut cell_px) = self.terminal_metrics_px();
-        if self.font_preview.is_some() {
+        if !sync_geom {
+            let committed = self.coord.committed_cell_pt();
+            geom.cell_size_pt = committed;
             cell_px = (
-                (self.committed_cell_dip.0 * self.dpi_scale).max(1.0),
-                (self.committed_cell_dip.1 * self.dpi_scale).max(1.0),
+                (committed.0 * self.dpi_scale).max(1.0),
+                (committed.1 * self.dpi_scale).max(1.0),
             );
         }
         if !focused {
@@ -2288,12 +1980,16 @@ impl WindowState {
                 rt.on_modifiers_changed(KeyMods::NONE);
                 let _ = rt.cancel_new_tab_press();
             }
+            if sync_geom {
+                rt.set_viewport_geometry(geom);
+            }
             rt.on_focus_change(focused, view_px, cell_px);
         }
         if !focused {
             self.sync_status_anim_timer();
         }
-        self.render_if_needed(false)
+        effects.extend(self.render_if_needed(false));
+        effects
     }
 
     fn handle_capture_changed(&mut self) {
@@ -2355,13 +2051,13 @@ impl WindowState {
         }
     }
 
-    fn handle_ime_composition(&mut self, lparam: LPARAM) -> bool {
+    fn handle_ime_composition(&mut self, lparam: LPARAM) -> (bool, HostEffects) {
         let flags = lparam.0 as u32;
         let mut handled = false;
         unsafe {
             let himc = ImmGetContext(self.hwnd);
             if himc.0.is_null() {
-                return false;
+                return (false, HostEffects::new());
             }
 
             if (flags & GCS_RESULTSTR.0) != 0 {
@@ -2405,12 +2101,15 @@ impl WindowState {
             let _ = ImmReleaseContext(self.hwnd, himc);
         }
 
-        if handled {
-            self.needs_surface_repaint = true;
-            let _ = self.render_if_needed(true);
+        let effects = if handled {
+            self.coord.mark_needs_surface_repaint();
+            let effects = self.render_if_needed(true);
             self.update_ime_position();
-        }
-        handled
+            effects
+        } else {
+            HostEffects::new()
+        };
+        (handled, effects)
     }
 
     fn handle_key_down(&mut self, wparam: WPARAM, lparam: LPARAM) -> (bool, KeyDeferred) {
@@ -2427,7 +2126,7 @@ impl WindowState {
             self.suppress_next_char = false;
             return (false, KeyDeferred::None);
         }
-        self.bypass_next_frame_pace = true;
+        self.coord.request_bypass_frame_pace();
 
         // Pure modifier key press: refresh stationary URL hover highlight/cursor, never dispatch chord.
         if is_modifier_vk(vk) {
@@ -2437,140 +2136,12 @@ impl WindowState {
             return (false, KeyDeferred::None);
         }
 
-        let recording = self
-            .runtime
-            .as_deref()
-            .is_some_and(ClientRuntime::is_recording_shortcut);
-        let capturing_text = self
-            .runtime
-            .as_deref()
-            .is_some_and(ClientRuntime::is_capturing_text_input);
-        let modal_open = self
-            .runtime
-            .as_deref()
-            .is_some_and(ClientRuntime::has_open_modal);
-
-        // Preserve Windows native Alt+F4 single-window close via OS WM_CLOSE (except while recording).
-        if !recording
-            && vk == 0x73
+        let key_code = win32_vk_to_key_code(u32::from(vk));
+        let is_alt_f4 = vk == 0x73
             && key_mods.alt
             && !key_mods.ctrl
             && !key_mods.super_key
-            && !key_mods.shift
-        {
-            self.suppress_next_char = false;
-            return (false, KeyDeferred::None);
-        }
-
-        let key_code = win32_vk_to_key_code(u32::from(vk));
-
-        // 1. Settings shortcut recorder captures every mappable non-modifier keystroke.
-        if recording {
-            if let Some(code) = key_code
-                && let Some(rt) = &self.runtime
-            {
-                let _ = rt.handle_key_event(key_mods, code, false);
-            }
-            self.suppress_next_char = !is_non_char_terminal_vk(vk);
-            return (true, KeyDeferred::None);
-        }
-
-        // 2. Focused UI text field (topbar inline tab rename / modal text input):
-        //    Route clipboard shortcuts & editing/navigation keys cleanly while letting printable
-        //    WM_CHAR events commit through `runtime.handle_text_commit` (zero PTY leakage).
-        if capturing_text {
-            let is_altgr = key_mods.ctrl && key_mods.alt;
-            let is_paste = key_code.is_some_and(|code| {
-                (key_mods.ctrl && !key_mods.alt && !key_mods.super_key && code == KeyCode::Char('v'))
-                    || self
-                        .runtime
-                        .as_ref()
-                        .and_then(|rt| rt.match_keybinding(key_mods, code))
-                        == Some(KeyActionId::Paste)
-            });
-            if is_paste {
-                self.suppress_next_char = !is_non_char_terminal_vk(vk);
-                return (true, KeyDeferred::PasteClipboard { text_only: true });
-            }
-
-            let is_copy = key_code.is_some_and(|code| {
-                (key_mods.ctrl && !key_mods.alt && !key_mods.super_key && code == KeyCode::Char('c'))
-                    || self
-                        .runtime
-                        .as_ref()
-                        .and_then(|rt| rt.match_keybinding(key_mods, code))
-                        == Some(KeyActionId::Copy)
-            });
-            if is_copy {
-                let copied = self
-                    .runtime
-                    .as_deref()
-                    .and_then(ClientRuntime::handle_copy_request);
-                self.suppress_next_char = !is_non_char_terminal_vk(vk);
-                return (
-                    true,
-                    copied.map_or(KeyDeferred::None, KeyDeferred::CopyClipboard),
-                );
-            }
-
-            let is_control_or_nav =
-                (!is_altgr && (key_mods.ctrl || key_mods.alt || key_mods.super_key))
-                    || is_non_char_terminal_vk(vk);
-            if is_control_or_nav {
-                if let Some(code) = key_code
-                    && let Some(rt) = &self.runtime
-                {
-                    let _ = rt.handle_key_event(key_mods, code, false);
-                }
-                self.suppress_next_char = !is_non_char_terminal_vk(vk);
-                return (true, KeyDeferred::None);
-            }
-
-            // Printable key for focused text field: let paired WM_CHAR deliver to handle_text_commit.
-            self.suppress_next_char = false;
-            return (true, KeyDeferred::None);
-        }
-
-        // 3. Any other open modal or selection context menu swallows all keys (zero PTY leakage).
-        if modal_open {
-            if let Some(code) = key_code
-                && let Some(rt) = &self.runtime
-            {
-                let _ = rt.handle_key_event(key_mods, code, false);
-            }
-            self.suppress_next_char = !is_non_char_terminal_vk(vk);
-            return (true, KeyDeferred::None);
-        }
-
-        // 4. Unified configurable keybinding dispatch (27 actions, incl. numpad equivalents).
-        if let Some(code) = key_code
-            && let Some(rt) = &self.runtime
-        {
-            match rt.match_keybinding(key_mods, code) {
-                Some(KeyActionId::Paste) => {
-                    self.suppress_next_char = !is_non_char_terminal_vk(vk);
-                    return (true, KeyDeferred::PasteClipboard { text_only: false });
-                }
-                Some(KeyActionId::Copy) => {
-                    if let Some(text) = rt.handle_copy_request() {
-                        self.suppress_next_char = !is_non_char_terminal_vk(vk);
-                        return (true, KeyDeferred::CopyClipboard(text));
-                    }
-                    // If Copy is bound to bare Ctrl+C with no selection, let SIGINT reach PTY.
-                    if !(key_mods == KeyMods::CTRL && code == KeyCode::Char('c')) {
-                        self.suppress_next_char = !is_non_char_terminal_vk(vk);
-                        return (true, KeyDeferred::None);
-                    }
-                }
-                _ => {
-                    if rt.handle_key_event(key_mods, code, false) {
-                        self.suppress_next_char = !is_non_char_terminal_vk(vk);
-                        return (true, KeyDeferred::None);
-                    }
-                }
-            }
-        }
-
+            && !key_mods.shift;
         let ghostty_key = vk_to_ghostty_key(vk, extended);
         let unshifted = vk_unshifted_codepoint(vk);
         self.last_keydown_ghostty = ghostty_key;
@@ -2586,6 +2157,55 @@ impl WindowState {
         // (excluding Windows AltGr = Ctrl+Alt, which produces printable WM_CHAR text).
         let is_altgr = ctrl && alt;
         let encode_directly = (!is_altgr && (ctrl || alt)) || is_non_char_terminal_vk(vk);
+
+        // Single-lock dispatch collapsing shortcut recording, text-field capture, modal/menu
+        // routing, keybinding matching, copy handling, and direct PTY key encoding into one call.
+        if let Some(code) = key_code
+            && let Some(rt) = &self.runtime
+        {
+            let key_input = if encode_directly && !is_alt_f4 {
+                Some(KeyInput {
+                    action,
+                    key: ghostty_key,
+                    mods,
+                    consumed_mods: Mods::default(),
+                    composing: false,
+                    utf8: String::new(),
+                    unshifted_codepoint: unshifted,
+                })
+            } else {
+                None
+            };
+            match rt.handle_key_down(KeyDownInput {
+                mods: key_mods,
+                key: code,
+                is_macos: false,
+                has_marked_text: false,
+                key_input,
+            }) {
+                KeyOutcome::Consumed => {
+                    self.suppress_next_char = !is_non_char_terminal_vk(vk);
+                    return (true, KeyDeferred::None);
+                }
+                KeyOutcome::RequestPaste { text_only } => {
+                    self.suppress_next_char = !is_non_char_terminal_vk(vk);
+                    return (true, KeyDeferred::PasteClipboard { text_only });
+                }
+                KeyOutcome::TextInput => {
+                    // Printable key for focused text field: let paired WM_CHAR deliver to handle_text_commit.
+                    self.suppress_next_char = false;
+                    return (true, KeyDeferred::None);
+                }
+                KeyOutcome::PassThrough => {}
+            }
+        }
+
+        // Preserve Windows native Alt+F4 single-window close via OS WM_CLOSE (except while recording,
+        // which returned KeyOutcome::Consumed above).
+        if is_alt_f4 {
+            self.suppress_next_char = false;
+            return (false, KeyDeferred::None);
+        }
 
         if encode_directly {
             if let Some(rt) = &self.runtime {
@@ -2671,7 +2291,7 @@ impl WindowState {
 
         let mut utf8 = String::with_capacity(4);
         utf8.push(ch);
-        self.bypass_next_frame_pace = true;
+        self.coord.request_bypass_frame_pace();
 
         if let Some(rt) = &self.runtime {
             // Route to active shortcut recorder / inline tab rename / modal text field FIRST.
@@ -2712,7 +2332,7 @@ impl WindowState {
         let (px, py) = Self::client_pos_px(lparam);
         let (lx, ly) = (px / self.dpi_scale, py / self.dpi_scale);
         self.last_mouse_px = (px, py);
-        self.bypass_next_frame_pace = true;
+        self.coord.request_bypass_frame_pace();
         let bit = match button {
             MouseButton::Left => 1u8,
             MouseButton::Right => 2u8,
@@ -2732,11 +2352,11 @@ impl WindowState {
         if button == MouseButton::Left {
             if pressed {
                 if target == HitTarget::NewTabButton {
-                    let (view_px, cell_px) = self.terminal_metrics_px();
+                    self.sync_viewport_geometry();
                     let started = self
                         .runtime
                         .as_ref()
-                        .is_some_and(|rt| rt.begin_new_tab_press(view_px, cell_px));
+                        .is_some_and(|rt| rt.begin_new_tab_press());
                     self.sync_status_anim_timer();
                     if started {
                         self.new_tab_press_captured = true;
@@ -2745,25 +2365,12 @@ impl WindowState {
                     return MouseDeferred::None;
                 }
                 if !matches!(target, HitTarget::Terminal) {
-                    let target_banner = match &target {
-                        HitTarget::Tab(tid) => {
-                            self.dragging_tab_id = Some(tid.clone());
-                            self.runtime
-                                .as_ref()
-                                .is_some_and(|rt| rt.tab_has_exit_banner(tid))
-                        }
-                        HitTarget::PopoverItem(PopoverAction::SelectWorkspace(ws_id)) => self
-                            .runtime
-                            .as_ref()
-                            .is_some_and(|rt| rt.workspace_target_tab_has_exit_banner(ws_id)),
-                        HitTarget::PopoverItem(PopoverAction::CreateWorkspace)
-                        | HitTarget::EmptyStateNewTab
-                        | HitTarget::NewTabButton => false,
-                        _ => self.has_exit_banner(),
-                    };
-                    let (view_px, cell_px) = self.terminal_metrics_px_for_banner(target_banner);
+                    if let HitTarget::Tab(tid) = &target {
+                        self.dragging_tab_id = Some(tid.clone());
+                    }
+                    self.sync_viewport_geometry();
                     if let Some(rt) = &self.runtime {
-                        rt.handle_hit_target(target, view_px, cell_px);
+                        rt.handle_hit_target(target);
                     }
                     return MouseDeferred::None;
                 }
@@ -2771,9 +2378,9 @@ impl WindowState {
                 if self.last_chrome.popover.is_some()
                     || self.last_chrome.inline_tab_rename.is_some()
                 {
-                    let (view_px, cell_px) = self.terminal_metrics_px();
+                    self.sync_viewport_geometry();
                     if let Some(rt) = &self.runtime {
-                        rt.handle_hit_target(HitTarget::Terminal, view_px, cell_px);
+                        rt.handle_hit_target(HitTarget::Terminal);
                     }
                 }
                 self.terminal_mouse_captured = true;
@@ -2787,9 +2394,9 @@ impl WindowState {
                 {
                     let was_captured = self.new_tab_press_captured;
                     self.new_tab_press_captured = false;
-                    let (view_px, cell_px) = self.terminal_metrics_px();
+                    self.sync_viewport_geometry();
                     if let Some(rt) = &self.runtime {
-                        let _ = rt.end_new_tab_press(target, view_px, cell_px);
+                        let _ = rt.end_new_tab_press(target);
                     }
                     self.sync_status_anim_timer();
                     return if was_captured {
@@ -2833,9 +2440,9 @@ impl WindowState {
             }
             if !matches!(target, HitTarget::Terminal) {
                 if matches!(target, HitTarget::ContextMenuBackdrop) {
-                    let (view_px, cell_px) = self.terminal_metrics_px();
+                    self.sync_viewport_geometry();
                     if let Some(rt) = &self.runtime {
-                        rt.handle_hit_target(target, view_px, cell_px);
+                        rt.handle_hit_target(target);
                     }
                     if button != MouseButton::Right
                         || !self.last_chrome.terminal_viewport.contains(lx, ly)
@@ -2848,9 +2455,9 @@ impl WindowState {
             } else if self.last_chrome.popover.is_some()
                 || self.last_chrome.inline_tab_rename.is_some()
             {
-                let (view_px, cell_px) = self.terminal_metrics_px();
+                self.sync_viewport_geometry();
                 if let Some(rt) = &self.runtime {
-                    rt.handle_hit_target(HitTarget::Terminal, view_px, cell_px);
+                    rt.handle_hit_target(HitTarget::Terminal);
                 }
             }
         } else if self.mouse_buttons_down == 0 && self.terminal_mouse_captured {
@@ -2903,7 +2510,8 @@ impl WindowState {
             && (self.terminal_mouse_captured || matches!(hit, HitTarget::Terminal))
         {
             self.forward_terminal_mouse(MouseAction::Motion, None, px, py);
-        } else if (self.hand_cursor_active || !self.last_chrome.hovered_url_spans.is_empty())
+        } else if (self.coord.hand_cursor_active()
+            || !self.last_chrome.hovered_url_spans.is_empty())
             && let Some(rt) = &self.runtime
         {
             rt.clear_url_hover();
@@ -2951,7 +2559,7 @@ impl WindowState {
             .is_some_and(|rt| rt.is_active_mouse_or_alt_screen());
         match classify_win_wheel_scroll(
             delta,
-            self.config.smooth_scroll,
+            self.coord.config().smooth_scroll,
             mouse_or_alt,
             lines_per_notch,
             cell_h_px,
@@ -3120,71 +2728,84 @@ fn apply_mouse_deferred(hwnd: HWND, deferred: MouseDeferred) {
     }
 }
 
-fn dispatch_wake(hwnd: HWND) {
-    let Some(deferred) = (unsafe { with_state_mut(hwnd, |state| state.handle_wake()) }) else {
-        return;
-    };
+/// Executes deferred [`HostEffects`] strictly outside any `RefCell<WindowState>` borrow
+/// so re-entrant Win32 calls (`SetWindowPos`, `ShowWindow`, `WM_SETICON`, clipboard, shell)
+/// can never trip a borrow conflict (ADR-0001 Phase 3).
+fn set_dwm_dark_mode(hwnd: HWND, is_dark: bool) {
+    let dark_val: BOOL = BOOL(if is_dark { 1 } else { 0 });
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_val as *const BOOL as *const c_void,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+    }
+}
 
-    if let Some(hand) = deferred.cursor_update {
-        apply_client_cursor(hand);
-    }
-    for text in deferred.clipboard_texts {
-        write_clipboard_text(hwnd, &text);
-    }
-    for path in deferred.open_paths {
-        open_path_in_shell(hwnd, &path);
-    }
-    for url in deferred.external_urls {
-        if let Err(err) = open_external_url(&url) {
-            tracing::warn!(url = %url, error = %err, "failed to open external URL");
-        }
-    }
-    for path in deferred.open_local_paths {
-        if let Err(err) = crate::window_state::open_local_path(&path) {
-            tracing::warn!(path = %path.display(), error = %err, "failed to open local path");
-        }
-    }
-    if deferred.request_font_list {
-        let fonts = enumerate_monospace_fonts();
-        unsafe {
-            with_state_ref(hwnd, |state| {
-                if let Some(rt) = &state.runtime {
-                    rt.set_available_fonts(fonts);
+fn apply_host_effects_at_depth_0(hwnd: HWND, effects: HostEffects) {
+    for effect in effects {
+        match effect {
+            HostEffect::SetCursorHand(hand) => {
+                unsafe {
+                    with_state_mut(hwnd, |state| {
+                        let _ = state.coord.set_hand_cursor_active(hand);
+                    });
                 }
-            });
-        }
-    }
-    if deferred.request_all_font_list {
-        let rt_opt = unsafe { with_state_ref(hwnd, |state| state.runtime.clone()).flatten() };
-        if let Some(rt) = rt_opt {
-            let hwnd_raw = hwnd.0 as usize;
-            let _ = std::thread::Builder::new()
-                .name("dorat-win-fonts".to_string())
-                .spawn(move || {
-                    let fonts = enumerate_all_fonts();
-                    rt.set_available_all_fonts(fonts);
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(hwnd_raw as *mut c_void)),
-                            WM_WAKE,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                });
-        }
-    }
-    if deferred.bell {
-        system_bell();
-    }
-    for op in deferred.notification_ops {
-        match op {
-            NotificationOp::Deliver {
+                apply_client_cursor(hand);
+            }
+            HostEffect::CopyClipboard(text) => write_clipboard_text(hwnd, &text),
+            HostEffect::OpenConfigFile(path) => open_path_in_shell(hwnd, &path),
+            HostEffect::OpenExternalUrl(url) => {
+                if let Err(err) = open_external_url(&url) {
+                    tracing::warn!(url = %url, error = %err, "failed to open external URL");
+                }
+            }
+            HostEffect::OpenLocalPath(path) => {
+                if let Err(err) = crate::window_state::open_local_path(&path) {
+                    tracing::warn!(path = %path.display(), error = %err, "failed to open local path");
+                }
+            }
+            HostEffect::RequestFontList => {
+                let fonts = enumerate_monospace_fonts();
+                unsafe {
+                    with_state_ref(hwnd, |state| {
+                        if let Some(rt) = &state.runtime {
+                            rt.set_available_fonts(fonts);
+                        }
+                    });
+                }
+            }
+            HostEffect::RequestAllFontList => {
+                let rt_opt =
+                    unsafe { with_state_ref(hwnd, |state| state.runtime.clone()).flatten() };
+                if let Some(rt) = rt_opt {
+                    let hwnd_raw = hwnd.0 as usize;
+                    let _ = std::thread::Builder::new()
+                        .name("dorat-win-fonts".to_string())
+                        .spawn(move || {
+                            let fonts = enumerate_all_fonts();
+                            rt.set_available_all_fonts(fonts);
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(hwnd_raw as *mut c_void)),
+                                    WM_WAKE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        });
+                }
+            }
+            HostEffect::Bell => system_bell(),
+            HostEffect::Notify {
+                tab_id: _,
                 title,
                 subtitle,
                 body,
                 slot_id,
             } => {
+                tracing::info!(%title, %body, slot_id = ?slot_id, "desktop notification");
                 notifications::deliver_notification(
                     hwnd,
                     &title,
@@ -3193,46 +2814,98 @@ fn dispatch_wake(hwnd: HWND) {
                     slot_id.as_deref(),
                 );
             }
-            NotificationOp::Withdraw(slots) => {
+            HostEffect::WithdrawNotifications(slots) => {
                 notifications::withdraw_notifications(hwnd, &slots);
             }
+            HostEffect::ApplyMinWindowSize(_) => enforce_min_window_size_if_needed(hwnd),
+            HostEffect::ApplyWindowOpacity(_) => {
+                // Windows keeps WS_EX_NOREDIRECTIONBITMAP permanently; opacity is shader-driven.
+            }
+            HostEffect::ApplyDwmDarkMode => {
+                let is_dark = unsafe {
+                    with_state_ref(hwnd, |state| {
+                        resolve_theme_spec(&state.coord.config().theme, true, &[]).is_dark()
+                    })
+                };
+                if let Some(is_dark) = is_dark {
+                    set_dwm_dark_mode(hwnd, is_dark);
+                }
+            }
+            HostEffect::SyncViewportResize { has_exit_banner: _ } => unsafe {
+                with_state_mut(hwnd, |state| {
+                    if state.coord.preview_font_family().is_none() {
+                        state.sync_viewport_geometry();
+                        let (view_px, cell_px) = state.terminal_metrics_px();
+                        if let Some(rt) = &state.runtime {
+                            rt.on_window_resize(view_px, cell_px);
+                        }
+                    }
+                });
+            },
+            HostEffect::ParkRemoteTransport => {
+                let rt = unsafe { with_state_ref(hwnd, |state| state.runtime.clone()).flatten() };
+                if let Some(rt) = rt {
+                    rt.park_remote();
+                }
+            }
+            HostEffect::SwitchToRemote { url, password } => {
+                apply_switch_to_remote(hwnd, url, password);
+            }
+            HostEffect::SwitchToLocal { switch_seq } => {
+                apply_switch_to_local(hwnd, switch_seq);
+            }
+            HostEffect::RebuildNativeMenus => {
+                // Windows has no native OS menu bar; no-op.
+            }
+            HostEffect::OpenNewWindow => {
+                // Strict single-window foreground GUI: raise/focus existing window instead of spawning a 2nd.
+                focus_window(hwnd);
+            }
+            HostEffect::MinimizeWindow => unsafe {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            },
+            HostEffect::QuitApp => close_all_windows(),
+            HostEffect::CloseWindow => unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            },
+            HostEffect::SyncAppIcon => sync_window_taskbar_icon(hwnd),
         }
     }
-    if deferred.park_remote {
-        let rt = unsafe { with_state_ref(hwnd, |state| state.runtime.clone()).flatten() };
-        if let Some(rt) = rt {
-            rt.park_remote();
-        }
+}
+
+fn dispatch_wake(hwnd: HWND) {
+    // Dekker-safe SeqCst store BEFORE draining actions and reading monotonic `dirty_gen`.
+    let Some(plan) = (unsafe {
+        with_state_mut(hwnd, |state| {
+            state.wake_pending.store(false, Ordering::SeqCst);
+            let actions = match &state.runtime {
+                Some(rt) => rt.poll_actions(),
+                None => Vec::new(),
+            };
+            state.coord.plan_wake(actions, state.cell_size_dip())
+        })
+    }) else {
+        return;
+    };
+
+    apply_host_effects_at_depth_0(hwnd, plan.pre_effects);
+
+    if let Some(font_work) = plan.font_work {
+        let font_effects =
+            unsafe { with_state_mut(hwnd, |state| state.execute_font_work(font_work)) }
+                .unwrap_or_default();
+        apply_host_effects_at_depth_0(hwnd, font_effects);
     }
-    if let Some((url, password)) = deferred.switch_to_remote {
-        apply_switch_to_remote(hwnd, url, password);
-    }
-    if deferred.switch_to_local {
-        apply_switch_to_local(hwnd);
-    }
-    if deferred.open_new_window {
-        // Strict single-window foreground GUI: raise/focus existing window instead of spawning a 2nd.
-        focus_window(hwnd);
-    }
-    if deferred.minimize_self {
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_MINIMIZE);
-        }
-    }
-    if deferred.quit_all {
-        close_all_windows();
+
+    apply_host_effects_at_depth_0(hwnd, plan.post_effects);
+    if plan.exits {
         return;
     }
-    if deferred.close_self {
-        unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-        }
-        return;
-    }
-    if deferred.enforce_min_size {
-        enforce_min_window_size_if_needed(hwnd);
-    }
+
     sync_window_taskbar_icon(hwnd);
+    let render_effects = unsafe { with_state_mut(hwnd, |state| state.render_if_needed(false)) }
+        .unwrap_or_default();
+    apply_host_effects_at_depth_0(hwnd, render_effects);
 }
 
 fn dispatch_timer(hwnd: HWND, timer_id: usize) {
@@ -3247,26 +2920,25 @@ fn dispatch_timer(hwnd: HWND, timer_id: usize) {
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_SYNC_HOLD);
             }
-            let banner_appeared = unsafe {
+            let effects = unsafe {
                 with_state_mut(hwnd, |state| {
                     state.sync_hold_timer_armed = false;
+                    let _ = state.coord.on_timer(TimerKind::SyncHold, None, None);
                     state.render_if_needed(false)
                 })
-                .unwrap_or(false)
+                .unwrap_or_default()
             };
-            if banner_appeared {
-                enforce_min_window_size_if_needed(hwnd);
-            }
+            apply_host_effects_at_depth_0(hwnd, effects);
         }
         TIMER_OCCLUSION => {
-            let banner_appeared = unsafe {
+            let effects = unsafe {
                 with_state_mut(hwnd, |state| {
                     if state.renderer.is_none() {
                         if state.rebuild_renderer() {
                             state.disarm_occlusion_timer();
                             return state.render_if_needed(true);
                         }
-                        return false;
+                        return HostEffects::new();
                     }
                     let outcome = state
                         .renderer
@@ -3274,11 +2946,11 @@ fn dispatch_timer(hwnd: HWND, timer_id: usize) {
                         .expect("renderer checked above")
                         .test_occlusion();
                     match outcome {
-                        PresentOutcome::Occluded => false,
+                        PresentOutcome::Occluded => HostEffects::new(),
                         PresentOutcome::Presented => {
                             state.disarm_occlusion_timer();
                             state.reconcile_power_immediate();
-                            state.needs_surface_repaint = true;
+                            state.coord.mark_needs_surface_repaint();
                             state.render_if_needed(true)
                         }
                         PresentOutcome::DeviceLost => {
@@ -3287,16 +2959,14 @@ fn dispatch_timer(hwnd: HWND, timer_id: usize) {
                                 state.render_if_needed(true)
                             } else {
                                 state.arm_occlusion_timer();
-                                false
+                                HostEffects::new()
                             }
                         }
                     }
                 })
-                .unwrap_or(false)
+                .unwrap_or_default()
             };
-            if banner_appeared {
-                enforce_min_window_size_if_needed(hwnd);
-            }
+            apply_host_effects_at_depth_0(hwnd, effects);
         }
         TIMER_SAVE_GEOMETRY => {
             unsafe {
@@ -3308,6 +2978,10 @@ fn dispatch_timer(hwnd: HWND, timer_id: usize) {
                 let _ = KillTimer(Some(hwnd), TIMER_STATUS_ANIM);
                 with_state_mut(hwnd, |state| {
                     state.status_anim_timer_armed = false;
+                    let seq = state.status_anim_seq;
+                    let _ = state
+                        .coord
+                        .on_timer(TimerKind::StatusAnim { seq }, None, None);
                 });
             }
             // P0-2: Drain `poll_actions()` (which ticks modal / `+` long-press timers and
@@ -3321,16 +2995,18 @@ fn dispatch_timer(hwnd: HWND, timer_id: usize) {
             }
         }
         TIMER_FRAME_PACE => {
-            let banner_appeared = unsafe {
+            let effects = unsafe {
                 with_state_mut(hwnd, |state| {
                     state.disarm_frame_pace_timer();
+                    let seq = state.frame_pace_seq;
+                    let _ = state
+                        .coord
+                        .on_timer(TimerKind::FramePace { seq }, None, None);
                     state.render_if_needed(false)
                 })
-                .unwrap_or(false)
+                .unwrap_or_default()
             };
-            if banner_appeared {
-                enforce_min_window_size_if_needed(hwnd);
-            }
+            apply_host_effects_at_depth_0(hwnd, effects);
         }
         _ => {}
     }
@@ -3422,7 +3098,7 @@ unsafe extern "system" fn wnd_proc(
             let hit = (lparam.0 & 0xFFFF) as u16 as isize;
             if hit == HTCLIENT {
                 let hand = unsafe {
-                    with_state_ref(hwnd, |state| state.hand_cursor_active).unwrap_or(false)
+                    with_state_ref(hwnd, |state| state.coord.hand_cursor_active()).unwrap_or(false)
                 };
                 apply_client_cursor(hand);
                 LRESULT(1)
@@ -3434,8 +3110,7 @@ unsafe extern "system" fn wnd_proc(
             let reset_cursor = unsafe {
                 with_state_mut(hwnd, |state| {
                     state.tracking_client_mouse = false;
-                    let was_hand = state.hand_cursor_active;
-                    state.hand_cursor_active = false;
+                    let was_hand = state.coord.set_hand_cursor_active(false);
                     if let Some(rt) = &state.runtime {
                         rt.set_hovered_target(None);
                         rt.clear_url_hover();
@@ -3509,13 +3184,11 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             enforce_min_window_size_if_needed(hwnd);
-            let banner_appeared = unsafe {
+            let effects = unsafe {
                 with_state_mut(hwnd, |state| state.finish_dpi_change_after_resize())
-                    .unwrap_or(false)
+                    .unwrap_or_default()
             };
-            if banner_appeared {
-                enforce_min_window_size_if_needed(hwnd);
-            }
+            apply_host_effects_at_depth_0(hwnd, effects);
             sync_window_taskbar_icon(hwnd);
             LRESULT(0)
         }
@@ -3528,26 +3201,22 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_EXITSIZEMOVE => {
-            let banner_appeared = unsafe {
+            let effects = unsafe {
                 with_state_mut(hwnd, |state| {
                     state.in_size_move = false;
                     state.schedule_geometry_save();
                     state.render_if_needed(false)
                 })
-                .unwrap_or(false)
+                .unwrap_or_default()
             };
-            if banner_appeared {
-                enforce_min_window_size_if_needed(hwnd);
-            }
+            apply_host_effects_at_depth_0(hwnd, effects);
             LRESULT(0)
         }
         WM_SIZE => {
-            let banner_appeared = unsafe {
-                with_state_mut(hwnd, |state| state.handle_size(wparam, lparam)).unwrap_or(false)
+            let effects = unsafe {
+                with_state_mut(hwnd, |state| state.handle_size(wparam, lparam)).unwrap_or_default()
             };
-            if banner_appeared {
-                enforce_min_window_size_if_needed(hwnd);
-            }
+            apply_host_effects_at_depth_0(hwnd, effects);
             LRESULT(0)
         }
         WM_PAINT => {
@@ -3555,19 +3224,17 @@ unsafe extern "system" fn wnd_proc(
             unsafe {
                 let _ = BeginPaint(hwnd, &mut ps);
             }
-            let banner_appeared = unsafe {
+            let effects = unsafe {
                 with_state_mut(hwnd, |state| {
-                    state.needs_surface_repaint = true;
+                    state.coord.mark_needs_surface_repaint();
                     state.render_if_needed(true)
                 })
-                .unwrap_or(false)
+                .unwrap_or_default()
             };
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
             }
-            if banner_appeared {
-                enforce_min_window_size_if_needed(hwnd);
-            }
+            apply_host_effects_at_depth_0(hwnd, effects);
             LRESULT(0)
         }
         WM_WAKE => {
@@ -3578,42 +3245,40 @@ unsafe extern "system" fn wnd_proc(
             dispatch_single_instance_cmds(hwnd);
             LRESULT(0)
         }
+        WM_LOCAL_SWITCH_DONE => {
+            dispatch_local_switch_done(hwnd);
+            LRESULT(0)
+        }
         WM_TIMER => {
             dispatch_timer(hwnd, wparam.0);
             LRESULT(0)
         }
         WM_SETFOCUS => {
-            let banner_appeared = unsafe {
-                with_state_mut(hwnd, |state| state.handle_focus(true)).unwrap_or(false)
+            let effects = unsafe {
+                with_state_mut(hwnd, |state| state.handle_focus(true)).unwrap_or_default()
             };
-            if banner_appeared {
-                enforce_min_window_size_if_needed(hwnd);
-            }
+            apply_host_effects_at_depth_0(hwnd, effects);
             LRESULT(0)
         }
         WM_KILLFOCUS => {
-            let banner_appeared = unsafe {
-                with_state_mut(hwnd, |state| state.handle_focus(false)).unwrap_or(false)
+            let effects = unsafe {
+                with_state_mut(hwnd, |state| state.handle_focus(false)).unwrap_or_default()
             };
-            if banner_appeared {
-                enforce_min_window_size_if_needed(hwnd);
-            }
+            apply_host_effects_at_depth_0(hwnd, effects);
             LRESULT(0)
         }
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) != 0 && ((wparam.0 >> 16) & 0xFFFF) == 0;
-            let banner_appeared = unsafe {
+            let effects = unsafe {
                 with_state_mut(hwnd, |state| {
                     if active {
                         state.reconcile_power_immediate();
                     }
                     state.handle_focus(active)
                 })
-                .unwrap_or(false)
+                .unwrap_or_default()
             };
-            if banner_appeared {
-                enforce_min_window_size_if_needed(hwnd);
-            }
+            apply_host_effects_at_depth_0(hwnd, effects);
             sync_window_taskbar_icon(hwnd);
             LRESULT(0)
         }
@@ -3653,7 +3318,7 @@ unsafe extern "system" fn wnd_proc(
             if !paths.is_empty() {
                 unsafe {
                     with_state_mut(hwnd, |state| {
-                        state.bypass_next_frame_pace = true;
+                        state.coord.request_bypass_frame_pace();
                         if let Some(rt) = &state.runtime {
                             rt.handle_dropped_files(paths);
                         }
@@ -3669,9 +3334,11 @@ unsafe extern "system" fn wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_IME_COMPOSITION => {
-            let handled = unsafe {
-                with_state_mut(hwnd, |state| state.handle_ime_composition(lparam)).unwrap_or(false)
+            let (handled, effects) = unsafe {
+                with_state_mut(hwnd, |state| state.handle_ime_composition(lparam))
+                    .unwrap_or((false, HostEffects::new()))
             };
+            apply_host_effects_at_depth_0(hwnd, effects);
             if handled {
                 LRESULT(0)
             } else {
@@ -3679,16 +3346,18 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         WM_IME_ENDCOMPOSITION => {
-            unsafe {
+            let effects = unsafe {
                 with_state_mut(hwnd, |state| {
                     state.ime_preedit = None;
                     if let Some(rt) = &state.runtime {
                         let _ = rt.clear_text_preedit();
                     }
-                    state.needs_surface_repaint = true;
-                    let _ = state.render_if_needed(true);
-                });
-            }
+                    state.coord.mark_needs_surface_repaint();
+                    state.render_if_needed(true)
+                })
+                .unwrap_or_default()
+            };
+            apply_host_effects_at_depth_0(hwnd, effects);
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -3698,12 +3367,11 @@ unsafe extern "system" fn wnd_proc(
             };
             match deferred {
                 KeyDeferred::None => {}
-                KeyDeferred::CopyClipboard(text) => write_clipboard_text(hwnd, &text),
                 KeyDeferred::PasteClipboard { text_only } => {
                     if let Some(payload) = read_clipboard_payload(hwnd, text_only) {
                         unsafe {
                             with_state_mut(hwnd, |state| {
-                                state.bypass_next_frame_pace = true;
+                                state.coord.request_bypass_frame_pace();
                                 if let Some(rt) = &state.runtime {
                                     match payload {
                                         WinClipboardPayload::Text(text) => {
@@ -3871,7 +3539,7 @@ unsafe extern "system" fn wnd_proc(
                         && let Some(rt) = &state.runtime
                         && !rt.is_remote()
                     {
-                        rt.request_quit_app();
+                        rt.execute(WindowCommand::QuitGui);
                         return true;
                     }
                     state.flush_geometry_save();

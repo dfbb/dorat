@@ -26,11 +26,8 @@ use dorat_core::keybindings::KeyMods;
 use dorat_core::power::PowerTier;
 use dorat_core::protocol::{
     ClientControl, ClientKind, PROTOCOL_VERSION, ProtocolError, RemoteHostConfig,
-    RemoteHostConfigPatch, RemoteTunnelState, ResizeReason, ServerControl, SnapshotPhase,
-    TabGridSize, TunnelLogEntry, WireFrame,
-};
-use dorat_core::remote_store::{
-    clear_remembered_remote_url, load_remembered_remote_url, save_remembered_remote_url,
+    RemoteTunnelState, ResizeReason, ServerControl, SnapshotPhase, TabGridSize, TunnelLogEntry,
+    ValidatedHostConfigPatch, WireFrame,
 };
 use dorat_core::security::MIN_REMOTE_PASSWORD_LEN;
 use dorat_core::theme::{
@@ -47,8 +44,9 @@ use dorat_vt::{
 use thiserror::Error;
 
 use crate::chrome::{
-    ChromeLayout, ChromeViewState, HitTarget, PlatformChrome, PopoverKind,
-    TERMINAL_TOP_PADDING_PT, TopBarMetrics, UiMetrics, max_visible_ssh_hosts,
+    ChromeLayout, ChromeViewState, EXIT_BANNER_HEIGHT, HitTarget, PlatformChrome, PopoverKind,
+    TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics,
+    UiMetrics, ViewportGeometry, max_visible_ssh_hosts,
 };
 use crate::content_processor::{
     ContentAction, ContentMatch, LocalFileContext, LogicalLineCache, is_safe_external_url,
@@ -59,7 +57,7 @@ use crate::modals::{
     ActiveModal, ContextMenuAction, ContextMenuKind, ContextMenuState, FontBrowserTarget,
     InlineTabRename, ModalLayoutInput, RemoteLoginReturn, RemoteStopReason, SettingsCategory,
     SettingsFields, ThemeFilter, build_theme_swatches,
-    compute_context_menu_layout_with_workspaces, compute_modal_layout, confirm_quit_remaining_secs,
+    compute_context_menu_layout, compute_modal_layout, confirm_quit_remaining_secs,
 };
 use crate::render_scene::{
     SceneFrame, SceneRenderOpts, UiFontMetrics, build_scene_with_opts, cursor_alpha_at,
@@ -88,8 +86,6 @@ const DEFAULT_CONTINUATION_MAX_BYTES: usize = 65536;
 pub struct NewTabPressState {
     pub deadline: Instant,
     pub triggered_long_press: bool,
-    pub view_px: (f32, f32),
-    pub cell_px: (f32, f32),
 }
 
 #[derive(Debug, Clone)]
@@ -138,17 +134,101 @@ pub enum ClientViewError {
 }
 
 /// Side effects emitted synchronously by `WindowSessionView` state transitions.
+#[must_use]
 #[derive(Debug, Default)]
 pub struct ViewEffects {
     pub outbound: Vec<WireFrame>,
     pub actions: Vec<ClientAction>,
+    pub runtime_ops: Vec<crate::view_input::RuntimeOp>,
 }
 
 impl ViewEffects {
+    pub fn merge(&mut self, other: ViewEffects) {
+        self.outbound.extend(other.outbound);
+        self.actions.extend(other.actions);
+        self.runtime_ops.extend(other.runtime_ops);
+    }
+
     fn push_control(&mut self, msg: &ClientControl) {
         if let Ok(frame) = WireFrame::client_control(msg) {
             self.outbound.push(frame);
         }
+    }
+}
+
+/// Private mutual-exclusion coordinator owning all transient window overlays.
+#[derive(Debug, Default)]
+pub(crate) struct OverlayCoordinator {
+    active_modal: ActiveModal,
+    active_popover: PopoverKind,
+    context_menu: Option<ContextMenuState>,
+    inline_tab_rename: Option<InlineTabRename>,
+}
+
+impl OverlayCoordinator {
+    pub(crate) fn modal(&self) -> &ActiveModal {
+        &self.active_modal
+    }
+
+    pub(crate) fn modal_mut(&mut self) -> &mut ActiveModal {
+        &mut self.active_modal
+    }
+
+    pub(crate) fn replace_modal(&mut self, next: ActiveModal) -> ActiveModal {
+        if next.is_open() {
+            self.active_popover = PopoverKind::None;
+            self.context_menu = None;
+            self.inline_tab_rename = None;
+        }
+        std::mem::replace(&mut self.active_modal, next)
+    }
+
+    pub(crate) fn popover(&self) -> PopoverKind {
+        self.active_popover
+    }
+
+    pub(crate) fn set_popover(&mut self, kind: PopoverKind) {
+        self.active_popover = kind;
+        if kind != PopoverKind::None {
+            self.context_menu = None;
+            self.inline_tab_rename = None;
+        }
+    }
+
+    pub(crate) fn context_menu(&self) -> Option<&ContextMenuState> {
+        self.context_menu.as_ref()
+    }
+
+    pub(crate) fn context_menu_mut(&mut self) -> Option<&mut ContextMenuState> {
+        self.context_menu.as_mut()
+    }
+
+    pub(crate) fn open_context_menu(&mut self, menu: ContextMenuState) {
+        self.active_popover = PopoverKind::None;
+        self.inline_tab_rename = None;
+        self.context_menu = Some(menu);
+    }
+
+    pub(crate) fn take_context_menu(&mut self) -> Option<ContextMenuState> {
+        self.context_menu.take()
+    }
+
+    pub(crate) fn inline_tab_rename(&self) -> Option<&InlineTabRename> {
+        self.inline_tab_rename.as_ref()
+    }
+
+    pub(crate) fn inline_tab_rename_mut(&mut self) -> Option<&mut InlineTabRename> {
+        self.inline_tab_rename.as_mut()
+    }
+
+    pub(crate) fn open_inline_rename(&mut self, rename: InlineTabRename) {
+        self.active_popover = PopoverKind::None;
+        self.context_menu = None;
+        self.inline_tab_rename = Some(rename);
+    }
+
+    pub(crate) fn take_inline_rename(&mut self) -> Option<InlineTabRename> {
+        self.inline_tab_rename.take()
     }
 }
 
@@ -494,10 +574,7 @@ pub struct WindowSessionView {
     pub ui_cell_w: f32,
     pub ui_cell_h: f32,
     pub ui_font_metrics: Arc<UiFontMetrics>,
-    pub active_popover: PopoverKind,
-    pub active_modal: ActiveModal,
-    pub inline_tab_rename: Option<InlineTabRename>,
-    pub context_menu: Option<ContextMenuState>,
+    pub(crate) overlays: OverlayCoordinator,
     pub pending_delete_workspace: Option<WorkspaceId>,
     pub icon_picker_workspace: Option<WorkspaceId>,
     pub pending_stop_server_confirm: bool,
@@ -521,8 +598,9 @@ pub struct WindowSessionView {
     attachment_request_to_batch: HashMap<u64, (u64, usize)>,
     ui_metrics_measured_for_size: Option<f32>,
     extra_theme_dirs: Vec<PathBuf>,
+    config_path: Option<PathBuf>,
     state_dir: PathBuf,
-    has_viewport_metrics: bool,
+    viewport_geometry: Option<ViewportGeometry>,
     pending_auto_attached_tab_id: Option<TabId>,
     pending_new_tab: Option<(WorkspaceId, HashSet<TabId>)>,
     terminal_ime_active: bool,
@@ -534,10 +612,6 @@ pub struct WindowSessionView {
     last_remote_connect_failed: Option<(String, String, String, bool, bool, Option<RemoteLoginReturn>)>,
     last_remote_login_draft: Option<(String, bool)>,
     pending_remember_choice: Option<(Option<String>, bool)>,
-    last_view_px: (f32, f32),
-    last_view_has_exit_banner: bool,
-    last_view_banner_scale: f32,
-    last_cell_px: (f32, f32),
     last_win_size: (f32, f32),
     last_terminal_viewport_origin: (f32, f32),
     last_sent_resize: Option<(TabId, u16, u16, u32, u32)>,
@@ -638,10 +712,10 @@ impl WindowSessionView {
             ui_cell_w: ui_metrics.char_w,
             ui_cell_h: ui_metrics.cell_h,
             ui_font_metrics: Arc::new(UiFontMetrics::fallback(ui_metrics.char_w, ui_metrics.cell_h)),
-            active_popover: PopoverKind::None,
-            active_modal,
-            inline_tab_rename: None,
-            context_menu: None,
+            overlays: OverlayCoordinator {
+                active_modal,
+                ..OverlayCoordinator::default()
+            },
             pending_delete_workspace: None,
             icon_picker_workspace: None,
             pending_stop_server_confirm: false,
@@ -664,8 +738,9 @@ impl WindowSessionView {
             attachment_request_to_batch: HashMap::new(),
             ui_metrics_measured_for_size: None,
             extra_theme_dirs: Vec::new(),
+            config_path: None,
             state_dir: dorat_core::state_dir(),
-            has_viewport_metrics: false,
+            viewport_geometry: None,
             pending_auto_attached_tab_id: None,
             pending_new_tab: None,
             terminal_ime_active: false,
@@ -677,10 +752,6 @@ impl WindowSessionView {
             last_remote_connect_failed: None,
             last_remote_login_draft: None,
             pending_remember_choice: None,
-            last_view_px: (1024.0, 720.0),
-            last_view_has_exit_banner: false,
-            last_view_banner_scale: 1.0,
-            last_cell_px: (8.0, 16.0),
             last_win_size: (1040.0, 680.0),
             last_terminal_viewport_origin: (
                 crate::chrome::TERMINAL_SIDE_PADDING_PT,
@@ -719,6 +790,7 @@ impl WindowSessionView {
     /// Updates extra theme directories from `config_path` (`config_path.parent()/themes`)
     /// and re-applies the local theme.
     pub fn set_config_path(&mut self, config_path: &Path) {
+        self.config_path = Some(config_path.to_path_buf());
         self.extra_theme_dirs.clear();
         if let Some(parent) = config_path
             .parent()
@@ -727,6 +799,10 @@ impl WindowSessionView {
             self.extra_theme_dirs.push(parent.join("themes"));
         }
         self.reapply_local_theme();
+    }
+
+    pub(crate) fn config_path(&self) -> Option<&Path> {
+        self.config_path.as_deref()
     }
 
     pub fn extra_theme_dirs(&self) -> &[PathBuf] {
@@ -761,18 +837,19 @@ impl WindowSessionView {
     }
 
     pub fn hello_frame(&self) -> WireFrame {
-        let initial_attach_size = if self.has_viewport_metrics && self.client_kind.is_desktop() {
-            let (cols, rows, cell_w_px, cell_h_px) =
-                self.compute_desktop_resize(self.last_view_px, self.last_cell_px);
-            Some(TabGridSize {
-                cols,
-                rows,
-                cell_w_px,
-                cell_h_px,
-            })
-        } else {
-            None
-        };
+        let initial_attach_size =
+            if self.viewport_geometry.is_some() && self.client_kind.is_desktop() {
+                let (cols, rows, cell_w_px, cell_h_px) =
+                    self.compute_grid_for_banner(self.active_tab_has_exit_banner());
+                Some(TabGridSize {
+                    cols,
+                    rows,
+                    cell_w_px,
+                    cell_h_px,
+                })
+            } else {
+                None
+            };
         WireFrame::client_control(&ClientControl::Hello {
             protocol_version: PROTOCOL_VERSION,
             client_kind: self.client_kind,
@@ -819,7 +896,7 @@ impl WindowSessionView {
     /// viewed workspace, scaled by the active [`PowerTier`].
     pub fn active_animation_interval_ms(&self) -> Option<u64> {
         let scale = self.power_tier.targets().status_anim_scale;
-        let renaming_id = self.inline_tab_rename.as_ref().map(|r| r.tab_id.as_str());
+        let renaming_id = self.overlays.inline_tab_rename().map(|r| r.tab_id.as_str());
         let mut min_step: Option<u64> = None;
         for tab in self.viewed_workspace_tab_metas() {
             if renaming_id == Some(tab.id.as_str()) {
@@ -844,10 +921,10 @@ impl WindowSessionView {
     fn cursor_blink_active(&self) -> bool {
         if self.local_config.cursor_blink == CursorBlinkMode::Off
             || !self.focused
-            || self.active_modal.is_open()
-            || self.active_popover != PopoverKind::None
-            || self.context_menu.is_some()
-            || self.inline_tab_rename.is_some()
+            || self.overlays.modal().is_open()
+            || self.overlays.popover() != PopoverKind::None
+            || self.overlays.context_menu().is_some()
+            || self.overlays.inline_tab_rename().is_some()
         {
             return false;
         }
@@ -923,31 +1000,6 @@ impl WindowSessionView {
                     .or_else(|| ws.tab_ids.first().map(String::as_str))
             });
         target_tab.is_some_and(|tid| self.tab_has_exit_banner(tid))
-    }
-
-    fn exit_banner_height_in_view_units(&self) -> f32 {
-        // macOS callers supply `view_px` in logical points (`1.0`); Windows callers supply
-        // physical pixels (`dpi_scale`).
-        self.metrics.exit_banner_h_pt * self.last_view_banner_scale
-    }
-
-    /// Adjusts `last_view_px` to reflect `target_has_banner` so keyboard/internal tab & workspace
-    /// switches never inherit a stale exit-banner height from the previously active tab.
-    pub fn viewport_metrics_for_banner(&self, target_has_banner: bool) -> ((f32, f32), (f32, f32)) {
-        let mut vp = self.last_view_px;
-        if self.last_view_has_exit_banner != target_has_banner {
-            let banner_h = self.exit_banner_height_in_view_units();
-            vp.1 = if target_has_banner {
-                (vp.1 - banner_h).max(1.0)
-            } else {
-                vp.1 + banner_h
-            };
-        }
-        (vp, self.last_cell_px)
-    }
-
-    pub fn viewport_metrics_for_tab(&self, tab_id: &str) -> ((f32, f32), (f32, f32)) {
-        self.viewport_metrics_for_banner(self.tab_has_exit_banner(tab_id))
     }
 
     pub fn is_active_mouse_or_alt_screen(&self) -> bool {
@@ -1058,7 +1110,7 @@ impl WindowSessionView {
     /// Returns milliseconds remaining until the next active modal countdown or `+` long-press
     /// threshold tick at `now`, independent of tab animations.
     pub fn next_modal_timer_delay_ms_at(&self, now: Instant) -> Option<u64> {
-        let quit_delay = match self.active_modal {
+        let quit_delay = match *self.overlays.modal() {
             ActiveModal::ConfirmQuit { deadline, .. } => {
                 let rem_ms = deadline.saturating_duration_since(now).as_millis() as u64;
                 if rem_ms == 0 {
@@ -1133,7 +1185,7 @@ impl WindowSessionView {
     /// Always returns `0` when completely idle.
     pub fn status_anim_signature_at(&self, now: Instant) -> u64 {
         let scale = self.power_tier.targets().status_anim_scale;
-        let renaming_id = self.inline_tab_rename.as_ref().map(|r| r.tab_id.as_str());
+        let renaming_id = self.overlays.inline_tab_rename().map(|r| r.tab_id.as_str());
         let elapsed_ms = self.status_anim_elapsed_ms_at(now);
         let mut has_any = false;
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1156,7 +1208,7 @@ impl WindowSessionView {
                 hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             }
         }
-        if let ActiveModal::ConfirmQuit { deadline, .. } = self.active_modal {
+        if let ActiveModal::ConfirmQuit { deadline, .. } = *self.overlays.modal() {
             has_any = true;
             let rem = confirm_quit_remaining_secs(deadline, now);
             hash ^= 0xA5_u64;
@@ -1191,27 +1243,20 @@ impl WindowSessionView {
 
     /// Begins press-and-hold on top-bar `+`. Returns `true` when entering the 350ms
     /// long-press wait, or `false` if `PopoverKind::SshHosts` was already open and has now closed.
-    pub fn begin_new_tab_press_at(
-        &mut self,
-        now: Instant,
-        view_px: (f32, f32),
-        cell_px: (f32, f32),
-    ) -> bool {
-        if self.active_popover == PopoverKind::SshHosts {
-            self.active_popover = PopoverKind::None;
+    pub fn begin_new_tab_press_at(&mut self, now: Instant) -> bool {
+        if self.overlays.popover() == PopoverKind::SshHosts {
+            self.overlays.set_popover(PopoverKind::None);
             self.new_tab_press = None;
             self.mark_dirty();
             return false;
         }
-        self.active_popover = PopoverKind::None;
-        self.context_menu = None;
+        self.overlays.set_popover(PopoverKind::None);
+        let _ = self.overlays.take_context_menu();
         self.icon_picker_workspace = None;
         self.pending_delete_workspace = None;
         self.new_tab_press = Some(NewTabPressState {
             deadline: now + NEW_TAB_LONG_PRESS_DELAY,
             triggered_long_press: false,
-            view_px,
-            cell_px,
         });
         true
     }
@@ -1237,12 +1282,12 @@ impl WindowSessionView {
         self.new_tab_press.take().is_some()
     }
 
-    pub fn open_ssh_popover(&mut self) {
-        self.context_menu = None;
+    pub(crate) fn open_ssh_popover(&mut self) {
+        let _ = self.overlays.take_context_menu();
         self.icon_picker_workspace = None;
         self.pending_delete_workspace = None;
         self.pending_stop_server_confirm = false;
-        self.active_popover = PopoverKind::SshHosts;
+        self.overlays.set_popover(PopoverKind::SshHosts);
         self.ssh_popover_selected_index = 0;
         self.ssh_popover_scroll_offset = 0;
         self.mark_dirty();
@@ -1415,7 +1460,7 @@ impl WindowSessionView {
 
     pub fn set_hovered_target(&mut self, target: Option<HitTarget>) -> bool {
         let mut submenu_changed = false;
-        if let Some(menu) = &mut self.context_menu
+        if let Some(menu) = self.overlays.context_menu_mut()
             && matches!(menu.kind, ContextMenuKind::Tab { .. })
         {
             match &target {
@@ -1485,7 +1530,7 @@ impl WindowSessionView {
     /// Opens or closes the foreground 64-icon picker modal for `ws_id`.
     pub fn toggle_workspace_icon_picker(&mut self, ws_id: WorkspaceId) {
         let already_open_for_ws = matches!(
-            &self.active_modal,
+            self.overlays.modal(),
             ActiveModal::WorkspaceIconPicker { workspace_id, .. } if workspace_id == &ws_id
         );
         if already_open_for_ws {
@@ -1498,7 +1543,7 @@ impl WindowSessionView {
     }
 
     /// Opens the foreground self-drawn 64-icon picker modal for `workspace_id`.
-    pub fn open_workspace_icon_picker(&mut self, workspace_id: WorkspaceId) -> ViewEffects {
+    pub(crate) fn open_workspace_icon_picker(&mut self, workspace_id: WorkspaceId) -> ViewEffects {
         let mut eff = ViewEffects::default();
         let Some(ws) = self.workspaces.iter().find(|w| w.id == workspace_id).cloned() else {
             return eff;
@@ -1510,9 +1555,9 @@ impl WindowSessionView {
             .filter(|n| !n.is_empty())
             .unwrap_or("(Unnamed)")
             .to_string();
-        self.active_popover = PopoverKind::None;
-        self.context_menu = None;
-        self.inline_tab_rename = None;
+        self.overlays.set_popover(PopoverKind::None);
+        let _ = self.overlays.take_context_menu();
+        let _ = self.overlays.take_inline_rename();
         self.icon_picker_workspace = None;
         self.pending_delete_workspace = None;
         self.replace_active_modal(
@@ -1544,7 +1589,7 @@ impl WindowSessionView {
             ws.icon = normalized.to_string();
         }
         self.icon_picker_workspace = None;
-        if matches!(self.active_modal, ActiveModal::WorkspaceIconPicker { .. }) {
+        if matches!(*self.overlays.modal(), ActiveModal::WorkspaceIconPicker { .. }) {
             let mut eff = ViewEffects::default();
             self.replace_active_modal(ActiveModal::None, &mut eff);
         } else {
@@ -1604,15 +1649,121 @@ impl WindowSessionView {
         was_holding && !matches!(self.sync_hold, SyncOutputHold::Holding { .. })
     }
 
+    pub fn viewport_geometry(&self) -> Option<ViewportGeometry> {
+        self.viewport_geometry
+    }
+
+    pub fn set_viewport_geometry(&mut self, geometry: ViewportGeometry) {
+        self.viewport_geometry = Some(geometry);
+    }
+
+    fn effective_geometry_scale(&self) -> f32 {
+        self.viewport_geometry
+            .map(|g| g.dpi_scale)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0)
+    }
+
+    fn geometry_from_viewport_px(
+        &self,
+        view_px: (f32, f32),
+        cell_px: (f32, f32),
+    ) -> ViewportGeometry {
+        let scale = self.effective_geometry_scale();
+        let bar_h = if self.metrics.height_pt.is_finite() {
+            self.metrics.height_pt.max(24.0)
+        } else {
+            TopBarMetrics::default().height_pt
+        };
+        let banner_h = if self.active_tab_has_exit_banner() {
+            if self.metrics.exit_banner_h_pt.is_finite() {
+                self.metrics.exit_banner_h_pt.max(EXIT_BANNER_HEIGHT)
+            } else {
+                EXIT_BANNER_HEIGHT
+            }
+        } else {
+            0.0
+        };
+        ViewportGeometry {
+            window_size_pt: (
+                view_px.0 / scale + TERMINAL_SIDE_PADDING_PT * 2.0,
+                view_px.1 / scale
+                    + bar_h
+                    + banner_h
+                    + TERMINAL_TOP_PADDING_PT
+                    + TERMINAL_BOTTOM_PADDING_PT,
+            ),
+            cell_size_pt: (cell_px.0 / scale, cell_px.1 / scale),
+            dpi_scale: scale,
+        }
+    }
+
+    pub(crate) fn fallback_cell_px(&self) -> (u32, u32) {
+        match self.viewport_geometry {
+            Some(g) => {
+                let scale = if g.dpi_scale.is_finite() && g.dpi_scale > 0.0 {
+                    g.dpi_scale
+                } else {
+                    1.0
+                };
+                (
+                    (g.cell_size_pt.0 * scale).round().max(1.0) as u32,
+                    (g.cell_size_pt.1 * scale).round().max(1.0) as u32,
+                )
+            }
+            None => (8, 16),
+        }
+    }
+
+    pub(crate) fn compute_grid_for_banner(&self, has_exit_banner: bool) -> (u16, u16, u32, u32) {
+        match self.viewport_geometry {
+            Some(geom) => {
+                let scale = if geom.dpi_scale.is_finite() && geom.dpi_scale > 0.0 {
+                    geom.dpi_scale
+                } else {
+                    1.0
+                };
+                let (cols, rows) = geom.desktop_grid_size(self.metrics, has_exit_banner);
+                let cw = (geom.cell_size_pt.0 * scale).round().max(1.0) as u32;
+                let ch = (geom.cell_size_pt.1 * scale).round().max(1.0) as u32;
+                (cols, rows, cw, ch)
+            }
+            None => {
+                let target = compute_desktop_target_grid(1024.0, 720.0, 8.0, 16.0);
+                (target.cols, target.rows, 8, 16)
+            }
+        }
+    }
+
+    pub(crate) fn modal_scroll_center_pt(&self) -> (f32, f32) {
+        let (w, h) = self
+            .viewport_geometry
+            .map(|g| g.window_size_pt)
+            .unwrap_or(self.last_win_size);
+        (w * 0.5, h * 0.5)
+    }
+
     pub fn last_viewport_metrics(&self) -> ((f32, f32), (f32, f32)) {
-        (self.last_view_px, self.last_cell_px)
+        match self.viewport_geometry {
+            Some(geom) => {
+                let scale = if geom.dpi_scale.is_finite() && geom.dpi_scale > 0.0 {
+                    geom.dpi_scale
+                } else {
+                    1.0
+                };
+                let vp_pt =
+                    geom.terminal_viewport_pt(self.metrics, self.active_tab_has_exit_banner());
+                (
+                    (vp_pt.0 * scale, vp_pt.1 * scale),
+                    (geom.cell_size_pt.0 * scale, geom.cell_size_pt.1 * scale),
+                )
+            }
+            None => ((1024.0, 720.0), (8.0, 16.0)),
+        }
     }
 
     pub fn set_viewport_metrics(&mut self, view_px: (f32, f32), cell_px: (f32, f32)) {
-        self.last_view_px = view_px;
-        self.last_view_has_exit_banner = self.active_tab_has_exit_banner();
-        self.last_cell_px = cell_px;
-        self.has_viewport_metrics = true;
+        self.viewport_geometry = Some(self.geometry_from_viewport_px(view_px, cell_px));
     }
 
     /// Synchronizes whether an OS IME composition preedit is active for the terminal viewport.
@@ -2104,7 +2255,7 @@ impl WindowSessionView {
                 }
 
                 // Auto-dismiss ConfirmCloseTab if the target tab no longer exists.
-                if let ActiveModal::ConfirmCloseTab { tab_id, .. } = &self.active_modal
+                if let ActiveModal::ConfirmCloseTab { tab_id, .. } = self.overlays.modal()
                     && !self.tabs.contains_key(tab_id)
                 {
                     self.replace_active_modal(ActiveModal::None, effects);
@@ -2115,7 +2266,7 @@ impl WindowSessionView {
                 {
                     self.icon_picker_workspace = None;
                 }
-                if let ActiveModal::WorkspaceIconPicker { workspace_id, .. } = &self.active_modal
+                if let ActiveModal::WorkspaceIconPicker { workspace_id, .. } = self.overlays.modal()
                     && !self.workspaces.iter().any(|w| w.id == *workspace_id)
                 {
                     self.replace_active_modal(ActiveModal::None, effects);
@@ -2125,10 +2276,10 @@ impl WindowSessionView {
                 {
                     self.pending_delete_workspace = None;
                 }
-                if let Some(ref inline) = self.inline_tab_rename
+                if let Some(ref inline) = self.overlays.inline_tab_rename()
                     && !self.tabs.contains_key(&inline.tab_id)
                 {
-                    self.inline_tab_rename = None;
+                    let _ = self.overlays.take_inline_rename();
                 }
 
                 // Prune dead replicas no longer present on the server.
@@ -2145,13 +2296,13 @@ impl WindowSessionView {
                     self.last_remote_stop = None;
                     self.last_remote_connect_failed = None;
                     self.clear_remote_login_draft();
-                    if matches!(self.active_modal, ActiveModal::RemoteConnecting { .. }) {
+                    if matches!(*self.overlays.modal(), ActiveModal::RemoteConnecting { .. }) {
                         self.replace_active_modal(ActiveModal::None, effects);
                     }
-                    self.commit_pending_remember_choice();
+                    self.commit_pending_remember_choice(effects);
                 } else if !self.is_remote
                     && matches!(
-                        self.active_modal,
+                        *self.overlays.modal(),
                         ActiveModal::RemoteConnecting {
                             stage: RemoteConnectStage::StartingLocal,
                             ..
@@ -2186,22 +2337,22 @@ impl WindowSessionView {
                     self.viewed_workspace_id = self.workspaces.first().map(|w| w.id.clone());
                 }
 
-                if let Some(ref inline) = self.inline_tab_rename {
+                if let Some(ref inline) = self.overlays.inline_tab_rename() {
                     let still_in_viewed_ws = self.tabs.get(&inline.tab_id).is_some_and(|t| {
                         Some(t.workspace_id.as_str()) == self.viewed_workspace_id.as_deref()
                     });
                     if !still_in_viewed_ws {
-                        self.inline_tab_rename = None;
+                        let _ = self.overlays.take_inline_rename();
                     }
                 }
-                if let Some(ref menu) = self.context_menu
+                if let Some(ref menu) = self.overlays.context_menu()
                     && let ContextMenuKind::Tab { ref tab_id, .. } = menu.kind
                 {
                     let still_in_viewed_ws = self.tabs.get(tab_id).is_some_and(|t| {
                         Some(t.workspace_id.as_str()) == self.viewed_workspace_id.as_deref()
                     });
                     if !still_in_viewed_ws {
-                        self.context_menu = None;
+                        let _ = self.overlays.take_context_menu();
                     }
                 }
 
@@ -2387,7 +2538,7 @@ impl WindowSessionView {
                     self.withdraw_tab_notification_slots(&tab_id, &mut effects.actions);
                     if let ActiveModal::ConfirmCloseTab {
                         tab_id: modal_tid, ..
-                    } = &self.active_modal
+                    } = self.overlays.modal()
                         && modal_tid == &tab_id
                     {
                         self.replace_active_modal(ActiveModal::None, effects);
@@ -2482,8 +2633,7 @@ impl WindowSessionView {
             } => {
                 self.closed_tab_count = closed_tab_count;
                 self.viewed_workspace_id = Some(workspace_id);
-                let (vp, cell) = self.viewport_metrics_for_tab(&tab_id);
-                let out = self.select_tab(tab_id, vp, cell);
+                let out = self.select_tab(tab_id);
                 effects.outbound.extend(out);
                 effects.actions.extend(self.drain_pending_actions());
                 self.mark_dirty();
@@ -2642,7 +2792,7 @@ impl WindowSessionView {
             ServerControl::Error { code, message } => {
                 if code == "workspace_not_empty" {
                     let lang = self.resolved_language();
-                    self.active_popover = PopoverKind::None;
+                    self.overlays.set_popover(PopoverKind::None);
                     self.replace_active_modal(
                         ActiveModal::Notice {
                             title: t(lang, StrKey::ModalCannotDeleteWorkspaceTitle).to_string(),
@@ -2745,10 +2895,7 @@ impl WindowSessionView {
                     .tab_sizes
                     .get(&tab_id)
                     .map(|s| (s.cell_w_px, s.cell_h_px))
-                    .unwrap_or((
-                        self.last_cell_px.0.round().max(1.0) as u32,
-                        self.last_cell_px.1.round().max(1.0) as u32,
-                    ));
+                    .unwrap_or_else(|| self.fallback_cell_px());
 
                 let mut replica = TabReplica::from_snapshot_restore(
                     restore,
@@ -2858,10 +3005,7 @@ impl WindowSessionView {
             .tab_sizes
             .get(&tab_id)
             .map(|s| (s.cell_w_px, s.cell_h_px))
-            .unwrap_or((
-                self.last_cell_px.0.round().max(1.0) as u32,
-                self.last_cell_px.1.round().max(1.0) as u32,
-            ));
+            .unwrap_or_else(|| self.fallback_cell_px());
 
         let mut term = Terminal::new(
             TerminalConfig {
@@ -2976,12 +3120,13 @@ impl WindowSessionView {
         outbound: &mut Vec<WireFrame>,
     ) {
         let last_seq = self.replicas.get(tab_id).map(|r| r.last_seq);
-        let (target_vp, target_cell) = self.viewport_metrics_for_tab(tab_id);
+        let target_has_banner = self.tab_has_exit_banner(tab_id);
         let (cols, rows, cell_w_px, cell_h_px, reason) = if let Some(reason) = explicit_reason {
-            let (c, r, cw, ch) = self.compute_desktop_resize(target_vp, target_cell);
+            let (c, r, cw, ch) = self.compute_grid_for_banner(target_has_banner);
             (Some(c), Some(r), Some(cw), Some(ch), Some(reason))
-        } else if self.focused && self.client_kind.is_desktop() && self.has_viewport_metrics {
-            let (c, r, cw, ch) = self.compute_desktop_resize(target_vp, target_cell);
+        } else if self.focused && self.client_kind.is_desktop() && self.viewport_geometry.is_some()
+        {
+            let (c, r, cw, ch) = self.compute_grid_for_banner(target_has_banner);
             (
                 Some(c),
                 Some(r),
@@ -3025,10 +3170,7 @@ impl WindowSessionView {
             }
         }
         if self.font_preview.is_none() {
-            self.last_view_px = view_px;
-            self.last_view_has_exit_banner = self.active_tab_has_exit_banner();
-            self.last_cell_px = cell_px;
-            self.has_viewport_metrics = true;
+            self.viewport_geometry = Some(self.geometry_from_viewport_px(view_px, cell_px));
             self.last_sent_resize = None;
         }
         self.mark_dirty();
@@ -3065,23 +3207,14 @@ impl WindowSessionView {
     /// Switches the window's active tab, updating the bounded LRU (evicting & emitting
     /// `DetachTab` if live replicas exceed 3), attaching the new tab with embedded
     /// `ResizeReason::DesktopTabSwitch` dimensions when focused on desktop, and updating focus.
-    pub fn select_tab(
-        &mut self,
-        tab_id: TabId,
-        view_px: (f32, f32),
-        cell_px: (f32, f32),
-    ) -> Vec<WireFrame> {
-        self.last_view_px = view_px;
-        self.last_view_has_exit_banner = self.tab_has_exit_banner(&tab_id);
-        self.last_cell_px = cell_px;
-        self.has_viewport_metrics = true;
+    pub fn select_tab(&mut self, tab_id: TabId) -> Vec<WireFrame> {
         self.last_sent_resize = None;
         self.sync_hold = SyncOutputHold::None;
         self.hovered_url = None;
         self.hovered_url_clickable = false;
         self.url_mouse_down = None;
         self.suppressed_url_mouse_down = false;
-        self.context_menu = None;
+        let _ = self.overlays.take_context_menu();
         self.pending_new_tab = None;
         self.cursor_blink_epoch = Instant::now();
         let mut withdrawn = Vec::new();
@@ -3140,18 +3273,9 @@ impl WindowSessionView {
     }
 
     /// Switches the window's viewed workspace (Decision 2A: strictly independent per client).
-    pub fn select_workspace(
-        &mut self,
-        ws_id: WorkspaceId,
-        view_px: (f32, f32),
-        cell_px: (f32, f32),
-    ) -> Vec<WireFrame> {
-        self.last_view_px = view_px;
-        self.last_view_has_exit_banner = self.workspace_target_tab_has_exit_banner(&ws_id);
-        self.last_cell_px = cell_px;
-        self.has_viewport_metrics = true;
-        self.active_popover = PopoverKind::None;
-        self.context_menu = None;
+    pub fn select_workspace(&mut self, ws_id: WorkspaceId) -> Vec<WireFrame> {
+        self.overlays.set_popover(PopoverKind::None);
+        let _ = self.overlays.take_context_menu();
         self.pending_new_tab = None;
         self.hovered_url = None;
         self.hovered_url_clickable = false;
@@ -3177,7 +3301,7 @@ impl WindowSessionView {
         self.viewed_workspace_id = Some(ws_id);
 
         if let Some(tab_id) = target_tab {
-            return self.select_tab(tab_id, view_px, cell_px);
+            return self.select_tab(tab_id);
         }
 
         // Empty named workspace: keep old tab warm in LRU (subject to cap), detach focus from any tab.
@@ -3217,10 +3341,7 @@ impl WindowSessionView {
             self.mark_dirty();
             return Vec::new();
         }
-        self.last_view_px = view_px;
-        self.last_view_has_exit_banner = self.active_tab_has_exit_banner();
-        self.last_cell_px = cell_px;
-        self.has_viewport_metrics = true;
+        self.viewport_geometry = Some(self.geometry_from_viewport_px(view_px, cell_px));
         self.mark_dirty();
 
         let mut outbound = Vec::new();
@@ -3249,17 +3370,14 @@ impl WindowSessionView {
     }
 
     /// Explicit `Fit` action (used in remote `⚙` popover) emits `ResizeTab(..., ManualFit)`.
-    pub fn manual_fit(&mut self, view_px: (f32, f32), cell_px: (f32, f32)) -> Vec<WireFrame> {
-        self.last_view_px = view_px;
-        self.last_view_has_exit_banner = self.active_tab_has_exit_banner();
-        self.last_cell_px = cell_px;
-        self.has_viewport_metrics = true;
+    pub fn manual_fit(&mut self) -> Vec<WireFrame> {
         self.last_sent_resize = None;
         self.mark_dirty();
 
         let mut outbound = Vec::new();
         if let Some(tab_id) = self.viewed_tab_id.clone() {
-            let (cols, rows, cell_w_px, cell_h_px) = self.compute_desktop_resize(view_px, cell_px);
+            let (cols, rows, cell_w_px, cell_h_px) =
+                self.compute_grid_for_banner(self.active_tab_has_exit_banner());
             if let Ok(frame) = WireFrame::client_control(&ClientControl::ResizeTab {
                 tab_id,
                 cols,
@@ -3385,13 +3503,10 @@ impl WindowSessionView {
         now: Instant,
     ) -> ViewEffects {
         let mut effects = ViewEffects::default();
-        self.last_view_px = view_px;
-        self.last_view_has_exit_banner = self.active_tab_has_exit_banner();
-        self.last_cell_px = cell_px;
-        self.has_viewport_metrics = true;
+        self.viewport_geometry = Some(self.geometry_from_viewport_px(view_px, cell_px));
 
         // While a foreground modal or context menu is open, never forward mouse to terminal.
-        if self.active_modal.is_open() || self.context_menu.is_some() {
+        if self.overlays.modal().is_open() || self.overlays.context_menu().is_some() {
             self.left_click_tracker.reset();
             return effects;
         }
@@ -3630,7 +3745,7 @@ impl WindowSessionView {
             self.clear_url_hover_into(&mut effects.actions);
             self.left_click_tracker.reset();
             let (ox, oy) = self.last_terminal_viewport_origin;
-            self.context_menu = Some(ContextMenuState::selection(
+            self.overlays.open_context_menu(ContextMenuState::selection(
                 ox + input.x_px,
                 oy + input.y_px,
                 selected_text,
@@ -4046,7 +4161,7 @@ impl WindowSessionView {
     pub fn on_modifiers_changed(&mut self, mods: KeyMods) -> Vec<ClientAction> {
         let mut actions = Vec::new();
         self.last_mouse_mods = mods;
-        if self.active_modal.is_open() || self.context_menu.is_some() {
+        if self.overlays.modal().is_open() || self.overlays.context_menu().is_some() {
             return actions;
         }
         let Some((col, row)) = self.last_mouse_cell else {
@@ -4628,7 +4743,7 @@ impl WindowSessionView {
 
         let lang = self.resolved_language();
         let ssh_len = effective.ssh_hosts.len();
-        if let ActiveModal::Settings { fields, .. } = &mut self.active_modal {
+        if let ActiveModal::Settings { fields, .. } = self.overlays.modal_mut() {
             if fields.focused.is_none() {
                 let prev_edit = fields.editing_ssh_index;
                 let prev_title = fields.ssh_host_title.clone();
@@ -4648,9 +4763,9 @@ impl WindowSessionView {
         self.mark_dirty();
     }
 
-    /// Optimistically applies A-class remote patches in memory before the server echoes
-    /// `ServerControl::HostConfigChanged`.
-    pub fn apply_remote_host_config_patches(&mut self, patches: &[RemoteHostConfigPatch]) {
+    /// Optimistically applies validated A-class remote patches in memory before the server
+    /// echoes `ServerControl::HostConfigChanged`.
+    pub fn apply_remote_host_config_patches(&mut self, patches: &[ValidatedHostConfigPatch]) {
         if patches.is_empty() {
             return;
         }
@@ -4773,7 +4888,7 @@ impl WindowSessionView {
             let new_lang = self.local_config.resolved_language();
             let effective_cfg = self.effective_config();
             let ssh_len = effective_cfg.ssh_hosts.len();
-            if let ActiveModal::Settings { fields, .. } = &mut self.active_modal {
+            if let ActiveModal::Settings { fields, .. } = self.overlays.modal_mut() {
                 if fields.focused.is_none() {
                     let prev_edit = fields.editing_ssh_index;
                     let prev_title = fields.ssh_host_title.clone();
@@ -4819,27 +4934,27 @@ impl WindowSessionView {
     }
 
     pub fn is_capturing_text_input(&self) -> bool {
-        self.inline_tab_rename.is_some() || self.active_modal.focused_text_field().is_some()
+        self.overlays.inline_tab_rename().is_some() || self.overlays.modal().focused_text_field().is_some()
     }
 
     pub fn is_capturing_input_modal(&self) -> bool {
-        self.inline_tab_rename.is_some()
-            || self.active_modal.is_open()
-            || self.context_menu.is_some()
+        self.overlays.inline_tab_rename().is_some()
+            || self.overlays.modal().is_open()
+            || self.overlays.context_menu().is_some()
     }
 
     pub fn is_recording_shortcut(&self) -> bool {
-        self.active_modal.is_recording_shortcut()
+        self.overlays.modal().is_recording_shortcut()
     }
 
     fn is_remote_status_visible(&self) -> bool {
         matches!(
-            self.active_modal,
+            *self.overlays.modal(),
             ActiveModal::Settings {
                 category: SettingsCategory::Remote,
                 ..
             }
-        ) || self.active_popover == PopoverKind::Settings
+        ) || self.overlays.popover() == PopoverKind::Settings
     }
 
     /// Returns `true` ONLY when a local client currently has `Settings -> Remote` open
@@ -4847,7 +4962,7 @@ impl WindowSessionView {
     pub fn needs_remote_rtt_poll(&self) -> bool {
         !self.is_remote
             && matches!(
-                self.active_modal,
+                *self.overlays.modal(),
                 ActiveModal::Settings {
                     category: SettingsCategory::Remote,
                     ..
@@ -4858,8 +4973,8 @@ impl WindowSessionView {
 
     /// Unifies modal transitions so overriding or dismissing an open `ThemeBrowser` or
     /// `FontBrowser` always rolls back live preview state before activating `next`.
-    pub fn replace_active_modal(&mut self, next: ActiveModal, eff: &mut ViewEffects) {
-        let prev = std::mem::replace(&mut self.active_modal, next);
+    pub(crate) fn replace_active_modal(&mut self, next: ActiveModal, eff: &mut ViewEffects) {
+        let prev = self.overlays.replace_modal(next);
         match prev {
             ActiveModal::ThemeBrowser { original_theme, .. } => {
                 if self.local_config.theme == original_theme {
@@ -4883,9 +4998,9 @@ impl WindowSessionView {
         self.mark_dirty();
     }
 
-    pub fn open_settings(&mut self) -> ViewEffects {
+    pub(crate) fn open_settings(&mut self) -> ViewEffects {
         if matches!(
-            self.active_modal,
+            *self.overlays.modal(),
             ActiveModal::RemoteConnecting { .. }
                 | ActiveModal::RemoteConnectFailed { .. }
                 | ActiveModal::RemoteServerStopped { .. }
@@ -4896,12 +5011,12 @@ impl WindowSessionView {
         self.open_settings_category(SettingsCategory::Appearance)
     }
 
-    pub fn open_settings_category(&mut self, category: SettingsCategory) -> ViewEffects {
+    pub(crate) fn open_settings_category(&mut self, category: SettingsCategory) -> ViewEffects {
         let mut eff = ViewEffects::default();
         let lang = self.resolved_language();
-        self.active_popover = PopoverKind::None;
-        self.context_menu = None;
-        self.inline_tab_rename = None;
+        self.overlays.set_popover(PopoverKind::None);
+        let _ = self.overlays.take_context_menu();
+        let _ = self.overlays.take_inline_rename();
         self.pending_delete_workspace = None;
         self.icon_picker_workspace = None;
         self.pending_stop_server_confirm = false;
@@ -4925,12 +5040,12 @@ impl WindowSessionView {
         eff
     }
 
-    pub fn open_theme_browser(&mut self) -> ViewEffects {
+    pub(crate) fn open_theme_browser(&mut self) -> ViewEffects {
         let mut eff = ViewEffects::default();
         let lang = self.resolved_language();
-        self.active_popover = PopoverKind::None;
-        self.context_menu = None;
-        self.inline_tab_rename = None;
+        self.overlays.set_popover(PopoverKind::None);
+        let _ = self.overlays.take_context_menu();
+        let _ = self.overlays.take_inline_rename();
         let swatches = build_theme_swatches(&self.available_themes, &self.extra_theme_dirs);
         let original = self.local_config.theme.clone();
         self.replace_active_modal(
@@ -4950,12 +5065,12 @@ impl WindowSessionView {
         eff
     }
 
-    pub fn open_font_browser(&mut self) -> ViewEffects {
+    pub(crate) fn open_font_browser(&mut self) -> ViewEffects {
         let mut eff = ViewEffects::default();
         let lang = self.resolved_language();
-        self.active_popover = PopoverKind::None;
-        self.context_menu = None;
-        self.inline_tab_rename = None;
+        self.overlays.set_popover(PopoverKind::None);
+        let _ = self.overlays.take_context_menu();
+        let _ = self.overlays.take_inline_rename();
         self.available_fonts =
             order_available_fonts(std::mem::take(&mut self.available_fonts), &self.local_config.font_family);
         let original = self.local_config.font_family.clone();
@@ -4975,12 +5090,12 @@ impl WindowSessionView {
         eff
     }
 
-    pub fn open_ui_font_browser(&mut self) -> ViewEffects {
+    pub(crate) fn open_ui_font_browser(&mut self) -> ViewEffects {
         let mut eff = ViewEffects::default();
         let lang = self.resolved_language();
-        self.active_popover = PopoverKind::None;
-        self.context_menu = None;
-        self.inline_tab_rename = None;
+        self.overlays.set_popover(PopoverKind::None);
+        let _ = self.overlays.take_context_menu();
+        let _ = self.overlays.take_inline_rename();
         let modal_fonts = if self.available_all_fonts.is_empty() {
             default_font_list(&self.local_config.ui_font_family)
         } else {
@@ -5014,7 +5129,7 @@ impl WindowSessionView {
             target: FontBrowserTarget::Terminal,
             available_fonts,
             ..
-        } = &mut self.active_modal
+        } = self.overlays.modal_mut()
         {
             *available_fonts = ordered;
             self.mark_dirty();
@@ -5028,7 +5143,7 @@ impl WindowSessionView {
             target: FontBrowserTarget::Ui,
             available_fonts,
             ..
-        } = &mut self.active_modal
+        } = self.overlays.modal_mut()
         {
             *available_fonts = ordered;
             self.mark_dirty();
@@ -5071,7 +5186,7 @@ impl WindowSessionView {
         changed
     }
 
-    pub fn open_workspace_rename(&mut self, workspace_id: WorkspaceId) -> ViewEffects {
+    pub(crate) fn open_workspace_rename(&mut self, workspace_id: WorkspaceId) -> ViewEffects {
         let mut eff = ViewEffects::default();
         let lang = self.resolved_language();
         let current_name = self
@@ -5085,9 +5200,9 @@ impl WindowSessionView {
         let mut field = TextFieldState::new(current_name)
             .with_placeholder(t(lang, StrKey::ModalRenameWorkspacePlaceholder));
         field.select_all();
-        self.active_popover = PopoverKind::None;
-        self.context_menu = None;
-        self.inline_tab_rename = None;
+        self.overlays.set_popover(PopoverKind::None);
+        let _ = self.overlays.take_context_menu();
+        let _ = self.overlays.take_inline_rename();
         self.icon_picker_workspace = None;
         self.pending_delete_workspace = None;
         self.replace_active_modal(
@@ -5101,7 +5216,7 @@ impl WindowSessionView {
     }
 
     /// Checks `ws.tab_ids.is_empty()`: non-empty opens `Notice`; empty opens `ConfirmDeleteWorkspace`.
-    pub fn open_delete_workspace_prompt(&mut self, workspace_id: WorkspaceId) -> ViewEffects {
+    pub(crate) fn open_delete_workspace_prompt(&mut self, workspace_id: WorkspaceId) -> ViewEffects {
         let mut eff = ViewEffects::default();
         let lang = self.resolved_language();
         let Some(ws) = self.workspaces.iter().find(|w| w.id == workspace_id).cloned() else {
@@ -5114,9 +5229,9 @@ impl WindowSessionView {
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| t(lang, StrKey::CommonUnnamed))
             .to_string();
-        self.active_popover = PopoverKind::None;
-        self.context_menu = None;
-        self.inline_tab_rename = None;
+        self.overlays.set_popover(PopoverKind::None);
+        let _ = self.overlays.take_context_menu();
+        let _ = self.overlays.take_inline_rename();
         self.icon_picker_workspace = None;
         self.pending_delete_workspace = None;
 
@@ -5143,11 +5258,11 @@ impl WindowSessionView {
     /// Opens the 5-second quit confirmation dialog for local sessions (defaulting to keeping
     /// the background server running). Remote sessions quit immediately without prompting
     /// and never stop the remote server.
-    pub fn open_quit_confirm_at(&mut self, now: Instant) -> ViewEffects {
+    pub(crate) fn open_quit_confirm_at(&mut self, now: Instant) -> ViewEffects {
         let mut eff = ViewEffects::default();
         if self.is_remote {
             if matches!(
-                self.active_modal,
+                *self.overlays.modal(),
                 ActiveModal::RemoteConnecting { .. }
                     | ActiveModal::RemoteConnectFailed { .. }
                     | ActiveModal::RemoteServerStopped { .. }
@@ -5160,12 +5275,12 @@ impl WindowSessionView {
             eff.actions.push(ClientAction::QuitGuiOnly);
             return eff;
         }
-        if matches!(self.active_modal, ActiveModal::ConfirmQuit { .. }) {
+        if matches!(*self.overlays.modal(), ActiveModal::ConfirmQuit { .. }) {
             return eff;
         }
-        self.active_popover = PopoverKind::None;
-        self.context_menu = None;
-        self.inline_tab_rename = None;
+        self.overlays.set_popover(PopoverKind::None);
+        let _ = self.overlays.take_context_menu();
+        let _ = self.overlays.take_inline_rename();
         self.replace_active_modal(
             ActiveModal::ConfirmQuit {
                 deadline: now + Duration::from_secs(5),
@@ -5183,7 +5298,7 @@ impl WindowSessionView {
         if let ActiveModal::ConfirmQuit {
             deadline,
             remaining_secs,
-        } = &mut self.active_modal
+        } = self.overlays.modal_mut()
         {
             let rem = confirm_quit_remaining_secs(*deadline, now);
             if rem == 0 {
@@ -5205,11 +5320,11 @@ impl WindowSessionView {
         eff
     }
 
-    pub fn open_quit_stop_server_confirm(&mut self) -> ViewEffects {
+    pub(crate) fn open_quit_stop_server_confirm(&mut self) -> ViewEffects {
         let mut eff = ViewEffects::default();
-        self.active_popover = PopoverKind::None;
-        self.context_menu = None;
-        self.inline_tab_rename = None;
+        self.overlays.set_popover(PopoverKind::None);
+        let _ = self.overlays.take_context_menu();
+        let _ = self.overlays.take_inline_rename();
         self.replace_active_modal(ActiveModal::ConfirmQuitStopServer, &mut eff);
         eff
     }
@@ -5224,21 +5339,21 @@ impl WindowSessionView {
     }
 
     pub fn open_tab_context_menu(&mut self, tab_id: &str, x: f32, y: f32) -> bool {
-        if self.active_modal.is_open() {
+        if self.overlays.modal().is_open() {
             return false;
         }
         let Some(tab) = self.tabs.get(tab_id) else {
             return false;
         };
         let source_ws_id = tab.workspace_id.clone();
-        self.active_popover = PopoverKind::None;
-        self.inline_tab_rename = None;
+        self.overlays.set_popover(PopoverKind::None);
+        let _ = self.overlays.take_inline_rename();
         self.pending_delete_workspace = None;
         self.icon_picker_workspace = None;
         self.pending_stop_server_confirm = false;
         self.new_tab_press = None;
         self.hovered_target = None;
-        self.context_menu = Some(ContextMenuState::tab(
+        self.overlays.open_context_menu(ContextMenuState::tab(
             x,
             y,
             tab_id.to_string(),
@@ -5257,9 +5372,9 @@ impl WindowSessionView {
         let mut field = TextFieldState::new(initial)
             .with_placeholder(t(lang, StrKey::ModalTabTitlePlaceholder));
         field.select_all();
-        self.active_popover = PopoverKind::None;
-        self.context_menu = None;
-        self.inline_tab_rename = Some(InlineTabRename {
+        self.overlays.set_popover(PopoverKind::None);
+        let _ = self.overlays.take_context_menu();
+        self.overlays.open_inline_rename(InlineTabRename {
             tab_id: tab_id.to_string(),
             field,
         });
@@ -5290,9 +5405,9 @@ impl WindowSessionView {
         self.viewed_tab_id = None;
         self.replicas.clear();
         self.background_lru.clear();
-        self.active_popover = PopoverKind::None;
-        self.context_menu = None;
-        self.inline_tab_rename = None;
+        self.overlays.set_popover(PopoverKind::None);
+        let _ = self.overlays.take_context_menu();
+        let _ = self.overlays.take_inline_rename();
         self.pending_new_tab = None;
         self.pending_delete_workspace = None;
         self.icon_picker_workspace = None;
@@ -5330,7 +5445,9 @@ impl WindowSessionView {
             return;
         }
         let pct = stage.default_progress_pct();
-        match &mut self.active_modal {
+        let is_remote = self.is_remote;
+        let init_done = self.initial_remote_login_completed;
+        match self.overlays.modal_mut() {
             ActiveModal::RemoteConnecting {
                 stage: cur_stage,
                 progress_pct,
@@ -5343,7 +5460,7 @@ impl WindowSessionView {
                 }
             }
             ActiveModal::None
-                if (self.is_remote && !self.initial_remote_login_completed)
+                if (is_remote && !init_done)
                     || stage == RemoteConnectStage::StartingLocal =>
             {
                 let lang = self.resolved_language();
@@ -5354,11 +5471,11 @@ impl WindowSessionView {
                         .clone()
                         .unwrap_or_else(|| t(lang, StrKey::CommonRemoteServer).to_string())
                 };
-                self.active_modal = ActiveModal::RemoteConnecting {
+                let _ = self.overlays.replace_modal(ActiveModal::RemoteConnecting {
                     host_display,
                     stage,
                     progress_pct: pct,
-                };
+                });
                 self.mark_dirty();
             }
             _ => {}
@@ -5473,9 +5590,9 @@ impl WindowSessionView {
         self.last_remote_connect_failed = None;
         self.clear_pending_remember_choice();
         self.clear_remote_login_draft();
-        self.active_popover = PopoverKind::None;
-        self.context_menu = None;
-        self.inline_tab_rename = None;
+        self.overlays.set_popover(PopoverKind::None);
+        let _ = self.overlays.take_context_menu();
+        let _ = self.overlays.take_inline_rename();
         self.pending_delete_workspace = None;
         self.icon_picker_workspace = None;
         let lang = self.resolved_language();
@@ -5508,7 +5625,7 @@ impl WindowSessionView {
         self.clear_session_transport_state();
         let lang = self.resolved_language();
         if !matches!(
-            self.active_modal,
+            *self.overlays.modal(),
             ActiveModal::RemoteConnecting {
                 stage: RemoteConnectStage::StartingLocal,
                 ..
@@ -5579,9 +5696,9 @@ impl WindowSessionView {
         self.vt_build_mismatch = false;
         self.conpty_fallback = false;
         self.status_message = None;
-        self.active_popover = PopoverKind::None;
-        self.context_menu = None;
-        self.inline_tab_rename = None;
+        self.overlays.set_popover(PopoverKind::None);
+        let _ = self.overlays.take_context_menu();
+        let _ = self.overlays.take_inline_rename();
         self.pending_delete_workspace = None;
         self.icon_picker_workspace = None;
         self.pending_stop_server_confirm = false;
@@ -5598,16 +5715,16 @@ impl WindowSessionView {
 
     /// Opens [`ActiveModal::RemoteLogin`], pre-filling either the active failed-login draft
     /// (when `prefill_draft == true`) or the encrypted remembered URL from `remote_login.enc`.
-    pub fn open_remote_login(
+    pub(crate) fn open_remote_login(
         &mut self,
         return_to: RemoteLoginReturn,
         prefill_draft: bool,
     ) -> ViewEffects {
         let mut eff = ViewEffects::default();
         let lang = self.resolved_language();
-        self.active_popover = PopoverKind::None;
-        self.context_menu = None;
-        self.inline_tab_rename = None;
+        self.overlays.set_popover(PopoverKind::None);
+        let _ = self.overlays.take_context_menu();
+        let _ = self.overlays.take_inline_rename();
         self.pending_delete_workspace = None;
         self.icon_picker_workspace = None;
 
@@ -5616,11 +5733,9 @@ impl WindowSessionView {
         {
             (draft, rem)
         } else {
-            let saved = load_remembered_remote_url(&self.state_dir)
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            (saved, true)
+            eff.runtime_ops
+                .push(crate::view_input::RuntimeOp::LoadRememberedRemoteUrl);
+            (String::new(), true)
         };
 
         let url_field = TextFieldState::new(initial_text)
@@ -5713,24 +5828,21 @@ impl WindowSessionView {
         eff
     }
 
-    fn commit_pending_remember_choice(&mut self) {
+    fn commit_pending_remember_choice(&mut self, eff: &mut ViewEffects) {
         let Some((raw_url_opt, remember)) = self.pending_remember_choice.take() else {
             return;
         };
         if remember {
             if let Some(raw_url) = raw_url_opt {
-                if let Err(err) = save_remembered_remote_url(&self.state_dir, &raw_url) {
-                    tracing::warn!(error = %err, "failed to save remembered remote login");
-                }
-                zeroize_string(raw_url);
+                eff.runtime_ops
+                    .push(crate::view_input::RuntimeOp::SaveRememberedRemoteUrl { raw_url });
             }
         } else {
             if let Some(raw_url) = raw_url_opt {
                 zeroize_string(raw_url);
             }
-            if let Err(err) = clear_remembered_remote_url(&self.state_dir) {
-                tracing::warn!(error = %err, "failed to clear remembered remote login");
-            }
+            eff.runtime_ops
+                .push(crate::view_input::RuntimeOp::ClearRememberedRemoteUrl);
         }
     }
 
@@ -5750,12 +5862,12 @@ impl WindowSessionView {
     /// or dismisses an open context menu before scroll events can reach the background terminal.
     /// Returns `true` whenever a modal or context menu intercepts the scroll event.
     pub fn handle_modal_scroll(&mut self, x_pt: f32, y_pt: f32, delta_y_pt: f32) -> bool {
-        if self.context_menu.is_some() {
+        if self.overlays.context_menu().is_some() {
             let lang = self.resolved_language();
             let (win_w, win_h) = self.last_win_size;
             let row_h = UiMetrics::from_font_size(self.local_config.ui_font_size).row_h;
-            let sub_scroll = self.context_menu.as_ref().and_then(|menu| {
-                let layout = compute_context_menu_layout_with_workspaces(
+            let sub_scroll = self.overlays.context_menu().and_then(|menu| {
+                let layout = compute_context_menu_layout(
                     menu,
                     &self.workspaces,
                     win_w,
@@ -5775,7 +5887,7 @@ impl WindowSessionView {
             if let Some(max_s) = sub_scroll {
                 if delta_y_pt.is_finite()
                     && delta_y_pt != 0.0
-                    && let Some(menu) = &mut self.context_menu
+                    && let Some(menu) = self.overlays.context_menu_mut()
                 {
                     let next = (menu.submenu_scroll_y + delta_y_pt).clamp(0.0, max_s);
                     if (next - menu.submenu_scroll_y).abs() > 0.01 {
@@ -5785,12 +5897,12 @@ impl WindowSessionView {
                 }
                 return true;
             }
-            self.context_menu = None;
+            let _ = self.overlays.take_context_menu();
             self.mark_dirty();
             return true;
         }
-        if !self.active_modal.is_open() {
-            if self.active_popover == PopoverKind::SshHosts {
+        if !self.overlays.modal().is_open() {
+            if self.overlays.popover() == PopoverKind::SshHosts {
                 let (win_w, win_h) = self.last_win_size;
                 let platform = if self.is_macos {
                     PlatformChrome::MacOs
@@ -5821,7 +5933,7 @@ impl WindowSessionView {
         let history_dir_display = self.effective_history_dir_display();
         let layout = {
             let input = ModalLayoutInput {
-                modal: &self.active_modal,
+                modal: self.overlays.modal(),
                 win_w,
                 win_h,
                 is_macos: self.is_macos,
@@ -5856,7 +5968,7 @@ impl WindowSessionView {
             return true;
         }
 
-        let changed = match &mut self.active_modal {
+        let changed = match self.overlays.modal_mut() {
             ActiveModal::Settings { scroll_y, .. }
             | ActiveModal::ThemeBrowser { scroll_y, .. }
             | ActiveModal::FontBrowser { scroll_y, .. }
@@ -5941,10 +6053,10 @@ impl WindowSessionView {
             active_workspace_id: self.viewed_workspace_id.clone(),
             tabs: self.viewed_workspace_tabs(),
             active_tab_id: self.viewed_tab_id.clone(),
-            popover: self.active_popover,
-            active_modal: self.active_modal.clone(),
-            inline_tab_rename: self.inline_tab_rename.clone(),
-            context_menu: self.context_menu.clone(),
+            popover: self.overlays.popover(),
+            active_modal: self.overlays.modal().clone(),
+            inline_tab_rename: self.overlays.inline_tab_rename().cloned(),
+            context_menu: self.overlays.context_menu().cloned(),
             hovered_url_spans: self
                 .hovered_url
                 .as_ref()
@@ -6032,13 +6144,6 @@ impl WindowSessionView {
         now: Instant,
     ) -> Result<SceneFrame, ClientViewError> {
         self.last_win_size = (win_w, win_h);
-        if dpi_scale.is_finite() && dpi_scale > 0.0 {
-            self.last_view_banner_scale = if platform == PlatformChrome::MacOs {
-                1.0
-            } else {
-                dpi_scale.max(1.0)
-            };
-        }
         let preedit_for_terminal =
             preedit.is_some_and(|p| !p.is_empty()) && !self.is_capturing_input_modal();
         self.set_terminal_ime_active(preedit_for_terminal);

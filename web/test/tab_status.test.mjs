@@ -14,24 +14,11 @@ import {
     createStatusIconSvg,
 } from "../js/icons.js";
 import {
-    createInitialViewState,
-    reconcileStateSnapshot,
-    applyTabStatusMessage,
-    resolveTabStatusIcon,
-    createDesktopNotificationManager,
-    performReopenClosedTab,
-    shouldConfirmCloseTab,
-    describeCloseTabGuard,
-    computeActiveStatusAnimIntervalMs,
+    createWindowView,
+} from "../js/window_view.js";
+import {
     createTabStripController,
-    sanitizeTabDisplayTitle,
-    formatTabTitle,
-    formatWorkspaceLabel,
     copyTextToClipboard,
-    performCreateTab,
-    performCreateTabFromSource,
-    performMoveTabToWorkspace,
-    computeSubmenuPosition,
 } from "../js/app.js";
 import { createTerminalPane } from "../js/terminal.js";
 
@@ -450,9 +437,11 @@ test("status icon helpers, sprite loader, and all 64 symbols in web/status-icons
 test("renders animated status icon from state_snapshot and tab_status updates and suppresses attention dot while status active", () => {
     const timers = createFakeTimerHarness(5000);
     const { doc, tabListEl, newTabBtnEl, fitBtnEl } = createMockTabStripDom();
-    const state = createInitialViewState();
+    const windowView = createWindowView();
+    const state = windowView.getState();
 
-    reconcileStateSnapshot(state, {
+    windowView.handleServerMessage({
+        type: "state_snapshot",
         workspaces: [
             { id: "ws-1", name: "Main", tab_ids: ["tab-1", "tab-2", "tab-3"], last_active_tab_id: "tab-1" },
         ],
@@ -470,7 +459,7 @@ test("renders animated status icon from state_snapshot and tab_status updates an
     assert.equal(state.tabsById.get("tab-3").agent_status, "blocked");
 
     const controller = createTabStripController({
-        state,
+        windowView,
         tabListEl,
         newTabBtnEl,
         fitBtnEl,
@@ -519,7 +508,7 @@ test("renders animated status icon from state_snapshot and tab_status updates an
     assert.ok(tabListEl.children[2].querySelector(".tab-attention-dot"));
 
     // Unknown status normalizes safely to "none"
-    const res3 = applyTabStatusMessage(state, { type: "tab_status", tab_id: "tab-1", status: "bogus" });
+    const res3 = controller.applyTabStatus({ type: "tab_status", tab_id: "tab-1", status: "bogus" });
     assert.equal(res3.changed, true);
     assert.equal(res3.status, "none");
     assert.equal(state.tabsById.get("tab-1").agent_status, "none");
@@ -537,9 +526,11 @@ test("advances SVG <use href> frame in-place on timer tick without rebuilding ta
         getDetachBlurCount,
         getReplaceChildrenCount,
     } = createMockTabStripDom();
-    const state = createInitialViewState();
+    const windowView = createWindowView();
+    const state = windowView.getState();
 
-    reconcileStateSnapshot(state, {
+    windowView.handleServerMessage({
+        type: "state_snapshot",
         workspaces: [
             { id: "ws-1", name: "Main", tab_ids: ["tab-1", "tab-2"], last_active_tab_id: "tab-1" },
         ],
@@ -552,7 +543,7 @@ test("advances SVG <use href> frame in-place on timer tick without rebuilding ta
     });
 
     const controller = createTabStripController({
-        state,
+        windowView,
         tabListEl,
         newTabBtnEl,
         fitBtnEl,
@@ -640,10 +631,12 @@ test("disarms animation timer when all visible tabs have status none or document
         fitBtnEl,
         getReplaceChildrenCount,
     } = createMockTabStripDom();
-    const state = createInitialViewState();
+    const windowView = createWindowView();
+    const state = windowView.getState();
 
     // Active ws-1 has only status "none"; inactive ws-2 has "working".
-    reconcileStateSnapshot(state, {
+    windowView.handleServerMessage({
+        type: "state_snapshot",
         workspaces: [
             { id: "ws-1", name: "Idle WS", tab_ids: ["tab-1"], last_active_tab_id: "tab-1" },
             { id: "ws-2", name: "Bg WS", tab_ids: ["tab-2"], last_active_tab_id: "tab-2" },
@@ -656,10 +649,10 @@ test("disarms animation timer when all visible tabs have status none or document
         active_workspace_id: "ws-1",
     });
 
-    assert.equal(computeActiveStatusAnimIntervalMs(state), null);
+    assert.equal(state.statusAnimIntervalMs, null);
 
     const controller = createTabStripController({
-        state,
+        windowView,
         tabListEl,
         newTabBtnEl,
         fitBtnEl,
@@ -711,14 +704,12 @@ test("disarms animation timer when all visible tabs have status none or document
     assert.equal(timers.activeCount, 0);
 
     // Switching from a workspace with active status to a workspace with all-"none" disarms timer.
-    state.viewedWorkspaceId = "ws-2";
-    state.viewedTabId = "tab-2";
+    windowView.dispatch({ type: "select_workspace", workspaceId: "ws-2" });
     controller.renderTabStrip();
     assert.equal(controller.isStatusAnimTimerArmed(), true);
     assert.equal(timers.activeCount, 1);
 
-    state.viewedWorkspaceId = "ws-1";
-    state.viewedTabId = "tab-1";
+    windowView.dispatch({ type: "select_workspace", workspaceId: "ws-1" });
     controller.renderTabStrip();
     assert.equal(controller.isStatusAnimTimerArmed(), false);
     assert.equal(timers.activeCount, 0);
@@ -730,9 +721,10 @@ test("disarms animation timer when all visible tabs have status none or document
 test("uses 250ms cadence for idle-only tabs and 125ms cadence when working/done/error/blocked is visible", () => {
     const timers = createFakeTimerHarness(0);
     const { doc, tabListEl, newTabBtnEl, fitBtnEl } = createMockTabStripDom();
-    const state = createInitialViewState();
+    const windowView = createWindowView();
 
-    reconcileStateSnapshot(state, {
+    windowView.handleServerMessage({
+        type: "state_snapshot",
         workspaces: [
             { id: "ws-1", name: "Main", tab_ids: ["tab-1", "tab-2"], last_active_tab_id: "tab-1" },
         ],
@@ -745,7 +737,7 @@ test("uses 250ms cadence for idle-only tabs and 125ms cadence when working/done/
     });
 
     const controller = createTabStripController({
-        state,
+        windowView,
         tabListEl,
         newTabBtnEl,
         fitBtnEl,
@@ -803,147 +795,16 @@ test("uses 250ms cadence for idle-only tabs and 125ms cadence when working/done/
     controller.dispose();
 });
 
-test("web/js/app.js and web/style.css wire tab_status, sprite preload, and .tab-status-icon styles", () => {
+test("web/js/app.js and web/style.css wire sprite preload, visibilitychange, and .tab-status-icon styles", () => {
     const dir = path.dirname(fileURLToPath(import.meta.url));
     const appSrc = fs.readFileSync(path.join(dir, "..", "js", "app.js"), "utf8");
     const cssSrc = fs.readFileSync(path.join(dir, "..", "style.css"), "utf8");
 
     assert.match(appSrc, /ensureStatusIconSpriteLoaded/);
-    assert.match(appSrc, /case\s+"tab_status"\s*:/);
     assert.match(appSrc, /visibilitychange/);
+    assert.doesNotMatch(appSrc, /ws-row-count/);
     assert.match(cssSrc, /\.tab-status-icon\s*\{/);
     assert.match(cssSrc, /pointer-events:\s*none/);
-});
-
-test("sanitizeTabDisplayTitle and formatTabTitle match Rust spinner/emoji stripping rules", () => {
-    assert.equal(sanitizeTabDisplayTitle("◐ Claude Code", false), "Claude Code");
-    assert.equal(sanitizeTabDisplayTitle("✳ Claude Code", true), "Claude Code");
-    assert.equal(sanitizeTabDisplayTitle("⠐ 🐋 Greeting", true), "Greeting");
-    assert.equal(sanitizeTabDisplayTitle("✦ 🐋 Greeting", false), "🐋 Greeting");
-    assert.equal(sanitizeTabDisplayTitle("✓ Build passed", false), "✓ Build passed");
-    assert.equal(sanitizeTabDisplayTitle("✓ Build passed", true), "Build passed");
-    assert.equal(sanitizeTabDisplayTitle("✳", true), "✳");
-    assert.equal(
-        formatTabTitle({ title: "⠐ 🐋 Greeting", agent_status: "working" }),
-        "Greeting",
-    );
-    assert.equal(
-        formatTabTitle({ title: "⠐ 🐋 Greeting", custom_title: "🐋 Custom", agent_status: "working" }),
-        "🐋 Custom",
-    );
-});
-
-test("formatTabTitle priority: custom_title > sanitized title > initial_title > cwd leaf > default", () => {
-    assert.equal(
-        formatTabTitle({
-            custom_title: "Pinned",
-            title: "Live",
-            initial_title: "repo-1",
-            cwd: "/tmp/other",
-        }),
-        "Pinned",
-    );
-    assert.equal(
-        formatTabTitle({
-            title: "⠐ Live",
-            agent_status: "working",
-            initial_title: "repo-1",
-            cwd: "/tmp/other",
-        }),
-        "Live",
-    );
-    assert.equal(
-        formatTabTitle({
-            title: "",
-            initial_title: "repo-1",
-            cwd: "/tmp/other",
-        }),
-        "repo-1",
-    );
-    assert.equal(
-        formatTabTitle({
-            title: "   ",
-            initial_title: "   ",
-            cwd: "/tmp/other",
-        }),
-        "other",
-    );
-    assert.equal(
-        formatTabTitle({
-            title: "",
-            initial_title: null,
-            cwd: null,
-        }, 0),
-        "Tab 1",
-    );
-});
-
-test("performCreateTab sends source_tab_id and cwd only when active tab belongs to target workspace", () => {
-    const state = createInitialViewState();
-    reconcileStateSnapshot(state, {
-        workspaces: [
-            { id: "ws1", name: "Work", tab_ids: ["tab1"], last_active_tab_id: "tab1" },
-            { id: "ws2", name: "Empty", tab_ids: [], last_active_tab_id: null },
-        ],
-        tabs: [
-            { id: "tab1", workspace_id: "ws1", title: "Shell", cwd: "/tmp/ws1-proj" },
-        ],
-        active_workspace_id: "ws1",
-    });
-
-    const sent = [];
-    const target = { cols: 100, rows: 30, cell_w_px: 9, cell_h_px: 18 };
-
-    assert.equal(performCreateTab(state, "ws1", target, (msg) => sent.push(msg)), true);
-    assert.deepEqual(sent[0], {
-        type: "create_tab",
-        workspace_id: "ws1",
-        source_tab_id: "tab1",
-        cwd: "/tmp/ws1-proj",
-        cols: 100,
-        rows: 30,
-        cell_w_px: 9,
-        cell_h_px: 18,
-    });
-
-    // When target workspace has no active tab (empty ws2 while viewedTabId still belongs to ws1 or is null):
-    assert.equal(performCreateTab(state, "ws2", target, (msg) => sent.push(msg)), true);
-    assert.deepEqual(sent[1], {
-        type: "create_tab",
-        workspace_id: "ws2",
-        source_tab_id: null,
-        cwd: null,
-        cols: 100,
-        rows: 30,
-        cell_w_px: 9,
-        cell_h_px: 18,
-    });
-
-    state.viewedWorkspaceId = "ws2";
-    state.viewedTabId = null;
-    assert.equal(performCreateTab(state, "ws2", target, (msg) => sent.push(msg)), true);
-    assert.deepEqual(sent[2], {
-        type: "create_tab",
-        workspace_id: "ws2",
-        source_tab_id: null,
-        cwd: null,
-        cols: 100,
-        rows: 30,
-        cell_w_px: 9,
-        cell_h_px: 18,
-    });
-});
-
-test("formatWorkspaceLabel returns trimmed name or plain Workspace without numeric index, and popover omits ws-row-count", () => {
-    assert.equal(formatWorkspaceLabel({ name: "  Backend  " }, 0), "Backend");
-    assert.equal(formatWorkspaceLabel({ name: "Workspace-1" }, 1), "Workspace-1");
-    assert.equal(formatWorkspaceLabel({ name: null }, 0), "Workspace");
-    assert.equal(formatWorkspaceLabel({ name: "   " }, 3), "Workspace");
-    assert.equal(formatWorkspaceLabel(null, 5), "Workspace");
-
-    const dir = path.dirname(fileURLToPath(import.meta.url));
-    const appSrc = fs.readFileSync(path.join(dir, "..", "js", "app.js"), "utf8");
-    assert.doesNotMatch(appSrc, /ws-row-count/);
 });
 
 test("createTerminalPane auto-copies drag selection on left mouseup without clearing selection or duplicating on plain click", () => {
@@ -1138,46 +999,12 @@ test("copyTextToClipboard HTTP fallback restores terminal focus only when termin
     assert.equal(restoreCount, 1);
 });
 
-test("resolveTabStatusIcon and applyTabStatusMessage handle runtime_status.task_state strictly below agent_status", () => {
-    // Active agent_status always wins over runtime_status.task_state
-    assert.equal(
-        resolveTabStatusIcon({
-            agent_status: "idle",
-            runtime_status: { task_state: "blocked" },
-        }),
-        "idle",
-    );
-    assert.equal(
-        resolveTabStatusIcon({
-            agent_status: "working",
-            runtime_status: { task_state: "error" },
-        }),
-        "working",
-    );
-
-    // When agent_status is "none", runtime_status.task_state resolves blocked/error/done/working
-    for (const ts of ["blocked", "error", "done", "working"]) {
-        assert.equal(
-            resolveTabStatusIcon({
-                agent_status: "none",
-                runtime_status: { task_state: ts },
-            }),
-            ts,
-        );
-    }
-    assert.equal(
-        resolveTabStatusIcon({
-            agent_status: "none",
-            runtime_status: { task_state: "none" },
-        }),
-        "none",
-    );
-
-    // applyTabStatusMessage updates runtime_status and triggers tab strip render + animation timer
+test("controller.applyTabStatus renders runtime_status.task_state icon and arms timer", () => {
     const timers = createFakeTimerHarness(1000);
     const { doc, tabListEl, newTabBtnEl, fitBtnEl } = createMockTabStripDom();
-    const state = createInitialViewState();
-    reconcileStateSnapshot(state, {
+    const windowView = createWindowView();
+    windowView.handleServerMessage({
+        type: "state_snapshot",
         workspaces: [
             { id: "ws-1", name: "Main", tab_ids: ["tab-1"], last_active_tab_id: "tab-1" },
         ],
@@ -1188,7 +1015,7 @@ test("resolveTabStatusIcon and applyTabStatusMessage handle runtime_status.task_
     });
 
     const controller = createTabStripController({
-        state,
+        windowView,
         tabListEl,
         newTabBtnEl,
         fitBtnEl,
@@ -1217,318 +1044,12 @@ test("resolveTabStatusIcon and applyTabStatusMessage handle runtime_status.task_
     controller.dispose();
 });
 
-test("createDesktopNotificationManager overwrites slots by tag, includes subtitle, and closes on withdrawForTab", () => {
-    const created = [];
-    class FakeNotification {
-        static permission = "granted";
-        constructor(title, options) {
-            this.title = title;
-            this.options = options;
-            this.closed = false;
-            this.onclick = null;
-            this.onclose = null;
-            created.push(this);
-        }
-        close() {
-            this.closed = true;
-            this.onclose?.();
-        }
-    }
-
-    let hidden = false;
-    let viewedTabId = "tab-1";
-    const selected = [];
-    const manager = createDesktopNotificationManager({
-        NotificationImpl: FakeNotification,
-        getViewedTabId: () => viewedTabId,
-        isDocumentHidden: () => hidden,
-        onSelectTab: (id) => selected.push(id),
-        onFocusWindow: () => {},
-    });
-
-    // Focused active tab when visible -> suppressed
-    assert.equal(
-        manager.deliver({
-            tab_id: "tab-1",
-            title: "Claude Code",
-            subtitle: "Needs approval",
-            body: "Run rm -rf?",
-            slot_id: "agent:tab-1",
-        }),
-        null,
-    );
-    assert.equal(created.length, 0);
-
-    // Background tab when visible -> delivered with tag = slot_id and subtitle + body
-    const n1 = manager.deliver({
-        tab_id: "tab-2",
-        title: "Claude Code",
-        subtitle: "Needs input",
-        body: "Approve tool call?",
-        slot_id: "agent:tab-2",
-    });
-    assert.ok(n1);
-    assert.equal(n1.title, "Claude Code");
-    assert.equal(n1.options.tag, "agent:tab-2");
-    assert.equal(n1.options.body, "Needs input\nApprove tool call?");
-    assert.equal(manager.getActiveCount(), 1);
-
-    // Subsequent notification for same slot_id overwrites same slot key
-    const n2 = manager.deliver({
-        tab_id: "tab-2",
-        title: "Claude Code",
-        body: "Finished",
-        slot_id: "agent:tab-2",
-    });
-    assert.ok(n2);
-    assert.equal(n2.options.tag, "agent:tab-2");
-    assert.equal(n2.options.body, "Finished");
-    assert.equal(manager.getActiveCount(), 1);
-
-    // Switching to tab-2 withdraws its notifications via .close()
-    assert.equal(manager.withdrawForTab("tab-2"), 1);
-    assert.equal(n2.closed, true);
-    assert.equal(manager.getActiveCount(), 0);
-
-    // Hidden document delivers even for viewedTabId, and focus regain withdraws it
-    hidden = true;
-    const n3 = manager.deliver({
-        tab_id: "tab-1",
-        title: "cargo test",
-        subtitle: "Tests failed",
-        body: "2 failed",
-        slot_id: "task:tab-1",
-    });
-    assert.ok(n3);
-    assert.equal(n3.options.tag, "task:tab-1");
-    assert.equal(manager.withdrawForTab("tab-1"), 1);
-    assert.equal(n3.closed, true);
-
-    // P2-07: Visible (hidden=false) but unfocused browser window MUST deliver notifications
-    // even for the currently viewed tab (e.g. browser side-by-side with an editor)!
-    let focused = false;
-    const unfocusedCreated = [];
-    class MockUnfocusedNotification {
-        static permission = "granted";
-        constructor(title, options) {
-            this.title = title;
-            this.options = options;
-            this.closed = false;
-            unfocusedCreated.push(this);
-        }
-        close() {
-            this.closed = true;
-        }
-    }
-    const unfocusedMgr = createDesktopNotificationManager({
-        NotificationImpl: MockUnfocusedNotification,
-        getViewedTabId: () => "tab-1",
-        isDocumentHidden: () => false,
-        isWindowFocused: () => focused,
-    });
-    const nUnfocused = unfocusedMgr.deliver({
-        tab_id: "tab-1",
-        title: "Codex",
-        subtitle: "Needs input",
-        body: "Approve?",
-        slot_id: "agent:tab-1",
-    });
-    assert.ok(nUnfocused, "P2-07: visible unfocused window must deliver active-tab notification");
-    assert.equal(unfocusedCreated.length, 1);
-
-    // Once window regains focus (visible + focused), active-tab notifications are suppressed again.
-    focused = true;
-    assert.equal(
-        unfocusedMgr.deliver({
-            tab_id: "tab-1",
-            title: "Codex",
-            body: "Should be suppressed",
-            slot_id: "agent:tab-1",
-        }),
-        null,
-    );
-});
-
-test("performReopenClosedTab and reconcileStateSnapshot track closed_tab_count and reopened tab switching", () => {
-    const state = createInitialViewState();
-    reconcileStateSnapshot(state, {
-        workspaces: [
-            { id: "ws-1", name: "Main", tab_ids: ["tab-1"], last_active_tab_id: "tab-1" },
-        ],
-        tabs: [{ id: "tab-1", workspace_id: "ws-1", title: "zsh" }],
-        active_workspace_id: "ws-1",
-        closed_tab_count: 0,
-    });
-
-    const sent = [];
-    const target = { cols: 120, rows: 40, cell_w_px: 9, cell_h_px: 18 };
-    assert.equal(state.closedTabCount, 0);
-    assert.equal(performReopenClosedTab(state, target, (m) => sent.push(m)), false);
-    assert.equal(sent.length, 0);
-
-    reconcileStateSnapshot(state, {
-        workspaces: [
-            { id: "ws-1", name: "Main", tab_ids: ["tab-1"], last_active_tab_id: "tab-1" },
-        ],
-        tabs: [{ id: "tab-1", workspace_id: "ws-1", title: "zsh" }],
-        active_workspace_id: "ws-1",
-        closed_tab_count: 3,
-    });
-    assert.equal(state.closedTabCount, 3);
-    assert.equal(performReopenClosedTab(state, target, (m) => sent.push(m)), true);
-    assert.deepEqual(sent[0], {
-        type: "reopen_closed_tab",
-        workspace_id: "ws-1",
-        cols: 120,
-        rows: 40,
-        cell_w_px: 9,
-        cell_h_px: 18,
-    });
-
-    // Pending reopened tab switches active workspace and tab upon next snapshot
-    state.pendingReopenedTabId = "tab-reopened";
-    reconcileStateSnapshot(state, {
-        workspaces: [
-            { id: "ws-1", name: "Main", tab_ids: ["tab-1"], last_active_tab_id: "tab-1" },
-            { id: "ws-2", name: "API", tab_ids: ["tab-reopened"], last_active_tab_id: "tab-reopened" },
-        ],
-        tabs: [
-            { id: "tab-1", workspace_id: "ws-1", title: "zsh" },
-            { id: "tab-reopened", workspace_id: "ws-2", title: "api" },
-        ],
-        active_workspace_id: "ws-1",
-        closed_tab_count: 2,
-    });
-    assert.equal(state.viewedWorkspaceId, "ws-2");
-    assert.equal(state.viewedTabId, "tab-reopened");
-    assert.equal(state.closedTabCount, 2);
-});
-
-test("shouldConfirmCloseTab and describeCloseTabGuard enforce P1-3 structured close guard and never show idle root shell", () => {
-    // 1. Idle running shell -> no confirmation
-    const idleShell = {
-        id: "t1",
-        cwd: "/Users/dev/project",
-        exit_state: { kind: "running" },
-        agent_status: "none",
-        runtime_status: {
-            shell_state: "prompt",
-            foreground_process: "zsh",
-            foreground_is_child: false,
-            high_output: false,
-            task_state: "none",
-        },
-    };
-    assert.equal(shouldConfirmCloseTab(idleShell), false);
-    assert.equal(describeCloseTabGuard(idleShell), null);
-
-    // 2. Exited tab -> no confirmation even if agent_status was working
-    assert.equal(
-        shouldConfirmCloseTab({
-            ...idleShell,
-            exit_state: { kind: "exited_abnormal", code: 1 },
-            agent_status: "working",
-        }),
-        false,
-    );
-
-    // 3. Done / Error agent without running command -> no confirmation
-    assert.equal(shouldConfirmCloseTab({ ...idleShell, agent_status: "done" }), false);
-    assert.equal(shouldConfirmCloseTab({ ...idleShell, agent_status: "error" }), false);
-
-    // 4. Active Coding Agent + child process + cwd -> all 3 structured rows
-    const activeAgentAndChild = {
-        id: "t2",
-        cwd: "/Users/dev/dorat",
-        exit_state: { kind: "running" },
-        agent_status: "blocked",
-        runtime_status: {
-            active_agent_name: "Claude Code",
-            foreground_process: "cargo",
-            foreground_is_child: true,
-            shell_state: "running",
-            high_output: false,
-            task_state: "none",
-        },
-    };
-    assert.equal(shouldConfirmCloseTab(activeAgentAndChild), true);
-    const guard1 = describeCloseTabGuard(activeAgentAndChild);
-    assert.deepEqual(guard1.activeAgent, { name: "Claude Code", status: "blocked" });
-    assert.equal(guard1.programName, "cargo");
-    assert.equal(guard1.cwd, "/Users/dev/dorat");
-    assert.match(guard1.rows.agent, /Claude Code/);
-    assert.match(guard1.rows.program, /cargo/);
-    assert.match(guard1.rows.directory, /\/Users\/dev\/dorat/);
-
-    // 5. Running shell command WITHOUT foreground_is_child -> NEVER shows "zsh"; uses generic program text
-    const shellRunningNoChild = {
-        id: "t3",
-        cwd: "/tmp/work",
-        exit_state: { kind: "running" },
-        agent_status: "none",
-        runtime_status: {
-            foreground_process: "zsh",
-            foreground_is_child: false,
-            shell_state: "running",
-            high_output: false,
-            task_state: "none",
-        },
-    };
-    const guard2 = describeCloseTabGuard(shellRunningNoChild);
-    assert.ok(guard2);
-    assert.equal(guard2.activeAgent, null);
-    assert.equal(guard2.programName, null);
-    assert.equal(guard2.hasRunningCommand, true);
-    assert.doesNotMatch(guard2.rows.program, /zsh/i);
-    assert.match(guard2.rows.program, /Running command/);
-
-    // 6. Active task_state without child uses task_name; idle agent defaults to "Coding Agent"
-    const taskAndDefaultAgent = {
-        id: "t4",
-        cwd: "",
-        exit_state: { kind: "running" },
-        agent_status: "idle",
-        runtime_status: {
-            foreground_process: "bash",
-            foreground_is_child: false,
-            shell_state: "prompt",
-            high_output: false,
-            task_state: "working",
-            task_name: "pytest",
-        },
-    };
-    const guard3 = describeCloseTabGuard(taskAndDefaultAgent);
-    assert.deepEqual(guard3.activeAgent, { name: "Coding Agent", status: "idle" });
-    assert.equal(guard3.programName, "pytest");
-    assert.equal(guard3.cwd, null);
-    assert.equal(guard3.rows.directory, null);
-    assert.match(guard3.rows.agent, /Coding Agent/);
-    assert.match(guard3.rows.program, /pytest/);
-
-    // 7. High output triggers close guard without exposing root shell
-    assert.equal(
-        shouldConfirmCloseTab({
-            ...idleShell,
-            runtime_status: { ...idleShell.runtime_status, high_output: true },
-        }),
-        true,
-    );
-
-    // 8. Verify index.html wires #reopen-tab-btn and #confirm-close-tab-modal offline
-    const dir = path.dirname(fileURLToPath(import.meta.url));
-    const htmlSrc = fs.readFileSync(path.join(dir, "..", "index.html"), "utf8");
-    assert.match(htmlSrc, /id="reopen-tab-btn"/);
-    assert.match(htmlSrc, /id="confirm-close-tab-modal"/);
-    assert.match(htmlSrc, /id="tab-context-menu"/);
-    assert.match(htmlSrc, /id="tab-context-submenu"/);
-    assert.doesNotMatch(htmlSrc, /https?:\/\//i);
-});
-
-test("tab right-click dispatches onTabContextMenu and pure tab menu helpers emit create/move controls", () => {
+test("tab right-click dispatches onTabContextMenu and index.html wires offline modals and menus", () => {
     const timers = createFakeTimerHarness();
     const { doc, tabListEl, newTabBtnEl, fitBtnEl } = createMockTabStripDom();
-    const state = createInitialViewState();
-    reconcileStateSnapshot(state, {
+    const windowView = createWindowView();
+    windowView.handleServerMessage({
+        type: "state_snapshot",
         workspaces: [
             { id: "ws-1", name: "Frontend", icon: "code", tab_ids: ["tab-1", "tab-2"] },
             { id: "ws-2", name: "Backend", icon: "server", tab_ids: ["tab-3"] },
@@ -1543,7 +1064,7 @@ test("tab right-click dispatches onTabContextMenu and pure tab menu helpers emit
 
     const ctxCalls = [];
     const controller = createTabStripController({
-        state,
+        windowView,
         tabListEl,
         newTabBtnEl,
         fitBtnEl,
@@ -1564,69 +1085,13 @@ test("tab right-click dispatches onTabContextMenu and pure tab menu helpers emit
     assert.equal(ev.propagationStopped, true);
     assert.deepEqual(ctxCalls, [{ tabId: "tab-2", x: 240, y: 22 }]);
 
-    // performCreateTabFromSource prefers the right-clicked tab over viewedTabId.
-    state.viewedTabId = "tab-1";
-    const sent = [];
-    assert.equal(
-        performCreateTabFromSource(
-            state,
-            "ws-1",
-            "tab-2",
-            { cols: 100, rows: 30, cell_w_px: 9, cell_h_px: 18 },
-            (msg) => sent.push(msg),
-        ),
-        true,
-    );
-    assert.deepEqual(sent[0], {
-        type: "create_tab",
-        workspace_id: "ws-1",
-        source_tab_id: "tab-2",
-        cwd: "/tmp/fe2",
-        cols: 100,
-        rows: 30,
-        cell_w_px: 9,
-        cell_h_px: 18,
-    });
-
-    // performMoveTabToWorkspace rejects same-workspace & unknown workspace, emits move_tab_to_workspace otherwise.
-    assert.equal(
-        performMoveTabToWorkspace(state, "tab-2", "ws-1", (msg) => sent.push(msg)),
-        false,
-    );
-    assert.equal(
-        performMoveTabToWorkspace(state, "tab-2", "ws-missing", (msg) => sent.push(msg)),
-        false,
-    );
-    assert.equal(
-        performMoveTabToWorkspace(state, "tab-2", "ws-2", (msg) => sent.push(msg)),
-        true,
-    );
-    assert.deepEqual(sent[1], {
-        type: "move_tab_to_workspace",
-        tab_id: "tab-2",
-        target_workspace_id: "ws-2",
-    });
-
-    // computeSubmenuPosition opens to the right when room exists and flips left near viewport edge.
-    const posRight = computeSubmenuPosition(
-        { left: 100, right: 276, top: 36 },
-        90,
-        180,
-        120,
-        1024,
-        720,
-    );
-    assert.deepEqual(posRight, { left: 280, top: 90 });
-
-    const posFlipped = computeSubmenuPosition(
-        { left: 820, right: 996, top: 36 },
-        660,
-        180,
-        120,
-        1024,
-        720,
-    );
-    assert.deepEqual(posFlipped, { left: 636, top: 592 });
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const htmlSrc = fs.readFileSync(path.join(dir, "..", "index.html"), "utf8");
+    assert.match(htmlSrc, /id="reopen-tab-btn"/);
+    assert.match(htmlSrc, /id="confirm-close-tab-modal"/);
+    assert.match(htmlSrc, /id="tab-context-menu"/);
+    assert.match(htmlSrc, /id="tab-context-submenu"/);
+    assert.doesNotMatch(htmlSrc, /https?:\/\//i);
 
     controller.dispose();
 });

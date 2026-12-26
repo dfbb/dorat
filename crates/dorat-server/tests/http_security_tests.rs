@@ -20,10 +20,10 @@ use dorat_server::web_assets::{
     DORAT_WEB_DIR_ENV, serve_embedded_asset, serve_web_asset_from_dir,
 };
 use dorat_server::{
-    HistoryCursor, HttpError, REMOTE_HISTORY_MAX_CHUNKS, RemoteHistoryPacer, RemoteHttpHandle,
-    ServerManager, ServerOpts, ServerTunnelOrigin, SnapshotBudget, create_client_outbound,
-    is_local_server_running, run_server_with_manager, select_server_close_frame,
-    send_server_admin_cmd, spawn_remote_http,
+    HistoryCursor, HttpError, REMOTE_HISTORY_MAX_CHUNKS, RemoteAccessSpec, RemoteHistoryPacer,
+    RemoteHttpHandle, ServerManager, ServerOpts, ServerTunnelOrigin, SnapshotBudget,
+    create_client_outbound, is_local_server_running, run_server_with_manager,
+    select_server_close_frame, send_server_admin_cmd, spawn_remote_http,
 };
 use dorat_tunnel::{TunnelHttpRequest, TunnelOrigin, TunnelWsDecision, TunnelWsRequest};
 use futures_util::{SinkExt, StreamExt};
@@ -680,18 +680,31 @@ async fn test_ws_lazy_snapshot_history_and_config_password_rotation_kick() {
     .expect("write initial config.toml");
 
     let mut opts = dir.opts();
-    opts.enable_remote_http = false;
+    opts.enable_remote_http = true;
     let mgr = ServerManager::new(opts).expect("ServerManager::new");
 
-    // Rebind using ephemeral port 0 through ServerManager::rebind_remote_http.
-    let mut cfg = mgr.config().remote;
-    cfg.port = 0;
-    mgr.rebind_remote_http(&cfg).await;
-    let listen_addr_str = mgr
-        .status_snapshot()
-        .remote_listen_addr
-        .expect("remote_listen_addr populated after rebind_remote_http");
+    // Rebind using ephemeral port 0 through RemoteAccessCoordinator::reconcile.
+    let outcome = mgr
+        .remote_access()
+        .reconcile(RemoteAccessSpec {
+            enabled: true,
+            port: 0,
+            password: initial_pw.to_string(),
+        })
+        .await
+        .expect("reconcile ephemeral remote HTTP");
+    let listen_addr_str = outcome
+        .listen_addr
+        .expect("remote_listen_addr populated after reconcile");
     let addr: SocketAddr = listen_addr_str.parse().expect("parse bound SocketAddr");
+    std::fs::write(
+        dir.path.join("config.toml"),
+        format!(
+            "[remote]\nenabled = true\npassword = \"{initial_pw}\"\nbind_addr = \"127.0.0.1\"\nport = {}\n",
+            addr.port()
+        ),
+    )
+    .expect("update config.toml with bound ephemeral port");
 
     // Connect native RemoteDesktop WS client (supports_snapshot: true).
     let ws_req = build_ws_request(addr, &[(REMOTE_PASSWORD_HEADER, initial_pw)]);
@@ -821,7 +834,8 @@ async fn test_ws_lazy_snapshot_history_and_config_password_rotation_kick() {
     std::fs::write(
         dir.path.join("config.toml"),
         format!(
-            "[remote]\nenabled = true\npassword = \"{rotated_pw}\"\nbind_addr = \"127.0.0.1\"\nport = 31577\n"
+            "[remote]\nenabled = true\npassword = \"{rotated_pw}\"\nbind_addr = \"127.0.0.1\"\nport = {}\n",
+            addr.port()
         ),
     )
     .expect("write rotated config.toml");
@@ -1209,15 +1223,19 @@ async fn test_http_listener_rebind_sends_close_code_away_and_logout_sends_policy
     .expect("write config.toml");
 
     let mut opts = dir.opts();
-    opts.enable_remote_http = false;
+    opts.enable_remote_http = true;
     let mgr = ServerManager::new(opts).expect("ServerManager::new");
 
-    let mut cfg = mgr.config().remote;
-    cfg.port = 0;
-    mgr.rebind_remote_http(&cfg).await;
     let addr1: SocketAddr = mgr
-        .status_snapshot()
-        .remote_listen_addr
+        .remote_access()
+        .reconcile(RemoteAccessSpec {
+            enabled: true,
+            port: 0,
+            password: VALID_PASSWORD.to_string(),
+        })
+        .await
+        .expect("reconcile #1")
+        .listen_addr
         .expect("bound addr 1")
         .parse()
         .expect("parse addr 1");
@@ -1277,8 +1295,20 @@ async fn test_http_listener_rebind_sends_close_code_away_and_logout_sends_policy
         .await
         .expect("snapshot timeout");
 
-    // 2. Rebind HTTP listener (same password, new port) -> WS #1 MUST receive CloseCode::Away (1001)!
-    mgr.rebind_remote_http(&cfg).await;
+    // 2. Rebind HTTP listener (same password, port 0) -> WS #1 MUST receive CloseCode::Away (1001)!
+    let addr2: SocketAddr = mgr
+        .remote_access()
+        .reconcile(RemoteAccessSpec {
+            enabled: true,
+            port: 0,
+            password: VALID_PASSWORD.to_string(),
+        })
+        .await
+        .expect("reconcile #2")
+        .listen_addr
+        .expect("bound addr 2")
+        .parse()
+        .expect("parse addr 2");
     let rebind_close_code = tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(item) = ws1.next().await {
             if let Ok(Message::Close(Some(cf))) = item {
@@ -1296,12 +1326,6 @@ async fn test_http_listener_rebind_sends_close_code_away_and_logout_sends_policy
     );
 
     // 3. Session cookie remains valid on listener #2; explicit logout revokes with CloseCode::Policy (1008).
-    let addr2: SocketAddr = mgr
-        .status_snapshot()
-        .remote_listen_addr
-        .expect("bound addr 2")
-        .parse()
-        .expect("parse addr 2");
     let origin2 = format!("http://{addr2}");
     let (st_status, _, st_body) = send_http(
         addr2,
@@ -1398,9 +1422,11 @@ fn build_tunnel_ws_req(
     }
 }
 
+/// Thin wire smoke test verifying `ServerTunnelOrigin` adapts Cloudflare HTTP & WS requests
+/// into `RemoteRequestPipeline` (full HTTP/CORS/CSRF/WS matrix lives in `http::tests`).
 #[tokio::test]
-async fn test_tunnel_http_origin_and_secure_cookie() {
-    let dir = TempDirGuard::new("tunnel-http-origin");
+async fn test_tunnel_origin_adapter_wire_smoke() {
+    let dir = TempDirGuard::new("tunnel-origin-smoke");
     let mgr = ServerManager::new(dir.opts()).expect("ServerManager::new");
     mgr.auth_guard().update_password(VALID_PASSWORD);
 
@@ -1411,169 +1437,6 @@ async fn test_tunnel_http_origin_and_secure_cookie() {
         Arc::new(AtomicBool::new(false)),
     );
 
-    // 1. Valid HTTPS Origin matching public_hostname -> 200 OK + Secure cookie (even with trusted_proxy == "none").
-    let login_ok = origin
-        .handle_http(build_tunnel_http_req(
-            "foo.trycloudflare.com",
-            Method::POST,
-            "/_remote/login",
-            &[
-                ("origin", "https://foo.trycloudflare.com"),
-                ("cf-connecting-ip", "203.0.113.10"),
-                ("content-type", "application/json"),
-            ],
-            format!(r#"{{"password":"{VALID_PASSWORD}"}}"#),
-        ))
-        .await;
-    assert_eq!(login_ok.status, StatusCode::OK);
-    let set_cookie = login_ok
-        .headers
-        .get(header::SET_COOKIE)
-        .expect("Set-Cookie header on tunnel login")
-        .to_str()
-        .expect("ASCII Set-Cookie");
-    assert!(
-        set_cookie.contains(SESSION_COOKIE_NAME)
-            && set_cookie.contains("HttpOnly")
-            && set_cookie.contains("SameSite=Lax")
-            && set_cookie.contains("Secure"),
-        "CloudflareTunnel login must issue HttpOnly; SameSite=Lax; Secure cookie, got: {set_cookie}"
-    );
-    let cookie_pair = extract_cookie_pair_from_set_cookie(&login_ok.headers);
-
-    // Case-insensitive host + explicit :443 port also accepted.
-    let login_case_ok = origin
-        .handle_http(build_tunnel_http_req(
-            "foo.trycloudflare.com",
-            Method::POST,
-            "/_remote/login",
-            &[
-                ("origin", "https://FOO.TryCloudflare.COM:443"),
-                ("cf-connecting-ip", "203.0.113.10"),
-                ("content-type", "application/json"),
-            ],
-            format!(r#"{{"password":"{VALID_PASSWORD}"}}"#),
-        ))
-        .await;
-    assert_eq!(login_case_ok.status, StatusCode::OK);
-
-    // Status endpoint recognizes the issued session cookie.
-    let status_resp = origin
-        .handle_http(build_tunnel_http_req(
-            "foo.trycloudflare.com",
-            Method::GET,
-            "/_remote/status",
-            &[("cookie", &cookie_pair)],
-            "",
-        ))
-        .await;
-    assert_eq!(status_resp.status, StatusCode::OK);
-    let status_json: serde_json::Value =
-        serde_json::from_slice(&status_resp.body).expect("status JSON");
-    assert_eq!(status_json["authenticated"], true);
-    assert!(status_json["theme"].is_object());
-
-    // 2. Wrong scheme, wrong host, non-443 port, null, or missing Origin -> 403 Forbidden.
-    for bad_origin in [
-        Some("https://evil.example"),
-        Some("http://foo.trycloudflare.com"),
-        Some("https://foo.trycloudflare.com:8443"),
-        Some("null"),
-        None,
-    ] {
-        let mut hdrs = vec![
-            ("cf-connecting-ip", "203.0.113.10"),
-            ("content-type", "application/json"),
-        ];
-        if let Some(o) = bad_origin {
-            hdrs.push(("origin", o));
-        }
-        let resp = origin
-            .handle_http(build_tunnel_http_req(
-                "foo.trycloudflare.com",
-                Method::POST,
-                "/_remote/login",
-                &hdrs,
-                format!(r#"{{"password":"{VALID_PASSWORD}"}}"#),
-            ))
-            .await;
-        assert_eq!(
-            resp.status,
-            StatusCode::FORBIDDEN,
-            "expected 403 Forbidden for bad Origin {bad_origin:?}"
-        );
-    }
-
-    // 3. Per-IP rate limit uses CF-Connecting-IP: 5 failed logins -> 401, 6th -> 429 Too Many Requests.
-    for attempt in 0..5 {
-        let fail_resp = origin
-            .handle_http(build_tunnel_http_req(
-                "foo.trycloudflare.com",
-                Method::POST,
-                "/_remote/login",
-                &[
-                    ("origin", "https://foo.trycloudflare.com"),
-                    ("cf-connecting-ip", "198.51.100.77"),
-                    ("content-type", "application/json"),
-                ],
-                r#"{"password":"wrong-password-1234"}"#,
-            ))
-            .await;
-        assert_eq!(
-            fail_resp.status,
-            StatusCode::UNAUTHORIZED,
-            "attempt #{attempt} should return 401"
-        );
-    }
-    let limited = origin
-        .handle_http(build_tunnel_http_req(
-            "foo.trycloudflare.com",
-            Method::POST,
-            "/_remote/login",
-            &[
-                ("origin", "https://foo.trycloudflare.com"),
-                ("cf-connecting-ip", "198.51.100.77"),
-                ("content-type", "application/json"),
-            ],
-            format!(r#"{{"password":"{VALID_PASSWORD}"}}"#),
-        ))
-        .await;
-    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
-    assert!(limited.headers.contains_key(header::RETRY_AFTER));
-
-    // A different CF-Connecting-IP is isolated and still allowed.
-    let other_ip = origin
-        .handle_http(build_tunnel_http_req(
-            "foo.trycloudflare.com",
-            Method::POST,
-            "/_remote/login",
-            &[
-                ("origin", "https://foo.trycloudflare.com"),
-                ("cf-connecting-ip", "198.51.100.78"),
-                ("content-type", "application/json"),
-            ],
-            format!(r#"{{"password":"{VALID_PASSWORD}"}}"#),
-        ))
-        .await;
-    assert_eq!(other_ip.status, StatusCode::OK);
-
-    mgr.shutdown_async().await;
-}
-
-#[tokio::test]
-async fn test_tunnel_websocket_upgrade_without_hop_by_hop_headers() {
-    let dir = TempDirGuard::new("tunnel-ws-upgrade");
-    let mgr = ServerManager::new(dir.opts()).expect("ServerManager::new");
-    mgr.auth_guard().update_password(VALID_PASSWORD);
-
-    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let origin = ServerTunnelOrigin::new(
-        Arc::clone(&mgr),
-        shutdown_rx,
-        Arc::new(AtomicBool::new(false)),
-    );
-
-    // Issue a session cookie over the tunnel first.
     let login = origin
         .handle_http(build_tunnel_http_req(
             "foo.trycloudflare.com",
@@ -1581,20 +1444,19 @@ async fn test_tunnel_websocket_upgrade_without_hop_by_hop_headers() {
             "/_remote/login",
             &[
                 ("origin", "https://foo.trycloudflare.com"),
-                ("cf-connecting-ip", "203.0.113.20"),
+                ("cf-connecting-ip", "203.0.113.10"),
                 ("content-type", "application/json"),
             ],
             format!(r#"{{"password":"{VALID_PASSWORD}"}}"#),
         ))
         .await;
     assert_eq!(login.status, StatusCode::OK);
+    let set_cookie = login.headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+    assert!(set_cookie.contains(SESSION_COOKIE_NAME) && set_cookie.contains("Secure"));
     let cookie_pair = extract_cookie_pair_from_set_cookie(&login.headers);
 
-    // RFC 6455 §1.3 test vector key and expected accept value.
     const WS_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
     const EXPECTED_ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
-
-    // 1. Cookie auth with NO Connection / Upgrade headers (stripped by Cloudflare Edge) -> Accept 101.
     let decision = origin
         .handle_websocket(build_tunnel_ws_req(
             "foo.trycloudflare.com",
@@ -1614,172 +1476,15 @@ async fn test_tunnel_websocket_upgrade_without_hop_by_hop_headers() {
         } => {
             assert_eq!(response.status, StatusCode::SWITCHING_PROTOCOLS);
             assert_eq!(
-                response.headers.get(header::UPGRADE).and_then(|v| v.to_str().ok()),
-                Some("websocket")
-            );
-            assert_eq!(
-                response.headers.get(header::CONNECTION).and_then(|v| v.to_str().ok()),
-                Some("Upgrade")
-            );
-            assert_eq!(
-                response
-                    .headers
-                    .get(header::SEC_WEBSOCKET_ACCEPT)
-                    .and_then(|v| v.to_str().ok()),
+                response.headers.get(header::SEC_WEBSOCKET_ACCEPT).and_then(|v| v.to_str().ok()),
                 Some(EXPECTED_ACCEPT)
             );
-            assert_eq!(
-                response
-                    .headers
-                    .get(header::X_CONTENT_TYPE_OPTIONS)
-                    .and_then(|v| v.to_str().ok()),
-                Some("nosniff")
-            );
             drop(on_upgraded);
+            assert_eq!(mgr.remote_client_count(), 0);
         }
         TunnelWsDecision::Reject(resp) => {
             panic!("expected Accept 101 for Cookie tunnel WS, got Reject {:?}", resp.status);
         }
-    }
-
-    // 2. X-Remote-Password + valid Origin (still NO Connection / Upgrade headers) -> Accept 101.
-    let pw_decision = origin
-        .handle_websocket(build_tunnel_ws_req(
-            "foo.trycloudflare.com",
-            "/ws",
-            &[
-                ("origin", "https://foo.trycloudflare.com"),
-                (REMOTE_PASSWORD_HEADER, VALID_PASSWORD),
-                ("sec-websocket-version", "13"),
-                ("sec-websocket-key", WS_KEY),
-            ],
-        ))
-        .await;
-    match pw_decision {
-        TunnelWsDecision::Accept {
-            response,
-            on_upgraded,
-        } => {
-            assert_eq!(response.status, StatusCode::SWITCHING_PROTOCOLS);
-            assert_eq!(
-                response
-                    .headers
-                    .get(header::SEC_WEBSOCKET_ACCEPT)
-                    .and_then(|v| v.to_str().ok()),
-                Some(EXPECTED_ACCEPT)
-            );
-            drop(on_upgraded);
-        }
-        TunnelWsDecision::Reject(resp) => {
-            panic!(
-                "expected Accept 101 for X-Remote-Password tunnel WS, got Reject {:?}",
-                resp.status
-            );
-        }
-    }
-
-    // 3. STRICT TUNNEL ORIGIN RULE (Astra #9): missing or mismatched Origin with valid
-    // X-Remote-Password MUST be rejected with 403 Forbidden BEFORE checking credentials!
-    for bad_origin in [
-        None,
-        Some("https://evil.example"),
-        Some("http://foo.trycloudflare.com"),
-    ] {
-        let mut hdrs = vec![
-            (REMOTE_PASSWORD_HEADER, VALID_PASSWORD),
-            ("sec-websocket-version", "13"),
-            ("sec-websocket-key", WS_KEY),
-        ];
-        if let Some(o) = bad_origin {
-            hdrs.push(("origin", o));
-        }
-        match origin
-            .handle_websocket(build_tunnel_ws_req("foo.trycloudflare.com", "/ws", &hdrs))
-            .await
-        {
-            TunnelWsDecision::Reject(resp) => {
-                assert_eq!(
-                    resp.status,
-                    StatusCode::FORBIDDEN,
-                    "X-Remote-Password over CloudflareTunnel with Origin={bad_origin:?} must return 403"
-                );
-            }
-            TunnelWsDecision::Accept { .. } => {
-                panic!("must reject X-Remote-Password over tunnel with Origin={bad_origin:?}");
-            }
-        }
-    }
-
-    // 4. Bad password with valid Origin -> 401 Unauthorized.
-    match origin
-        .handle_websocket(build_tunnel_ws_req(
-            "foo.trycloudflare.com",
-            "/ws",
-            &[
-                ("origin", "https://foo.trycloudflare.com"),
-                ("cf-connecting-ip", "203.0.113.21"),
-                (REMOTE_PASSWORD_HEADER, "wrong-password-1234"),
-                ("sec-websocket-version", "13"),
-                ("sec-websocket-key", WS_KEY),
-            ],
-        ))
-        .await
-    {
-        TunnelWsDecision::Reject(resp) => assert_eq!(resp.status, StatusCode::UNAUTHORIZED),
-        TunnelWsDecision::Accept { .. } => panic!("must reject invalid password"),
-    }
-
-    // 5. Missing Sec-WebSocket-Key -> 400 Bad Request.
-    match origin
-        .handle_websocket(build_tunnel_ws_req(
-            "foo.trycloudflare.com",
-            "/ws",
-            &[
-                ("origin", "https://foo.trycloudflare.com"),
-                (REMOTE_PASSWORD_HEADER, VALID_PASSWORD),
-                ("sec-websocket-version", "13"),
-            ],
-        ))
-        .await
-    {
-        TunnelWsDecision::Reject(resp) => assert_eq!(resp.status, StatusCode::BAD_REQUEST),
-        TunnelWsDecision::Accept { .. } => panic!("must reject missing Sec-WebSocket-Key"),
-    }
-
-    // 6. Wrong Sec-WebSocket-Version -> 400 Bad Request.
-    match origin
-        .handle_websocket(build_tunnel_ws_req(
-            "foo.trycloudflare.com",
-            "/ws",
-            &[
-                ("origin", "https://foo.trycloudflare.com"),
-                (REMOTE_PASSWORD_HEADER, VALID_PASSWORD),
-                ("sec-websocket-version", "12"),
-                ("sec-websocket-key", WS_KEY),
-            ],
-        ))
-        .await
-    {
-        TunnelWsDecision::Reject(resp) => assert_eq!(resp.status, StatusCode::BAD_REQUEST),
-        TunnelWsDecision::Accept { .. } => panic!("must reject wrong Sec-WebSocket-Version"),
-    }
-
-    // 7. Unknown WebSocket path -> 404 Not Found.
-    match origin
-        .handle_websocket(build_tunnel_ws_req(
-            "foo.trycloudflare.com",
-            "/not-ws",
-            &[
-                ("origin", "https://foo.trycloudflare.com"),
-                (REMOTE_PASSWORD_HEADER, VALID_PASSWORD),
-                ("sec-websocket-version", "13"),
-                ("sec-websocket-key", WS_KEY),
-            ],
-        ))
-        .await
-    {
-        TunnelWsDecision::Reject(resp) => assert_eq!(resp.status, StatusCode::NOT_FOUND),
-        TunnelWsDecision::Accept { .. } => panic!("must reject non-/ws path"),
     }
 
     mgr.shutdown_async().await;
@@ -2131,7 +1836,7 @@ async fn test_ws_batches_and_compresses_pty_burst_and_paces_remote_history() {
 async fn test_daemon_shutdown_broadcasts_server_shutting_down_to_remote_ws_before_close() {
     let dir = TempDirGuard::new("daemon-shutdown-broadcast");
     let mut opts = dir.opts();
-    opts.enable_remote_http = false;
+    opts.enable_remote_http = true;
     opts.enable_cloudflare_tunnel = false;
     std::fs::write(
         &opts.config_path,
@@ -2140,15 +1845,28 @@ async fn test_daemon_shutdown_broadcasts_server_shutting_down_to_remote_ws_befor
     .expect("write config.toml");
 
     let mgr = ServerManager::new(opts.clone()).expect("ServerManager::new");
-    let mut cfg = mgr.config().remote;
-    cfg.port = 0;
-    mgr.rebind_remote_http(&cfg).await;
     let addr: SocketAddr = mgr
-        .status_snapshot()
-        .remote_listen_addr
+        .remote_access()
+        .reconcile(RemoteAccessSpec {
+            enabled: true,
+            port: 0,
+            password: VALID_PASSWORD.to_string(),
+        })
+        .await
+        .expect("reconcile ephemeral remote HTTP")
+        .listen_addr
         .expect("bound remote addr")
         .parse()
         .expect("parse remote addr");
+    std::fs::write(
+        &opts.config_path,
+        format!(
+            "[remote]\nenabled = true\npassword = \"{VALID_PASSWORD}\"\nport = {}\n",
+            addr.port()
+        ),
+    )
+    .expect("write bound port into config.toml");
+    mgr.reload_config().await;
 
     let server_mgr = Arc::clone(&mgr);
     let server_opts = opts.clone();

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use dorat_client::{
-    ActiveModal, ClientRuntime, Endpoint, PlatformChrome, ViewEffects, WindowSessionView,
+    ClientRuntime, Endpoint, PlatformChrome, ViewEffects, WindowCommand, WindowSessionView,
     coalesce_outbound_frames, partition_outbound_for_send,
 };
 use dorat_core::attachment::{MAX_ATTACHMENT_BYTES, encode_rgba_to_png};
@@ -357,7 +357,7 @@ fn test_local_drop_files_and_pasted_image_dib_save_and_modal_block() {
     assert_eq!(h.disconnect_count.load(Ordering::SeqCst), 0);
 
     // 4. Open modal blocks drop/paste into PTY.
-    h.runtime.open_settings();
+    h.runtime.execute(WindowCommand::OpenSettings(None));
     let count_modal = h.pty_inputs.lock().unwrap().len();
     h.runtime
         .handle_dropped_files(vec![PathBuf::from("/tmp/blocked.txt")]);
@@ -481,7 +481,7 @@ fn test_remote_non_image_or_failed_upload_never_falls_back_to_local_path() {
 #[test]
 fn test_remote_tab_switch_before_upload_completes_does_not_paste_into_new_tab() {
     let mut view = WindowSessionView::new(ClientKind::RemoteDesktop, Config::default(), true, None);
-    view.handle_server_frame(
+    let _ = view.handle_server_frame(
         WireFrame::server_control(&ServerControl::StateSnapshot {
             workspaces: vec![make_workspace("ws1", Some("Work"), &["t1", "t2"])],
             tabs: vec![make_tab("t1", "ws1", "one"), make_tab("t2", "ws1", "two")],
@@ -492,7 +492,7 @@ fn test_remote_tab_switch_before_upload_completes_does_not_paste_into_new_tab() 
         .unwrap(),
     )
     .unwrap();
-    view.handle_server_frame(WireFrame::FormatterSync {
+    let _ = view.handle_server_frame(WireFrame::FormatterSync {
         tab_id: "t1".to_string(),
         sync_id: 1,
         seq: 1,
@@ -503,8 +503,8 @@ fn test_remote_tab_switch_before_upload_completes_does_not_paste_into_new_tab() 
     .unwrap();
 
     let (_batch, req_ids) = view.register_attachment_batch("t1".to_string(), 1);
-    let _ = view.select_tab("t2".to_string(), (800.0, 600.0), (8.0, 16.0));
-    view.handle_server_frame(WireFrame::FormatterSync {
+    let _ = view.select_tab("t2".to_string());
+    let _ = view.handle_server_frame(WireFrame::FormatterSync {
         tab_id: "t2".to_string(),
         sync_id: 2,
         seq: 1,
@@ -530,11 +530,13 @@ fn test_remote_tab_switch_before_upload_completes_does_not_paste_into_new_tab() 
         "stale upload for t1 must NOT paste into newly active tab t2"
     );
 
-    // Also verify show_attachment_error sets ActiveModal::Notice cleanly.
+    // Also verify show_attachment_error opens a Notice modal cleanly.
     let mut err_eff = ViewEffects::default();
     view.show_attachment_error("boom".to_string(), &mut err_eff);
-    assert!(matches!(view.active_modal, ActiveModal::Notice { .. }));
-    let _ = PlatformChrome::MacOs;
+    let scene = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .unwrap();
+    assert!(scene.chrome.modal.is_some_and(|m| m.static_labels.iter().any(|l| l.text.contains("boom"))));
 }
 
 #[test]
@@ -589,7 +591,7 @@ fn test_remote_mixed_drop_pastes_valid_before_error_and_respects_conn_gen_and_ba
     // P2-03: registering a mixed batch with a deferred pre-validation error pastes valid paths
     // FIRST, then opens the error Notice modal (never suppressing the paste!).
     let mut view = WindowSessionView::new(ClientKind::RemoteDesktop, Config::default(), true, None);
-    view.handle_server_frame(
+    let _ = view.handle_server_frame(
         WireFrame::server_control(&ServerControl::StateSnapshot {
             workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
             tabs: vec![make_tab("t1", "ws1", "one")],
@@ -600,7 +602,7 @@ fn test_remote_mixed_drop_pastes_valid_before_error_and_respects_conn_gen_and_ba
         .unwrap(),
     )
     .unwrap();
-    view.handle_server_frame(WireFrame::FormatterSync {
+    let _ = view.handle_server_frame(WireFrame::FormatterSync {
         tab_id: "t1".to_string(),
         sync_id: 1,
         seq: 1,
@@ -636,8 +638,14 @@ fn test_remote_mixed_drop_pastes_valid_before_error_and_respects_conn_gen_and_ba
         1,
         "P2-03: valid image path MUST paste before Notice modal opens"
     );
+    let scene = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .unwrap();
     assert!(
-        matches!(view.active_modal, ActiveModal::Notice { .. }),
+        scene
+            .chrome
+            .modal
+            .is_some_and(|m| m.static_labels.iter().any(|l| l.text.contains("Unsupported file skipped"))),
         "P2-03: deferred pre-validation error must display after successful paste"
     );
 

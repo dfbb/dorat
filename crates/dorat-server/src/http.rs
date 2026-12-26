@@ -79,27 +79,215 @@ const CORS_MAX_AGE: &str = "86400";
 /// Explicit transport provenance for HTTP and WebSocket security policy evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestTransport<'a> {
-    /// Local TCP HTTP/1.1 listener (preserves `remote.trusted_proxy` / CIDR policy).
+    /// Local TCP HTTP/1.1 listener (loopback only, no reverse-proxy header trust).
     LocalTcp { peer_ip: IpAddr },
-    /// In-process Cloudflare Quick Tunnel QUIC `DataStream` (`https://<public_hostname>`).
-    CloudflareTunnel { public_hostname: &'a str },
     /// In-process SSH reverse-forwarded HTTP/1.1 stream (`https://<public_hostname>`).
     SshTunnel { public_hostname: &'a str },
+    /// In-process Cloudflare Quick Tunnel HTTP `DataStream` (`https://<public_hostname>`).
+    CloudflareHttp { public_hostname: &'a str },
+    /// In-process Cloudflare Quick Tunnel WebSocket `DataStream` (`https://<public_hostname>`).
+    CloudflareWs { public_hostname: &'a str },
 }
 
-#[derive(Debug, Clone)]
-enum OwnedRequestTransport {
-    LocalTcp { peer_ip: IpAddr },
-    SshTunnel { public_hostname: String },
+/// Transport-neutral inbound HTTP or WebSocket upgrade request passed to [`RemoteRequestPipeline::dispatch`].
+pub struct InboundRequest<'a, B> {
+    pub transport: RequestTransport<'a>,
+    pub method: Method,
+    pub path: &'a str,
+    pub headers: &'a HeaderMap,
+    pub body: B,
 }
 
-impl OwnedRequestTransport {
-    fn as_ref(&self) -> RequestTransport<'_> {
-        match self {
-            Self::LocalTcp { peer_ip } => RequestTransport::LocalTcp { peer_ip: *peer_ip },
-            Self::SshTunnel { public_hostname } => RequestTransport::SshTunnel {
-                public_hostname: public_hostname.as_str(),
+/// Result of dispatching a request through [`RemoteRequestPipeline`].
+pub enum RequestOutcome {
+    Respond(TunnelHttpResponse),
+    UpgradeWs {
+        response: TunnelHttpResponse,
+        connection: UpgradedWsConnection,
+    },
+}
+
+/// Registered WebSocket upgrade waiting for its transport I/O stream.
+///
+/// Dropping this value without calling [`Self::serve`] automatically calls
+/// `ServerManager::disconnect_client` (e.g., if sending the `101` response or upgrade fails).
+pub struct UpgradedWsConnection {
+    guard: RegisteredClientGuard,
+    outbound: ClientOutbound,
+    ws_auth: WsAuth,
+    shutdown_rx: watch::Receiver<bool>,
+    shutting_down: Arc<AtomicBool>,
+}
+
+impl UpgradedWsConnection {
+    pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(self, raw_io: S) {
+        let _guard = self.guard;
+        let mut ws_cfg = WebSocketConfig::default();
+        ws_cfg.max_message_size = Some(MAX_FRAME_LEN);
+        ws_cfg.max_frame_size = Some(MAX_FRAME_LEN);
+
+        let ws_stream = WebSocketStream::from_raw_socket(raw_io, Role::Server, Some(ws_cfg)).await;
+        drive_websocket_session(
+            ws_stream,
+            _guard.client_id,
+            self.outbound,
+            self.ws_auth,
+            Arc::clone(&_guard.manager),
+            self.shutdown_rx,
+            self.shutting_down,
+        )
+        .await;
+    }
+}
+
+/// Unified HTTP/WebSocket security pipeline shared by local TCP, SSH **Tunnel**,
+/// and Cloudflare **Tunnel** transports.
+#[derive(Clone)]
+pub struct RemoteRequestPipeline {
+    manager: Arc<ServerManager>,
+    shutdown_rx: watch::Receiver<bool>,
+    shutting_down: Arc<AtomicBool>,
+    #[cfg(test)]
+    after_ws_auth: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl RemoteRequestPipeline {
+    pub fn new(
+        manager: Arc<ServerManager>,
+        shutdown_rx: watch::Receiver<bool>,
+        shutting_down: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            manager,
+            shutdown_rx,
+            shutting_down,
+            #[cfg(test)]
+            after_ws_auth: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_after_ws_auth(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.after_ws_auth = Some(hook);
+        self
+    }
+
+    pub async fn dispatch<B>(&self, req: InboundRequest<'_, B>) -> RequestOutcome
+    where
+        B: hyper::body::Body + Send,
+        B::Data: Send,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>> + Send,
+    {
+        // Stage 1: normalize transport provenance.
+        let sec = extract_security_context(req.headers, req.transport, &self.manager);
+
+        // Stage 2: CloudflareWs path guard + centralized OPTIONS preflight / bootstrap CORS scope.
+        if matches!(req.transport, RequestTransport::CloudflareWs { .. }) && req.path != "/ws" {
+            return RequestOutcome::Respond(json_error_response(
+                StatusCode::NOT_FOUND,
+                "unknown websocket endpoint",
+            ));
+        }
+
+        let is_remote_api = req.path.starts_with("/_remote/");
+        let apply_cors = is_remote_api || is_static_web_asset_path(req.path);
+        if req.method == Method::OPTIONS && sec.bootstrap_origin_valid && apply_cors {
+            return RequestOutcome::Respond(handle_cors_preflight(&sec));
+        }
+
+        // Stage 4: unified /ws auth, framing, pre-101 register_client, and TOCTOU recheck.
+        if req.path == "/ws" {
+            return self.dispatch_ws(req.transport, &req.method, req.headers, &sec);
+        }
+
+        // Stage 3: HTTP routes, pre-body Origin/CSRF checks, and bounded login body read.
+        let mut resp = match req.path {
+            "/_remote/status" => handle_remote_status(&req.method, &sec, &self.manager),
+            "/_remote/login" => {
+                handle_remote_login(req.body, &req.method, &sec, &self.manager).await
+            }
+            "/_remote/logout" => handle_remote_logout(&req.method, &sec, &self.manager),
+            _ if is_remote_api => {
+                json_error_response(StatusCode::NOT_FOUND, "unknown remote endpoint")
+            }
+            _ => handle_static_asset(&req.method, req.path, req.headers),
+        };
+        if apply_cors {
+            apply_bootstrap_cors_headers(&mut resp, &sec);
+        }
+        RequestOutcome::Respond(resp)
+    }
+
+    fn dispatch_ws(
+        &self,
+        transport: RequestTransport<'_>,
+        method: &Method,
+        headers: &HeaderMap,
+        sec: &RequestSecurityContext,
+    ) -> RequestOutcome {
+        if *method != Method::GET {
+            return RequestOutcome::Respond(method_not_allowed("GET"));
+        }
+
+        let (ws_auth, selected_subprotocol) =
+            match authenticate_ws_request(headers, sec, &self.manager) {
+                Ok(auth) => auth,
+                Err(resp) => return RequestOutcome::Respond(resp),
+            };
+
+        if matches!(transport, RequestTransport::CloudflareHttp { .. }) {
+            return RequestOutcome::Respond(json_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid websocket upgrade request",
+            ));
+        }
+
+        let require_hop_by_hop = !matches!(transport, RequestTransport::CloudflareWs { .. });
+        let ws_key = match validate_ws_upgrade_headers(headers, require_hop_by_hop) {
+            Some(key) => key.to_string(),
+            None => {
+                return RequestOutcome::Respond(json_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid websocket upgrade request",
+                ));
+            }
+        };
+        let accept_key = derive_accept_key(ws_key.as_bytes());
+
+        // Register remote client BEFORE returning 101 so concurrent logout/password rotation
+        // cannot miss this connection between handshake and stream handoff.
+        let session_token = ws_auth.session_token();
+        let (client_id, outbound) = self.manager.register_client(false, session_token.clone());
+
+        #[cfg(test)]
+        if let Some(ref hook) = self.after_ws_auth {
+            hook();
+        }
+
+        if let Some(ref tok) = session_token
+            && !self.manager.auth_guard().validate_session(tok)
+        {
+            self.manager.disconnect_client(client_id);
+            return RequestOutcome::Respond(json_error_response(
+                StatusCode::UNAUTHORIZED,
+                "session revoked",
+            ));
+        }
+
+        let response = build_ws_switching_protocols_response(&accept_key, selected_subprotocol);
+        let connection = UpgradedWsConnection {
+            guard: RegisteredClientGuard {
+                manager: Arc::clone(&self.manager),
+                client_id,
             },
+            outbound,
+            ws_auth,
+            shutdown_rx: self.shutdown_rx.clone(),
+            shutting_down: Arc::clone(&self.shutting_down),
+        };
+        RequestOutcome::UpgradeWs {
+            response,
+            connection,
         }
     }
 }
@@ -248,19 +436,65 @@ impl TunnelOrigin for ServerTunnelOrigin {
         &self,
         req: TunnelHttpRequest,
     ) -> Pin<Box<dyn Future<Output = TunnelHttpResponse> + Send>> {
-        let manager = Arc::clone(&self.manager);
-        Box::pin(async move { handle_tunnel_http_request(req, &manager) })
+        let pipeline = RemoteRequestPipeline::new(
+            Arc::clone(&self.manager),
+            self.shutdown_rx.clone(),
+            Arc::clone(&self.tunnel_shutting_down),
+        );
+        Box::pin(async move {
+            match pipeline
+                .dispatch(InboundRequest {
+                    transport: RequestTransport::CloudflareHttp {
+                        public_hostname: &req.public_hostname,
+                    },
+                    method: req.method,
+                    path: req.uri.path(),
+                    headers: &req.headers,
+                    body: Full::new(req.body),
+                })
+                .await
+            {
+                RequestOutcome::Respond(resp) => resp,
+                RequestOutcome::UpgradeWs { response, .. } => response,
+            }
+        })
     }
 
     fn handle_websocket(
         &self,
         req: TunnelWsRequest,
     ) -> Pin<Box<dyn Future<Output = TunnelWsDecision> + Send>> {
-        let manager = Arc::clone(&self.manager);
-        let shutdown_rx = self.shutdown_rx.clone();
-        let tunnel_shutting_down = Arc::clone(&self.tunnel_shutting_down);
+        let pipeline = RemoteRequestPipeline::new(
+            Arc::clone(&self.manager),
+            self.shutdown_rx.clone(),
+            Arc::clone(&self.tunnel_shutting_down),
+        );
         Box::pin(async move {
-            handle_tunnel_websocket_request(req, manager, shutdown_rx, tunnel_shutting_down)
+            match pipeline
+                .dispatch(InboundRequest {
+                    transport: RequestTransport::CloudflareWs {
+                        public_hostname: &req.public_hostname,
+                    },
+                    method: req.method,
+                    path: req.uri.path(),
+                    headers: &req.headers,
+                    body: Full::new(Bytes::new()),
+                })
+                .await
+            {
+                RequestOutcome::Respond(resp) => TunnelWsDecision::Reject(resp),
+                RequestOutcome::UpgradeWs {
+                    response,
+                    connection,
+                } => {
+                    let on_upgraded: TunnelWsUpgradeFn =
+                        Box::new(move |stream: QuicBidiStream| Box::pin(connection.serve(stream)));
+                    TunnelWsDecision::Accept {
+                        response,
+                        on_upgraded,
+                    }
+                }
+            }
         })
     }
 
@@ -269,16 +503,19 @@ impl TunnelOrigin for ServerTunnelOrigin {
         public_hostname: String,
         stream: TunnelIoStream,
     ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        let manager = Arc::clone(&self.manager);
+        let pipeline = RemoteRequestPipeline::new(
+            Arc::clone(&self.manager),
+            self.shutdown_rx.clone(),
+            Arc::clone(&self.tunnel_shutting_down),
+        );
         let shutdown_rx = self.shutdown_rx.clone();
-        let tunnel_shutting_down = Arc::clone(&self.tunnel_shutting_down);
         Box::pin(async move {
             serve_http1_stream(
                 stream,
-                OwnedRequestTransport::SshTunnel { public_hostname },
-                manager,
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                Some(public_hostname),
+                pipeline,
                 shutdown_rx,
-                tunnel_shutting_down,
             )
             .await;
         })
@@ -421,49 +658,58 @@ async fn serve_tcp_connection(
     http_shutting_down: Arc<AtomicBool>,
 ) {
     let _ = stream.set_nodelay(true);
-    serve_http1_stream(
-        stream,
-        OwnedRequestTransport::LocalTcp {
-            peer_ip: peer_addr.ip(),
-        },
-        manager,
-        shutdown_rx,
-        http_shutting_down,
-    )
-    .await;
+    let pipeline = RemoteRequestPipeline::new(manager, shutdown_rx.clone(), http_shutting_down);
+    serve_http1_stream(stream, peer_addr.ip(), None, pipeline, shutdown_rx).await;
 }
 
 async fn serve_http1_stream<S>(
     stream: S,
-    transport: OwnedRequestTransport,
-    manager: Arc<ServerManager>,
+    peer_ip: IpAddr,
+    ssh_public_hostname: Option<String>,
+    pipeline: RemoteRequestPipeline,
     mut shutdown_rx: watch::Receiver<bool>,
-    shutting_down: Arc<AtomicBool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let io = TokioIo::new(stream);
-    let svc_transport = transport.clone();
-    let svc_mgr = Arc::clone(&manager);
-    let svc_shutdown = shutdown_rx.clone();
-    let svc_shutting_down = Arc::clone(&shutting_down);
-
+    let svc_hostname = ssh_public_hostname.clone();
     let service = service_fn(move |req: Request<Incoming>| {
-        let req_transport = svc_transport.clone();
-        let mgr = Arc::clone(&svc_mgr);
-        let ws_shutdown = svc_shutdown.clone();
-        let ws_shutting_down = Arc::clone(&svc_shutting_down);
+        let pipeline = pipeline.clone();
+        let hostname = svc_hostname.clone();
         async move {
-            Ok::<Response<Full<Bytes>>, Infallible>(
-                handle_http_request(
-                    req,
-                    req_transport.as_ref(),
-                    mgr,
-                    ws_shutdown,
-                    ws_shutting_down,
-                )
-                .await,
-            )
+            let (parts, body) = req.into_parts();
+            let transport = match hostname.as_deref() {
+                Some(public_hostname) => RequestTransport::SshTunnel { public_hostname },
+                None => RequestTransport::LocalTcp { peer_ip },
+            };
+            let outcome = pipeline
+                .dispatch(InboundRequest {
+                    transport,
+                    method: parts.method.clone(),
+                    path: parts.uri.path(),
+                    headers: &parts.headers,
+                    body,
+                })
+                .await;
+            let resp = match outcome {
+                RequestOutcome::Respond(r) => into_hyper_response(r),
+                RequestOutcome::UpgradeWs {
+                    response,
+                    connection,
+                } => {
+                    let upgrade_req = Request::from_parts(parts, ());
+                    tokio::spawn(async move {
+                        match hyper::upgrade::on(upgrade_req).await {
+                            Ok(upgraded) => connection.serve(TokioIo::new(upgraded)).await,
+                            Err(e) => {
+                                tracing::debug!(error = %e, "HTTP upgrade to WebSocket failed");
+                            }
+                        }
+                    });
+                    into_hyper_response(response)
+                }
+            };
+            Ok::<Response<Full<Bytes>>, Infallible>(resp)
         }
     });
 
@@ -478,253 +724,13 @@ async fn serve_http1_stream<S>(
     tokio::select! {
         res = conn.as_mut() => {
             if let Err(e) = res {
-                tracing::debug!(?transport, error = %e, "remote HTTP connection closed with error");
+                tracing::debug!(?ssh_public_hostname, %peer_ip, error = %e, "remote HTTP connection closed with error");
             }
         }
         _ = wait_for_shutdown(&mut shutdown_rx) => {
             conn.as_mut().graceful_shutdown();
             let _ = tokio::time::timeout(Duration::from_millis(250), conn.as_mut()).await;
         }
-    }
-}
-
-async fn handle_http_request(
-    req: Request<Incoming>,
-    transport: RequestTransport<'_>,
-    manager: Arc<ServerManager>,
-    shutdown_rx: watch::Receiver<bool>,
-    http_shutting_down: Arc<AtomicBool>,
-) -> Response<Full<Bytes>> {
-    let method = req.method().clone();
-    let path = req.uri().path().to_string();
-    let sec = extract_security_context(req.headers(), transport, &manager);
-
-    let resp = match path.as_str() {
-        "/_remote/status" => {
-            if method == Method::OPTIONS && sec.bootstrap_origin_valid {
-                handle_cors_preflight(&sec)
-            } else {
-                let mut r = handle_remote_status(&method, &sec, &manager);
-                apply_bootstrap_cors_headers(&mut r, &sec);
-                r
-            }
-        }
-        "/_remote/login" => {
-            if method == Method::OPTIONS && sec.bootstrap_origin_valid {
-                handle_cors_preflight(&sec)
-            } else {
-                let mut r = handle_tcp_remote_login(req, &method, &sec, &manager).await;
-                apply_bootstrap_cors_headers(&mut r, &sec);
-                r
-            }
-        }
-        "/_remote/logout" => {
-            if method == Method::OPTIONS && sec.bootstrap_origin_valid {
-                handle_cors_preflight(&sec)
-            } else {
-                let mut r = handle_remote_logout(&method, &sec, &manager);
-                apply_bootstrap_cors_headers(&mut r, &sec);
-                r
-            }
-        }
-        "/ws" => {
-            return into_hyper_response(handle_ws_upgrade(
-                req,
-                &method,
-                &sec,
-                manager,
-                shutdown_rx,
-                http_shutting_down,
-            ));
-        }
-        p if p.starts_with("/_remote/") => {
-            if method == Method::OPTIONS && sec.bootstrap_origin_valid {
-                handle_cors_preflight(&sec)
-            } else {
-                let mut r = json_error_response(StatusCode::NOT_FOUND, "unknown remote endpoint");
-                apply_bootstrap_cors_headers(&mut r, &sec);
-                r
-            }
-        }
-        _ => {
-            if method == Method::OPTIONS && sec.bootstrap_origin_valid && is_static_web_asset_path(&path) {
-                handle_cors_preflight(&sec)
-            } else {
-                let mut r = handle_static_asset(&method, &path, req.headers());
-                if is_static_web_asset_path(&path) {
-                    apply_bootstrap_cors_headers(&mut r, &sec);
-                }
-                r
-            }
-        }
-    };
-    into_hyper_response(resp)
-}
-
-fn handle_tunnel_http_request(
-    req: TunnelHttpRequest,
-    manager: &ServerManager,
-) -> TunnelHttpResponse {
-    let path = req.uri.path().to_string();
-    let sec = extract_security_context(
-        &req.headers,
-        RequestTransport::CloudflareTunnel {
-            public_hostname: &req.public_hostname,
-        },
-        manager,
-    );
-
-    match path.as_str() {
-        "/_remote/status" => {
-            if req.method == Method::OPTIONS && sec.bootstrap_origin_valid {
-                handle_cors_preflight(&sec)
-            } else {
-                let mut r = handle_remote_status(&req.method, &sec, manager);
-                apply_bootstrap_cors_headers(&mut r, &sec);
-                r
-            }
-        }
-        "/_remote/login" => {
-            if req.method == Method::OPTIONS && sec.bootstrap_origin_valid {
-                handle_cors_preflight(&sec)
-            } else {
-                let mut r = handle_tunnel_remote_login(&req.method, req.body, &sec, manager);
-                apply_bootstrap_cors_headers(&mut r, &sec);
-                r
-            }
-        }
-        "/_remote/logout" => {
-            if req.method == Method::OPTIONS && sec.bootstrap_origin_valid {
-                handle_cors_preflight(&sec)
-            } else {
-                let mut r = handle_remote_logout(&req.method, &sec, manager);
-                apply_bootstrap_cors_headers(&mut r, &sec);
-                r
-            }
-        }
-        "/ws" => {
-            if req.method != Method::GET {
-                return method_not_allowed("GET");
-            }
-            if let Err(resp) = authenticate_ws_request(&req.headers, &sec, manager) {
-                return resp;
-            }
-            json_error_response(StatusCode::BAD_REQUEST, "invalid websocket upgrade request")
-        }
-        p if p.starts_with("/_remote/") => {
-            if req.method == Method::OPTIONS && sec.bootstrap_origin_valid {
-                handle_cors_preflight(&sec)
-            } else {
-                let mut r = json_error_response(StatusCode::NOT_FOUND, "unknown remote endpoint");
-                apply_bootstrap_cors_headers(&mut r, &sec);
-                r
-            }
-        }
-        _ => {
-            if req.method == Method::OPTIONS
-                && sec.bootstrap_origin_valid
-                && is_static_web_asset_path(&path)
-            {
-                handle_cors_preflight(&sec)
-            } else {
-                let mut r = handle_static_asset(&req.method, &path, &req.headers);
-                if is_static_web_asset_path(&path) {
-                    apply_bootstrap_cors_headers(&mut r, &sec);
-                }
-                r
-            }
-        }
-    }
-}
-
-fn handle_tunnel_websocket_request(
-    req: TunnelWsRequest,
-    manager: Arc<ServerManager>,
-    shutdown_rx: watch::Receiver<bool>,
-    tunnel_shutting_down: Arc<AtomicBool>,
-) -> TunnelWsDecision {
-    if req.uri.path() != "/ws" {
-        return TunnelWsDecision::Reject(json_error_response(
-            StatusCode::NOT_FOUND,
-            "unknown websocket endpoint",
-        ));
-    }
-    if req.method != Method::GET {
-        return TunnelWsDecision::Reject(method_not_allowed("GET"));
-    }
-
-    let sec = extract_security_context(
-        &req.headers,
-        RequestTransport::CloudflareTunnel {
-            public_hostname: &req.public_hostname,
-        },
-        &manager,
-    );
-
-    let (ws_auth, selected_subprotocol) = match authenticate_ws_request(&req.headers, &sec, &manager) {
-        Ok(auth) => auth,
-        Err(resp) => return TunnelWsDecision::Reject(resp),
-    };
-
-    // Cloudflare Edge strips hop-by-hop `Connection` and `Upgrade` headers on
-    // `ConnectionType::Websocket` streams, while preserving `Sec-WebSocket-Version` & `Key`.
-    let ws_key = match validate_ws_upgrade_headers(&req.headers, false) {
-        Some(key) => key.to_string(),
-        None => {
-            return TunnelWsDecision::Reject(json_error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid websocket upgrade request",
-            ));
-        }
-    };
-    let accept_key = derive_accept_key(ws_key.as_bytes());
-
-    // Register remote client BEFORE returning 101 so concurrent logout/password rotation
-    // cannot miss this connection between handshake and stream handoff.
-    let session_token = ws_auth.session_token();
-    let (client_id, outbound) = manager.register_client(false, session_token.clone());
-
-    if let Some(ref tok) = session_token
-        && !manager.auth_guard().validate_session(tok)
-    {
-        manager.disconnect_client(client_id);
-        return TunnelWsDecision::Reject(json_error_response(
-            StatusCode::UNAUTHORIZED,
-            "session revoked",
-        ));
-    }
-
-    let response = build_ws_switching_protocols_response(&accept_key, selected_subprotocol);
-    let guard = RegisteredClientGuard {
-        manager: Arc::clone(&manager),
-        client_id,
-    };
-    let upgrade_mgr = Arc::clone(&manager);
-    let on_upgraded: TunnelWsUpgradeFn = Box::new(move |stream: QuicBidiStream| {
-        Box::pin(async move {
-            let _guard = guard;
-            let mut ws_cfg = WebSocketConfig::default();
-            ws_cfg.max_message_size = Some(MAX_FRAME_LEN);
-            ws_cfg.max_frame_size = Some(MAX_FRAME_LEN);
-
-            let ws_stream =
-                WebSocketStream::from_raw_socket(stream, Role::Server, Some(ws_cfg)).await;
-            drive_websocket_session(
-                ws_stream,
-                client_id,
-                outbound,
-                ws_auth,
-                upgrade_mgr,
-                shutdown_rx,
-                tunnel_shutting_down,
-            )
-            .await;
-        })
-    });
-
-    TunnelWsDecision::Accept {
-        response,
-        on_upgraded,
     }
 }
 
@@ -791,7 +797,8 @@ fn extract_security_context(
                 require_origin_for_password_ws: false,
             }
         }
-        RequestTransport::CloudflareTunnel { public_hostname } => {
+        RequestTransport::CloudflareHttp { public_hostname }
+        | RequestTransport::CloudflareWs { public_hostname } => {
             let sentinel_ip = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
             let client_ip = single_header_str_by_name(headers, "cf-connecting-ip")
                 .ok()
@@ -1183,23 +1190,28 @@ fn handle_remote_status(
     json_response(StatusCode::OK, body)
 }
 
-async fn handle_tcp_remote_login(
-    req: Request<Incoming>,
+async fn handle_remote_login<B>(
+    body: B,
     method: &Method,
     sec: &RequestSecurityContext,
     manager: &ServerManager,
-) -> TunnelHttpResponse {
+) -> TunnelHttpResponse
+where
+    B: hyper::body::Body + Send,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>> + Send,
+{
     if method != Method::POST {
         return method_not_allowed("POST");
     }
     if !(sec.origin_valid || (sec.bootstrap_origin_valid && sec.has_bootstrap_header)) {
-        tracing::debug!(peer_ip = %sec.peer_ip, "rejected /_remote/login due to invalid or missing Origin");
+        tracing::debug!(client_ip = %sec.client_ip, "rejected /_remote/login due to invalid or missing Origin");
         return json_error_response(StatusCode::FORBIDDEN, "forbidden origin");
     }
 
     let collected = match tokio::time::timeout(
         LOGIN_BODY_READ_TIMEOUT,
-        Limited::new(req.into_body(), MAX_LOGIN_BODY_BYTES).collect(),
+        Limited::new(body, MAX_LOGIN_BODY_BYTES).collect(),
     )
     .await
     {
@@ -1219,29 +1231,6 @@ async fn handle_tcp_remote_login(
     };
 
     finish_remote_login(&collected, sec, manager)
-}
-
-fn handle_tunnel_remote_login(
-    method: &Method,
-    body: Bytes,
-    sec: &RequestSecurityContext,
-    manager: &ServerManager,
-) -> TunnelHttpResponse {
-    if method != Method::POST {
-        return method_not_allowed("POST");
-    }
-    if !(sec.origin_valid || (sec.bootstrap_origin_valid && sec.has_bootstrap_header)) {
-        tracing::debug!(client_ip = %sec.client_ip, "rejected tunnel /_remote/login due to invalid or missing Origin");
-        return json_error_response(StatusCode::FORBIDDEN, "forbidden origin");
-    }
-    if body.len() > MAX_LOGIN_BODY_BYTES {
-        return json_error_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "login request body too large",
-        );
-    }
-
-    finish_remote_login(&body, sec, manager)
 }
 
 fn finish_remote_login(
@@ -1437,83 +1426,6 @@ fn authenticate_ws_request(
             selected,
         ))
     }
-}
-
-fn handle_ws_upgrade(
-    req: Request<Incoming>,
-    method: &Method,
-    sec: &RequestSecurityContext,
-    manager: Arc<ServerManager>,
-    shutdown_rx: watch::Receiver<bool>,
-    http_shutting_down: Arc<AtomicBool>,
-) -> TunnelHttpResponse {
-    if method != Method::GET {
-        return method_not_allowed("GET");
-    }
-
-    let (ws_auth, selected_subprotocol) =
-        match authenticate_ws_request(req.headers(), sec, &manager) {
-            Ok(auth) => auth,
-            Err(resp) => return resp,
-        };
-
-    // Validate RFC 6455 upgrade headers (requiring hop-by-hop Connection/Upgrade on LocalTcp).
-    let ws_key = match validate_ws_upgrade_headers(req.headers(), true) {
-        Some(key) => key.to_string(),
-        None => {
-            return json_error_response(StatusCode::BAD_REQUEST, "invalid websocket upgrade request");
-        }
-    };
-    let accept_key = derive_accept_key(ws_key.as_bytes());
-
-    // Register remote client BEFORE returning HTTP 101 so concurrent logout/password rotation
-    // cannot miss this connection between handshake and task startup.
-    let session_token = ws_auth.session_token();
-    let (client_id, outbound) = manager.register_client(false, session_token.clone());
-
-    if let Some(ref tok) = session_token
-        && !manager.auth_guard().validate_session(tok)
-    {
-        manager.disconnect_client(client_id);
-        return json_error_response(StatusCode::UNAUTHORIZED, "session revoked");
-    }
-
-    let upgrade_mgr = Arc::clone(&manager);
-    tokio::spawn(async move {
-        let _guard = RegisteredClientGuard {
-            manager: Arc::clone(&upgrade_mgr),
-            client_id,
-        };
-        match hyper::upgrade::on(req).await {
-            Ok(upgraded) => {
-                let mut ws_cfg = WebSocketConfig::default();
-                ws_cfg.max_message_size = Some(MAX_FRAME_LEN);
-                ws_cfg.max_frame_size = Some(MAX_FRAME_LEN);
-
-                let ws_stream = WebSocketStream::from_raw_socket(
-                    TokioIo::new(upgraded),
-                    Role::Server,
-                    Some(ws_cfg),
-                )
-                .await;
-                drive_websocket_session(
-                    ws_stream,
-                    client_id,
-                    outbound,
-                    ws_auth,
-                    upgrade_mgr,
-                    shutdown_rx,
-                    http_shutting_down,
-                )
-                .await;
-            }
-            Err(e) => {
-                tracing::debug!(client_id, error = %e, "HTTP upgrade to WebSocket failed");
-            }
-        }
-    });
-
-    build_ws_switching_protocols_response(&accept_key, selected_subprotocol)
 }
 
 fn build_ws_switching_protocols_response(
@@ -2331,6 +2243,824 @@ mod tests {
             .expect("server WS session must terminate after inbound liveness timeout")
             .expect("server WS task join");
 
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_dispatch_matrix_across_all_four_transports() {
+        use dorat_core::protocol::ServerControl;
+        use dorat_core::security::{PER_IP_MAX_FAILS, SESSION_COOKIE_NAME};
+
+        const PW: &str = "correct-horse-battery-staple-99";
+        const WS_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+        const EXPECTED_ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+
+        let dir = TestDir::new("pipeline-matrix");
+        let mgr = ServerManager::new(dir.opts()).expect("ServerManager::new");
+        mgr.auth_guard().update_password(PW);
+        let tok = mgr.auth_guard().issue_session().unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let pipeline = RemoteRequestPipeline::new(
+            Arc::clone(&mgr),
+            rx,
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let local_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let host = "demo.trycloudflare.com";
+        let cookie_pair = format!("{SESSION_COOKIE_NAME}={tok}");
+        let login_json = serde_json::json!({ "password": PW }).to_string();
+        let transports = [
+            ("local", RequestTransport::LocalTcp { peer_ip: local_ip }, "127.0.0.1:8080", "http://127.0.0.1:8080", true),
+            ("ssh", RequestTransport::SshTunnel { public_hostname: host }, host, "https://demo.trycloudflare.com", false),
+            ("cf_http", RequestTransport::CloudflareHttp { public_hostname: host }, host, "https://demo.trycloudflare.com", false),
+            ("cf_ws", RequestTransport::CloudflareWs { public_hostname: host }, host, "https://demo.trycloudflare.com", false),
+        ];
+
+        for (label, transport, host_hdr, same_origin, is_local_tcp) in transports {
+            let is_cf_ws = matches!(transport, RequestTransport::CloudflareWs { .. });
+            let is_cf_http = matches!(transport, RequestTransport::CloudflareHttp { .. });
+
+            // 1. OPTIONS preflight & bootstrap CORS envelope (zero credentials).
+            for path in ["/_remote/login", "/_remote/status", "/_remote/logout", "/index.html"] {
+                let mut opt_headers = HeaderMap::new();
+                opt_headers.insert(header::ORIGIN, HeaderValue::from_static(LIVECODES_SANDBOX_ORIGIN));
+                let RequestOutcome::Respond(opt_resp) = pipeline
+                    .dispatch(InboundRequest {
+                        transport,
+                        method: Method::OPTIONS,
+                        path,
+                        headers: &opt_headers,
+                        body: Full::new(Bytes::new()),
+                    })
+                    .await
+                else {
+                    panic!("{label}: expected Respond on OPTIONS {path}");
+                };
+                if is_cf_ws {
+                    assert_eq!(opt_resp.status, StatusCode::NOT_FOUND, "{label}: cf_ws rejects non-/ws");
+                } else {
+                    assert_eq!(opt_resp.status, StatusCode::NO_CONTENT, "{label}: preflight 204 for {path}");
+                    assert_eq!(
+                        opt_resp.headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+                        LIVECODES_SANDBOX_ORIGIN
+                    );
+                    assert!(opt_resp.headers.get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none());
+                    let allow_hdrs = opt_resp
+                        .headers
+                        .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+                        .unwrap()
+                        .to_str()
+                        .unwrap();
+                    assert!(allow_hdrs.contains("Authorization") && allow_hdrs.contains("X-Dorat-Bootstrap"));
+                }
+            }
+
+            if !is_cf_ws {
+                // Untrusted origin OPTIONS preflight must not return 204 or ACAO.
+                let mut evil_opt = HeaderMap::new();
+                evil_opt.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
+                let RequestOutcome::Respond(evil_opt_resp) = pipeline
+                    .dispatch(InboundRequest {
+                        transport,
+                        method: Method::OPTIONS,
+                        path: "/_remote/login",
+                        headers: &evil_opt,
+                        body: Full::new(Bytes::new()),
+                    })
+                    .await
+                else {
+                    panic!("{label}: expected Respond on evil OPTIONS");
+                };
+                assert_ne!(evil_opt_resp.status, StatusCode::NO_CONTENT, "{label}");
+                assert!(evil_opt_resp.headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(), "{label}");
+
+                // 2. Pre-body Origin/CSRF check rejects missing/empty/null/wrong-scheme/wrong-port before oversized login body.
+                let bad_origins: &[Option<&str>] = if is_local_tcp {
+                    &[None, Some(""), Some("null"), Some("http://evil.example"), Some("https://127.0.0.1:8080")]
+                } else {
+                    &[None, Some(""), Some("null"), Some("https://evil.example"), Some("http://demo.trycloudflare.com"), Some("https://demo.trycloudflare.com:8443")]
+                };
+                for bad_origin in bad_origins {
+                    let mut bad_headers = HeaderMap::new();
+                    bad_headers.insert(header::HOST, HeaderValue::from_static(host_hdr));
+                    bad_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                    if let Some(o) = bad_origin {
+                        bad_headers.insert(header::ORIGIN, HeaderValue::from_str(o).unwrap());
+                    }
+                    let RequestOutcome::Respond(bad_resp) = pipeline
+                        .dispatch(InboundRequest {
+                            transport,
+                            method: Method::POST,
+                            path: "/_remote/login",
+                            headers: &bad_headers,
+                            body: Full::new(Bytes::from(vec![b'a'; MAX_LOGIN_BODY_BYTES + 100])),
+                        })
+                        .await
+                    else {
+                        panic!("{label}: expected Respond");
+                    };
+                    assert_eq!(bad_resp.status, StatusCode::FORBIDDEN, "{label}: bad Origin {bad_origin:?} checked before body");
+                }
+
+                // 3. Valid Origin + oversized login body -> 413.
+                let mut ok_headers = HeaderMap::new();
+                ok_headers.insert(header::HOST, HeaderValue::from_static(host_hdr));
+                ok_headers.insert(header::ORIGIN, HeaderValue::from_str(same_origin).unwrap());
+                let RequestOutcome::Respond(big_resp) = pipeline
+                    .dispatch(InboundRequest {
+                        transport,
+                        method: Method::POST,
+                        path: "/_remote/login",
+                        headers: &ok_headers,
+                        body: Full::new(Bytes::from(vec![b'a'; MAX_LOGIN_BODY_BYTES + 1])),
+                    })
+                    .await
+                else {
+                    panic!("{label}: expected Respond");
+                };
+                assert_eq!(big_resp.status, StatusCode::PAYLOAD_TOO_LARGE, "{label}: login body limit");
+
+                // 4. Same-origin cookie login (+ spoofed X-Forwarded-Proto on local, uppercase+:443 on tunnel).
+                let mut login_hdrs = HeaderMap::new();
+                login_hdrs.insert(header::HOST, HeaderValue::from_static(host_hdr));
+                login_hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                if is_local_tcp {
+                    login_hdrs.insert(header::ORIGIN, HeaderValue::from_str(same_origin).unwrap());
+                    login_hdrs.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+                } else {
+                    login_hdrs.insert(header::ORIGIN, HeaderValue::from_static("https://DEMO.TryCloudflare.COM:443"));
+                }
+                let RequestOutcome::Respond(login_resp) = pipeline
+                    .dispatch(InboundRequest {
+                        transport,
+                        method: Method::POST,
+                        path: "/_remote/login",
+                        headers: &login_hdrs,
+                        body: Full::new(Bytes::from(login_json.clone())),
+                    })
+                    .await
+                else {
+                    panic!("{label}: expected Respond on login");
+                };
+                assert_eq!(login_resp.status, StatusCode::OK, "{label}: cookie login");
+                let set_cookie = login_resp.headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+                assert!(set_cookie.contains(SESSION_COOKIE_NAME) && set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Lax"));
+                assert_eq!(set_cookie.contains("Secure"), !is_local_tcp, "{label}: Secure flag mismatch: {set_cookie}");
+                let login_body_json: serde_json::Value = serde_json::from_slice(&login_resp.body).unwrap();
+                assert!(login_body_json.get("session_token").is_none(), "{label}: cookie login must not expose session_token");
+
+                // 5. Bootstrap cross-origin login requires X-Dorat-Bootstrap: 1 and issues bearer token without cookie.
+                let mut bs_no_hdr = HeaderMap::new();
+                bs_no_hdr.insert(header::HOST, HeaderValue::from_static(host_hdr));
+                bs_no_hdr.insert(header::ORIGIN, HeaderValue::from_static(LIVECODES_SANDBOX_ORIGIN));
+                bs_no_hdr.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                let RequestOutcome::Respond(no_bs_resp) = pipeline
+                    .dispatch(InboundRequest {
+                        transport,
+                        method: Method::POST,
+                        path: "/_remote/login",
+                        headers: &bs_no_hdr,
+                        body: Full::new(Bytes::from(login_json.clone())),
+                    })
+                    .await
+                else {
+                    panic!("{label}: expected Respond");
+                };
+                assert_eq!(no_bs_resp.status, StatusCode::FORBIDDEN, "{label}: missing X-Dorat-Bootstrap");
+
+                let mut bs_hdr = bs_no_hdr;
+                bs_hdr.insert("x-dorat-bootstrap", HeaderValue::from_static("1"));
+                let RequestOutcome::Respond(bs_resp) = pipeline
+                    .dispatch(InboundRequest {
+                        transport,
+                        method: Method::POST,
+                        path: "/_remote/login",
+                        headers: &bs_hdr,
+                        body: Full::new(Bytes::from(login_json.clone())),
+                    })
+                    .await
+                else {
+                    panic!("{label}: expected Respond");
+                };
+                assert_eq!(bs_resp.status, StatusCode::OK, "{label}: bootstrap login");
+                assert!(bs_resp.headers.get(header::SET_COOKIE).is_none());
+                assert!(bs_resp.headers.get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none());
+                assert_eq!(bs_resp.headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), LIVECODES_SANDBOX_ORIGIN);
+                let bearer_tok = serde_json::from_slice::<serde_json::Value>(&bs_resp.body).unwrap()["session_token"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+
+                // 6. /_remote/status: Cache-Control: no-store, Bearer accepted on bootstrap origin, Cookie ignored on bootstrap origin.
+                let mut st_cookie = HeaderMap::new();
+                st_cookie.insert(header::HOST, HeaderValue::from_static(host_hdr));
+                st_cookie.insert(header::COOKIE, HeaderValue::from_str(&cookie_pair).unwrap());
+                let RequestOutcome::Respond(st_resp) = pipeline
+                    .dispatch(InboundRequest {
+                        transport,
+                        method: Method::GET,
+                        path: "/_remote/status",
+                        headers: &st_cookie,
+                        body: Full::new(Bytes::new()),
+                    })
+                    .await
+                else {
+                    panic!("{label}: expected Respond");
+                };
+                assert_eq!(st_resp.headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("no-store"));
+                let st_json: serde_json::Value = serde_json::from_slice(&st_resp.body).unwrap();
+                assert_eq!(st_json["authenticated"], true, "{label}");
+                assert!(st_json["theme"].is_object(), "{label}");
+
+                let mut st_bearer = HeaderMap::new();
+                st_bearer.insert(header::ORIGIN, HeaderValue::from_static(LIVECODES_SANDBOX_ORIGIN));
+                st_bearer.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {bearer_tok}")).unwrap());
+                let RequestOutcome::Respond(st_b_resp) = pipeline
+                    .dispatch(InboundRequest {
+                        transport,
+                        method: Method::GET,
+                        path: "/_remote/status",
+                        headers: &st_bearer,
+                        body: Full::new(Bytes::new()),
+                    })
+                    .await
+                else {
+                    panic!("{label}: expected Respond");
+                };
+                assert!(st_b_resp.headers.get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none());
+                assert_eq!(serde_json::from_slice::<serde_json::Value>(&st_b_resp.body).unwrap()["authenticated"], true, "{label}");
+
+                let mut st_csrf = st_cookie;
+                st_csrf.insert(header::ORIGIN, HeaderValue::from_static(LIVECODES_SANDBOX_ORIGIN));
+                let RequestOutcome::Respond(st_csrf_resp) = pipeline
+                    .dispatch(InboundRequest {
+                        transport,
+                        method: Method::GET,
+                        path: "/_remote/status",
+                        headers: &st_csrf,
+                        body: Full::new(Bytes::new()),
+                    })
+                    .await
+                else {
+                    panic!("{label}: expected Respond");
+                };
+                assert_eq!(serde_json::from_slice::<serde_json::Value>(&st_csrf_resp.body).unwrap()["authenticated"], false, "{label}");
+
+                // 7. /_remote/logout rejects missing/evil Origin; Bearer logout leaves Cookie session alive.
+                let RequestOutcome::Respond(lo_no_org) = pipeline
+                    .dispatch(InboundRequest {
+                        transport,
+                        method: Method::POST,
+                        path: "/_remote/logout",
+                        headers: &HeaderMap::new(),
+                        body: Full::new(Bytes::new()),
+                    })
+                    .await
+                else {
+                    panic!("{label}: expected Respond");
+                };
+                assert_eq!(lo_no_org.status, StatusCode::FORBIDDEN, "{label}: logout missing Origin");
+
+                let mut lo_bearer = st_bearer.clone();
+                lo_bearer.insert(header::COOKIE, HeaderValue::from_str(&cookie_pair).unwrap());
+                let RequestOutcome::Respond(lo_resp) = pipeline
+                    .dispatch(InboundRequest {
+                        transport,
+                        method: Method::POST,
+                        path: "/_remote/logout",
+                        headers: &lo_bearer,
+                        body: Full::new(Bytes::new()),
+                    })
+                    .await
+                else {
+                    panic!("{label}: expected Respond");
+                };
+                assert_eq!(lo_resp.status, StatusCode::OK, "{label}: bearer logout");
+                assert!(!mgr.auth_guard().validate_session(&bearer_tok), "{label}: bearer revoked");
+                assert!(mgr.auth_guard().validate_session(&tok), "{label}: cookie preserved");
+
+                // 8. Static asset emits CORS + Vary: origin without ACAC.
+                let mut idx_hdrs = HeaderMap::new();
+                idx_hdrs.insert(header::ORIGIN, HeaderValue::from_static(LIVECODES_SANDBOX_ORIGIN));
+                let RequestOutcome::Respond(idx_resp) = pipeline
+                    .dispatch(InboundRequest {
+                        transport,
+                        method: Method::GET,
+                        path: "/index.html",
+                        headers: &idx_hdrs,
+                        body: Full::new(Bytes::new()),
+                    })
+                    .await
+                else {
+                    panic!("{label}: expected Respond");
+                };
+                assert_eq!(idx_resp.status, StatusCode::OK, "{label}: /index.html");
+                assert_eq!(idx_resp.headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), LIVECODES_SANDBOX_ORIGIN);
+                assert!(idx_resp.headers.get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none());
+                assert!(idx_resp.headers.get(header::VARY).unwrap().to_str().unwrap().to_ascii_lowercase().contains("origin"));
+            }
+
+            // 9. Unauthenticated /ws MUST be rejected with 401 across all 4 transports.
+            let mut unauth_ws = HeaderMap::new();
+            unauth_ws.insert(header::HOST, HeaderValue::from_static(host_hdr));
+            unauth_ws.insert(header::ORIGIN, HeaderValue::from_str(same_origin).unwrap());
+            unauth_ws.insert(header::SEC_WEBSOCKET_KEY, HeaderValue::from_static(WS_KEY));
+            unauth_ws.insert(header::SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"));
+            if !is_cf_ws {
+                unauth_ws.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+                unauth_ws.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+            }
+            let RequestOutcome::Respond(unauth_resp) = pipeline
+                .dispatch(InboundRequest {
+                    transport,
+                    method: Method::GET,
+                    path: "/ws",
+                    headers: &unauth_ws,
+                    body: Full::new(Bytes::new()),
+                })
+                .await
+            else {
+                panic!("{label}: unauthenticated /ws must not upgrade");
+            };
+            assert_eq!(unauth_resp.status, StatusCode::UNAUTHORIZED, "{label}: unauthenticated /ws");
+
+            // 10. /ws CSRF & non-fallback credential rules across all 4 transports.
+            let mut ws_cookie_bad_origin = unauth_ws.clone();
+            ws_cookie_bad_origin.insert(header::ORIGIN, HeaderValue::from_static(LIVECODES_SANDBOX_ORIGIN));
+            ws_cookie_bad_origin.insert(header::COOKIE, HeaderValue::from_str(&cookie_pair).unwrap());
+            let RequestOutcome::Respond(r) = pipeline
+                .dispatch(InboundRequest {
+                    transport,
+                    method: Method::GET,
+                    path: "/ws",
+                    headers: &ws_cookie_bad_origin,
+                    body: Full::new(Bytes::new()),
+                })
+                .await
+            else {
+                panic!("{label}: cross-origin cookie WS must reject");
+            };
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{label}: cross-origin cookie WS");
+
+            let mut ws_bad_pw_with_cookie = unauth_ws.clone();
+            ws_bad_pw_with_cookie.insert(header::COOKIE, HeaderValue::from_str(&cookie_pair).unwrap());
+            ws_bad_pw_with_cookie.insert(
+                dorat_core::security::REMOTE_PASSWORD_HEADER,
+                HeaderValue::from_static("wrong-password-123456"),
+            );
+            let RequestOutcome::Respond(r) = pipeline
+                .dispatch(InboundRequest {
+                    transport,
+                    method: Method::GET,
+                    path: "/ws",
+                    headers: &ws_bad_pw_with_cookie,
+                    body: Full::new(Bytes::new()),
+                })
+                .await
+            else {
+                panic!("{label}: bad X-Remote-Password must not fall back to Cookie");
+            };
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{label}: bad pw + cookie");
+
+            let mut ws_bad_subproto = unauth_ws.clone();
+            ws_bad_subproto.insert(header::ORIGIN, HeaderValue::from_static(LIVECODES_SANDBOX_ORIGIN));
+            ws_bad_subproto.insert(header::COOKIE, HeaderValue::from_str(&cookie_pair).unwrap());
+            ws_bad_subproto.insert(
+                header::SEC_WEBSOCKET_PROTOCOL,
+                HeaderValue::from_static("dorat.v1, dorat.token.not-valid"),
+            );
+            let RequestOutcome::Respond(r) = pipeline
+                .dispatch(InboundRequest {
+                    transport,
+                    method: Method::GET,
+                    path: "/ws",
+                    headers: &ws_bad_subproto,
+                    body: Full::new(Bytes::new()),
+                })
+                .await
+            else {
+                panic!("{label}: invalid subprotocol token must not fall back to Cookie");
+            };
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{label}: bad subprotocol + cookie");
+
+            if !is_local_tcp {
+                for bad_origin in [None, Some("https://evil.example"), Some("http://demo.trycloudflare.com")] {
+                    let mut ws_pw_bad = unauth_ws.clone();
+                    ws_pw_bad.remove(header::ORIGIN);
+                    if let Some(o) = bad_origin {
+                        ws_pw_bad.insert(header::ORIGIN, HeaderValue::from_static(o));
+                    }
+                    ws_pw_bad.insert(
+                        dorat_core::security::REMOTE_PASSWORD_HEADER,
+                        HeaderValue::from_static(PW),
+                    );
+                    let RequestOutcome::Respond(r) = pipeline
+                        .dispatch(InboundRequest {
+                            transport,
+                            method: Method::GET,
+                            path: "/ws",
+                            headers: &ws_pw_bad,
+                            body: Full::new(Bytes::new()),
+                        })
+                        .await
+                    else {
+                        panic!("{label}: tunnel password WS must reject bad Origin {bad_origin:?}");
+                    };
+                    assert_eq!(r.status, StatusCode::FORBIDDEN, "{label}: tunnel pw bad Origin {bad_origin:?}");
+                }
+            }
+
+            // 11. Valid bootstrap subprotocol WS framing & RFC 6455 headers.
+            let mut ws_subproto = unauth_ws.clone();
+            ws_subproto.insert(header::ORIGIN, HeaderValue::from_static(LIVECODES_SANDBOX_ORIGIN));
+            ws_subproto.insert(
+                header::SEC_WEBSOCKET_PROTOCOL,
+                HeaderValue::from_str(&format!("dorat.v1, dorat.token.{tok}")).unwrap(),
+            );
+            let sub_out = pipeline
+                .dispatch(InboundRequest {
+                    transport,
+                    method: Method::GET,
+                    path: "/ws",
+                    headers: &ws_subproto,
+                    body: Full::new(Bytes::new()),
+                })
+                .await;
+            match (is_cf_http, sub_out) {
+                (true, RequestOutcome::Respond(r)) => {
+                    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{label}: cf_http never upgrades");
+                }
+                (false, RequestOutcome::UpgradeWs { response, connection }) => {
+                    assert_eq!(response.status, StatusCode::SWITCHING_PROTOCOLS, "{label}");
+                    assert_eq!(response.headers.get(header::SEC_WEBSOCKET_PROTOCOL).unwrap(), "dorat.v1");
+                    assert_eq!(response.headers.get(header::SEC_WEBSOCKET_ACCEPT).unwrap(), EXPECTED_ACCEPT);
+                    assert_eq!(response.headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+                    drop(connection);
+                    assert_eq!(mgr.remote_client_count(), 0, "{label}: drop releases slot");
+                }
+                _ => panic!("{label}: unexpected subprotocol /ws outcome"),
+            }
+
+            // 12. Valid Cookie /ws framing (plus missing key & bad version -> 400).
+            if !is_cf_http {
+                let mut no_key = unauth_ws.clone();
+                no_key.remove(header::SEC_WEBSOCKET_KEY);
+                no_key.insert(header::COOKIE, HeaderValue::from_str(&cookie_pair).unwrap());
+                let RequestOutcome::Respond(r) = pipeline
+                    .dispatch(InboundRequest {
+                        transport,
+                        method: Method::GET,
+                        path: "/ws",
+                        headers: &no_key,
+                        body: Full::new(Bytes::new()),
+                    })
+                    .await
+                else {
+                    panic!("{label}: missing WS key must reject");
+                };
+                assert_eq!(r.status, StatusCode::BAD_REQUEST, "{label}: missing key");
+
+                let mut bad_ver = unauth_ws.clone();
+                bad_ver.insert(header::SEC_WEBSOCKET_VERSION, HeaderValue::from_static("12"));
+                bad_ver.insert(header::COOKIE, HeaderValue::from_str(&cookie_pair).unwrap());
+                let RequestOutcome::Respond(r) = pipeline
+                    .dispatch(InboundRequest {
+                        transport,
+                        method: Method::GET,
+                        path: "/ws",
+                        headers: &bad_ver,
+                        body: Full::new(Bytes::new()),
+                    })
+                    .await
+                else {
+                    panic!("{label}: bad WS version must reject");
+                };
+                assert_eq!(r.status, StatusCode::BAD_REQUEST, "{label}: bad version");
+            }
+
+            let mut ws_headers = unauth_ws;
+            ws_headers.insert(header::COOKIE, HeaderValue::from_str(&cookie_pair).unwrap());
+            let ws_out = pipeline
+                .dispatch(InboundRequest {
+                    transport,
+                    method: Method::GET,
+                    path: "/ws",
+                    headers: &ws_headers,
+                    body: Full::new(Bytes::new()),
+                })
+                .await;
+            match (is_cf_http, ws_out) {
+                (true, RequestOutcome::Respond(r)) => {
+                    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{label}: cf_http never upgrades");
+                }
+                (false, RequestOutcome::UpgradeWs { response, connection }) => {
+                    assert_eq!(response.status, StatusCode::SWITCHING_PROTOCOLS, "{label}");
+                    drop(connection);
+                    assert_eq!(mgr.remote_client_count(), 0, "{label}: drop releases slot");
+                }
+                _ => panic!("{label}: unexpected /ws dispatch outcome"),
+            }
+        }
+
+        // 13. Per-IP rate-limit provenance (fresh manager so prior /ws probes don't share buckets):
+        //     CF-Connecting-IP isolated on CloudflareHttp; X-Forwarded-For ignored (0.0.0.0) on
+        //     SshTunnel; forged X-Forwarded-Host/Proto ignored on LocalTcp.
+        let rl_dir = TestDir::new("pipeline-matrix-rl");
+        let rl_mgr = ServerManager::new(rl_dir.opts()).expect("ServerManager::new");
+        rl_mgr.auth_guard().update_password(PW);
+        let (_rl_tx, rl_rx) = watch::channel(false);
+        let rl_pipeline = RemoteRequestPipeline::new(
+            Arc::clone(&rl_mgr),
+            rl_rx,
+            Arc::new(AtomicBool::new(false)),
+        );
+        for _ in 0..PER_IP_MAX_FAILS {
+            let mut h = HeaderMap::new();
+            h.insert(header::ORIGIN, HeaderValue::from_static("https://demo.trycloudflare.com"));
+            h.insert("cf-connecting-ip", HeaderValue::from_static("198.51.100.77"));
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            let RequestOutcome::Respond(r) = rl_pipeline
+                .dispatch(InboundRequest {
+                    transport: RequestTransport::CloudflareHttp { public_hostname: host },
+                    method: Method::POST,
+                    path: "/_remote/login",
+                    headers: &h,
+                    body: Full::new(Bytes::from_static(br#"{"password":"wrong-password-1234"}"#)),
+                })
+                .await
+            else {
+                panic!("expected Respond");
+            };
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        }
+        let mut cf_rl = HeaderMap::new();
+        cf_rl.insert(header::ORIGIN, HeaderValue::from_static("https://demo.trycloudflare.com"));
+        cf_rl.insert("cf-connecting-ip", HeaderValue::from_static("198.51.100.77"));
+        cf_rl.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let RequestOutcome::Respond(r) = rl_pipeline
+            .dispatch(InboundRequest {
+                transport: RequestTransport::CloudflareHttp { public_hostname: host },
+                method: Method::POST,
+                path: "/_remote/login",
+                headers: &cf_rl,
+                body: Full::new(Bytes::from(login_json.clone())),
+            })
+            .await
+        else {
+            panic!("expected Respond");
+        };
+        assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(r.headers.contains_key(header::RETRY_AFTER));
+        cf_rl.insert("cf-connecting-ip", HeaderValue::from_static("198.51.100.78"));
+        let RequestOutcome::Respond(r) = rl_pipeline
+            .dispatch(InboundRequest {
+                transport: RequestTransport::CloudflareHttp { public_hostname: host },
+                method: Method::POST,
+                path: "/_remote/login",
+                headers: &cf_rl,
+                body: Full::new(Bytes::from(login_json.clone())),
+            })
+            .await
+        else {
+            panic!("expected Respond");
+        };
+        assert_eq!(r.status, StatusCode::OK);
+
+        // SshTunnel buckets spoofed X-Forwarded-For under 0.0.0.0.
+        for _ in 0..PER_IP_MAX_FAILS {
+            let mut h = HeaderMap::new();
+            h.insert(header::ORIGIN, HeaderValue::from_static("https://demo.trycloudflare.com"));
+            h.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            let RequestOutcome::Respond(r) = rl_pipeline
+                .dispatch(InboundRequest {
+                    transport: RequestTransport::SshTunnel { public_hostname: host },
+                    method: Method::POST,
+                    path: "/_remote/login",
+                    headers: &h,
+                    body: Full::new(Bytes::from_static(br#"{"password":"wrong-password-1234"}"#)),
+                })
+                .await
+            else {
+                panic!("expected Respond");
+            };
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        }
+        assert!(matches!(
+            rl_mgr.auth_guard().verify_password(IpAddr::V4(Ipv4Addr::UNSPECIFIED), PW),
+            AuthResult::RateLimited { .. }
+        ));
+        assert_eq!(rl_mgr.auth_guard().verify_password(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), PW), AuthResult::Allowed);
+
+        // LocalTcp rejects forged X-Forwarded-Host/Proto.
+        let mut forged_local = HeaderMap::new();
+        forged_local.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        forged_local.insert(header::ORIGIN, HeaderValue::from_static("https://term.example.com"));
+        forged_local.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        forged_local.insert("x-forwarded-host", HeaderValue::from_static("term.example.com"));
+        let RequestOutcome::Respond(r) = rl_pipeline
+            .dispatch(InboundRequest {
+                transport: RequestTransport::LocalTcp { peer_ip: local_ip },
+                method: Method::POST,
+                path: "/_remote/login",
+                headers: &forged_local,
+                body: Full::new(Bytes::from(login_json)),
+            })
+            .await
+        else {
+            panic!("expected Respond");
+        };
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        rl_mgr.shutdown();
+
+        // 14. Web cookie WS cannot spoof LocalDesktop or RemoteDesktop: UpdateHostConfig MUST return "forbidden".
+        for spoofed_kind in [ClientKind::LocalDesktop, ClientKind::RemoteDesktop] {
+            let mut ws_headers = HeaderMap::new();
+            ws_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+            ws_headers.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:8080"));
+            ws_headers.insert(header::COOKIE, HeaderValue::from_str(&cookie_pair).unwrap());
+            ws_headers.insert(header::SEC_WEBSOCKET_KEY, HeaderValue::from_static(WS_KEY));
+            ws_headers.insert(header::SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"));
+            ws_headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+            ws_headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+            let RequestOutcome::UpgradeWs { connection, .. } = pipeline
+                .dispatch(InboundRequest {
+                    transport: RequestTransport::LocalTcp { peer_ip: local_ip },
+                    method: Method::GET,
+                    path: "/ws",
+                    headers: &ws_headers,
+                    body: Full::new(Bytes::new()),
+                })
+                .await
+            else {
+                panic!("expected UpgradeWs");
+            };
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let serve_task = tokio::spawn(connection.serve(server_io));
+            let mut client_ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+            let spoof_hello = WireFrame::client_control(&ClientControl::Hello {
+                protocol_version: dorat_core::protocol::PROTOCOL_VERSION,
+                client_kind: spoofed_kind,
+                vt_build_id: Some(dorat_vt::vt_build_id().to_string()),
+                supports_snapshot: false,
+                dark: Some(true),
+                supports_compression: false,
+                initial_attach_size: None,
+            })
+            .unwrap();
+            let update_cfg = WireFrame::client_control(&ClientControl::UpdateHostConfig {
+                patches: Vec::new(),
+            })
+            .unwrap();
+            let ping = WireFrame::client_control(&ClientControl::Ping { nonce: 99 }).unwrap();
+            for frame in [spoof_hello, update_cfg, ping] {
+                client_ws
+                    .send(Message::Binary(try_encode_frame(&frame).unwrap()))
+                    .await
+                    .unwrap();
+            }
+
+            let mut saw_forbidden = false;
+            while let Ok(Some(Ok(msg))) =
+                tokio::time::timeout(Duration::from_secs(2), client_ws.next()).await
+            {
+                let Message::Binary(bin) = msg else { continue };
+                for frame in decode_wire_packet(&bin).unwrap() {
+                    match frame.parse_server_control().ok().flatten() {
+                        Some(ServerControl::Error { code, .. }) if code == "forbidden" => {
+                            saw_forbidden = true;
+                        }
+                        Some(ServerControl::Pong { nonce: 99 }) => break,
+                        _ => {}
+                    }
+                }
+                if saw_forbidden {
+                    break;
+                }
+            }
+            assert!(
+                saw_forbidden,
+                "cookie WS claiming {spoofed_kind:?} must be clamped to Web and rejected on UpdateHostConfig"
+            );
+            let _ = client_ws.close(None).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), serve_task).await;
+        }
+
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_ws_toctou_revocation_recheck_releases_slot() {
+        use dorat_core::security::SESSION_COOKIE_NAME;
+
+        const PW: &str = "correct-horse-battery-staple-99";
+        let local_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let host = "demo.trycloudflare.com";
+        let transports = [
+            ("local", RequestTransport::LocalTcp { peer_ip: local_ip }, "127.0.0.1:8080", "http://127.0.0.1:8080"),
+            ("ssh", RequestTransport::SshTunnel { public_hostname: host }, host, "https://demo.trycloudflare.com"),
+            ("cf_ws", RequestTransport::CloudflareWs { public_hostname: host }, host, "https://demo.trycloudflare.com"),
+        ];
+
+        for (label, transport, host_hdr, same_origin) in transports {
+            for clear_password in [false, true] {
+                let dir = TestDir::new("pipeline-toctou");
+                let mgr = ServerManager::new(dir.opts()).expect("ServerManager::new");
+                mgr.auth_guard().update_password(PW);
+                let tok = mgr.auth_guard().issue_session().unwrap();
+                let (_tx, rx) = watch::channel(false);
+                let hook_mgr = Arc::clone(&mgr);
+                let hook_tok = tok.clone();
+                let pipeline = RemoteRequestPipeline::new(
+                    Arc::clone(&mgr),
+                    rx,
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .with_after_ws_auth(Arc::new(move || {
+                    if clear_password {
+                        hook_mgr.auth_guard().update_password("");
+                    } else {
+                        hook_mgr.auth_guard().revoke_session(&hook_tok);
+                    }
+                }));
+
+                let mut headers = HeaderMap::new();
+                headers.insert(header::HOST, HeaderValue::from_static(host_hdr));
+                headers.insert(header::ORIGIN, HeaderValue::from_str(same_origin).unwrap());
+                headers.insert(
+                    header::COOKIE,
+                    HeaderValue::from_str(&format!("{SESSION_COOKIE_NAME}={tok}")).unwrap(),
+                );
+                headers.insert(header::SEC_WEBSOCKET_KEY, HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="));
+                headers.insert(header::SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"));
+                if !matches!(transport, RequestTransport::CloudflareWs { .. }) {
+                    headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+                    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+                }
+
+                let RequestOutcome::Respond(resp) = pipeline
+                    .dispatch(InboundRequest {
+                        transport,
+                        method: Method::GET,
+                        path: "/ws",
+                        headers: &headers,
+                        body: Full::new(Bytes::new()),
+                    })
+                    .await
+                else {
+                    panic!("{label} (clear_password={clear_password}): TOCTOU revocation must reject upgrade");
+                };
+                assert_eq!(resp.status, StatusCode::UNAUTHORIZED, "{label} (clear_password={clear_password})");
+                let body_json: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+                assert_eq!(body_json["error"], "session revoked", "{label} (clear_password={clear_password})");
+                assert_eq!(mgr.remote_client_count(), 0, "{label} (clear_password={clear_password}): slot must be released");
+                mgr.shutdown();
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_pipeline_login_body_timeout_returns_408() {
+        let dir = TestDir::new("pipeline-timeout");
+        let mgr = ServerManager::new(dir.opts()).expect("ServerManager::new");
+        let (_tx, rx) = watch::channel(false);
+        let pipeline = RemoteRequestPipeline::new(
+            Arc::clone(&mgr),
+            rx,
+            Arc::new(AtomicBool::new(false)),
+        );
+        struct HangingBody;
+        impl hyper::body::Body for HangingBody {
+            type Data = Bytes;
+            type Error = Infallible;
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+                std::task::Poll::Pending
+            }
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        headers.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:8080"));
+        let fut = pipeline.dispatch(InboundRequest {
+            transport: RequestTransport::LocalTcp {
+                peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            },
+            method: Method::POST,
+            path: "/_remote/login",
+            headers: &headers,
+            body: HangingBody,
+        });
+        let (res, ()) = tokio::join!(fut, async {
+            tokio::task::yield_now().await;
+            tokio::time::advance(LOGIN_BODY_READ_TIMEOUT).await;
+        });
+        let RequestOutcome::Respond(resp) = res else {
+            panic!("expected Respond");
+        };
+        assert_eq!(resp.status, StatusCode::REQUEST_TIMEOUT);
         mgr.shutdown();
     }
 }
