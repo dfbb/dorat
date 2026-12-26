@@ -2,6 +2,8 @@
 
 <h1><img src="assets/icons/app/dorat-128.png" alt="Dorat" width="36" height="36" align="absmiddle" /> Dorat</h1>
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 **专为 Coding Agent 与远程开发打造的极速原生 GPU 终端（Rust 从零编写）**
 
 单文件不到 6 MB · 零 Electron · Metal & DirectX 11 · 内嵌 JetBrains Mono 与 Powerline 矢量绘制

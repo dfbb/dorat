@@ -2,6 +2,8 @@
 
 <h1><img src="assets/icons/app/dorat-128.png" alt="Dorat" width="36" height="36" align="absmiddle" /> Dorat</h1>
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 **A blazing-fast, native GPU terminal built in Rust for coding agents and remote workflows.**
 
 Single < 6 MB executable · Zero Electron · Metal & DirectX 11 · Embedded JetBrains Mono & Powerline
