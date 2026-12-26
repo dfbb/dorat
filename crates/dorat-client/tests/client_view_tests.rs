@@ -8008,3 +8008,190 @@ fn smooth_scroll_tab_switch_pty_clear_and_discrete_wheel_never_leave_bottom_gap(
         "returning to a tab must not jump from a stale frozen wheel easing timer"
     );
 }
+
+#[test]
+fn tab_workspace_reopen_and_close_fallback_adjust_exit_banner_viewport_without_row_wobble() {
+    let cfg = Config {
+        ui_font_size: 13.0,
+        ..Config::default()
+    };
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
+    let mut exited = make_tab("t_exited", "ws1", "exited");
+    exited.exit_state = TabExitState::ExitedAbnormal {
+        code: 1,
+        signal: None,
+    };
+    let live = make_tab("t_live", "ws1", "agy");
+    let ws2_live = make_tab("t_ws2", "ws2", "ws2-agy");
+    let mut ws2_exited = make_tab("t_ws2_exited", "ws2", "ws2-exited");
+    ws2_exited.exit_state = TabExitState::ExitedAbnormal {
+        code: 2,
+        signal: None,
+    };
+    let mut ws2 = make_workspace("ws2", Some("Other"), &["t_ws2", "t_ws2_exited"]);
+    ws2.last_active_tab_id = Some("t_ws2_exited".to_string());
+
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &["t_live", "t_exited"]), ws2],
+            tabs: vec![live.clone(), exited.clone(), ws2_live.clone(), ws2_exited.clone()],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 1,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Window fits exactly 30 rows without exit banner and 29 rows with exit banner (cell_h = 29.5pt).
+    let banner_h = view.metrics.exit_banner_h_pt;
+    let cell_pt = (13.0_f32, 29.5_f32);
+    let full_vp_pt = (1650.0_f32, 30.0 * cell_pt.1 + 5.0);
+    let banner_vp_pt = (full_vp_pt.0, full_vp_pt.1 - banner_h);
+    assert_eq!((full_vp_pt.1 / cell_pt.1).floor() as u16, 30);
+    assert_eq!((banner_vp_pt.1 / cell_pt.1).floor() as u16, 29);
+
+    // Build a 2x Retina scene so macOS keeps logical-pt view units (scale=1.0 for banner delta).
+    let _ = view
+        .build_scene_at_scaled(
+            PlatformChrome::MacOs,
+            1683.0,
+            953.0,
+            2.0,
+            cell_pt.0,
+            cell_pt.1,
+            None,
+            Instant::now(),
+        )
+        .unwrap();
+
+    // Focus and switch to the exited tab with its banner-reduced viewport (29 rows).
+    let _ = view.on_focus_change(true, full_vp_pt, cell_pt);
+    let _ = view.select_tab("t_exited".to_string(), banner_vp_pt, cell_pt);
+    assert!(view.active_tab_has_exit_banner());
+    assert!(view.workspace_target_tab_has_exit_banner("ws2"));
+    assert!(!view.workspace_target_tab_has_exit_banner("ws1"));
+
+    // 1. Keyboard/index switch (`Cmd+1` -> `viewport_metrics_for_tab("t_live")`) must restore full
+    //    30 rows immediately on AttachTab instead of emitting a stale 29-row resize wobble.
+    let (live_vp, live_cell) = view.viewport_metrics_for_tab("t_live");
+    assert!((live_vp.1 - full_vp_pt.1).abs() < 0.01);
+    let out = view.select_tab("t_live".to_string(), live_vp, live_cell);
+    let attach_rows = out.iter().find_map(|f| match f.parse_client_control().ok()? {
+        Some(ClientControl::AttachTab { tab_id, rows, .. }) if tab_id == "t_live" => rows,
+        _ => None,
+    });
+    assert_eq!(attach_rows, Some(30), "Cmd+1 from exited tab must attach live tab at 30 rows");
+    assert!(!view.active_tab_has_exit_banner());
+
+    // 2. Switch back to exited tab (29 rows), then receive `TabReopened` for a fresh live tab:
+    //    reopened tab must attach at 30 rows, never inheriting the exited tab's 29 rows.
+    let _ = view.select_tab("t_exited".to_string(), banner_vp_pt, cell_pt);
+    let reopened = make_tab("t_reopened", "ws1", "reopened");
+    view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace(
+                "ws1",
+                Some("Work"),
+                &["t_live", "t_exited", "t_reopened"],
+            )],
+            tabs: vec![live.clone(), exited.clone(), reopened],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let eff = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::TabReopened {
+                workspace_id: "ws1".to_string(),
+                tab_id: "t_reopened".to_string(),
+                closed_tab_count: 0,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let reopen_rows = eff
+        .outbound
+        .iter()
+        .find_map(|f| match f.parse_client_control().ok()? {
+            Some(ClientControl::AttachTab { tab_id, rows, .. }) if tab_id == "t_reopened" => rows,
+            _ => None,
+        });
+    assert_eq!(reopen_rows, Some(30), "TabReopened from exited tab must attach at 30 rows");
+
+    // 3. Switch back to exited tab (29 rows), then close it via StateSnapshot fallback to `t_live`:
+    //    auto-attach for fallback `t_live` must use banner-adjusted 30 rows, not stale 29 rows.
+    let _ = view.select_tab("t_exited".to_string(), banner_vp_pt, cell_pt);
+    let close_eff = view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws1", Some("Work"), &["t_live"])],
+                tabs: vec![live],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws1".to_string()),
+                closed_tab_count: 1,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let fallback_rows = close_eff
+        .outbound
+        .iter()
+        .find_map(|f| match f.parse_client_control().ok()? {
+            Some(ClientControl::AttachTab { tab_id, rows, .. }) if tab_id == "t_live" => rows,
+            _ => None,
+        });
+    assert_eq!(
+        fallback_rows,
+        Some(30),
+        "closing an exited tab must fallback-attach the live tab at 30 rows"
+    );
+
+    // 4. Windows physical-pixel scaling: at 1.5x DPI, banner adjustment scales by `dpi_scale`.
+    let mut win_view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), false, None);
+    let win_banner_px = win_view.metrics.exit_banner_h_pt * 1.5;
+    let mut win_exited = make_tab("w_exited", "ws1", "exited");
+    win_exited.exit_state = TabExitState::ExitedAbnormal {
+        code: 1,
+        signal: None,
+    };
+    let win_live = make_tab("w_live", "ws1", "live");
+    win_view
+        .handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws1", Some("Work"), &["w_live", "w_exited"])],
+                tabs: vec![win_live, win_exited],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws1".to_string()),
+                closed_tab_count: 0,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let _ = win_view
+        .build_scene_at_scaled(
+            PlatformChrome::Windows,
+            1200.0,
+            800.0,
+            1.5,
+            12.0,
+            24.0,
+            None,
+            Instant::now(),
+        )
+        .unwrap();
+    let win_cell_px = (18.0_f32, 36.0_f32);
+    let win_full_px = (1800.0_f32, 30.0 * win_cell_px.1 + 6.0);
+    let win_banner_vp_px = (win_full_px.0, win_full_px.1 - win_banner_px);
+    let _ = win_view.select_tab("w_exited".to_string(), win_banner_vp_px, win_cell_px);
+    let (win_adjusted_vp, _) = win_view.viewport_metrics_for_tab("w_live");
+    assert!(
+        (win_adjusted_vp.1 - win_full_px.1).abs() < 0.05,
+        "Windows physical-px banner delta must scale by 1.5x DPI: got {} vs expected {}",
+        win_adjusted_vp.1,
+        win_full_px.1
+    );
+}

@@ -1743,10 +1743,7 @@ fn compute_terminal_viewport_pt(
 }
 
 fn entry_has_exit_banner(entry: &WindowEntry) -> bool {
-    entry
-        .last_chrome
-        .as_ref()
-        .is_some_and(|c| c.exit_banner.is_some())
+    entry.runtime.active_tab_has_exit_banner()
 }
 
 fn compute_window_visible(window: &NSWindow) -> bool {
@@ -3076,7 +3073,8 @@ define_class!(
                 if entry.runtime.is_recording_shortcut() || entry.runtime.has_open_modal() {
                     return None;
                 }
-                let (vp, cell) = entry_viewport_and_cell(entry);
+                let has_banner = entry.runtime.workspace_target_tab_has_exit_banner(&ws_id);
+                let (vp, cell) = entry_viewport_and_cell_for_banner(entry, has_banner);
                 Some((Arc::clone(&entry.runtime), ws_id, vp, cell))
             })
             .flatten();
@@ -3099,7 +3097,7 @@ define_class!(
                 if entry.runtime.is_recording_shortcut() || entry.runtime.has_open_modal() {
                     return None;
                 }
-                let (vp, cell) = entry_viewport_and_cell(entry);
+                let (vp, cell) = entry_viewport_and_cell_for_banner(entry, false);
                 Some((Arc::clone(&entry.runtime), vp, cell))
             })
             .flatten();
@@ -3999,8 +3997,37 @@ define_class!(
                         None
                     }
                     HitTarget::NewTabButton => {
-                        entry.runtime.begin_new_tab_press(vp_size, cell_pt);
+                        let (new_vp, new_cell) = entry_viewport_and_cell_for_banner(entry, false);
+                        entry.runtime.begin_new_tab_press(new_vp, new_cell);
                         reconcile_status_anim_wake(entry, Instant::now());
+                        None
+                    }
+                    HitTarget::EmptyStateNewTab => {
+                        let (new_vp, new_cell) = entry_viewport_and_cell_for_banner(entry, false);
+                        entry
+                            .runtime
+                            .handle_hit_target(HitTarget::EmptyStateNewTab, new_vp, new_cell);
+                        None
+                    }
+                    HitTarget::PopoverItem(PopoverAction::SelectWorkspace(ws_id)) => {
+                        let target_banner =
+                            entry.runtime.workspace_target_tab_has_exit_banner(&ws_id);
+                        let (ws_vp, ws_cell) =
+                            entry_viewport_and_cell_for_banner(entry, target_banner);
+                        entry.runtime.handle_hit_target(
+                            HitTarget::PopoverItem(PopoverAction::SelectWorkspace(ws_id)),
+                            ws_vp,
+                            ws_cell,
+                        );
+                        None
+                    }
+                    HitTarget::PopoverItem(PopoverAction::CreateWorkspace) => {
+                        let (ws_vp, ws_cell) = entry_viewport_and_cell_for_banner(entry, false);
+                        entry.runtime.handle_hit_target(
+                            HitTarget::PopoverItem(PopoverAction::CreateWorkspace),
+                            ws_vp,
+                            ws_cell,
+                        );
                         None
                     }
                     other => {
@@ -4734,9 +4761,10 @@ impl DoratView {
                 && entry.runtime.has_active_new_tab_press()
             {
                 let release_hit = chrome.hit_test(x, y);
+                let (new_vp, new_cell) = entry_viewport_and_cell_for_banner(entry, false);
                 entry
                     .runtime
-                    .end_new_tab_press(release_hit, vp_size, cell_pt);
+                    .end_new_tab_press(release_hit, new_vp, new_cell);
                 reconcile_status_anim_wake(entry, Instant::now());
                 return;
             }

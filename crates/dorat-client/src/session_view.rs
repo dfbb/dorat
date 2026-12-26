@@ -535,6 +535,8 @@ pub struct WindowSessionView {
     last_remote_login_draft: Option<(String, bool)>,
     pending_remember_choice: Option<(Option<String>, bool)>,
     last_view_px: (f32, f32),
+    last_view_has_exit_banner: bool,
+    last_view_banner_scale: f32,
     last_cell_px: (f32, f32),
     last_win_size: (f32, f32),
     last_terminal_viewport_origin: (f32, f32),
@@ -676,6 +678,8 @@ impl WindowSessionView {
             last_remote_login_draft: None,
             pending_remember_choice: None,
             last_view_px: (1024.0, 720.0),
+            last_view_has_exit_banner: false,
+            last_view_banner_scale: 1.0,
             last_cell_px: (8.0, 16.0),
             last_win_size: (1040.0, 680.0),
             last_terminal_viewport_origin: (
@@ -897,6 +901,53 @@ impl WindowSessionView {
         self.tabs
             .get(tab_id)
             .is_some_and(|t| matches!(t.exit_state, TabExitState::ExitedAbnormal { .. }))
+    }
+
+    pub fn active_tab_has_exit_banner(&self) -> bool {
+        self.viewed_tab_id
+            .as_deref()
+            .is_some_and(|tid| self.tab_has_exit_banner(tid))
+    }
+
+    /// Returns whether the tab that [`Self::select_workspace`] would activate for `ws_id`
+    /// currently displays an abnormal-exit banner.
+    pub fn workspace_target_tab_has_exit_banner(&self, ws_id: &str) -> bool {
+        let target_tab = self
+            .workspaces
+            .iter()
+            .find(|w| w.id == ws_id)
+            .and_then(|ws| {
+                ws.last_active_tab_id
+                    .as_deref()
+                    .filter(|tid| ws.tab_ids.iter().any(|id| id == tid))
+                    .or_else(|| ws.tab_ids.first().map(String::as_str))
+            });
+        target_tab.is_some_and(|tid| self.tab_has_exit_banner(tid))
+    }
+
+    fn exit_banner_height_in_view_units(&self) -> f32 {
+        // macOS callers supply `view_px` in logical points (`1.0`); Windows callers supply
+        // physical pixels (`dpi_scale`).
+        self.metrics.exit_banner_h_pt * self.last_view_banner_scale
+    }
+
+    /// Adjusts `last_view_px` to reflect `target_has_banner` so keyboard/internal tab & workspace
+    /// switches never inherit a stale exit-banner height from the previously active tab.
+    pub fn viewport_metrics_for_banner(&self, target_has_banner: bool) -> ((f32, f32), (f32, f32)) {
+        let mut vp = self.last_view_px;
+        if self.last_view_has_exit_banner != target_has_banner {
+            let banner_h = self.exit_banner_height_in_view_units();
+            vp.1 = if target_has_banner {
+                (vp.1 - banner_h).max(1.0)
+            } else {
+                vp.1 + banner_h
+            };
+        }
+        (vp, self.last_cell_px)
+    }
+
+    pub fn viewport_metrics_for_tab(&self, tab_id: &str) -> ((f32, f32), (f32, f32)) {
+        self.viewport_metrics_for_banner(self.tab_has_exit_banner(tab_id))
     }
 
     pub fn is_active_mouse_or_alt_screen(&self) -> bool {
@@ -1559,6 +1610,7 @@ impl WindowSessionView {
 
     pub fn set_viewport_metrics(&mut self, view_px: (f32, f32), cell_px: (f32, f32)) {
         self.last_view_px = view_px;
+        self.last_view_has_exit_banner = self.active_tab_has_exit_banner();
         self.last_cell_px = cell_px;
         self.has_viewport_metrics = true;
     }
@@ -2430,7 +2482,8 @@ impl WindowSessionView {
             } => {
                 self.closed_tab_count = closed_tab_count;
                 self.viewed_workspace_id = Some(workspace_id);
-                let out = self.select_tab(tab_id, self.last_view_px, self.last_cell_px);
+                let (vp, cell) = self.viewport_metrics_for_tab(&tab_id);
+                let out = self.select_tab(tab_id, vp, cell);
                 effects.outbound.extend(out);
                 effects.actions.extend(self.drain_pending_actions());
                 self.mark_dirty();
@@ -2923,11 +2976,12 @@ impl WindowSessionView {
         outbound: &mut Vec<WireFrame>,
     ) {
         let last_seq = self.replicas.get(tab_id).map(|r| r.last_seq);
+        let (target_vp, target_cell) = self.viewport_metrics_for_tab(tab_id);
         let (cols, rows, cell_w_px, cell_h_px, reason) = if let Some(reason) = explicit_reason {
-            let (c, r, cw, ch) = self.compute_desktop_resize(self.last_view_px, self.last_cell_px);
+            let (c, r, cw, ch) = self.compute_desktop_resize(target_vp, target_cell);
             (Some(c), Some(r), Some(cw), Some(ch), Some(reason))
         } else if self.focused && self.client_kind.is_desktop() && self.has_viewport_metrics {
-            let (c, r, cw, ch) = self.compute_desktop_resize(self.last_view_px, self.last_cell_px);
+            let (c, r, cw, ch) = self.compute_desktop_resize(target_vp, target_cell);
             (
                 Some(c),
                 Some(r),
@@ -2972,6 +3026,7 @@ impl WindowSessionView {
         }
         if self.font_preview.is_none() {
             self.last_view_px = view_px;
+            self.last_view_has_exit_banner = self.active_tab_has_exit_banner();
             self.last_cell_px = cell_px;
             self.has_viewport_metrics = true;
             self.last_sent_resize = None;
@@ -3017,6 +3072,7 @@ impl WindowSessionView {
         cell_px: (f32, f32),
     ) -> Vec<WireFrame> {
         self.last_view_px = view_px;
+        self.last_view_has_exit_banner = self.tab_has_exit_banner(&tab_id);
         self.last_cell_px = cell_px;
         self.has_viewport_metrics = true;
         self.last_sent_resize = None;
@@ -3091,6 +3147,7 @@ impl WindowSessionView {
         cell_px: (f32, f32),
     ) -> Vec<WireFrame> {
         self.last_view_px = view_px;
+        self.last_view_has_exit_banner = self.workspace_target_tab_has_exit_banner(&ws_id);
         self.last_cell_px = cell_px;
         self.has_viewport_metrics = true;
         self.active_popover = PopoverKind::None;
@@ -3161,6 +3218,7 @@ impl WindowSessionView {
             return Vec::new();
         }
         self.last_view_px = view_px;
+        self.last_view_has_exit_banner = self.active_tab_has_exit_banner();
         self.last_cell_px = cell_px;
         self.has_viewport_metrics = true;
         self.mark_dirty();
@@ -3193,6 +3251,7 @@ impl WindowSessionView {
     /// Explicit `Fit` action (used in remote `⚙` popover) emits `ResizeTab(..., ManualFit)`.
     pub fn manual_fit(&mut self, view_px: (f32, f32), cell_px: (f32, f32)) -> Vec<WireFrame> {
         self.last_view_px = view_px;
+        self.last_view_has_exit_banner = self.active_tab_has_exit_banner();
         self.last_cell_px = cell_px;
         self.has_viewport_metrics = true;
         self.last_sent_resize = None;
@@ -3327,6 +3386,7 @@ impl WindowSessionView {
     ) -> ViewEffects {
         let mut effects = ViewEffects::default();
         self.last_view_px = view_px;
+        self.last_view_has_exit_banner = self.active_tab_has_exit_banner();
         self.last_cell_px = cell_px;
         self.has_viewport_metrics = true;
 
@@ -5972,6 +6032,13 @@ impl WindowSessionView {
         now: Instant,
     ) -> Result<SceneFrame, ClientViewError> {
         self.last_win_size = (win_w, win_h);
+        if dpi_scale.is_finite() && dpi_scale > 0.0 {
+            self.last_view_banner_scale = if platform == PlatformChrome::MacOs {
+                1.0
+            } else {
+                dpi_scale.max(1.0)
+            };
+        }
         let preedit_for_terminal =
             preedit.is_some_and(|p| !p.is_empty()) && !self.is_capturing_input_modal();
         self.set_terminal_ime_active(preedit_for_terminal);

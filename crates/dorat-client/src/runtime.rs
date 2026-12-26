@@ -3552,7 +3552,6 @@ impl ClientRuntime {
         outbound: &mut Vec<WireFrame>,
         actions: &mut Vec<ClientAction>,
     ) -> bool {
-        let (view_px, cell_px) = view.last_viewport_metrics();
         match action {
             KeyActionId::QuitGui => {
                 actions.extend(view.open_quit_confirm_at(Instant::now()).actions);
@@ -3576,7 +3575,8 @@ impl ClientRuntime {
             }
             KeyActionId::NewTab => {
                 view.active_popover = PopoverKind::None;
-                enqueue_create_tab(view, view_px, cell_px, outbound);
+                let (new_vp, new_cell) = view.viewport_metrics_for_banner(false);
+                enqueue_create_tab(view, new_vp, new_cell, outbound);
                 view.mark_dirty();
                 true
             }
@@ -3589,7 +3589,8 @@ impl ClientRuntime {
                 true
             }
             KeyActionId::ReopenClosedTab => {
-                enqueue_reopen_closed_tab(view, view_px, cell_px, outbound);
+                let (new_vp, new_cell) = view.viewport_metrics_for_banner(false);
+                enqueue_reopen_closed_tab(view, new_vp, new_cell, outbound);
                 true
             }
             KeyActionId::OpenSshMenu => {
@@ -3685,7 +3686,8 @@ impl ClientRuntime {
                 if let Some(idx) = other.tab_index() {
                     if let Some(tab_id) = view.viewed_workspace_tabs().get(idx).map(|t| t.id.clone())
                     {
-                        outbound.extend(view.select_tab(tab_id, view_px, cell_px));
+                        let (tab_vp, tab_cell) = view.viewport_metrics_for_tab(&tab_id);
+                        outbound.extend(view.select_tab(tab_id, tab_vp, tab_cell));
                     }
                     true
                 } else {
@@ -4019,7 +4021,7 @@ impl ClientRuntime {
         let mut outbound = Vec::new();
         {
             let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-            let (view_px, cell_px) = view.last_viewport_metrics();
+            let (view_px, cell_px) = view.viewport_metrics_for_banner(false);
             enqueue_reopen_closed_tab(&view, view_px, cell_px, &mut outbound);
         }
         self.enqueue_outbound(outbound);
@@ -4207,6 +4209,16 @@ impl ClientRuntime {
         view.tab_has_exit_banner(tab_id)
     }
 
+    pub fn active_tab_has_exit_banner(&self) -> bool {
+        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.active_tab_has_exit_banner()
+    }
+
+    pub fn workspace_target_tab_has_exit_banner(&self, ws_id: &str) -> bool {
+        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.workspace_target_tab_has_exit_banner(ws_id)
+    }
+
     pub fn on_scroll_px(&self, delta_px: f32, cell_h_px: f32) -> bool {
         let changed = self
             .shared
@@ -4231,13 +4243,15 @@ impl ClientRuntime {
 
     pub fn select_tab_index(&self, index: usize) {
         let outbound = self.shared.with_view_mut(|view| {
-            let (view_px, cell_px) = view.last_viewport_metrics();
             let target = view
                 .viewed_workspace_tabs()
                 .get(index)
                 .map(|t| t.id.clone());
             match target {
-                Some(tab_id) => view.select_tab(tab_id, view_px, cell_px),
+                Some(tab_id) => {
+                    let (view_px, cell_px) = view.viewport_metrics_for_tab(&tab_id);
+                    view.select_tab(tab_id, view_px, cell_px)
+                }
                 None => Vec::new(),
             }
         });

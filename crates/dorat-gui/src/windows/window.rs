@@ -1193,7 +1193,10 @@ impl WindowState {
     }
 
     fn has_exit_banner(&self) -> bool {
-        self.last_chrome.exit_banner.is_some()
+        self.runtime.as_ref().map_or(
+            self.last_chrome.exit_banner.is_some(),
+            |rt| rt.active_tab_has_exit_banner(),
+        )
     }
 
     /// Computes the exact minimum physical window track size `(width_px, height_px)` enforcing
@@ -1617,13 +1620,13 @@ impl WindowState {
 
         self.disarm_sync_hold_timer();
 
-        let had_banner = self.has_exit_banner();
+        let had_banner = self.last_chrome.exit_banner.is_some();
         self.last_chrome = prepared.scene.chrome.clone();
         self.last_snapped_grid = prepared.scene.terminal_snapped_grid;
-        let now_banner = self.has_exit_banner();
+        let now_banner = self.last_chrome.exit_banner.is_some();
         let banner_appeared = !had_banner && now_banner;
         if had_banner != now_banner && self.font_preview.is_none() {
-            let (view_px, cell_px) = self.terminal_metrics_px();
+            let (view_px, cell_px) = self.terminal_metrics_px_for_banner(now_banner);
             if let Some(rt) = &self.runtime {
                 rt.on_window_resize(view_px, cell_px);
             }
@@ -2742,13 +2745,21 @@ impl WindowState {
                     return MouseDeferred::None;
                 }
                 if !matches!(target, HitTarget::Terminal) {
-                    let target_banner = if let HitTarget::Tab(ref tid) = target {
-                        self.dragging_tab_id = Some(tid.clone());
-                        self.runtime
+                    let target_banner = match &target {
+                        HitTarget::Tab(tid) => {
+                            self.dragging_tab_id = Some(tid.clone());
+                            self.runtime
+                                .as_ref()
+                                .is_some_and(|rt| rt.tab_has_exit_banner(tid))
+                        }
+                        HitTarget::PopoverItem(PopoverAction::SelectWorkspace(ws_id)) => self
+                            .runtime
                             .as_ref()
-                            .is_some_and(|rt| rt.tab_has_exit_banner(tid))
-                    } else {
-                        self.has_exit_banner()
+                            .is_some_and(|rt| rt.workspace_target_tab_has_exit_banner(ws_id)),
+                        HitTarget::PopoverItem(PopoverAction::CreateWorkspace)
+                        | HitTarget::EmptyStateNewTab
+                        | HitTarget::NewTabButton => false,
+                        _ => self.has_exit_banner(),
                     };
                     let (view_px, cell_px) = self.terminal_metrics_px_for_banner(target_banner);
                     if let Some(rt) = &self.runtime {
