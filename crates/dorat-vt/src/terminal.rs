@@ -1,6 +1,13 @@
 use std::ffi::c_void;
 use std::pin::Pin;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_TERMINAL_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_terminal_instance_id() -> u64 {
+    NEXT_TERMINAL_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 use ghostty_vt_sys as sys;
 use thiserror::Error;
@@ -240,10 +247,36 @@ impl Drop for TrackedAnchor {
     }
 }
 
+/// Inclusive screen coordinate span `((start_col, start_row), (end_col, end_row))`.
+pub type ScreenRange = ((u16, u32), (u16, u32));
+
+/// One logical (soft-wrap-unwrapped) line in screen coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogicalLine {
+    pub start_row: u32,
+    pub end_row: u32,
+    pub text: String,
+}
+
+/// Opaque generational handle to a tracked screen coordinate owned by [`Terminal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AnchorId {
+    slot: usize,
+    generation: u64,
+}
+
+pub(crate) struct AnchorSlot {
+    generation: u64,
+    anchor: Option<TrackedAnchor>,
+}
+
 pub struct Terminal {
     pub(crate) raw: sys::GhosttyTerminal,
+    pub(crate) instance_id: u64,
     pub(crate) cb_state: Pin<Box<CallbackState>>,
     pub(crate) selection_anchor: Option<TrackedAnchor>,
+    pub(crate) anchors: Vec<AnchorSlot>,
+    pub(crate) next_anchor_gen: u64,
 }
 
 // SAFETY: GhosttyTerminal is thread-confined via Rust ownership (&mut self for mutations).
@@ -251,8 +284,9 @@ unsafe impl Send for Terminal {}
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        // Untrack any selection anchor while the terminal is still alive.
+        // Untrack any anchors while the terminal is still alive.
         self.selection_anchor = None;
+        self.anchors.clear();
         if !self.raw.is_null() {
             unsafe {
                 sys::ghostty_terminal_free(self.raw);
@@ -286,8 +320,11 @@ impl Terminal {
 
         let mut term = Self {
             raw,
+            instance_id: next_terminal_instance_id(),
             cb_state,
             selection_anchor: None,
+            anchors: Vec::new(),
+            next_anchor_gen: 1,
         };
         term.set_scrollback_max_bytes(cfg.scrollback_max_bytes)?;
         term.set_continuation_max_bytes(cfg.continuation_max_bytes)?;
@@ -349,8 +386,11 @@ impl Terminal {
         });
         let mut term = Self {
             raw,
+            instance_id: next_terminal_instance_id(),
             cb_state,
             selection_anchor: None,
+            anchors: Vec::new(),
+            next_anchor_gen: 1,
         };
         term.install_callbacks(false)?;
         Ok(term)
@@ -690,6 +730,22 @@ impl Terminal {
         let behavior = sys::GhosttyTerminalScrollViewport {
             tag: sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA,
             value: sys::GhosttyTerminalScrollViewportValue { delta },
+        };
+        VtError::check(unsafe { sys::ghostty_terminal_scroll_viewport(self.raw, behavior) })
+    }
+
+    pub fn scroll_viewport_top(&mut self) -> Result<(), VtError> {
+        let behavior = sys::GhosttyTerminalScrollViewport {
+            tag: sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP,
+            value: sys::GhosttyTerminalScrollViewportValue { _padding: [0; 2] },
+        };
+        VtError::check(unsafe { sys::ghostty_terminal_scroll_viewport(self.raw, behavior) })
+    }
+
+    pub fn scroll_viewport_row(&mut self, row: usize) -> Result<(), VtError> {
+        let behavior = sys::GhosttyTerminalScrollViewport {
+            tag: sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW,
+            value: sys::GhosttyTerminalScrollViewportValue { row },
         };
         VtError::check(unsafe { sys::ghostty_terminal_scroll_viewport(self.raw, behavior) })
     }
@@ -1226,6 +1282,21 @@ impl Terminal {
         }
     }
 
+    /// Advances `pos` one logical cell to the right on the same screen row, skipping any
+    /// wide-character spacer tail so cursor motion cannot stick on a wide glyph.
+    pub fn step_screen_right(&self, pos: (u16, u32)) -> (u16, u32) {
+        let max_col = self.size().0.max(1) - 1;
+        let col = self.clamp_screen_col(pos.0, pos.1);
+        let mut next = col.saturating_add(1).min(max_col);
+        while next < max_col
+            && self.cell_wide_at_point(Self::screen_point((next, pos.1)))
+                == Some(sys::GHOSTTY_CELL_WIDE_SPACER_TAIL)
+        {
+            next += 1;
+        }
+        (self.clamp_screen_col(next, pos.1), pos.1)
+    }
+
     fn snap_viewport_selection_endpoints(
         &self,
         a: (u16, u16),
@@ -1685,6 +1756,429 @@ impl Terminal {
     /// Returns `Ok(true)` if a word was selected, or `Ok(false)` if `pos` is an unwritten
     /// empty cell (in which case any previous visible selection is cleared while keeping
     /// the anchor tracked).
+    fn cell_utf8_at_screen(&self, pos: (u16, u32)) -> Option<(String, bool)> {
+        let grid_ref = self.grid_ref_for_point(Self::screen_point(pos)).ok()?;
+        let mut raw_cell: sys::GhosttyCell = 0;
+        if unsafe { sys::ghostty_grid_ref_cell(&grid_ref, &mut raw_cell) } != sys::GHOSTTY_SUCCESS {
+            return None;
+        }
+        let mut wide: sys::GhosttyCellWide = sys::GHOSTTY_CELL_WIDE_NARROW;
+        let _ = unsafe {
+            sys::ghostty_cell_get(
+                raw_cell,
+                sys::GHOSTTY_CELL_DATA_WIDE,
+                (&mut wide as *mut sys::GhosttyCellWide).cast(),
+            )
+        };
+        if wide == sys::GHOSTTY_CELL_WIDE_SPACER_TAIL || wide == sys::GHOSTTY_CELL_WIDE_SPACER_HEAD {
+            return Some((String::new(), true));
+        }
+        let mut cps = [0u32; 8];
+        let mut len: usize = 0;
+        let rc = unsafe {
+            sys::ghostty_grid_ref_graphemes(&grid_ref, cps.as_mut_ptr(), cps.len(), &mut len)
+        };
+        let s = if rc == sys::GHOSTTY_SUCCESS && len > 0 {
+            cps[..len]
+                .iter()
+                .filter_map(|&cp| char::from_u32(cp))
+                .collect::<String>()
+        } else if rc == sys::GHOSTTY_OUT_OF_SPACE && len > 0 {
+            let mut heap = vec![0u32; len];
+            let mut len2 = 0usize;
+            if unsafe {
+                sys::ghostty_grid_ref_graphemes(&grid_ref, heap.as_mut_ptr(), heap.len(), &mut len2)
+            } == sys::GHOSTTY_SUCCESS
+            {
+                heap[..len2]
+                    .iter()
+                    .filter_map(|&cp| char::from_u32(cp))
+                    .collect::<String>()
+            } else {
+                String::new()
+            }
+        } else {
+            " ".to_string()
+        };
+        let out = if s.is_empty() || s == "\0" {
+            " ".to_string()
+        } else {
+            s
+        };
+        Some((out, false))
+    }
+
+    fn screen_row_wraps(&self, row_y: u32) -> bool {
+        let Ok(grid_ref) = self.grid_ref_for_point(Self::screen_point((0, row_y))) else {
+            return false;
+        };
+        let mut row: sys::GhosttyRow = 0;
+        if unsafe { sys::ghostty_grid_ref_row(&grid_ref, &mut row) } != sys::GHOSTTY_SUCCESS {
+            return false;
+        }
+        let mut wrap = false;
+        let _ = unsafe {
+            sys::ghostty_row_get(
+                row,
+                sys::GHOSTTY_ROW_DATA_WRAP,
+                (&mut wrap as *mut bool).cast(),
+            )
+        };
+        wrap
+    }
+
+    /// Extracts all logical (soft-wrap-unwrapped) lines of the current screen without crossing
+    /// hard newlines. Matches are later mapped to screen columns via [`Self::map_logical_line_ranges`].
+    ///
+    /// Intentionally does **not** strip TUI box borders (`|`, `│`, `>`): full-scrollback search
+    /// must preserve literal pipe and box-drawing characters in Markdown/SQL tables and shell
+    /// pipelines. Viewport-only TUI border heuristics live solely in `dorat-client`.
+    pub fn logical_lines(&self) -> Vec<LogicalLine> {
+        let cols = self.size().0;
+        let total = self.total_rows() as u32;
+        if cols == 0 || total == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut cur_start = 0u32;
+        let mut cur_text = String::new();
+        for row_y in 0..total {
+            for col in 0..cols {
+                if let Some((s, is_spacer)) = self.cell_utf8_at_screen((col, row_y))
+                    && !is_spacer
+                {
+                    cur_text.push_str(&s);
+                }
+            }
+            let wraps = row_y + 1 < total && self.screen_row_wraps(row_y);
+            if !wraps {
+                let trimmed_len = cur_text.trim_end_matches(' ').len();
+                cur_text.truncate(trimmed_len);
+                out.push(LogicalLine {
+                    start_row: cur_start,
+                    end_row: row_y,
+                    text: std::mem::take(&mut cur_text),
+                });
+                cur_start = row_y + 1;
+            }
+        }
+        out
+    }
+
+    /// Maps sorted, non-overlapping, non-empty UTF-8 byte ranges inside one logical line
+    /// (`start_row..=end_row`) to inclusive screen coordinates `((start_col, start_row), (end_col, end_row))`
+    /// in a single linear pass.
+    pub fn map_logical_line_ranges(
+        &self,
+        start_row: u32,
+        end_row: u32,
+        ranges: &[(usize, usize)],
+    ) -> Vec<Option<ScreenRange>> {
+        let mut out = vec![None; ranges.len()];
+        if ranges.is_empty() {
+            return out;
+        }
+        let cols = self.size().0;
+        let mut offset = 0usize;
+        let mut r_idx = 0usize;
+        let mut match_start: Option<(u16, u32)> = None;
+        for row_y in start_row..=end_row {
+            for col in 0..cols {
+                let Some((s, is_spacer)) = self.cell_utf8_at_screen((col, row_y)) else {
+                    continue;
+                };
+                if is_spacer {
+                    continue;
+                }
+                let next_offset = offset + s.len();
+                while r_idx < ranges.len() {
+                    let (b_start, b_end) = ranges[r_idx];
+                    if b_end <= b_start {
+                        r_idx += 1;
+                        match_start = None;
+                        continue;
+                    }
+                    if match_start.is_none() && next_offset > b_start {
+                        match_start = Some((col, row_y));
+                    }
+                    if next_offset >= b_end {
+                        let end_pos = (self.wide_tail_col_screen(col, row_y), row_y);
+                        out[r_idx] = match_start.map(|st| (st, end_pos));
+                        r_idx += 1;
+                        match_start = None;
+                        continue;
+                    }
+                    break;
+                }
+                if r_idx >= ranges.len() {
+                    return out;
+                }
+                offset = next_offset;
+            }
+        }
+        out
+    }
+
+    /// Returns the terminal's active cursor position in screen coordinates `(col, screen_y)`.
+    pub fn cursor_screen_pos(&self) -> (u16, u32) {
+        let (x, y) = self.cursor_position();
+        (x, self.scrollback_rows().saturating_add(usize::from(y)) as u32)
+    }
+
+    fn track_anchor(&self, pos: (u16, u32)) -> Option<TrackedAnchor> {
+        let mut tracked: sys::GhosttyTrackedGridRef = ptr::null_mut();
+        let rc = unsafe {
+            sys::ghostty_terminal_grid_ref_track(self.raw, Self::screen_point(pos), &mut tracked)
+        };
+        if rc == sys::GHOSTTY_SUCCESS && !tracked.is_null() {
+            Some(TrackedAnchor {
+                raw: tracked,
+                is_alt_screen: self.is_alt_screen(),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn resolve_anchor_screen(&self, anchor: &TrackedAnchor) -> Option<(u16, u32)> {
+        if anchor.raw.is_null() || anchor.is_alt_screen != self.is_alt_screen() {
+            return None;
+        }
+        let mut coord = sys::GhosttyPointCoordinate::default();
+        let rc = unsafe {
+            sys::ghostty_tracked_grid_ref_point(
+                anchor.raw,
+                sys::GHOSTTY_POINT_TAG_SCREEN,
+                &mut coord,
+            )
+        };
+        if rc == sys::GHOSTTY_SUCCESS {
+            Some((coord.x, coord.y))
+        } else {
+            None
+        }
+    }
+
+    /// Tracks screen coordinate `pos = (col, screen_y)` on the active screen (primary or alt).
+    pub fn track_screen_anchor(&mut self, pos: (u16, u32)) -> Option<AnchorId> {
+        let anchor = self.track_anchor(pos)?;
+        let generation = self.next_anchor_gen;
+        self.next_anchor_gen = self.next_anchor_gen.wrapping_add(1).max(1);
+        if let Some(slot_idx) = self.anchors.iter().position(|s| s.anchor.is_none()) {
+            self.anchors[slot_idx] = AnchorSlot {
+                generation,
+                anchor: Some(anchor),
+            };
+            Some(AnchorId {
+                slot: slot_idx,
+                generation,
+            })
+        } else {
+            let slot_idx = self.anchors.len();
+            self.anchors.push(AnchorSlot {
+                generation,
+                anchor: Some(anchor),
+            });
+            Some(AnchorId {
+                slot: slot_idx,
+                generation,
+            })
+        }
+    }
+
+    /// Updates an existing `AnchorId` in place without allocating a new slot.
+    /// Returns `false` if `id` is invalid/untracked or the underlying anchor cannot be tracked.
+    pub fn update_screen_anchor(&mut self, id: AnchorId, pos: (u16, u32)) -> bool {
+        if self
+            .anchors
+            .get(id.slot)
+            .is_none_or(|s| s.generation != id.generation || s.anchor.is_none())
+        {
+            return false;
+        }
+        let Some(anchor) = self.track_anchor(pos) else {
+            return false;
+        };
+        self.anchors[id.slot].anchor = Some(anchor);
+        true
+    }
+
+    /// Resolves `id` to its current screen coordinate `(col, screen_y)`, or `None` if freed,
+    /// from the opposite screen (primary vs alt), or evicted beyond scrollback limits.
+    pub fn resolve_screen_anchor(&self, id: AnchorId) -> Option<(u16, u32)> {
+        let slot = self.anchors.get(id.slot)?;
+        if slot.generation != id.generation {
+            return None;
+        }
+        let anchor = slot.anchor.as_ref()?;
+        self.resolve_anchor_screen(anchor)
+    }
+
+    /// Immediately frees a tracked anchor and returns its slot for reuse.
+    pub fn untrack_anchor(&mut self, id: AnchorId) {
+        if let Some(slot) = self.anchors.get_mut(id.slot)
+            && slot.generation == id.generation
+        {
+            slot.anchor = None;
+        }
+    }
+
+    /// Releases all tracked anchors.
+    pub fn clear_anchors(&mut self) {
+        self.anchors.clear();
+    }
+
+    /// Selects all selectable content of the current screen (primary includes scrollback;
+    /// alternate screen covers visible rows only). Text extraction remains lazy until `Copy`.
+    pub fn select_all(&mut self) -> Result<bool, VtError> {
+        let mut sel = sys::GhosttySelection::default();
+        let rc = unsafe { sys::ghostty_terminal_select_all(self.raw, &mut sel) };
+        if rc == sys::GHOSTTY_NO_VALUE {
+            self.clear_visible_selection_only()?;
+            return Ok(false);
+        }
+        VtError::check(rc)?;
+        self.install_selection(sel)?;
+        Ok(true)
+    }
+
+    /// Clamps `col` to `0..cols` and snaps wide spacer tails left in screen coordinates.
+    pub fn clamp_screen_col(&self, col: u16, screen_y: u32) -> u16 {
+        let cols = self.size().0.max(1);
+        let c = col.min(cols - 1);
+        self.wide_head_col_screen(c, screen_y)
+    }
+
+    /// Installs a character selection directly in screen coordinates without `selection_adjust`,
+    /// preserving blank rows and snapping wide characters.
+    pub fn set_selection_screen(&mut self, a: (u16, u32), b: (u16, u32)) -> Result<(), VtError> {
+        let (snapped_a, snapped_b) = self.snap_screen_selection_endpoints(a, b, false);
+        let sel = sys::GhosttySelection {
+            start: self.grid_ref_for_point(Self::screen_point(snapped_a))?,
+            end: self.grid_ref_for_point(Self::screen_point(snapped_b))?,
+            rectangle: false,
+        };
+        self.install_selection(sel)
+    }
+
+    /// Installs a full-row line selection in screen coordinates covering `row_a..=row_b`.
+    pub fn set_line_selection_screen(&mut self, row_a: u32, row_b: u32) -> Result<(), VtError> {
+        let (top, bot) = (row_a.min(row_b), row_a.max(row_b));
+        let max_col = self.size().0.saturating_sub(1);
+        self.set_selection_screen((0, top), (max_col, bot))
+    }
+
+    fn word_span_at_screen(&self, pos: (u16, u32)) -> Option<((u16, u32), (u16, u32))> {
+        let grid_ref = self.grid_ref_for_point(Self::screen_point(pos)).ok()?;
+        let sel = self.select_word_raw(grid_ref).ok()??;
+        let start = self.screen_coord_from_grid_ref(&sel.start)?;
+        let end = self.screen_coord_from_grid_ref(&sel.end)?;
+        Some((start, end))
+    }
+
+    fn is_non_whitespace_word_cell(&self, pos: (u16, u32)) -> Option<((u16, u32), (u16, u32))> {
+        let span = self.word_span_at_screen(pos)?;
+        let grid_ref = self.grid_ref_for_point(Self::screen_point(pos)).ok()?;
+        let mut raw_cell: sys::GhosttyCell = 0;
+        if unsafe { sys::ghostty_grid_ref_cell(&grid_ref, &mut raw_cell) } != sys::GHOSTTY_SUCCESS {
+            return None;
+        }
+        let mut cp: u32 = 0;
+        let rc = unsafe {
+            sys::ghostty_cell_get(
+                raw_cell,
+                sys::GHOSTTY_CELL_DATA_CODEPOINT,
+                (&mut cp as *mut u32).cast(),
+            )
+        };
+        if rc != sys::GHOSTTY_SUCCESS || cp == 0 || cp == b' ' as u32 || cp == b'\t' as u32 {
+            return None;
+        }
+        Some(span)
+    }
+
+    fn next_screen_cell(&self, pos: (u16, u32)) -> Option<(u16, u32)> {
+        let cols = self.size().0.max(1);
+        let max_row = self.total_rows().saturating_sub(1) as u32;
+        if pos.0 + 1 < cols {
+            Some((pos.0 + 1, pos.1))
+        } else if pos.1 < max_row {
+            Some((0, pos.1 + 1))
+        } else {
+            None
+        }
+    }
+
+    fn prev_screen_cell(&self, pos: (u16, u32)) -> Option<(u16, u32)> {
+        let cols = self.size().0.max(1);
+        if pos.0 > 0 {
+            Some((pos.0 - 1, pos.1))
+        } else if pos.1 > 0 {
+            Some((cols - 1, pos.1 - 1))
+        } else {
+            None
+        }
+    }
+
+    /// Moves forward to the start of the next word (`w`), matching double-click word boundaries.
+    pub fn move_word_next_start(&self, pos: (u16, u32)) -> (u16, u32) {
+        let max_col = self.size().0.saturating_sub(1);
+        let max_row = self.total_rows().saturating_sub(1) as u32;
+        let mut cur = if let Some((_, end)) = self.is_non_whitespace_word_cell(pos) {
+            match self.next_screen_cell(end) {
+                Some(n) => n,
+                None => return (self.wide_head_col_screen(max_col, max_row), max_row),
+            }
+        } else {
+            pos
+        };
+        loop {
+            if let Some((start, _)) = self.is_non_whitespace_word_cell(cur) {
+                return (self.wide_head_col_screen(start.0, start.1), start.1);
+            }
+            match self.next_screen_cell(cur) {
+                Some(n) => cur = n,
+                None => return (self.wide_head_col_screen(max_col, max_row), max_row),
+            }
+        }
+    }
+
+    /// Moves backward to the start of the previous word (`b`), matching double-click word boundaries.
+    pub fn move_word_prev_start(&self, pos: (u16, u32)) -> (u16, u32) {
+        let mut cur = match self.prev_screen_cell(pos) {
+            Some(p) => p,
+            None => return (0, 0),
+        };
+        loop {
+            if let Some((start, _)) = self.is_non_whitespace_word_cell(cur) {
+                return (self.wide_head_col_screen(start.0, start.1), start.1);
+            }
+            match self.prev_screen_cell(cur) {
+                Some(p) => cur = p,
+                None => return (0, 0),
+            }
+        }
+    }
+
+    /// Moves forward to the end of the current or next word (`e`), matching double-click word boundaries.
+    pub fn move_word_end(&self, pos: (u16, u32)) -> (u16, u32) {
+        let max_col = self.size().0.saturating_sub(1);
+        let max_row = self.total_rows().saturating_sub(1) as u32;
+        let mut cur = match self.next_screen_cell(pos) {
+            Some(n) => n,
+            None => return (self.wide_head_col_screen(max_col, max_row), max_row),
+        };
+        loop {
+            if let Some((_, end)) = self.is_non_whitespace_word_cell(cur) {
+                return (self.wide_head_col_screen(end.0, end.1), end.1);
+            }
+            match self.next_screen_cell(cur) {
+                Some(n) => cur = n,
+                None => return (self.wide_head_col_screen(max_col, max_row), max_row),
+            }
+        }
+    }
+
     pub fn select_word_viewport(&mut self, pos: (u16, u16)) -> Result<bool, VtError> {
         let p = Self::viewport_point(pos);
         self.set_tracked_anchor_point(p)?;

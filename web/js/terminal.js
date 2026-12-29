@@ -248,6 +248,30 @@ export function installAutoReplySuppressors(term) {
         return XTWINOPS_QUERY_PARAMS.has(first);
     });
 
+    // DECSTR (CSI ! p): xterm.js softReset() clears bracketedPasteMode and synchronizedOutput
+    // (DEC 2026), unlike libghostty-vt. Preserve both across soft reset to match server state.
+    const handleDecstr = (params) => {
+        const coreService = term._core?.coreService;
+        const inputHandler = term._core?._inputHandler;
+        if (!coreService?.decPrivateModes || typeof inputHandler?.softReset !== "function") {
+            return false;
+        }
+        const savedBracketedPaste = coreService.decPrivateModes.bracketedPasteMode;
+        const savedSyncOutput = coreService.decPrivateModes.synchronizedOutput;
+        inputHandler.softReset(params);
+        coreService.decPrivateModes.bracketedPasteMode = savedBracketedPaste;
+        coreService.decPrivateModes.synchronizedOutput = savedSyncOutput;
+        return true;
+    };
+    if (typeof term._core?.registerCsiHandler === "function") {
+        const d = term._core.registerCsiHandler({ intermediates: "!", final: "p" }, handleDecstr);
+        if (d && typeof d.dispose === "function") {
+            disposables.push(d);
+        }
+    } else {
+        registerCsi({ intermediates: "!", final: "p" }, handleDecstr);
+    }
+
     // DECSET private modes: suppress ?1004h (focus), ?2048h (in-band resize), ?9001h (win32-input)
     // while allowing all other private modes (e.g. ?2004h bracketed paste, ?1049h alt screen)
     // synchronously in-place so compound sequences like `\x1b[?1049;1004hX\x1b[?1049l` never reorder.

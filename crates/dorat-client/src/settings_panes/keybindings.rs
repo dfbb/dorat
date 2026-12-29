@@ -5,7 +5,7 @@ use std::time::Instant;
 use dorat_core::config::ConfigPatch;
 use dorat_core::i18n::{StrKey, t, tf};
 use dorat_core::icons::UiIconId;
-use dorat_core::keybindings::{KeyActionId, KeybindingsConfig};
+use dorat_core::keybindings::{KeyActionCategory, KeybindingsConfig};
 
 use crate::chrome::RectF;
 use crate::modals::{ActiveModal, is_modal_hovered, measure_button_width_scaled, ModalAction, ModalButtonVisual, ModalLabelVisual, ModalSectionCard};
@@ -87,8 +87,6 @@ impl SettingsCategoryPane for KeybindingsPane {
                 cy += 8.0;
             }
 
-            let card_y = cy;
-            cy += card_header_h;
             let reset_lbl = t(lang, StrKey::CommonReset);
             let reset_btn_w = measure_button_width_scaled(
                 reset_lbl,
@@ -100,59 +98,68 @@ impl SettingsCategoryPane for KeybindingsPane {
             let bind_btn_w = (112.0 * ui.scale.max(1.0)).min(inner_w * 0.42);
             let label_w = (inner_w - bind_btn_w - reset_btn_w - gap * 2.0).max(40.0);
 
-            for action in KeyActionId::ALL {
-                let is_rec = recording_action == Some(action);
-                scroll_labels.push(ModalLabelVisual {
-                    x: pad,
-                    y: cy + ((row_h - ui.cell_h * 0.85) * 0.5).max(2.0),
-                    max_w: label_w,
-                    text: t(lang, action.str_key()).to_string(),
-                    bold: is_rec,
-                    muted: false,
-                    danger: false,
-                    scale: 0.85,
+            for category in KeyActionCategory::ALL {
+                let card_y = cy;
+                cy += card_header_h;
+                for &action in category.actions() {
+                    let is_rec = recording_action == Some(action);
+                    scroll_labels.push(ModalLabelVisual {
+                        x: pad,
+                        y: cy + ((row_h - ui.cell_h * 0.85) * 0.5).max(2.0),
+                        max_w: label_w,
+                        text: t(lang, action.str_key()).to_string(),
+                        bold: is_rec,
+                        muted: false,
+                        danger: false,
+                        scale: 0.85,
+                    });
+                    let bind_label = if is_rec {
+                        t(lang, StrKey::SettingsKeybindingPressKeys).to_string()
+                    } else {
+                        input
+                            .config
+                            .keybindings
+                            .get(action)
+                            .map(|b| b.format_display(input.is_macos))
+                            .unwrap_or_else(|| t(lang, StrKey::SettingsKeybindingUnbound).to_string())
+                    };
+                    let rec_target = if is_rec {
+                        ModalAction::CancelRecordKeybinding
+                    } else {
+                        ModalAction::StartRecordKeybinding(action)
+                    };
+                    scroll_buttons.push(ModalButtonVisual {
+                        rect: RectF::new(pad + label_w + gap, cy, bind_btn_w, row_h),
+                        label: bind_label,
+                        target: rec_target.clone(),
+                        enabled: true,
+                        active: is_rec,
+                        hovered: is_modal_hovered(input.hovered_target, &rec_target),
+                        danger: false,
+                        ui_icon: None,
+                        checkbox: None,
+                    });
+                    let rst_target = ModalAction::ResetKeybinding(action);
+                    scroll_buttons.push(ModalButtonVisual {
+                        rect: RectF::new(pad + label_w + bind_btn_w + gap * 2.0, cy, reset_btn_w, row_h),
+                        label: reset_lbl.to_string(),
+                        target: rst_target.clone(),
+                        enabled: true,
+                        active: false,
+                        hovered: is_modal_hovered(input.hovered_target, &rst_target),
+                        danger: false,
+                        ui_icon: None,
+                        checkbox: None,
+                    });
+                    cy += row_h + 4.0;
+                }
+                cy += pad - 4.0;
+                scroll_cards.push(ModalSectionCard {
+                    rect: RectF::new(0.0, card_y, content_w, cy - card_y),
+                    title: Some(t(lang, category.str_key()).to_string()),
                 });
-                let bind_label = if is_rec {
-                    t(lang, StrKey::SettingsKeybindingPressKeys).to_string()
-                } else {
-                    input
-                        .config
-                        .keybindings
-                        .get(action)
-                        .map(|b| b.format_display(input.is_macos))
-                        .unwrap_or_else(|| t(lang, StrKey::SettingsKeybindingUnbound).to_string())
-                };
-                let rec_target = if is_rec {
-                    ModalAction::CancelRecordKeybinding
-                } else {
-                    ModalAction::StartRecordKeybinding(action)
-                };
-                scroll_buttons.push(ModalButtonVisual {
-                    rect: RectF::new(pad + label_w + gap, cy, bind_btn_w, row_h),
-                    label: bind_label,
-                    target: rec_target.clone(),
-                    enabled: true,
-                    active: is_rec,
-                    hovered: is_modal_hovered(input.hovered_target, &rec_target),
-                    danger: false,
-                    ui_icon: None,
-                    checkbox: None,
-                });
-                let rst_target = ModalAction::ResetKeybinding(action);
-                scroll_buttons.push(ModalButtonVisual {
-                    rect: RectF::new(pad + label_w + bind_btn_w + gap * 2.0, cy, reset_btn_w, row_h),
-                    label: reset_lbl.to_string(),
-                    target: rst_target.clone(),
-                    enabled: true,
-                    active: false,
-                    hovered: is_modal_hovered(input.hovered_target, &rst_target),
-                    danger: false,
-                    ui_icon: None,
-                    checkbox: None,
-                });
-                cy += row_h + 4.0;
+                cy += 8.0;
             }
-            cy += 4.0;
             let reset_all_lbl = t(lang, StrKey::SettingsKeybindingResetAll);
             let reset_all_w =
                 measure_button_width_scaled(reset_all_lbl, true, 180.0, inner_w, ui_char_w);
@@ -168,10 +175,6 @@ impl SettingsCategoryPane for KeybindingsPane {
                 checkbox: None,
             });
             cy += row_h + pad;
-            scroll_cards.push(ModalSectionCard {
-                rect: RectF::new(0.0, card_y, content_w, cy - card_y),
-                title: Some(t(lang, StrKey::SettingsKeybindingsCardTitle).to_string()),
-            });
 
 
         PaneBuildOutput {
@@ -219,6 +222,22 @@ impl SettingsCategoryPane for KeybindingsPane {
             }
             ModalAction::ResetKeybinding(act) => {
                 let def = KeybindingsConfig::default_binding_for(*act, view.is_macos);
+                if let Some(binding) = def
+                    && let Some(conflict) =
+                        view.local_config.keybindings.find_conflict(*act, binding)
+                {
+                    if let ActiveModal::Settings {
+                        recording_action,
+                        pending_conflict,
+                        ..
+                    } = view.overlays.modal_mut()
+                    {
+                        *recording_action = None;
+                        *pending_conflict = Some((*act, conflict, binding));
+                        view.mark_dirty();
+                    }
+                    return true;
+                }
                 if let ActiveModal::Settings {
                     recording_action,
                     pending_conflict,

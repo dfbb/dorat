@@ -603,6 +603,42 @@ pub fn resolve_theme_spec(spec: &str, is_dark: bool, extra_dirs: &[PathBuf]) -> 
     default_fallback_theme(is_dark)
 }
 
+/// Resolves a theme specification strictly, returning an error if a non-empty theme path or
+/// name cannot be found, read, or parsed (used by explicit `ReloadConfig`).
+pub fn try_resolve_theme_spec(
+    spec: &str,
+    is_dark: bool,
+    extra_dirs: &[PathBuf],
+) -> Result<GhosttyTheme, String> {
+    let selected = select_theme_from_spec(spec, is_dark);
+    if selected.is_empty() {
+        return Ok(default_fallback_theme(is_dark));
+    }
+    let candidate_path = Path::new(selected);
+    if candidate_path.is_absolute() {
+        let content = fs::read_to_string(candidate_path)
+            .map_err(|e| format!("failed to read theme {selected}: {e}"))?;
+        let name = candidate_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| selected.to_string());
+        return parse_ghostty_theme(&name, &content)
+            .map_err(|e| format!("failed to parse theme {selected}: {e}"));
+    }
+    if is_safe_theme_name(selected) {
+        for dir in theme_search_dirs(extra_dirs) {
+            let path = dir.join(selected);
+            if path.is_file() {
+                let content = fs::read_to_string(&path)
+                    .map_err(|e| format!("failed to read theme {selected}: {e}"))?;
+                return parse_ghostty_theme(selected, &content)
+                    .map_err(|e| format!("failed to parse theme {selected}: {e}"));
+            }
+        }
+    }
+    builtin_theme(selected).ok_or_else(|| format!("theme not found: {selected}"))
+}
+
 /// Lists all discoverable theme names across `extra_dirs`, user/Ghostty theme directories,
 /// and all built-in Ghostty themes (sorted and deduplicated).
 pub fn list_available_themes(extra_dirs: &[PathBuf]) -> Vec<String> {

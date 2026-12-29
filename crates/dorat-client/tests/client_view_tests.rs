@@ -5,11 +5,13 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dorat_client::{
-    ACTIVE_IDLE_TTL, CellSpan, ChromeLayout, ChromeViewState, ClientAction,
-    ClientRuntime, ClientViewError, EXIT_BANNER_HEIGHT, EchoMode, Endpoint, FixedUrlResult,
+    ACTIVE_IDLE_TTL, CellSpan, ChromeLayout, ClientAction,
+    ClientRuntime, ClientViewError, ClipboardPayload, EXIT_BANNER_HEIGHT, EchoMode, Endpoint,
+    FixedUrlResult,
     GlyphKind, HitTarget, IconAtlasKind, IconInstance, KeyDownInput, KeyOutcome,
     MAX_BACKGROUND_LRU_REPLICAS, MAX_LIVE_REPLICAS, ModalAction, PlatformChrome, PopoverAction,
-    PopoverKind, PreparedScene, RectF, RemoteConnectStage, RemoteLoginReturn, RemoteStopReason,
+    PreparedScene, PointerButtonEvent, PointerCapture, PointerScrollEvent, PointerWindowOp,
+    RectF, RemoteConnectStage, RemoteLoginReturn, RemoteStopReason,
     RenderKey, RuntimeOp, STALE_PREDICTION_TIMEOUT, SUPPRESS_COOLDOWN, SceneRenderOpts,
     SettingsCategory, SettingsFieldId, TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT,
     TERMINAL_TOP_PADDING_PT, TextFieldState, TopBarMetrics, ViewportGeometry, WindowCommand,
@@ -35,6 +37,42 @@ use dorat_vt::{
     KeyAction, KeyInput, Mods, MouseAction, MouseButton, MouseInput, Terminal, TerminalConfig,
     ThemeColors, default_palette_256, vt_build_id,
 };
+
+fn click_rt_point(rt: &ClientRuntime, x_pt: f32, y_pt: f32) {
+    let ev = PointerButtonEvent {
+        x_pt,
+        y_pt,
+        button: MouseButton::Left,
+        mods: Mods::default(),
+        click_count: 1,
+    };
+    let _ = rt.pointer_down(ev);
+    let _ = rt.pointer_up(ev);
+}
+
+fn click_rt_modal_action(rt: &ClientRuntime, win_w: f32, win_h: f32, target: ModalAction) {
+    let prep = rt
+        .prepare_scene(PlatformChrome::MacOs, win_w, win_h, 2.0, 8.0, 16.0, None, 0, None, true)
+        .expect("scene for modal button click");
+    let modal = prep.scene.chrome.modal.expect("modal must be open");
+    let rect = modal
+        .close_button
+        .iter()
+        .chain(modal.static_buttons.iter())
+        .chain(modal.scroll_buttons.iter())
+        .find(|b| b.target == target)
+        .map(|b| b.rect)
+        .unwrap_or_else(|| panic!("modal action {target:?} not found in scene"));
+    click_rt_point(rt, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+}
+
+fn click_rt_settings_button(rt: &ClientRuntime, win_w: f32, win_h: f32) {
+    let prep = rt
+        .prepare_scene(PlatformChrome::MacOs, win_w, win_h, 2.0, 8.0, 16.0, None, 0, None, true)
+        .expect("scene for settings button click");
+    let rect = prep.scene.chrome.settings_button.rect;
+    click_rt_point(rt, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+}
 
 fn english_config() -> Config {
     Config {
@@ -314,23 +352,45 @@ fn test_remote_snapshot_reapplies_local_theme_preserving_dynamic_osc() {
 #[test]
 fn test_topbar_exact_control_order_and_hit_testing() {
     let ws = make_workspace("ws-work", Some("Work"), &["t1", "t2"]);
-    let mut state = ChromeViewState {
-        workspaces: vec![ws],
-        active_workspace_id: Some("ws-work".to_string()),
-        tabs: vec![
-            make_tab("t1", "ws-work", "Tab 1"),
-            make_tab("t2", "ws-work", "Tab 2"),
-        ],
-        active_tab_id: Some("t1".to_string()),
-        popover: PopoverKind::None,
-        config: english_config(),
-        is_remote: false,
-        remote_password_configured: false,
-        ..ChromeViewState::default()
+    let make_view = |cfg: Config, is_remote: bool, tabs: Vec<TabMeta>| {
+        let ws_obj = Workspace {
+            tab_ids: tabs.iter().map(|t| t.id.clone()).collect(),
+            last_active_tab_id: tabs.first().map(|t| t.id.clone()),
+            ..ws.clone()
+        };
+        let mut v = WindowSessionView::new(
+            if is_remote {
+                ClientKind::RemoteDesktop
+            } else {
+                ClientKind::LocalDesktop
+            },
+            cfg,
+            true,
+            None,
+        );
+        let _ = v.handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![ws_obj],
+                tabs,
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws-work".to_string()),
+                closed_tab_count: 0,
+            })
+            .unwrap(),
+        );
+        v
     };
+    let tabs2 = vec![
+        make_tab("t1", "ws-work", "Tab 1"),
+        make_tab("t2", "ws-work", "Tab 2"),
+    ];
+    let mut v = make_view(english_config(), false, tabs2.clone());
 
     // ── macOS exact order: [●●●] [<ws-icon>] [⚙] [Tab 1 ×] [Tab 2 ×] [drag gap] [+] ──
-    let mac = ChromeLayout::compute(PlatformChrome::MacOs, 1200.0, 800.0, &state);
+    let mac = v
+        .build_scene(PlatformChrome::MacOs, 1200.0, 800.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome;
     let tl = mac.traffic_lights_rect.expect("macOS traffic lights rect");
     assert!(mac.caption_min.is_none());
     assert!(mac.caption_max.is_none());
@@ -371,7 +431,10 @@ fn test_topbar_exact_control_order_and_hit_testing() {
     assert_eq!(mac.hit_test(x, y), HitTarget::Terminal);
 
     // ── Windows exact order: [<ws-icon>] [⚙] [Tab 1 ×] [Tab 2 ×] [drag gap] [+] [—][□][×] ──
-    let win = ChromeLayout::compute(PlatformChrome::Windows, 1200.0, 800.0, &state);
+    let win = v
+        .build_scene(PlatformChrome::Windows, 1200.0, 800.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome;
     assert!(win.traffic_lights_rect.is_none());
     let c_min = win.caption_min.as_ref().expect("caption min");
     let c_max = win.caption_max.as_ref().expect("caption max");
@@ -394,98 +457,103 @@ fn test_topbar_exact_control_order_and_hit_testing() {
     let (x, y) = center(c_close.rect);
     assert_eq!(win.hit_test(x, y), HitTarget::CaptionClose);
 
-    // ── Local Settings popover: enabled remote toggle even without password (auto-generates), has StopServer, no Fit ──
-    state.popover = PopoverKind::Settings;
-    let local_pop = ChromeLayout::compute(PlatformChrome::MacOs, 1200.0, 800.0, &state);
-    let pop = local_pop.popover.as_ref().expect("settings popover");
-    let toggle_btn = pop
-        .items
-        .iter()
-        .find(|i| i.target == HitTarget::PopoverItem(PopoverAction::ToggleRemoteServer))
-        .expect("local settings has remote toggle");
+    // ── Local Settings modal (SettingsButton): Remote category exposes remote toggle, StopServer, Public URL ──
+    let _ = v.handle_hit_target(HitTarget::SettingsButton);
+    let _ = v.handle_hit_target(HitTarget::ModalItem(ModalAction::SelectSettingsCategory(
+        SettingsCategory::Remote,
+    )));
+    let local_settings = v
+        .build_scene(PlatformChrome::MacOs, 1200.0, 800.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome;
+    let modal = local_settings.modal.as_ref().expect("settings modal");
     assert!(
-        toggle_btn.enabled,
-        "remote toggle must stay enabled when password empty so clicking auto-generates one"
+        modal
+            .scroll_buttons
+            .iter()
+            .any(|b| b.target == ModalAction::ToggleRemoteEnabled && b.enabled),
+        "local settings Remote tab must expose enabled ToggleRemoteEnabled"
     );
-    let (x, y) = center(toggle_btn.rect);
-    assert_eq!(
-        local_pop.hit_test(x, y),
-        HitTarget::PopoverItem(PopoverAction::ToggleRemoteServer),
-        "clicking remote toggle with empty password must fire ToggleRemoteServer"
+    let _ = v.handle_hit_target(HitTarget::ModalItem(ModalAction::SelectSettingsCategory(
+        SettingsCategory::Terminal,
+    )));
+    let term_modal = v
+        .build_scene(PlatformChrome::MacOs, 1200.0, 800.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome
+        .modal
+        .unwrap();
+    assert!(
+        term_modal
+            .scroll_buttons
+            .iter()
+            .any(|b| b.target == ModalAction::RequestStopServer)
     );
-    assert!(pop.items.iter().any(|i| i.target == HitTarget::PopoverItem(PopoverAction::StopServerRequest)));
-    assert!(!pop.items.iter().any(|i| i.target == HitTarget::PopoverItem(PopoverAction::FitRemotePty)));
+    let _ = v.handle_hit_target(HitTarget::ModalItem(ModalAction::SelectSettingsCategory(
+        SettingsCategory::Remote,
+    )));
 
-    // Popover shows concise Public URL notice when remote tunnel is connected:
-    state.remote_enabled = true;
-    state.remote_tunnel = RemoteTunnelState::Connected {
+    // Connected tunnel shows Public URL + latency in Settings -> Remote:
+    let mut cfg_conn = english_config();
+    cfg_conn.remote.enabled = true;
+    cfg_conn.remote.password = "super-secret-password".to_string();
+    v.reload_local_config(cfg_conn);
+    v.remote_tunnel = RemoteTunnelState::Connected {
         provider: Some(TunnelProvider::Cloudflare),
         public_url: "https://pop-test.trycloudflare.com".to_string(),
         edge_colo: Some("SJC".to_string()),
         rtt_ms: Some(34),
     };
-    let pop_connected = ChromeLayout::compute(PlatformChrome::MacOs, 1200.0, 800.0, &state);
-    let pconn = pop_connected.popover.as_ref().unwrap();
-    assert!(
-        pconn
-            .notices
-            .iter()
-            .any(|n| n.contains("Public: https://pop-test.trycloudflare.com") && n.contains("34 ms")),
-        "expected Public URL notice in settings popover, got: {:?}",
-        pconn.notices
-    );
-    state.remote_enabled = false;
-    state.remote_tunnel = RemoteTunnelState::Disabled;
-
-    // With password configured + 2-step stop confirm active:
-    state.remote_password_configured = true;
-    state.pending_stop_server_confirm = true;
-    let local_pop2 = ChromeLayout::compute(PlatformChrome::MacOs, 1200.0, 800.0, &state);
-    let pop2 = local_pop2.popover.as_ref().unwrap();
-    let toggle_btn2 = pop2
-        .items
-        .iter()
-        .find(|i| i.target == HitTarget::PopoverItem(PopoverAction::ToggleRemoteServer))
+    v.mark_dirty();
+    let modal_conn = v
+        .build_scene(PlatformChrome::MacOs, 1200.0, 800.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome
+        .modal
         .unwrap();
-    assert!(toggle_btn2.enabled);
-    let (x, y) = center(toggle_btn2.rect);
-    assert_eq!(
-        local_pop2.hit_test(x, y),
-        HitTarget::PopoverItem(PopoverAction::ToggleRemoteServer)
+    assert!(
+        modal_conn
+            .scroll_labels
+            .iter()
+            .any(|l| l.text.contains("https://pop-test.trycloudflare.com") && l.text.contains("34 ms")),
+        "expected Public URL notice in settings modal, got: {:?}",
+        modal_conn
+            .scroll_labels
+            .iter()
+            .map(|l| &l.text)
+            .collect::<Vec<_>>()
     );
-    assert!(pop2.items.iter().any(|i| i.target == HitTarget::PopoverItem(PopoverAction::StopServerConfirm)));
 
-    // ── Remote Settings popover: has FitRemotePty, NO StopServer, NO ToggleRemoteServer ──
-    state.is_remote = true;
-    state.pending_stop_server_confirm = false;
-    let remote_pop = ChromeLayout::compute(PlatformChrome::MacOs, 1200.0, 800.0, &state);
-    let rpop = remote_pop.popover.as_ref().unwrap();
-    let fit_btn = rpop
-        .items
-        .iter()
-        .find(|i| i.target == HitTarget::PopoverItem(PopoverAction::FitRemotePty))
-        .expect("remote settings must include Fit button");
-    let (x, y) = center(fit_btn.rect);
-    assert_eq!(
-        remote_pop.hit_test(x, y),
-        HitTarget::PopoverItem(PopoverAction::FitRemotePty)
-    );
-    assert!(!rpop.items.iter().any(|i| matches!(
-        i.target,
-        HitTarget::PopoverItem(
-            PopoverAction::StopServerRequest
-                | PopoverAction::StopServerConfirm
-                | PopoverAction::ToggleRemoteServer
-        )
+    // Remote Settings modal omits StopServer & ToggleRemoteEnabled:
+    let mut rv = make_view(english_config(), true, tabs2.clone());
+    let _ = rv.handle_hit_target(HitTarget::SettingsButton);
+    let _ = rv.handle_hit_target(HitTarget::ModalItem(ModalAction::SelectSettingsCategory(
+        SettingsCategory::Remote,
+    )));
+    let rmodal = rv
+        .build_scene(PlatformChrome::MacOs, 1200.0, 800.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome
+        .modal
+        .unwrap();
+    assert!(!rmodal.scroll_buttons.iter().any(|b| matches!(
+        b.target,
+        ModalAction::RequestStopServer
+            | ModalAction::ConfirmStopServer
+            | ModalAction::ToggleRemoteEnabled
     )));
 
     // ── Abnormal exit banner & Restart hit test ──
-    state.popover = PopoverKind::None;
-    state.tabs[0].exit_state = TabExitState::ExitedAbnormal {
+    let mut exit_tabs = tabs2;
+    exit_tabs[0].exit_state = TabExitState::ExitedAbnormal {
         code: 137,
         signal: Some("SIGKILL".to_string()),
     };
-    let exited_layout = ChromeLayout::compute(PlatformChrome::MacOs, 1200.0, 800.0, &state);
+    let mut ev = make_view(english_config(), false, exit_tabs);
+    let exited_layout = ev
+        .build_scene(PlatformChrome::MacOs, 1200.0, 800.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome;
     let banner = exited_layout.exit_banner.as_ref().expect("exit banner");
     assert!(banner.message.contains("SIGKILL"));
     assert!(banner.message.contains("137"));
@@ -496,9 +564,11 @@ fn test_topbar_exact_control_order_and_hit_testing() {
     );
 
     // ── Named empty workspace state & + New Tab button ──
-    state.tabs.clear();
-    state.active_tab_id = None;
-    let empty_layout = ChromeLayout::compute(PlatformChrome::MacOs, 1200.0, 800.0, &state);
+    let mut empty_v = make_view(english_config(), false, Vec::new());
+    let empty_layout = empty_v
+        .build_scene(PlatformChrome::MacOs, 1200.0, 800.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome;
     let empty = empty_layout.empty_state.as_ref().expect("empty workspace state");
     assert!(empty.message.contains("Work"));
     let (x, y) = center(empty.new_tab_button.rect);
@@ -577,11 +647,11 @@ fn test_box_drawing_graphemes_and_version_skew_fallback() {
     theme.selection_background = SelectionColor::CellForeground;
     theme.selection_foreground = SelectionColor::CellBackground;
     let palette = derive_chrome_palette(&theme);
-    let chrome = ChromeLayout::compute(
+    let chrome = ChromeLayout::initial(
         PlatformChrome::MacOs,
         1024.0,
         720.0,
-        &ChromeViewState::default(),
+        Config::default().ui_font_size,
     );
 
     let scene = build_scene(
@@ -1173,9 +1243,8 @@ fn test_client_runtime_background_uds_roundtrip_and_secret_redaction() {
         unshifted_codepoint: 'x' as u32,
     });
 
-    // Click FontSizeIncrease in settings popover -> preserves comment in config.toml + emits ConfigChanged!
-    runtime.handle_hit_target(
-        HitTarget::PopoverItem(PopoverAction::FontSizeIncrease));
+    // Execute FontSizeIncrease -> preserves comment in config.toml + emits ConfigChanged!
+    runtime.execute(WindowCommand::FontSizeIncrease);
     let updated_toml = std::fs::read_to_string(&config_path).unwrap();
     assert!(updated_toml.contains("# user comment kept"));
     assert!(updated_toml.contains("14"));
@@ -1460,9 +1529,13 @@ fn test_client_runtime_hot_reloads_config_and_unlocks_remote_toggle() {
     .expect("spawn ClientRuntime");
 
     // Open Settings modal and switch to Remote category; verify Remote Access toggle is ENABLED even when empty.
-    runtime.handle_hit_target(HitTarget::SettingsButton);
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)));
+    click_rt_settings_button(&runtime, 1024.0, 720.0);
+    click_rt_modal_action(
+        &runtime,
+        1024.0,
+        720.0,
+        ModalAction::SelectSettingsCategory(SettingsCategory::Remote),
+    );
     let scene_before = runtime
         .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
         .expect("scene before hot reload")
@@ -1588,22 +1661,28 @@ fn test_client_runtime_hot_reloads_config_and_unlocks_remote_toggle() {
 #[test]
 fn test_ui_scale_independence_topbar_hierarchy_and_terminal_top_padding() {
     let ws = make_workspace("ws-1", Some("Work"), &["t1", "t2"]);
-    let mut state = ChromeViewState {
-        workspaces: vec![ws],
-        active_workspace_id: Some("ws-1".to_string()),
-        tabs: vec![
-            make_tab("t1", "ws-1", "ActiveTab"),
-            make_tab("t2", "ws-1", "OtherTab"),
-        ],
-        active_tab_id: Some("t1".to_string()),
-        popover: PopoverKind::None,
-        ..ChromeViewState::default()
-    };
+    let mut ui_view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    let _ = ui_view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![ws],
+            tabs: vec![
+                make_tab("t1", "ws-1", "ActiveTab"),
+                make_tab("t2", "ws-1", "OtherTab"),
+            ],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws-1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    );
 
     let theme = resolve_theme_spec("Catppuccin Mocha", true, &[]);
     let palette = derive_chrome_palette(&theme);
 
-    let chrome_closed = ChromeLayout::compute(PlatformChrome::MacOs, 1024.0, 720.0, &state);
+    let chrome_closed = ui_view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 7.5, 15.5, None)
+        .unwrap()
+        .chrome;
     assert_eq!(
         chrome_closed.terminal_viewport.y,
         chrome_closed.topbar_rect.bottom() + TERMINAL_TOP_PADDING_PT
@@ -1694,8 +1773,11 @@ fn test_ui_scale_independence_topbar_hierarchy_and_terminal_top_padding() {
         "closed/unhovered settings gear button must not render a heavy background pill"
     );
 
-    state.popover = PopoverKind::Settings;
-    let chrome_open = ChromeLayout::compute(PlatformChrome::MacOs, 1024.0, 720.0, &state);
+    let _ = ui_view.handle_hit_target(HitTarget::SettingsButton);
+    let chrome_open = ui_view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 7.5, 15.5, None)
+        .unwrap()
+        .chrome;
     let scene_open = build_scene(None, chrome_open, &theme, &palette, 7.5, 15.5, 1.0, true, None);
     assert!(
         has_gear_bg(&scene_open.overlay_quads),
@@ -1938,9 +2020,11 @@ fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize()
     assert!(view.handle_text_commit("Editor"));
     let (outcome, tab_eff) = view.handle_key_down(KeyDownInput {
         mods: dorat_core::keybindings::KeyMods::default(),
-        key: dorat_core::keybindings::KeyCode::Enter,
+        key: Some(dorat_core::keybindings::KeyCode::Enter),
         is_macos: true,
+        is_key_equivalent: false,
         has_marked_text: false,
+        physical_key: 0,
         key_input: None,
     });
     assert_eq!(outcome, KeyOutcome::Consumed);
@@ -2166,16 +2250,32 @@ fn test_prepare_scene_two_phase_monotonic_contract_and_deferred_present() {
             .is_some()
     );
 
-    // 5. set_hovered_target bumps dirty_gen only when changed.
+    // 5. Hovering a chrome button via pointer_move bumps dirty_gen only when changed.
+    let prep_hover = runtime
+        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .expect("scene for workspace button rect");
+    let ws_rect = prep_hover.scene.chrome.workspace_button.rect;
+    let wx = ws_rect.x + ws_rect.w * 0.5;
+    let wy = ws_rect.y + ws_rect.h * 0.5;
     let gen_before_hover = runtime.dirty_gen();
-    runtime.set_hovered_target(Some(HitTarget::WorkspaceButton));
+    runtime.pointer_move(wx, wy, Mods::default());
     let gen_after_hover = runtime.dirty_gen();
     assert!(gen_after_hover > gen_before_hover);
-    runtime.set_hovered_target(Some(HitTarget::WorkspaceButton));
+    runtime.pointer_move(wx, wy, Mods::default());
     assert_eq!(runtime.dirty_gen(), gen_after_hover);
 
     // 6. Scroll up into scrollback, then send_key & send_paste must bump dirty_gen AND wake GUI!
-    runtime.on_scroll(-10);
+    let vp = prep_hover.scene.chrome.terminal_viewport;
+    let scroll_up_10 = PointerScrollEvent {
+        x_pt: vp.x + vp.w * 0.5,
+        y_pt: vp.y + vp.h * 0.5,
+        mods: Mods::default(),
+        modal_delta_y_pt: 0.0,
+        smooth_delta_px: None,
+        discrete_notches_delta: 10.0,
+        lines_per_notch: 1,
+    };
+    runtime.pointer_scroll(scroll_up_10);
     let gen_before_key = runtime.dirty_gen();
     wakes.store(0, Ordering::SeqCst);
     const GHOSTTY_KEY_A: i32 = 20;
@@ -2197,10 +2297,10 @@ fn test_prepare_scene_two_phase_monotonic_contract_and_deferred_present() {
         "send_key in scrollback must wake GUI"
     );
 
-    runtime.on_scroll(-10);
+    runtime.pointer_scroll(scroll_up_10);
     let gen_before_paste = runtime.dirty_gen();
     wakes.store(0, Ordering::SeqCst);
-    runtime.send_paste("hello");
+    runtime.handle_clipboard_paste(ClipboardPayload::Text("hello".to_string()), false);
     assert!(
         runtime.dirty_gen() > gen_before_paste,
         "send_paste in scrollback must bump dirty_gen"
@@ -2225,6 +2325,15 @@ fn test_prepare_scene_two_phase_monotonic_contract_and_deferred_present() {
     drop(runtime);
     server_thread.join().unwrap();
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+fn view_has_blocking_overlay(v: &mut WindowSessionView) -> bool {
+    v.build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+        .is_ok_and(|s| {
+            s.chrome.modal.is_some()
+                || s.chrome.inline_tab_rename.is_some()
+                || s.chrome.context_menu.is_some()
+        })
 }
 
 #[test]
@@ -2619,11 +2728,11 @@ fn test_desktop_no_font_scaling_padding_and_min_window_size() {
     assert_eq!(min_h_banner, min_h + EXIT_BANNER_HEIGHT);
 
     // At exact min_desktop_window_size, terminal_viewport fits exactly 80x25 cells + safe padding!
-    let chrome_min = ChromeLayout::compute(
+    let chrome_min = ChromeLayout::initial(
         PlatformChrome::MacOs,
         min_w,
         min_h,
-        &ChromeViewState::default(),
+        Config::default().ui_font_size,
     );
     assert_eq!(chrome_min.terminal_viewport.x, TERMINAL_SIDE_PADDING_PT);
     assert_eq!(chrome_min.terminal_viewport.w, 80.0 * 8.0);
@@ -2636,11 +2745,11 @@ fn test_desktop_no_font_scaling_padding_and_min_window_size() {
     // Even when window is smaller than 80x25, desktop build_scene MUST keep scale == 1.0!
     let theme = resolve_theme_spec("Catppuccin Mocha", true, &[]);
     let palette = derive_chrome_palette(&theme);
-    let tiny_chrome = ChromeLayout::compute(
+    let tiny_chrome = ChromeLayout::initial(
         PlatformChrome::MacOs,
         300.0,
         200.0,
-        &ChromeViewState::default(),
+        Config::default().ui_font_size,
     );
     let tiny_scene = build_scene(
         None,
@@ -3111,6 +3220,7 @@ fn test_settings_remote_modal_renders_progress_status_latency_error_and_logs() {
         progress_pct: 65,
         detail: "Dialing Cloudflare edge...".to_string(),
     };
+    view.mark_dirty();
     let scene_conn = view
         .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
         .unwrap();
@@ -3146,6 +3256,7 @@ fn test_settings_remote_modal_renders_progress_status_latency_error_and_logs() {
         edge_colo: Some("SJC".to_string()),
         rtt_ms: Some(38),
     };
+    view.mark_dirty();
     let scene_ready = view
         .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
         .unwrap();
@@ -3192,6 +3303,7 @@ fn test_settings_remote_modal_renders_progress_status_latency_error_and_logs() {
         edge_colo: None,
         rtt_ms: Some(42),
     };
+    view.mark_dirty();
     let scene_ssh = view
         .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
         .unwrap();
@@ -3219,6 +3331,7 @@ fn test_settings_remote_modal_renders_progress_status_latency_error_and_logs() {
         attempt: 2,
         last_error: "QUIC handshake timed out".to_string(),
     };
+    view.mark_dirty();
     let scene_reconn = view
         .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
         .unwrap();
@@ -3258,6 +3371,7 @@ fn test_settings_remote_modal_renders_progress_status_latency_error_and_logs() {
             message: format!("tunnel event #{i}"),
         })
         .collect();
+    view.mark_dirty();
     let scene_err = view
         .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
         .unwrap();
@@ -4561,8 +4675,7 @@ fn test_remote_connecting_fast_fail_401_and_cancel_dialing() {
     .expect("spawn hung runtime");
     let _ = rt_hung.poll_actions();
 
-    rt_hung.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::SwitchToLocal));
+    click_rt_modal_action(&rt_hung, 1024.0, 680.0, ModalAction::SwitchToLocal);
     let actions = rt_hung.poll_actions();
     assert!(
         actions.contains(&ClientAction::SwitchToLocalMode),
@@ -4781,8 +4894,7 @@ fn test_remote_server_stopped_host_disabled_and_ws_1008_revocation_recovery() {
     assert_eq!(rt.active_workspace_icon_index(), None);
 
     // Click [Login to Remote] -> opens RemoteLogin; click [Cancel] -> returns to RemoteServerStopped!
-    rt.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::OpenRemoteLoginFromStopped));
+    click_rt_modal_action(&rt, 1024.0, 680.0, ModalAction::OpenRemoteLoginFromStopped);
     let prep_login = rt
         .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
         .unwrap();
@@ -4791,8 +4903,7 @@ fn test_remote_server_stopped_host_disabled_and_ws_1008_revocation_recovery() {
         t(Language::En, StrKey::RemoteLoginTitle)
     );
     let _ = RemoteLoginReturn::RemoteServerStopped;
-    rt.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::CancelRemoteLogin));
+    click_rt_modal_action(&rt, 1024.0, 680.0, ModalAction::CancelRemoteLogin);
     let prep_back = rt
         .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
         .unwrap();
@@ -5037,11 +5148,11 @@ fn test_fractional_dpi_adjacent_bg_edges_match() {
         );
         frame.cursor_color = Some(cursor_rgb);
 
-        let mut chrome = ChromeLayout::compute(
+        let mut chrome = ChromeLayout::initial(
             PlatformChrome::Windows,
             1024.0,
             720.0,
-            &ChromeViewState::default(),
+            Config::default().ui_font_size,
         );
         chrome.terminal_viewport = RectF::new(vp_x, vp_y, 800.0, 600.0);
         chrome.hovered_url_spans = vec![CellSpan {
@@ -5198,11 +5309,11 @@ fn test_ligature_grouping_exclusions_and_cursor_split() {
             fg,
             bg,
         );
-        let chrome = ChromeLayout::compute(
+        let chrome = ChromeLayout::initial(
             PlatformChrome::MacOs,
             1024.0,
             720.0,
-            &ChromeViewState::default(),
+            Config::default().ui_font_size,
         );
         build_scene_with_opts(
             Some(&frame),
@@ -5333,11 +5444,11 @@ fn test_minimum_contrast_wide_block_cursor_and_graphics_exemption() {
         default_fg,
         default_bg,
     );
-    let chrome = ChromeLayout::compute(
+    let chrome = ChromeLayout::initial(
         PlatformChrome::MacOs,
         1024.0,
         720.0,
-        &ChromeViewState::default(),
+        Config::default().ui_font_size,
     );
     let scene_off = build_scene_with_opts(
         Some(&frame_contrast),
@@ -5516,11 +5627,11 @@ fn test_nerd_symbol_borrowing_safety() {
             fg,
             bg,
         );
-        let chrome = ChromeLayout::compute(
+        let chrome = ChromeLayout::initial(
             PlatformChrome::MacOs,
             1024.0,
             720.0,
-            &ChromeViewState::default(),
+            Config::default().ui_font_size,
         );
         let scene = build_scene_with_opts(
             Some(&frame),
@@ -6817,9 +6928,8 @@ fn test_state_snapshot_tracks_closed_tab_count_and_tab_reopened_switches_request
 
 #[test]
 fn test_confirm_close_tab_structured_rows_and_auto_dismiss_when_tab_vanishes() {
-    use dorat_client::{ActiveModal, ModalAction, ModalLayoutInput, compute_modal_layout};
+    use dorat_client::ModalAction;
     use dorat_core::config::ConfirmCloseTabMode;
-    use dorat_core::power::PowerTier;
     use dorat_core::workspace::{PaneRuntimeStatus, ShellState, tab_close_guard_info};
 
     let mut tab = make_tab("t1", "ws1", "claude");
@@ -6842,38 +6952,29 @@ fn test_confirm_close_tab_structured_rows_and_auto_dismiss_when_tab_vanishes() {
     assert_eq!(guard.program_name.as_deref(), Some("cargo"));
     assert_eq!(guard.cwd.as_deref(), Some("/Users/dev/project"));
 
-    let modal = ActiveModal::ConfirmCloseTab {
-        tab_id: "t1".to_string(),
-        tab_title: "claude".to_string(),
-        guard,
-    };
     let cfg = Config {
         language: dorat_core::i18n::LanguagePreference::Fixed(dorat_core::i18n::Language::En),
+        confirm_close_tab: ConfirmCloseTabMode::RunningProcess,
         ..Config::default()
     };
-    let layout = compute_modal_layout(&ModalLayoutInput {
-        modal: &modal,
-        win_w: 800.0,
-        win_h: 600.0,
-        is_macos: true,
-        is_remote: false,
-        remote_host_label: None,
-        remote_listening: None,
-        remote_tunnel: &dorat_core::protocol::RemoteTunnelState::Disabled,
-        remote_tunnel_logs: &[],
-        connected_clients: 1,
-        history_dir_display: "~/.dorat/history",
-        history_encryption_paused: false,
-        config: &cfg,
-        resolved_theme_name: "Catppuccin Mocha",
-        status_message: None,
-        hovered_target: None,
-        ui_char_advance: 7.5,
-        ui_line_height: 20.0,
-        ui_font_metrics: None,
-        power_tier: PowerTier::Full,
-    })
-    .expect("ConfirmCloseTab layout");
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg.clone(), true, None);
+    let _ = view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
+            tabs: vec![tab.clone()],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    );
+    let _ = view.execute(WindowCommand::CloseTab(Some("t1".to_string())));
+    let layout = view
+        .build_scene(PlatformChrome::MacOs, 800.0, 600.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome
+        .modal
+        .expect("ConfirmCloseTab layout");
 
     let all_text: String = layout
         .static_labels
@@ -6897,11 +6998,11 @@ fn test_confirm_close_tab_structured_rows_and_auto_dismiss_when_tab_vanishes() {
         .any(|b| b.target == ModalAction::CloseTabCancel));
 
     // When a subsequent StateSnapshot omits `t1`, the modal auto-dismisses cleanly.
-    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg.clone(), true, None);
     let _ = view.handle_server_frame(
         WireFrame::server_control(&ServerControl::StateSnapshot {
             workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
-            tabs: vec![tab],
+            tabs: vec![tab.clone()],
             tab_sizes: BTreeMap::new(),
             active_workspace_id: Some("ws1".to_string()),
             closed_tab_count: 0,
@@ -7236,11 +7337,11 @@ fn test_render_scene_hover_bg_double_underline_and_wide_selection_guard() {
         default_bg,
     );
 
-    let mut chrome = ChromeLayout::compute(
+    let mut chrome = ChromeLayout::initial(
         PlatformChrome::MacOs,
         800.0,
         600.0,
-        &ChromeViewState::default(),
+        Config::default().ui_font_size,
     );
     chrome.hovered_url_spans = vec![CellSpan {
         row: 0,
@@ -8056,9 +8157,11 @@ fn regression_stale_banner_windows_hidpi_modal_page_scroll_uses_logical_center()
     let scroll_before = before.chrome.modal.as_ref().map(|m| m.scroll_y).unwrap_or(0.0);
     let (outcome, _) = view.handle_key_down(KeyDownInput {
         mods: dorat_core::keybindings::KeyMods::NONE,
-        key: dorat_core::keybindings::KeyCode::PageDown,
+        key: Some(dorat_core::keybindings::KeyCode::PageDown),
         is_macos: false,
+        is_key_equivalent: false,
         has_marked_text: false,
+        physical_key: 0,
         key_input: None,
     });
     assert_eq!(outcome, KeyOutcome::Consumed);
@@ -8214,9 +8317,11 @@ fn test_window_command_parity_across_input_surfaces() {
     let e3 = v3.handle_hit_target(HitTarget::ModalItem(ModalAction::FontSizeIncrease));
     let (o4, e4) = v4.handle_key_down(KeyDownInput {
         mods: dorat_core::keybindings::KeyMods::SUPER,
-        key: dorat_core::keybindings::KeyCode::Char('='),
+        key: Some(dorat_core::keybindings::KeyCode::Char('=')),
         is_macos: true,
+        is_key_equivalent: false,
         has_marked_text: false,
+        physical_key: 0,
         key_input: None,
     });
     assert_eq!(o4, KeyOutcome::Consumed);
@@ -8237,9 +8342,11 @@ fn test_window_command_parity_across_input_surfaces() {
     let ne2 = n2.handle_hit_target(HitTarget::NewTabButton);
     let (no3, ne3) = n3.handle_key_down(KeyDownInput {
         mods: dorat_core::keybindings::KeyMods::SUPER,
-        key: dorat_core::keybindings::KeyCode::Char('t'),
+        key: Some(dorat_core::keybindings::KeyCode::Char('t')),
         is_macos: true,
+        is_key_equivalent: false,
         has_marked_text: false,
+        physical_key: 0,
         key_input: None,
     });
     assert_eq!(no3, KeyOutcome::Consumed);
@@ -8251,4 +8358,3158 @@ fn test_window_command_parity_across_input_surfaces() {
     };
     assert_eq!(extract_create(&ne1), extract_create(&ne2));
     assert_eq!(extract_create(&ne1), extract_create(&ne3));
+}
+
+#[test]
+fn test_ticket03_scroll_actions_tab_wrap_reorder_close_other_and_reload_toast() {
+    use dorat_core::config::ConfirmCloseTabMode;
+    use dorat_core::keybindings::{KeyCode, KeyMods, KeybindingsConfig};
+    use std::time::{Duration, Instant};
+
+    let make_multi_ws_view = |confirm_mode: ConfirmCloseTabMode| {
+        let cfg = Config {
+            confirm_close_tab: confirm_mode,
+            keybindings: KeybindingsConfig::platform_defaults(true),
+            ..Config::default()
+        };
+        let mut v = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
+        let mut t2 = make_tab("t2", "ws1", "Two");
+        t2.runtime_status.foreground_is_child = true;
+        let _ = v
+            .handle_server_frame(
+                WireFrame::server_control(&ServerControl::StateSnapshot {
+                    workspaces: vec![
+                        make_workspace("ws1", Some("One"), &["t1", "t2", "t3"]),
+                        make_workspace("ws2", Some("Two"), &["other-1"]),
+                    ],
+                    tabs: vec![
+                        make_tab("t1", "ws1", "One"),
+                        t2,
+                        make_tab("t3", "ws1", "Three"),
+                        make_tab("other-1", "ws2", "Other"),
+                    ],
+                    tab_sizes: BTreeMap::new(),
+                    active_workspace_id: Some("ws1".to_string()),
+                    closed_tab_count: 0,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let (_server, snap) = make_server_snapshot_terminal("t1");
+        let _ = v.handle_server_frame(WireFrame::SnapshotChunk {
+            tab_id: "t1".to_string(),
+            sync_id: 1,
+            snapshot_seq: 1,
+            phase: SnapshotPhase::Ready,
+            data: Bytes::copy_from_slice(snap.ready_bytes()),
+        });
+        for range in &snap.history_ranges {
+            let _ = v.handle_server_frame(WireFrame::SnapshotChunk {
+                tab_id: "t1".to_string(),
+                sync_id: 1,
+                snapshot_seq: 1,
+                phase: SnapshotPhase::HistoryRecord,
+                data: Bytes::copy_from_slice(&snap.raw[range.clone()]),
+            });
+        }
+        let _ = v.handle_server_frame(WireFrame::SnapshotChunk {
+            tab_id: "t1".to_string(),
+            sync_id: 1,
+            snapshot_seq: 1,
+            phase: SnapshotPhase::Finish,
+            data: Bytes::new(),
+        });
+        v
+    };
+
+    // 1. All 6 scroll actions via new macOS defaults.
+    let mut v = make_multi_ws_view(ConfirmCloseTabMode::RunningProcess);
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::SUPER,
+        key: Some(KeyCode::Home),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    let top_off = v.viewed_tab_scroll_offset();
+    assert!(top_off > 0, "ScrollToTop must move into scrollback");
+
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::SUPER,
+        key: Some(KeyCode::End),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert_eq!(v.viewed_tab_scroll_offset(), 0);
+
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::new(false, true, false, true),
+        key: Some(KeyCode::PageUp),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert_eq!(v.viewed_tab_scroll_offset(), 1);
+
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::SUPER,
+        key: Some(KeyCode::PageUp),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert!(v.viewed_tab_scroll_offset() > 1);
+
+    let after_pgup = v.viewed_tab_scroll_offset();
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::new(false, true, false, true),
+        key: Some(KeyCode::PageDown),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert_eq!(v.viewed_tab_scroll_offset(), after_pgup - 1);
+
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::SUPER,
+        key: Some(KeyCode::PageDown),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert_eq!(v.viewed_tab_scroll_offset(), 0);
+
+    // 2. PrevTab / NextTab wrap strictly within active workspace (t1 <-> t3 <-> t2).
+    assert_eq!(v.viewed_tab_id.as_deref(), Some("t1"));
+    let _ = v.execute(WindowCommand::PrevTab);
+    assert_eq!(v.viewed_tab_id.as_deref(), Some("t3"));
+    let _ = v.execute(WindowCommand::NextTab);
+    assert_eq!(v.viewed_tab_id.as_deref(), Some("t1"));
+
+    // 3. MoveTabLeft / MoveTabRight clamp at ends and emit ReorderTab inside bounds.
+    let left_edge = v.execute(WindowCommand::MoveTabLeft);
+    assert!(left_edge.outbound.is_empty());
+    let right_eff = v.execute(WindowCommand::MoveTabRight);
+    assert!(right_eff.outbound.iter().any(|f| matches!(
+        f.parse_client_control().ok().flatten(),
+        Some(ClientControl::ReorderTab { ref workspace_id, ref tab_id, new_index: 1 })
+            if workspace_id == "ws1" && tab_id == "t1"
+    )));
+    let _ = v.execute(WindowCommand::SelectTab("t3".to_string()));
+    let right_edge = v.execute(WindowCommand::MoveTabRight);
+    assert!(right_edge.outbound.is_empty());
+
+    // 4. CloseOtherTabs with confirm_close_tab = never STILL confirms when >= 2 other tabs exist!
+    let mut vn = make_multi_ws_view(ConfirmCloseTabMode::Never);
+    let open_eff = vn.execute(WindowCommand::CloseOtherTabs);
+    assert!(open_eff.outbound.is_empty());
+    let scene = vn
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .unwrap();
+    let modal = scene.chrome.modal.as_ref().expect("confirm modal must open");
+    assert!(
+        modal
+            .static_buttons
+            .iter()
+            .any(|b| b.target == ModalAction::CloseOtherTabsConfirm)
+    );
+    let confirm_eff = vn.handle_hit_target(HitTarget::ModalItem(ModalAction::CloseOtherTabsConfirm));
+    let closed: Vec<String> = confirm_eff
+        .outbound
+        .iter()
+        .filter_map(|f| match f.parse_client_control().ok().flatten() {
+            Some(ClientControl::CloseTab { tab_id }) => Some(tab_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(closed, vec!["t2".to_string(), "t3".to_string()]);
+    assert!(!closed.contains(&"other-1".to_string()));
+
+    // 5. ReloadConfig emits RuntimeOp::ReloadConfig (no remote host config write), shows 2s toast.
+    let mut vr = make_multi_ws_view(ConfirmCloseTabMode::RunningProcess);
+    let rel_eff = vr.execute(WindowCommand::ReloadConfig);
+    assert!(
+        rel_eff
+            .runtime_ops
+            .iter()
+            .any(|op| matches!(op, RuntimeOp::ReloadConfig))
+    );
+    assert!(rel_eff.outbound.is_empty());
+    let t0 = Instant::now();
+    let unchanged_cfg = vr.local_config.clone();
+    let _ = vr.apply_reload_config_result(Ok(unchanged_cfg), t0);
+    assert!(vr.reload_toast.as_ref().is_some_and(|t| !t.is_error));
+    let _ = vr.tick_modal_timers_at(t0 + Duration::from_millis(1999));
+    assert!(vr.reload_toast.is_some());
+    let _ = vr.tick_modal_timers_at(t0 + Duration::from_millis(2000));
+    assert!(vr.reload_toast.is_none());
+
+    let mut bad_cfg = vr.local_config.clone();
+    bad_cfg.font_size = 99.0;
+    let _ = vr.apply_reload_config_result(Err("bad toml".to_string()), t0);
+    assert!(vr.reload_toast.as_ref().is_some_and(|t| t.is_error));
+    assert_ne!(vr.local_config.font_size, 99.0);
+    let _ = vr.tick_modal_timers_at(t0 + Duration::from_secs(2));
+    assert!(vr.reload_toast.is_none());
+}
+
+#[test]
+fn test_ticket06_paste_escaped_dispatch_and_host_paste_action() {
+    use dorat_core::keybindings::{KeyCode, KeyMods, KeybindingsConfig};
+
+    let mut v = WindowSessionView::new(
+        ClientKind::LocalDesktop,
+        Config {
+            keybindings: KeybindingsConfig::platform_defaults(true),
+            ..Config::default()
+        },
+        true,
+        None,
+    );
+    let _ = v.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("One"), &["t1"])],
+            tabs: vec![make_tab("t1", "ws1", "One")],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    );
+
+    // Cmd+Ctrl+V dispatches RequestPaste with escaped = true.
+    let (out, _) = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::new(true, false, false, true),
+        key: Some(KeyCode::Char('v')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert_eq!(
+        out,
+        KeyOutcome::RequestPaste {
+            escaped: true,
+        }
+    );
+
+    // Cmd+V dispatches RequestPaste with escaped = false.
+    let (out_plain, _) = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::SUPER,
+        key: Some(KeyCode::Char('v')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert_eq!(
+        out_plain,
+        KeyOutcome::RequestPaste {
+            escaped: false,
+        }
+    );
+
+    // Command execution path (used by Command Palette) emits ClientAction::RequestPaste.
+    let eff_esc = v.execute(WindowCommand::PasteEscaped);
+    assert!(
+        eff_esc
+            .actions
+            .contains(&ClientAction::RequestPaste { escaped: true })
+    );
+    let eff_plain = v.execute(WindowCommand::Paste);
+    assert!(
+        eff_plain
+            .actions
+            .contains(&ClientAction::RequestPaste { escaped: false })
+    );
+}
+
+#[test]
+fn test_ticket07_select_all_selection_mode_freeze_and_kitty_exclusivity() {
+    use dorat_core::keybindings::{KeyCode, KeyMods, KeybindingsConfig};
+    use dorat_vt::{KeyAction, KeyInput, Mods};
+
+    let make_sel_view = |content: &[u8]| {
+        let mut v = WindowSessionView::new(
+            ClientKind::LocalDesktop,
+            Config {
+                keybindings: KeybindingsConfig::platform_defaults(true),
+                ..Config::default()
+            },
+            true,
+            None,
+        );
+        let _ = v.handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws1", Some("One"), &["t1", "t2"])],
+                tabs: vec![make_tab("t1", "ws1", "One"), make_tab("t2", "ws1", "Two")],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws1".to_string()),
+                closed_tab_count: 0,
+            })
+            .unwrap(),
+        );
+        let _ = v.handle_server_frame(WireFrame::FormatterSync {
+            tab_id: "t1".to_string(),
+            sync_id: 1,
+            seq: 1,
+            cols: 20,
+            rows: 5,
+            data: Bytes::copy_from_slice(content),
+        });
+        v
+    };
+
+    // 1. SelectAll selects primary scrollback + active content.
+    let mut v = make_sel_view(b"L0 alpha beta\r\nL1\r\nL2\r\nL3\r\nL4\r\nL5\r\nL6\r\nL7 last");
+    let _ = v.execute(WindowCommand::SelectAll);
+    let all = v.copy_selection().expect("select all text");
+    assert!(all.contains("L0 alpha beta") && all.contains("L7 last"));
+
+    // 2. Enter Selection Mode clears selection, handles nav/selection/copy/exit.
+    let _ = v.execute(WindowCommand::ToggleSelectionMode);
+    assert!(v.is_selection_mode_active());
+    assert_eq!(v.copy_selection(), None);
+
+    // Jump to top ('g'), start char selection ('v'), jump word end ('e'), copy ('y') -> exits.
+    for (mods, key) in [
+        (KeyMods::NONE, KeyCode::Char('g')),
+        (KeyMods::NONE, KeyCode::Char('v')),
+        (KeyMods::NONE, KeyCode::Char('e')),
+    ] {
+        let (out, _) = v.handle_key_down(KeyDownInput {
+            mods,
+            key: Some(key),
+            is_macos: true,
+            is_key_equivalent: false,
+            has_marked_text: false,
+            physical_key: 0,
+            key_input: None,
+        });
+        assert_eq!(out, KeyOutcome::Consumed);
+    }
+    let (y_out, y_eff) = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Char('y')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert_eq!(y_out, KeyOutcome::Consumed);
+    assert!(!v.is_selection_mode_active());
+    assert!(
+        y_eff
+            .actions
+            .iter()
+            .any(|a| matches!(a, ClientAction::CopyClipboard(s) if s == "L0"))
+    );
+
+    // 3. Frozen viewport across live PtyOutput while Selection Mode is active.
+    let _ = v.execute(WindowCommand::ScrollToTop);
+    let frozen_off = v.viewed_tab_scroll_offset();
+    assert!(frozen_off > 0);
+    let _ = v.execute(WindowCommand::ToggleSelectionMode);
+    let _ = v.handle_server_frame(WireFrame::PtyOutput {
+        tab_id: "t1".to_string(),
+        seq: 2,
+        data: Bytes::from_static(b"\r\nL8\r\nL9\r\nL10"),
+    });
+    // Live output increased scrollback; viewport stays pinned to same top row (offset grew by 3).
+    assert!(v.viewed_tab_scroll_offset() >= frozen_off + 3);
+    assert!(v.is_selection_mode_active());
+
+    // 4. Unbound keys, Kitty report_events press/release, and text commit are blocked; Esc release suppressed!
+    let _ = v.handle_server_frame(WireFrame::PtyOutput {
+        tab_id: "t1".to_string(),
+        seq: 3,
+        data: Bytes::from_static(b"\x1b[>3u"), // disambiguate + report_events
+    });
+    let (swallow, sw_eff) = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Char('z')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: Some(KeyInput {
+            action: KeyAction::Press,
+            key: 45,
+            mods: Mods(0),
+            consumed_mods: Mods(0),
+            composing: false,
+            utf8: "z".to_string(),
+            unshifted_codepoint: 'z' as u32,
+        }),
+    });
+    assert_eq!(swallow, KeyOutcome::Consumed);
+    assert!(sw_eff.outbound.is_empty());
+    assert!(
+        v.handle_key_up(KeyInput {
+            action: KeyAction::Release,
+            key: 45,
+            mods: Mods(0),
+            consumed_mods: Mods(0),
+            composing: false,
+            utf8: "z".to_string(),
+            unshifted_codepoint: 'z' as u32,
+        })
+        .outbound
+        .is_empty()
+    );
+    assert!(v.handle_text_commit("abc"));
+
+    // Exit with Esc -> suppresses matching Esc release right after!
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Escape),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 120,
+        key_input: None,
+    });
+    assert!(!v.is_selection_mode_active());
+    assert!(
+        v.handle_key_up(KeyInput {
+            action: KeyAction::Release,
+            key: 120, // GHOSTTY_KEY_ESCAPE
+            mods: Mods(0),
+            consumed_mods: Mods(0),
+            composing: false,
+            utf8: String::new(),
+            unshifted_codepoint: 0,
+        })
+        .outbound
+        .is_empty(),
+        "matching Esc keyUp immediately after exiting Selection Mode must be suppressed"
+    );
+
+    // 5. Other bound Shortcut Action exits preserving selection then executes; tab/alt/click exit.
+    let _ = v.execute(WindowCommand::ToggleSelectionMode);
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::SHIFT,
+        key: Some(KeyCode::ArrowRight),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert!(v.copy_selection().is_some());
+    // Cmd+2 (SelectTab2) exits Selection Mode (preserving selection on t1) and switches to t2.
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::SUPER,
+        key: Some(KeyCode::Char('2')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert!(!v.is_selection_mode_active());
+    assert_eq!(v.viewed_tab_id.as_deref(), Some("t2"));
+}
+
+#[test]
+fn test_ticket08_search_bar_regex_debounce_self_copy_focus_and_kitty_esc() {
+    use dorat_core::keybindings::{KeyCode, KeyMods, KeybindingsConfig};
+    use dorat_vt::{KeyAction, KeyInput, Mods};
+    use std::time::{Duration, Instant};
+
+    let mut v = WindowSessionView::new(
+        ClientKind::LocalDesktop,
+        Config {
+            keybindings: KeybindingsConfig::platform_defaults(true),
+            ..Config::default()
+        },
+        true,
+        None,
+    );
+    let _ = v.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("One"), &["t1"])],
+            tabs: vec![make_tab("t1", "ws1", "One")],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    );
+    let _ = v.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 1,
+        seq: 1,
+        cols: 12,
+        rows: 5,
+        data: Bytes::from_static(b"\x1b[>3uFooBar\r\nfoobar\r\nfoobarwrapped\r\nbaz"),
+    });
+
+    // 1. Open Search Bar (non-modal: no blocking overlay!).
+    let _ = v.execute(WindowCommand::Find);
+    assert!(v.is_search_bar_visible() && v.is_search_bar_focused());
+    assert!(!view_has_blocking_overlay(&mut v));
+
+    // 2. Type "foo" (default case-insensitive ASCII) -> 3 matches, wraps around.
+    assert!(v.handle_text_commit("foo"));
+    assert_eq!(v.search_match_status(), (Some(0), 3, false));
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Enter),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert_eq!(v.search_match_status(), (Some(1), 3, false));
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::SHIFT,
+        key: Some(KeyCode::Enter),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert_eq!(v.search_match_status(), (Some(0), 3, false));
+
+    // 3. Toggle Aa (case sensitive) -> only 2 lowercase "foobar" matches.
+    let _ = v.handle_hit_target(HitTarget::SearchBarToggleCase);
+    assert_eq!(v.search_match_status(), (Some(0), 2, false));
+    let _ = v.handle_hit_target(HitTarget::SearchBarToggleCase);
+    assert_eq!(v.search_match_status(), (Some(0), 3, false));
+
+    // 4. Regex mode: invalid regex -> error + 0/0; zero-width regex ignored -> 0/0.
+    let _ = v.handle_hit_target(HitTarget::SearchBarToggleRegex);
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::SUPER,
+        key: Some(KeyCode::Char('a')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert!(v.handle_text_commit("[bad"));
+    assert_eq!(v.search_match_status(), (None, 0, true));
+
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::SUPER,
+        key: Some(KeyCode::Char('a')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert!(v.handle_text_commit("^"));
+    assert_eq!(v.search_match_status(), (None, 0, false));
+
+    // Restore literal query "foobarwrapped" (crosses soft wrap!).
+    let _ = v.handle_hit_target(HitTarget::SearchBarToggleRegex);
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::SUPER,
+        key: Some(KeyCode::Char('a')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert!(v.handle_text_commit("foobarwrapped"));
+    assert_eq!(v.search_match_status(), (Some(0), 1, false));
+
+    // 5. Self-copy inside Search Bar copies query text, NOT terminal selection!
+    let _ = v.execute(WindowCommand::SelectAll);
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::SUPER,
+        key: Some(KeyCode::Char('a')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    let (_, copy_eff) = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::SUPER,
+        key: Some(KeyCode::Char('c')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert!(
+        copy_eff
+            .actions
+            .iter()
+            .any(|a| matches!(a, ClientAction::CopyClipboard(s) if s == "foobarwrapped"))
+    );
+
+    // 6. Kitty report_events release blocked while Search Bar focused.
+    assert!(
+        v.handle_key_up(KeyInput {
+            action: KeyAction::Release,
+            key: 20,
+            mods: Mods(0),
+            consumed_mods: Mods(0),
+            composing: false,
+            utf8: "a".to_string(),
+            unshifted_codepoint: 'a' as u32,
+        })
+        .outbound
+        .is_empty()
+    );
+
+    // 7. Debounced 200ms live output re-search preserving current match.
+    let t0 = Instant::now();
+    let _ = v.handle_server_frame_at(
+        WireFrame::PtyOutput {
+            tab_id: "t1".to_string(),
+            seq: 2,
+            data: Bytes::from_static(b"\r\nfoobarwrapped"),
+        },
+        t0,
+    );
+    assert_eq!(v.search_match_status(), (Some(0), 1, false));
+    let _ = v.tick_modal_timers_at(t0 + Duration::from_millis(199));
+    assert_eq!(v.search_match_status(), (Some(0), 1, false));
+    let _ = v.tick_modal_timers_at(t0 + Duration::from_millis(200));
+    assert_eq!(v.search_match_status(), (Some(0), 2, false));
+
+    // 8. Activating Selection Mode unfocuses Search Bar while keeping highlights visible;
+    //    first Esc exits Selection Mode, second Esc closes unfocused Search Bar & suppresses Esc release!
+    let _ = v.execute(WindowCommand::ToggleSelectionMode);
+    assert!(v.is_selection_mode_active());
+    assert!(v.is_search_bar_visible() && !v.is_search_bar_focused());
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Escape),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert!(!v.is_selection_mode_active());
+    assert!(v.is_search_bar_visible() && !v.is_search_bar_focused());
+
+    // Unfocused Esc closes Search Bar and clears matches while remembering last query.
+    let (esc_out, _) = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Escape),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 120,
+        key_input: None,
+    });
+    assert_eq!(esc_out, KeyOutcome::Consumed);
+    assert!(!v.is_search_bar_visible());
+    assert!(
+        v.handle_key_up(KeyInput {
+            action: KeyAction::Release,
+            key: 120,
+            mods: Mods(0),
+            consumed_mods: Mods(0),
+            composing: false,
+            utf8: String::new(),
+            unshifted_codepoint: 0,
+        })
+        .outbound
+        .is_empty()
+    );
+
+    // 9. Closed FindNext reopens with last query and jumps!
+    let _ = v.execute(WindowCommand::FindNext);
+    assert!(v.is_search_bar_visible());
+    assert_eq!(v.search_match_status(), (Some(1), 2, false));
+
+    // 10. Foreground modal (OpenSettings) unfocuses Search Bar; Esc closes modal first.
+    let _ = v.execute(WindowCommand::OpenSettings(None));
+    assert!(v.is_search_bar_visible() && !v.is_search_bar_focused());
+    assert!(view_has_blocking_overlay(&mut v));
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Escape),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert!(!view_has_blocking_overlay(&mut v));
+    assert!(v.is_search_bar_visible());
+}
+
+#[test]
+fn test_ticket09_command_palette_ranking_close_before_exec_and_full_priority_stack() {
+    use dorat_client::filter_command_palette_actions;
+    use dorat_core::i18n::Language;
+    use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods, KeybindingsConfig};
+
+    // 1. All 50 actions listed in registry order when query is empty.
+    let all = filter_command_palette_actions("", Language::En);
+    assert_eq!(all.len(), 50);
+    assert_eq!(all.as_slice(), &KeyActionId::ALL);
+
+    // 2. Ranking: substring ahead of subsequence, ties broken by KeyActionId::ALL, matches label & English alias.
+    let zh_find = filter_command_palette_actions("查找", Language::ZhCn);
+    assert!(zh_find.contains(&KeyActionId::Find));
+    assert!(zh_find.contains(&KeyActionId::FindNext));
+    let en_alias = filter_command_palette_actions("palette", Language::ZhCn);
+    assert_eq!(en_alias.first(), Some(&KeyActionId::CommandPalette));
+    let sub_vs_seq = filter_command_palette_actions("tab", Language::En);
+    let idx_new_tab = sub_vs_seq
+        .iter()
+        .position(|&a| a == KeyActionId::NewTab)
+        .unwrap();
+    let idx_close_tab = sub_vs_seq
+        .iter()
+        .position(|&a| a == KeyActionId::CloseTab)
+        .unwrap();
+    assert!(idx_new_tab < idx_close_tab, "ties preserve registry order");
+
+    // "cp" is a substring of nothing in labels, but a subsequence of "Copy", "Command Palette", etc.
+    let seq_match = filter_command_palette_actions("cp", Language::En);
+    assert!(seq_match.contains(&KeyActionId::Copy));
+    assert!(seq_match.contains(&KeyActionId::CommandPalette));
+
+    // Substring "copy" ranks ahead of subsequence-only matches containing c..o..p..y.
+    let copy_rank = filter_command_palette_actions("copy", Language::En);
+    assert_eq!(copy_rank.first(), Some(&KeyActionId::Copy));
+
+    let make_view = || {
+        let mut v = WindowSessionView::new(
+            ClientKind::LocalDesktop,
+            Config {
+                keybindings: KeybindingsConfig::platform_defaults(true),
+                ..Config::default()
+            },
+            true,
+            None,
+        );
+        let _ = v.handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws1", Some("One"), &["t1", "t2"])],
+                tabs: vec![make_tab("t1", "ws1", "One"), make_tab("t2", "ws1", "Two")],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws1".to_string()),
+                closed_tab_count: 0,
+            })
+            .unwrap(),
+        );
+        let _ = v.handle_server_frame(WireFrame::FormatterSync {
+            tab_id: "t1".to_string(),
+            sync_id: 1,
+            seq: 1,
+            cols: 20,
+            rows: 5,
+            data: Bytes::from_static(b"hello palette world"),
+        });
+        v
+    };
+
+    // 3. Opening Command Palette unfocuses active Search Bar (never two focused layers).
+    let mut v = make_view();
+    let _ = v.execute(WindowCommand::Find);
+    assert!(v.is_search_bar_visible() && v.is_search_bar_focused());
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::new(true, false, true, false),
+        key: Some(KeyCode::Char('p')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert!(v.is_command_palette_open());
+    assert!(v.is_search_bar_visible() && !v.is_search_bar_focused());
+
+    // 4. Command Palette blocks unrelated global shortcuts (e.g. Cmd+T / Cmd+W).
+    let (blk_out, blk_eff) = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::SUPER,
+        key: Some(KeyCode::Char('t')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert_eq!(blk_out, KeyOutcome::Consumed);
+    assert!(blk_eff.outbound.is_empty());
+
+    // 5. Command Palette forwards QuitGui (and QuitStopServer).
+    let (_, quit_eff) = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::SUPER,
+        key: Some(KeyCode::Char('q')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert!(!v.is_command_palette_open());
+    assert!(view_has_blocking_overlay(&mut v)); // ConfirmQuit modal opened!
+    assert!(quit_eff.outbound.is_empty());
+
+    // Dismiss ConfirmQuit, re-open Command Palette, filter "paste escaped", Enter executes host-paste after closing!
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Escape),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    let _ = v.execute(WindowCommand::CommandPalette);
+    assert!(v.is_command_palette_open());
+    assert!(v.handle_text_commit("paste escaped"));
+    let (_, paste_eff) = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Enter),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert!(!v.is_command_palette_open());
+    assert!(
+        paste_eff
+            .actions
+            .contains(&ClientAction::RequestPaste { escaped: true })
+    );
+
+    // 6. Close-before-execute: running OpenSettings via Enter closes palette and leaves Settings open!
+    let _ = v.execute(WindowCommand::CommandPalette);
+    assert!(v.handle_text_commit("open settings"));
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Enter),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert!(!v.is_command_palette_open());
+    assert!(view_has_blocking_overlay(&mut v));
+
+    // Dismiss Settings -> Search Bar is STILL visible unfocused; next Esc closes Search Bar!
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Escape),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert!(v.is_search_bar_visible() && !v.is_search_bar_focused());
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Escape),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert!(!v.is_search_bar_visible());
+
+    // 7. Click row executes Paste with escaped = false, and arrow navigation works.
+    let _ = v.execute(WindowCommand::CommandPalette);
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::ArrowDown),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::ArrowUp),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    let row_eff = v.handle_hit_target(HitTarget::ModalItem(ModalAction::CommandPaletteExecute(
+        KeyActionId::Paste,
+    )));
+    assert!(!v.is_command_palette_open());
+    assert!(
+        row_eff
+            .actions
+            .contains(&ClientAction::RequestPaste { escaped: false })
+    );
+
+    // 8. Shortcut Recorder beats Command Palette (Ctrl+Shift+P records binding instead of opening palette!).
+    let _ = v.execute(WindowCommand::OpenSettings(Some(SettingsCategory::Keybindings)));
+    let _ = v.handle_hit_target(HitTarget::ModalItem(ModalAction::StartRecordKeybinding(
+        KeyActionId::MinimizeWindow,
+    )));
+    let (rec_out, _) = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::new(true, false, true, false),
+        key: Some(KeyCode::Char('p')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert_eq!(rec_out, KeyOutcome::Consumed);
+    assert!(!v.is_command_palette_open());
+}
+
+#[test]
+fn test_stage6_review_must_fixes_regressions() {
+    use dorat_core::keybindings::{KeyActionId, KeyBinding, KeyCode, KeyMods, KeybindingsConfig};
+    use dorat_vt::{KeyAction, KeyInput, Mods, MouseAction, MouseButton, MouseInput};
+
+    let make_view = |content: &[u8]| {
+        let mut v = WindowSessionView::new(
+            ClientKind::LocalDesktop,
+            Config {
+                keybindings: KeybindingsConfig::platform_defaults(true),
+                ..Config::default()
+            },
+            true,
+            None,
+        );
+        let _ = v.handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws1", Some("One"), &["t1", "t2"])],
+                tabs: vec![make_tab("t1", "ws1", "One"), make_tab("t2", "ws1", "Two")],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws1".to_string()),
+                closed_tab_count: 0,
+            })
+            .unwrap(),
+        );
+        let _ = v.handle_server_frame(WireFrame::FormatterSync {
+            tab_id: "t1".to_string(),
+            sync_id: 1,
+            seq: 1,
+            cols: 20,
+            rows: 5,
+            data: Bytes::copy_from_slice(content),
+        });
+        v
+    };
+
+    // Item 1: Command Palette row rects are in window coordinates, clickable, and wheel-scrollable.
+    let mut v = make_view(b"hello world");
+    let _ = v.execute(WindowCommand::CommandPalette);
+    let cp_scene = v
+        .build_scene(PlatformChrome::MacOs, 900.0, 500.0, 8.0, 16.0, None)
+        .unwrap();
+    let cp_modal = cp_scene.chrome.modal.as_ref().unwrap();
+    let vp = cp_modal.scroll_viewport.unwrap();
+    let first_btn = &cp_modal.scroll_buttons[0];
+    assert!(
+        first_btn.rect.x >= vp.x && first_btn.rect.y >= vp.y,
+        "Command Palette button must be in window coords inside viewport: btn={:?} vp={:?}",
+        first_btn.rect,
+        vp
+    );
+    let hit = cp_scene
+        .chrome
+        .hit_test(first_btn.rect.x + 8.0, first_btn.rect.y + 8.0);
+    assert!(matches!(
+        hit,
+        HitTarget::ModalItem(ModalAction::CommandPaletteExecute(_))
+    ));
+    assert!(cp_modal.max_scroll() > 0.0);
+    assert!(v.handle_modal_scroll(vp.x + 20.0, vp.y + 20.0, 60.0));
+    let cp_scrolled = v
+        .build_scene(PlatformChrome::MacOs, 900.0, 500.0, 8.0, 16.0, None)
+        .unwrap();
+    assert!(cp_scrolled.chrome.modal.as_ref().unwrap().scroll_y > 0.0);
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Escape),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+
+    // Item 2 & 3 & 13: Selection Mode wide-char right movement, Shift-extend non-sticky v,
+    // v toggle, alt-screen exit, FormatterSync exit, StateSnapshot tab change exit, mouse-click exit,
+    // and Kitty non-Esc exit keyUp suppression.
+    let mut v = make_view("中ab".as_bytes());
+    let _ = v.execute(WindowCommand::ToggleSelectionMode);
+    // Move to col 0 (on wide glyph '中').
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Home),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert_eq!(v.selection_mode_cursor_viewport().map(|p| p.0), Some(0));
+    // Right arrow skips spacer tail -> lands on col 2 ('a').
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::ArrowRight),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert_eq!(v.selection_mode_cursor_viewport().map(|p| p.0), Some(2));
+    // Move back to col 0 and test 'l' skips spacer tail -> col 2.
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Char('0')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Char('l')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert_eq!(v.selection_mode_cursor_viewport().map(|p| p.0), Some(2));
+    // Shift+Right extends selection across 'a' -> 'b' (col 3), keeping granularity None (non-sticky).
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::SHIFT,
+        key: Some(KeyCode::ArrowRight),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert!(v.copy_selection().is_some());
+    // Unshifted ArrowRight clears anchor AND VT selection (non-sticky Shift-extend).
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::ArrowRight),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert!(
+        v.copy_selection().is_none(),
+        "plain move after Shift+Right must clear VT selection"
+    );
+    // 'v' toggle keeps selection sticky across plain moves.
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Char('v')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Char('h')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert!(v.copy_selection().is_some());
+
+    // Item 8: Inline tab rename exits Selection Mode and receives text commit.
+    assert!(v.begin_inline_tab_rename("t1"));
+    assert!(!v.is_selection_mode_active());
+    assert!(v.handle_text_commit("Z"));
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Escape),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+
+    // Kitty non-Esc exit keyUp suppression ('q' = 36, 'y' = 44, Enter = 58).
+    let _ = v.handle_server_frame(WireFrame::PtyOutput {
+        tab_id: "t1".to_string(),
+        seq: 2,
+        data: Bytes::from_static(b"\x1b[>3u"),
+    });
+    for (kc, ghostty_code) in [
+        (KeyCode::Char('q'), 36),
+        (KeyCode::Char('y'), 44),
+        (KeyCode::Enter, 58),
+    ] {
+        let _ = v.execute(WindowCommand::ToggleSelectionMode);
+        assert!(v.is_selection_mode_active());
+        let _ = v.handle_key_down(KeyDownInput {
+            mods: KeyMods::NONE,
+            key: Some(kc),
+            is_macos: true,
+            is_key_equivalent: false,
+            has_marked_text: false,
+            physical_key: ghostty_code,
+            key_input: None,
+        });
+        assert!(!v.is_selection_mode_active());
+        assert!(
+            v.handle_key_up(KeyInput {
+                action: KeyAction::Release,
+                key: ghostty_code as i32,
+                mods: Mods(0),
+                consumed_mods: Mods(0),
+                composing: false,
+                utf8: String::new(),
+                unshifted_codepoint: 0,
+            })
+            .outbound
+            .is_empty(),
+            "release for exit key {ghostty_code} must be suppressed"
+        );
+    }
+
+    // Alt-screen exit.
+    let _ = v.execute(WindowCommand::ToggleSelectionMode);
+    assert!(v.is_selection_mode_active());
+    let _ = v.handle_server_frame(WireFrame::PtyOutput {
+        tab_id: "t1".to_string(),
+        seq: 3,
+        data: Bytes::from_static(b"\x1b[?1049h"),
+    });
+    assert!(!v.is_selection_mode_active());
+    let _ = v.handle_server_frame(WireFrame::PtyOutput {
+        tab_id: "t1".to_string(),
+        seq: 4,
+        data: Bytes::from_static(b"\x1b[?1049l"),
+    });
+
+    // FormatterSync exit.
+    let _ = v.execute(WindowCommand::ToggleSelectionMode);
+    assert!(v.is_selection_mode_active());
+    let _ = v.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 2,
+        seq: 5,
+        cols: 20,
+        rows: 5,
+        data: Bytes::from_static(b"fresh line"),
+    });
+    assert!(!v.is_selection_mode_active());
+
+    // Mouse-click exit.
+    let _ = v.execute(WindowCommand::ToggleSelectionMode);
+    assert!(v.is_selection_mode_active());
+    let _ = v.encode_mouse(
+        MouseInput {
+            action: MouseAction::Press,
+            button: Some(MouseButton::Left),
+            mods: Mods(0),
+            x_px: 16.0,
+            y_px: 16.0,
+            screen_w_px: 160,
+            screen_h_px: 80,
+            cell_w_px: 8,
+            cell_h_px: 16,
+            any_button_pressed: false,
+        },
+        (160.0, 80.0),
+        (8.0, 16.0),
+    );
+    assert!(!v.is_selection_mode_active());
+
+    // StateSnapshot tab switch exits Selection Mode and re-runs visible Search Bar.
+    let _ = v.execute(WindowCommand::Find);
+    assert!(v.handle_text_commit("fresh"));
+    assert_eq!(v.search_match_status().1, 1);
+    let _ = v.execute(WindowCommand::ToggleSelectionMode);
+    assert!(v.is_selection_mode_active());
+    let _ = v.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("One"), &["t2"])],
+            tabs: vec![make_tab("t2", "ws1", "Two")],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    );
+    assert!(!v.is_selection_mode_active());
+    assert_eq!(v.search_match_status().1, 0);
+
+    // Item 4 & 5 & 9: Search Bar focus exclusivity, invalid-regex error + clip_rect + Z-order,
+    // FindSelection single-line sanitization, macOS bound Option shortcut, and resize re-search.
+    let mut v = make_view(b"alpha beta alpha\r\nsecond line");
+    let _ = v.execute(WindowCommand::Find);
+    assert!(v.is_search_bar_focused());
+    // ToggleWorkspacePopover, open_ssh_popover, open_tab_context_menu unfocus Search Bar.
+    let _ = v.execute(WindowCommand::ToggleWorkspacePopover);
+    assert!(!v.is_search_bar_focused());
+    // Popover Z-order: Search Bar layer must precede popover layer.
+    let z_scene = v
+        .build_scene(PlatformChrome::MacOs, 900.0, 500.0, 8.0, 16.0, None)
+        .unwrap();
+    assert!(
+        z_scene.overlay_layers.len() >= 2,
+        "expected Search Bar and popover overlay layers"
+    );
+    let sb_rect = z_scene.chrome.search_bar.as_ref().unwrap().rect;
+    let sb_layer = z_scene
+        .overlay_layers
+        .iter()
+        .position(|l| {
+            l.clip_rect
+                .is_some_and(|c| c.x <= sb_rect.x - 0.9 && c.right() >= sb_rect.right() + 0.9)
+        })
+        .expect("Search Bar layer must expand clip_rect by 1pt for border");
+    assert_eq!(sb_layer, 0, "Search Bar layer must render before popover");
+
+    let _ = v.execute(WindowCommand::Find);
+    assert!(v.is_search_bar_focused());
+    let _ = v.execute(WindowCommand::ToggleSshPopover);
+    assert!(!v.is_search_bar_focused());
+
+    let _ = v.execute(WindowCommand::Find);
+    assert!(v.is_search_bar_focused());
+    assert!(v.open_tab_context_menu("t1", 10.0, 10.0));
+    assert!(!v.is_search_bar_focused());
+
+    // Invalid regex sets field.error and clears on close.
+    let _ = v.execute(WindowCommand::Find);
+    let _ = v.handle_hit_target(HitTarget::SearchBarToggleRegex);
+    assert!(v.handle_text_commit("[unclosed"));
+    assert!(v.search_match_status().2);
+    let err_scene = v
+        .build_scene(PlatformChrome::MacOs, 900.0, 500.0, 8.0, 16.0, None)
+        .unwrap();
+    assert!(
+        err_scene
+            .chrome
+            .search_bar
+            .as_ref()
+            .unwrap()
+            .field
+            .error
+            .is_some()
+    );
+    let _ = v.handle_hit_target(HitTarget::SearchBarClose);
+
+    // FindSelection sanitizes multi-line text to single-line.
+    let _ = v.execute(WindowCommand::SelectAll);
+    let _ = v.execute(WindowCommand::FindSelection);
+    let fs_scene = v
+        .build_scene(PlatformChrome::MacOs, 900.0, 500.0, 8.0, 16.0, None)
+        .unwrap();
+    let q_text = &fs_scene.chrome.search_bar.as_ref().unwrap().field.text;
+    assert!(!q_text.contains('\n') && !q_text.contains('\r'));
+
+    // macOS focused Search Bar executes bound Option shortcut instead of returning TextInput.
+    let mut cfg = Config {
+        keybindings: KeybindingsConfig::platform_defaults(true),
+        ..Config::default()
+    };
+    cfg.keybindings.bindings.insert(
+        KeyActionId::NewTab,
+        Some(KeyBinding::new(KeyMods::ALT, KeyCode::Char('n'))),
+    );
+    let _ = v.reload_local_config(cfg);
+    let _ = v.execute(WindowCommand::Find);
+    let (opt_outcome, opt_eff) = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::ALT,
+        key: Some(KeyCode::Char('n')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert_eq!(opt_outcome, KeyOutcome::Consumed);
+    assert!(!opt_eff.outbound.is_empty());
+
+    // Resize re-runs search.
+    let _ = v.execute(WindowCommand::Find);
+    assert!(v.handle_text_commit("alpha"));
+    assert_eq!(v.search_match_status().1, 2);
+    let _ = v.handle_server_frame(WireFrame::PtyResizeEvent {
+        tab_id: "t1".to_string(),
+        seq: 2,
+        cols: 8,
+        rows: 8,
+        cell_w_px: 8,
+        cell_h_px: 16,
+    });
+    assert_eq!(v.search_match_status().1, 2);
+
+    // Item 11: apply_reload_config_result rejects invalid/missing theme without mutating active config.
+    let prev_theme = v.local_config.theme.clone();
+    let mut bad_cfg = v.local_config.clone();
+    bad_cfg.theme = "DefinitelyMissingThemeXYZ".to_string();
+    let _ = v.apply_reload_config_result(Ok(bad_cfg), Instant::now());
+    assert_eq!(v.local_config.theme, prev_theme);
+    assert!(v.reload_toast.as_ref().is_some_and(|t| t.is_error));
+}
+
+#[test]
+fn test_c1_static_focus_priority_key_equivalent_none_menu_and_kitty_release() {
+    use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods, KeybindingsConfig};
+    use dorat_vt::{KeyAction, KeyInput, Mods};
+
+    let make_view = |is_macos: bool| {
+        let mut v = WindowSessionView::new(
+            ClientKind::LocalDesktop,
+            Config {
+                keybindings: KeybindingsConfig::platform_defaults(is_macos),
+                ..Config::default()
+            },
+            is_macos,
+            None,
+        );
+        let _ = v.handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws1", Some("One"), &["t1", "t2"])],
+                tabs: vec![make_tab("t1", "ws1", "One"), make_tab("t2", "ws1", "Two")],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws1".to_string()),
+                closed_tab_count: 0,
+            })
+            .unwrap(),
+        );
+        let _ = v.handle_server_frame(WireFrame::FormatterSync {
+            tab_id: "t1".to_string(),
+            sync_id: 1,
+            seq: 1,
+            cols: 40,
+            rows: 10,
+            data: Bytes::from_static(b"\x1b[>3uhello world"),
+        });
+        v
+    };
+
+    let mut v = make_view(true);
+
+    // 1. performKeyEquivalent bare/shift key passes through untouched when NOT recording,
+    //    and does NOT push to suppressed_key_ups; when recording, it intercepts!
+    let (pk_out, pk_eff) = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Escape),
+        is_macos: true,
+        is_key_equivalent: true,
+        has_marked_text: false,
+        physical_key: 120,
+        key_input: None,
+    });
+    assert_eq!(pk_out, KeyOutcome::PassThrough);
+    assert!(pk_eff.outbound.is_empty());
+    // Because Esc was NOT suppressed, terminal still receives Esc release.
+    let rel_after_pk = v.handle_key_up(KeyInput {
+        action: KeyAction::Release,
+        key: 120,
+        mods: Mods(0),
+        consumed_mods: Mods(0),
+        composing: false,
+        utf8: String::new(),
+        unshifted_codepoint: 0,
+    });
+    assert!(!rel_after_pk.outbound.is_empty());
+
+    // Open ShortcutRecorder -> bare/shift performKeyEquivalent IS intercepted!
+    let _ = v.execute(WindowCommand::OpenSettings(Some(SettingsCategory::Keybindings)));
+    let _ = v.handle_hit_target(HitTarget::ModalItem(ModalAction::StartRecordKeybinding(
+        KeyActionId::MinimizeWindow,
+    )));
+    // execute_menu_command blocks QuitGui while ShortcutRecorder is active.
+    assert!(v.execute_menu_command(WindowCommand::QuitGui).actions.is_empty());
+    let (rec_pk, _) = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::SHIFT,
+        key: Some(KeyCode::PageUp),
+        is_macos: true,
+        is_key_equivalent: true,
+        has_marked_text: false,
+        physical_key: 121,
+        key_input: None,
+    });
+    assert_eq!(rec_pk, KeyOutcome::Consumed);
+    // Recording exited after capturing Shift+PageUp, leaving Settings open.
+
+    // 2. execute_menu_command blocks OpenSettings/NewTab while modal open, allows QuitGui on Settings,
+    //    blocks QuitGui on ConfirmQuit, and ignores QuitStopServer on remote.
+    assert!(v.execute_menu_command(WindowCommand::NewTab {
+        source_tab_id: None,
+        custom_title: None,
+        initial_command: None,
+    }).outbound.is_empty());
+    let _ = v.execute_menu_command(WindowCommand::QuitGui);
+    assert!(view_has_blocking_overlay(&mut v));
+    assert!(v.execute_menu_command(WindowCommand::QuitGui).actions.is_empty());
+    v.is_remote = true;
+    assert!(v.execute_menu_command(WindowCommand::QuitStopServer).actions.is_empty());
+    v.is_remote = false;
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Escape),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 120,
+        key_input: None,
+    });
+
+    // 3. key: None routing across SearchBar(focused), Windows AltGr, non-text modal, and terminal.
+    let _ = v.execute(WindowCommand::Find);
+    assert!(v.execute_menu_command(WindowCommand::OpenSettings(None)).outbound.is_empty());
+    let (none_print, _) = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: None,
+        is_macos: false,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 99,
+        key_input: None,
+    });
+    assert_eq!(none_print, KeyOutcome::TextInput);
+    let (none_altgr, _) = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::new(true, true, false, false),
+        key: None,
+        is_macos: false,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 99,
+        key_input: None,
+    });
+    assert_eq!(none_altgr, KeyOutcome::TextInput);
+    let (none_ctrl, _) = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::CTRL,
+        key: None,
+        is_macos: false,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 99,
+        key_input: None,
+    });
+    assert_eq!(none_ctrl, KeyOutcome::Consumed);
+
+    // Non-text modal blocks key: None and never leaks to PTY.
+    let _ = v.execute(WindowCommand::QuitGui);
+    let (none_modal, none_modal_eff) = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: None,
+        is_macos: false,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 99,
+        key_input: Some(KeyInput {
+            action: KeyAction::Press,
+            key: 99,
+            mods: Mods(0),
+            consumed_mods: Mods(0),
+            composing: false,
+            utf8: "1".to_string(),
+            unshifted_codepoint: '1' as u32,
+        }),
+    });
+    assert_eq!(none_modal, KeyOutcome::Consumed);
+    assert!(none_modal_eff.outbound.is_empty());
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Escape),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 120,
+        key_input: None,
+    });
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Escape),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 120,
+        key_input: None,
+    });
+
+    // Terminal state with key: None + key_input encodes directly and returns Consumed.
+    let (none_term, none_term_eff) = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: None,
+        is_macos: false,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 99,
+        key_input: Some(KeyInput {
+            action: KeyAction::Press,
+            key: 99,
+            mods: Mods(0),
+            consumed_mods: Mods(0),
+            composing: false,
+            utf8: "1".to_string(),
+            unshifted_codepoint: '1' as u32,
+        }),
+    });
+    assert_eq!(none_term, KeyOutcome::Consumed);
+    assert!(!none_term_eff.outbound.is_empty());
+
+    // 4. Kitty report_events: Popover passthrough keeps Press+Release, Popover Esc suppresses Release,
+    //    SelectionMode repeated 'y'/'q' suppresses single Release, on_focus_change(false) clears queue.
+    let _ = v.execute(WindowCommand::ToggleSshPopover);
+    let (pass_out, pass_eff) = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Char('a')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 20,
+        key_input: Some(KeyInput {
+            action: KeyAction::Press,
+            key: 20,
+            mods: Mods(0),
+            consumed_mods: Mods(0),
+            composing: false,
+            utf8: "a".to_string(),
+            unshifted_codepoint: 'a' as u32,
+        }),
+    });
+    assert_eq!(pass_out, KeyOutcome::Consumed);
+    assert!(!pass_eff.outbound.is_empty());
+    let pass_rel = v.handle_key_up(KeyInput {
+        action: KeyAction::Release,
+        key: 20,
+        mods: Mods(0),
+        consumed_mods: Mods(0),
+        composing: false,
+        utf8: "a".to_string(),
+        unshifted_codepoint: 'a' as u32,
+    });
+    assert!(!pass_rel.outbound.is_empty(), "Popover passthrough key must still emit Release");
+
+    // Repeated ArrowDown on SshHosts Popover followed by Esc suppresses single Release cleanly.
+    for _ in 0..2 {
+        let _ = v.handle_key_down(KeyDownInput {
+            mods: KeyMods::NONE,
+            key: Some(KeyCode::ArrowDown),
+            is_macos: true,
+            is_key_equivalent: false,
+            has_marked_text: false,
+            physical_key: 112,
+            key_input: None,
+        });
+    }
+    assert!(
+        v.handle_key_up(KeyInput {
+            action: KeyAction::Release,
+            key: 112,
+            mods: Mods(0),
+            consumed_mods: Mods(0),
+            composing: false,
+            utf8: String::new(),
+            unshifted_codepoint: 0,
+        })
+        .outbound
+        .is_empty()
+    );
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Escape),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 120,
+        key_input: None,
+    });
+    assert!(
+        v.handle_key_up(KeyInput {
+            action: KeyAction::Release,
+            key: 120,
+            mods: Mods(0),
+            consumed_mods: Mods(0),
+            composing: false,
+            utf8: String::new(),
+            unshifted_codepoint: 0,
+        })
+        .outbound
+        .is_empty()
+    );
+
+    // SelectionMode repeated 'q' then single Release -> suppressed; focus loss clears pending key!
+    let _ = v.execute(WindowCommand::ToggleSelectionMode);
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Char('j')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 33,
+        key_input: None,
+    });
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Char('j')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 33,
+        key_input: None,
+    });
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Char('q')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 36,
+        key_input: None,
+    });
+    assert!(
+        v.handle_key_up(KeyInput {
+            action: KeyAction::Release,
+            key: 36,
+            mods: Mods(0),
+            consumed_mods: Mods(0),
+            composing: false,
+            utf8: "q".to_string(),
+            unshifted_codepoint: 'q' as u32,
+        })
+        .outbound
+        .is_empty()
+    );
+    let _ = v.on_focus_change(false, (800.0, 600.0), (8.0, 16.0));
+    let rel_after_blur = v.handle_key_up(KeyInput {
+        action: KeyAction::Release,
+        key: 33,
+        mods: Mods(0),
+        consumed_mods: Mods(0),
+        composing: false,
+        utf8: "j".to_string(),
+        unshifted_codepoint: 'j' as u32,
+    });
+    assert!(
+        !rel_after_blur.outbound.is_empty(),
+        "on_focus_change(false) must clear suppressed_key_ups queue"
+    );
+}
+
+#[test]
+fn test_c2_selection_mode_eviction_resize_and_cross_tab_search_isolation() {
+    use dorat_core::keybindings::{KeyCode, KeyMods, KeybindingsConfig};
+    use std::time::{Duration, Instant};
+
+    let mut cfg = Config {
+        keybindings: KeybindingsConfig::platform_defaults(true),
+        ..Config::default()
+    };
+    cfg.scrollback_max_bytes = 512;
+    cfg.history.screen_max_lines = 0;
+    let mut v = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
+    let _ = v.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("One"), &["t1", "t2"])],
+            tabs: vec![make_tab("t1", "ws1", "One"), make_tab("t2", "ws1", "Two")],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    );
+    let _ = v.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 1,
+        seq: 1,
+        cols: 20,
+        rows: 5,
+        data: Bytes::from_static(b"LINE0 alpha\r\nLINE1\r\nLINE2\r\nLINE3\r\nLINE4\r\nLINE5"),
+    });
+    // Switch to t2 briefly to hydrate it, then back to t1.
+    let _ = v.select_tab("t2".to_string());
+    let _ = v.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t2".to_string(),
+        sync_id: 1,
+        seq: 1,
+        cols: 20,
+        rows: 5,
+        data: Bytes::from_static(b"BETA one\r\nALPHA two\r\nALPHA three"),
+    });
+    let _ = v.select_tab("t1".to_string());
+
+    // 1. Cross-tab search keeps query across tabs, refreshes t2 immediately, ignores bg output timer.
+    let _ = v.execute(WindowCommand::Find);
+    assert!(v.handle_text_commit("alpha"));
+    assert_eq!(v.search_match_status(), (Some(0), 1, false));
+    let t0 = Instant::now();
+    // Background output on t2 while viewing t1 must NOT schedule a 200ms timer.
+    let _ = v.handle_server_frame_at(
+        WireFrame::PtyOutput {
+            tab_id: "t2".to_string(),
+            seq: 2,
+            data: Bytes::from_static(b"\r\nALPHA four"),
+        },
+        t0,
+    );
+    assert!(v.next_modal_timer_delay_ms_at(t0).is_none());
+    assert_eq!(v.search_match_status(), (Some(0), 1, false));
+    // Switching to t2 immediately refreshes count against t2's updated buffer (3 matches).
+    let _ = v.select_tab("t2".to_string());
+    assert!(v.is_search_bar_visible());
+    assert_eq!(v.search_match_status(), (Some(0), 3, false));
+    // Switching back to t1 preserves t1's count (1 match).
+    let _ = v.select_tab("t1".to_string());
+    assert_eq!(v.search_match_status(), (Some(0), 1, false));
+    // FormatterSync replacement on active tab recomputes search cleanly.
+    let _ = v.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 2,
+        seq: 10,
+        cols: 20,
+        rows: 5,
+        data: Bytes::from_static(b"alpha one\r\nalpha two"),
+    });
+    assert_eq!(v.search_match_status(), (Some(0), 2, false));
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Escape),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 120,
+        key_input: None,
+    });
+
+    // 2. Selection Mode survives resize reflow and scrollback eviction (re-pins at (0,0)),
+    //    and exits cleanly on alt-screen flip.
+    let _ = v.execute(WindowCommand::ScrollToTop);
+    let _ = v.execute(WindowCommand::ToggleSelectionMode);
+    assert!(v.is_selection_mode_active());
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Char('g')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Char('v')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    let _ = v.handle_key_down(KeyDownInput {
+        mods: KeyMods::NONE,
+        key: Some(KeyCode::Char('e')),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert_eq!(v.copy_selection().as_deref(), Some("alpha"));
+
+    // Resize narrows columns; Selection Mode remains active and tracks "alpha".
+    let _ = v.handle_server_frame(WireFrame::PtyResizeEvent {
+        tab_id: "t1".to_string(),
+        seq: 11,
+        cols: 12,
+        rows: 5,
+        cell_w_px: 8,
+        cell_h_px: 16,
+    });
+    assert!(v.is_selection_mode_active());
+    assert_eq!(v.copy_selection().as_deref(), Some("alpha"));
+
+    // Flood output beyond scrollback_max_bytes (512B) and Ghostty page size; evicted pins clamp to (0,0) without panic.
+    let mut flood = String::new();
+    for i in 0..5000 {
+        flood.push_str(&format!("\r\nEVICT_{i:04}_PADDING_TEXT"));
+    }
+    let _ = v.handle_server_frame_at(
+        WireFrame::PtyOutput {
+            tab_id: "t1".to_string(),
+            seq: 12,
+            data: Bytes::from(flood),
+        },
+        t0 + Duration::from_millis(5),
+    );
+    assert!(v.is_selection_mode_active());
+    assert_eq!(v.selection_mode_cursor_viewport(), Some((0, 0)));
+
+    // Surviving-row eviction follow: keep selected line in retained window while top page evicts.
+    let mut surv_cfg = Config {
+        scrollback_max_bytes: 512 * 1024,
+        ..Config::default()
+    };
+    surv_cfg.history.screen_max_lines = 0;
+    let mut v_surv = WindowSessionView::new(ClientKind::LocalDesktop, surv_cfg, true, None);
+    let _ = v_surv.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![
+                make_workspace("ws1", Some("One"), &["t1"]),
+                make_workspace("ws_empty", Some("Empty"), &[]),
+            ],
+            tabs: vec![make_tab("t1", "ws1", "One")],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    );
+    let mut seed = String::from("OLD_MARKER_000");
+    for i in 1..260 {
+        seed.push_str(&format!("\r\nPRE_{i:03}_PADDING_XY"));
+    }
+    seed.push_str("\r\nSURVIVOR_TAG\r\nTAIL_1");
+    let _ = v_surv.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 1,
+        seq: 1,
+        cols: 200,
+        rows: 5,
+        data: Bytes::from(seed),
+    });
+    let _ = v_surv.execute(WindowCommand::Find);
+    assert!(v_surv.handle_text_commit("OLD_MARKER_000"));
+    assert_eq!(v_surv.search_match_status(), (Some(0), 1, false));
+    // Verify focused SearchBar suppresses terminal IME preedit rendering (no ghost glyphs in terminal).
+    let scene_no_ime = v_surv
+        .build_scene_at_scaled(PlatformChrome::MacOs, 900.0, 560.0, 1.0, 8.0, 16.0, None, t0)
+        .unwrap();
+    let scene_with_ime = v_surv
+        .build_scene_at_scaled(PlatformChrome::MacOs, 900.0, 560.0, 1.0, 8.0, 16.0, Some("ZX"), t0)
+        .unwrap();
+    assert_eq!(scene_with_ime.glyphs, scene_no_ime.glyphs);
+    assert_eq!(scene_with_ime.overlay_glyphs, scene_no_ime.overlay_glyphs);
+
+    // Unfocus SearchBar via terminal click and jump back to bottom before entering Selection Mode.
+    let term_vp = scene_no_ime.chrome.terminal_viewport;
+    let _ = v_surv.pointer_down_at(
+        PointerButtonEvent {
+            x_pt: term_vp.x + term_vp.w * 0.5,
+            y_pt: term_vp.y + term_vp.h * 0.5,
+            button: MouseButton::Left,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0,
+    );
+    let _ = v_surv.pointer_cancel_at(t0);
+    let _ = v_surv.execute(WindowCommand::ScrollToBottom);
+    let _ = v_surv.execute(WindowCommand::ToggleSelectionMode);
+    for (mods, ch) in [
+        (KeyMods::NONE, 'k'),
+        (KeyMods::NONE, '0'),
+        (KeyMods::NONE, 'v'),
+        (KeyMods::NONE, 'e'),
+    ] {
+        let _ = v_surv.handle_key_down(KeyDownInput {
+            mods,
+            key: Some(KeyCode::Char(ch)),
+            is_macos: true,
+            is_key_equivalent: false,
+            has_marked_text: false,
+            physical_key: 0,
+            key_input: None,
+        });
+    }
+    assert_eq!(v_surv.copy_selection().as_deref(), Some("SURVIVOR_TAG"));
+    let vp_cursor_before = v_surv.selection_mode_cursor_viewport();
+    assert!(vp_cursor_before.is_some());
+
+    let mut top_evicted = false;
+    let mut next_seq = 2u64;
+    for b in 0..300u64 {
+        let mut chunk = String::new();
+        for j in 0..20 {
+            chunk.push_str(&format!("\r\nAFTER_{b:03}_{j}_PADDING"));
+        }
+        let step_now = t0 + Duration::from_secs(b + 1);
+        let _ = v_surv.handle_server_frame_at(
+            WireFrame::PtyOutput {
+                tab_id: "t1".to_string(),
+                seq: next_seq,
+                data: Bytes::from(chunk),
+            },
+            step_now,
+        );
+        next_seq += 1;
+        let _ = v_surv.tick_modal_timers_at(step_now + Duration::from_millis(300));
+        if v_surv.search_match_status().1 == 0 {
+            top_evicted = true;
+            break;
+        }
+    }
+    assert!(top_evicted, "expected OLD_MARKER_000 to be evicted from top scrollback");
+    assert_eq!(
+        v_surv.copy_selection().as_deref(),
+        Some("SURVIVOR_TAG"),
+        "surviving selection text must not drift after top page eviction"
+    );
+    assert_eq!(v_surv.selection_mode_cursor_viewport(), vp_cursor_before);
+
+    // Empty workspace switch clears Selection Mode and reconciles stale search on return to warm LRU tab.
+    let _ = v_surv.select_workspace("ws_empty".to_string());
+    assert_eq!(v_surv.viewed_tab_id, None);
+    let _ = v_surv.handle_server_frame(WireFrame::PtyOutput {
+        tab_id: "t1".to_string(),
+        seq: next_seq,
+        data: Bytes::from_static(b"\r\nOLD_MARKER_000"),
+    });
+    let _ = v_surv.select_workspace("ws1".to_string());
+    assert!(!v_surv.is_selection_mode_active());
+    assert_eq!(v_surv.search_match_status(), (Some(0), 1, false));
+
+    // Alt-screen switch exits Selection Mode automatically.
+    let _ = v.handle_server_frame_at(
+        WireFrame::PtyOutput {
+            tab_id: "t1".to_string(),
+            seq: 13,
+            data: Bytes::from_static(b"\x1b[?1049h"),
+        },
+        t0 + Duration::from_millis(10),
+    );
+    assert!(!v.is_selection_mode_active());
+}
+
+#[test]
+fn test_c3_command_palette_32pt_scroll_reveal_and_layout_cache_invalidation() {
+    use dorat_core::keybindings::{KeyCode, KeyMods, KeybindingsConfig};
+
+    let cfg = Config {
+        ui_font_size: 32.0,
+        keybindings: KeybindingsConfig::platform_defaults(true),
+        ..Config::default()
+    };
+    let mut v = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
+    let _ = v.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("One"), &["t1"])],
+            tabs: vec![make_tab("t1", "ws1", "One")],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    );
+    let _ = v.build_scene(PlatformChrome::MacOs, 900.0, 560.0, 8.0, 16.0, None).unwrap();
+
+    // 1. Open Command Palette at 32pt UI font size; walk ArrowDown all the way to bottom
+    //    and ArrowUp all the way back to top, verifying active button sits strictly inside scroll_viewport.
+    let _ = v.execute(WindowCommand::CommandPalette);
+    let initial_modal = v
+        .build_scene(PlatformChrome::MacOs, 900.0, 560.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome
+        .modal
+        .expect("palette modal");
+    let total = initial_modal.scroll_buttons.len();
+    assert!(total > 10, "expected full command palette list");
+    assert!(initial_modal.max_scroll() > 0.0, "32pt palette must scroll vertically");
+
+    // Repeated build_scene with same platform/size/dirty_gen preserves exact geometry.
+    let cached_modal = v
+        .build_scene(PlatformChrome::MacOs, 900.0, 560.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome
+        .modal
+        .expect("cached palette modal");
+    assert_eq!(initial_modal.modal_rect, cached_modal.modal_rect);
+    assert_eq!(initial_modal.scroll_y, cached_modal.scroll_y);
+
+    // Switching PlatformChrome invalidates cached layout immediately.
+    let win_chrome = v
+        .build_scene(PlatformChrome::Windows, 900.0, 560.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome;
+    assert!(win_chrome.caption_close.is_some());
+    let mac_chrome = v
+        .build_scene(PlatformChrome::MacOs, 900.0, 560.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome;
+    assert!(mac_chrome.traffic_lights_rect.is_some());
+
+    for step in 1..total {
+        let _ = v.handle_key_down(KeyDownInput {
+            mods: KeyMods::NONE,
+            key: Some(KeyCode::ArrowDown),
+            is_macos: true,
+            is_key_equivalent: false,
+            has_marked_text: false,
+            physical_key: 0,
+            key_input: None,
+        });
+        let modal = v
+            .build_scene(PlatformChrome::MacOs, 900.0, 560.0, 8.0, 16.0, None)
+            .unwrap()
+            .chrome
+            .modal
+            .expect("palette modal down");
+        let vp = modal.scroll_viewport.expect("scroll_viewport");
+        let active_idx = modal
+            .scroll_buttons
+            .iter()
+            .position(|b| b.active)
+            .expect("active button");
+        assert_eq!(active_idx, step);
+        let btn = &modal.scroll_buttons[active_idx];
+        assert!(
+            btn.rect.y >= vp.y - 0.5 && btn.rect.bottom() <= vp.bottom() + 0.5,
+            "ArrowDown step {step}: btn {:?} escaped viewport {:?}",
+            btn.rect,
+            vp
+        );
+    }
+
+    for rev in (0..total - 1).rev() {
+        let _ = v.handle_key_down(KeyDownInput {
+            mods: KeyMods::NONE,
+            key: Some(KeyCode::ArrowUp),
+            is_macos: true,
+            is_key_equivalent: false,
+            has_marked_text: false,
+            physical_key: 0,
+            key_input: None,
+        });
+        let modal = v
+            .build_scene(PlatformChrome::MacOs, 900.0, 560.0, 8.0, 16.0, None)
+            .unwrap()
+            .chrome
+            .modal
+            .expect("palette modal up");
+        let vp = modal.scroll_viewport.expect("scroll_viewport");
+        let active_idx = modal
+            .scroll_buttons
+            .iter()
+            .position(|b| b.active)
+            .expect("active button");
+        assert_eq!(active_idx, rev);
+        let btn = &modal.scroll_buttons[active_idx];
+        assert!(
+            btn.rect.y >= vp.y - 0.5 && btn.rect.bottom() <= vp.bottom() + 0.5,
+            "ArrowUp step {rev}: btn {:?} escaped viewport {:?}",
+            btn.rect,
+            vp
+        );
+    }
+
+    // 2. Wheel scroll clamps cleanly to [0, max_scroll] via cached layout.
+    let m0 = v
+        .build_scene(PlatformChrome::MacOs, 900.0, 560.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome
+        .modal
+        .unwrap();
+    let cx = m0.modal_rect.x + m0.modal_rect.w * 0.5;
+    let cy = m0.modal_rect.y + m0.modal_rect.h * 0.5;
+    assert!(v.handle_modal_scroll(cx, cy, 99999.0));
+    let m_end = v
+        .build_scene(PlatformChrome::MacOs, 900.0, 560.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome
+        .modal
+        .unwrap();
+    assert!((m_end.scroll_y - m_end.max_scroll()).abs() < 0.5);
+    assert!(v.handle_modal_scroll(cx, cy, -99999.0));
+    let m_top = v
+        .build_scene(PlatformChrome::MacOs, 900.0, 560.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome
+        .modal
+        .unwrap();
+    assert!(m_top.scroll_y.abs() < 0.5);
+
+    // 3. ContextMenu workspace submenu wheel scroll clamps to [0, max_submenu_scroll].
+    let mut cfg_sub = Config {
+        language: LanguagePreference::Fixed(Language::En),
+        ..Config::default()
+    };
+    let mut workspaces = Vec::new();
+    let mut tabs = Vec::new();
+    for i in 0..18 {
+        let ws_id = format!("ws{i:02}");
+        if i == 0 {
+            workspaces.push(make_workspace(&ws_id, Some(&format!("WS {i:02}")), &["t1"]));
+            tabs.push(make_tab("t1", &ws_id, "One"));
+        } else {
+            workspaces.push(make_workspace(&ws_id, Some(&format!("WS {i:02}")), &[]));
+        }
+    }
+    let mut v_sub = WindowSessionView::new(ClientKind::LocalDesktop, cfg_sub.clone(), true, None);
+    let _ = v_sub.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces,
+            tabs,
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws00".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    );
+    let s_sub0 = v_sub
+        .build_scene(PlatformChrome::MacOs, 900.0, 320.0, 8.0, 16.0, None)
+        .unwrap();
+    let tab_r = s_sub0.chrome.tabs[0].rect;
+    let _ = v_sub.open_tab_context_menu("t1", tab_r.x + tab_r.w * 0.5, tab_r.y + tab_r.h * 0.5);
+    let s_cm = v_sub
+        .build_scene(PlatformChrome::MacOs, 900.0, 320.0, 8.0, 16.0, None)
+        .unwrap();
+    let cm = s_cm.chrome.context_menu.expect("context menu open");
+    let mv_item = cm
+        .items
+        .iter()
+        .find(|it| matches!(it.action, dorat_client::ContextMenuAction::TabMoveToSubmenu))
+        .expect("TabMoveToSubmenu item");
+    let _ = v_sub.pointer_move(
+        mv_item.rect.x + mv_item.rect.w * 0.5,
+        mv_item.rect.y + mv_item.rect.h * 0.5,
+        Mods::default(),
+    );
+    let s_open = v_sub
+        .build_scene(PlatformChrome::MacOs, 900.0, 320.0, 8.0, 16.0, None)
+        .unwrap();
+    let cm_open = s_open.chrome.context_menu.expect("context menu with submenu");
+    let sub_rect = cm_open.submenu_rect.expect("overflow submenu_rect");
+    let max_sub = cm_open.max_submenu_scroll();
+    assert!(max_sub > 0.5, "expected overflowing workspace submenu, got max={max_sub}");
+    let sx = sub_rect.x + sub_rect.w * 0.5;
+    let sy = sub_rect.y + sub_rect.h * 0.5;
+    assert!(v_sub.handle_modal_scroll(sx, sy, 99999.0));
+    let sub_end = v_sub
+        .build_scene(PlatformChrome::MacOs, 900.0, 320.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome
+        .context_menu
+        .unwrap();
+    assert!((sub_end.submenu_scroll_y - max_sub).abs() < 0.5);
+    assert!(v_sub.handle_modal_scroll(sx, sy, -99999.0));
+    let sub_top = v_sub
+        .build_scene(PlatformChrome::MacOs, 900.0, 320.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome
+        .context_menu
+        .unwrap();
+    assert!(sub_top.submenu_scroll_y.abs() < 0.5);
+
+    // 4. SshHosts Popover wheel scroll clamps cleanly at [0, max_off].
+    cfg_sub.ssh_hosts = (0..25)
+        .map(|i| dorat_core::config::SshHostConfig {
+            title: format!("Host {i:02}"),
+            command: format!("ssh h{i:02}"),
+        })
+        .collect();
+    let mut v_ssh = WindowSessionView::new(ClientKind::LocalDesktop, cfg_sub, true, None);
+    let _ = v_ssh.execute(WindowCommand::ToggleSshPopover);
+    let pop = v_ssh
+        .build_scene(PlatformChrome::MacOs, 900.0, 320.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome
+        .popover
+        .expect("SshHosts popover open");
+    let px = pop.rect.x + pop.rect.w * 0.5;
+    let py = pop.rect.y + pop.rect.h * 0.5;
+    for _ in 0..40 {
+        assert!(v_ssh.handle_modal_scroll(px, py, 100.0));
+    }
+    let max_off = v_ssh.ssh_popover_scroll_offset;
+    assert!(max_off > 0, "expected overflowing SshHosts popover to scroll");
+    assert!(v_ssh.handle_modal_scroll(px, py, 100.0));
+    assert_eq!(v_ssh.ssh_popover_scroll_offset, max_off);
+    for _ in 0..40 {
+        assert!(v_ssh.handle_modal_scroll(px, py, -100.0));
+    }
+    assert_eq!(v_ssh.ssh_popover_scroll_offset, 0);
+}
+
+#[test]
+fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
+    use dorat_client::{NEW_TAB_LONG_PRESS_DELAY, PopoverKind};
+    use dorat_core::config::SshHostConfig;
+    use dorat_core::keybindings::KeyMods;
+
+    let make_view = |is_macos: bool| {
+        let cfg = Config {
+            language: LanguagePreference::Fixed(Language::En),
+            ssh_hosts: vec![SshHostConfig {
+                title: "Prod".to_string(),
+                command: "ssh prod".to_string(),
+            }],
+            smooth_scroll: false,
+            ..Config::default()
+        };
+        let mut v = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
+        v.is_macos = is_macos;
+        let _ = v.handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![make_workspace("ws1", Some("One"), &["t1", "t2", "t3"])],
+                tabs: vec![
+                    make_tab("t1", "ws1", "One"),
+                    make_tab("t2", "ws1", "Two"),
+                    make_tab("t3", "ws1", "Three"),
+                ],
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws1".to_string()),
+                closed_tab_count: 0,
+            })
+            .unwrap(),
+        );
+        let lines = (0..60)
+            .map(|i| format!("line-{i:02} alpha\r\n"))
+            .collect::<String>();
+        let _ = v.handle_server_frame(WireFrame::FormatterSync {
+            tab_id: "t1".to_string(),
+            sync_id: 1,
+            seq: 1,
+            cols: 40,
+            rows: 10,
+            data: Bytes::from(lines),
+        });
+        v.set_viewport_geometry(ViewportGeometry {
+            window_size_pt: (1024.0, 680.0),
+            cell_size_pt: (8.0, 16.0),
+            dpi_scale: 2.0,
+        });
+        v
+    };
+
+    let center = |r: RectF| (r.x + r.w * 0.5, r.y + r.h * 0.5);
+    let reorder_events = |eff: &dorat_client::ViewEffects| -> Vec<(String, usize)> {
+        eff.outbound
+            .iter()
+            .filter_map(|f| match f.parse_client_control().ok().flatten() {
+                Some(ClientControl::ReorderTab {
+                    tab_id, new_index, ..
+                }) => Some((tab_id, new_index)),
+                _ => None,
+            })
+            .collect()
+    };
+    let pty_inputs = |eff: &dorat_client::ViewEffects| -> Vec<String> {
+        eff.outbound
+            .iter()
+            .filter_map(|f| match f {
+                WireFrame::PtyInput { data, .. } => {
+                    Some(String::from_utf8_lossy(data).into_owned())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    let t0 = Instant::now();
+
+    // 1. Live tab drag reorder works identically on BOTH macOS and Windows while moving.
+    for is_macos in [true, false] {
+        let platform = if is_macos {
+            PlatformChrome::MacOs
+        } else {
+            PlatformChrome::Windows
+        };
+        let mut v = make_view(is_macos);
+        let s0 = v
+            .build_scene_at_scaled(platform, 1024.0, 680.0, 2.0, 8.0, 16.0, None, t0)
+            .unwrap();
+        let (x1, y1) = center(s0.chrome.tabs[0].rect);
+        let (x2, y2) = center(s0.chrome.tabs[1].rect);
+        let (x3, y3) = center(s0.chrome.tabs[2].rect);
+
+        let (down_dir, _) = v.pointer_down_at(
+            PointerButtonEvent {
+                x_pt: x1,
+                y_pt: y1,
+                button: MouseButton::Left,
+                mods: Mods::default(),
+                click_count: 1,
+            },
+            t0,
+        );
+        assert_eq!(down_dir.capture, PointerCapture::Capture);
+
+        let (_, m1_eff) = v.pointer_move_at(x2, y2, Mods::default(), t0);
+        assert_eq!(reorder_events(&m1_eff), vec![("t1".to_string(), 1)]);
+        let (_, m1_dup) = v.pointer_move_at(x2, y2, Mods::default(), t0);
+        assert!(reorder_events(&m1_dup).is_empty(), "same slot must not re-emit");
+
+        let (_, m2_eff) = v.pointer_move_at(x3, y3, Mods::default(), t0);
+        assert_eq!(reorder_events(&m2_eff), vec![("t1".to_string(), 2)]);
+        let s_after = v
+            .build_scene_at_scaled(platform, 1024.0, 680.0, 2.0, 8.0, 16.0, None, t0)
+            .unwrap();
+        let ids: Vec<&str> = s_after
+            .chrome
+            .tabs
+            .iter()
+            .map(|t| t.tab_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["t2", "t3", "t1"]);
+
+        // Spec SMF-5: stale in-flight StateSnapshot echoing the earlier drag step (t2, t1, t3)
+        // must NOT bounce the actively dragged tab back while the drag is still live.
+        let mut stale_ws = v.workspaces.clone();
+        stale_ws[0].tab_ids = vec!["t2".into(), "t1".into(), "t3".into()];
+        let _ = v.handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: stale_ws,
+                tabs: v.tabs.values().cloned().collect(),
+                tab_sizes: v.tab_sizes.clone(),
+                active_workspace_id: v.viewed_workspace_id.clone(),
+                closed_tab_count: 0,
+            })
+            .unwrap(),
+        );
+        let s_stale = v
+            .build_scene_at_scaled(platform, 1024.0, 680.0, 2.0, 8.0, 16.0, None, t0)
+            .unwrap();
+        let ids_after_stale: Vec<&str> = s_stale
+            .chrome
+            .tabs
+            .iter()
+            .map(|t| t.tab_id.as_str())
+            .collect();
+        assert_eq!(
+            ids_after_stale,
+            vec!["t2", "t3", "t1"],
+            "stale snapshot during active drag must preserve dragged tab position"
+        );
+
+        let (up_dir, _) = v.pointer_up_at(
+            PointerButtonEvent {
+                x_pt: x3,
+                y_pt: y3,
+                button: MouseButton::Left,
+                mods: Mods::default(),
+                click_count: 1,
+            },
+            t0,
+        );
+        assert_eq!(up_dir.capture, PointerCapture::Release);
+    }
+
+    // 2. RightClick (both platforms), macOS Ctrl+LeftClick, double-click rename, and WindowDrag ops.
+    for is_macos in [true, false] {
+        let platform = if is_macos {
+            PlatformChrome::MacOs
+        } else {
+            PlatformChrome::Windows
+        };
+        let mut v = make_view(is_macos);
+        let s = v
+            .build_scene_at_scaled(platform, 1024.0, 680.0, 2.0, 8.0, 16.0, None, t0)
+            .unwrap();
+        let (tx, ty) = center(s.chrome.tabs[1].rect);
+        let (dx, dy) = center(s.chrome.drag_gap_rect);
+
+        let (r_dir, _) = v.pointer_down_at(
+            PointerButtonEvent {
+                x_pt: tx,
+                y_pt: ty,
+                button: MouseButton::Right,
+                mods: Mods::default(),
+                click_count: 1,
+            },
+            t0,
+        );
+        assert_eq!(r_dir.capture, PointerCapture::None);
+        assert!(
+            v.build_scene_at_scaled(platform, 1024.0, 680.0, 2.0, 8.0, 16.0, None, t0)
+                .unwrap()
+                .chrome
+                .context_menu
+                .is_some()
+        );
+
+        let mut v2 = make_view(is_macos);
+        let _ = v2.build_scene_at_scaled(platform, 1024.0, 680.0, 2.0, 8.0, 16.0, None, t0);
+        let (c_dir, _) = v2.pointer_down_at(
+            PointerButtonEvent {
+                x_pt: tx,
+                y_pt: ty,
+                button: MouseButton::Left,
+                mods: Mods(Mods::CTRL),
+                click_count: 1,
+            },
+            t0,
+        );
+        let has_menu = v2
+            .build_scene_at_scaled(platform, 1024.0, 680.0, 2.0, 8.0, 16.0, None, t0)
+            .unwrap()
+            .chrome
+            .context_menu
+            .is_some();
+        assert_eq!(has_menu, is_macos);
+        if is_macos {
+            assert_eq!(c_dir.capture, PointerCapture::None);
+        }
+
+        let mut v3 = make_view(is_macos);
+        let _ = v3.build_scene_at_scaled(platform, 1024.0, 680.0, 2.0, 8.0, 16.0, None, t0);
+        let (d_dir, _) = v3.pointer_down_at(
+            PointerButtonEvent {
+                x_pt: tx,
+                y_pt: ty,
+                button: MouseButton::Left,
+                mods: Mods::default(),
+                click_count: 2,
+            },
+            t0,
+        );
+        assert_eq!(d_dir.capture, PointerCapture::None);
+        assert!(
+            v3.build_scene_at_scaled(platform, 1024.0, 680.0, 2.0, 8.0, 16.0, None, t0)
+                .unwrap()
+                .chrome
+                .inline_tab_rename
+                .is_some()
+        );
+
+        let (wd1, _) = v3.pointer_down_at(
+            PointerButtonEvent {
+                x_pt: dx,
+                y_pt: dy,
+                button: MouseButton::Left,
+                mods: Mods::default(),
+                click_count: 1,
+            },
+            t0,
+        );
+        let (wd2, _) = v3.pointer_down_at(
+            PointerButtonEvent {
+                x_pt: dx,
+                y_pt: dy,
+                button: MouseButton::Left,
+                mods: Mods::default(),
+                click_count: 2,
+            },
+            t0,
+        );
+        if is_macos {
+            assert_eq!(wd1.window_op, Some(PointerWindowOp::BeginWindowDrag));
+            assert_eq!(wd2.window_op, Some(PointerWindowOp::ZoomWindow));
+        } else {
+            assert_eq!(wd1.window_op, None);
+            assert_eq!(wd2.window_op, None);
+        }
+    }
+
+    // 3. `+` button short press creates tab, >=350ms opens SshHosts, drag-out cancels.
+    let mut vp = make_view(true);
+    let sp = vp
+        .build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, t0)
+        .unwrap();
+    let (nx, ny) = center(sp.chrome.new_tab_button.rect);
+    let (dx, dy) = center(sp.chrome.drag_gap_rect);
+    let (nt_down, _) = vp.pointer_down_at(
+        PointerButtonEvent {
+            x_pt: nx,
+            y_pt: ny,
+            button: MouseButton::Left,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0,
+    );
+    assert_eq!(nt_down.capture, PointerCapture::Capture);
+    assert!(nt_down.wake_animation);
+    let (nt_up, nt_eff) = vp.pointer_up_at(
+        PointerButtonEvent {
+            x_pt: nx,
+            y_pt: ny,
+            button: MouseButton::Left,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0 + Duration::from_millis(120),
+    );
+    assert_eq!(nt_up.capture, PointerCapture::Release);
+    assert!(
+        nt_eff
+            .outbound
+            .iter()
+            .any(|f| matches!(f.parse_client_control().ok().flatten(), Some(ClientControl::CreateTab { .. })))
+    );
+
+    let _ = vp.pointer_down_at(
+        PointerButtonEvent {
+            x_pt: nx,
+            y_pt: ny,
+            button: MouseButton::Left,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0,
+    );
+    let _ = vp.pointer_move_at(dx, dy, Mods::default(), t0 + Duration::from_millis(50));
+    let _ = vp.tick_modal_timers_at(t0 + Duration::from_millis(400));
+    assert!(
+        vp.build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, t0)
+            .unwrap()
+            .chrome
+            .popover
+            .is_none()
+    );
+    let _ = vp.pointer_up_at(
+        PointerButtonEvent {
+            x_pt: dx,
+            y_pt: dy,
+            button: MouseButton::Left,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0 + Duration::from_millis(410),
+    );
+
+    let _ = vp.pointer_down_at(
+        PointerButtonEvent {
+            x_pt: nx,
+            y_pt: ny,
+            button: MouseButton::Left,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0,
+    );
+    let _ = vp.tick_modal_timers_at(t0 + NEW_TAB_LONG_PRESS_DELAY);
+    assert!(
+        vp.build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, t0)
+            .unwrap()
+            .chrome
+            .popover
+            .is_some_and(|p| p.kind == PopoverKind::SshHosts)
+    );
+    // Clicking terminal dismisses popover and unfocuses search bar while keeping highlights.
+    let _ = vp.pointer_up_at(
+        PointerButtonEvent {
+            x_pt: nx,
+            y_pt: ny,
+            button: MouseButton::Left,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0 + NEW_TAB_LONG_PRESS_DELAY,
+    );
+    let (term_x, term_y) = center(sp.chrome.terminal_viewport);
+    let _ = vp.pointer_down_at(
+        PointerButtonEvent {
+            x_pt: term_x,
+            y_pt: term_y,
+            button: MouseButton::Left,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0,
+    );
+    let _ = vp.pointer_up_at(
+        PointerButtonEvent {
+            x_pt: term_x,
+            y_pt: term_y,
+            button: MouseButton::Left,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0,
+    );
+    assert!(
+        vp.build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, t0)
+            .unwrap()
+            .chrome
+            .popover
+            .is_none()
+    );
+    let _ = vp.execute(WindowCommand::Find);
+    assert!(vp.handle_text_commit("alpha"));
+    assert!(vp.is_search_bar_focused());
+    assert!(vp.search_match_status().1 > 0);
+    let _ = vp.pointer_down_at(
+        PointerButtonEvent {
+            x_pt: term_x,
+            y_pt: term_y,
+            button: MouseButton::Left,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0,
+    );
+    assert!(!vp.is_search_bar_focused());
+    assert!(vp.is_search_bar_visible());
+    assert!(vp.search_match_status().1 > 0);
+    let _ = vp.pointer_cancel_at(t0);
+
+    // 4. Retina 2x: build_scene_at_scaled + mouse encoding never mutate viewport_geometry or 2x-offset.
+    let mut vr = make_view(true);
+    let geom_before = vr.viewport_geometry();
+    let sr = vr
+        .build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, t0)
+        .unwrap();
+    assert_eq!(vr.viewport_geometry(), geom_before);
+    let origin_pt = sr.terminal_snapped_grid.origin_pt();
+    let cell_w_pt = sr.terminal_snapped_grid.cell_w_px / 2.0;
+    let cell_h_pt = sr.terminal_snapped_grid.cell_h_px / 2.0;
+    let _ = vr.handle_server_frame(WireFrame::PtyOutput {
+        tab_id: "t1".to_string(),
+        seq: 2,
+        data: Bytes::from_static(b"\x1b[?1000h\x1b[?1006h"),
+    });
+    let click_x = origin_pt.0 + 3.5 * cell_w_pt;
+    let click_y = origin_pt.1 + 2.5 * cell_h_pt;
+    let (r_dir, r_eff) = vr.pointer_down_at(
+        PointerButtonEvent {
+            x_pt: click_x,
+            y_pt: click_y,
+            button: MouseButton::Left,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0,
+    );
+    assert_eq!(r_dir.capture, PointerCapture::Capture);
+    assert_eq!(pty_inputs(&r_eff), vec!["\x1b[<0;4;3M".to_string()]);
+    assert_eq!(vr.viewport_geometry(), geom_before);
+
+    // 4b. Retina 2x right-click on active selection anchors ContextMenu at logical pt (not 2x px!).
+    let mut v_sel = make_view(true);
+    let s_sel = v_sel
+        .build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, t0)
+        .unwrap();
+    let _ = v_sel.execute(WindowCommand::SelectAll);
+    let sel_origin = s_sel.terminal_snapped_grid.origin_pt();
+    let sel_x = sel_origin.0 + 4.5 * (s_sel.terminal_snapped_grid.cell_w_px / 2.0);
+    let sel_y = sel_origin.1 + 3.5 * (s_sel.terminal_snapped_grid.cell_h_px / 2.0);
+    let _ = v_sel.pointer_down_at(
+        PointerButtonEvent {
+            x_pt: sel_x,
+            y_pt: sel_y,
+            button: MouseButton::Right,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0,
+    );
+    let cm_sel = v_sel
+        .build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, t0)
+        .unwrap()
+        .chrome
+        .context_menu
+        .expect("selection context menu open");
+    assert!(
+        (cm_sel.rect.x - sel_x).abs() <= 4.0 && (cm_sel.rect.y - sel_y).abs() <= 4.0,
+        "Retina 2x selection context menu drifted from logical ({sel_x}, {sel_y}) to {:?}",
+        cm_sel.rect
+    );
+
+    // 5. Discrete wheel: exact 1 notch -> 1 WheelUp event in mouse-tracking mode; pointer_cancel releases.
+    let (_, w_part) = vr.pointer_scroll_at(
+        PointerScrollEvent {
+            x_pt: click_x,
+            y_pt: click_y,
+            mods: Mods::default(),
+            modal_delta_y_pt: 0.0,
+            smooth_delta_px: None,
+            discrete_notches_delta: 0.5,
+            lines_per_notch: 3,
+        },
+        t0,
+    );
+    assert!(pty_inputs(&w_part).is_empty());
+    let (_, w_full) = vr.pointer_scroll_at(
+        PointerScrollEvent {
+            x_pt: click_x,
+            y_pt: click_y,
+            mods: Mods::default(),
+            modal_delta_y_pt: 0.0,
+            smooth_delta_px: None,
+            discrete_notches_delta: 0.5,
+            lines_per_notch: 3,
+        },
+        t0,
+    );
+    assert_eq!(pty_inputs(&w_full), vec!["\x1b[<64;4;3M".to_string()]);
+    let (cancel_dir, cancel_eff) = vr.pointer_cancel_at(t0);
+    assert_eq!(cancel_dir.capture, PointerCapture::Release);
+    assert!(
+        pty_inputs(&cancel_eff)
+            .iter()
+            .any(|s| s.starts_with("\x1b[<0;") && s.ends_with('m')),
+        "pointer_cancel while terminal captured must emit release: {:?}",
+        pty_inputs(&cancel_eff)
+    );
+
+    // 5b. Right-button TUI press + pointer_cancel emits Right release (button 2), never Left (0);
+    //     dragging outside the viewport and releasing still emits paired TUI release.
+    let (_, r_down) = vr.pointer_down_at(
+        PointerButtonEvent {
+            button: MouseButton::Right,
+            x_pt: click_x,
+            y_pt: click_y,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0,
+    );
+    assert_eq!(pty_inputs(&r_down), vec!["\x1b[<2;4;3M".to_string()]);
+    let (_, r_cancel) = vr.pointer_cancel_at(t0);
+    assert_eq!(
+        pty_inputs(&r_cancel),
+        vec!["\x1b[<2;4;3m".to_string()],
+        "cancelling Right press must emit Right release, not Left"
+    );
+
+    let (_, oob_down) = vr.pointer_down_at(
+        PointerButtonEvent {
+            button: MouseButton::Middle,
+            x_pt: click_x,
+            y_pt: click_y,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0,
+    );
+    assert_eq!(pty_inputs(&oob_down), vec!["\x1b[<1;4;3M".to_string()]);
+    let (_, oob_up) = vr.pointer_up_at(
+        PointerButtonEvent {
+            button: MouseButton::Middle,
+            x_pt: -50.0,
+            y_pt: -50.0,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0,
+    );
+    assert!(
+        pty_inputs(&oob_up)
+            .iter()
+            .any(|s| s.starts_with("\x1b[<1;") && s.ends_with('m')),
+        "out-of-bounds release must still pair with TUI Middle press: {:?}",
+        pty_inputs(&oob_up)
+    );
+
+    // 5c. Pressing an explicit URL and cancelling via pointer_cancel_at must NEVER open the URL.
+    let mut vu = make_view(true);
+    let _ = vu.handle_server_frame(WireFrame::PtyOutput {
+        tab_id: "t1".into(),
+        seq: 2,
+        data: Bytes::from_static(b"\x1b[2J\x1b[H\x1b]8;;https://example.com/cancel\x1b\\CLICKME\x1b]8;;\x1b\\\r\n"),
+    });
+    let su = vu
+        .build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, t0)
+        .unwrap();
+    let uvp = su.chrome.terminal_viewport;
+    let url_x = uvp.x + 2.0 * 8.0 + 4.0;
+    let url_y = uvp.y + 4.0 + 8.0;
+    let _ = vu.pointer_down_at(
+        PointerButtonEvent {
+            button: MouseButton::Left,
+            x_pt: url_x,
+            y_pt: url_y,
+            mods: Mods(Mods::SUPER),
+            click_count: 1,
+        },
+        t0,
+    );
+    let (_, url_cancel_eff) = vu.pointer_cancel_at(t0);
+    assert!(
+        !url_cancel_eff
+            .actions
+            .iter()
+            .any(|a| matches!(a, ClientAction::OpenExternalUrl(_) | ClientAction::OpenLocalPath(_))),
+        "pointer_cancel must not open a pending URL click: {:?}",
+        url_cancel_eff.actions
+    );
+
+    // 5d. Async attachment paste into PTY is blocked while Search Bar is focused or Selection Mode is active.
+    let _ = vu.execute(WindowCommand::Find);
+    assert!(
+        vu.encode_paste_for_tab("t1", "/tmp/a.png").is_none(),
+        "focused Search Bar must block async attachment paste to PTY"
+    );
+    let mut vsel = make_view(true);
+    let _ = vsel.execute(WindowCommand::ToggleSelectionMode);
+    assert!(
+        vsel.encode_paste_for_tab("t1", "/tmp/a.png").is_none(),
+        "Selection Mode must block async attachment paste to PTY"
+    );
+    let _ = vsel.execute(WindowCommand::ToggleSelectionMode);
+    assert!(
+        vsel.encode_paste_for_tab("t1", "/tmp/a.png").is_some(),
+        "exiting Selection Mode re-enables attachment paste to PTY"
+    );
+
+    // 5e. Spec SMF-1: idle pointer_cancel (Win32 WM_CAPTURECHANGED after normal ReleaseCapture)
+    //     must NOT wipe left_click_tracker, so double-click word selection still works.
+    let mut vdbl = make_view(false);
+    let _ = vdbl.handle_server_frame(WireFrame::PtyOutput {
+        tab_id: "t1".into(),
+        seq: 2,
+        data: Bytes::from_static(b"\x1b[2J\x1b[Hhello world\r\n"),
+    });
+    let sdbl = vdbl
+        .build_scene_at_scaled(PlatformChrome::Windows, 1024.0, 680.0, 2.0, 8.0, 16.0, None, t0)
+        .unwrap();
+    let dvp = sdbl.chrome.terminal_viewport;
+    let hx = dvp.x + 1.0 * 8.0 + 4.0;
+    let hy = dvp.y + 4.0 + 8.0;
+    let _ = vdbl.pointer_down_at(
+        PointerButtonEvent {
+            button: MouseButton::Left,
+            x_pt: hx,
+            y_pt: hy,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0,
+    );
+    let (up1_dir, _) = vdbl.pointer_up_at(
+        PointerButtonEvent {
+            button: MouseButton::Left,
+            x_pt: hx,
+            y_pt: hy,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0 + Duration::from_millis(20),
+    );
+    assert_eq!(up1_dir.capture, PointerCapture::Release);
+    // Simulate synchronous Win32 WM_CAPTURECHANGED triggered by ReleaseCapture().
+    let _ = vdbl.pointer_cancel_at(t0 + Duration::from_millis(20));
+    let _ = vdbl.pointer_down_at(
+        PointerButtonEvent {
+            button: MouseButton::Left,
+            x_pt: hx,
+            y_pt: hy,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0 + Duration::from_millis(120),
+    );
+    let _ = vdbl.pointer_up_at(
+        PointerButtonEvent {
+            button: MouseButton::Left,
+            x_pt: hx,
+            y_pt: hy,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0 + Duration::from_millis(140),
+    );
+    assert_eq!(
+        vdbl.copy_selection().as_deref(),
+        Some("hello"),
+        "double-click across Win32 ReleaseCapture->WM_CAPTURECHANGED must select word"
+    );
+
+    // 5f. Spec SMF-3 & SMF-7: `+` press closing existing Popover invalidates dirty_gen,
+    //     and releasing at >= 350ms before timer tick opens SshHosts instead of CreateTab.
+    let mut vplus = make_view(false);
+    let sp0 = vplus
+        .build_scene_at_scaled(PlatformChrome::Windows, 1024.0, 680.0, 1.0, 8.0, 16.0, None, t0)
+        .unwrap();
+    let (ws_x, ws_y) = center(sp0.chrome.workspace_button.rect);
+    let (plus_x, plus_y) = center(sp0.chrome.new_tab_button.rect);
+    let _ = vplus.pointer_down_at(
+        PointerButtonEvent {
+            button: MouseButton::Left,
+            x_pt: ws_x,
+            y_pt: ws_y,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0,
+    );
+    let _ = vplus
+        .build_scene_at_scaled(PlatformChrome::Windows, 1024.0, 680.0, 1.0, 8.0, 16.0, None, t0)
+        .unwrap();
+    let gen_before_plus = vplus.dirty_gen();
+    let _ = vplus.pointer_down_at(
+        PointerButtonEvent {
+            button: MouseButton::Left,
+            x_pt: plus_x,
+            y_pt: plus_y,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0,
+    );
+    assert!(
+        vplus.dirty_gen() > gen_before_plus,
+        "`+` press closing open Workspace popover must bump dirty_gen"
+    );
+    let sp_after = vplus
+        .build_scene_at_scaled(PlatformChrome::Windows, 1024.0, 680.0, 1.0, 8.0, 16.0, None, t0)
+        .unwrap();
+    assert!(sp_after.chrome.popover.is_none());
+    // Release at +351ms without ticking timers first: must open SshHosts, NOT CreateTab.
+    let (_, late_up_eff) = vplus.pointer_up_at(
+        PointerButtonEvent {
+            button: MouseButton::Left,
+            x_pt: plus_x,
+            y_pt: plus_y,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0 + Duration::from_millis(351),
+    );
+    assert!(
+        late_up_eff.outbound.is_empty(),
+        "releasing `+` at >=350ms must not emit CreateTab"
+    );
+    assert!(
+        vplus
+            .build_scene_at_scaled(PlatformChrome::Windows, 1024.0, 680.0, 1.0, 8.0, 16.0, None, t0)
+            .unwrap()
+            .chrome
+            .popover
+            .is_some_and(|p| p.kind == PopoverKind::SshHosts),
+        "releasing `+` at >=350ms before timer tick must open SshHosts popover"
+    );
+
+    // 5g. Spec SMF-4: clicking modal backdrop over a mouse-tracking TUI must NOT leak Release.
+    let _ = vr.execute(WindowCommand::CommandPalette);
+    let (_, bd_down) = vr.pointer_down_at(
+        PointerButtonEvent {
+            button: MouseButton::Left,
+            x_pt: click_x,
+            y_pt: click_y,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0,
+    );
+    let (_, bd_up) = vr.pointer_up_at(
+        PointerButtonEvent {
+            button: MouseButton::Left,
+            x_pt: click_x,
+            y_pt: click_y,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0,
+    );
+    assert!(pty_inputs(&bd_down).is_empty());
+    assert!(
+        pty_inputs(&bd_up).is_empty(),
+        "mouse-up after dismissing modal backdrop must not leak Release to TUI: {:?}",
+        pty_inputs(&bd_up)
+    );
+
+    // 5h. Spec SMF-6: TextInput in focused Search Bar suppresses Kitty Release even if
+    //     focus moves to terminal before physical keyUp.
+    let mut vk = make_view(true);
+    let _ = vk.handle_server_frame(WireFrame::PtyOutput {
+        tab_id: "t1".into(),
+        seq: 2,
+        data: Bytes::from_static(b"\x1b[>3u"),
+    });
+    let sk = vk
+        .build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, t0)
+        .unwrap();
+    let (kx, ky) = center(sk.chrome.terminal_viewport);
+    let _ = vk.execute(WindowCommand::Find);
+    let (ti_out, _) = vk.handle_key_down_at(
+        KeyDownInput {
+            key: Some(dorat_core::keybindings::KeyCode::Char('a')),
+            mods: KeyMods::NONE,
+            is_macos: true,
+            is_key_equivalent: false,
+            has_marked_text: false,
+            physical_key: 65,
+            key_input: Some(KeyInput {
+                action: KeyAction::Press,
+                key: 65,
+                mods: Mods(0),
+                consumed_mods: Mods(0),
+                composing: false,
+                utf8: "a".to_string(),
+                unshifted_codepoint: 'a' as u32,
+            }),
+        },
+        t0,
+    );
+    assert_eq!(ti_out, KeyOutcome::TextInput);
+    assert!(vk.handle_text_commit("a"));
+    // Click terminal (unfocus Search Bar) before physical key-up.
+    let _ = vk.pointer_down_at(
+        PointerButtonEvent {
+            button: MouseButton::Left,
+            x_pt: kx,
+            y_pt: ky,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0,
+    );
+    let _ = vk.pointer_up_at(
+        PointerButtonEvent {
+            button: MouseButton::Left,
+            x_pt: kx,
+            y_pt: ky,
+            mods: Mods::default(),
+            click_count: 1,
+        },
+        t0,
+    );
+    let keyup_eff = vk.handle_key_up(KeyInput {
+        action: KeyAction::Release,
+        key: 65,
+        mods: Mods(0),
+        consumed_mods: Mods(0),
+        composing: false,
+        utf8: String::new(),
+        unshifted_codepoint: 'a' as u32,
+    });
+    assert!(
+        pty_inputs(&keyup_eff).is_empty(),
+        "KeyUp for SearchBar TextInput after focus change must not leak Kitty Release: {:?}",
+        pty_inputs(&keyup_eff)
+    );
+
+    // 5i. Spec SMF-8: editing Search Bar with no viewed tab still bumps dirty_gen.
+    let mut vempty = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    let _ = vempty.execute(WindowCommand::Find);
+    let empty_gen_before = vempty.dirty_gen();
+    assert!(vempty.handle_text_commit("abc"));
+    assert!(
+        vempty.dirty_gen() > empty_gen_before,
+        "Search Bar edit with no viewed replica must still bump dirty_gen"
+    );
+
+    // 6. Scroll priority: non-terminal clears accum, non-mouse fallback scrolls 3 lines, smooth sets wake_animation, modal intercepts first.
+    let mut vs = make_view(false);
+    let ss = vs
+        .build_scene_at_scaled(PlatformChrome::Windows, 1024.0, 680.0, 1.0, 8.0, 16.0, None, t0)
+        .unwrap();
+    let (tx, ty) = center(ss.chrome.terminal_viewport);
+    let (bar_x, bar_y) = center(ss.chrome.drag_gap_rect);
+    let _ = vs.pointer_scroll_at(
+        PointerScrollEvent {
+            x_pt: tx,
+            y_pt: ty,
+            mods: Mods::default(),
+            modal_delta_y_pt: 0.0,
+            smooth_delta_px: None,
+            discrete_notches_delta: 0.6,
+            lines_per_notch: 3,
+        },
+        t0,
+    );
+    // Moving wheel onto top bar clears accumulator.
+    let _ = vs.pointer_scroll_at(
+        PointerScrollEvent {
+            x_pt: bar_x,
+            y_pt: bar_y,
+            mods: Mods::default(),
+            modal_delta_y_pt: 0.0,
+            smooth_delta_px: None,
+            discrete_notches_delta: 0.0,
+            lines_per_notch: 3,
+        },
+        t0,
+    );
+    let _ = vs.pointer_scroll_at(
+        PointerScrollEvent {
+            x_pt: tx,
+            y_pt: ty,
+            mods: Mods::default(),
+            modal_delta_y_pt: 0.0,
+            smooth_delta_px: None,
+            discrete_notches_delta: 0.5,
+            lines_per_notch: 3,
+        },
+        t0,
+    );
+    assert_eq!(vs.viewed_tab_scroll_offset(), 0);
+    let _ = vs.pointer_scroll_at(
+        PointerScrollEvent {
+            x_pt: tx,
+            y_pt: ty,
+            mods: Mods::default(),
+            modal_delta_y_pt: 0.0,
+            smooth_delta_px: None,
+            discrete_notches_delta: 0.5,
+            lines_per_notch: 3,
+        },
+        t0,
+    );
+    assert_eq!(vs.viewed_tab_scroll_offset(), 3);
+
+    // Smooth scroll wakes animation.
+    let mut cfg_smooth = vs.local_config.clone();
+    cfg_smooth.smooth_scroll = true;
+    vs.update_local_config(cfg_smooth);
+    let (sm_dir, _) = vs.pointer_scroll_at(
+        PointerScrollEvent {
+            x_pt: tx,
+            y_pt: ty,
+            mods: Mods::default(),
+            modal_delta_y_pt: 0.0,
+            smooth_delta_px: Some((-32.0, false)),
+            discrete_notches_delta: 0.0,
+            lines_per_notch: 3,
+        },
+        t0,
+    );
+    assert!(sm_dir.wake_animation);
+
+    // Command Palette modal intercepts scroll before terminal.
+    let _ = vs.execute(WindowCommand::CommandPalette);
+    let off_before_modal = vs.viewed_tab_scroll_offset();
+    let sm = vs
+        .build_scene_at_scaled(PlatformChrome::Windows, 1024.0, 680.0, 1.0, 8.0, 16.0, None, t0)
+        .unwrap();
+    let (mx, my) = center(sm.chrome.modal.as_ref().unwrap().modal_rect);
+    let _ = vs.pointer_scroll_at(
+        PointerScrollEvent {
+            x_pt: mx,
+            y_pt: my,
+            mods: Mods::default(),
+            modal_delta_y_pt: 120.0,
+            smooth_delta_px: Some((64.0, true)),
+            discrete_notches_delta: 2.0,
+            lines_per_notch: 3,
+        },
+        t0,
+    );
+    assert_eq!(vs.viewed_tab_scroll_offset(), off_before_modal);
+    assert!(
+        vs.build_scene_at_scaled(PlatformChrome::Windows, 1024.0, 680.0, 1.0, 8.0, 16.0, None, t0)
+            .unwrap()
+            .chrome
+            .modal
+            .unwrap()
+            .scroll_y
+            > 0.0
+    );
+    let _ = KeyMods::NONE;
 }

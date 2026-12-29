@@ -13,8 +13,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use dorat_client::{
-    ChromeLayout, ChromeViewState, ClientRuntime, Endpoint, HitTarget, KeyDownInput, KeyOutcome,
-    PlatformChrome, SceneFrame, SnappedGrid, TopBarMetrics, ViewportGeometry, WindowCommand,
+    ChromeLayout, ClientRuntime, ClipboardPayload, Endpoint, KeyDownInput, KeyOutcome,
+    PlatformChrome, PointerButtonEvent, PointerCapture, PointerDirective, PointerScrollEvent,
+    SceneFrame, TopBarMetrics, ViewportGeometry, WindowCommand,
 };
 use dorat_core::attachment::{MAX_CLIPBOARD_RAW_BYTES, MAX_DROP_BATCH_FILES};
 use dorat_core::config::{Config, PowerSavingMode, load_config_lenient};
@@ -25,7 +26,7 @@ use dorat_core::power::{PowerPolicyState, PowerTier};
 use dorat_core::protocol::ClientKind;
 use dorat_core::security::NormalizedRemoteUrl;
 use dorat_core::theme::resolve_theme_spec;
-use dorat_vt::{KeyAction, KeyInput, Mods, MouseAction, MouseButton, MouseInput};
+use dorat_vt::{KeyAction, KeyInput, Mods, MouseButton};
 use windows::Win32::Foundation::{
     GlobalFree, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
@@ -55,8 +56,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT, CreateIconFromResourceEx, CreateWindowExW,
-    DefWindowProcW, DestroyIcon, DestroyWindow, GWLP_USERDATA, GetClientRect, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IMAGE_ICON,
+    DefWindowProcW, DestroyIcon, DestroyWindow, GWL_STYLE, GWLP_USERDATA, GetClientRect,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HICON, ICON_BIG,
+    ICON_SMALL, IDC_ARROW, IDC_HAND, IMAGE_ICON,
     IsIconic, IsWindowVisible, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW,
     MB_OK, MINMAXINFO, MONITORINFOF_PRIMARY, NCCALCSIZE_PARAMS, PBT_APMPOWERSTATUSCHANGE,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage, RegisterClassExW,
@@ -64,8 +66,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SIZE_MINIMIZED, SIZE_RESTORED, SM_CXICON, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXSMICON,
     SM_CYICON, SM_CYSIZEFRAME, SM_CYSMICON, SPI_GETWHEELSCROLLLINES, SW_MAXIMIZE, SW_MINIMIZE,
     SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SYSTEM_METRICS_INDEX, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SWP_NOOWNERZORDER, SWP_NOZORDER, SYSTEM_METRICS_INDEX, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPlacement,
+    SetWindowPos, ShowWindow,
     SystemParametersInfoW, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR,
     WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
     WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
@@ -74,7 +77,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
     WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
     WM_SETICON, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    WNDCLASSEXW, WINDOWPLACEMENT, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW,
+    WS_POPUP,
 };
 use windows::core::{BOOL, HRESULT, PCSTR, PCWSTR, s, w};
 
@@ -896,7 +900,7 @@ type LocalSwitchResultQueue = Arc<Mutex<Vec<(u64, Result<Endpoint, String>)>>>;
 
 enum KeyDeferred {
     None,
-    PasteClipboard { text_only: bool },
+    PasteClipboard { escaped: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -944,15 +948,11 @@ struct WindowState {
     geometry_flushed_on_close: bool,
     quit_confirmed: bool,
     last_normal_rect: Option<(f64, f64, f64, f64)>,
+    fullscreen_placement: Option<(isize, WINDOWPLACEMENT)>,
 
     last_chrome: ChromeLayout,
-    last_snapped_grid: SnappedGrid,
     last_cursor_dip: (f32, f32, f32, f32),
-    last_mouse_px: (f32, f32),
     in_size_move: bool,
-    mouse_buttons_down: u8,
-    terminal_mouse_captured: bool,
-    new_tab_press_captured: bool,
     pressed_caption_btn: Option<isize>,
     tracking_nc_mouse: bool,
     tracking_client_mouse: bool,
@@ -962,23 +962,17 @@ struct WindowState {
     suppress_next_char: bool,
     last_keydown_ghostty: i32,
     last_keydown_unshifted: u32,
-    wheel_accum: i32,
-    dragging_tab_id: Option<String>,
 }
 
 impl WindowState {
     fn new(opts: GuiLaunchOpts, config: Config) -> Self {
         let power_saving_mode = config.power_saving_mode;
         let topbar_metrics = TopBarMetrics::for_ui_font_size(config.ui_font_size, false);
-        let default_chrome = ChromeLayout::compute(
+        let default_chrome = ChromeLayout::initial(
             PlatformChrome::Windows,
             DEFAULT_WIN_W_DIP,
             DEFAULT_WIN_H_DIP,
-            &ChromeViewState {
-                config: config.clone(),
-                metrics: topbar_metrics,
-                ..ChromeViewState::default()
-            },
+            config.ui_font_size,
         );
         Self {
             opts,
@@ -1014,14 +1008,10 @@ impl WindowState {
             geometry_flushed_on_close: false,
             quit_confirmed: false,
             last_normal_rect: None,
+            fullscreen_placement: None,
             last_chrome: default_chrome,
-            last_snapped_grid: SnappedGrid::default(),
             last_cursor_dip: (0.0, topbar_metrics.height_pt, 8.0, 16.0),
-            last_mouse_px: (0.0, 0.0),
             in_size_move: false,
-            mouse_buttons_down: 0,
-            terminal_mouse_captured: false,
-            new_tab_press_captured: false,
             pressed_caption_btn: None,
             tracking_nc_mouse: false,
             tracking_client_mouse: false,
@@ -1030,8 +1020,6 @@ impl WindowState {
             suppress_next_char: false,
             last_keydown_ghostty: 0,
             last_keydown_unshifted: 0,
-            wheel_accum: 0,
-            dragging_tab_id: None,
         }
     }
 
@@ -1046,7 +1034,7 @@ impl WindowState {
             return None;
         }
         let is_maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
-        if !is_maximized && !self.minimized {
+        if self.fullscreen_placement.is_none() && !is_maximized && !self.minimized {
             let mut rc = RECT::default();
             if unsafe { GetWindowRect(self.hwnd, &mut rc) }.is_ok() {
                 let w = f64::from(rc.right - rc.left);
@@ -1619,7 +1607,6 @@ impl WindowState {
         let _ = self.coord.on_timer(TimerKind::SyncHold, None, None);
 
         self.last_chrome = scene.chrome.clone();
-        self.last_snapped_grid = scene.terminal_snapped_grid;
         self.update_cursor_anchor_from_scene(&scene);
 
         if self.renderer.is_none() && !self.rebuild_renderer() {
@@ -1782,7 +1769,7 @@ impl WindowState {
 
         let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
         let is_maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
-        if is_maximized {
+        if is_maximized && self.fullscreen_placement.is_none() {
             let raw = params.rgrc[0];
             let proposed = WinRect::new(raw.left, raw.top, raw.right, raw.bottom);
 
@@ -1849,7 +1836,7 @@ impl WindowState {
             client_y,
             win_w_dip,
             win_h_dip,
-            is_maximized,
+            is_maximized || self.fullscreen_placement.is_some(),
             border_dip,
             &self.last_chrome,
         );
@@ -1972,13 +1959,10 @@ impl WindowState {
                 (committed.1 * self.dpi_scale).max(1.0),
             );
         }
-        if !focused {
-            self.new_tab_press_captured = false;
-        }
         if let Some(rt) = &self.runtime {
             if !focused {
                 rt.on_modifiers_changed(KeyMods::NONE);
-                let _ = rt.cancel_new_tab_press();
+                let _ = rt.pointer_cancel();
             }
             if sync_geom {
                 rt.set_viewport_geometry(geom);
@@ -1993,20 +1977,11 @@ impl WindowState {
     }
 
     fn handle_capture_changed(&mut self) {
-        let was_captured = self.terminal_mouse_captured;
-        self.terminal_mouse_captured = false;
-        self.new_tab_press_captured = false;
-        self.mouse_buttons_down = 0;
-        self.dragging_tab_id = None;
         self.pressed_caption_btn = None;
         if let Some(rt) = &self.runtime {
-            let _ = rt.cancel_new_tab_press();
+            let _ = rt.pointer_cancel();
         }
         self.sync_status_anim_timer();
-        if was_captured {
-            let (px, py) = self.last_mouse_px;
-            self.forward_terminal_mouse(MouseAction::Release, Some(MouseButton::Left), px, py);
-        }
     }
 
     fn handle_ime_start_composition(&mut self) {
@@ -2065,18 +2040,18 @@ impl WindowState {
                 self.ime_preedit = None;
                 if !committed.is_empty()
                     && let Some(rt) = &self.runtime
-                    && !rt.handle_text_commit(&committed)
                 {
                     let unshifted = committed.chars().next().map_or(0, |c| c as u32);
-                    rt.send_key(KeyInput {
+                    let fallback = KeyInput {
                         action: KeyAction::Press,
                         key: 0,
                         mods: Mods(0),
                         consumed_mods: Mods(0),
                         composing: false,
-                        utf8: committed,
+                        utf8: committed.clone(),
                         unshifted_codepoint: unshifted,
-                    });
+                    };
+                    let _ = rt.handle_text_commit_or_send_key(&committed, fallback);
                 }
                 handled = true;
             }
@@ -2160,9 +2135,7 @@ impl WindowState {
 
         // Single-lock dispatch collapsing shortcut recording, text-field capture, modal/menu
         // routing, keybinding matching, copy handling, and direct PTY key encoding into one call.
-        if let Some(code) = key_code
-            && let Some(rt) = &self.runtime
-        {
+        if let Some(rt) = &self.runtime {
             let key_input = if encode_directly && !is_alt_f4 {
                 Some(KeyInput {
                     action,
@@ -2178,18 +2151,20 @@ impl WindowState {
             };
             match rt.handle_key_down(KeyDownInput {
                 mods: key_mods,
-                key: code,
+                key: key_code,
                 is_macos: false,
+                is_key_equivalent: false,
                 has_marked_text: false,
+                physical_key: ghostty_key as u32,
                 key_input,
             }) {
                 KeyOutcome::Consumed => {
                     self.suppress_next_char = !is_non_char_terminal_vk(vk);
                     return (true, KeyDeferred::None);
                 }
-                KeyOutcome::RequestPaste { text_only } => {
+                KeyOutcome::RequestPaste { escaped } => {
                     self.suppress_next_char = !is_non_char_terminal_vk(vk);
-                    return (true, KeyDeferred::PasteClipboard { text_only });
+                    return (true, KeyDeferred::PasteClipboard { escaped });
                 }
                 KeyOutcome::TextInput => {
                     // Printable key for focused text field: let paired WM_CHAR deliver to handle_text_commit.
@@ -2207,22 +2182,6 @@ impl WindowState {
             return (false, KeyDeferred::None);
         }
 
-        if encode_directly {
-            if let Some(rt) = &self.runtime {
-                rt.send_key(KeyInput {
-                    action,
-                    key: ghostty_key,
-                    mods,
-                    consumed_mods: Mods(0),
-                    composing: self.ime_preedit.is_some(),
-                    utf8: String::new(),
-                    unshifted_codepoint: unshifted,
-                });
-            }
-            self.suppress_next_char = !is_non_char_terminal_vk(vk);
-            return (true, KeyDeferred::None);
-        }
-
         self.suppress_next_char = false;
         (false, KeyDeferred::None)
     }
@@ -2235,18 +2194,13 @@ impl WindowState {
         {
             rt.on_modifiers_changed(KeyMods::from_ghostty_bits(mods.0));
         }
-        if let Some(rt) = &self.runtime
-            && (rt.is_recording_shortcut() || rt.is_capturing_text_input() || rt.has_open_modal())
-        {
-            return;
-        }
         let extended = ((lparam.0 >> 24) & 1) != 0;
         let ghostty_key = vk_to_ghostty_key(vk, extended);
         if ghostty_key == 0 {
             return;
         }
         if let Some(rt) = &self.runtime {
-            rt.send_key(KeyInput {
+            rt.handle_key_up(KeyInput {
                 action: KeyAction::Release,
                 key: ghostty_key,
                 mods,
@@ -2294,21 +2248,20 @@ impl WindowState {
         self.coord.request_bypass_frame_pace();
 
         if let Some(rt) = &self.runtime {
-            // Route to active shortcut recorder / inline tab rename / modal text field FIRST.
-            if rt.handle_text_commit(&utf8) {
-                return;
-            }
+            // Route to active shortcut recorder / inline tab rename / modal text field FIRST,
+            // falling back to PTY key encoding under the same `view` lock.
             let mods = current_mods();
             let consumed = Mods(mods.0 & (Mods::SHIFT | Mods::ALT | Mods::CTRL));
-            rt.send_key(KeyInput {
+            let fallback = KeyInput {
                 action: KeyAction::Press,
                 key: self.last_keydown_ghostty,
                 mods,
                 consumed_mods: consumed,
                 composing: false,
-                utf8,
+                utf8: utf8.clone(),
                 unshifted_codepoint: self.last_keydown_unshifted,
-            });
+            };
+            let _ = rt.handle_text_commit_or_send_key(&utf8, fallback);
         }
     }
 
@@ -2318,211 +2271,65 @@ impl WindowState {
         (px, py)
     }
 
-    fn client_pos_dip(&self, lparam: LPARAM) -> (f32, f32) {
-        let (px, py) = Self::client_pos_px(lparam);
-        (px / self.dpi_scale, py / self.dpi_scale)
+    fn apply_pointer_directive(&mut self, dir: PointerDirective) -> MouseDeferred {
+        if dir.wake_animation {
+            self.sync_status_anim_timer();
+        }
+        match dir.capture {
+            PointerCapture::None => MouseDeferred::None,
+            PointerCapture::Capture => MouseDeferred::SetCapture,
+            PointerCapture::Release => MouseDeferred::ReleaseCapture,
+        }
     }
 
     fn handle_mouse_button(
         &mut self,
         button: MouseButton,
         pressed: bool,
+        click_count: u8,
         lparam: LPARAM,
     ) -> MouseDeferred {
         let (px, py) = Self::client_pos_px(lparam);
         let (lx, ly) = (px / self.dpi_scale, py / self.dpi_scale);
-        self.last_mouse_px = (px, py);
         self.coord.request_bypass_frame_pace();
-        let bit = match button {
-            MouseButton::Left => 1u8,
-            MouseButton::Right => 2u8,
-            MouseButton::Middle => 4u8,
-            _ => 0u8,
+
+        let ev = PointerButtonEvent {
+            x_pt: lx,
+            y_pt: ly,
+            button,
+            mods: current_mods(),
+            click_count,
         };
-        if pressed {
-            self.mouse_buttons_down |= bit;
-        } else {
-            self.mouse_buttons_down &= !bit;
-        }
-
-        let target = self.last_chrome.hit_test(lx, ly);
-        let mut deferred = MouseDeferred::None;
-
-        // Handle chrome clicks on left button press.
-        if button == MouseButton::Left {
-            if pressed {
-                if target == HitTarget::NewTabButton {
-                    self.sync_viewport_geometry();
-                    let started = self
-                        .runtime
-                        .as_ref()
-                        .is_some_and(|rt| rt.begin_new_tab_press());
-                    self.sync_status_anim_timer();
-                    if started {
-                        self.new_tab_press_captured = true;
-                        return MouseDeferred::SetCapture;
-                    }
-                    return MouseDeferred::None;
-                }
-                if !matches!(target, HitTarget::Terminal) {
-                    if let HitTarget::Tab(tid) = &target {
-                        self.dragging_tab_id = Some(tid.clone());
-                    }
-                    self.sync_viewport_geometry();
-                    if let Some(rt) = &self.runtime {
-                        rt.handle_hit_target(target);
-                    }
-                    return MouseDeferred::None;
-                }
-                // Dismiss open popover or inline tab rename when clicking terminal area.
-                if self.last_chrome.popover.is_some()
-                    || self.last_chrome.inline_tab_rename.is_some()
-                {
-                    self.sync_viewport_geometry();
-                    if let Some(rt) = &self.runtime {
-                        rt.handle_hit_target(HitTarget::Terminal);
-                    }
-                }
-                self.terminal_mouse_captured = true;
-                deferred = MouseDeferred::SetCapture;
-            } else {
-                if self.new_tab_press_captured
-                    || self
-                        .runtime
-                        .as_ref()
-                        .is_some_and(|rt| rt.has_active_new_tab_press())
-                {
-                    let was_captured = self.new_tab_press_captured;
-                    self.new_tab_press_captured = false;
-                    self.sync_viewport_geometry();
-                    if let Some(rt) = &self.runtime {
-                        let _ = rt.end_new_tab_press(target);
-                    }
-                    self.sync_status_anim_timer();
-                    return if was_captured {
-                        MouseDeferred::ReleaseCapture
-                    } else {
-                        MouseDeferred::None
-                    };
-                }
-                if let Some(drag_id) = self.dragging_tab_id.take() {
-                    if let Some(target_idx) = self
-                        .last_chrome
-                        .tabs
-                        .iter()
-                        .position(|t| t.rect.contains(lx, ly))
-                        && self.last_chrome.tabs[target_idx].tab_id != drag_id
-                    {
-                        // Reorder tab inside the active workspace if dropped on another tab.
-                        if let Some(rt) = &self.runtime
-                            && let Some(ws_id) = rt.active_workspace_id()
-                        {
-                            rt.reorder_tab(ws_id, drag_id, target_idx);
-                        }
-                    }
-                    return MouseDeferred::None;
-                }
-                if self.mouse_buttons_down == 0 && self.terminal_mouse_captured {
-                    self.terminal_mouse_captured = false;
-                    deferred = MouseDeferred::ReleaseCapture;
-                } else if !self.terminal_mouse_captured && !matches!(target, HitTarget::Terminal) {
-                    return MouseDeferred::None;
-                }
-            }
-        } else if pressed {
-            if button == MouseButton::Right
-                && let Some(tab_id) = self.last_chrome.tab_at(lx, ly).map(|t| t.tab_id.clone())
-            {
-                if let Some(rt) = &self.runtime {
-                    rt.open_tab_context_menu(&tab_id, lx, ly);
-                }
-                return MouseDeferred::None;
-            }
-            if !matches!(target, HitTarget::Terminal) {
-                if matches!(target, HitTarget::ContextMenuBackdrop) {
-                    self.sync_viewport_geometry();
-                    if let Some(rt) = &self.runtime {
-                        rt.handle_hit_target(target);
-                    }
-                    if button != MouseButton::Right
-                        || !self.last_chrome.terminal_viewport.contains(lx, ly)
-                    {
-                        return MouseDeferred::None;
-                    }
+        let dir = self
+            .runtime
+            .as_ref()
+            .map(|rt| {
+                if pressed {
+                    rt.pointer_down(ev)
                 } else {
-                    return MouseDeferred::None;
+                    rt.pointer_up(ev)
                 }
-            } else if self.last_chrome.popover.is_some()
-                || self.last_chrome.inline_tab_rename.is_some()
-            {
-                self.sync_viewport_geometry();
-                if let Some(rt) = &self.runtime {
-                    rt.handle_hit_target(HitTarget::Terminal);
-                }
-            }
-        } else if self.mouse_buttons_down == 0 && self.terminal_mouse_captured {
-            self.terminal_mouse_captured = false;
-            deferred = MouseDeferred::ReleaseCapture;
-        } else if !self.terminal_mouse_captured && !matches!(target, HitTarget::Terminal) {
-            return MouseDeferred::None;
-        }
-
-        self.forward_terminal_mouse(
-            if pressed {
-                MouseAction::Press
-            } else {
-                MouseAction::Release
-            },
-            Some(button),
-            px,
-            py,
-        );
-        deferred
+            })
+            .unwrap_or_default();
+        self.apply_pointer_directive(dir)
     }
 
     fn handle_mouse_move(&mut self, lparam: LPARAM) -> bool {
         let (px, py) = Self::client_pos_px(lparam);
         let (lx, ly) = (px / self.dpi_scale, py / self.dpi_scale);
-        self.last_mouse_px = (px, py);
 
-        let hit = self.last_chrome.hit_test(lx, ly);
-        let hovered = match &hit {
-            HitTarget::Terminal | HitTarget::WindowDrag | HitTarget::None => None,
-            _ => Some(hit.clone()),
-        };
-        if let Some(rt) = &self.runtime {
-            rt.set_hovered_target(hovered);
-        }
-
-        if self
+        let dir = self
             .runtime
             .as_ref()
-            .is_some_and(|rt| rt.has_active_new_tab_press())
-        {
-            if let Some(rt) = &self.runtime {
-                let _ = rt.update_new_tab_press_hover(Some(hit));
-            }
-            self.sync_status_anim_timer();
-            return !self.tracking_client_mouse;
-        }
-
-        if self.dragging_tab_id.is_none()
-            && (self.terminal_mouse_captured || matches!(hit, HitTarget::Terminal))
-        {
-            self.forward_terminal_mouse(MouseAction::Motion, None, px, py);
-        } else if (self.coord.hand_cursor_active()
-            || !self.last_chrome.hovered_url_spans.is_empty())
-            && let Some(rt) = &self.runtime
-        {
-            rt.clear_url_hover();
-        }
-
+            .map(|rt| rt.pointer_move(lx, ly, current_mods()))
+            .unwrap_or_default();
+        let _ = self.apply_pointer_directive(dir);
         !self.tracking_client_mouse
     }
 
     fn handle_mouse_wheel(&mut self, wparam: WPARAM, lparam: LPARAM) {
         // WM_MOUSEWHEEL lparam carries screen coordinates -> convert to client physical pixels
-        // (for snapped terminal hit-testing) and logical DIPs (for chrome/modal hit-testing).
+        // and logical DIPs for unified WindowSessionView pointer scroll handling.
         let sx = (lparam.0 & 0xFFFF) as i16 as i32;
         let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
         let mut pt = POINT { x: sx, y: sy };
@@ -2533,137 +2340,60 @@ impl WindowState {
         let ly = py / self.dpi_scale;
 
         let delta = ((wparam.0 >> 16) as i16) as i32;
-
-        // Route wheel events to open scrollable modals BEFORE rejecting non-terminal hits
-        // (positive Win32 delta = wheel up -> negative modal delta_y_pt; negative Win32 delta = down -> positive).
         let modal_delta_y_pt = -(delta as f32) * (48.0 / WHEEL_DELTA_I32 as f32);
-        if let Some(rt) = &self.runtime
-            && rt.handle_modal_scroll(lx, ly, modal_delta_y_pt)
-        {
-            self.wheel_accum = 0;
-            return;
-        }
-
-        // Only scroll the terminal when the pointer is over the terminal viewport (never
-        // scroll through open popovers or the fused top bar).
-        if !matches!(self.last_chrome.hit_test(lx, ly), HitTarget::Terminal) {
-            self.wheel_accum = 0;
-            return;
-        }
-
         let lines_per_notch = system_wheel_scroll_lines();
         let (_, (_, cell_h_px)) = self.terminal_metrics_px();
-        let mouse_or_alt = self
-            .runtime
-            .as_ref()
-            .is_some_and(|rt| rt.is_active_mouse_or_alt_screen());
-        match classify_win_wheel_scroll(
+        let smooth_delta_px = match classify_win_wheel_scroll(
             delta,
             self.coord.config().smooth_scroll,
-            mouse_or_alt,
+            false,
             lines_per_notch,
             cell_h_px,
         ) {
-            WinWheelScrollAction::HighResPx(delta_px) => {
-                self.wheel_accum = 0;
-                if let Some(rt) = &self.runtime {
-                    let _ = rt.on_scroll_px(delta_px, cell_h_px);
-                }
-                self.sync_status_anim_timer();
-                return;
-            }
-            WinWheelScrollAction::NotchedSmoothPx(delta_px) => {
-                self.wheel_accum = 0;
-                if let Some(rt) = &self.runtime {
-                    let _ = rt.on_scroll_wheel_smooth(delta_px, cell_h_px);
-                }
-                self.sync_status_anim_timer();
-                return;
-            }
-            WinWheelScrollAction::DiscreteAccumulate => {}
-        }
-
-        self.wheel_accum += delta;
-        let notches = self.wheel_accum / WHEEL_DELTA_I32;
-        if notches == 0 {
-            return;
-        }
-        self.wheel_accum -= notches * WHEEL_DELTA_I32;
-
-        let button = if notches > 0 {
-            MouseButton::WheelUp
-        } else {
-            MouseButton::WheelDown
+            WinWheelScrollAction::HighResPx(delta_px) => Some((delta_px, true)),
+            WinWheelScrollAction::NotchedSmoothPx(delta_px) => Some((delta_px, false)),
+            WinWheelScrollAction::DiscreteAccumulate => None,
         };
-        let steps = notches.unsigned_abs().min(10);
-        let mut consumed_by_mouse = false;
-        for _ in 0..steps {
-            if self.forward_terminal_mouse(MouseAction::Press, Some(button), px, py) {
-                consumed_by_mouse = true;
-            }
-        }
-        if !consumed_by_mouse
-            && let Some(rt) = &self.runtime
-        {
-            // Positive wheel delta scrolls up (negative viewport delta).
-            rt.on_scroll((-notches * lines_per_notch as i32) as isize);
-        }
-    }
-
-    fn forward_terminal_mouse(
-        &self,
-        action: MouseAction,
-        button: Option<MouseButton>,
-        client_x_px: f32,
-        client_y_px: f32,
-    ) -> bool {
-        let vp = self.last_chrome.terminal_viewport;
-        if vp.w <= 0.0 || vp.h <= 0.0 {
-            return false;
-        }
-        let (origin_x_px, origin_y_px) = if self.last_snapped_grid.cell_w_px > 0.0
-            && self.last_snapped_grid.cell_h_px > 0.0
-            && (self.last_snapped_grid.scale - self.dpi_scale).abs() < 0.001
-        {
-            (
-                self.last_snapped_grid.origin_x_px,
-                self.last_snapped_grid.origin_y_px,
-            )
-        } else {
-            (
-                (vp.x * self.dpi_scale).round(),
-                (vp.y * self.dpi_scale).round(),
-            )
-        };
-        let local_x_px = client_x_px - origin_x_px;
-        let local_y_px = client_y_px - origin_y_px;
-        let (view_px, cell_px) = self.terminal_metrics_px();
-
-        let input = MouseInput {
-            action,
-            button,
+        let ev = PointerScrollEvent {
+            x_pt: lx,
+            y_pt: ly,
             mods: current_mods(),
-            x_px: local_x_px,
-            y_px: local_y_px,
-            screen_w_px: view_px.0.round().max(1.0) as u32,
-            screen_h_px: view_px.1.round().max(1.0) as u32,
-            cell_w_px: cell_px.0.round().max(1.0) as u32,
-            cell_h_px: cell_px.1.round().max(1.0) as u32,
-            any_button_pressed: self.mouse_buttons_down != 0,
+            modal_delta_y_pt,
+            smooth_delta_px,
+            discrete_notches_delta: delta as f32 / WHEEL_DELTA_I32 as f32,
+            lines_per_notch: lines_per_notch.max(1) as usize,
         };
-
-        if let Some(rt) = &self.runtime {
-            rt.send_mouse(input, view_px, cell_px)
-        } else {
-            false
-        }
+        let dir = self
+            .runtime
+            .as_ref()
+            .map(|rt| rt.pointer_scroll(ev))
+            .unwrap_or_default();
+        let _ = self.apply_pointer_directive(dir);
     }
 
-    fn handle_nc_lbutton_down(&mut self, wparam: WPARAM) -> bool {
+    fn handle_nc_lbutton_down(&mut self, wparam: WPARAM, lparam: LPARAM) -> bool {
         let hit = wparam.0 as isize;
         if matches!(hit, HTMINBUTTON | HTMAXBUTTON | HTCLOSE) {
             self.pressed_caption_btn = Some(hit);
             return true;
+        }
+        if hit == crate::win_chrome::HTCAPTION
+            && let Some(rt) = &self.runtime
+        {
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut pt = POINT { x: sx, y: sy };
+            let _ = unsafe { ScreenToClient(self.hwnd, &mut pt) };
+            let lx = pt.x as f32 / self.dpi_scale;
+            let ly = pt.y as f32 / self.dpi_scale;
+            let dir = rt.pointer_down(PointerButtonEvent {
+                button: MouseButton::Left,
+                x_pt: lx,
+                y_pt: ly,
+                mods: current_mods(),
+                click_count: 1,
+            });
+            let _ = self.apply_pointer_directive(dir);
         }
         false
     }
@@ -2701,17 +2431,20 @@ impl WindowState {
         }
     }
 
-    fn handle_nc_mouse_move(&mut self, wparam: WPARAM) -> bool {
+    fn handle_nc_mouse_move(&mut self, wparam: WPARAM, lparam: LPARAM) -> bool {
         let hit = wparam.0 as isize;
-        let hover = match hit {
-            HTMINBUTTON => Some(HitTarget::CaptionMin),
-            HTMAXBUTTON => Some(HitTarget::CaptionMax),
-            HTCLOSE => Some(HitTarget::CaptionClose),
-            _ => None,
-        };
-        if let Some(rt) = &self.runtime {
-            rt.set_hovered_target(hover);
-        }
+        let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+        let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+        let mut pt = POINT { x: sx, y: sy };
+        let _ = unsafe { ScreenToClient(self.hwnd, &mut pt) };
+        let lx = pt.x as f32 / self.dpi_scale;
+        let ly = pt.y as f32 / self.dpi_scale;
+        let dir = self
+            .runtime
+            .as_ref()
+            .map(|rt| rt.pointer_move(lx, ly, current_mods()))
+            .unwrap_or_default();
+        let _ = self.apply_pointer_directive(dir);
         matches!(hit, HTMINBUTTON | HTMAXBUTTON | HTCLOSE) && !self.tracking_nc_mouse
     }
 }
@@ -2868,7 +2601,72 @@ fn apply_host_effects_at_depth_0(hwnd: HWND, effects: HostEffects) {
             HostEffect::CloseWindow => unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
+            HostEffect::NextWindow => {
+                let target = ACTIVE_WINDOWS.with(|list| {
+                    let hwnds = list.borrow();
+                    if hwnds.len() <= 1 {
+                        return None;
+                    }
+                    let cur = hwnd.0 as isize;
+                    let idx = hwnds.iter().position(|&h| h == cur).unwrap_or(0);
+                    Some(hwnds[(idx + 1) % hwnds.len()])
+                });
+                if let Some(raw) = target {
+                    focus_window(HWND(raw as *mut c_void));
+                }
+            }
+            HostEffect::ToggleFullscreen => unsafe {
+                let saved = with_state_mut(hwnd, |state| state.fullscreen_placement.take()).flatten();
+                if let Some((orig_style, wp)) = saved {
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, orig_style);
+                    let _ = SetWindowPlacement(hwnd, &wp);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                    );
+                } else {
+                    let orig_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                    let mut wp = WINDOWPLACEMENT {
+                        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                        ..Default::default()
+                    };
+                    if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                        let mut mi = MONITORINFO {
+                            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                            ..Default::default()
+                        };
+                        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                            with_state_mut(hwnd, |state| {
+                                state.fullscreen_placement = Some((orig_style, wp));
+                            });
+                            let borderless = orig_style
+                                & !((WS_OVERLAPPEDWINDOW.0 | WS_MAXIMIZE.0) as isize)
+                                | ((WS_POPUP.0) as isize);
+                            SetWindowLongPtrW(hwnd, GWL_STYLE, borderless);
+                            let rc = mi.rcMonitor;
+                            let _ = SetWindowPos(
+                                hwnd,
+                                None,
+                                rc.left,
+                                rc.top,
+                                rc.right - rc.left,
+                                rc.bottom - rc.top,
+                                SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                            );
+                        }
+                    }
+                }
+            },
             HostEffect::SyncAppIcon => sync_window_taskbar_icon(hwnd),
+            HostEffect::RequestPaste { escaped } => {
+                apply_win_paste_clipboard(hwnd, escaped);
+            }
         }
     }
 }
@@ -3063,7 +2861,8 @@ unsafe extern "system" fn wnd_proc(
         },
         WM_NCMOUSEMOVE => {
             let need_track = unsafe {
-                with_state_mut(hwnd, |state| state.handle_nc_mouse_move(wparam)).unwrap_or(false)
+                with_state_mut(hwnd, |state| state.handle_nc_mouse_move(wparam, lparam))
+                    .unwrap_or(false)
             };
             if need_track {
                 let mut tme = TRACKMOUSEEVENT {
@@ -3087,8 +2886,10 @@ unsafe extern "system" fn wnd_proc(
                 with_state_mut(hwnd, |state| {
                     state.tracking_nc_mouse = false;
                     state.pressed_caption_btn = None;
-                    if let Some(rt) = &state.runtime {
-                        rt.set_hovered_target(None);
+                    if !state.tracking_client_mouse
+                        && let Some(rt) = &state.runtime
+                    {
+                        let _ = rt.pointer_leave();
                     }
                 });
             }
@@ -3112,8 +2913,7 @@ unsafe extern "system" fn wnd_proc(
                     state.tracking_client_mouse = false;
                     let was_hand = state.coord.set_hand_cursor_active(false);
                     if let Some(rt) = &state.runtime {
-                        rt.set_hovered_target(None);
-                        rt.clear_url_hover();
+                        let _ = rt.pointer_leave();
                     }
                     was_hand
                 })
@@ -3126,7 +2926,8 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_NCLBUTTONDOWN => {
             let handled = unsafe {
-                with_state_mut(hwnd, |state| state.handle_nc_lbutton_down(wparam)).unwrap_or(false)
+                with_state_mut(hwnd, |state| state.handle_nc_lbutton_down(wparam, lparam))
+                    .unwrap_or(false)
             };
             if handled {
                 LRESULT(0)
@@ -3320,7 +3121,7 @@ unsafe extern "system" fn wnd_proc(
                     with_state_mut(hwnd, |state| {
                         state.coord.request_bypass_frame_pace();
                         if let Some(rt) = &state.runtime {
-                            rt.handle_dropped_files(paths);
+                            rt.handle_clipboard_paste(ClipboardPayload::Files(paths), false);
                         }
                     });
                 }
@@ -3367,32 +3168,8 @@ unsafe extern "system" fn wnd_proc(
             };
             match deferred {
                 KeyDeferred::None => {}
-                KeyDeferred::PasteClipboard { text_only } => {
-                    if let Some(payload) = read_clipboard_payload(hwnd, text_only) {
-                        unsafe {
-                            with_state_mut(hwnd, |state| {
-                                state.coord.request_bypass_frame_pace();
-                                if let Some(rt) = &state.runtime {
-                                    match payload {
-                                        WinClipboardPayload::Text(text) => {
-                                            if !rt.handle_paste_text(&text) {
-                                                rt.send_paste(&text);
-                                            }
-                                        }
-                                        WinClipboardPayload::Files(paths) => {
-                                            rt.handle_dropped_files(paths);
-                                        }
-                                        WinClipboardPayload::Png(bytes) => {
-                                            rt.handle_pasted_image(bytes, "clipboard.png");
-                                        }
-                                        WinClipboardPayload::Dib(bytes) => {
-                                            rt.handle_pasted_dib(bytes);
-                                        }
-                                    }
-                                }
-                            });
-                        }
-                    }
+                KeyDeferred::PasteClipboard { escaped } => {
+                    apply_win_paste_clipboard(hwnd, escaped);
                 }
             }
             if handled {
@@ -3416,17 +3193,7 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDBLCLK => {
             let def = unsafe {
                 with_state_mut(hwnd, |state| {
-                    let (lx, ly) = state.client_pos_dip(lparam);
-                    match state.last_chrome.hit_test(lx, ly) {
-                        HitTarget::Tab(tab_id) => {
-                            state.dragging_tab_id = None;
-                            if let Some(rt) = &state.runtime {
-                                rt.begin_inline_tab_rename(&tab_id);
-                            }
-                            MouseDeferred::None
-                        }
-                        _ => state.handle_mouse_button(MouseButton::Left, true, lparam),
-                    }
+                    state.handle_mouse_button(MouseButton::Left, true, 2, lparam)
                 })
                 .unwrap_or(MouseDeferred::None)
             };
@@ -3436,7 +3203,7 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => {
             let def = unsafe {
                 with_state_mut(hwnd, |state| {
-                    state.handle_mouse_button(MouseButton::Left, true, lparam)
+                    state.handle_mouse_button(MouseButton::Left, true, 1, lparam)
                 })
                 .unwrap_or(MouseDeferred::None)
             };
@@ -3446,7 +3213,7 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONUP => {
             let def = unsafe {
                 with_state_mut(hwnd, |state| {
-                    state.handle_mouse_button(MouseButton::Left, false, lparam)
+                    state.handle_mouse_button(MouseButton::Left, false, 1, lparam)
                 })
                 .unwrap_or(MouseDeferred::None)
             };
@@ -3457,7 +3224,7 @@ unsafe extern "system" fn wnd_proc(
         WM_RBUTTONDOWN => {
             let def = unsafe {
                 with_state_mut(hwnd, |state| {
-                    state.handle_mouse_button(MouseButton::Right, true, lparam)
+                    state.handle_mouse_button(MouseButton::Right, true, 1, lparam)
                 })
                 .unwrap_or(MouseDeferred::None)
             };
@@ -3467,7 +3234,7 @@ unsafe extern "system" fn wnd_proc(
         WM_RBUTTONUP => {
             let def = unsafe {
                 with_state_mut(hwnd, |state| {
-                    state.handle_mouse_button(MouseButton::Right, false, lparam)
+                    state.handle_mouse_button(MouseButton::Right, false, 1, lparam)
                 })
                 .unwrap_or(MouseDeferred::None)
             };
@@ -3477,7 +3244,7 @@ unsafe extern "system" fn wnd_proc(
         WM_MBUTTONDOWN => {
             let def = unsafe {
                 with_state_mut(hwnd, |state| {
-                    state.handle_mouse_button(MouseButton::Middle, true, lparam)
+                    state.handle_mouse_button(MouseButton::Middle, true, 1, lparam)
                 })
                 .unwrap_or(MouseDeferred::None)
             };
@@ -3487,7 +3254,7 @@ unsafe extern "system" fn wnd_proc(
         WM_MBUTTONUP => {
             let def = unsafe {
                 with_state_mut(hwnd, |state| {
-                    state.handle_mouse_button(MouseButton::Middle, false, lparam)
+                    state.handle_mouse_button(MouseButton::Middle, false, 1, lparam)
                 })
                 .unwrap_or(MouseDeferred::None)
             };
@@ -3854,13 +3621,6 @@ fn system_wheel_scroll_lines() -> u32 {
     }
 }
 
-enum WinClipboardPayload {
-    Text(String),
-    Files(Vec<PathBuf>),
-    Png(Vec<u8>),
-    Dib(Vec<u8>),
-}
-
 unsafe fn copy_clipboard_hglobal_bytes(format: u32, max_bytes: usize) -> Option<Vec<u8>> {
     let handle = unsafe { GetClipboardData(format) }.ok()?;
     let hglobal = windows::Win32::Foundation::HGLOBAL(handle.0);
@@ -3880,19 +3640,32 @@ unsafe fn copy_clipboard_hglobal_bytes(format: u32, max_bytes: usize) -> Option<
 /// Copies the highest-priority clipboard payload while the Win32 clipboard is open, and
 /// IMMEDIATELY calls `CloseClipboard()` before returning so PNG/DIB decoding and I/O never
 /// hold the global system clipboard lock.
-fn read_clipboard_payload(hwnd: HWND, text_only: bool) -> Option<WinClipboardPayload> {
-    let png_fmt = if text_only { 0 } else { png_clipboard_format() };
+fn apply_win_paste_clipboard(hwnd: HWND, escaped: bool) {
+    let Some(payload) = read_clipboard_payload(hwnd) else {
+        return;
+    };
+    unsafe {
+        with_state_mut(hwnd, |state| {
+            state.coord.request_bypass_frame_pace();
+            if let Some(rt) = &state.runtime {
+                rt.handle_clipboard_paste(payload, escaped);
+            }
+        });
+    }
+}
+
+fn read_clipboard_payload(hwnd: HWND) -> Option<ClipboardPayload> {
+    let png_fmt = png_clipboard_format();
     unsafe {
         OpenClipboard(Some(hwnd)).ok()?;
-        let result = (|| -> Option<WinClipboardPayload> {
+        let result = (|| -> Option<ClipboardPayload> {
             // 1. Explorer-copied files (`CF_HDROP`, never call `DragFinish` on clipboard handle!).
-            if !text_only
-                && IsClipboardFormatAvailable(CF_HDROP_FMT).is_ok()
+            if IsClipboardFormatAvailable(CF_HDROP_FMT).is_ok()
                 && let Ok(handle) = GetClipboardData(CF_HDROP_FMT)
             {
                 let paths = read_hdrop_paths(HDROP(handle.0));
                 if !paths.is_empty() {
-                    return Some(WinClipboardPayload::Files(paths));
+                    return Some(ClipboardPayload::Files(paths));
                 }
             }
 
@@ -3913,13 +3686,9 @@ fn read_clipboard_payload(hwnd: HWND, text_only: bool) -> Option<WinClipboardPay
                     let text = String::from_utf16_lossy(slice);
                     let _ = GlobalUnlock(hglobal);
                     if !text.is_empty() {
-                        return Some(WinClipboardPayload::Text(text));
+                        return Some(ClipboardPayload::Text(text));
                     }
                 }
-            }
-
-            if text_only {
-                return None;
             }
 
             // 3. Registered `"PNG"` clipboard image (copied bounded by `MAX_CLIPBOARD_RAW_BYTES`).
@@ -3927,7 +3696,7 @@ fn read_clipboard_payload(hwnd: HWND, text_only: bool) -> Option<WinClipboardPay
                 && IsClipboardFormatAvailable(png_fmt).is_ok()
                 && let Some(bytes) = copy_clipboard_hglobal_bytes(png_fmt, MAX_CLIPBOARD_RAW_BYTES)
             {
-                return Some(WinClipboardPayload::Png(bytes));
+                return Some(ClipboardPayload::Png(bytes));
             }
 
             // 4. `CF_DIBV5` (preferred for alpha channel), then `CF_DIB` (decoded off UI thread).
@@ -3935,13 +3704,13 @@ fn read_clipboard_payload(hwnd: HWND, text_only: bool) -> Option<WinClipboardPay
                 && let Some(bytes) =
                     copy_clipboard_hglobal_bytes(CF_DIBV5_FMT, MAX_CLIPBOARD_RAW_BYTES)
             {
-                return Some(WinClipboardPayload::Dib(bytes));
+                return Some(ClipboardPayload::Dib(bytes));
             }
             if IsClipboardFormatAvailable(CF_DIB_FMT).is_ok()
                 && let Some(bytes) =
                     copy_clipboard_hglobal_bytes(CF_DIB_FMT, MAX_CLIPBOARD_RAW_BYTES)
             {
-                return Some(WinClipboardPayload::Dib(bytes));
+                return Some(ClipboardPayload::Dib(bytes));
             }
 
             None

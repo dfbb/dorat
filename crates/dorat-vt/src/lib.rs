@@ -10,8 +10,8 @@ pub use formatter::{
 };
 pub use input::{
     KeyAction, KeyEncoder, KeyInput, Mods, MouseAction, MouseButton, MouseEncoder, MouseInput,
-    color_contrast, color_luminance, default_palette_256, encode_color_scheme_report, encode_focus,
-    encode_paste,
+    OptionAsAlt, color_contrast, color_luminance, default_palette_256, encode_color_scheme_report,
+    encode_focus, encode_paste,
 };
 pub use render::{
     CellFlags, CursorRenderState, CursorStyle, RenderCell, RenderDirty, RenderFrame, RenderRow,
@@ -19,10 +19,10 @@ pub use render::{
 };
 pub use snapshot::{FramedSnapshot, SnapshotError, SnapshotRestore};
 pub use terminal::{
-    ProgramStatusKind, ProgramStatusReport, ProgramStatusState, ProgressReportState, RowWrapFlags,
-    SelectionGranularity, SemanticPromptEvent, SemanticPromptKind, SemanticPromptPromptKind,
-    Terminal, TerminalConfig, TerminalEvent, TerminalScrollbar, ThemeColors, ViewportCellInfo,
-    VtError,
+    AnchorId, LogicalLine, ProgramStatusKind, ProgramStatusReport, ProgramStatusState,
+    ProgressReportState, RowWrapFlags, SelectionGranularity, SemanticPromptEvent,
+    SemanticPromptKind, SemanticPromptPromptKind, Terminal, TerminalConfig, TerminalEvent,
+    TerminalScrollbar, ThemeColors, ViewportCellInfo, VtError,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

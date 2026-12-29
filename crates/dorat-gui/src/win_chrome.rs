@@ -580,11 +580,17 @@ mod tests {
             Some(KeyActionId::OpenSettings)
         );
         assert_eq!(
-            defaults.match_binding(KeyMods::SHIFT, win32_vk_to_key_code(0x21).unwrap()),
+            defaults.match_binding(
+                KeyMods::new(true, false, true, false),
+                win32_vk_to_key_code(0x21).unwrap()
+            ),
             Some(KeyActionId::ScrollPageUp)
         );
         assert_eq!(
-            defaults.match_binding(KeyMods::SHIFT, win32_vk_to_key_code(0x22).unwrap()),
+            defaults.match_binding(
+                KeyMods::new(true, false, true, false),
+                win32_vk_to_key_code(0x22).unwrap()
+            ),
             Some(KeyActionId::ScrollPageDown)
         );
     }

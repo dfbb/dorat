@@ -53,6 +53,7 @@ use tokio::sync::{Mutex as TokioMutex, Notify, Semaphore, mpsc, watch};
 use crate::ServerError;
 use crate::agent_status::notification_content::NotificationContext;
 use crate::agent_status::notifications::{AttentionCategory, NotificationRouter};
+use crate::client_hub::{ClientAuthCeiling, ClientHub};
 use crate::agent_status::{TrackerTimerHint, is_real_user_pty_input};
 use crate::announcement::AnnouncementChannels;
 use crate::closed_tabs::{ClosedLocalTabs, ClosedTabEntry, is_remote_or_multiplexer_process};
@@ -64,8 +65,7 @@ use crate::remote_access::{
 };
 use crate::session::{
     CONTINUATION_MAX_BYTES, ClientOutbound, ClientSender, IDLE_COMPRESS_AFTER,
-    MAX_GLOBAL_SNAPSHOT_BYTES, SnapshotBudget, TabSession, TabStatusUpdate, create_client_outbound,
-    create_client_outbound_with_limits, ghostty_theme_to_vt,
+    MAX_GLOBAL_SNAPSHOT_BYTES, SnapshotBudget, TabSession, TabStatusUpdate, ghostty_theme_to_vt,
 };
 
 const DEFAULT_WORKSPACE_COLOR: &str = "#89b4fa";
@@ -187,22 +187,6 @@ impl ServerStatus {
             remote_tunnel_logs: Vec::new(),
         }
     }
-}
-
-struct ClientRecord {
-    id: u64,
-    is_local: bool,
-    kind: ClientKind,
-    hello_done: bool,
-    vt_build_id: Option<String>,
-    supports_snapshot: bool,
-    supports_compression: bool,
-    session_token: Option<String>,
-    viewed_workspace_id: Option<WorkspaceId>,
-    viewed_tab_id: Option<TabId>,
-    focused: bool,
-    last_focus_seq: u64,
-    sender: ClientSender,
 }
 
 #[derive(Default)]
@@ -413,9 +397,7 @@ pub struct ServerManager {
     tab_consumers: Mutex<HashMap<TabId, tokio::task::AbortHandle>>,
     tab_status_watchdogs: Mutex<HashMap<TabId, StatusWatchdogEntry>>,
     next_watchdog_gen: AtomicU64,
-    clients: Mutex<HashMap<u64, ClientRecord>>,
-    next_client_id: AtomicU64,
-    focus_seq: AtomicU64,
+    clients: ClientHub,
     remote_access: RemoteAccessCoordinator,
     config_watcher: Mutex<Option<ConfigWatcherHandle>>,
     shutdown_flag: AtomicBool,
@@ -612,9 +594,7 @@ impl ServerManager {
                 tab_consumers: Mutex::new(HashMap::new()),
                 tab_status_watchdogs: Mutex::new(HashMap::new()),
                 next_watchdog_gen: AtomicU64::new(0),
-                clients: Mutex::new(HashMap::new()),
-                next_client_id: AtomicU64::new(1),
-                focus_seq: AtomicU64::new(1),
+                clients: ClientHub::new(),
                 remote_access,
                 config_watcher: Mutex::new(None),
                 shutdown_flag: AtomicBool::new(false),
@@ -1594,19 +1574,7 @@ impl ServerManager {
             let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
             (store.workspaces().len(), store.tabs().len())
         };
-        let (local_clients, remote_clients) = {
-            let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            let mut local = 0usize;
-            let mut remote = 0usize;
-            for c in clients.values().filter(|c| c.hello_done) {
-                if c.is_local {
-                    local += 1;
-                } else {
-                    remote += 1;
-                }
-            }
-            (local, remote)
-        };
+        let (local_clients, remote_clients) = self.clients.hello_counts();
         let conpty_fallback = self
             .tabs
             .lock()
@@ -1702,9 +1670,18 @@ impl ServerManager {
         is_local: bool,
         session_token: Option<String>,
     ) -> (u64, ClientOutbound) {
-        let (sender, outbound) = create_client_outbound();
-        let id = self.insert_client_record(is_local, session_token, sender);
-        (id, outbound)
+        self.clients
+            .register(ClientAuthCeiling::from_is_local(is_local), session_token)
+    }
+
+    /// Registers a WebSocket client connection with its transport-authenticated identity ceiling.
+    pub(crate) fn register_ws_client(
+        &self,
+        auth_kind: ClientKind,
+        session_token: Option<String>,
+    ) -> (u64, ClientOutbound) {
+        self.clients
+            .register(ClientAuthCeiling::from_ws_auth_kind(auth_kind), session_token)
     }
 
     /// Registers a client connection with custom outbound queue limits (for backpressure testing).
@@ -1715,56 +1692,19 @@ impl ServerManager {
         max_frames: usize,
         max_bytes: usize,
     ) -> (u64, ClientOutbound) {
-        let (sender, outbound) = create_client_outbound_with_limits(max_frames, max_bytes);
-        let id = self.insert_client_record(is_local, session_token, sender);
-        (id, outbound)
-    }
-
-    fn insert_client_record(
-        &self,
-        is_local: bool,
-        session_token: Option<String>,
-        sender: ClientSender,
-    ) -> u64 {
-        let id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
-        let default_kind = if is_local {
-            ClientKind::LocalDesktop
-        } else {
-            ClientKind::Web
-        };
-        let rec = ClientRecord {
-            id,
-            is_local,
-            kind: default_kind,
-            hello_done: false,
-            vt_build_id: None,
-            supports_snapshot: false,
-            supports_compression: false,
+        self.clients.register_with_limits(
+            ClientAuthCeiling::from_is_local(is_local),
             session_token,
-            viewed_workspace_id: None,
-            viewed_tab_id: None,
-            focused: false,
-            last_focus_seq: 0,
-            sender,
-        };
-        self.clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, rec);
-        id
+            max_frames,
+            max_bytes,
+        )
     }
 
     /// Cleanly disconnects a client, removing subscriptions and updating `?1004` focus aggregation.
     pub fn disconnect_client(&self, client_id: u64) {
-        let removed = self
-            .clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&client_id);
-        let Some(rec) = removed else {
+        if !self.clients.disconnect(client_id) {
             return;
-        };
-        rec.sender.close();
+        }
 
         let tabs: Vec<Arc<TabSession>> = self
             .tabs
@@ -1783,18 +1723,7 @@ impl ServerManager {
     /// Immediately disconnects remote clients matching `session_token` (or ALL remote clients
     /// when `session_token` is `None`). Used on `/_remote/logout`, password rotation, and remote disable.
     pub fn kick_remote_clients(&self, session_token: Option<&str>) -> usize {
-        let kicked_ids: Vec<u64> = {
-            let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            clients
-                .values()
-                .filter(|c| {
-                    !c.is_local
-                        && session_token
-                            .is_none_or(|tok| c.session_token.as_deref() == Some(tok))
-                })
-                .map(|c| c.id)
-                .collect()
-        };
+        let kicked_ids = self.clients.remote_matching_ids(session_token);
         let count = kicked_ids.len();
         for cid in kicked_ids {
             self.disconnect_client(cid);
@@ -1804,59 +1733,28 @@ impl ServerManager {
 
     /// Returns whether `client_id` negotiated `supports_compression` during `Hello`.
     pub fn client_supports_compression(&self, client_id: u64) -> bool {
-        self.clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&client_id)
-            .is_some_and(|c| c.supports_compression)
+        self.clients.supports_compression(client_id)
     }
 
     /// Returns the count of ALL currently registered remote (`!is_local`) client connections,
     /// regardless of whether `Hello` has completed.
     pub fn remote_client_count(&self) -> usize {
-        self.clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .filter(|c| !c.is_local)
-            .count()
+        self.clients.remote_client_count()
     }
 
-    /// Closes a client's outbound queue without removing its record from `self.clients`.
+    /// Closes a client's outbound queue without removing its record from the client hub.
     /// Preserves any already-queued graceful `closing_frame` so WS writer tasks finish
     /// flushing before unregistering via [`Self::disconnect_client`].
     pub fn close_client_outbound(&self, client_id: u64) {
-        if let Some(sender) = self.client_sender(client_id) {
-            sender.close();
-        }
+        self.clients.close_outbound(client_id);
     }
 
     /// Broadcasts `ServerControl::ServerShuttingDown { reason }` to all currently registered
     /// remote clients (`!is_local`) and closes their outbound queues with graceful-shutdown
-    /// status WITHOUT removing them from `self.clients` so [`Self::wait_remote_clients_drain`]
+    /// status WITHOUT removing them from the client hub so [`Self::wait_remote_clients_drain`]
     /// waits for actual WebSocket flush completion.
     pub fn notify_remote_clients_shutdown(&self, reason: &str) -> usize {
-        let msg = ServerControl::ServerShuttingDown {
-            reason: reason.to_string(),
-        };
-        let Ok(frame) = WireFrame::server_control(&msg) else {
-            return 0;
-        };
-        let remote_senders: Vec<ClientSender> = {
-            let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            clients
-                .values()
-                .filter(|c| !c.is_local)
-                .map(|c| c.sender.clone())
-                .collect()
-        };
-        let mut notified = 0usize;
-        for sender in remote_senders {
-            if sender.close_with_graceful_frame(Some(frame.clone())) {
-                notified += 1;
-            }
-        }
-        notified
+        self.clients.notify_remote_shutdown(reason)
     }
 
     /// Waits up to `max_wait` (polling every 10 ms) for all active remote clients to finish
@@ -1947,35 +1845,19 @@ impl ServerManager {
     }
 
     fn is_client_closed(&self, client_id: u64) -> bool {
-        self.clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&client_id)
-            .is_none_or(|c| c.sender.is_closed_or_evicted())
+        self.clients.is_closed(client_id)
     }
 
     fn is_client_hello_done(&self, client_id: u64) -> bool {
-        self.clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&client_id)
-            .is_some_and(|c| c.hello_done)
+        self.clients.is_hello_done(client_id)
     }
 
     fn is_client_local(&self, client_id: u64) -> bool {
-        self.clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&client_id)
-            .is_some_and(|c| c.is_local)
+        self.clients.is_local(client_id)
     }
 
     fn is_client_desktop(&self, client_id: u64) -> bool {
-        self.clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&client_id)
-            .is_some_and(|c| c.hello_done && c.kind.is_desktop())
+        self.clients.is_desktop(client_id)
     }
 
     fn current_remote_host_config(&self, cfg: &Config) -> RemoteHostConfig {
@@ -2266,13 +2148,8 @@ impl ServerManager {
                 };
                 let sanitized_title = sanitize_custom_title(custom_title);
                 let sanitized_cmd = sanitize_initial_command(initial_command);
-                let candidate_source_id = source_tab_id.or_else(|| {
-                    self.clients
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&client_id)
-                        .and_then(|c| c.viewed_tab_id.clone())
-                });
+                let candidate_source_id = source_tab_id
+                    .or_else(|| self.clients.viewed_tab_id(client_id));
                 let effective_source_tab_id = candidate_source_id.filter(|sid| {
                     self.store
                         .lock()
@@ -2415,23 +2292,9 @@ impl ServerManager {
                 match res {
                     Ok(moved) => {
                         if moved {
-                            let displaced_clients: Vec<u64> = {
-                                let mut clients =
-                                    self.clients.lock().unwrap_or_else(|e| e.into_inner());
-                                let mut displaced = Vec::new();
-                                for (&cid, rec) in clients.iter_mut() {
-                                    if rec.viewed_tab_id.as_deref() == Some(tab_id.as_str())
-                                        && rec.viewed_workspace_id.as_deref()
-                                            != Some(target_workspace_id.as_str())
-                                    {
-                                        rec.viewed_tab_id = None;
-                                        if rec.focused {
-                                            displaced.push(cid);
-                                        }
-                                    }
-                                }
-                                displaced
-                            };
+                            let displaced_clients = self
+                                .clients
+                                .displace_moved_tab_viewers(&tab_id, &target_workspace_id);
                             if !displaced_clients.is_empty()
                                 && let Some(tab) = self.tab_session(&tab_id)
                             {
@@ -2451,8 +2314,15 @@ impl ServerManager {
             ClientControl::RestartTab { tab_id } => {
                 self.handle_restart_tab(client_id, &tab_id);
             }
+            ClientControl::ClearScrollback { tab_id } => {
+                self.handle_terminal_control_bytes(client_id, &tab_id, b"\x1b[3J");
+            }
+            ClientControl::SoftResetTerminal { tab_id } => {
+                self.handle_terminal_control_bytes(client_id, &tab_id, b"\x1b[!p");
+            }
             ClientControl::ResetTerminal { tab_id } => {
-                self.handle_reset_terminal(client_id, &tab_id);
+                // Abort any incomplete escape/CSI/OSC sequence (CAN 0x18), then emit RIS (`\x1bc`).
+                self.handle_terminal_control_bytes(client_id, &tab_id, b"\x18\x1bc");
             }
             ClientControl::AttachTab {
                 tab_id,
@@ -2590,28 +2460,18 @@ impl ServerManager {
             return;
         }
 
-        let (is_local, sender) = {
-            let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(rec) = clients.get_mut(&client_id) else {
-                return;
-            };
-            // Anti-spoofing: a non-local transport can NEVER escalate to LocalDesktop.
-            let effective_kind = if !rec.is_local && requested_kind == ClientKind::LocalDesktop {
-                tracing::warn!(
-                    client_id,
-                    "remote client attempted to claim LocalDesktop; downgrading to RemoteDesktop"
-                );
-                ClientKind::RemoteDesktop
-            } else {
-                requested_kind
-            };
-            rec.kind = effective_kind;
-            rec.hello_done = true;
-            rec.vt_build_id = vt_build_id;
-            rec.supports_snapshot = supports_snapshot;
-            rec.supports_compression = supports_compression;
-            (rec.is_local, rec.sender.clone())
+        let Some(outcome) = self.clients.complete_hello(
+            client_id,
+            requested_kind,
+            vt_build_id,
+            supports_snapshot,
+            supports_compression,
+        ) else {
+            return;
         };
+        let is_local = outcome.is_local;
+        let is_desktop = outcome.effective_kind.is_desktop();
+        let sender = outcome.sender;
 
         // Apply host appearance preference only from local desktop clients (4A).
         if is_local
@@ -2654,7 +2514,7 @@ impl ServerManager {
         };
         sender.enqueue_control(&welcome);
         self.send_state_snapshot_to(client_id);
-        if self.is_client_desktop(client_id) && self.is_history_encryption_paused() {
+        if is_desktop && self.is_history_encryption_paused() {
             sender.enqueue_control(&ServerControl::HistoryEncryptionStatus { paused: true });
         }
 
@@ -2715,30 +2575,21 @@ impl ServerManager {
             self.schedule_state_persist();
         }
 
-        let (sender, client_kind, use_snapshot, prev_tab, old_tab_if_focused, is_focused) = {
-            let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(rec) = clients.get_mut(&client_id) else {
-                return;
-            };
-            let prev_tab = rec.viewed_tab_id.clone();
-            rec.viewed_tab_id = Some(tab_id.to_string());
-            rec.viewed_workspace_id = ws_id;
-            let same_build = rec.vt_build_id.as_deref() == Some(dorat_vt::vt_build_id());
-            let use_snap = prefer_snapshot && rec.supports_snapshot && same_build;
-            let old_focused = if rec.focused && prev_tab.as_deref() != Some(tab_id) {
-                prev_tab.clone()
-            } else {
-                None
-            };
-            (
-                rec.sender.clone(),
-                rec.kind,
-                use_snap,
-                prev_tab,
-                old_focused,
-                rec.focused,
-            )
+        let Some(meta) = self.clients.record_attach(
+            client_id,
+            tab_id,
+            ws_id,
+            prefer_snapshot,
+            dorat_vt::vt_build_id(),
+        ) else {
+            return;
         };
+        let sender = meta.sender;
+        let client_kind = meta.kind;
+        let use_snapshot = meta.use_snapshot;
+        let prev_tab = meta.prev_tab;
+        let old_tab_if_focused = meta.old_focused_tab;
+        let is_focused = meta.is_focused;
 
         // Update ?1004 focus aggregation when a focused client switches attached tab.
         if let Some(old_tid) = old_tab_if_focused
@@ -2836,12 +2687,7 @@ impl ServerManager {
             tab.set_client_focus(client_id, false);
             self.notify_tab_focus_changed(tab_id);
         }
-        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(rec) = clients.get_mut(&client_id)
-            && rec.viewed_tab_id.as_deref() == Some(tab_id)
-        {
-            rec.viewed_tab_id = None;
-        }
+        self.clients.record_detach(client_id, tab_id);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2860,18 +2706,10 @@ impl ServerManager {
             return;
         };
 
-        let (client_kind, has_focused_desktop_on_tab) = {
-            let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(caller) = clients.get(&client_id) else {
-                return;
-            };
-            let focused_desktop = clients.values().any(|c| {
-                c.hello_done
-                    && c.kind.is_desktop()
-                    && c.focused
-                    && c.viewed_tab_id.as_deref() == Some(tab_id)
-            });
-            (caller.kind, focused_desktop)
+        let Some((client_kind, has_focused_desktop_on_tab)) =
+            self.clients.resize_arbitration(client_id, tab_id)
+        else {
+            return;
         };
 
         // 1. Source authorization: Web may ONLY send WebInitialAttach or ManualFit.
@@ -2929,21 +2767,11 @@ impl ServerManager {
                 .map(|t| t.workspace_id.clone())
         });
 
-        let (prev_tab, cur_tab) = {
-            let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(rec) = clients.get_mut(&client_id) else {
-                return;
-            };
-            let prev = rec.viewed_tab_id.clone();
-            if let Some(tid) = tab_id {
-                rec.viewed_tab_id = Some(tid);
-                rec.viewed_workspace_id = resolved_ws_id.clone();
-            }
-            rec.focused = focused;
-            if focused {
-                rec.last_focus_seq = self.focus_seq.fetch_add(1, Ordering::Relaxed);
-            }
-            (prev, rec.viewed_tab_id.clone())
+        let Some((prev_tab, cur_tab)) =
+            self.clients
+                .record_focus(client_id, tab_id, resolved_ws_id.clone(), focused)
+        else {
+            return;
         };
 
         if focused
@@ -2974,13 +2802,7 @@ impl ServerManager {
     }
 
     fn handle_set_appearance(&self, client_id: u64, dark: bool) {
-        let is_local = self
-            .clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&client_id)
-            .is_some_and(|c| c.is_local);
-        if !is_local {
+        if !self.clients.is_local(client_id) {
             return;
         }
         self.apply_host_appearance(dark);
@@ -3014,13 +2836,7 @@ impl ServerManager {
     }
 
     fn handle_request_new_local_window(&self, client_id: u64) {
-        let is_local = self
-            .clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&client_id)
-            .is_some_and(|c| c.is_local);
-        if !is_local {
+        if !self.clients.is_local(client_id) {
             self.send_error_to(
                 client_id,
                 "forbidden",
@@ -3030,20 +2846,7 @@ impl ServerManager {
         }
 
         // Find the most recently focused (or connected) live LocalDesktop GUI client other than caller.
-        let target_sender = {
-            let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            clients
-                .values()
-                .filter(|c| {
-                    c.id != client_id
-                        && c.is_local
-                        && c.kind == ClientKind::LocalDesktop
-                        && c.hello_done
-                        && !c.sender.is_closed_or_evicted()
-                })
-                .max_by_key(|c| (c.focused, c.last_focus_seq, c.id))
-                .map(|c| c.sender.clone())
-        };
+        let target_sender = self.clients.pick_other_local_desktop_gui(client_id);
 
         if let Some(target) = target_sender {
             target.enqueue_control(&ServerControl::OpenNewWindow);
@@ -3163,14 +2966,10 @@ impl ServerManager {
     }
 
     fn handle_shutdown_server(&self, client_id: u64) {
-        let (is_local, sender) = {
-            let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            match clients.get(&client_id) {
-                Some(c) => (c.is_local, c.sender.clone()),
-                None => return,
-            }
+        let Some(sender) = self.clients.sender(client_id) else {
+            return;
         };
-        if !is_local {
+        if !self.clients.is_local(client_id) {
             self.send_error_to(
                 client_id,
                 "forbidden",
@@ -3184,15 +2983,17 @@ impl ServerManager {
         self.shutdown();
     }
 
-    fn handle_reset_terminal(self: &Arc<Self>, client_id: u64, tab_id: &str) {
+    fn handle_terminal_control_bytes(
+        self: &Arc<Self>,
+        client_id: u64,
+        tab_id: &str,
+        bytes: &[u8],
+    ) {
         let Some(tab) = self.tab_session(tab_id) else {
             self.send_error_to(client_id, "tab_not_found", format!("tab not found: {tab_id}"));
             return;
         };
-        // Abort any incomplete escape/CSI/OSC sequence (CAN 0x18), then emit RIS (`\x1bc`) so
-        // libghostty-vt executes `fullReset()` (matching Ghostty's `.reset` action) on the server
-        // and broadcasts the exact bytes to all subscribed clients via `WireFrame::PtyOutput`.
-        let events = tab.process_pty_output(b"\x18\x1bc".to_vec());
+        let events = tab.process_pty_output(bytes.to_vec());
         self.dispatch_terminal_events(tab_id, events);
     }
 
@@ -4179,26 +3980,8 @@ impl ServerManager {
                 }
                 TerminalEvent::ClipboardWrite(payload) => {
                     let text = String::from_utf8_lossy(&payload).into_owned();
-                    let msg = ServerControl::ClipboardWrite {
-                        tab_id: tab_id.to_string(),
-                        text,
-                    };
                     // OSC 52 write routes ONLY to currently focused viewers of this tab.
-                    let targets: Vec<ClientSender> = {
-                        let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-                        clients
-                            .values()
-                            .filter(|c| {
-                                c.hello_done
-                                    && c.focused
-                                    && c.viewed_tab_id.as_deref() == Some(tab_id)
-                            })
-                            .map(|c| c.sender.clone())
-                            .collect()
-                    };
-                    for sender in targets {
-                        sender.enqueue_control(&msg);
-                    }
+                    self.clients.send_osc52_to_focused_tab_viewers(tab_id, text);
                 }
                 TerminalEvent::Bell => {
                     // P2-1: Coalesce duplicate BEL events within one batch, suppress redundant
@@ -4578,12 +4361,7 @@ impl ServerManager {
     /// regardless of which tab it is currently viewing (avoiding both duplicate popups and lost
     /// background code-agent alerts).
     fn pick_single_notification_target(&self) -> Option<ClientSender> {
-        let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        clients
-            .values()
-            .filter(|c| c.hello_done && !c.sender.is_closed_or_evicted())
-            .max_by_key(|c| (c.focused, c.last_focus_seq, c.is_local, c.id))
-            .map(|c| c.sender.clone())
+        self.clients.pick_single_notification_target()
     }
 
     fn clear_tab_attention_if_set(&self, tab_id: &str) {
@@ -4634,26 +4412,11 @@ impl ServerManager {
     }
 
     fn clear_clients_viewing_tab(&self, tab_id: &str) {
-        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        for c in clients.values_mut() {
-            if c.viewed_tab_id.as_deref() == Some(tab_id) {
-                c.viewed_tab_id = None;
-            }
-        }
+        self.clients.clear_viewing_tab(tab_id);
     }
 
     fn clear_clients_viewing_workspace(&self, ws_id: &str, tab_ids: &[TabId]) {
-        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        for c in clients.values_mut() {
-            if c.viewed_workspace_id.as_deref() == Some(ws_id) {
-                c.viewed_workspace_id = None;
-            }
-            if let Some(ref vt) = c.viewed_tab_id
-                && tab_ids.iter().any(|tid| tid == vt)
-            {
-                c.viewed_tab_id = None;
-            }
-        }
+        self.clients.clear_viewing_workspace(ws_id, tab_ids);
     }
 
     fn is_user_history_sync_active(&self) -> bool {
@@ -5026,17 +4789,11 @@ impl ServerManager {
     }
 
     fn client_sender(&self, client_id: u64) -> Option<ClientSender> {
-        self.clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&client_id)
-            .map(|c| c.sender.clone())
+        self.clients.sender(client_id)
     }
 
     fn send_control_to(&self, client_id: u64, msg: &ServerControl) {
-        if let Some(sender) = self.client_sender(client_id) {
-            sender.enqueue_control(msg);
-        }
+        self.clients.send_control_to(client_id, msg);
     }
 
     fn send_error_to(&self, client_id: u64, code: &str, message: impl Into<String>) {
@@ -5066,17 +4823,7 @@ impl ServerManager {
     }
 
     fn broadcast_control(&self, msg: &ServerControl) {
-        let senders: Vec<ClientSender> = self
-            .clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .filter(|c| c.hello_done)
-            .map(|c| c.sender.clone())
-            .collect();
-        for sender in senders {
-            sender.enqueue_control(msg);
-        }
+        self.clients.broadcast_all(msg);
     }
 
     fn broadcast_remote_tunnel_status(&self, state: &RemoteTunnelState, logs: &[TunnelLogEntry]) {
@@ -5084,32 +4831,12 @@ impl ServerManager {
             state: state.clone(),
             logs: logs.to_vec(),
         };
-        let senders: Vec<ClientSender> = self
-            .clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .filter(|c| c.hello_done && c.is_local)
-            .map(|c| c.sender.clone())
-            .collect();
-        for sender in senders {
-            sender.enqueue_control(&msg);
-        }
+        self.clients.broadcast_local_only(&msg);
     }
 
     fn broadcast_history_encryption_status(&self, paused: bool) {
         let msg = ServerControl::HistoryEncryptionStatus { paused };
-        let senders: Vec<ClientSender> = self
-            .clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .filter(|c| c.hello_done && c.kind.is_desktop())
-            .map(|c| c.sender.clone())
-            .collect();
-        for sender in senders {
-            sender.enqueue_control(&msg);
-        }
+        self.clients.broadcast_desktop_only(&msg);
     }
 
     fn broadcast_state_snapshot(&self) {

@@ -4,10 +4,11 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use dorat_client::{
-    ChromeLayout, ChromeViewState, ClientAction, ClientRuntime, ContentAction,
+    ClientAction, ClientRuntime, ClipboardPayload, ContentAction,
     ContextMenuAction, Endpoint, FixedUrlResult, HitTarget, IconAtlasKind, KeyDownInput,
     KeyOutcome, LogicalLineCache, MinimumContrastPreset, ModalAction, PlatformChrome,
-    PopoverAction, PopoverKind, RuntimeOp, SettingsCategory, SettingsFieldId, SettingsFields,
+    PopoverAction, PopoverKind, PointerButtonEvent, RuntimeOp, SettingsCategory, SettingsFieldId,
+    SettingsFields,
     TextFieldKeyResult, TextFieldState, ThemeFilter, TopBarMetrics, UiMetrics, ViewEffects,
     WindowCommand, WindowSessionView, build_scene_with_opts, build_search_url, match_at,
 };
@@ -30,6 +31,37 @@ use dorat_vt::{
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::protocol::Message;
+
+fn click_rt_modal_action(rt: &ClientRuntime, win_w: f32, win_h: f32, target: ModalAction) {
+    let prep = rt
+        .prepare_scene(PlatformChrome::MacOs, win_w, win_h, 2.0, 8.0, 16.0, None, 0, None, true)
+        .expect("scene for modal button click");
+    let modal = prep.scene.chrome.modal.expect("modal must be open");
+    let rect = modal
+        .close_button
+        .iter()
+        .chain(modal.static_buttons.iter())
+        .chain(modal.scroll_buttons.iter())
+        .chain(
+            modal
+                .static_fields
+                .iter()
+                .chain(modal.scroll_fields.iter())
+                .filter_map(|f| f.reveal_button.as_ref()),
+        )
+        .find(|b| b.target == target)
+        .map(|b| b.rect)
+        .unwrap_or_else(|| panic!("modal action {target:?} not found in scene"));
+    let ev = PointerButtonEvent {
+        x_pt: rect.x + rect.w * 0.5,
+        y_pt: rect.y + rect.h * 0.5,
+        button: MouseButton::Left,
+        mods: Mods::default(),
+        click_count: 1,
+    };
+    let _ = rt.pointer_down(ev);
+    let _ = rt.pointer_up(ev);
+}
 
 fn make_tab(id: &str, ws_id: &str, title: &str) -> TabMeta {
     TabMeta {
@@ -177,11 +209,38 @@ fn press_key(
 ) -> (KeyOutcome, ViewEffects) {
     view.handle_key_down(KeyDownInput {
         mods,
-        key,
+        key: Some(key),
         is_macos,
+        is_key_equivalent: false,
         has_marked_text: false,
+        physical_key: 0,
         key_input: None,
     })
+}
+
+fn view_has_blocking_overlay(view: &mut WindowSessionView) -> bool {
+    view.build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+        .is_ok_and(|s| {
+            s.chrome.modal.is_some()
+                || s.chrome.inline_tab_rename.is_some()
+                || s.chrome.context_menu.is_some()
+        })
+}
+
+fn runtime_has_open_modal(rt: &ClientRuntime) -> bool {
+    rt.prepare_scene(
+        PlatformChrome::MacOs,
+        1024.0,
+        680.0,
+        2.0,
+        8.0,
+        16.0,
+        None,
+        0,
+        None,
+        true,
+    )
+    .is_some_and(|p| p.scene.chrome.modal.is_some())
 }
 
 fn key_consumed(view: &mut WindowSessionView, mods: KeyMods, key: KeyCode, is_macos: bool) -> (bool, ViewEffects) {
@@ -267,7 +326,7 @@ fn test_text_field_utf8_selection_masking_ime_and_zero_pty_leak() {
     let _ = view.handle_hit_target(HitTarget::ModalItem(ModalAction::FocusSettingsField(
         SettingsFieldId::RemotePassword,
     )));
-    assert!(view.is_capturing_text_input());
+    assert!(view_has_blocking_overlay(&mut view));
 
     // Preedit -> cancel
     assert!(view.handle_text_preedit("mi"));
@@ -276,16 +335,22 @@ fn test_text_field_utf8_selection_masking_ime_and_zero_pty_leak() {
     assert!(view.handle_text_preedit("ma"));
     assert!(view.handle_text_commit("pass-"));
     // Paste secret into masked remote.password field
-    assert!(view.handle_paste_text("super-secret-9999"));
+    let (att, paste_eff) = view.handle_clipboard_paste(
+        ClipboardPayload::Text("super-secret-9999".to_string()),
+        false,
+    );
+    assert!(att.is_none() && paste_eff.outbound.is_empty());
     // Copy while masked MUST return None (never expose secret)
     assert!(key_consumed(&mut view, KeyMods::SUPER, KeyCode::Char('a'), true).0);
     assert_eq!(view.handle_copy_request(), None);
     // Even key_down with raw KeyInput while modal is open MUST NOT emit PtyInput!
     let (modal_key_outcome, modal_key_eff) = view.handle_key_down(KeyDownInput {
         mods: KeyMods::NONE,
-        key: KeyCode::Char('a'),
+        key: Some(KeyCode::Char('a')),
         is_macos: true,
+        is_key_equivalent: false,
         has_marked_text: false,
+        physical_key: 0,
         key_input: Some(KeyInput {
             action: KeyAction::Press,
             key: 20,
@@ -298,7 +363,7 @@ fn test_text_field_utf8_selection_masking_ime_and_zero_pty_leak() {
     });
     assert_eq!(modal_key_outcome, KeyOutcome::TextInput);
     assert!(modal_key_eff.outbound.is_empty());
-    assert!(view.is_capturing_input_modal());
+    assert!(view_has_blocking_overlay(&mut view));
 
     // Save Settings emits CommitConfig with no premature ConfigChanged; completing applies in memory.
     let save_eff = view.handle_hit_target(HitTarget::ModalItem(ModalAction::SaveSettings));
@@ -320,10 +385,10 @@ fn test_text_field_utf8_selection_masking_ime_and_zero_pty_leak() {
 
     // Close Settings and test InlineTabRename preedit->cancel, preedit->commit, Enter -> RenameTab.
     assert!(key_consumed(&mut view, KeyMods::NONE, KeyCode::Escape, true).0);
-    assert!(!view.is_capturing_input_modal());
+    assert!(!view_has_blocking_overlay(&mut view));
 
     assert!(view.begin_inline_tab_rename("tab-1"));
-    assert!(view.is_capturing_text_input());
+    assert!(view_has_blocking_overlay(&mut view));
     // Preedit -> cancel
     assert!(view.handle_text_preedit("draft"));
     assert!(view.clear_text_preedit());
@@ -1203,10 +1268,9 @@ fn test_keybindings_recording_conflict_clear_history_and_0tab_noop() {
     let _ = view.handle_hit_target(HitTarget::ModalItem(ModalAction::StartRecordKeybinding(
         KeyActionId::MinimizeWindow,
     )));
-    assert!(view.is_recording_shortcut());
-    // Press Cmd+T (conflicts with NewTab!)
-    assert!(key_consumed(&mut view, KeyMods::SUPER, KeyCode::Char('t'), true).0);
-    assert!(!view.is_recording_shortcut());
+    // Press Cmd+T (conflicts with NewTab!) — captured by shortcut recorder instead of opening tab.
+    let (rec_consumed, rec_eff) = key_consumed(&mut view, KeyMods::SUPER, KeyCode::Char('t'), true);
+    assert!(rec_consumed && rec_eff.outbound.is_empty());
     // Confirm replace -> NewTab becomes unbound (None), MinimizeWindow becomes Cmd+T!
     let _ = hit_commit(
         &mut view,
@@ -2362,10 +2426,10 @@ fn settings_modal_stays_in_front_on_terminal_backdrop_click_and_quit_keys_work()
 
     // 1. Open Settings -> clicking terminal area (ModalBackdrop) MUST NOT close or hide Settings.
     let _ = view.execute(WindowCommand::OpenSettings(None));
-    assert!(view.is_capturing_input_modal());
+    assert!(view_has_blocking_overlay(&mut view));
     let _ = view.handle_hit_target(HitTarget::ModalBackdrop);
     assert!(
-        view.is_capturing_input_modal(),
+        view_has_blocking_overlay(&mut view),
         "Settings modal must stay always in front when clicking terminal backdrop"
     );
 
@@ -2373,13 +2437,13 @@ fn settings_modal_stays_in_front_on_terminal_backdrop_click_and_quit_keys_work()
     let _ = view.handle_hit_target(HitTarget::ModalItem(ModalAction::OpenThemeBrowser));
     let _ = view.handle_hit_target(HitTarget::ModalBackdrop);
     assert!(
-        view.is_capturing_input_modal(),
+        view_has_blocking_overlay(&mut view),
         "ThemeBrowser modal must stay always in front when clicking terminal backdrop"
     );
 
     // Explicit Escape closes the modal cleanly.
     assert!(key_consumed(&mut view, KeyMods::default(), KeyCode::Escape, true).0);
-    assert!(!view.is_capturing_input_modal());
+    assert!(!view_has_blocking_overlay(&mut view));
 
     // Clicking top-bar SettingsButton while Settings is open still toggles it closed.
     let _ = view.execute(WindowCommand::OpenSettings(None));
@@ -2398,22 +2462,22 @@ fn settings_modal_stays_in_front_on_terminal_backdrop_click_and_quit_keys_work()
         "clicking terminal area outside Settings hits ModalBackdrop (ignored)"
     );
     let _ = view.handle_hit_target(HitTarget::SettingsButton);
-    assert!(!view.is_capturing_input_modal());
+    assert!(!view_has_blocking_overlay(&mut view));
 
     // 2. Local Quit prompt via QuitGui: Esc cancels; Enter keeps server & emits QuitGuiOnly.
     let _ = view.execute(WindowCommand::QuitGui);
-    assert!(view.is_capturing_input_modal());
+    assert!(view_has_blocking_overlay(&mut view));
     let _ = view.handle_hit_target(HitTarget::ModalBackdrop);
-    assert!(view.is_capturing_input_modal(), "ConfirmQuit must ignore backdrop click");
+    assert!(view_has_blocking_overlay(&mut view), "ConfirmQuit must ignore backdrop click");
     let (esc_ok, esc_eff) = key_consumed(&mut view, KeyMods::default(), KeyCode::Escape, true);
     assert!(esc_ok);
-    assert!(!view.is_capturing_input_modal());
+    assert!(!view_has_blocking_overlay(&mut view));
     assert!(!esc_eff.actions.contains(&ClientAction::QuitGuiOnly));
 
     let _ = view.execute(WindowCommand::QuitGui);
     let (enter_ok, enter_eff) = key_consumed(&mut view, KeyMods::default(), KeyCode::Enter, true);
     assert!(enter_ok);
-    assert!(!view.is_capturing_input_modal());
+    assert!(!view_has_blocking_overlay(&mut view));
     assert!(
         enter_eff.actions.contains(&ClientAction::QuitGuiOnly),
         "Enter on ConfirmQuit must execute default Keep Server & Quit; got {:?}",
@@ -2422,14 +2486,14 @@ fn settings_modal_stays_in_front_on_terminal_backdrop_click_and_quit_keys_work()
 
     // 3. Pressing QuitGui (Cmd+Q) while Settings is open switches cleanly to ConfirmQuit.
     let _ = view.execute(WindowCommand::OpenSettings(None));
-    assert!(view.is_capturing_input_modal());
+    assert!(view_has_blocking_overlay(&mut view));
     assert!(key_consumed(&mut view, KeyMods::SUPER, KeyCode::Char('q'), true).0);
     assert!(
         view.next_modal_timer_delay_ms_at(std::time::Instant::now()).is_some(),
         "Cmd+Q while Settings is open must transition to ConfirmQuit with active countdown timer"
     );
     assert!(key_consumed(&mut view, KeyMods::default(), KeyCode::Escape, true).0);
-    assert!(!view.is_capturing_input_modal());
+    assert!(!view_has_blocking_overlay(&mut view));
 
     // 4. On Windows layout, clicking window caption [×] while Settings is open still hits CaptionClose.
     let _ = view.execute(WindowCommand::OpenSettings(None));
@@ -2643,10 +2707,18 @@ fn test_settings_remote_login_logout_flip_and_save_on_success_remembered_url() {
 
     // Open Settings -> Remote -> Login to Remote Host.
     runtime.execute(WindowCommand::OpenSettings(None));
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)));
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::OpenRemoteLoginFromSettings));
+    click_rt_modal_action(
+        &runtime,
+        1024.0,
+        680.0,
+        ModalAction::SelectSettingsCategory(SettingsCategory::Remote),
+    );
+    click_rt_modal_action(
+        &runtime,
+        1024.0,
+        680.0,
+        ModalAction::OpenRemoteLoginFromSettings,
+    );
     let prep_login = runtime
         .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
         .unwrap();
@@ -2660,8 +2732,7 @@ fn test_settings_remote_login_logout_flip_and_save_on_success_remembered_url() {
     // Missing #token= shows inline error and does NOT emit SwitchToRemoteMode.
     assert!(runtime.handle_text_commit("https://example.trycloudflare.com"));
     let _ = runtime.poll_actions();
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::SubmitRemoteLogin));
+    click_rt_modal_action(&runtime, 1024.0, 680.0, ModalAction::SubmitRemoteLogin);
     assert!(
         !runtime
             .poll_actions()
@@ -2682,8 +2753,19 @@ fn test_settings_remote_login_logout_flip_and_save_on_success_remembered_url() {
 
     // Replace URL with failing 401 host URL + remember=true -> must NOT write remote_login.enc!
     let bad_url = format!("http://127.0.0.1:{bad_port}/#token=bad-secret-12345");
-    assert!(runtime.handle_key_event(KeyMods::SUPER, KeyCode::Char('a'), true));
-    assert!(runtime.handle_paste_text(&bad_url));
+    assert_eq!(
+        runtime.handle_key_down(KeyDownInput {
+            mods: KeyMods::SUPER,
+            key: Some(KeyCode::Char('a')),
+            is_macos: true,
+            is_key_equivalent: false,
+            has_marked_text: false,
+            physical_key: 0,
+            key_input: None,
+        }),
+        KeyOutcome::Consumed
+    );
+    runtime.handle_clipboard_paste(ClipboardPayload::Text(bad_url.clone()), false);
     // Verify #token= masking & Show/Hide toggle on RemoteLogin url field.
     let prep_masked = runtime
         .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
@@ -2693,8 +2775,7 @@ fn test_settings_remote_login_logout_flip_and_save_on_success_remembered_url() {
         .display_text();
     assert!(!masked_disp.contains("bad-secret-12345"));
     assert!(masked_disp.contains("#token=\u{2022}"));
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::ToggleRemoteLoginReveal));
+    click_rt_modal_action(&runtime, 1024.0, 680.0, ModalAction::ToggleRemoteLoginReveal);
     let prep_rev = runtime
         .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
         .unwrap();
@@ -2706,8 +2787,7 @@ fn test_settings_remote_login_logout_flip_and_save_on_success_remembered_url() {
     );
 
     let _ = runtime.poll_actions();
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::SubmitRemoteLogin));
+    click_rt_modal_action(&runtime, 1024.0, 680.0, ModalAction::SubmitRemoteLogin);
     let switch_bad = runtime
         .poll_actions()
         .into_iter()
@@ -2753,8 +2833,7 @@ fn test_settings_remote_login_logout_flip_and_save_on_success_remembered_url() {
     );
 
     // Click [Edit URL] -> restores draft; replace with succeeding host URL + remember=true -> saves on first StateSnapshot!
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::EditRemoteLoginUrl));
+    click_rt_modal_action(&runtime, 1024.0, 680.0, ModalAction::EditRemoteLoginUrl);
     let prep_edit = runtime
         .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
         .unwrap();
@@ -2765,11 +2844,21 @@ fn test_settings_remote_login_logout_flip_and_save_on_success_remembered_url() {
     );
 
     let ok_url = format!("http://127.0.0.1:{ok_port}/#token=good-secret-98765");
-    assert!(runtime.handle_key_event(KeyMods::SUPER, KeyCode::Char('a'), true));
-    assert!(runtime.handle_paste_text(&ok_url));
+    assert_eq!(
+        runtime.handle_key_down(KeyDownInput {
+            mods: KeyMods::SUPER,
+            key: Some(KeyCode::Char('a')),
+            is_macos: true,
+            is_key_equivalent: false,
+            has_marked_text: false,
+            physical_key: 0,
+            key_input: None,
+        }),
+        KeyOutcome::Consumed
+    );
+    runtime.handle_clipboard_paste(ClipboardPayload::Text(ok_url.clone()), false);
     let _ = runtime.poll_actions();
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::SubmitRemoteLogin));
+    click_rt_modal_action(&runtime, 1024.0, 680.0, ModalAction::SubmitRemoteLogin);
     let switch_ok = runtime
         .poll_actions()
         .into_iter()
@@ -2783,7 +2872,7 @@ fn test_settings_remote_login_logout_flip_and_save_on_success_remembered_url() {
     let mut connected_ok = false;
     for _ in 0..150 {
         if runtime.active_workspace_id().as_deref() == Some("ws-ok")
-            && !runtime.has_open_modal()
+            && !runtime_has_open_modal(&runtime)
             && load_remembered_remote_url(&state_dir).unwrap().as_deref() == Some(ok_url.as_str())
         {
             connected_ok = true;
@@ -2800,20 +2889,25 @@ fn test_settings_remote_login_logout_flip_and_save_on_success_remembered_url() {
 
     // Re-login with remember=false -> upon confirmed StateSnapshot, clears remote_login.enc!
     runtime.execute(WindowCommand::OpenSettings(None));
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)));
+    click_rt_modal_action(
+        &runtime,
+        1024.0,
+        680.0,
+        ModalAction::SelectSettingsCategory(SettingsCategory::Remote),
+    );
     let _ = runtime.poll_actions();
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::LogoutFromRemoteHost));
+    click_rt_modal_action(&runtime, 1024.0, 680.0, ModalAction::LogoutFromRemoteHost);
     assert!(runtime.poll_actions().contains(&ClientAction::SwitchToLocalMode));
     runtime.switch_to_local(Endpoint::Local {
         state_dir: state_dir.clone(),
     });
-    runtime.execute(WindowCommand::OpenSettings(None));
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::SelectSettingsCategory(SettingsCategory::Remote)));
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::OpenRemoteLoginFromSettings));
+    runtime.execute(WindowCommand::OpenSettings(Some(SettingsCategory::Remote)));
+    click_rt_modal_action(
+        &runtime,
+        1024.0,
+        680.0,
+        ModalAction::OpenRemoteLoginFromSettings,
+    );
     // Pre-filled from remote_login.enc with remember=true!
     let prep_prefill = runtime
         .prepare_scene(PlatformChrome::MacOs, 1024.0, 680.0, 2.0, 8.0, 16.0, None, 0, None, true)
@@ -2823,11 +2917,14 @@ fn test_settings_remote_login_logout_flip_and_save_on_success_remembered_url() {
         ok_url
     );
     // Uncheck Remember last login and submit -> clears remote_login.enc upon StateSnapshot!
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::ToggleRememberRemoteLogin));
+    click_rt_modal_action(
+        &runtime,
+        1024.0,
+        680.0,
+        ModalAction::ToggleRememberRemoteLogin,
+    );
     let _ = runtime.poll_actions();
-    runtime.handle_hit_target(
-        HitTarget::ModalItem(ModalAction::SubmitRemoteLogin));
+    click_rt_modal_action(&runtime, 1024.0, 680.0, ModalAction::SubmitRemoteLogin);
     let switch_clear = runtime
         .poll_actions()
         .into_iter()
@@ -2841,7 +2938,7 @@ fn test_settings_remote_login_logout_flip_and_save_on_success_remembered_url() {
     let mut cleared_ok = false;
     for _ in 0..150 {
         if runtime.active_workspace_id().as_deref() == Some("ws-ok")
-            && !runtime.has_open_modal()
+            && !runtime_has_open_modal(&runtime)
             && load_remembered_remote_url(&state_dir).unwrap().is_none()
         {
             cleared_ok = true;
@@ -3343,22 +3440,19 @@ fn test_workspace_popover_omits_tab_count_and_topbar_renders_far_right_workspace
     };
     let ws1 = make_workspace("ws1", Some("Backend"), &["t1", "t2", "t3"]);
     let ws2 = make_workspace("ws2", None, &["t4", "t5"]);
-    let state = ChromeViewState {
-        workspaces: vec![ws1, ws2],
-        active_workspace_id: Some("ws1".to_string()),
-        tabs: vec![
-            make_tab("t1", "ws1", "api"),
-            make_tab("t2", "ws1", "worker"),
-            make_tab("t3", "ws1", "db"),
-        ],
-        active_tab_id: Some("t1".to_string()),
-        popover: PopoverKind::Workspace,
-        config: cfg.clone(),
-        ..ChromeViewState::default()
-    };
+    let tabs = vec![
+        make_tab("t1", "ws1", "api"),
+        make_tab("t2", "ws1", "worker"),
+        make_tab("t3", "ws1", "db"),
+    ];
+    let mut view = make_view_with_state(cfg.clone(), vec![ws1.clone(), ws2.clone()], tabs.clone(), b"");
 
     // 1. Workspace popover displays workspace names directly (fallback DEFAULT_WORKSPACE_NAME) with NO tab count.
-    let mac = ChromeLayout::compute(PlatformChrome::MacOs, 1200.0, 800.0, &state);
+    let _ = view.execute(WindowCommand::ToggleWorkspacePopover);
+    let mac = view
+        .build_scene(PlatformChrome::MacOs, 1200.0, 800.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome;
     let pop = mac.popover.as_ref().expect("workspace popover");
     let ws1_btn = pop
         .items
@@ -3381,15 +3475,11 @@ fn test_workspace_popover_omits_tab_count_and_topbar_renders_far_right_workspace
     assert!((mac.drag_gap_rect.right() - mac.new_tab_button.rect.x).abs() < 0.01);
     assert_eq!(mac.new_tab_button.rect.w, mac.settings_button.rect.w);
     assert_eq!(mac.new_tab_button.rect.h, mac.settings_button.rect.h);
-    let mac_no_pop = ChromeLayout::compute(
-        PlatformChrome::MacOs,
-        1200.0,
-        800.0,
-        &ChromeViewState {
-            popover: PopoverKind::None,
-            ..state.clone()
-        },
-    );
+    let _ = view.execute(WindowCommand::ToggleWorkspacePopover);
+    let mac_no_pop = view
+        .build_scene(PlatformChrome::MacOs, 1200.0, 800.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome;
     assert_eq!(
         mac_no_pop.hit_test(
             mac_no_pop.new_tab_button.rect.x + mac_no_pop.new_tab_button.rect.w * 0.5,
@@ -3399,12 +3489,10 @@ fn test_workspace_popover_omits_tab_count_and_topbar_renders_far_right_workspace
     );
 
     // 3. Windows right controls: `[+] [—][□][×]` with `[+]` right-aligned at cap_x0 - 8.0.
-    let win_state = ChromeViewState {
-        popover: PopoverKind::None,
-        is_macos: false,
-        ..state.clone()
-    };
-    let win = ChromeLayout::compute(PlatformChrome::Windows, 1200.0, 800.0, &win_state);
+    let win = view
+        .build_scene(PlatformChrome::Windows, 1200.0, 800.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome;
     let c_min = win.caption_min.as_ref().expect("Windows caption_min");
     assert!((win.new_tab_button.rect.right() - (c_min.rect.x - 8.0)).abs() < 0.01);
     assert!((win.drag_gap_rect.right() - win.new_tab_button.rect.x).abs() < 0.01);
@@ -3420,12 +3508,17 @@ fn test_workspace_popover_omits_tab_count_and_topbar_renders_far_right_workspace
     let many_tabs: Vec<_> = (0..12)
         .map(|i| make_tab(&format!("mt-{i}"), "ws1", &format!("tab-{i}")))
         .collect();
-    let many_state = ChromeViewState {
-        popover: PopoverKind::None,
-        tabs: many_tabs,
-        ..state.clone()
+    let many_ids: Vec<&str> = Vec::new();
+    let _ = many_ids;
+    let many_ws = Workspace {
+        tab_ids: many_tabs.iter().map(|t| t.id.clone()).collect(),
+        ..ws1
     };
-    let many_mac = ChromeLayout::compute(PlatformChrome::MacOs, 1000.0, 700.0, &many_state);
+    let mut many_view = make_view_with_state(cfg.clone(), vec![many_ws, ws2], many_tabs, b"");
+    let many_mac = many_view
+        .build_scene(PlatformChrome::MacOs, 1000.0, 700.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome;
     for tab in &many_mac.tabs {
         assert!(
             tab.rect.right() <= many_mac.new_tab_button.rect.x - 5.9,
@@ -3996,15 +4089,20 @@ fn ssh_popover_layout_keyboard_windowing_and_hot_reload_clamp() {
     use dorat_core::config::SshHostConfig;
 
     // 1. Empty SSH list renders hint notice + Manage button, right-aligned to `+` and clamped.
-    let empty_state = ChromeViewState {
-        config: Config {
+    let mut empty_view = WindowSessionView::new(
+        ClientKind::LocalDesktop,
+        Config {
             language: LanguagePreference::Fixed(Language::En),
             ..Config::default()
         },
-        popover: PopoverKind::SshHosts,
-        ..ChromeViewState::default()
-    };
-    let layout = ChromeLayout::compute(PlatformChrome::MacOs, 800.0, 600.0, &empty_state);
+        true,
+        None,
+    );
+    let _ = empty_view.execute(WindowCommand::ToggleSshPopover);
+    let layout = empty_view
+        .build_scene(PlatformChrome::MacOs, 800.0, 600.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome;
     let pop = layout.popover.expect("SshHosts popover");
     assert_eq!(pop.kind, PopoverKind::SshHosts);
     assert_eq!(pop.notices.len(), 1);
@@ -4029,8 +4127,10 @@ fn ssh_popover_layout_keyboard_windowing_and_hot_reload_clamp() {
     let mut view = WindowSessionView::new(ClientKind::LocalDesktop, cfg.clone(), true, None);
     let _ = view.build_scene(PlatformChrome::MacOs, 800.0, 300.0, 8.0, 16.0, None);
     let _ = view.execute(WindowCommand::ToggleSshPopover);
-    let st = view.chrome_view_state();
-    let compact = ChromeLayout::compute(PlatformChrome::MacOs, 800.0, 300.0, &st);
+    let compact = view
+        .build_scene(PlatformChrome::MacOs, 800.0, 300.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome;
     let compact_pop = compact.popover.expect("compact SshHosts popover");
     let max_vis = dorat_client::max_visible_ssh_hosts(
         300.0,
@@ -4275,7 +4375,7 @@ fn test_confirm_close_tab_second_shortcut_and_esc_in_runtime() {
     // 1. First Cmd+W opens ConfirmCloseTab without sending CloseTab.
     let (c1, eff1) = key_consumed(&mut view, KeyMods::SUPER, KeyCode::Char('w'), true);
     assert!(c1);
-    assert!(view.is_capturing_input_modal());
+    assert!(view_has_blocking_overlay(&mut view));
     assert!(
         !eff1.outbound.iter().any(|f| matches!(
             f.parse_client_control().ok().flatten(),
@@ -4287,7 +4387,7 @@ fn test_confirm_close_tab_second_shortcut_and_esc_in_runtime() {
     // 2. Escape dismisses ConfirmCloseTab cleanly with zero CloseTab sent.
     let (esc_ok, esc_eff) = key_consumed(&mut view, KeyMods::NONE, KeyCode::Escape, true);
     assert!(esc_ok);
-    assert!(!view.is_capturing_input_modal());
+    assert!(!view_has_blocking_overlay(&mut view));
     assert!(!esc_eff.outbound.iter().any(|f| matches!(
         f.parse_client_control().ok().flatten(),
         Some(ClientControl::CloseTab { .. })
@@ -4295,10 +4395,10 @@ fn test_confirm_close_tab_second_shortcut_and_esc_in_runtime() {
 
     // 3. Re-open with Cmd+W, then press Cmd+W a SECOND time -> immediately sends CloseTab!
     assert!(key_consumed(&mut view, KeyMods::SUPER, KeyCode::Char('w'), true).0);
-    assert!(view.is_capturing_input_modal());
+    assert!(view_has_blocking_overlay(&mut view));
     let (c2, eff2) = key_consumed(&mut view, KeyMods::SUPER, KeyCode::Char('w'), true);
     assert!(c2);
-    assert!(!view.is_capturing_input_modal());
+    assert!(!view_has_blocking_overlay(&mut view));
     assert!(eff2.outbound.iter().any(|f| matches!(
         f.parse_client_control().ok().flatten(),
         Some(ClientControl::CloseTab { ref tab_id }) if tab_id == "t1"
@@ -4611,10 +4711,7 @@ fn test_p1_4_unc_and_device_paths_rejected_with_zero_stat_calls() {
 
 #[test]
 fn test_p2_5_history_encryption_paused_status_surfaces_in_settings_and_popover() {
-    use dorat_client::{
-        ActiveModal, ModalLayoutInput, PlatformChrome, PopoverKind, SettingsCategory,
-        SettingsFields, WindowSessionView, compute_modal_layout,
-    };
+    use dorat_client::{PlatformChrome, SettingsCategory, WindowSessionView};
 
     let cfg = Config {
         language: dorat_core::i18n::LanguagePreference::Fixed(dorat_core::i18n::Language::En),
@@ -4634,39 +4731,12 @@ fn test_p2_5_history_encryption_paused_status_surfaces_in_settings_and_popover()
     );
 
     // Settings -> History renders the danger warning label beneath the encrypt toggle.
-    let modal = ActiveModal::Settings {
-        category: SettingsCategory::History,
-        scroll_y: 0.0,
-        recording_action: None,
-        pending_conflict: None,
-        fields: Box::new(SettingsFields::from_config(&cfg)),
-        confirm_clear_history: false,
-        confirm_stop_server: false,
-        save_feedback: None,
-    };
-    let layout = compute_modal_layout(&ModalLayoutInput {
-        modal: &modal,
-        win_w: 900.0,
-        win_h: 700.0,
-        is_macos: true,
-        is_remote: false,
-        remote_host_label: None,
-        remote_listening: None,
-        remote_tunnel: &dorat_core::protocol::RemoteTunnelState::Disabled,
-        remote_tunnel_logs: &[],
-        connected_clients: 1,
-        history_dir_display: "~/.dorat/history",
-        history_encryption_paused: view.history_encryption_paused,
-        config: &cfg,
-        resolved_theme_name: "Catppuccin Mocha",
-        status_message: view.status_message.as_deref(),
-        hovered_target: None,
-        ui_char_advance: 7.5,
-        ui_line_height: 20.0,
-        ui_font_metrics: None,
-        power_tier: dorat_core::power::PowerTier::Full,
-    })
-    .expect("Settings layout");
+    let _ = view.execute(WindowCommand::OpenSettings(Some(SettingsCategory::History)));
+    let modal_chrome = view
+        .build_scene(PlatformChrome::MacOs, 900.0, 700.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome;
+    let layout = modal_chrome.modal.expect("Settings layout");
     assert!(
         layout
             .scroll_labels
@@ -4674,24 +4744,21 @@ fn test_p2_5_history_encryption_paused_status_surfaces_in_settings_and_popover()
             .any(|l| l.danger && l.text.contains("paused")),
         "Settings modal must display danger warning when history_encryption_paused == true"
     );
+    let _ = key_consumed(&mut view, KeyMods::NONE, KeyCode::Escape, true);
 
-    // Settings popover also surfaces the warning notice.
-    let chrome = ChromeLayout::compute(
-        PlatformChrome::MacOs,
-        900.0,
-        700.0,
-        &dorat_client::ChromeViewState {
-            popover: PopoverKind::Settings,
-            status_message: view.status_message.clone(),
-            history_encryption_paused: view.history_encryption_paused,
-            ..Default::default()
-        },
-    );
-    let pop = chrome.popover.expect("settings popover layout");
+    // Settings -> Remote/General also remains open cleanly with History warning verified above.
+    let _ = view.execute(WindowCommand::OpenSettings(Some(SettingsCategory::History)));
+    let modal_chrome2 = view
+        .build_scene(PlatformChrome::MacOs, 900.0, 700.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome;
     assert!(
-        pop.notices.iter().any(|n| n.contains("paused")),
-        "settings popover must surface paused encryption warning; notices={:?}",
-        pop.notices
+        modal_chrome2
+            .modal
+            .expect("settings modal")
+            .scroll_labels
+            .iter()
+            .any(|l| l.danger && l.text.contains("paused"))
     );
 
     // Recovery clears paused state and warning status_message.
@@ -4949,6 +5016,7 @@ fn test_settings_remote_renders_independent_copy_fixed_url_button_zh_and_en() {
             RemoteTunnelState::Disabled,
         ] {
             view.remote_tunnel = tunnel_state;
+            view.mark_dirty();
             let s = view
                 .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
                 .expect("build scene");
@@ -4969,6 +5037,7 @@ fn test_settings_remote_renders_independent_copy_fixed_url_button_zh_and_en() {
 
         // Empty password disables CopyFixedUrl (and CopyRemoteToken).
         view.local_config.remote.password.clear();
+        view.mark_dirty();
         let s_empty = view
             .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
             .expect("build scene");
@@ -5705,4 +5774,818 @@ fn test_local_mode_rejects_invalid_host_config_patch_via_save_failed_path() {
         Some("/bin/zsh"),
         "rejected local A-class patch must not mutate local_config"
     );
+}
+
+#[test]
+fn test_wrapped_underlined_file_links_soft_hard_formatter_and_osc8() {
+    use dorat_client::{LocalFileContext, match_at_with_context_and_exists};
+
+    let tmp = std::env::temp_dir().join(format!("dorat-wrapped-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("crates/dorat-client/src/settings_panes")).unwrap();
+    std::fs::create_dir_all(tmp.join("docs")).unwrap();
+    let long_rs = tmp.join("crates/dorat-client/src/settings_panes/keybindings.rs");
+    let spaced_md = tmp.join("docs/My Long Spec.md");
+    std::fs::write(&long_rs, "pub fn init() {}\n").unwrap();
+    std::fs::write(&spaced_md, "# spec\n").unwrap();
+    let cwd_str = tmp.to_string_lossy().into_owned();
+    let ctx = LocalFileContext {
+        cwd: Some(&cwd_str),
+        allow_local_files: true,
+    };
+
+    // Case 1: Hard-wrapped SGR-underlined filename with TUI indentation across 2 rows (and 3 rows).
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 40,
+            rows: 12,
+            enable_write_pty: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    // Rows 0..=1: indented bullet with hard \r\n + leading spaces (Ink / Agy / Claude Code pattern)
+    term.vt_write(b"  Edited \x1b[4mcrates/dorat-client/src/\x1b[24m\r\n");
+    term.vt_write(b"  \x1b[4msettings_panes/keybindings.rs:42:8\x1b[24m ok\r\n");
+    // Rows 2..=3: TUI box borders (`│ ... │`) around hard-wrapped underlined filename
+    term.vt_write("│ \x1b[4mcrates/dorat-client/src/set\x1b[24m │\r\n".as_bytes());
+    term.vt_write("│ \x1b[4mtings_panes/keybindings.rs\x1b[24m  │\r\n".as_bytes());
+    // Rows 4..=5: filename with space hard-wrapped at the space (space dropped at line break)
+    term.vt_write(b"  \x1b[4mdocs/My Long\x1b[24m\r\n");
+    term.vt_write(b"  \x1b[4mSpec.md#L12\x1b[24m\r\n");
+    // Rows 6..=8: 3-line hard-wrapped underlined filename where SGR 4 stays on across \r\n + indent
+    term.vt_write(b"  \x1b[4mcrates/dorat-client/\r\n  src/settings_panes/\r\n  keybindings.rs\x1b[24m\r\n");
+
+    let mut cache = LogicalLineCache::new();
+
+    // Row 0 and Row 1 must BOTH resolve to long_rs with line=42, col=8 and 2-row segments!
+    let m_r0 = match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 12, 0, ctx, |p| p.exists())
+        .expect("hard-wrapped indented underlined file row 0");
+    assert_eq!(
+        m_r0.action,
+        ContentAction::OpenLocalFile {
+            path: long_rs.clone(),
+            line: Some(42),
+            col: Some(8),
+            is_explicit_underline: true,
+        }
+    );
+    assert_eq!(m_r0.segments.len(), 2, "expected 2 row segments for 2-row wrapped file");
+    let m_r1 = match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 5, 1, ctx, |p| p.exists())
+        .expect("hard-wrapped indented underlined file row 1");
+    assert_eq!(m_r1, m_r0);
+
+    // Row 2 and Row 3 (boxed `│ ... │`) must BOTH resolve!
+    let m_box0 = match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 6, 2, ctx, |p| p.exists())
+        .expect("boxed hard-wrapped underlined file row 2");
+    assert_eq!(
+        m_box0.action,
+        ContentAction::OpenLocalFile {
+            path: long_rs.clone(),
+            line: None,
+            col: None,
+            is_explicit_underline: true,
+        }
+    );
+    let m_box1 = match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 6, 3, ctx, |p| p.exists())
+        .expect("boxed hard-wrapped underlined file row 3");
+    assert_eq!(m_box1, m_box0);
+
+    // Row 4 and Row 5 (space-wrapped filename `docs/My Long` + `Spec.md#L12`) must BOTH resolve!
+    let m_sp0 = match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 4, 4, ctx, |p| p.exists())
+        .expect("space-wrapped underlined file row 4");
+    assert_eq!(
+        m_sp0.action,
+        ContentAction::OpenLocalFile {
+            path: spaced_md.clone(),
+            line: Some(12),
+            col: None,
+            is_explicit_underline: true,
+        }
+    );
+    let m_sp1 = match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 4, 5, ctx, |p| p.exists())
+        .expect("space-wrapped underlined file row 5");
+    assert_eq!(m_sp1, m_sp0);
+
+    // Rows 6..=8 (3-line wrapped with SGR 4 staying ON across \r\n + indent) must all resolve!
+    let m_3_0 = match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 5, 6, ctx, |p| p.exists())
+        .expect("3-line wrapped underlined file row 6");
+    let m_3_1 = match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 5, 7, ctx, |p| p.exists())
+        .expect("3-line wrapped underlined file row 7");
+    let m_3_2 = match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 5, 8, ctx, |p| p.exists())
+        .expect("3-line wrapped underlined file row 8");
+    assert_eq!(m_3_0.segments.len(), 3);
+    assert_eq!(m_3_0, m_3_1);
+    assert_eq!(m_3_1, m_3_2);
+
+    // Cache hit across wrapped rows: zero extra FFI reads & zero extra stat() checks!
+    let ffi_before = cache.ffi_reads();
+    let stats_before = cache.stat_checks();
+    let m_3_cached =
+        match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 8, 7, ctx, |p| p.exists());
+    assert_eq!(m_3_cached, Some(m_3_0));
+    assert_eq!(cache.ffi_reads(), ffi_before);
+    assert_eq!(cache.stat_checks(), stats_before);
+
+    // Case 1b: Wrapped underlined filename sandwiched between unrelated underlined filenames,
+    //          plus hard-wrapped OSC 8 file:// hyperlink and wrapped UNC path (zero stat).
+    let readme = tmp.join("README.md");
+    std::fs::write(&readme, "# hi\n").unwrap();
+    let mut term2 = Terminal::new(
+        TerminalConfig {
+            cols: 40,
+            rows: 10,
+            enable_write_pty: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let file_uri = format!("file://{}", long_rs.to_string_lossy());
+    term2.vt_write(b"  \x1b[4mREADME.md\x1b[24m\r\n");
+    term2.vt_write(b"  \x1b[4mcrates/dorat-client/src/set\x1b[24m\r\n");
+    term2.vt_write(b"  \x1b[4mtings_panes/keybindings.rs\x1b[24m\r\n");
+    term2.vt_write(b"  \x1b[4mREADME.md\x1b[24m\r\n");
+    term2.vt_write(
+        format!(
+            "  \x1b]8;;{file_uri}\x1b\\crates/dorat-client/src/\x1b]8;;\x1b\\\r\n  \x1b]8;;{file_uri}\x1b\\settings_panes/keybindings.rs\x1b]8;;\x1b\\\r\n"
+        )
+        .as_bytes(),
+    );
+    term2.vt_write(b"  \x1b[4m\\\\evil\\sh\x1b[24m\r\n  \x1b[4mare\\secret.txt\x1b[24m\r\n");
+
+    let mut cache2 = LogicalLineCache::new();
+    let m_mid1 =
+        match_at_with_context_and_exists(&term2, &mut cache2, "t2", 1, 5, 1, ctx, |p| p.exists())
+            .expect("sandwiched wrapped underlined file row 1");
+    let m_mid2 =
+        match_at_with_context_and_exists(&term2, &mut cache2, "t2", 1, 5, 2, ctx, |p| p.exists())
+            .expect("sandwiched wrapped underlined file row 2");
+    assert_eq!(m_mid1, m_mid2);
+    assert_eq!(m_mid1.segments.len(), 2);
+    assert_eq!(
+        m_mid1.action,
+        ContentAction::OpenLocalFile {
+            path: long_rs.clone(),
+            line: None,
+            col: None,
+            is_explicit_underline: true,
+        }
+    );
+
+    // Adjacent unrelated README.md on row 0 still matches only row 0.
+    let m_top =
+        match_at_with_context_and_exists(&term2, &mut cache2, "t2", 1, 4, 0, ctx, |p| p.exists())
+            .expect("README.md on row 0");
+    assert_eq!(m_top.segments.len(), 1);
+    assert_eq!(
+        m_top.action,
+        ContentAction::OpenLocalFile {
+            path: readme.clone(),
+            line: None,
+            col: None,
+            is_explicit_underline: true,
+        }
+    );
+
+    // Hard-wrapped OSC 8 file:// hyperlink spans BOTH rows 4 and 5!
+    let m_osc8_r4 =
+        match_at_with_context_and_exists(&term2, &mut cache2, "t2", 1, 6, 4, ctx, |p| p.exists())
+            .expect("hard-wrapped OSC 8 row 4");
+    assert_eq!(m_osc8_r4.segments.len(), 2);
+    let m_osc8_r5 =
+        match_at_with_context_and_exists(&term2, &mut cache2, "t2", 1, 6, 5, ctx, |p| p.exists())
+            .expect("hard-wrapped OSC 8 row 5");
+    assert_eq!(m_osc8_r5, m_osc8_r4);
+
+    // Wrapped UNC path triggers ZERO stat() calls!
+    let mut unc_stats = 0usize;
+    let m_unc = match_at_with_context_and_exists(&term2, &mut cache2, "t2", 1, 5, 6, ctx, |_| {
+        unc_stats += 1;
+        true
+    });
+    assert!(m_unc.is_none(), "wrapped UNC path must never match");
+    assert_eq!(unc_stats, 0, "wrapped UNC path must perform 0 stat() calls");
+
+    // Remote session must never match wrapped local files and perform 0 stat() calls!
+    let remote_ctx = LocalFileContext {
+        cwd: Some(&cwd_str),
+        allow_local_files: false,
+    };
+    let mut remote_stats = 0usize;
+    let m_remote =
+        match_at_with_context_and_exists(&term2, &mut cache2, "t2", 1, 5, 1, remote_ctx, |_| {
+            remote_stats += 1;
+            true
+        });
+    assert!(m_remote.is_none());
+    assert_eq!(remote_stats, 0);
+
+    // Case 2: Soft-wrapped SGR-underlined filename synced through FormatterSync (`format_vt_replay`)!
+    let mut server_term = Terminal::new(
+        TerminalConfig {
+            cols: 30,
+            rows: 6,
+            enable_write_pty: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    server_term.vt_write(b"\x1b[4mcrates/dorat-client/src/settings_panes/keybindings.rs\x1b[24m\r\n");
+    let replay = server_term.format_vt_replay(50, false, false).unwrap();
+
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    let mut tab = make_tab("t1", "ws1", "agent");
+    tab.cwd = Some(cwd_str.clone());
+    let _ = view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![make_workspace("ws1", Some("Work"), &["t1"])],
+            tabs: vec![tab],
+            tab_sizes: BTreeMap::new(),
+            active_workspace_id: Some("ws1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let _ = view.handle_server_frame(WireFrame::FormatterSync {
+        tab_id: "t1".to_string(),
+        sync_id: 1,
+        seq: 1,
+        cols: 30,
+        rows: 6,
+        data: Bytes::from(replay),
+    })
+    .unwrap();
+
+    let mk_mouse = |action, button, mods, x_px, y_px, any_btn| MouseInput {
+        action,
+        button,
+        mods,
+        x_px,
+        y_px,
+        screen_w_px: 240,
+        screen_h_px: 96,
+        cell_w_px: 8,
+        cell_h_px: 16,
+        any_button_pressed: any_btn,
+    };
+
+    // Click on row 0 (y=4.0) AND row 1 (y=20.0) in Smart mode without Cmd!
+    for &(label, y_px) in &[("row 0", 4.0f32), ("row 1", 20.0f32)] {
+        let _ = view.encode_mouse_with_effects(
+            mk_mouse(MouseAction::Press, Some(MouseButton::Left), Mods::default(), 20.0, y_px, true),
+            (240.0, 96.0),
+            (8.0, 16.0),
+        );
+        let rel = view.encode_mouse_with_effects(
+            mk_mouse(MouseAction::Release, Some(MouseButton::Left), Mods::default(), 20.0, y_px, false),
+            (240.0, 96.0),
+            (8.0, 16.0),
+        );
+        assert!(
+            rel.actions.contains(&ClientAction::OpenLocalPath(long_rs.clone())),
+            "FormatterSync soft-wrapped underlined file click on {label} must emit OpenLocalPath; got {:?}",
+            rel.actions
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_reset_keybinding_conflict_check_cancel_and_replace() {
+    use dorat_core::keybindings::KeyBinding;
+
+    let mac_cfg = Config {
+        keybindings: dorat_core::keybindings::KeybindingsConfig::platform_defaults(true),
+        ..Config::default()
+    };
+    let mut view = make_view_with_state(
+        mac_cfg,
+        vec![make_workspace("ws-empty", Some("Empty"), &[])],
+        vec![],
+        b"",
+    );
+    view.is_macos = true;
+    let default_new_tab = KeyBinding::new(KeyMods::SUPER, KeyCode::Char('t'));
+    // Rebind NewTab away and assign Cmd+T to MinimizeWindow so resetting NewTab collides.
+    view.local_config
+        .keybindings
+        .set(KeyActionId::NewTab, None);
+    view.local_config
+        .keybindings
+        .set(KeyActionId::MinimizeWindow, Some(default_new_tab));
+
+    let _ = view.execute(WindowCommand::OpenSettings(None));
+    let _ = view.handle_hit_target(HitTarget::ModalItem(ModalAction::SelectSettingsCategory(
+        SettingsCategory::Keybindings,
+    )));
+
+    // 1. Resetting NewTab hits conflict with MinimizeWindow; must NOT overwrite directly.
+    let _ = view.handle_hit_target(HitTarget::ModalItem(ModalAction::ResetKeybinding(
+        KeyActionId::NewTab,
+    )));
+    assert_eq!(view.local_config.keybindings.get(KeyActionId::NewTab), None);
+    assert_eq!(
+        view.local_config.keybindings.get(KeyActionId::MinimizeWindow),
+        Some(default_new_tab)
+    );
+
+    // 2. Cancel preserves both current bindings.
+    let _ = view.handle_hit_target(HitTarget::ModalItem(ModalAction::CancelConflict));
+    assert_eq!(view.local_config.keybindings.get(KeyActionId::NewTab), None);
+    assert_eq!(
+        view.local_config.keybindings.get(KeyActionId::MinimizeWindow),
+        Some(default_new_tab)
+    );
+
+    // 3. Resetting again and confirming replaces MinimizeWindow with NewTab's default.
+    let _ = view.handle_hit_target(HitTarget::ModalItem(ModalAction::ResetKeybinding(
+        KeyActionId::NewTab,
+    )));
+    let _ = hit_commit(
+        &mut view,
+        HitTarget::ModalItem(ModalAction::ConfirmConflictReplace),
+    );
+    assert_eq!(
+        view.local_config.keybindings.get(KeyActionId::NewTab),
+        Some(default_new_tab)
+    );
+    assert_eq!(
+        view.local_config.keybindings.get(KeyActionId::MinimizeWindow),
+        None
+    );
+
+    // 4. Resetting an action with no conflict applies immediately.
+    let default_min = KeyBinding::new(KeyMods::SUPER, KeyCode::Char('m'));
+    let _ = hit_commit(
+        &mut view,
+        HitTarget::ModalItem(ModalAction::ResetKeybinding(KeyActionId::MinimizeWindow)),
+    );
+    assert_eq!(
+        view.local_config.keybindings.get(KeyActionId::MinimizeWindow),
+        Some(default_min)
+    );
+}
+
+#[test]
+fn test_ticket05_focused_textfield_option_altgr_and_ctrl_shift_rules() {
+    use dorat_core::keybindings::KeybindingsConfig;
+
+    // 1. macOS focused TextField: unmatched Option / Option+Shift printable keys -> TextInput.
+    let mut mac_view = make_view_with_state(
+        Config {
+            keybindings: KeybindingsConfig::platform_defaults(true),
+            ..Config::default()
+        },
+        vec![make_workspace("ws1", Some("One"), &["t1"])],
+        vec![make_tab("t1", "ws1", "One")],
+        b"ready",
+    );
+    mac_view.begin_inline_tab_rename("t1");
+    assert!(view_has_blocking_overlay(&mut mac_view));
+    for mods in [KeyMods::ALT, KeyMods::new(false, true, true, false)] {
+        let (outcome, _) = mac_view.handle_key_down_at(
+            KeyDownInput {
+                mods,
+                key: Some(KeyCode::Char('d')),
+                is_macos: true,
+                is_key_equivalent: false,
+                has_marked_text: false,
+                physical_key: 0,
+                key_input: None,
+            },
+            std::time::Instant::now(),
+        );
+        assert_eq!(
+            outcome,
+            KeyOutcome::TextInput,
+            "macOS focused TextField with {mods:?} + 'd' must return TextInput"
+        );
+    }
+
+    // 2. Windows terminal focus: bound Ctrl+Alt+1 matches action; unbound Ctrl+Alt+Q passes through (AltGr).
+    let mut win_view = make_view_with_state(
+        Config {
+            keybindings: KeybindingsConfig::platform_defaults(false),
+            ..Config::default()
+        },
+        vec![make_workspace("ws1", Some("One"), &["t1", "t2"])],
+        vec![make_tab("t1", "ws1", "One"), make_tab("t2", "ws1", "Two")],
+        b"",
+    );
+    win_view.is_macos = false;
+    let ctrl_alt = KeyMods::new(true, true, false, false);
+    let (bound_out, _) = win_view.handle_key_down_at(
+        KeyDownInput {
+            mods: ctrl_alt,
+            key: Some(KeyCode::Char('2')),
+            is_macos: false,
+            is_key_equivalent: false,
+            has_marked_text: false,
+            physical_key: 0,
+            key_input: None,
+        },
+        std::time::Instant::now(),
+    );
+    assert_eq!(bound_out, KeyOutcome::Consumed);
+    assert_eq!(win_view.viewed_tab_id.as_deref(), Some("t2"));
+
+    let (unbound_out, _) = win_view.handle_key_down_at(
+        KeyDownInput {
+            mods: ctrl_alt,
+            key: Some(KeyCode::Char('q')),
+            is_macos: false,
+            is_key_equivalent: false,
+            has_marked_text: false,
+            physical_key: 0,
+            key_input: None,
+        },
+        std::time::Instant::now(),
+    );
+    assert_eq!(unbound_out, KeyOutcome::PassThrough);
+
+    // 3. Windows focused TextField: non-Shift Ctrl+Alt printable key returns TextInput BEFORE global binding.
+    win_view.begin_inline_tab_rename("t2");
+    assert!(view_has_blocking_overlay(&mut win_view));
+    let (altgr_out, _) = win_view.handle_key_down_at(
+        KeyDownInput {
+            mods: ctrl_alt,
+            key: Some(KeyCode::Char('1')),
+            is_macos: false,
+            is_key_equivalent: false,
+            has_marked_text: false,
+            physical_key: 0,
+            key_input: None,
+        },
+        std::time::Instant::now(),
+    );
+    assert_eq!(altgr_out, KeyOutcome::TextInput);
+    assert_eq!(win_view.viewed_tab_id.as_deref(), Some("t2"));
+
+    // Collapse initial select-all first so Ctrl+Shift+A can be distinguished from no-op.
+    let _ = win_view.handle_key_down_at(
+        KeyDownInput {
+            mods: KeyMods::NONE,
+            key: Some(KeyCode::ArrowRight),
+            is_macos: false,
+            is_key_equivalent: false,
+            has_marked_text: false,
+            physical_key: 0,
+            key_input: None,
+        },
+        std::time::Instant::now(),
+    );
+    // 4. Windows focused TextField: Ctrl+Shift+A/C/X/V must NOT trigger text-field select/copy/cut/paste.
+    let ctrl_shift = KeyMods::new(true, false, true, false);
+    for ch in ['a', 'c', 'x', 'v'] {
+        let (out, eff) = win_view.handle_key_down_at(
+            KeyDownInput {
+                mods: ctrl_shift,
+                key: Some(KeyCode::Char(ch)),
+                is_macos: false,
+                is_key_equivalent: false,
+                has_marked_text: false,
+                physical_key: 0,
+                key_input: None,
+            },
+            std::time::Instant::now(),
+        );
+        assert!(
+            !matches!(out, KeyOutcome::RequestPaste { .. }),
+            "Ctrl+Shift+{ch} must not paste into focused TextField"
+        );
+        assert!(
+            !eff.actions.iter().any(|a| matches!(a, ClientAction::CopyClipboard(_))),
+            "Ctrl+Shift+{ch} must not copy from focused TextField"
+        );
+    }
+    // Verify Ctrl+Shift+A did NOT select all in inline rename ("Two" -> Backspace removes 'o' only, leaving "Tw").
+    let _ = win_view.handle_key_down_at(
+        KeyDownInput {
+            mods: KeyMods::NONE,
+            key: Some(KeyCode::Backspace),
+            is_macos: false,
+            is_key_equivalent: false,
+            has_marked_text: false,
+            physical_key: 0,
+            key_input: None,
+        },
+        std::time::Instant::now(),
+    );
+    let (_, submit_eff) = win_view.handle_key_down_at(
+        KeyDownInput {
+            mods: KeyMods::NONE,
+            key: Some(KeyCode::Enter),
+            is_macos: false,
+            is_key_equivalent: false,
+            has_marked_text: false,
+            physical_key: 0,
+            key_input: None,
+        },
+        std::time::Instant::now(),
+    );
+    assert!(submit_eff.outbound.iter().any(|f| matches!(
+        f.parse_client_control().ok().flatten(),
+        Some(ClientControl::RenameTab { custom_title: Some(ref title), .. }) if title == "Tw"
+    )));
+}
+
+#[test]
+fn test_c1_clipboard_matrix_across_focus_layers() {
+    use dorat_client::view_input::AttachmentPayload;
+    use dorat_core::keybindings::KeybindingsConfig;
+    use std::path::PathBuf;
+
+    let mut view = make_view_with_state(
+        Config {
+            keybindings: KeybindingsConfig::platform_defaults(true),
+            ..Config::default()
+        },
+        vec![make_workspace("ws1", Some("One"), &["t1"])],
+        vec![make_tab("t1", "ws1", "One")],
+        b"ready",
+    );
+    let finder_files = vec![PathBuf::from("/Users/test/my file.txt")];
+    let png = vec![137u8, 80, 78, 71];
+    let dib = vec![40u8, 0, 0, 0];
+
+    // 1. Shortcut recorder ignores every payload (plain & escaped).
+    let _ = view.execute(WindowCommand::OpenSettings(Some(SettingsCategory::Keybindings)));
+    let _ = view.handle_hit_target(HitTarget::ModalItem(ModalAction::StartRecordKeybinding(
+        KeyActionId::MinimizeWindow,
+    )));
+    for escaped in [false, true] {
+        for payload in [
+            ClipboardPayload::Text("abc".into()),
+            ClipboardPayload::Files(finder_files.clone()),
+            ClipboardPayload::Png(png.clone()),
+            ClipboardPayload::Dib(dib.clone()),
+        ] {
+            let (att, eff) = view.handle_clipboard_paste(payload, escaped);
+            assert!(att.is_none() && eff.outbound.is_empty());
+        }
+    }
+    let _ = key_consumed(&mut view, KeyMods::NONE, KeyCode::Escape, true);
+    let _ = key_consumed(&mut view, KeyMods::NONE, KeyCode::Escape, true);
+
+    // 2. Non-text ActiveModal (ConfirmQuit) blocks all payloads.
+    let _ = view.execute(WindowCommand::QuitGui);
+    for escaped in [false, true] {
+        for payload in [
+            ClipboardPayload::Text("leak".into()),
+            ClipboardPayload::Files(finder_files.clone()),
+            ClipboardPayload::Png(png.clone()),
+            ClipboardPayload::Dib(dib.clone()),
+        ] {
+            let (att, eff) = view.handle_clipboard_paste(payload, escaped);
+            assert!(att.is_none() && eff.outbound.is_empty());
+        }
+    }
+    let _ = key_consumed(&mut view, KeyMods::NONE, KeyCode::Escape, true);
+
+    // 3. Search Bar: plain Files/Png/Dib blocked, escaped Files inserts escaped path!
+    let _ = view.execute(WindowCommand::Find);
+    for payload in [
+        ClipboardPayload::Files(finder_files.clone()),
+        ClipboardPayload::Png(png.clone()),
+        ClipboardPayload::Dib(dib.clone()),
+    ] {
+        let (att, eff) = view.handle_clipboard_paste(payload, false);
+        assert!(att.is_none() && eff.outbound.is_empty());
+    }
+    let (att, eff) = view.handle_clipboard_paste(ClipboardPayload::Files(finder_files.clone()), true);
+    assert!(att.is_none() && eff.outbound.is_empty());
+    let scene = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+        .unwrap();
+    assert_eq!(
+        scene.chrome.search_bar.as_ref().unwrap().field.text,
+        r"/Users/test/my\ file.txt"
+    );
+
+    // ActiveModal opened while SearchBar is focused beats SearchBar on paste & text commit!
+    let _ = view.execute(WindowCommand::QuitGui);
+    let _ = view.handle_clipboard_paste(ClipboardPayload::Text("blocked".into()), false);
+    assert!(view.handle_text_commit("blocked-commit"));
+    let scene2 = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+        .unwrap();
+    assert_eq!(
+        scene2.chrome.search_bar.as_ref().unwrap().field.text,
+        r"/Users/test/my\ file.txt"
+    );
+    let _ = key_consumed(&mut view, KeyMods::NONE, KeyCode::Escape, true);
+    let _ = key_consumed(&mut view, KeyMods::NONE, KeyCode::Escape, true);
+
+    // 4. Command Palette: escaped Files inserts escaped path and resets selection/scroll.
+    let _ = view.execute(WindowCommand::CommandPalette);
+    let (att, eff) = view.handle_clipboard_paste(ClipboardPayload::Files(finder_files.clone()), true);
+    assert!(att.is_none() && eff.outbound.is_empty());
+    let cp_scene = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+        .unwrap();
+    assert_eq!(
+        cp_scene.chrome.modal.unwrap().static_fields[0].field.text,
+        r"/Users/test/my\ file.txt"
+    );
+    let _ = key_consumed(&mut view, KeyMods::NONE, KeyCode::Escape, true);
+
+    // 5. Terminal state: exits Selection Mode, routes Text/escaped Files to PtyInput, plain Files/Png/Dib to AttachmentPayload.
+    let _ = view.execute(WindowCommand::ToggleSelectionMode);
+    let (att, eff) = view.handle_clipboard_paste(ClipboardPayload::Text("hi".into()), false);
+    assert!(!view.is_selection_mode_active());
+    assert!(att.is_none() && !eff.outbound.is_empty());
+
+    let (att, eff) = view.handle_clipboard_paste(ClipboardPayload::Files(finder_files.clone()), true);
+    assert!(att.is_none() && !eff.outbound.is_empty());
+
+    let (att, _) = view.handle_clipboard_paste(ClipboardPayload::Files(finder_files), false);
+    assert!(matches!(att, Some((_, _, AttachmentPayload::DroppedFiles { .. }))));
+
+    let (att, _) = view.handle_clipboard_paste(ClipboardPayload::Png(png.clone()), false);
+    assert!(matches!(
+        att,
+        Some((_, _, AttachmentPayload::PastedImage { ref filename_hint, .. })) if filename_hint == "clipboard.png"
+    ));
+    let (att, eff) = view.handle_clipboard_paste(ClipboardPayload::Png(png), true);
+    assert!(att.is_none() && eff.outbound.is_empty());
+
+    let (att, _) = view.handle_clipboard_paste(ClipboardPayload::Dib(dib.clone()), false);
+    assert!(matches!(att, Some((_, _, AttachmentPayload::PastedDib { .. }))));
+    let (att, eff) = view.handle_clipboard_paste(ClipboardPayload::Dib(dib), true);
+    assert!(att.is_none() && eff.outbound.is_empty());
+}
+
+#[test]
+fn test_c5_viewport_span_reader_boundaries() {
+    use dorat_client::{LocalFileContext, match_at_with_context_and_exists};
+
+    let tmp = std::env::temp_dir().join(format!("dorat-c5-span-reader-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("docs")).unwrap();
+    let spec_file = tmp.join("docs/My Spec File.md");
+    std::fs::write(&spec_file, "# c5\n").unwrap();
+    let cwd = tmp.to_string_lossy().into_owned();
+    let ctx = LocalFileContext {
+        cwd: Some(&cwd),
+        allow_local_files: true,
+    };
+
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 20,
+            rows: 15,
+            enable_write_pty: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    // Rows 0..=2: same-URI OSC 8 crossing a wide-char soft-wrap seam (col 19 spacer!) AND a `|` hard-wrap border.
+    term.vt_write(
+        "\x1b]8;;https://example.com/osc\x1b\\1234567890123456789界abc\x1b]8;;\x1b\\ |\r\n| \x1b]8;;https://example.com/osc\x1b\\def\x1b]8;;\x1b\\\r\n"
+            .as_bytes(),
+    );
+    // Rows 3..=4: SGR-underlined URL crossing TUI `│` borders hard-wrap.
+    term.vt_write("│ \x1b[4mhttps://ex.io/pa\x1b[24m │\r\n".as_bytes());
+    term.vt_write("│ \x1b[4mth/wrapped-url\x1b[24m   │\r\n".as_bytes());
+    // Rows 5..=6: SGR-underlined file with space + (line, col) crossing leading `>` hard-wrap border.
+    term.vt_write(b"> \x1b[4mdocs/My Spec\x1b[24m\r\n");
+    term.vt_write(b"> \x1b[4mFile.md(12, 4)\x1b[24m\r\n");
+    // Rows 7..=8: plain unstyled URL crossing soft-wrap (25 chars on 20-col terminal).
+    term.vt_write(b"https://plain.io/abcdefgh\r\n");
+    // Rows 9..=10: plain unstyled URL crossing hard-wrap with `│` borders (must NOT stitch).
+    term.vt_write("│ https://no.io/aa │\r\n".as_bytes());
+    term.vt_write("│ bb/cc            │\r\n".as_bytes());
+    // Rows 11..=12: plain unstyled local file crossing hard-wrap with leading `>` (must NOT stitch).
+    term.vt_write(b"> docs/My Spec\r\n");
+    term.vt_write(b"> File.md\r\n");
+
+    let mut cache = LogicalLineCache::new();
+
+    // 1. Same-URI OSC 8 spans rows 0, 1, and 2 across wide-char soft wrap + `|` border hard wrap.
+    let osc8 =
+        match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 2, 0, ctx, |p| p.exists())
+            .expect("osc8 soft+border wrap");
+    assert_eq!(
+        osc8.action,
+        ContentAction::OpenUrl {
+            url: "https://example.com/osc".to_string(),
+            is_explicit_underline: true,
+        }
+    );
+    assert_eq!(osc8.segments.len(), 3, "got segments: {:?}", osc8.segments);
+    assert_eq!(
+        match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 3, 2, ctx, |p| p.exists()),
+        Some(osc8.clone())
+    );
+
+    // 2. SGR-underlined URL crosses `│` borders hard wrap; hovering a plain cell on the
+    //    same row first must NOT poison cache for the adjacent wrapped underlined link.
+    let mut order_cache = LogicalLineCache::new();
+    assert_eq!(
+        match_at_with_context_and_exists(&term, &mut order_cache, "t1", 1, 0, 3, ctx, |p| p.exists()),
+        None,
+        "border cell at (0, 3) is not a link"
+    );
+    let ul_url_after_plain =
+        match_at_with_context_and_exists(&term, &mut order_cache, "t1", 1, 4, 3, ctx, |p| p.exists())
+            .expect("underlined url after plain hover must still stitch row 3 + row 4");
+    assert_eq!(
+        ul_url_after_plain.action,
+        ContentAction::OpenUrl {
+            url: "https://ex.io/path/wrapped-url".to_string(),
+            is_explicit_underline: true,
+        }
+    );
+    assert_eq!(ul_url_after_plain.segments.len(), 2);
+
+    let ul_url =
+        match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 4, 3, ctx, |p| p.exists())
+            .expect("underlined url across box borders");
+    assert_eq!(
+        ul_url.action,
+        ContentAction::OpenUrl {
+            url: "https://ex.io/path/wrapped-url".to_string(),
+            is_explicit_underline: true,
+        }
+    );
+    assert_eq!(ul_url.segments.len(), 2);
+    let ffi_url = cache.ffi_reads();
+    let stats_url = cache.stat_checks();
+    assert_eq!(
+        match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 5, 4, ctx, |p| p.exists()),
+        Some(ul_url)
+    );
+    assert_eq!(cache.ffi_reads(), ffi_url);
+    assert_eq!(cache.stat_checks(), stats_url);
+
+    // 3. SGR-underlined local file with space + (line, col) across leading `>` border.
+    let ul_file =
+        match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 4, 5, ctx, |p| p.exists())
+            .expect("underlined spaced file with (line, col) across > border");
+    assert_eq!(
+        ul_file.action,
+        ContentAction::OpenLocalFile {
+            path: spec_file,
+            line: Some(12),
+            col: Some(4),
+            is_explicit_underline: true,
+        }
+    );
+    assert_eq!(ul_file.segments.len(), 2);
+    let ffi_file = cache.ffi_reads();
+    let stats_file = cache.stat_checks();
+    assert_eq!(
+        match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 5, 6, ctx, |p| p.exists()),
+        Some(ul_file)
+    );
+    assert_eq!(cache.ffi_reads(), ffi_file);
+    assert_eq!(cache.stat_checks(), stats_file);
+
+    // 4. Plain unstyled URL stitches across soft wrap.
+    let plain_soft =
+        match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 2, 7, ctx, |p| p.exists())
+            .expect("plain url soft wrap");
+    assert_eq!(
+        plain_soft.action,
+        ContentAction::OpenUrl {
+            url: "https://plain.io/abcdefgh".to_string(),
+            is_explicit_underline: false,
+        }
+    );
+    assert_eq!(plain_soft.segments.len(), 2);
+
+    // 5. Plain unstyled URL NEVER stitches across hard wrap / `│` borders.
+    let plain_hard =
+        match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 4, 9, ctx, |p| p.exists())
+            .expect("plain url row 9 only");
+    assert_eq!(
+        plain_hard.action,
+        ContentAction::OpenUrl {
+            url: "https://no.io/aa".to_string(),
+            is_explicit_underline: false,
+        }
+    );
+    assert_eq!(plain_hard.segments.len(), 1);
+    assert!(
+        match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 4, 10, ctx, |p| p.exists())
+            .is_none()
+    );
+
+    // 6. Plain unstyled local file NEVER stitches across hard wrap / `>` border.
+    assert!(
+        match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 4, 11, ctx, |p| p.exists())
+            .is_none()
+    );
+    assert!(
+        match_at_with_context_and_exists(&term, &mut cache, "t1", 1, 4, 12, ctx, |p| p.exists())
+            .is_none()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

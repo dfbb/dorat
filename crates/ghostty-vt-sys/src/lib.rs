@@ -661,6 +661,7 @@ pub const GHOSTTY_MODS_ALT: GhosttyMods = 1 << 2;
 pub const GHOSTTY_MODS_SUPER: GhosttyMods = 1 << 3;
 pub const GHOSTTY_MODS_CAPS_LOCK: GhosttyMods = 1 << 4;
 pub const GHOSTTY_MODS_NUM_LOCK: GhosttyMods = 1 << 5;
+pub const GHOSTTY_MODS_ALT_SIDE: GhosttyMods = 1 << 8;
 
 pub type GhosttyKey = c_int;
 pub const GHOSTTY_KEY_UNIDENTIFIED: GhosttyKey = 0;
@@ -686,6 +687,12 @@ pub const GHOSTTY_KEY_F12: GhosttyKey = 132;
 pub type GhosttyKeyEncoderOption = c_int;
 pub const GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT: GhosttyKeyEncoderOption = 7;
 pub const GHOSTTY_KEY_ENCODER_OPT_WIN32_INPUT: GhosttyKeyEncoderOption = 9;
+
+pub type GhosttyOptionAsAlt = c_int;
+pub const GHOSTTY_OPTION_AS_ALT_FALSE: GhosttyOptionAsAlt = 0;
+pub const GHOSTTY_OPTION_AS_ALT_TRUE: GhosttyOptionAsAlt = 1;
+pub const GHOSTTY_OPTION_AS_ALT_LEFT: GhosttyOptionAsAlt = 2;
+pub const GHOSTTY_OPTION_AS_ALT_RIGHT: GhosttyOptionAsAlt = 3;
 
 pub type GhosttyMouseAction = c_int;
 pub const GHOSTTY_MOUSE_ACTION_PRESS: GhosttyMouseAction = 0;
@@ -803,6 +810,10 @@ unsafe extern "C" {
     pub fn ghostty_terminal_select_line(
         terminal: GhosttyTerminal,
         options: *const GhosttyTerminalSelectLineOptions,
+        out_selection: *mut GhosttySelection,
+    ) -> GhosttyResult;
+    pub fn ghostty_terminal_select_all(
+        terminal: GhosttyTerminal,
         out_selection: *mut GhosttySelection,
     ) -> GhosttyResult;
 

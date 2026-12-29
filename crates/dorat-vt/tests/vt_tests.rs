@@ -127,6 +127,30 @@ fn test_framed_snapshot_mid_escape_continuation_and_formatter_trim() {
     }
     restore.finish_history();
 
+    // Replacing `restore.terminal_mut()` must reject subsequent history decoding instead of UAF.
+    let mut swapped_restore =
+        SnapshotRestore::from_ready_chunk(framed.ready_bytes(), true, 65536).expect("ready 2");
+    let replacement = Terminal::new(
+        TerminalConfig {
+            cols: 40,
+            rows: 10,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("replacement");
+    let old_term = std::mem::replace(swapped_restore.terminal_mut(), replacement);
+    drop(old_term);
+    if let Some(first_chunk) = framed.history_ranges.first() {
+        assert!(
+            swapped_restore
+                .decode_history_record(&framed.raw[first_chunk.clone()])
+                .is_err(),
+            "swapped terminal must fail decode_history_record safely without dereferencing freed handle"
+        );
+        assert!(swapped_restore.is_history_complete());
+    }
+
     let mut rs = RenderState::new().expect("render state");
     let frame = rs.update(restore.terminal()).expect("update");
     // Find "world" with RGB(10, 20, 30)
@@ -1835,4 +1859,319 @@ fn test_terminal_pwd_reads_osc7_cwd() {
     assert_eq!(replica.pwd(), None);
     replica.vt_write(b"\x1b]7;file:///var/tmp/replica\x07");
     assert_eq!(replica.pwd().as_deref(), Some("file:///var/tmp/replica"));
+}
+
+#[test]
+fn test_scroll_viewport_top_and_row() {
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 20,
+            rows: 4,
+            enable_write_pty: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("create terminal");
+
+    for i in 0..20 {
+        term.vt_write(format!("line-{i:02}\r\n").as_bytes());
+    }
+    assert!(term.scrollback_rows() >= 16);
+    assert!(term.is_viewport_active());
+
+    term.scroll_viewport_top().expect("scroll to top");
+    assert_eq!(term.scrollbar().offset, 0);
+
+    term.scroll_viewport_row(5).expect("scroll to row 5");
+    assert_eq!(term.scrollbar().offset, 5);
+
+    term.scroll_viewport_bottom().expect("scroll to bottom");
+    assert!(term.is_viewport_active());
+}
+
+#[test]
+fn test_macos_option_as_alt_encoding_and_sync_persistence() {
+    use dorat_vt::{KeyAction, KeyEncoder, KeyInput, Mods, OptionAsAlt};
+
+    let term = Terminal::new(
+        TerminalConfig {
+            cols: 40,
+            rows: 10,
+            enable_write_pty: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("create terminal");
+
+    let mut enc = KeyEncoder::new().expect("create key encoder");
+    enc.set_macos_option_as_alt(OptionAsAlt::Left);
+    // Must survive sync_from_terminal (which resets libghostty-vt option to false!).
+    enc.sync_from_terminal(&term);
+
+    let left_opt_d = KeyInput {
+        action: KeyAction::Press,
+        key: 23, // GHOSTTY_KEY_D
+        mods: Mods(Mods::ALT),
+        consumed_mods: Mods(0),
+        composing: false,
+        utf8: "d".to_string(),
+        unshifted_codepoint: 'd' as u32,
+    };
+    assert_eq!(enc.encode(&left_opt_d), b"\x1bd");
+
+    let right_opt_d = KeyInput {
+        mods: Mods(Mods::ALT | Mods::ALT_SIDE),
+        utf8: "∂".to_string(),
+        ..left_opt_d.clone()
+    };
+    assert_eq!(enc.encode(&right_opt_d), "∂".as_bytes());
+
+    enc.set_macos_option_as_alt(OptionAsAlt::Right);
+    enc.sync_from_terminal(&term);
+    let right_opt_meta = KeyInput {
+        mods: Mods(Mods::ALT | Mods::ALT_SIDE),
+        ..left_opt_d.clone()
+    };
+    assert_eq!(enc.encode(&right_opt_meta), b"\x1bd");
+    assert_eq!(
+        enc.encode(&KeyInput {
+            utf8: "∂".to_string(),
+            ..left_opt_d.clone()
+        }),
+        "∂".as_bytes()
+    );
+
+    enc.set_macos_option_as_alt(OptionAsAlt::True);
+    enc.sync_from_terminal(&term);
+    assert_eq!(enc.encode(&left_opt_d), b"\x1bd");
+    assert_eq!(enc.encode(&right_opt_meta), b"\x1bd");
+
+    enc.set_macos_option_as_alt(OptionAsAlt::False);
+    enc.sync_from_terminal(&term);
+    assert_eq!(
+        enc.encode(&KeyInput {
+            utf8: "∂".to_string(),
+            ..left_opt_d
+        }),
+        "∂".as_bytes()
+    );
+}
+
+#[test]
+fn test_select_all_primary_and_alternate_screen() {
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 20,
+            rows: 3,
+            enable_write_pty: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("create terminal");
+
+    term.vt_write(b"hist1\r\nhist2\r\nact1\r\nact2");
+    assert!(term.select_all().expect("select all primary"));
+    let primary_text = term
+        .extract_active_selection_text()
+        .expect("selection text")
+        .expect("some selection");
+    assert!(primary_text.contains("hist1"));
+    assert!(primary_text.contains("act2"));
+
+    // Alternate screen has no scrollback, so select_all covers visible alt screen only.
+    term.vt_write(b"\x1b[?1049hALT-ONLY");
+    assert!(term.is_alt_screen());
+    assert!(term.select_all().expect("select all alt"));
+    let alt_text = term
+        .extract_active_selection_text()
+        .expect("alt selection text")
+        .expect("some alt selection");
+    assert_eq!(alt_text.trim(), "ALT-ONLY");
+    assert!(!alt_text.contains("hist1"));
+}
+
+#[test]
+fn test_screen_coord_selection_across_blank_lines_wide_chars_and_word_nav() {
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 20,
+            rows: 5,
+            enable_write_pty: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("create terminal");
+
+    // Row 0: "alpha  beta"
+    // Row 1: "" (blank row — screen-coord selection must NOT skip it)
+    // Row 2: "你好 world" (wide CJK chars)
+    term.vt_write(b"alpha  beta\r\n\r\n\xe4\xbd\xa0\xe5\xa5\xbd world");
+
+    // Cross blank line using screen coords.
+    term.set_selection_screen((0, 0), (5, 2))
+        .expect("set selection across blank row");
+    let text = term
+        .extract_active_selection_text()
+        .expect("text")
+        .expect("some text");
+    assert!(text.contains("alpha  beta"));
+    assert!(text.contains("\n\n"));
+    assert!(text.contains("你好"));
+
+    // Word navigation (w / b / e) matching double-click word boundaries.
+    assert_eq!(term.move_word_next_start((0, 0)), (7, 0)); // beta
+    assert_eq!(term.move_word_end((0, 0)), (4, 0)); // end of alpha
+    assert_eq!(term.move_word_prev_start((7, 0)), (0, 0)); // alpha
+    assert_eq!(term.move_word_next_start((10, 0)), (0, 2)); // crosses blank row to 你好
+}
+
+#[test]
+fn test_logical_lines_unwrap_soft_wraps_and_map_columns() {
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 10,
+            rows: 5,
+            enable_write_pty: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("create terminal");
+
+    // 15 chars soft-wraps across row 0 (10 cols) and row 1 (5 cols), then hard newline, then row 2.
+    term.vt_write(b"abcdefghijklmno\r\nhardline");
+    let lines = term.logical_lines();
+    assert!(lines.len() >= 2);
+    assert_eq!(lines[0].start_row, 0);
+    assert_eq!(lines[0].end_row, 1);
+    assert_eq!(lines[0].text, "abcdefghijklmno");
+    assert_eq!(lines[1].start_row, 2);
+    assert_eq!(lines[1].end_row, 2);
+    assert_eq!(lines[1].text, "hardline");
+
+    // Match "ijklm" spans row 0 col 8..=9 and row 1 col 0..=2.
+    let start_byte = lines[0].text.find("ijklm").unwrap();
+    let end_byte = start_byte + "ijklm".len();
+    assert_eq!(
+        term.map_logical_line_ranges(
+            lines[0].start_row,
+            lines[0].end_row,
+            &[(0, 3), (start_byte, end_byte)],
+        ),
+        vec![Some(((0, 0), (2, 0))), Some(((8, 0), (2, 1)))]
+    );
+
+    // Wide-char step_screen_right skips spacer tail cell.
+    let mut wide_term = Terminal::new(
+        TerminalConfig {
+            cols: 10,
+            rows: 4,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    wide_term.vt_write("中a".as_bytes());
+    assert_eq!(wide_term.step_screen_right((0, 0)), (2, 0));
+    assert_eq!(wide_term.step_screen_right((2, 0)), (3, 0));
+
+    // Generic AnchorId table: concurrent tracking, slot reuse, in-place update, scroll follow,
+    // scrollback eviction, alt-screen isolation, and safe drop with live anchors.
+    let a1 = term.track_screen_anchor((0, 2)).expect("track a1");
+    let a2 = term.track_screen_anchor((3, 2)).expect("track a2");
+    assert_ne!(a1, a2);
+    assert_eq!(term.resolve_screen_anchor(a1), Some((0, 2)));
+    assert_eq!(term.resolve_screen_anchor(a2), Some((3, 2)));
+    term.untrack_anchor(a1);
+    assert_eq!(term.resolve_screen_anchor(a1), None);
+    let a3 = term.track_screen_anchor((1, 1)).expect("reuse slot for a3");
+    assert_ne!(a3, a1, "reused slot must carry a fresh generation so stale a1 never aliases a3");
+    assert_eq!(term.resolve_screen_anchor(a1), None, "stale a1 must stay invalid");
+    assert!(!term.update_screen_anchor(a1, (0, 0)), "stale a1 must not mutate a3");
+    assert!(term.update_screen_anchor(a3, (2, 1)));
+    assert_eq!(term.resolve_screen_anchor(a3), Some((2, 1)));
+    term.untrack_anchor(a1);
+    assert_eq!(term.resolve_screen_anchor(a3), Some((2, 1)), "untracking stale a1 must not free a3");
+    term.untrack_anchor(a2);
+    assert!(!term.update_screen_anchor(a2, (0, 0)), "updating freed anchor returns false");
+
+    // Primary vs alt-screen isolation.
+    term.vt_write(b"\x1b[?1049h");
+    assert_eq!(term.resolve_screen_anchor(a3), None, "primary anchor hidden on alt screen");
+    let alt_a = term.track_screen_anchor((0, 0)).expect("track alt");
+    assert_eq!(term.resolve_screen_anchor(alt_a), Some((0, 0)));
+    term.vt_write(b"\x1b[?1049l");
+    assert_eq!(term.resolve_screen_anchor(alt_a), None, "alt anchor hidden on primary screen");
+    assert_eq!(term.resolve_screen_anchor(a3), Some((2, 1)));
+
+    // Scrollback eviction returns None and drop with live anchors is safe.
+    let mut evict_term = Terminal::new(
+        TerminalConfig {
+            cols: 20,
+            rows: 4,
+            scrollback_max_bytes: 512,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    evict_term.vt_write(b"ROW0\r\nROW1\r\nROW2\r\nROW3");
+    let pinned_top = evict_term.track_screen_anchor((0, 0)).expect("pin top");
+    let pinned_surv = evict_term.track_screen_anchor((0, 2)).expect("pin mid");
+    evict_term.vt_write(b"\r\nROW4\r\nROW5");
+    assert_eq!(evict_term.resolve_screen_anchor(pinned_top), Some((0, 0)));
+    assert_eq!(evict_term.resolve_screen_anchor(pinned_surv), Some((0, 2)));
+    let mut evicted = false;
+    for i in 6..6000 {
+        evict_term.vt_write(format!("\r\nEVICT_LINE_{i:04}_PADDING").as_bytes());
+        if evict_term.resolve_screen_anchor(pinned_top).is_none() {
+            evicted = true;
+            break;
+        }
+    }
+    assert!(evicted, "expected pinned_top to be evicted once scrollback exceeds page/limit");
+    let _live_at_drop = evict_term.track_screen_anchor((0, 0));
+    drop(evict_term);
+}
+
+#[test]
+fn test_logical_lines_preserve_markdown_and_box_table_pipes() {
+    let mut term = Terminal::new(
+        TerminalConfig {
+            cols: 32,
+            rows: 6,
+            enable_write_pty: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("create terminal");
+
+    term.vt_write("| col1 | col2 |\r\n│ a │ b │\r\n".as_bytes());
+    let lines = term.logical_lines();
+    assert_eq!(lines[0].text, "| col1 | col2 |");
+    assert_eq!(lines[1].text, "│ a │ b │");
+
+    let md_start = lines[0].text.find("| col2 |").unwrap();
+    let box_start = lines[1].text.find("│ b │").unwrap();
+    assert_eq!(
+        term.map_logical_line_ranges(
+            lines[0].start_row,
+            lines[0].end_row,
+            &[(md_start, md_start + "| col2 |".len())],
+        ),
+        vec![Some(((7, 0), (14, 0)))]
+    );
+    assert_eq!(
+        term.map_logical_line_ranges(
+            lines[1].start_row,
+            lines[1].end_row,
+            &[(box_start, box_start + "│ b │".len())],
+        ),
+        vec![Some(((4, 1), (8, 1)))]
+    );
 }

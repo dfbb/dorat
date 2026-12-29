@@ -21,6 +21,28 @@ impl Mods {
     pub const SUPER: u16 = sys::GHOSTTY_MODS_SUPER;
     pub const CAPS_LOCK: u16 = sys::GHOSTTY_MODS_CAPS_LOCK;
     pub const NUM_LOCK: u16 = sys::GHOSTTY_MODS_NUM_LOCK;
+    pub const ALT_SIDE: u16 = sys::GHOSTTY_MODS_ALT_SIDE;
+}
+
+/// Maps directly to `GhosttyOptionAsAlt` (`GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OptionAsAlt {
+    #[default]
+    False,
+    True,
+    Left,
+    Right,
+}
+
+impl OptionAsAlt {
+    const fn to_raw(self) -> sys::GhosttyOptionAsAlt {
+        match self {
+            Self::False => sys::GHOSTTY_OPTION_AS_ALT_FALSE,
+            Self::True => sys::GHOSTTY_OPTION_AS_ALT_TRUE,
+            Self::Left => sys::GHOSTTY_OPTION_AS_ALT_LEFT,
+            Self::Right => sys::GHOSTTY_OPTION_AS_ALT_RIGHT,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +60,7 @@ pub struct KeyInput {
 pub struct KeyEncoder {
     encoder: sys::GhosttyKeyEncoder,
     event: sys::GhosttyKeyEvent,
+    macos_option_as_alt: OptionAsAlt,
 }
 
 unsafe impl Send for KeyEncoder {}
@@ -72,10 +95,28 @@ impl KeyEncoder {
                 (&win32_false as *const bool).cast(),
             );
         }
-        Ok(Self { encoder, event })
+        Ok(Self {
+            encoder,
+            event,
+            macos_option_as_alt: OptionAsAlt::False,
+        })
     }
 
-    /// Syncs terminal keyboard modes while strictly enforcing `WIN32_INPUT = false`.
+    /// Configures macOS Option-as-Alt behavior on the encoder (re-applied after every mode sync).
+    pub fn set_macos_option_as_alt(&mut self, mode: OptionAsAlt) {
+        self.macos_option_as_alt = mode;
+        let raw = mode.to_raw();
+        unsafe {
+            let _ = sys::ghostty_key_encoder_set(
+                self.encoder,
+                sys::GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT,
+                (&raw as *const sys::GhosttyOptionAsAlt).cast(),
+            );
+        }
+    }
+
+    /// Syncs terminal keyboard modes while strictly enforcing `WIN32_INPUT = false` and
+    /// re-applying `macos_option_as_alt` (which `ghostty_key_encoder_set_from_terminal` resets).
     pub fn sync_from_terminal(&mut self, term: &Terminal) {
         unsafe {
             let _ = sys::ghostty_key_encoder_set_from_terminal(self.encoder, term.raw);
@@ -84,6 +125,12 @@ impl KeyEncoder {
                 self.encoder,
                 sys::GHOSTTY_KEY_ENCODER_OPT_WIN32_INPUT,
                 (&win32_false as *const bool).cast(),
+            );
+            let opt_alt = self.macos_option_as_alt.to_raw();
+            let _ = sys::ghostty_key_encoder_set(
+                self.encoder,
+                sys::GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT,
+                (&opt_alt as *const sys::GhosttyOptionAsAlt).cast(),
             );
         }
     }

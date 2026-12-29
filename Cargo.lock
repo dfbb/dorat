@@ -425,6 +425,7 @@ dependencies = [
  "http",
  "native-tls",
  "notify",
+ "regex-lite",
  "serde",
  "serde_json",
  "smallvec",

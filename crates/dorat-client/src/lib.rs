@@ -22,7 +22,7 @@ pub use box_drawing::{
     is_procedural_glyph, is_procedural_mask_glyph, rasterize_procedural_mask,
 };
 pub use chrome::{
-    ChromeButton, ChromeLayout, ChromeViewState, EXIT_BANNER_HEIGHT, EmptyStateLayout,
+    ChromeButton, ChromeLayout, EXIT_BANNER_HEIGHT, EmptyStateLayout,
     ExitBannerLayout, HitTarget, PlatformChrome, PopoverAction, PopoverKind, PopoverLayout, RectF,
     TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TabChromeItem,
     TopBarMetrics, UiMetrics, ViewportGeometry, max_visible_ssh_hosts, min_desktop_window_size,
@@ -42,10 +42,10 @@ pub use modals::{
     ActiveModal, ContextMenuAction, ContextMenuItemLayout, ContextMenuKind, ContextMenuLayout,
     ContextMenuState, FontBrowserTarget, InlineTabRename, MinimumContrastPreset, ModalAction,
     ModalButtonVisual, ModalFontRowVisual, ModalIconTileVisual, ModalLabelVisual, ModalLayout,
-    ModalLayoutInput, ModalProgressBarVisual, ModalSectionCard, ModalSwatchCardVisual,
+    ModalProgressBarVisual, ModalSectionCard, ModalSwatchCardVisual,
     ModalTextFieldVisual, RemoteLoginReturn, RemoteStopReason, SettingsCategory, SettingsFieldId,
     SettingsFields, ThemeFilter, ThemeSwatchPreview, build_theme_swatches, clamp_modal_rect,
-    compute_modal_layout,
+    filter_command_palette_actions,
 };
 pub use render_scene::{
     CURSOR_BLINK_HALF_PERIOD_MS, CURSOR_BREATHING_MIN_ALPHA, CURSOR_BREATHING_PERIOD_MS, GlyphKind,
@@ -70,6 +70,7 @@ pub use transport::{
     TransportReceiver, TransportSender,
 };
 pub use view_input::{
-    ConfigCommit, ConfigCommitPostAction, FixedUrlResult, KeyDownInput, KeyOutcome, RuntimeOp,
-    WindowCommand,
+    ClipboardPayload, ConfigCommit, ConfigCommitPostAction, FixedUrlResult, KeyDownInput,
+    KeyOutcome, PointerButtonEvent, PointerCapture, PointerDirective, PointerScrollEvent,
+    PointerWindowOp, RuntimeOp, WindowCommand,
 };

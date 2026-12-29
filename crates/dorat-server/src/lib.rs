@@ -1,5 +1,6 @@
 pub mod agent_status;
 pub mod announcement;
+mod client_hub;
 pub mod closed_tabs;
 pub mod history;
 pub mod http;

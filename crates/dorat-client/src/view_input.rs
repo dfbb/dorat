@@ -24,9 +24,10 @@ use dorat_core::security::{
     parse_remote_host_with_token,
 };
 use dorat_core::workspace::{TabId, WorkspaceId, tab_close_guard_info};
-use dorat_vt::KeyInput;
+use dorat_vt::{KeyInput, Mods, MouseButton};
 
 use crate::chrome::{HitTarget, PopoverAction, PopoverKind};
+use crate::text_field::TextFieldState;
 use crate::content_processor::build_search_url;
 use crate::modals::{
     ActiveModal, ContextMenuAction, ContextMenuKind, FontBrowserTarget, ModalAction,
@@ -40,13 +41,37 @@ const WORKSPACE_COLOR_CYCLE: &[&str] = &[
     "#89b4fa", "#a6e3a1", "#f9e2af", "#f38ba8", "#cba6f7", "#94e2d5", "#fab387",
 ];
 
+/// Unified clipboard and OS drag-drop payload extracted off-lock by the OS adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardPayload {
+    Text(String),
+    Files(Vec<PathBuf>),
+    Png(Vec<u8>),
+    Dib(Vec<u8>),
+}
+
+/// Async attachment payload queued for off-lock disk/upload handling by `ClientRuntime`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachmentPayload {
+    DroppedFiles { paths: Vec<PathBuf> },
+    PastedImage {
+        raw_image_bytes: Vec<u8>,
+        filename_hint: String,
+    },
+    PastedDib { dib_bytes: Vec<u8> },
+}
+
 /// Input packet for a single-lock [`WindowSessionView::handle_key_down`] dispatch.
 #[derive(Debug, Clone)]
 pub struct KeyDownInput {
     pub mods: KeyMods,
-    pub key: KeyCode,
+    pub key: Option<KeyCode>,
     pub is_macos: bool,
+    /// Marks events originating from macOS `performKeyEquivalent:` preflight.
+    pub is_key_equivalent: bool,
     pub has_marked_text: bool,
+    /// Physical Ghostty key code filled by the OS adapter even when `key_input` is `None`.
+    pub physical_key: u32,
     /// Optional raw VT key event used to encode unmatched keys (or bare `Ctrl+C` when Copy has
     /// no selection) in the same lock as keybinding/modal evaluation.
     pub key_input: Option<KeyInput>,
@@ -56,10 +81,52 @@ pub struct KeyDownInput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyOutcome {
     Consumed,
-    RequestPaste { text_only: bool },
+    RequestPaste { escaped: bool },
     /// Focused text field or terminal with active IME composition should run OS text input.
     TextInput,
     PassThrough,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PointerCapture {
+    #[default]
+    None,
+    Capture,
+    Release,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerWindowOp {
+    BeginWindowDrag,
+    ZoomWindow,
+}
+
+/// Deferred native pointer directives executed off-lock by the OS adapter (ADR 0001).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PointerDirective {
+    pub capture: PointerCapture,
+    pub window_op: Option<PointerWindowOp>,
+    pub wake_animation: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PointerButtonEvent {
+    pub x_pt: f32,
+    pub y_pt: f32,
+    pub button: MouseButton,
+    pub mods: Mods,
+    pub click_count: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PointerScrollEvent {
+    pub x_pt: f32,
+    pub y_pt: f32,
+    pub mods: Mods,
+    pub modal_delta_y_pt: f32,
+    pub smooth_delta_px: Option<(f32, bool)>,
+    pub discrete_notches_delta: f32,
+    pub lines_per_notch: usize,
 }
 
 /// Unified command surface shared by OS menus, keybindings, popovers, and context menus.
@@ -68,14 +135,22 @@ pub enum WindowCommand {
     QuitGui,
     QuitStopServer,
     NewWindow,
+    CloseWindow,
+    NextWindow,
     MinimizeWindow,
+    ToggleFullscreen,
     NewTab {
         source_tab_id: Option<TabId>,
         custom_title: Option<String>,
         initial_command: Option<String>,
     },
     CloseTab(Option<TabId>),
+    CloseOtherTabs,
     ReopenClosedTab,
+    PrevTab,
+    NextTab,
+    MoveTabLeft,
+    MoveTabRight,
     ToggleSshPopover,
     OpenSettings(Option<SettingsCategory>),
     ToggleWorkspacePopover,
@@ -91,9 +166,16 @@ pub enum WindowCommand {
     UiFontSizeReset,
     OpacityDecrease,
     OpacityIncrease,
+    ScrollLineUp,
+    ScrollLineDown,
     ScrollPageUp,
     ScrollPageDown,
+    ScrollToTop,
+    ScrollToBottom,
+    ClearScrollback,
+    SoftResetTerminal,
     ResetTerminal,
+    ReloadConfig,
     FitRemotePty,
     ToggleRemoteServer,
     OpenConfigFile,
@@ -102,6 +184,15 @@ pub enum WindowCommand {
     PrevTheme,
     NextTheme,
     CopySelection,
+    Paste,
+    PasteEscaped,
+    SelectAll,
+    ToggleSelectionMode,
+    Find,
+    FindNext,
+    FindPrevious,
+    FindSelection,
+    CommandPalette,
 }
 
 /// Deferred off-lock runtime operation emitted by `WindowSessionView`.
@@ -115,6 +206,7 @@ pub enum RuntimeOp {
     CancelRemote,
     RetryRemote,
     ShutdownServer,
+    ReloadConfig,
 }
 
 /// Deferred write-then-apply config transaction executed off-lock by `ClientRuntime`.
@@ -171,7 +263,10 @@ impl CommandRouter {
             KeyActionId::QuitGui => Some(WindowCommand::QuitGui),
             KeyActionId::QuitStopServer => Some(WindowCommand::QuitStopServer),
             KeyActionId::NewWindow => Some(WindowCommand::NewWindow),
+            KeyActionId::CloseWindow => Some(WindowCommand::CloseWindow),
+            KeyActionId::NextWindow => Some(WindowCommand::NextWindow),
             KeyActionId::MinimizeWindow => Some(WindowCommand::MinimizeWindow),
+            KeyActionId::ToggleFullscreen => Some(WindowCommand::ToggleFullscreen),
             KeyActionId::NewTab => Some(WindowCommand::NewTab {
                 source_tab_id: None,
                 custom_title: None,
@@ -179,17 +274,37 @@ impl CommandRouter {
             }),
             KeyActionId::CloseTab => Some(WindowCommand::CloseTab(None)),
             KeyActionId::ReopenClosedTab => Some(WindowCommand::ReopenClosedTab),
+            KeyActionId::PrevTab => Some(WindowCommand::PrevTab),
+            KeyActionId::NextTab => Some(WindowCommand::NextTab),
+            KeyActionId::MoveTabLeft => Some(WindowCommand::MoveTabLeft),
+            KeyActionId::MoveTabRight => Some(WindowCommand::MoveTabRight),
+            KeyActionId::CloseOtherTabs => Some(WindowCommand::CloseOtherTabs),
             KeyActionId::OpenSshMenu => Some(WindowCommand::ToggleSshPopover),
             KeyActionId::OpenSettings => Some(WindowCommand::OpenSettings(None)),
             KeyActionId::ToggleWorkspace => Some(WindowCommand::ToggleWorkspacePopover),
             KeyActionId::Copy => Some(WindowCommand::CopySelection),
-            KeyActionId::Paste => None,
+            KeyActionId::Paste => Some(WindowCommand::Paste),
+            KeyActionId::PasteEscaped => Some(WindowCommand::PasteEscaped),
             KeyActionId::FontSizeIncrease => Some(WindowCommand::FontSizeIncrease),
             KeyActionId::FontSizeDecrease => Some(WindowCommand::FontSizeDecrease),
             KeyActionId::FontSizeReset => Some(WindowCommand::FontSizeReset),
+            KeyActionId::ScrollLineUp => Some(WindowCommand::ScrollLineUp),
+            KeyActionId::ScrollLineDown => Some(WindowCommand::ScrollLineDown),
             KeyActionId::ScrollPageUp => Some(WindowCommand::ScrollPageUp),
             KeyActionId::ScrollPageDown => Some(WindowCommand::ScrollPageDown),
-            KeyActionId::ResetTerminal => Some(WindowCommand::ResetTerminal),
+            KeyActionId::ScrollToTop => Some(WindowCommand::ScrollToTop),
+            KeyActionId::ScrollToBottom => Some(WindowCommand::ScrollToBottom),
+            KeyActionId::ClearScrollback => Some(WindowCommand::ClearScrollback),
+            KeyActionId::SoftResetTerminal => Some(WindowCommand::SoftResetTerminal),
+            KeyActionId::HardResetTerminal => Some(WindowCommand::ResetTerminal),
+            KeyActionId::ReloadConfig => Some(WindowCommand::ReloadConfig),
+            KeyActionId::SelectAll => Some(WindowCommand::SelectAll),
+            KeyActionId::ToggleSelectionMode => Some(WindowCommand::ToggleSelectionMode),
+            KeyActionId::Find => Some(WindowCommand::Find),
+            KeyActionId::FindNext => Some(WindowCommand::FindNext),
+            KeyActionId::FindPrevious => Some(WindowCommand::FindPrevious),
+            KeyActionId::FindSelection => Some(WindowCommand::FindSelection),
+            KeyActionId::CommandPalette => Some(WindowCommand::CommandPalette),
             other => other.tab_index().map(WindowCommand::SelectTabIndex),
         }
     }
@@ -245,7 +360,45 @@ impl WindowSessionView {
             self.mark_dirty();
         }
 
+        // Clicking anywhere outside the Search Bar unfocuses it while keeping highlights visible.
+        if !matches!(
+            target,
+            HitTarget::SearchBarSurface
+                | HitTarget::SearchBarInput
+                | HitTarget::SearchBarToggleCase
+                | HitTarget::SearchBarToggleRegex
+                | HitTarget::SearchBarClose
+        ) {
+            self.unfocus_search_bar();
+        }
+
         match target {
+            HitTarget::SearchBarSurface => {}
+            HitTarget::SearchBarInput => {
+                if self.search_bar.visible {
+                    self.search_bar.focused = true;
+                    self.overlays.set_popover(PopoverKind::None);
+                    let _ = self.overlays.take_context_menu();
+                    let _ = self.overlays.take_inline_rename();
+                    self.exit_selection_mode(false);
+                    self.mark_dirty();
+                }
+            }
+            HitTarget::SearchBarToggleCase => {
+                if self.search_bar.visible {
+                    self.search_bar.case_sensitive = !self.search_bar.case_sensitive;
+                    self.run_search_now(false);
+                }
+            }
+            HitTarget::SearchBarToggleRegex => {
+                if self.search_bar.visible {
+                    self.search_bar.regex_mode = !self.search_bar.regex_mode;
+                    self.run_search_now(false);
+                }
+            }
+            HitTarget::SearchBarClose => {
+                self.close_search_bar();
+            }
             HitTarget::InlineTabRenameField(_) => {}
             HitTarget::ContextMenuBackdrop => {
                 if self.overlays.take_context_menu().is_some() {
@@ -423,6 +576,11 @@ impl WindowSessionView {
         };
         if !press.triggered_long_press {
             if release_hit == HitTarget::NewTabButton {
+                if now >= press.deadline {
+                    self.open_ssh_popover();
+                    eff.actions.push(ClientAction::Redraw);
+                    return (true, eff);
+                }
                 self.overlays.set_popover(PopoverKind::None);
                 let _ = self.overlays.take_context_menu();
                 self.icon_picker_workspace = None;
@@ -466,8 +624,17 @@ impl WindowSessionView {
             WindowCommand::NewWindow => {
                 eff.actions.push(ClientAction::OpenNewWindow);
             }
+            WindowCommand::CloseWindow => {
+                eff.actions.push(ClientAction::CloseWindow);
+            }
+            WindowCommand::NextWindow => {
+                eff.actions.push(ClientAction::NextWindow);
+            }
             WindowCommand::MinimizeWindow => {
                 eff.actions.push(ClientAction::MinimizeWindow);
+            }
+            WindowCommand::ToggleFullscreen => {
+                eff.actions.push(ClientAction::ToggleFullscreen);
             }
             WindowCommand::NewTab {
                 source_tab_id,
@@ -493,6 +660,69 @@ impl WindowSessionView {
             WindowCommand::ReopenClosedTab => {
                 enqueue_reopen_closed_tab(self, &mut eff.outbound);
             }
+            WindowCommand::CloseOtherTabs => {
+                if let Some(active_id) = self.viewed_tab_id.clone() {
+                    let others: Vec<TabId> = self
+                        .viewed_workspace_tabs()
+                        .into_iter()
+                        .map(|t| t.id.clone())
+                        .filter(|id| id != &active_id)
+                        .collect();
+                    match others.len() {
+                        0 => {}
+                        1 => self.request_close_tab(others[0].clone(), &mut eff),
+                        _ => {
+                            self.replace_active_modal(
+                                ActiveModal::ConfirmCloseOtherTabs { tab_ids: others },
+                                &mut eff,
+                            );
+                        }
+                    }
+                }
+            }
+            WindowCommand::PrevTab | WindowCommand::NextTab => {
+                let tabs = self.viewed_workspace_tabs();
+                if tabs.len() > 1 {
+                    let idx = self
+                        .viewed_tab_id
+                        .as_deref()
+                        .and_then(|aid| tabs.iter().position(|t| t.id == aid))
+                        .unwrap_or(0);
+                    let next_idx = if matches!(cmd, WindowCommand::PrevTab) {
+                        (idx + tabs.len() - 1) % tabs.len()
+                    } else {
+                        (idx + 1) % tabs.len()
+                    };
+                    let target = tabs[next_idx].id.clone();
+                    eff.outbound.extend(self.select_tab(target));
+                }
+            }
+            WindowCommand::MoveTabLeft | WindowCommand::MoveTabRight => {
+                if let (Some(ws_id), Some(tab_id)) =
+                    (self.viewed_workspace_id.clone(), self.viewed_tab_id.clone())
+                {
+                    let tabs = self.viewed_workspace_tabs();
+                    if let Some(idx) = tabs.iter().position(|t| t.id == tab_id) {
+                        let target = if matches!(cmd, WindowCommand::MoveTabLeft) {
+                            idx.checked_sub(1)
+                        } else if idx + 1 < tabs.len() {
+                            Some(idx + 1)
+                        } else {
+                            None
+                        };
+                        if let Some(new_index) = target
+                            && let Ok(f) = WireFrame::client_control(&ClientControl::ReorderTab {
+                                workspace_id: ws_id,
+                                tab_id,
+                                new_index,
+                            })
+                        {
+                            eff.outbound.push(f);
+                            self.mark_dirty();
+                        }
+                    }
+                }
+            }
             WindowCommand::ToggleSshPopover => {
                 if self.overlays.popover() == PopoverKind::SshHosts {
                     self.overlays.set_popover(PopoverKind::None);
@@ -513,11 +743,13 @@ impl WindowSessionView {
                 }
             }
             WindowCommand::ToggleWorkspacePopover => {
-                self.overlays.set_popover(if self.overlays.popover() == PopoverKind::Workspace {
+                let next = if self.overlays.popover() == PopoverKind::Workspace {
                     PopoverKind::None
                 } else {
+                    self.unfocus_search_bar();
                     PopoverKind::Workspace
-                });
+                };
+                self.overlays.set_popover(next);
                 self.icon_picker_workspace = None;
                 self.mark_dirty();
             }
@@ -626,6 +858,12 @@ impl WindowSessionView {
                     &mut eff,
                 );
             }
+            WindowCommand::ScrollLineUp => {
+                let _ = self.on_scroll(-1);
+            }
+            WindowCommand::ScrollLineDown => {
+                let _ = self.on_scroll(1);
+            }
             WindowCommand::ScrollPageUp => {
                 let rows = self
                     .viewed_tab_id
@@ -643,6 +881,33 @@ impl WindowSessionView {
                     .map(|t| t.size().1)
                     .unwrap_or(25);
                 let _ = self.on_scroll(rows.saturating_sub(1).max(1) as isize);
+            }
+            WindowCommand::ScrollToTop => {
+                let _ = self.scroll_to_top();
+            }
+            WindowCommand::ScrollToBottom => {
+                let _ = self.scroll_to_bottom();
+            }
+            WindowCommand::ReloadConfig => {
+                eff.runtime_ops.push(RuntimeOp::ReloadConfig);
+            }
+            WindowCommand::ClearScrollback => {
+                if let Some(tab_id) = self.viewed_tab_id.clone()
+                    && let Ok(f) =
+                        WireFrame::client_control(&ClientControl::ClearScrollback { tab_id })
+                {
+                    eff.outbound.push(f);
+                    self.mark_dirty();
+                }
+            }
+            WindowCommand::SoftResetTerminal => {
+                if let Some(tab_id) = self.viewed_tab_id.clone()
+                    && let Ok(f) =
+                        WireFrame::client_control(&ClientControl::SoftResetTerminal { tab_id })
+                {
+                    eff.outbound.push(f);
+                    self.mark_dirty();
+                }
             }
             WindowCommand::ResetTerminal => {
                 if let Some(tab_id) = self.viewed_tab_id.clone()
@@ -781,6 +1046,208 @@ impl WindowSessionView {
                     eff.actions.push(ClientAction::CopyClipboard(text));
                 }
             }
+            WindowCommand::Paste => {
+                eff.actions.push(ClientAction::RequestPaste { escaped: false });
+            }
+            WindowCommand::PasteEscaped => {
+                eff.actions.push(ClientAction::RequestPaste { escaped: true });
+            }
+            WindowCommand::SelectAll => {
+                let _ = self.select_all_active();
+            }
+            WindowCommand::ToggleSelectionMode => {
+                if self.is_selection_mode_active() {
+                    self.exit_selection_mode(true);
+                } else {
+                    self.enter_selection_mode();
+                }
+            }
+            WindowCommand::Find => {
+                self.open_search_bar(None, true);
+            }
+            WindowCommand::FindSelection => {
+                let sel = self.copy_selection().filter(|s| !s.is_empty());
+                self.open_search_bar(sel, true);
+            }
+            WindowCommand::FindNext => {
+                if self.search_bar.visible {
+                    self.step_search_match(true);
+                } else if !self.search_bar.last_query.is_empty() {
+                    self.open_search_bar(None, false);
+                    self.step_search_match(true);
+                } else {
+                    self.open_search_bar(None, true);
+                }
+            }
+            WindowCommand::FindPrevious => {
+                if self.search_bar.visible {
+                    self.step_search_match(false);
+                } else if !self.search_bar.last_query.is_empty() {
+                    self.open_search_bar(None, false);
+                    self.step_search_match(false);
+                } else {
+                    self.open_search_bar(None, true);
+                }
+            }
+            WindowCommand::CommandPalette => {
+                let field = TextFieldState::new(String::new())
+                    .with_placeholder(t(self.resolved_language(), KeyActionId::CommandPalette.str_key()));
+                self.replace_active_modal(
+                    ActiveModal::CommandPalette {
+                        field,
+                        selected: 0,
+                        scroll_y: 0.0,
+                    },
+                    &mut eff,
+                );
+            }
+        }
+        eff
+    }
+
+    fn suppress_key_up(&mut self, input: &KeyDownInput) {
+        let eff_key = if input.physical_key != 0 {
+            input.physical_key
+        } else {
+            input.key_input.as_ref().map_or(0, |k| k.key as u32)
+        };
+        if eff_key != 0 && !self.suppressed_key_ups.contains(&eff_key) {
+            self.suppressed_key_ups.push(eff_key);
+        }
+    }
+
+    fn text_field_key_classification(
+        &self,
+        mods: KeyMods,
+        key: KeyCode,
+        is_macos: bool,
+    ) -> (bool, bool, bool, bool, bool) {
+        let is_altgr = !is_macos && mods.ctrl && mods.alt && !mods.shift && !mods.super_key;
+        let is_macos_opt_printable = is_macos
+            && mods.alt
+            && !mods.ctrl
+            && !mods.super_key
+            && matches!(key, KeyCode::Char(_) | KeyCode::Space);
+        let is_platform_paste = if is_macos {
+            mods == KeyMods::SUPER && key == KeyCode::Char('v')
+        } else {
+            mods.ctrl && !mods.alt && !mods.shift && !mods.super_key && key == KeyCode::Char('v')
+        };
+        let bound = if is_altgr {
+            None
+        } else {
+            self.local_config.keybindings.match_binding(mods, key)
+        };
+        let is_paste = is_platform_paste || bound == Some(KeyActionId::Paste);
+        let is_paste_escaped = bound == Some(KeyActionId::PasteEscaped);
+        let is_platform_copy = if is_macos {
+            mods == KeyMods::SUPER && key == KeyCode::Char('c')
+        } else {
+            mods.ctrl && !mods.alt && !mods.shift && !mods.super_key && key == KeyCode::Char('c')
+        };
+        let is_copy = is_platform_copy || bound == Some(KeyActionId::Copy);
+        (
+            is_altgr,
+            is_macos_opt_printable,
+            is_paste,
+            is_paste_escaped,
+            is_copy,
+        )
+    }
+
+    fn paste_into_text_field(
+        field: &mut TextFieldState,
+        payload: ClipboardPayload,
+        escaped: bool,
+    ) -> bool {
+        match payload {
+            ClipboardPayload::Text(s) => {
+                let text = if escaped {
+                    dorat_core::attachment::escape_for_paste_escaped(&s)
+                } else {
+                    s
+                };
+                if text.is_empty() {
+                    false
+                } else {
+                    field.paste(&text)
+                }
+            }
+            ClipboardPayload::Files(paths) => {
+                if !escaped {
+                    return false;
+                }
+                let text = dorat_core::attachment::join_paste_escaped_paths(&paths);
+                if text.is_empty() {
+                    false
+                } else {
+                    field.paste(&text)
+                }
+            }
+            ClipboardPayload::Png(_) | ClipboardPayload::Dib(_) => false,
+        }
+    }
+
+    /// Single-lock OS menu command execution following the unified focus priority gate.
+    pub fn execute_menu_command(&mut self, cmd: WindowCommand) -> ViewEffects {
+        if self.is_recording_shortcut() {
+            return ViewEffects::default();
+        }
+        match cmd {
+            WindowCommand::QuitGui => {
+                if matches!(
+                    *self.overlays.modal(),
+                    ActiveModal::ConfirmQuit { .. } | ActiveModal::ConfirmQuitStopServer
+                ) {
+                    return ViewEffects::default();
+                }
+                self.execute(cmd)
+            }
+            WindowCommand::QuitStopServer => {
+                if self.is_remote
+                    || matches!(
+                        *self.overlays.modal(),
+                        ActiveModal::ConfirmQuit { .. } | ActiveModal::ConfirmQuitStopServer
+                    )
+                {
+                    return ViewEffects::default();
+                }
+                self.execute(cmd)
+            }
+            _ => {
+                if self.is_capturing_input_modal()
+                    || (matches!(cmd, WindowCommand::OpenSettings(_))
+                        && self.is_search_bar_focused())
+                {
+                    return ViewEffects::default();
+                }
+                self.execute(cmd)
+            }
+        }
+    }
+
+    /// Single-lock physical key release handler matching the unified 8-layer focus hierarchy.
+    pub fn handle_key_up(&mut self, key_input: KeyInput) -> ViewEffects {
+        let mut eff = ViewEffects::default();
+        let code = key_input.key as u32;
+        if code != 0
+            && let Some(pos) = self.suppressed_key_ups.iter().position(|&k| k == code)
+        {
+            self.suppressed_key_ups.remove(pos);
+            return eff;
+        }
+        if self.is_recording_shortcut()
+            || self.overlays.modal().is_open()
+            || self.overlays.inline_tab_rename().is_some()
+            || self.is_search_bar_focused()
+            || self.overlays.context_menu().is_some()
+            || self.is_selection_mode_active()
+            || self.terminal_ime_active()
+        {
+            return eff;
+        }
+        if let Some(frame) = self.encode_key_at(key_input, Instant::now()) {
+            eff.outbound.push(frame);
         }
         eff
     }
@@ -797,11 +1264,43 @@ impl WindowSessionView {
         input: KeyDownInput,
         now: Instant,
     ) -> (KeyOutcome, ViewEffects) {
+        let eff_key = if input.physical_key != 0 {
+            input.physical_key
+        } else {
+            input.key_input.as_ref().map_or(0, |k| k.key as u32)
+        };
+        let (outcome, eff) = self.handle_key_down_at_inner(input, now);
+        if outcome == KeyOutcome::TextInput
+            && eff_key != 0
+            && !self.suppressed_key_ups.contains(&eff_key)
+        {
+            self.suppressed_key_ups.push(eff_key);
+        }
+        (outcome, eff)
+    }
+
+    fn handle_key_down_at_inner(
+        &mut self,
+        input: KeyDownInput,
+        now: Instant,
+    ) -> (KeyOutcome, ViewEffects) {
         let mut eff = ViewEffects::default();
-        self.is_macos = input.is_macos;
         let mods = input.mods;
-        let key = input.key;
         let is_macos = input.is_macos;
+
+        // macOS `performKeyEquivalent:` preflight: bare/shift-only keys pass through untouched
+        // unless the shortcut recorder is active (preserves CJK IME Escape/Return handling).
+        if input.is_key_equivalent
+            && !mods.super_key
+            && !mods.ctrl
+            && !mods.alt
+            && !self.is_recording_shortcut()
+        {
+            return (KeyOutcome::PassThrough, eff);
+        }
+
+        self.is_macos = is_macos;
+        let is_altgr = !is_macos && mods.ctrl && mods.alt && !mods.shift && !mods.super_key;
 
         // 1. Shortcut recorder captures ALL keystrokes.
         if let ActiveModal::Settings {
@@ -809,6 +1308,10 @@ impl WindowSessionView {
             ..
         } = *self.overlays.modal()
         {
+            self.suppress_key_up(&input);
+            let Some(key) = input.key else {
+                return (KeyOutcome::Consumed, eff);
+            };
             if key == KeyCode::Escape {
                 if let ActiveModal::Settings {
                     recording_action, ..
@@ -871,40 +1374,312 @@ impl WindowSessionView {
             return (KeyOutcome::Consumed, eff);
         }
 
-        // 2. Inline topbar tab rename or focused modal text field captures typing & shortcuts.
-        if self.is_capturing_text_input() {
+        // 2. Command Palette sits directly below Shortcut Recorder and above all other layers;
+        //    exclusive except for QuitGui and QuitStopServer.
+        if matches!(*self.overlays.modal(), ActiveModal::CommandPalette { .. }) {
             if input.has_marked_text && !mods.super_key {
                 return (KeyOutcome::TextInput, eff);
             }
-            let is_altgr = !is_macos && mods.ctrl && mods.alt;
-            let is_platform_paste = if is_macos {
-                mods == KeyMods::SUPER && key == KeyCode::Char('v')
-            } else {
-                mods.ctrl && !mods.alt && !mods.super_key && key == KeyCode::Char('v')
+            let Some(key) = input.key else {
+                if is_altgr || (!mods.ctrl && !mods.super_key) {
+                    return (KeyOutcome::TextInput, eff);
+                }
+                self.suppress_key_up(&input);
+                return (KeyOutcome::Consumed, eff);
             };
-            let is_paste = is_platform_paste
-                || self.local_config.keybindings.match_binding(mods, key)
-                    == Some(KeyActionId::Paste);
-            if is_paste {
-                return (KeyOutcome::RequestPaste { text_only: true }, eff);
+            let (is_altgr, is_macos_opt_printable, is_paste, is_paste_escaped, is_copy) =
+                self.text_field_key_classification(mods, key, is_macos);
+            if !is_altgr && !is_macos_opt_printable {
+                match self.local_config.keybindings.match_binding(mods, key) {
+                    Some(KeyActionId::QuitGui) => {
+                        eff.merge(self.execute_at(WindowCommand::QuitGui, now));
+                        self.suppress_key_up(&input);
+                        return (KeyOutcome::Consumed, eff);
+                    }
+                    Some(KeyActionId::QuitStopServer) => {
+                        eff.merge(self.execute_at(WindowCommand::QuitStopServer, now));
+                        self.suppress_key_up(&input);
+                        return (KeyOutcome::Consumed, eff);
+                    }
+                    _ => {}
+                }
+            }
+            match key {
+                KeyCode::Escape => {
+                    self.replace_active_modal(ActiveModal::None, &mut eff);
+                    self.suppress_key_up(&input);
+                    return (KeyOutcome::Consumed, eff);
+                }
+                KeyCode::ArrowDown | KeyCode::ArrowUp => {
+                    let lang = self.resolved_language();
+                    let next_selected = match self.overlays.modal() {
+                        ActiveModal::CommandPalette {
+                            field, selected, ..
+                        } => {
+                            let len =
+                                crate::modals::filter_command_palette_actions(&field.text, lang)
+                                    .len();
+                            if len == 0 {
+                                None
+                            } else if key == KeyCode::ArrowDown {
+                                Some((*selected + 1).min(len - 1))
+                            } else {
+                                Some(selected.saturating_sub(1))
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(next_sel) = next_selected {
+                        let (platform, win_w, win_h) = self.chrome_layout_size();
+                        let next_scroll_y = self
+                            .ensure_chrome_layout(platform, win_w, win_h)
+                            .modal
+                            .as_ref()
+                            .and_then(|layout| {
+                                let vp = layout.scroll_viewport?;
+                                let btn = layout.scroll_buttons.get(next_sel)?;
+                                let cur_scroll_y = layout.scroll_y;
+                                let max_scroll = layout.max_scroll();
+                                let item_top = (btn.rect.y - vp.y) + cur_scroll_y;
+                                let item_bottom = item_top + btn.rect.h;
+                                let mut next = cur_scroll_y;
+                                if item_top < cur_scroll_y {
+                                    next = item_top;
+                                } else if item_bottom > cur_scroll_y + vp.h {
+                                    next = (item_bottom - vp.h).max(0.0);
+                                }
+                                Some(next.clamp(0.0, max_scroll))
+                            });
+                        if let ActiveModal::CommandPalette {
+                            selected, scroll_y, ..
+                        } = self.overlays.modal_mut()
+                        {
+                            *selected = next_sel;
+                            if let Some(sy) = next_scroll_y {
+                                *scroll_y = sy;
+                            }
+                        }
+                        self.mark_dirty();
+                    }
+                    self.suppress_key_up(&input);
+                    return (KeyOutcome::Consumed, eff);
+                }
+                KeyCode::Enter => {
+                    let lang = self.resolved_language();
+                    let chosen = match self.overlays.modal() {
+                        ActiveModal::CommandPalette {
+                            field, selected, ..
+                        } => crate::modals::filter_command_palette_actions(&field.text, lang)
+                            .get(*selected)
+                            .copied(),
+                        _ => None,
+                    };
+                    // Close Command Palette BEFORE executing the chosen action.
+                    self.replace_active_modal(ActiveModal::None, &mut eff);
+                    if let Some(action) = chosen
+                        && let Some(cmd) = CommandRouter::from_key_action(action)
+                    {
+                        eff.merge(self.execute_at(cmd, now));
+                    }
+                    self.suppress_key_up(&input);
+                    return (KeyOutcome::Consumed, eff);
+                }
+                _ => {
+                    if is_paste {
+                        self.suppress_key_up(&input);
+                        return (KeyOutcome::RequestPaste { escaped: false }, eff);
+                    }
+                    if is_paste_escaped {
+                        self.suppress_key_up(&input);
+                        return (KeyOutcome::RequestPaste { escaped: true }, eff);
+                    }
+                    if is_copy {
+                        if let ActiveModal::CommandPalette { field, .. } = self.overlays.modal()
+                            && let Some(text) = field.copy()
+                        {
+                            eff.actions.push(ClientAction::CopyClipboard(text));
+                        }
+                        self.suppress_key_up(&input);
+                        return (KeyOutcome::Consumed, eff);
+                    }
+                    let is_functional_or_ctrl = (!is_altgr
+                        && !is_macos_opt_printable
+                        && (mods.ctrl || mods.alt || mods.super_key))
+                        || matches!(
+                            key,
+                            KeyCode::Tab
+                                | KeyCode::Backspace
+                                | KeyCode::Delete
+                                | KeyCode::ArrowLeft
+                                | KeyCode::ArrowRight
+                                | KeyCode::Home
+                                | KeyCode::End
+                                | KeyCode::PageUp
+                                | KeyCode::PageDown
+                        );
+                    if !is_functional_or_ctrl {
+                        return (KeyOutcome::TextInput, eff);
+                    }
+                    if let ActiveModal::CommandPalette {
+                        field, selected, scroll_y
+                    } = self.overlays.modal_mut()
+                    {
+                        let before = field.text.clone();
+                        if let TextFieldKeyResult::Copy(text) = field.handle_key(mods, key, is_macos) {
+                            eff.actions.push(ClientAction::CopyClipboard(text));
+                        }
+                        if field.text != before {
+                            *selected = 0;
+                            *scroll_y = 0.0;
+                        }
+                        self.mark_dirty();
+                    }
+                    self.suppress_key_up(&input);
+                    return (KeyOutcome::Consumed, eff);
+                }
+            }
+        }
+
+        // 3. Open foreground ActiveModal (focused TextField first, then non-text modal surface).
+        //    Always takes priority over stale background InlineTabRename or SearchBar.
+        if self.overlays.modal().is_open() {
+            if input.has_marked_text && !mods.super_key {
+                return (KeyOutcome::TextInput, eff);
+            }
+            if let Some(key) = input.key {
+                let is_macos_opt_printable = is_macos
+                    && mods.alt
+                    && !mods.ctrl
+                    && !mods.super_key
+                    && matches!(key, KeyCode::Char(_) | KeyCode::Space);
+                if !is_altgr
+                    && !is_macos_opt_printable
+                    && !matches!(
+                        *self.overlays.modal(),
+                        ActiveModal::ConfirmQuit { .. } | ActiveModal::ConfirmQuitStopServer
+                    )
+                {
+                    match self.local_config.keybindings.match_binding(mods, key) {
+                        Some(KeyActionId::QuitGui) => {
+                            eff.merge(self.execute_at(WindowCommand::QuitGui, now));
+                            self.suppress_key_up(&input);
+                            return (KeyOutcome::Consumed, eff);
+                        }
+                        Some(KeyActionId::QuitStopServer) => {
+                            eff.merge(self.execute_at(WindowCommand::QuitStopServer, now));
+                            self.suppress_key_up(&input);
+                            return (KeyOutcome::Consumed, eff);
+                        }
+                        _ => {}
+                    }
+                }
             }
 
-            let is_platform_copy = if is_macos {
-                mods == KeyMods::SUPER && key == KeyCode::Char('c')
-            } else {
-                mods.ctrl && !mods.alt && !mods.super_key && key == KeyCode::Char('c')
-            };
-            let is_copy = is_platform_copy
-                || self.local_config.keybindings.match_binding(mods, key)
-                    == Some(KeyActionId::Copy);
-            if is_copy {
-                if let Some(text) = self.copy_selection() {
-                    eff.actions.push(ClientAction::CopyClipboard(text));
+            if self.overlays.modal().focused_text_field().is_some() {
+                let Some(key) = input.key else {
+                    if is_altgr || (!mods.ctrl && !mods.super_key) {
+                        return (KeyOutcome::TextInput, eff);
+                    }
+                    self.suppress_key_up(&input);
+                    return (KeyOutcome::Consumed, eff);
+                };
+                let (is_altgr, is_macos_opt_printable, is_paste, is_paste_escaped, is_copy) =
+                    self.text_field_key_classification(mods, key, is_macos);
+                if is_paste {
+                    self.suppress_key_up(&input);
+                    return (KeyOutcome::RequestPaste { escaped: false }, eff);
                 }
+                if is_paste_escaped {
+                    self.suppress_key_up(&input);
+                    return (KeyOutcome::RequestPaste { escaped: true }, eff);
+                }
+                if is_copy {
+                    if let Some(field) = self.overlays.modal().focused_text_field()
+                        && let Some(text) = field.copy()
+                    {
+                        eff.actions.push(ClientAction::CopyClipboard(text));
+                    }
+                    self.suppress_key_up(&input);
+                    return (KeyOutcome::Consumed, eff);
+                }
+                let is_functional_or_ctrl = (!is_altgr
+                    && !is_macos_opt_printable
+                    && (mods.ctrl || mods.alt || mods.super_key))
+                    || matches!(
+                        key,
+                        KeyCode::Escape
+                            | KeyCode::Enter
+                            | KeyCode::Tab
+                            | KeyCode::Backspace
+                            | KeyCode::Delete
+                            | KeyCode::ArrowLeft
+                            | KeyCode::ArrowRight
+                            | KeyCode::ArrowUp
+                            | KeyCode::ArrowDown
+                            | KeyCode::Home
+                            | KeyCode::End
+                            | KeyCode::PageUp
+                            | KeyCode::PageDown
+                    );
+                if !is_functional_or_ctrl {
+                    return (KeyOutcome::TextInput, eff);
+                }
+                self.handle_modal_key(mods, key, is_macos, now, &mut eff);
+                self.suppress_key_up(&input);
                 return (KeyOutcome::Consumed, eff);
             }
 
-            let is_functional_or_ctrl = (!is_altgr && (mods.ctrl || mods.alt || mods.super_key))
+            if let Some(key) = input.key {
+                if !is_altgr
+                    && self.local_config.keybindings.match_binding(mods, key)
+                        == Some(KeyActionId::CloseTab)
+                    && let ActiveModal::ConfirmCloseTab { tab_id, .. } = self.overlays.modal()
+                {
+                    let tid = tab_id.clone();
+                    self.apply_modal_action(ModalAction::CloseTabConfirm(tid), now, &mut eff);
+                    self.suppress_key_up(&input);
+                    return (KeyOutcome::Consumed, eff);
+                }
+                self.handle_modal_key(mods, key, is_macos, now, &mut eff);
+            }
+            self.suppress_key_up(&input);
+            return (KeyOutcome::Consumed, eff);
+        }
+
+        // 4. Inline topbar tab rename input.
+        if self.overlays.inline_tab_rename().is_some() {
+            if input.has_marked_text && !mods.super_key {
+                return (KeyOutcome::TextInput, eff);
+            }
+            let Some(key) = input.key else {
+                if is_altgr || (!mods.ctrl && !mods.super_key) {
+                    return (KeyOutcome::TextInput, eff);
+                }
+                self.suppress_key_up(&input);
+                return (KeyOutcome::Consumed, eff);
+            };
+            let (is_altgr, is_macos_opt_printable, is_paste, is_paste_escaped, is_copy) =
+                self.text_field_key_classification(mods, key, is_macos);
+            if is_paste {
+                self.suppress_key_up(&input);
+                return (KeyOutcome::RequestPaste { escaped: false }, eff);
+            }
+            if is_paste_escaped {
+                self.suppress_key_up(&input);
+                return (KeyOutcome::RequestPaste { escaped: true }, eff);
+            }
+            if is_copy {
+                if let Some(inline) = self.overlays.inline_tab_rename()
+                    && let Some(text) = inline.field.copy()
+                {
+                    eff.actions.push(ClientAction::CopyClipboard(text));
+                }
+                self.suppress_key_up(&input);
+                return (KeyOutcome::Consumed, eff);
+            }
+            let is_functional_or_ctrl = (!is_altgr
+                && !is_macos_opt_printable
+                && (mods.ctrl || mods.alt || mods.super_key))
                 || matches!(
                     key,
                     KeyCode::Escape
@@ -924,153 +1699,284 @@ impl WindowSessionView {
             if !is_functional_or_ctrl {
                 return (KeyOutcome::TextInput, eff);
             }
-
-            if self.overlays.inline_tab_rename().is_some() {
-                let res = self
-                    .overlays.inline_tab_rename_mut()
-                    .expect("checked some")
-                    .field
-                    .handle_key(mods, key, is_macos);
-                match res {
-                    TextFieldKeyResult::Submit => {
-                        if let Some(inline) = self.overlays.take_inline_rename() {
-                            let trimmed = inline.field.text.trim();
-                            let custom_title = if trimmed.is_empty() {
-                                None
-                            } else {
-                                Some(trimmed.to_string())
-                            };
-                            if let Ok(f) = WireFrame::client_control(&ClientControl::RenameTab {
-                                tab_id: inline.tab_id,
-                                custom_title,
-                            }) {
-                                eff.outbound.push(f);
-                            }
-                            self.mark_dirty();
+            let res = self
+                .overlays
+                .inline_tab_rename_mut()
+                .expect("checked some")
+                .field
+                .handle_key(mods, key, is_macos);
+            match res {
+                TextFieldKeyResult::Submit => {
+                    if let Some(inline) = self.overlays.take_inline_rename() {
+                        let trimmed = inline.field.text.trim();
+                        let custom_title = if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.to_string())
+                        };
+                        if let Ok(f) = WireFrame::client_control(&ClientControl::RenameTab {
+                            tab_id: inline.tab_id,
+                            custom_title,
+                        }) {
+                            eff.outbound.push(f);
                         }
-                    }
-                    TextFieldKeyResult::Cancel => {
-                        let _ = self.overlays.take_inline_rename();
                         self.mark_dirty();
                     }
-                    TextFieldKeyResult::Copy(text) => {
-                        eff.actions.push(ClientAction::CopyClipboard(text));
-                        self.mark_dirty();
-                    }
-                    TextFieldKeyResult::Handled => {
-                        self.mark_dirty();
-                    }
-                    TextFieldKeyResult::RequestPaste | TextFieldKeyResult::Ignored => {}
                 }
-                return (KeyOutcome::Consumed, eff);
+                TextFieldKeyResult::Cancel => {
+                    let _ = self.overlays.take_inline_rename();
+                    self.mark_dirty();
+                }
+                TextFieldKeyResult::Copy(text) => {
+                    eff.actions.push(ClientAction::CopyClipboard(text));
+                    self.mark_dirty();
+                }
+                TextFieldKeyResult::Handled => {
+                    self.mark_dirty();
+                }
+                TextFieldKeyResult::RequestPaste | TextFieldKeyResult::Ignored => {}
             }
-
-            self.handle_modal_key(mods, key, is_macos, now, &mut eff);
+            self.suppress_key_up(&input);
             return (KeyOutcome::Consumed, eff);
         }
 
-        // 3. Open foreground modal captures ALL keystrokes (never leaks to PTY), while still
-        //    allowing configured QuitGui / QuitStopServer chords and CloseTab on ConfirmCloseTab.
-        if self.overlays.modal().is_open() {
+        // 5. Focused Search Bar input.
+        if self.is_search_bar_focused() {
             if input.has_marked_text && !mods.super_key {
                 return (KeyOutcome::TextInput, eff);
             }
-            if !matches!(
-                *self.overlays.modal(),
-                ActiveModal::Settings {
-                    recording_action: Some(_),
-                    ..
-                } | ActiveModal::ConfirmQuit { .. }
-                    | ActiveModal::ConfirmQuitStopServer
-            ) {
-                match self.local_config.keybindings.match_binding(mods, key) {
-                    Some(KeyActionId::QuitGui) => {
-                        eff.merge(self.execute_at(WindowCommand::QuitGui, now));
-                        return (KeyOutcome::Consumed, eff);
-                    }
-                    Some(KeyActionId::QuitStopServer) => {
-                        eff.merge(self.execute_at(WindowCommand::QuitStopServer, now));
-                        return (KeyOutcome::Consumed, eff);
-                    }
-                    Some(KeyActionId::CloseTab) => {
-                        if let ActiveModal::ConfirmCloseTab { tab_id, .. } = self.overlays.modal() {
-                            let tid = tab_id.clone();
-                            self.apply_modal_action(ModalAction::CloseTabConfirm(tid), now, &mut eff);
-                            return (KeyOutcome::Consumed, eff);
-                        }
-                    }
-                    _ => {}
+            let Some(key) = input.key else {
+                if is_altgr || (!mods.ctrl && !mods.super_key) {
+                    return (KeyOutcome::TextInput, eff);
                 }
+                self.suppress_key_up(&input);
+                return (KeyOutcome::Consumed, eff);
+            };
+            let (is_altgr, is_macos_opt_printable, is_paste, is_paste_escaped, is_copy) =
+                self.text_field_key_classification(mods, key, is_macos);
+            if is_paste {
+                self.suppress_key_up(&input);
+                return (KeyOutcome::RequestPaste { escaped: false }, eff);
             }
-            self.handle_modal_key(mods, key, is_macos, now, &mut eff);
+            if is_paste_escaped {
+                self.suppress_key_up(&input);
+                return (KeyOutcome::RequestPaste { escaped: true }, eff);
+            }
+            if is_copy {
+                if let Some(text) = self.search_bar.field.copy() {
+                    eff.actions.push(ClientAction::CopyClipboard(text));
+                }
+                self.suppress_key_up(&input);
+                return (KeyOutcome::Consumed, eff);
+            }
+            if key == KeyCode::Escape {
+                self.close_search_bar();
+                self.suppress_key_up(&input);
+                return (KeyOutcome::Consumed, eff);
+            }
+            if key == KeyCode::Enter {
+                self.step_search_match(!mods.shift);
+                self.suppress_key_up(&input);
+                return (KeyOutcome::Consumed, eff);
+            }
+            if is_macos
+                && is_macos_opt_printable
+                && let Some(action) = self.local_config.keybindings.match_binding(mods, key)
+                && let Some(cmd) = CommandRouter::from_key_action(action)
+            {
+                eff.merge(self.execute_at(cmd, now));
+                self.suppress_key_up(&input);
+                return (KeyOutcome::Consumed, eff);
+            }
+            if !is_macos
+                && mods.ctrl
+                && mods.shift
+                && !mods.super_key
+                && !mods.alt
+                && let Some(action) = self.local_config.keybindings.match_binding(mods, key)
+                && let Some(cmd) = CommandRouter::from_key_action(action)
+            {
+                eff.merge(self.execute_at(cmd, now));
+                self.suppress_key_up(&input);
+                return (KeyOutcome::Consumed, eff);
+            }
+            let is_functional_or_ctrl = (!is_altgr
+                && !is_macos_opt_printable
+                && (mods.ctrl || mods.alt || mods.super_key))
+                || matches!(
+                    key,
+                    KeyCode::Escape
+                        | KeyCode::Enter
+                        | KeyCode::Tab
+                        | KeyCode::Backspace
+                        | KeyCode::Delete
+                        | KeyCode::ArrowLeft
+                        | KeyCode::ArrowRight
+                        | KeyCode::ArrowUp
+                        | KeyCode::ArrowDown
+                        | KeyCode::Home
+                        | KeyCode::End
+                        | KeyCode::PageUp
+                        | KeyCode::PageDown
+                );
+            if !is_functional_or_ctrl {
+                return (KeyOutcome::TextInput, eff);
+            }
+            let before_text = self.search_bar.field.text.clone();
+            let res = self.search_bar.field.handle_key(mods, key, is_macos);
+            match res {
+                TextFieldKeyResult::Copy(text) => {
+                    eff.actions.push(ClientAction::CopyClipboard(text));
+                    if self.search_bar.field.text != before_text {
+                        self.run_search_now(false);
+                    }
+                    self.mark_dirty();
+                }
+                TextFieldKeyResult::Handled => {
+                    if self.search_bar.field.text != before_text {
+                        self.run_search_now(false);
+                    }
+                    self.mark_dirty();
+                }
+                TextFieldKeyResult::Ignored => {
+                    if let Some(action) = self.local_config.keybindings.match_binding(mods, key)
+                        && let Some(cmd) = CommandRouter::from_key_action(action)
+                    {
+                        eff.merge(self.execute_at(cmd, now));
+                    }
+                }
+                TextFieldKeyResult::Submit
+                | TextFieldKeyResult::Cancel
+                | TextFieldKeyResult::RequestPaste => {}
+            }
+            self.suppress_key_up(&input);
             return (KeyOutcome::Consumed, eff);
         }
 
-        // 4. Open context menu (terminal selection or topbar tab).
+        // 6. Open context menu (intercepts all keys) or popover (Esc and SshHosts nav only).
         if self.overlays.context_menu().is_some() {
             if input.has_marked_text && !mods.super_key {
                 return (KeyOutcome::TextInput, eff);
             }
-            self.handle_context_menu_key(key, now, &mut eff);
+            if let Some(key) = input.key {
+                self.handle_context_menu_key(key, now, &mut eff);
+            }
+            self.suppress_key_up(&input);
             return (KeyOutcome::Consumed, eff);
         }
 
-        // 5. Open popover keyboard handling (SshHosts full nav + Escape closes any popover).
-        if self.overlays.popover() == PopoverKind::SshHosts {
-            if self.local_config.keybindings.match_binding(mods, key)
-                == Some(KeyActionId::OpenSshMenu)
-            {
-                self.overlays.set_popover(PopoverKind::None);
-                self.new_tab_press = None;
-                self.mark_dirty();
-                return (KeyOutcome::Consumed, eff);
-            }
-            match key {
-                KeyCode::Escape => {
+        if let Some(key) = input.key {
+            if self.overlays.popover() == PopoverKind::SshHosts {
+                if self.local_config.keybindings.match_binding(mods, key)
+                    == Some(KeyActionId::OpenSshMenu)
+                {
                     self.overlays.set_popover(PopoverKind::None);
                     self.new_tab_press = None;
                     self.mark_dirty();
+                    self.suppress_key_up(&input);
                     return (KeyOutcome::Consumed, eff);
                 }
-                KeyCode::ArrowDown => {
-                    self.move_ssh_popover_selection(1);
-                    return (KeyOutcome::Consumed, eff);
+                match key {
+                    KeyCode::Escape => {
+                        self.overlays.set_popover(PopoverKind::None);
+                        self.new_tab_press = None;
+                        self.mark_dirty();
+                        self.suppress_key_up(&input);
+                        return (KeyOutcome::Consumed, eff);
+                    }
+                    KeyCode::ArrowDown => {
+                        self.move_ssh_popover_selection(1);
+                        self.suppress_key_up(&input);
+                        return (KeyOutcome::Consumed, eff);
+                    }
+                    KeyCode::ArrowUp => {
+                        self.move_ssh_popover_selection(-1);
+                        self.suppress_key_up(&input);
+                        return (KeyOutcome::Consumed, eff);
+                    }
+                    KeyCode::Enter => {
+                        let sel = self.ssh_popover_selected_index;
+                        let action = if sel < self.effective_ssh_hosts().len() {
+                            PopoverAction::ConnectSshHost(sel)
+                        } else {
+                            PopoverAction::OpenSshSettings
+                        };
+                        self.apply_popover_action(action, now, &mut eff);
+                        self.suppress_key_up(&input);
+                        return (KeyOutcome::Consumed, eff);
+                    }
+                    _ => {}
                 }
-                KeyCode::ArrowUp => {
-                    self.move_ssh_popover_selection(-1);
-                    return (KeyOutcome::Consumed, eff);
-                }
-                KeyCode::Enter => {
-                    let sel = self.ssh_popover_selected_index;
-                    let action = if sel < self.effective_ssh_hosts().len() {
-                        PopoverAction::ConnectSshHost(sel)
-                    } else {
-                        PopoverAction::OpenSshSettings
-                    };
-                    self.apply_popover_action(action, now, &mut eff);
-                    return (KeyOutcome::Consumed, eff);
-                }
-                _ => {}
+            }
+            if self.overlays.popover() != PopoverKind::None && key == KeyCode::Escape {
+                self.overlays.set_popover(PopoverKind::None);
+                self.icon_picker_workspace = None;
+                self.pending_delete_workspace = None;
+                self.mark_dirty();
+                self.suppress_key_up(&input);
+                return (KeyOutcome::Consumed, eff);
             }
         }
-        if self.overlays.popover() != PopoverKind::None && key == KeyCode::Escape {
-            self.overlays.set_popover(PopoverKind::None);
-            self.icon_picker_workspace = None;
-            self.pending_delete_workspace = None;
-            self.mark_dirty();
+
+        // 7. Selection Mode (exclusive across press/release/text commit).
+        if self.is_selection_mode_active() {
+            if let Some(key) = input.key {
+                if let Some(action) = self.local_config.keybindings.match_binding(mods, key) {
+                    match action {
+                        KeyActionId::Copy => {
+                            if let Some(text) = self.copy_selection() {
+                                eff.actions.push(ClientAction::CopyClipboard(text));
+                            }
+                            self.exit_selection_mode(false);
+                            self.suppress_key_up(&input);
+                            return (KeyOutcome::Consumed, eff);
+                        }
+                        KeyActionId::ToggleSelectionMode => {
+                            self.exit_selection_mode(true);
+                            self.suppress_key_up(&input);
+                            return (KeyOutcome::Consumed, eff);
+                        }
+                        other => {
+                            self.exit_selection_mode(false);
+                            if let Some(cmd) = CommandRouter::from_key_action(other) {
+                                eff.merge(self.execute_at(cmd, now));
+                            }
+                            self.suppress_key_up(&input);
+                            return (KeyOutcome::Consumed, eff);
+                        }
+                    }
+                }
+                self.handle_selection_mode_key(mods, key, is_macos, &mut eff);
+            }
+            self.suppress_key_up(&input);
             return (KeyOutcome::Consumed, eff);
         }
 
-        // 6. Global configurable keybindings (27 actions) routed through CommandRouter.
+        // 8. TerminalSession / Shell Pass-through.
+        //    Visible but unfocused Search Bar intercepts bare Esc only.
+        if self.search_bar.visible && input.key == Some(KeyCode::Escape) && mods.is_empty() {
+            self.close_search_bar();
+            self.suppress_key_up(&input);
+            return (KeyOutcome::Consumed, eff);
+        }
+
+        // Global configurable Shortcut Actions routed through CommandRouter.
         if !input.has_marked_text
+            && let Some(key) = input.key
             && let Some(action) = self.local_config.keybindings.match_binding(mods, key)
         {
             if action == KeyActionId::Paste {
-                return (KeyOutcome::RequestPaste { text_only: false }, eff);
+                self.suppress_key_up(&input);
+                return (KeyOutcome::RequestPaste { escaped: false }, eff);
+            }
+            if action == KeyActionId::PasteEscaped {
+                self.suppress_key_up(&input);
+                return (KeyOutcome::RequestPaste { escaped: true }, eff);
             }
             if action == KeyActionId::Copy {
                 if let Some(text) = self.copy_selection() {
                     eff.actions.push(ClientAction::CopyClipboard(text));
+                    self.suppress_key_up(&input);
                     return (KeyOutcome::Consumed, eff);
                 }
                 let bare_sigint = mods == KeyMods::CTRL && key == KeyCode::Char('c');
@@ -1083,15 +1989,17 @@ impl WindowSessionView {
                     }
                     return (KeyOutcome::PassThrough, eff);
                 }
+                self.suppress_key_up(&input);
                 return (KeyOutcome::Consumed, eff);
             }
             if let Some(cmd) = CommandRouter::from_key_action(action) {
                 eff.merge(self.execute_at(cmd, now));
+                self.suppress_key_up(&input);
                 return (KeyOutcome::Consumed, eff);
             }
         }
 
-        // 7. Unmatched terminal key: encode immediately if caller supplied `key_input`.
+        // Unmatched terminal key (including `key: None`): encode immediately if caller supplied `key_input`.
         if !input.has_marked_text
             && let Some(ki) = input.key_input
         {
@@ -1104,9 +2012,28 @@ impl WindowSessionView {
         (KeyOutcome::PassThrough, eff)
     }
 
-    /// Commits text into the active inline tab rename or focused modal text field.
+    /// Commits text following the unified 8-layer static focus priority.
     pub fn handle_text_commit(&mut self, text: &str) -> bool {
         if self.is_recording_shortcut() {
+            return true;
+        }
+        if let ActiveModal::CommandPalette {
+            field,
+            selected,
+            scroll_y,
+        } = self.overlays.modal_mut()
+        {
+            field.commit_text(text);
+            *selected = 0;
+            *scroll_y = 0.0;
+            self.mark_dirty();
+            return true;
+        }
+        if self.overlays.modal().is_open() {
+            if let Some(field) = self.overlays.modal_mut().focused_text_field_mut() {
+                field.commit_text(text);
+                self.mark_dirty();
+            }
             return true;
         }
         if let Some(inline) = self.overlays.inline_tab_rename_mut() {
@@ -1114,17 +2041,24 @@ impl WindowSessionView {
             self.mark_dirty();
             return true;
         }
-        if let Some(field) = self.overlays.modal_mut().focused_text_field_mut() {
-            field.commit_text(text);
-            self.mark_dirty();
+        if self.is_search_bar_focused() {
+            self.search_bar.field.commit_text(text);
+            self.run_search_now(false);
             return true;
         }
-        self.overlays.modal().is_open() || self.overlays.context_menu().is_some()
+        self.overlays.context_menu().is_some() || self.is_selection_mode_active()
     }
 
-    /// Updates active IME preedit text on the focused field or terminal.
+    /// Updates active IME preedit text following the unified 8-layer static focus priority.
     pub fn handle_text_preedit(&mut self, preedit: &str) -> bool {
         if self.is_recording_shortcut() {
+            return true;
+        }
+        if self.overlays.modal().is_open() {
+            if let Some(field) = self.overlays.modal_mut().focused_text_field_mut() {
+                field.set_preedit(preedit);
+                self.mark_dirty();
+            }
             return true;
         }
         if let Some(inline) = self.overlays.inline_tab_rename_mut() {
@@ -1132,57 +2066,174 @@ impl WindowSessionView {
             self.mark_dirty();
             return true;
         }
-        if let Some(field) = self.overlays.modal_mut().focused_text_field_mut() {
-            field.set_preedit(preedit);
+        if self.is_search_bar_focused() {
+            self.search_bar.field.set_preedit(preedit);
             self.mark_dirty();
             return true;
         }
-        if self.overlays.modal().is_open() || self.overlays.context_menu().is_some() {
+        if self.overlays.context_menu().is_some() || self.is_selection_mode_active() {
             return true;
         }
         self.set_terminal_ime_active(!preedit.is_empty());
         false
     }
 
-    /// Clears active IME preedit without mutating text.
+    /// Clears active IME preedit without mutating text, following the unified focus priority.
     pub fn clear_text_preedit(&mut self) -> bool {
+        if self.is_recording_shortcut() {
+            return true;
+        }
+        if self.overlays.modal().is_open() {
+            if let Some(field) = self.overlays.modal_mut().focused_text_field_mut()
+                && field.clear_preedit()
+            {
+                self.mark_dirty();
+            }
+            return true;
+        }
         if let Some(inline) = self.overlays.inline_tab_rename_mut() {
             if inline.field.clear_preedit() {
                 self.mark_dirty();
             }
             return true;
         }
-        if let Some(field) = self.overlays.modal_mut().focused_text_field_mut() {
-            if field.clear_preedit() {
+        if self.is_search_bar_focused() {
+            if self.search_bar.field.clear_preedit() {
                 self.mark_dirty();
             }
             return true;
         }
-        if self.overlays.modal().is_open() || self.overlays.context_menu().is_some() {
+        if self.overlays.context_menu().is_some() || self.is_selection_mode_active() {
             return true;
         }
         self.set_terminal_ime_active(false);
         false
     }
 
-    /// Routes pasted clipboard text into the focused UI field or suppresses PTY leakage.
-    pub fn handle_paste_text(&mut self, text: &str) -> bool {
+    /// Routes clipboard paste and OS drag-drop payloads strictly under the 8-layer focus hierarchy.
+    pub fn handle_clipboard_paste(
+        &mut self,
+        payload: ClipboardPayload,
+        escaped: bool,
+    ) -> (Option<(TabId, u64, AttachmentPayload)>, ViewEffects) {
+        let mut eff = ViewEffects::default();
         if self.is_recording_shortcut() {
-            return true;
+            return (None, eff);
+        }
+        if let ActiveModal::CommandPalette {
+            field,
+            selected,
+            scroll_y,
+        } = self.overlays.modal_mut()
+        {
+            if Self::paste_into_text_field(field, payload, escaped) {
+                *selected = 0;
+                *scroll_y = 0.0;
+                self.mark_dirty();
+            }
+            return (None, eff);
+        }
+        if self.overlays.modal().is_open() {
+            if let Some(field) = self.overlays.modal_mut().focused_text_field_mut()
+                && Self::paste_into_text_field(field, payload, escaped)
+            {
+                self.mark_dirty();
+            }
+            return (None, eff);
         }
         if let Some(inline) = self.overlays.inline_tab_rename_mut() {
-            if inline.field.paste(text) {
+            if Self::paste_into_text_field(&mut inline.field, payload, escaped) {
                 self.mark_dirty();
             }
-            return true;
+            return (None, eff);
         }
-        if let Some(field) = self.overlays.modal_mut().focused_text_field_mut() {
-            if field.paste(text) {
-                self.mark_dirty();
+        if self.is_search_bar_focused() {
+            if Self::paste_into_text_field(&mut self.search_bar.field, payload, escaped) {
+                self.run_search_now(false);
             }
-            return true;
+            return (None, eff);
         }
-        self.overlays.modal().is_open() || self.overlays.context_menu().is_some()
+        if self.overlays.context_menu().is_some() {
+            return (None, eff);
+        }
+        if self.is_selection_mode_active() {
+            self.exit_selection_mode(false);
+        }
+        match payload {
+            ClipboardPayload::Text(s) => {
+                let text = if escaped {
+                    dorat_core::attachment::escape_for_paste_escaped(&s)
+                } else {
+                    s
+                };
+                if !text.is_empty()
+                    && let Some(frame) = self.encode_paste(&text)
+                {
+                    eff.outbound.push(frame);
+                }
+                (None, eff)
+            }
+            ClipboardPayload::Files(paths) => {
+                if paths.is_empty() {
+                    return (None, eff);
+                }
+                if escaped {
+                    let text = dorat_core::attachment::join_paste_escaped_paths(&paths);
+                    if !text.is_empty()
+                        && let Some(frame) = self.encode_paste(&text)
+                    {
+                        eff.outbound.push(frame);
+                    }
+                    return (None, eff);
+                }
+                let Some(tab_id) = self.viewed_tab_id.clone() else {
+                    return (None, eff);
+                };
+                (
+                    Some((
+                        tab_id,
+                        self.connection_gen(),
+                        AttachmentPayload::DroppedFiles { paths },
+                    )),
+                    eff,
+                )
+            }
+            ClipboardPayload::Png(bytes) => {
+                if escaped || bytes.is_empty() {
+                    return (None, eff);
+                }
+                let Some(tab_id) = self.viewed_tab_id.clone() else {
+                    return (None, eff);
+                };
+                (
+                    Some((
+                        tab_id,
+                        self.connection_gen(),
+                        AttachmentPayload::PastedImage {
+                            raw_image_bytes: bytes,
+                            filename_hint: "clipboard.png".to_string(),
+                        },
+                    )),
+                    eff,
+                )
+            }
+            ClipboardPayload::Dib(bytes) => {
+                if escaped || bytes.is_empty() {
+                    return (None, eff);
+                }
+                let Some(tab_id) = self.viewed_tab_id.clone() else {
+                    return (None, eff);
+                };
+                (
+                    Some((
+                        tab_id,
+                        self.connection_gen(),
+                        AttachmentPayload::PastedDib { dib_bytes: bytes },
+                    )),
+                    eff,
+                )
+            }
+        }
     }
 
     /// Returns selected text from the focused UI text field (never exposing masked passwords)
@@ -1191,13 +2242,16 @@ impl WindowSessionView {
         if self.is_recording_shortcut() {
             return None;
         }
+        if self.overlays.modal().is_open() {
+            return self.overlays.modal().focused_text_field().and_then(|f| f.copy());
+        }
         if let Some(inline) = self.overlays.inline_tab_rename() {
             return inline.field.copy();
         }
-        if let Some(field) = self.overlays.modal().focused_text_field() {
-            return field.copy();
+        if self.is_search_bar_focused() {
+            return self.search_bar.field.copy();
         }
-        if self.overlays.modal().is_open() {
+        if self.overlays.context_menu().is_some() {
             return None;
         }
         self.copy_selection()
@@ -1437,6 +2491,167 @@ impl WindowSessionView {
         true
     }
 
+    fn handle_selection_mode_key(
+        &mut self,
+        mods: KeyMods,
+        key: KeyCode,
+        is_macos: bool,
+        eff: &mut ViewEffects,
+    ) {
+        use crate::session_view::SelectionModeGranularity;
+
+        let Some((cursor, tab_id)) = self.active_selection_cursor() else {
+            return;
+        };
+        let (cols, rows, total_rows) = match self.replica_terminal(&tab_id) {
+            Some(t) => {
+                let (c, r) = t.size();
+                (c.max(1), r.max(1), t.total_rows().max(1) as u32)
+            }
+            None => return,
+        };
+        let no_cmd = !mods.ctrl && !mods.super_key && !mods.alt;
+        let word_ext_left = if is_macos {
+            mods.alt && mods.shift && !mods.ctrl && !mods.super_key && key == KeyCode::ArrowLeft
+        } else {
+            mods.ctrl && mods.shift && !mods.alt && !mods.super_key && key == KeyCode::ArrowLeft
+        };
+        let word_ext_right = if is_macos {
+            mods.alt && mods.shift && !mods.ctrl && !mods.super_key && key == KeyCode::ArrowRight
+        } else {
+            mods.ctrl && mods.shift && !mods.alt && !mods.super_key && key == KeyCode::ArrowRight
+        };
+
+        if word_ext_left {
+            let next = self
+                .replica_terminal(&tab_id)
+                .map(|t| t.move_word_prev_start(cursor))
+                .unwrap_or(cursor);
+            self.selection_mode_move(next, true);
+            return;
+        }
+        if word_ext_right {
+            let next = self
+                .replica_terminal(&tab_id)
+                .map(|t| t.move_word_end(cursor))
+                .unwrap_or(cursor);
+            self.selection_mode_move(next, true);
+            return;
+        }
+
+        match key {
+            KeyCode::Escape => {
+                self.exit_selection_mode(true);
+            }
+            KeyCode::Char('q') if no_cmd && !mods.shift => {
+                self.exit_selection_mode(true);
+            }
+            KeyCode::Enter | KeyCode::Char('y') if no_cmd && !mods.shift => {
+                if let Some(text) = self.copy_selection() {
+                    eff.actions.push(ClientAction::CopyClipboard(text));
+                }
+                self.exit_selection_mode(false);
+            }
+            KeyCode::Char('v') if no_cmd && !mods.shift => {
+                self.selection_mode_toggle_granularity(SelectionModeGranularity::Char);
+            }
+            KeyCode::Char('v') if no_cmd && mods.shift => {
+                self.selection_mode_toggle_granularity(SelectionModeGranularity::Line);
+            }
+            KeyCode::Char('V') if no_cmd => {
+                self.selection_mode_toggle_granularity(SelectionModeGranularity::Line);
+            }
+            KeyCode::ArrowLeft => self.selection_mode_move(
+                (cursor.0.saturating_sub(1), cursor.1),
+                mods.shift,
+            ),
+            KeyCode::ArrowRight => {
+                let next = self
+                    .replica_terminal(&tab_id)
+                    .map(|t| t.step_screen_right(cursor))
+                    .unwrap_or(cursor);
+                self.selection_mode_move(next, mods.shift);
+            }
+            KeyCode::ArrowUp => self.selection_mode_move(
+                (cursor.0, cursor.1.saturating_sub(1)),
+                mods.shift,
+            ),
+            KeyCode::ArrowDown => self.selection_mode_move(
+                (cursor.0, (cursor.1 + 1).min(total_rows - 1)),
+                mods.shift,
+            ),
+            KeyCode::Char('h') if no_cmd && !mods.shift => {
+                self.selection_mode_move((cursor.0.saturating_sub(1), cursor.1), false);
+            }
+            KeyCode::Char('l') if no_cmd && !mods.shift => {
+                let next = self
+                    .replica_terminal(&tab_id)
+                    .map(|t| t.step_screen_right(cursor))
+                    .unwrap_or(cursor);
+                self.selection_mode_move(next, false);
+            }
+            KeyCode::Char('k') if no_cmd && !mods.shift => {
+                self.selection_mode_move((cursor.0, cursor.1.saturating_sub(1)), false);
+            }
+            KeyCode::Char('j') if no_cmd && !mods.shift => {
+                self.selection_mode_move((cursor.0, (cursor.1 + 1).min(total_rows - 1)), false);
+            }
+            KeyCode::Home => self.selection_mode_move((0, cursor.1), mods.shift),
+            KeyCode::End => self.selection_mode_move((cols - 1, cursor.1), mods.shift),
+            KeyCode::Char('0') if no_cmd && !mods.shift => {
+                self.selection_mode_move((0, cursor.1), false);
+            }
+            KeyCode::Char('$') if no_cmd => {
+                self.selection_mode_move((cols - 1, cursor.1), false);
+            }
+            KeyCode::Char('4') if no_cmd && mods.shift => {
+                self.selection_mode_move((cols - 1, cursor.1), false);
+            }
+            KeyCode::PageUp => {
+                let step = u32::from(rows.saturating_sub(1).max(1));
+                self.selection_mode_move((cursor.0, cursor.1.saturating_sub(step)), mods.shift);
+            }
+            KeyCode::PageDown => {
+                let step = u32::from(rows.saturating_sub(1).max(1));
+                self.selection_mode_move(
+                    (cursor.0, cursor.1.saturating_add(step).min(total_rows - 1)),
+                    mods.shift,
+                );
+            }
+            KeyCode::Char('g') if no_cmd && !mods.shift => {
+                self.selection_mode_move((0, 0), false);
+            }
+            KeyCode::Char('g') if no_cmd && mods.shift => {
+                self.selection_mode_move((0, total_rows - 1), false);
+            }
+            KeyCode::Char('G') if no_cmd => {
+                self.selection_mode_move((0, total_rows - 1), false);
+            }
+            KeyCode::Char('w') if no_cmd && !mods.shift => {
+                let next = self
+                    .replica_terminal(&tab_id)
+                    .map(|t| t.move_word_next_start(cursor))
+                    .unwrap_or(cursor);
+                self.selection_mode_move(next, false);
+            }
+            KeyCode::Char('b') if no_cmd && !mods.shift => {
+                let next = self
+                    .replica_terminal(&tab_id)
+                    .map(|t| t.move_word_prev_start(cursor))
+                    .unwrap_or(cursor);
+                self.selection_mode_move(next, false);
+            }
+            KeyCode::Char('e') if no_cmd && !mods.shift => {
+                let next = self
+                    .replica_terminal(&tab_id)
+                    .map(|t| t.move_word_end(cursor))
+                    .unwrap_or(cursor);
+                self.selection_mode_move(next, false);
+            }
+            _ => {}
+        }
+    }
+
     fn dismiss_modal_if_allowed(&mut self, allow_dangerous_cancel: bool, eff: &mut ViewEffects) {
         match self.overlays.modal() {
             ActiveModal::None
@@ -1449,6 +2664,7 @@ impl WindowSessionView {
             | ActiveModal::FontBrowser { .. }
             | ActiveModal::ConfirmDeleteWorkspace { .. }
             | ActiveModal::ConfirmCloseTab { .. }
+            | ActiveModal::ConfirmCloseOtherTabs { .. }
             | ActiveModal::ConfirmQuit { .. }
             | ActiveModal::ConfirmQuitStopServer
                 if !allow_dangerous_cancel =>
@@ -1756,6 +2972,9 @@ impl WindowSessionView {
                     }
                     ActiveModal::ConfirmCloseTab { tab_id, .. } => {
                         Some(ModalAction::CloseTabConfirm(tab_id.clone()))
+                    }
+                    ActiveModal::ConfirmCloseOtherTabs { .. } => {
+                        Some(ModalAction::CloseOtherTabsConfirm)
                     }
                     ActiveModal::ConfirmQuit { .. } => Some(ModalAction::QuitKeepServerConfirm),
                     ActiveModal::ConfirmQuitStopServer => Some(ModalAction::QuitStopServerConfirm),
@@ -2161,8 +3380,32 @@ impl WindowSessionView {
                 }
                 self.mark_dirty();
             }
-            ModalAction::CloseTabCancel => {
+            ModalAction::CloseTabCancel | ModalAction::CloseOtherTabsCancel => {
                 self.replace_active_modal(ActiveModal::None, eff);
+            }
+            ModalAction::CommandPaletteFocusField => {}
+            ModalAction::CommandPaletteClose => {
+                self.replace_active_modal(ActiveModal::None, eff);
+            }
+            ModalAction::CommandPaletteExecute(act) => {
+                // Close Command Palette BEFORE dispatching the chosen action.
+                self.replace_active_modal(ActiveModal::None, eff);
+                if let Some(cmd) = CommandRouter::from_key_action(act) {
+                    eff.merge(self.execute_at(cmd, now));
+                }
+            }
+            ModalAction::CloseOtherTabsConfirm => {
+                let tab_ids = match self.overlays.modal() {
+                    ActiveModal::ConfirmCloseOtherTabs { tab_ids } => tab_ids.clone(),
+                    _ => Vec::new(),
+                };
+                self.replace_active_modal(ActiveModal::None, eff);
+                for tab_id in tab_ids {
+                    if let Ok(f) = WireFrame::client_control(&ClientControl::CloseTab { tab_id }) {
+                        eff.outbound.push(f);
+                    }
+                }
+                self.mark_dirty();
             }
             _ => {}
         }

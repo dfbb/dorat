@@ -12,10 +12,9 @@ use std::time::{Duration, Instant};
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use dorat_client::{
-    ChromeLayout, ClientRuntime, Endpoint, HitTarget, KeyDownInput, KeyOutcome, PlatformChrome,
-    PopoverAction, RectF, SnappedGrid, TopBarMetrics, ViewportGeometry, WindowCommand,
-    WorkspaceMenuEntry,
-    min_desktop_window_size,
+    ChromeLayout, ClientRuntime, ClipboardPayload, Endpoint, KeyDownInput, KeyOutcome,
+    PlatformChrome, PointerButtonEvent, PointerScrollEvent, PointerWindowOp, RectF,
+    TopBarMetrics, ViewportGeometry, WindowCommand, WorkspaceMenuEntry, min_desktop_window_size,
 };
 use dorat_core::config::load_config_lenient;
 use dorat_core::history_format::{WindowGeometry, load_window_geometry, save_window_geometry};
@@ -25,7 +24,7 @@ use dorat_core::power::{PowerPolicyState, PowerPolicyUpdate};
 use dorat_core::protocol::ClientKind;
 use dorat_core::security::NormalizedRemoteUrl;
 use dorat_core::workspace::{TabId, WorkspaceId};
-use dorat_vt::{KeyAction, KeyInput, Mods, MouseAction, MouseButton, MouseInput};
+use dorat_vt::{KeyAction, KeyInput, Mods, MouseButton};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
@@ -98,14 +97,8 @@ struct WindowEntry {
     ime_handled_keydown: bool,
     key_text_accumulator: Option<Vec<String>>,
     last_chrome: Option<ChromeLayout>,
-    last_snapped_grid: Option<SnappedGrid>,
     last_ime_cursor_rect: Option<RectF>,
-    scroll_accum_px: f64,
-    drag_tab: Option<(WorkspaceId, TabId)>,
-    last_reorder_target: Option<usize>,
     drag_window: Option<(NSPoint, NSPoint)>,
-    mouse_in_terminal: bool,
-    any_mouse_button_down: bool,
 }
 
 impl WindowEntry {
@@ -116,13 +109,6 @@ impl WindowEntry {
             let m = self.renderer.font_metrics();
             (m.cell_w_pt(), m.cell_h_pt())
         }
-    }
-
-    fn terminal_origin_pt(&self, vp: RectF) -> (f32, f32) {
-        self.last_snapped_grid
-            .filter(|g| g.scale > 0.0)
-            .map(|g| g.origin_pt())
-            .unwrap_or((vp.x, vp.y))
     }
 }
 
@@ -662,9 +648,20 @@ fn rebuild_native_menus(
     view_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_bound_menu_item(
         &view_menu,
-        t(lang, KeyActionId::ResetTerminal.str_key()),
-        sel!(resetTerminal:),
-        KeyActionId::ResetTerminal,
+        t(lang, KeyActionId::SoftResetTerminal.str_key()),
+        sel!(softResetTerminal:),
+        KeyActionId::SoftResetTerminal,
+        keybindings,
+        Some(target),
+        0,
+        true,
+        mtm,
+    );
+    add_bound_menu_item(
+        &view_menu,
+        t(lang, KeyActionId::HardResetTerminal.str_key()),
+        sel!(hardResetTerminal:),
+        KeyActionId::HardResetTerminal,
         keybindings,
         Some(target),
         0,
@@ -868,7 +865,12 @@ fn capture_window_geometry(window: &NSWindow) -> WindowGeometry {
 fn save_window_geometry_now(window_id: u64) {
     let payload = with_app_state(|state| {
         let entry = state.windows.get(&window_id)?;
-        if entry.window.isMiniaturized() {
+        if entry.window.isMiniaturized()
+            || entry
+                .window
+                .styleMask()
+                .contains(NSWindowStyleMask::FullScreen)
+        {
             return None;
         }
         let geom = capture_window_geometry(&entry.window);
@@ -893,7 +895,12 @@ fn save_all_window_geometries() {
             .filter(|id| state.windows.contains_key(id))
             .or_else(|| state.windows.keys().next().copied())?;
         let entry = state.windows.get(&target_id)?;
-        if entry.window.isMiniaturized() {
+        if entry.window.isMiniaturized()
+            || entry
+                .window
+                .styleMask()
+                .contains(NSWindowStyleMask::FullScreen)
+        {
             return None;
         }
         let geom = capture_window_geometry(&entry.window);
@@ -1364,14 +1371,8 @@ fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
         ime_handled_keydown: false,
         key_text_accumulator: None,
         last_chrome: None,
-        last_snapped_grid: None,
         last_ime_cursor_rect: None,
-        scroll_accum_px: 0.0,
-        drag_tab: None,
-        last_reorder_target: None,
         drag_window: None,
-        mouse_in_terminal: false,
-        any_mouse_button_down: false,
     };
 
     with_app_state(|state| {
@@ -1584,12 +1585,11 @@ fn focus_tab_from_notification(tab_id: TabId) {
         let entry = state.windows.get_mut(&wid)?;
         entry.coord.set_visible(true);
         entry.coord.request_bypass_frame_pace();
-        let geom = entry_viewport_geometry(entry);
-        Some((entry.window.clone(), Arc::clone(&entry.runtime), geom))
+        Some((entry.window.clone(), Arc::clone(&entry.runtime)))
     })
     .flatten();
 
-    if let Some((window, rt, geom)) = target {
+    if let Some((window, rt)) = target {
         if window.isMiniaturized() {
             window.deminiaturize(None);
         }
@@ -1599,8 +1599,7 @@ fn focus_tab_from_notification(tab_id: TabId) {
             #[allow(deprecated)]
             app.activateIgnoringOtherApps(true);
         }
-        rt.set_viewport_geometry(geom);
-        rt.handle_hit_target(HitTarget::Tab(tab_id));
+        rt.execute(WindowCommand::SelectTab(tab_id));
     }
 }
 
@@ -1838,6 +1837,39 @@ fn apply_host_effects_at_depth_0(
                         .flatten();
                 if let Some(w) = win {
                     w.performClose(None);
+                }
+            }
+            HostEffect::NextWindow => {
+                let next = with_app_state(|s| {
+                    if s.windows.len() <= 1 {
+                        return None;
+                    }
+                    let mut ids: Vec<u64> = s.windows.keys().copied().collect();
+                    ids.sort_unstable();
+                    let idx = ids.iter().position(|&id| id == window_id).unwrap_or(0);
+                    let next_id = ids[(idx + 1) % ids.len()];
+                    s.windows.get(&next_id).map(|e| e.window.clone())
+                })
+                .flatten();
+                if let Some(w) = next {
+                    w.makeKeyAndOrderFront(None);
+                }
+            }
+            HostEffect::ToggleFullscreen => {
+                let win =
+                    with_app_state(|s| s.windows.get(&window_id).map(|e| e.window.clone()))
+                        .flatten();
+                if let Some(w) = win {
+                    w.toggleFullScreen(None);
+                }
+            }
+            HostEffect::RequestPaste { escaped } => {
+                let rt = with_app_state(|s| {
+                    s.windows.get(&window_id).map(|e| Arc::clone(&e.runtime))
+                })
+                .flatten();
+                if let Some(rt) = rt {
+                    handle_macos_paste(&rt, escaped);
                 }
             }
             HostEffect::QuitApp => {
@@ -2218,7 +2250,6 @@ fn render_window(window_id: u64, force: bool) {
                 // (covers topbar InlineTabRename, modal fields, and terminal cursor).
                 entry.last_ime_cursor_rect = scene.ime_cursor_rect;
                 entry.last_chrome = Some(scene.chrome.clone());
-                entry.last_snapped_grid = Some(scene.terminal_snapped_grid);
 
                 let opaque = entry.coord.config().opacity >= 0.999;
                 let deferred_wake = make_window_waker(entry.id, Arc::clone(&entry.wake_pending));
@@ -2282,22 +2313,10 @@ fn write_clipboard(text: &str) {
     }
 }
 
-fn read_clipboard() -> Option<String> {
-    let pb = NSPasteboard::generalPasteboard();
-    let ns = unsafe { pb.stringForType(NSPasteboardTypeString) }?;
-    Some(ns.to_string())
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PasteboardReadMode {
     Drop,
     Paste,
-}
-
-enum MacPasteboardPayload {
-    Files(Vec<PathBuf>),
-    ImagePng(Vec<u8>),
-    PlainText(String),
 }
 
 fn resolve_file_url_string(url_str: &NSString) -> Option<PathBuf> {
@@ -2360,12 +2379,12 @@ fn extract_image_png_from_pasteboard(pb: &NSPasteboard) -> Option<Vec<u8>> {
 fn extract_macos_pasteboard_payload(
     pb: &NSPasteboard,
     mode: PasteboardReadMode,
-) -> Option<MacPasteboardPayload> {
+) -> Option<ClipboardPayload> {
     // Finder Cmd+C and file drags write `NSPasteboardTypeFileURL` alongside a bare filename
     // `NSPasteboardTypeString`; resolve FileURLs first so Finder file copy/drop stays intact.
     let files = extract_file_urls_from_pasteboard(pb);
     if !files.is_empty() {
-        return Some(MacPasteboardPayload::Files(files));
+        return Some(ClipboardPayload::Files(files));
     }
 
     match mode {
@@ -2373,22 +2392,22 @@ fn extract_macos_pasteboard_payload(
             if let Some(ns_text) = unsafe { pb.stringForType(NSPasteboardTypeString) } {
                 let text = ns_text.to_string();
                 if !text.is_empty() {
-                    return Some(MacPasteboardPayload::PlainText(text));
+                    return Some(ClipboardPayload::Text(text));
                 }
             }
             if let Some(png) = extract_image_png_from_pasteboard(pb) {
-                return Some(MacPasteboardPayload::ImagePng(png));
+                return Some(ClipboardPayload::Png(png));
             }
             None
         }
         PasteboardReadMode::Drop => {
             if let Some(png) = extract_image_png_from_pasteboard(pb) {
-                return Some(MacPasteboardPayload::ImagePng(png));
+                return Some(ClipboardPayload::Png(png));
             }
             if let Some(ns_text) = unsafe { pb.stringForType(NSPasteboardTypeString) } {
                 let text = ns_text.to_string();
                 if !text.is_empty() {
-                    return Some(MacPasteboardPayload::PlainText(text));
+                    return Some(ClipboardPayload::Text(text));
                 }
             }
             None
@@ -2396,36 +2415,12 @@ fn extract_macos_pasteboard_payload(
     }
 }
 
-fn handle_macos_paste(rt: &ClientRuntime) {
-    if rt.is_recording_shortcut() {
-        return;
-    }
-    if rt.is_capturing_text_input() {
-        if let Some(text) = read_clipboard() {
-            let _ = rt.handle_paste_text(&text);
-        }
-        return;
-    }
-    if rt.has_open_modal() {
-        return;
-    }
+fn handle_macos_paste(rt: &ClientRuntime, escaped: bool) {
     let pb = NSPasteboard::generalPasteboard();
     let Some(payload) = extract_macos_pasteboard_payload(&pb, PasteboardReadMode::Paste) else {
         return;
     };
-    match payload {
-        MacPasteboardPayload::Files(paths) => {
-            rt.handle_dropped_files(paths);
-        }
-        MacPasteboardPayload::ImagePng(bytes) => {
-            rt.handle_pasted_image(bytes, "clipboard.png");
-        }
-        MacPasteboardPayload::PlainText(text) => {
-            if !rt.handle_paste_text(&text) {
-                rt.send_paste(&text);
-            }
-        }
-    }
+    rt.handle_clipboard_paste(payload, escaped);
 }
 
 // ---------------------------------------------------------------------------
@@ -2581,11 +2576,8 @@ define_class!(
     impl DoratMenuHandler {
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: Option<&AnyObject>) {
-            if let Some(rt) = active_runtime()
-                && !rt.is_recording_shortcut()
-                && !rt.is_capturing_text_input()
-            {
-                rt.execute(WindowCommand::OpenSettings(None));
+            if let Some(rt) = active_runtime() {
+                rt.execute_menu_command(WindowCommand::OpenSettings(None));
             }
         }
 
@@ -2594,10 +2586,7 @@ define_class!(
         #[unsafe(method(quitGuiOnly:))]
         fn quit_gui_only(&self, _sender: Option<&AnyObject>) {
             if let Some(rt) = active_runtime() {
-                if rt.is_recording_shortcut() {
-                    return;
-                }
-                rt.execute(WindowCommand::QuitGui);
+                rt.execute_menu_command(WindowCommand::QuitGui);
                 return;
             }
             if let Some(mtm) = MainThreadMarker::new() {
@@ -2615,18 +2604,13 @@ define_class!(
                 }
                 return;
             };
-            if rt.is_remote() || rt.is_recording_shortcut() {
-                return;
-            }
-            rt.execute(WindowCommand::QuitStopServer);
+            rt.execute_menu_command(WindowCommand::QuitStopServer);
         }
 
         #[unsafe(method(newWindow:))]
         fn new_window(&self, _sender: Option<&AnyObject>) {
             if let Some(rt) = active_runtime() {
-                if !rt.is_recording_shortcut() && !rt.has_open_modal() {
-                    rt.execute(WindowCommand::NewWindow);
-                }
+                rt.execute_menu_command(WindowCommand::NewWindow);
                 return;
             }
             if let Some(mtm) = MainThreadMarker::new()
@@ -2638,11 +2622,8 @@ define_class!(
 
         #[unsafe(method(newTab:))]
         fn new_tab(&self, _sender: Option<&AnyObject>) {
-            if let Some(rt) = active_runtime()
-                && !rt.is_recording_shortcut()
-                && !rt.has_open_modal()
-            {
-                rt.execute(WindowCommand::NewTab {
+            if let Some(rt) = active_runtime() {
+                rt.execute_menu_command(WindowCommand::NewTab {
                     source_tab_id: None,
                     custom_title: None,
                     initial_command: None,
@@ -2652,22 +2633,16 @@ define_class!(
 
         #[unsafe(method(closeActiveTab:))]
         fn close_active_tab(&self, _sender: Option<&AnyObject>) {
-            if let Some(rt) = active_runtime()
-                && !rt.is_recording_shortcut()
-                && !rt.has_open_modal()
-            {
+            if let Some(rt) = active_runtime() {
                 // Safe no-op on 0-tab empty workspace (never closes window).
-                rt.execute(WindowCommand::CloseTab(None));
+                rt.execute_menu_command(WindowCommand::CloseTab(None));
             }
         }
 
         #[unsafe(method(reopenClosedTab:))]
         fn reopen_closed_tab(&self, _sender: Option<&AnyObject>) {
-            if let Some(rt) = active_runtime()
-                && !rt.is_recording_shortcut()
-                && !rt.has_open_modal()
-            {
-                rt.execute(WindowCommand::ReopenClosedTab);
+            if let Some(rt) = active_runtime() {
+                rt.execute_menu_command(WindowCommand::ReopenClosedTab);
             }
         }
 
@@ -2686,16 +2661,11 @@ define_class!(
                     .active_window_id
                     .or_else(|| state.windows.keys().next().copied())?;
                 let entry = state.windows.get(&id)?;
-                if entry.runtime.is_recording_shortcut() || entry.runtime.has_open_modal() {
-                    return None;
-                }
-                let geom = entry_viewport_geometry(entry);
-                Some((Arc::clone(&entry.runtime), ws_id, geom))
+                Some((Arc::clone(&entry.runtime), ws_id))
             })
             .flatten();
-            if let Some((rt, ws_id, geom)) = target {
-                rt.set_viewport_geometry(geom);
-                rt.execute(WindowCommand::SelectWorkspace(ws_id));
+            if let Some((rt, ws_id)) = target {
+                rt.execute_menu_command(WindowCommand::SelectWorkspace(ws_id));
             }
         }
 
@@ -2706,16 +2676,11 @@ define_class!(
                     .active_window_id
                     .or_else(|| state.windows.keys().next().copied())?;
                 let entry = state.windows.get(&id)?;
-                if entry.runtime.is_recording_shortcut() || entry.runtime.has_open_modal() {
-                    return None;
-                }
-                let geom = entry_viewport_geometry(entry);
-                Some((Arc::clone(&entry.runtime), geom))
+                Some(Arc::clone(&entry.runtime))
             })
             .flatten();
-            if let Some((rt, geom)) = target {
-                rt.set_viewport_geometry(geom);
-                rt.execute(WindowCommand::CreateWorkspace);
+            if let Some(rt) = target {
+                rt.execute_menu_command(WindowCommand::CreateWorkspace);
             }
         }
 
@@ -2731,43 +2696,48 @@ define_class!(
         #[unsafe(method(pasteClipboard:))]
         fn paste_clipboard(&self, _sender: Option<&AnyObject>) {
             if let Some(rt) = active_runtime() {
-                handle_macos_paste(&rt);
+                handle_macos_paste(&rt, false);
             }
         }
 
         #[unsafe(method(increaseFontSize:))]
         fn increase_font_size(&self, _sender: Option<&AnyObject>) {
-            execute_active_menu_command(WindowCommand::FontSizeIncrease, true);
+            execute_active_menu_command(WindowCommand::FontSizeIncrease);
         }
 
         #[unsafe(method(decreaseFontSize:))]
         fn decrease_font_size(&self, _sender: Option<&AnyObject>) {
-            execute_active_menu_command(WindowCommand::FontSizeDecrease, true);
+            execute_active_menu_command(WindowCommand::FontSizeDecrease);
         }
 
         #[unsafe(method(resetFontSize:))]
         fn reset_font_size(&self, _sender: Option<&AnyObject>) {
-            execute_active_menu_command(WindowCommand::FontSizeReset, true);
+            execute_active_menu_command(WindowCommand::FontSizeReset);
         }
 
         #[unsafe(method(scrollPageUp:))]
         fn scroll_page_up(&self, _sender: Option<&AnyObject>) {
-            execute_active_menu_command(WindowCommand::ScrollPageUp, false);
+            execute_active_menu_command(WindowCommand::ScrollPageUp);
         }
 
         #[unsafe(method(scrollPageDown:))]
         fn scroll_page_down(&self, _sender: Option<&AnyObject>) {
-            execute_active_menu_command(WindowCommand::ScrollPageDown, false);
+            execute_active_menu_command(WindowCommand::ScrollPageDown);
         }
 
-        #[unsafe(method(resetTerminal:))]
-        fn reset_terminal(&self, _sender: Option<&AnyObject>) {
-            execute_active_menu_command(WindowCommand::ResetTerminal, false);
+        #[unsafe(method(softResetTerminal:))]
+        fn soft_reset_terminal(&self, _sender: Option<&AnyObject>) {
+            execute_active_menu_command(WindowCommand::SoftResetTerminal);
+        }
+
+        #[unsafe(method(hardResetTerminal:))]
+        fn hard_reset_terminal(&self, _sender: Option<&AnyObject>) {
+            execute_active_menu_command(WindowCommand::ResetTerminal);
         }
 
         #[unsafe(method(minimizeWindow:))]
         fn minimize_window(&self, _sender: Option<&AnyObject>) {
-            execute_active_menu_command(WindowCommand::MinimizeWindow, false);
+            execute_active_menu_command(WindowCommand::MinimizeWindow);
         }
     }
 );
@@ -2789,24 +2759,17 @@ fn active_runtime() -> Option<Arc<ClientRuntime>> {
     .flatten()
 }
 
-fn execute_active_menu_command(cmd: WindowCommand, sync_geom: bool) {
+fn execute_active_menu_command(cmd: WindowCommand) {
     let target = with_app_state(|state| {
         let id = state
             .active_window_id
             .or_else(|| state.windows.keys().next().copied())?;
         let entry = state.windows.get(&id)?;
-        if entry.runtime.is_recording_shortcut() || entry.runtime.has_open_modal() {
-            return None;
-        }
-        let geom = sync_geom.then(|| entry_viewport_geometry(entry));
-        Some((Arc::clone(&entry.runtime), geom))
+        Some(Arc::clone(&entry.runtime))
     })
     .flatten();
-    if let Some((rt, geom)) = target {
-        if let Some(geom) = geom {
-            rt.set_viewport_geometry(geom);
-        }
-        rt.execute(cmd);
+    if let Some(rt) = target {
+        rt.execute_menu_command(cmd);
     }
 }
 
@@ -2881,11 +2844,11 @@ define_class!(
             let wid = self.ivars().window_id.get();
             let resign_info = with_app_state(|state| {
                 let entry = state.windows.get_mut(&wid)?;
-                if entry.runtime.cancel_new_tab_press() {
+                let dir = entry.runtime.pointer_cancel();
+                let _ = entry.runtime.pointer_leave();
+                if dir.wake_animation {
                     reconcile_status_anim_wake(entry, Instant::now());
                 }
-                entry.runtime.set_hovered_target(None);
-                entry.runtime.clear_url_hover();
                 let was_hand = entry.coord.hand_cursor_active();
                 let (sync_geom, _effects) = entry.coord.on_focus_change(false);
                 let mut geom = entry_viewport_geometry(entry);
@@ -3183,69 +3146,39 @@ define_class!(
             let wid = self.ivars().window_id.get();
             let flags = event.modifierFlags();
             let key_mods = nsevent_mods_to_key_mods(flags);
-            let Some(key_code) = macos_event_to_key_code(event) else {
-                return false;
-            };
-            let rt = with_app_state(|s| {
+            let key_code = macos_event_to_key_code(event);
+            let ghostty_key = macos_keycode_to_ghostty_key(event.keyCode());
+            let Some((rt, has_marked)) = with_app_state(|s| {
                 let e = s.windows.get_mut(&wid)?;
                 e.coord.request_bypass_frame_pace();
-                Some(Arc::clone(&e.runtime))
+                Some((Arc::clone(&e.runtime), !e.preedit.is_empty()))
             })
-            .flatten();
-            let Some(rt) = rt else {
+            .flatten() else {
                 return false;
             };
 
-            // Let bare / shift-only keys (e.g. Escape/Return during CJK IME composition) flow
-            // through `keyDown:` -> `interpretKeyEvents:` unless a shortcut recorder is active.
-            if !key_mods.super_key && !key_mods.ctrl && !key_mods.alt {
-                if rt.is_recording_shortcut() {
-                    discard_ime_marked_text(wid, self);
-                    let outcome = rt.handle_key_down(KeyDownInput {
-                        mods: key_mods,
-                        key: key_code,
-                        is_macos: true,
-                        has_marked_text: false,
-                        key_input: None,
-                    });
-                    return outcome == KeyOutcome::Consumed;
-                }
-                return false;
-            }
+            let sigint_key_input =
+                if key_mods == KeyMods::CTRL && key_code == Some(KeyCode::Char('c')) {
+                    let mods = nsevent_mods_to_ghostty(flags);
+                    Some(build_key_input(event, KeyAction::Press, ghostty_key, mods, false))
+                } else {
+                    None
+                };
 
-            let has_marked = with_app_state(|s| {
-                s.windows
-                    .get(&wid)
-                    .is_some_and(|e| !e.preedit.is_empty())
-            })
-            .unwrap_or(false);
-
-            let sigint_key_input = if key_mods == KeyMods::CTRL && key_code == KeyCode::Char('c') {
-                let mods = nsevent_mods_to_ghostty(flags);
-                let ghostty_key = macos_keycode_to_ghostty_key(event.keyCode());
-                Some(build_key_input(event, KeyAction::Press, ghostty_key, mods))
-            } else {
-                None
-            };
-
-            // Single-lock dispatch collapsing shortcut recording, text-field capture, modal/menu
-            // routing, keybinding matching, copy handling, and bare Ctrl+C SIGINT fallback.
+            // Single-lock dispatch collapsing bare-key preflight (CJK IME), shortcut recording,
+            // text-field capture, modal/menu routing, keybindings, and bare Ctrl+C SIGINT fallback.
             match rt.handle_key_down(KeyDownInput {
                 mods: key_mods,
                 key: key_code,
                 is_macos: true,
+                is_key_equivalent: true,
                 has_marked_text: has_marked,
+                physical_key: ghostty_key as u32,
                 key_input: sigint_key_input,
             }) {
-                KeyOutcome::RequestPaste { text_only } => {
+                KeyOutcome::RequestPaste { escaped } => {
                     discard_ime_marked_text(wid, self);
-                    if text_only {
-                        if let Some(text) = read_clipboard() {
-                            let _ = rt.handle_paste_text(&text);
-                        }
-                    } else {
-                        handle_macos_paste(&rt);
-                    }
+                    handle_macos_paste(&rt, escaped);
                     true
                 }
                 KeyOutcome::Consumed => {
@@ -3284,80 +3217,84 @@ define_class!(
             let has_ctrl_or_cmd = flags.contains(NSEventModifierFlags::Control)
                 || flags.contains(NSEventModifierFlags::Command);
             let is_functional = is_non_ime_functional_key(ghostty_key);
+            let maybe_opt_meta = !has_marked
+                && !has_ctrl_or_cmd
+                && !is_functional
+                && flags.contains(NSEventModifierFlags::Option);
 
-            // Single-lock dispatch collapsing shortcut recording, text-field capture, modal/menu
-            // routing, keybinding matching, copy handling, and direct PTY key encoding.
-            if let Some(kc) = mapped_key {
-                let key_input = if !has_marked && (has_ctrl_or_cmd || is_functional) {
-                    Some(build_key_input(event, action, ghostty_key, mods))
-                } else {
-                    None
-                };
-                match rt.handle_key_down(KeyDownInput {
+            // Single-lock dispatch collapsing text-capture check, macos_option_as_alt mode check,
+            // shortcut recording, modal/menu routing, keybinding matching, and direct PTY encoding.
+            let key_input = if !has_marked && (has_ctrl_or_cmd || is_functional) {
+                Some(build_key_input(event, action, ghostty_key, mods, false))
+            } else {
+                None
+            };
+            let opt_key_input = if maybe_opt_meta {
+                Some(build_key_input(event, action, ghostty_key, mods, true))
+            } else {
+                None
+            };
+            match rt.handle_key_down_with_option_meta(
+                KeyDownInput {
                     mods: key_mods,
-                    key: kc,
+                    key: mapped_key,
                     is_macos: true,
+                    is_key_equivalent: false,
                     has_marked_text: has_marked,
+                    physical_key: ghostty_key as u32,
                     key_input,
-                }) {
-                    KeyOutcome::Consumed => return,
-                    KeyOutcome::RequestPaste { text_only } => {
-                        if text_only {
-                            if let Some(text) = read_clipboard() {
-                                let _ = rt.handle_paste_text(&text);
-                            }
-                        } else {
-                            handle_macos_paste(&rt);
-                        }
-                        return;
-                    }
-                    KeyOutcome::TextInput => {
-                        with_app_state(|s| {
-                            if let Some(entry) = s.windows.get_mut(&wid) {
-                                entry.ime_handled_keydown = false;
-                                entry.key_text_accumulator = Some(Vec::new());
-                            }
-                        });
-                        let events = NSArray::from_slice(&[event]);
-                        self.interpretKeyEvents(&events);
-
-                        let (accumulated, handled, marked_after) = with_app_state(|s| {
-                            let Some(entry) = s.windows.get_mut(&wid) else {
-                                return (Vec::new(), false, false);
-                            };
-                            let acc = entry.key_text_accumulator.take().unwrap_or_default();
-                            (acc, entry.ime_handled_keydown, !entry.preedit.is_empty())
-                        })
-                        .unwrap_or((Vec::new(), false, false));
-
-                        if !accumulated.is_empty() {
-                            for committed in accumulated {
-                                if !committed.is_empty() {
-                                    let _ = rt.handle_text_commit(&committed);
-                                } else {
-                                    let _ = rt.clear_text_preedit();
-                                }
-                            }
-                        } else if !handled && !has_marked && !marked_after {
-                            let _ = rt.handle_key_down(KeyDownInput {
-                                mods: key_mods,
-                                key: kc,
-                                is_macos: true,
-                                has_marked_text: false,
-                                key_input: None,
-                            });
-                        }
-                        render_window(wid, false);
-                        return;
-                    }
-                    KeyOutcome::PassThrough => {}
+                },
+                (flags.0 & 0x0020) != 0,
+                (flags.0 & 0x0040) != 0,
+                opt_key_input,
+            ) {
+                KeyOutcome::Consumed => return,
+                KeyOutcome::RequestPaste { escaped } => {
+                    handle_macos_paste(&rt, escaped);
+                    return;
                 }
-            }
+                KeyOutcome::TextInput => {
+                    with_app_state(|s| {
+                        if let Some(entry) = s.windows.get_mut(&wid) {
+                            entry.ime_handled_keydown = false;
+                            entry.key_text_accumulator = Some(Vec::new());
+                        }
+                    });
+                    let events = NSArray::from_slice(&[event]);
+                    self.interpretKeyEvents(&events);
 
-            if !has_marked && (has_ctrl_or_cmd || is_functional) {
-                let key_input = build_key_input(event, action, ghostty_key, mods);
-                rt.send_key(key_input);
-                return;
+                    let (accumulated, handled, marked_after) = with_app_state(|s| {
+                        let Some(entry) = s.windows.get_mut(&wid) else {
+                            return (Vec::new(), false, false);
+                        };
+                        let acc = entry.key_text_accumulator.take().unwrap_or_default();
+                        (acc, entry.ime_handled_keydown, !entry.preedit.is_empty())
+                    })
+                    .unwrap_or((Vec::new(), false, false));
+
+                    if !accumulated.is_empty() {
+                        for committed in accumulated {
+                            if !committed.is_empty() {
+                                let _ = rt.handle_text_commit(&committed);
+                            } else {
+                                let _ = rt.clear_text_preedit();
+                            }
+                        }
+                    } else if !handled && !has_marked && !marked_after {
+                        let _ = rt.handle_key_down(KeyDownInput {
+                            mods: key_mods,
+                            key: mapped_key,
+                            is_macos: true,
+                            is_key_equivalent: false,
+                            has_marked_text: false,
+                            physical_key: ghostty_key as u32,
+                            key_input: None,
+                        });
+                    }
+                    render_window(wid, false);
+                    return;
+                }
+                KeyOutcome::PassThrough => {}
             }
 
             // Route through Cocoa NSTextInputClient for CJK IME composition & normal typing.
@@ -3386,36 +3323,33 @@ define_class!(
                 if accumulated.len() == 1 && !has_marked {
                     let committed = &accumulated[0];
                     if !committed.is_empty() {
-                        if !rt.handle_text_commit(committed) {
-                            let mut key_input = build_key_input(event, action, ghostty_key, mods);
-                            key_input.utf8 = committed.clone();
-                            key_input.composing = false;
-                            rt.send_key(key_input);
-                        }
+                        let mut key_input = build_key_input(event, action, ghostty_key, mods, false);
+                        key_input.utf8 = committed.clone();
+                        key_input.composing = false;
+                        let _ = rt.handle_text_commit_or_send_key(committed, key_input);
                     } else {
                         let _ = rt.clear_text_preedit();
                     }
                 } else {
                     for committed in accumulated {
                         if !committed.is_empty() {
-                            if !rt.handle_text_commit(&committed) {
-                                rt.send_key(KeyInput {
-                                    action: KeyAction::Press,
-                                    key: 0,
-                                    mods: Mods(0),
-                                    consumed_mods: Mods(0),
-                                    composing: false,
-                                    utf8: committed,
-                                    unshifted_codepoint: 0,
-                                });
-                            }
+                            let fallback = KeyInput {
+                                action: KeyAction::Press,
+                                key: 0,
+                                mods: Mods(0),
+                                consumed_mods: Mods(0),
+                                composing: false,
+                                utf8: committed.clone(),
+                                unshifted_codepoint: 0,
+                            };
+                            let _ = rt.handle_text_commit_or_send_key(&committed, fallback);
                         } else {
                             let _ = rt.clear_text_preedit();
                         }
                     }
                 }
             } else if !handled && !has_marked && !marked_after {
-                let key_input = build_key_input(event, action, ghostty_key, mods);
+                let key_input = build_key_input(event, action, ghostty_key, mods, false);
                 rt.send_key(key_input);
             }
             if has_marked || marked_after || handled {
@@ -3427,14 +3361,7 @@ define_class!(
         fn key_up(&self, event: &NSEvent) {
             let wid = self.ivars().window_id.get();
             let rt = with_app_state(|s| {
-                let e = s.windows.get(&wid)?;
-                if !e.preedit.is_empty()
-                    || e.runtime.is_recording_shortcut()
-                    || e.runtime.has_open_modal()
-                {
-                    return None;
-                }
-                Some(Arc::clone(&e.runtime))
+                s.windows.get(&wid).map(|e| Arc::clone(&e.runtime))
             })
             .flatten();
             let Some(rt) = rt else {
@@ -3442,15 +3369,15 @@ define_class!(
             };
             let mods = nsevent_mods_to_ghostty(event.modifierFlags());
             let ghostty_key = macos_keycode_to_ghostty_key(event.keyCode());
-            let key_input = build_key_input(event, KeyAction::Release, ghostty_key, mods);
-            rt.send_key(key_input);
+            let key_input = build_key_input(event, KeyAction::Release, ghostty_key, mods, false);
+            rt.handle_key_up(key_input);
         }
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             let wid = self.ivars().window_id.get();
             let (x, y) = self.event_point_top_left(event);
-            let click_count = event.clickCount();
+            let click_count = event.clickCount().clamp(0, u8::MAX as isize) as u8;
             let mods = nsevent_mods_to_ghostty(event.modifierFlags());
 
             struct MouseDownResult {
@@ -3467,121 +3394,26 @@ define_class!(
                 };
                 let had_marked = !entry.preedit.is_empty();
                 entry.coord.request_bypass_frame_pace();
-                entry.any_mouse_button_down = true;
-                entry.drag_tab = None;
                 entry.drag_window = None;
-                entry.mouse_in_terminal = false;
 
-                let (_vp_size, cell_pt) = entry_viewport_and_cell(entry);
-                let Some(chrome) = entry.last_chrome.clone() else {
-                    return MouseDownResult {
-                        zoom_window: None,
-                        discard_marked_text: false,
-                    };
-                };
-                let hit = chrome.hit_test(x, y);
-
-                let zoom_window = match hit {
-                    HitTarget::TrafficLights => None,
-                    HitTarget::WindowDrag => {
-                        entry
-                            .runtime
-                            .set_viewport_geometry(entry_viewport_geometry(entry));
-                        entry.runtime.handle_hit_target(HitTarget::WindowDrag);
-                        if click_count == 2 {
-                            Some(entry.window.clone())
-                        } else {
-                            // Track manual drag origin instead of calling performWindowDragWithEvent:,
-                            // which emits `Warning: Window move completed without beginning` on macOS
-                            // 15+/26+/27+ with FullSizeContentView custom titlebars.
-                            entry.drag_window =
-                                Some((NSEvent::mouseLocation(), entry.window.frame().origin));
-                            None
-                        }
-                    }
-                    HitTarget::Terminal => {
-                        entry.mouse_in_terminal = true;
-                        if chrome.popover.is_some() || chrome.inline_tab_rename.is_some() {
-                            entry
-                                .runtime
-                                .set_viewport_geometry(entry_viewport_geometry(entry));
-                            entry.runtime.handle_hit_target(HitTarget::Terminal);
-                        }
-                        let vp = chrome.terminal_viewport;
-                        let (ox, oy) = entry.terminal_origin_pt(vp);
-                        let input = make_mouse_input(
-                            MouseAction::Press,
-                            Some(MouseButton::Left),
-                            mods,
-                            x - ox,
-                            y - oy,
-                            vp,
-                            cell_pt,
-                            true,
-                        );
-                        entry.runtime.send_mouse(input, (vp.w, vp.h), cell_pt);
+                let dir = entry.runtime.pointer_down(PointerButtonEvent {
+                    x_pt: x,
+                    y_pt: y,
+                    button: MouseButton::Left,
+                    mods,
+                    click_count,
+                });
+                if dir.wake_animation {
+                    reconcile_status_anim_wake(entry, Instant::now());
+                }
+                let zoom_window = match dir.window_op {
+                    Some(PointerWindowOp::ZoomWindow) => Some(entry.window.clone()),
+                    Some(PointerWindowOp::BeginWindowDrag) => {
+                        entry.drag_window =
+                            Some((NSEvent::mouseLocation(), entry.window.frame().origin));
                         None
                     }
-                    HitTarget::Tab(tab_id) => {
-                        if (mods.0 & (Mods::CTRL | Mods::ALT | Mods::SUPER | Mods::SHIFT))
-                            == Mods::CTRL
-                        {
-                            entry.runtime.open_tab_context_menu(&tab_id, x, y);
-                        } else if click_count == 2 {
-                            entry.runtime.begin_inline_tab_rename(&tab_id);
-                        } else {
-                            // Track tab drag reordering using authoritative runtime workspace id.
-                            entry.last_reorder_target = None;
-                            if let Some(ws_id) = entry.runtime.active_workspace_id() {
-                                entry.drag_tab = Some((ws_id, tab_id.clone()));
-                            }
-                            entry
-                                .runtime
-                                .set_viewport_geometry(entry_viewport_geometry(entry));
-                            entry.runtime.handle_hit_target(HitTarget::Tab(tab_id));
-                        }
-                        None
-                    }
-                    HitTarget::NewTabButton => {
-                        entry
-                            .runtime
-                            .set_viewport_geometry(entry_viewport_geometry(entry));
-                        entry.runtime.begin_new_tab_press();
-                        reconcile_status_anim_wake(entry, Instant::now());
-                        None
-                    }
-                    HitTarget::EmptyStateNewTab => {
-                        entry
-                            .runtime
-                            .set_viewport_geometry(entry_viewport_geometry(entry));
-                        entry.runtime.handle_hit_target(HitTarget::EmptyStateNewTab);
-                        None
-                    }
-                    HitTarget::PopoverItem(PopoverAction::SelectWorkspace(ws_id)) => {
-                        entry
-                            .runtime
-                            .set_viewport_geometry(entry_viewport_geometry(entry));
-                        entry.runtime.handle_hit_target(HitTarget::PopoverItem(
-                            PopoverAction::SelectWorkspace(ws_id),
-                        ));
-                        None
-                    }
-                    HitTarget::PopoverItem(PopoverAction::CreateWorkspace) => {
-                        entry
-                            .runtime
-                            .set_viewport_geometry(entry_viewport_geometry(entry));
-                        entry
-                            .runtime
-                            .handle_hit_target(HitTarget::PopoverItem(PopoverAction::CreateWorkspace));
-                        None
-                    }
-                    other => {
-                        entry
-                            .runtime
-                            .set_viewport_geometry(entry_viewport_geometry(entry));
-                        entry.runtime.handle_hit_target(other);
-                        None
-                    }
+                    None => None,
                 };
 
                 let discard_marked_text = had_marked;
@@ -3628,48 +3460,9 @@ define_class!(
                     );
                     return Some((entry.window.clone(), NSPoint::new(nx, ny)));
                 }
-                if let Some((ref ws_id, ref tab_id)) = entry.drag_tab {
-                    if let Some(chrome) = &entry.last_chrome
-                        && let Some((new_idx, target_tab)) = chrome
-                            .tabs
-                            .iter()
-                            .enumerate()
-                            .find(|(_, t)| t.rect.contains(x, y))
-                        && target_tab.tab_id != *tab_id
-                        && entry.last_reorder_target != Some(new_idx)
-                    {
-                        entry.last_reorder_target = Some(new_idx);
-                        entry
-                            .runtime
-                            .reorder_tab(ws_id.clone(), tab_id.clone(), new_idx);
-                    }
-                    return None;
-                }
-                if entry.runtime.has_active_new_tab_press() {
-                    if let Some(chrome) = &entry.last_chrome {
-                        let hit = chrome.hit_test(x, y);
-                        entry.runtime.update_new_tab_press_hover(Some(hit));
-                        reconcile_status_anim_wake(entry, Instant::now());
-                    }
-                    return None;
-                }
-                if entry.mouse_in_terminal {
-                    let (_, cell_pt) = entry_viewport_and_cell(entry);
-                    if let Some(chrome) = &entry.last_chrome {
-                        let vp = chrome.terminal_viewport;
-                        let (ox, oy) = entry.terminal_origin_pt(vp);
-                        let input = make_mouse_input(
-                            MouseAction::Motion,
-                            Some(MouseButton::Left),
-                            mods,
-                            x - ox,
-                            y - oy,
-                            vp,
-                            cell_pt,
-                            true,
-                        );
-                        entry.runtime.send_mouse(input, (vp.w, vp.h), cell_pt);
-                    }
+                let dir = entry.runtime.pointer_move(x, y, mods);
+                if dir.wake_animation {
+                    reconcile_status_anim_wake(entry, Instant::now());
                 }
                 None
             })
@@ -3682,37 +3475,57 @@ define_class!(
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
-            self.handle_mouse_event(event, MouseAction::Release, Some(MouseButton::Left), false);
+            self.handle_mouse_button_event(event, MouseButton::Left, false);
         }
 
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
-            self.handle_mouse_event(event, MouseAction::Press, Some(MouseButton::Right), true);
+            self.handle_mouse_button_event(event, MouseButton::Right, true);
         }
 
         #[unsafe(method(rightMouseDragged:))]
         fn right_mouse_dragged(&self, event: &NSEvent) {
-            self.handle_mouse_event(event, MouseAction::Motion, Some(MouseButton::Right), true);
+            let wid = self.ivars().window_id.get();
+            let (x, y) = self.event_point_top_left(event);
+            let mods = nsevent_mods_to_ghostty(event.modifierFlags());
+            with_app_state(|state| {
+                if let Some(entry) = state.windows.get_mut(&wid) {
+                    let dir = entry.runtime.pointer_move(x, y, mods);
+                    if dir.wake_animation {
+                        reconcile_status_anim_wake(entry, Instant::now());
+                    }
+                }
+            });
         }
 
         #[unsafe(method(rightMouseUp:))]
         fn right_mouse_up(&self, event: &NSEvent) {
-            self.handle_mouse_event(event, MouseAction::Release, Some(MouseButton::Right), false);
+            self.handle_mouse_button_event(event, MouseButton::Right, false);
         }
 
         #[unsafe(method(otherMouseDown:))]
         fn other_mouse_down(&self, event: &NSEvent) {
-            self.handle_mouse_event(event, MouseAction::Press, Some(MouseButton::Middle), true);
+            self.handle_mouse_button_event(event, MouseButton::Middle, true);
         }
 
         #[unsafe(method(otherMouseDragged:))]
         fn other_mouse_dragged(&self, event: &NSEvent) {
-            self.handle_mouse_event(event, MouseAction::Motion, Some(MouseButton::Middle), true);
+            let wid = self.ivars().window_id.get();
+            let (x, y) = self.event_point_top_left(event);
+            let mods = nsevent_mods_to_ghostty(event.modifierFlags());
+            with_app_state(|state| {
+                if let Some(entry) = state.windows.get_mut(&wid) {
+                    let dir = entry.runtime.pointer_move(x, y, mods);
+                    if dir.wake_animation {
+                        reconcile_status_anim_wake(entry, Instant::now());
+                    }
+                }
+            });
         }
 
         #[unsafe(method(otherMouseUp:))]
         fn other_mouse_up(&self, event: &NSEvent) {
-            self.handle_mouse_event(event, MouseAction::Release, Some(MouseButton::Middle), false);
+            self.handle_mouse_button_event(event, MouseButton::Middle, false);
         }
 
         #[unsafe(method(mouseMoved:))]
@@ -3722,39 +3535,10 @@ define_class!(
             let mods = nsevent_mods_to_ghostty(event.modifierFlags());
 
             let hand_cursor = with_app_state(|state| {
-                let entry = state.windows.get(&wid)?;
-                let (_, cell_pt) = entry_viewport_and_cell(entry);
-                let chrome = entry.last_chrome.as_ref()?;
-                let hit = chrome.hit_test(x, y);
-                let hovered = match &hit {
-                    HitTarget::None
-                    | HitTarget::Terminal
-                    | HitTarget::WindowDrag
-                    | HitTarget::TrafficLights
-                    | HitTarget::PopoverBackground
-                    | HitTarget::ModalBackdrop
-                    | HitTarget::ModalSurface
-                    | HitTarget::ContextMenuBackdrop => None,
-                    _ => Some(hit.clone()),
-                };
-                entry.runtime.set_hovered_target(hovered);
-
-                if hit == HitTarget::Terminal {
-                    let vp = chrome.terminal_viewport;
-                    let (ox, oy) = entry.terminal_origin_pt(vp);
-                    let input = make_mouse_input(
-                        MouseAction::Motion,
-                        None,
-                        mods,
-                        x - ox,
-                        y - oy,
-                        vp,
-                        cell_pt,
-                        entry.any_mouse_button_down,
-                    );
-                    entry.runtime.send_mouse(input, (vp.w, vp.h), cell_pt);
-                } else {
-                    entry.runtime.clear_url_hover();
+                let entry = state.windows.get_mut(&wid)?;
+                let dir = entry.runtime.pointer_move(x, y, mods);
+                if dir.wake_animation {
+                    reconcile_status_anim_wake(entry, Instant::now());
                 }
                 Some(entry.coord.hand_cursor_active())
             })
@@ -3770,8 +3554,7 @@ define_class!(
             let wid = self.ivars().window_id.get();
             let cursor_reset = with_app_state(|state| {
                 let entry = state.windows.get_mut(&wid)?;
-                entry.runtime.set_hovered_target(None);
-                entry.runtime.clear_url_hover();
+                let _ = entry.runtime.pointer_leave();
                 let was_hand = entry.coord.set_hand_cursor_active(false);
                 Some((entry.window.clone(), entry.view.clone(), was_hand))
             })
@@ -3801,99 +3584,37 @@ define_class!(
                     return;
                 };
                 let (_, cell_pt) = entry_viewport_and_cell(entry);
-
-                // Route scroll wheel events to open modals BEFORE checking terminal hit-test
-                // (macOS scrollingDeltaY > 0 scrolls up; handle_modal_scroll expects > 0 down).
                 let modal_delta_y_pt = if precise {
                     -(dy as f32)
                 } else {
                     -(dy as f32) * (cell_pt.1 * 2.0).max(24.0)
                 };
-                if entry.runtime.handle_modal_scroll(x, y, modal_delta_y_pt) {
-                    return;
-                }
-
-                let Some(chrome) = &entry.last_chrome else {
-                    return;
-                };
-                if chrome.hit_test(x, y) != HitTarget::Terminal {
-                    return;
-                }
-
-                // Track 6: sub-row GPU smooth scrolling on normal scrollback viewports
-                // (bypassing old line-accumulator truncation for precise trackpads and
-                // routing coarse mouse wheels to smooth easing).
-                if entry.coord.config().smooth_scroll
-                    && !entry.runtime.is_active_mouse_or_alt_screen()
-                {
-                    let dpi_scale = entry.renderer.font_metrics().scale_factor;
-                    let cell_h_px = (cell_pt.1 * dpi_scale).round().max(1.0);
-                    if precise {
-                        entry.scroll_accum_px = 0.0;
-                        let delta_px = (dy as f32) * dpi_scale;
-                        if delta_px.abs() > 0.0
-                            && entry.runtime.on_scroll_px(delta_px, cell_h_px)
-                        {
-                            reconcile_status_anim_wake(entry, Instant::now());
-                        }
-                        return;
-                    }
-                    if dy.abs() > 0.001 {
-                        let delta_px = (dy as f32) * 3.0 * cell_h_px;
-                        if entry.runtime.on_scroll_wheel_smooth(delta_px, cell_h_px) {
-                            reconcile_status_anim_wake(entry, Instant::now());
-                        }
-                    }
-                    return;
-                }
-
-                let lines: isize = if precise {
-                    entry.scroll_accum_px += dy;
-                    let step = f64::from(cell_pt.1).max(8.0);
-                    let whole = (entry.scroll_accum_px / step).trunc() as isize;
-                    entry.scroll_accum_px -= (whole as f64) * step;
-                    whole
+                let dpi_scale = entry.renderer.font_metrics().scale_factor;
+                let cell_h_px = (cell_pt.1 * dpi_scale).round().max(1.0);
+                let smooth_delta_px = if precise {
+                    Some(((dy as f32) * dpi_scale, true))
                 } else if dy.abs() > 0.001 {
-                    let scaled = (dy * 3.0).round() as isize;
-                    if scaled == 0 {
-                        if dy > 0.0 { 1 } else { -1 }
-                    } else {
-                        scaled
-                    }
+                    Some(((dy as f32) * 3.0 * cell_h_px, false))
                 } else {
-                    0
+                    None
                 };
-
-                if lines == 0 {
-                    return;
-                }
-
-                let vp = chrome.terminal_viewport;
-                let (ox, oy) = entry.terminal_origin_pt(vp);
-                let btn = if lines > 0 {
-                    MouseButton::WheelUp
+                let (discrete_notches_delta, lines_per_notch) = if precise {
+                    let step = f64::from(cell_pt.1).max(8.0);
+                    ((dy / step) as f32, 1usize)
                 } else {
-                    MouseButton::WheelDown
+                    (dy as f32, 3usize)
                 };
-                let mut consumed_by_mouse = false;
-                for _ in 0..lines.unsigned_abs().min(12) {
-                    let input = make_mouse_input(
-                        MouseAction::Press,
-                        Some(btn),
-                        mods,
-                        x - ox,
-                        y - oy,
-                        vp,
-                        cell_pt,
-                        entry.any_mouse_button_down,
-                    );
-                    if entry.runtime.send_mouse(input, (vp.w, vp.h), cell_pt) {
-                        consumed_by_mouse = true;
-                    }
-                }
-                if !consumed_by_mouse {
-                    // Positive macOS scrollingDeltaY scrolls up into scrollback (negative VT delta).
-                    entry.runtime.on_scroll(-lines);
+                let dir = entry.runtime.pointer_scroll(PointerScrollEvent {
+                    x_pt: x,
+                    y_pt: y,
+                    mods,
+                    modal_delta_y_pt,
+                    smooth_delta_px,
+                    discrete_notches_delta,
+                    lines_per_notch,
+                });
+                if dir.wake_animation {
+                    reconcile_status_anim_wake(entry, Instant::now());
                 }
             });
         }
@@ -3915,29 +3636,18 @@ define_class!(
             let wid = self.ivars().window_id.get();
             let rt = with_app_state(|state| {
                 let entry = state.windows.get_mut(&wid)?;
-                if entry.runtime.is_recording_shortcut() || entry.runtime.has_open_modal() {
-                    return None;
-                }
                 entry.coord.request_bypass_frame_pace();
                 Some(Arc::clone(&entry.runtime))
             })
             .flatten();
             if let Some(rt) = rt {
                 let pb = sender.draggingPasteboard();
-                match extract_macos_pasteboard_payload(&pb, PasteboardReadMode::Drop) {
-                    Some(MacPasteboardPayload::Files(paths)) => {
-                        rt.handle_dropped_files(paths);
-                        true
-                    }
-                    Some(MacPasteboardPayload::ImagePng(bytes)) => {
-                        rt.handle_pasted_image(bytes, "drop.png");
-                        true
-                    }
-                    Some(MacPasteboardPayload::PlainText(text)) => {
-                        rt.send_paste(&text);
-                        true
-                    }
-                    None => false,
+                if let Some(payload) = extract_macos_pasteboard_payload(&pb, PasteboardReadMode::Drop)
+                {
+                    rt.handle_clipboard_paste(payload, false);
+                    true
+                } else {
+                    false
                 }
             } else {
                 false
@@ -3978,17 +3688,16 @@ define_class!(
             if let Some(rt) = rt {
                 if !committed.is_empty() {
                     // Route to focused text field / open modal FIRST; NEVER leak to PTY!
-                    if !rt.handle_text_commit(&committed) {
-                        rt.send_key(KeyInput {
-                            action: KeyAction::Press,
-                            key: 0, // GHOSTTY_KEY_UNIDENTIFIED -> emits raw UTF-8 cleanly
-                            mods: Mods(0),
-                            consumed_mods: Mods(0),
-                            composing: false,
-                            utf8: committed,
-                            unshifted_codepoint: 0,
-                        });
-                    }
+                    let fallback = KeyInput {
+                        action: KeyAction::Press,
+                        key: 0, // GHOSTTY_KEY_UNIDENTIFIED -> emits raw UTF-8 cleanly
+                        mods: Mods(0),
+                        consumed_mods: Mods(0),
+                        composing: false,
+                        utf8: committed.clone(),
+                        unshifted_codepoint: 0,
+                    };
+                    let _ = rt.handle_text_commit_or_send_key(&committed, fallback);
                 } else {
                     let _ = rt.clear_text_preedit();
                 }
@@ -4274,99 +3983,40 @@ impl DoratView {
         (pt.x as f32, (bounds.size.height - pt.y) as f32)
     }
 
-    fn handle_mouse_event(
+    fn handle_mouse_button_event(
         &self,
         event: &NSEvent,
-        action: MouseAction,
-        button: Option<MouseButton>,
-        button_down_state: bool,
+        button: MouseButton,
+        pressed: bool,
     ) {
         let wid = self.ivars().window_id.get();
         let (x, y) = self.event_point_top_left(event);
         let mods = nsevent_mods_to_ghostty(event.modifierFlags());
+        let click_count = event.clickCount().clamp(0, u8::MAX as isize) as u8;
 
         with_app_state(|state| {
             let Some(entry) = state.windows.get_mut(&wid) else {
                 return;
             };
-            let was_in_terminal = entry.mouse_in_terminal;
-            if action == MouseAction::Release {
-                entry.coord.request_bypass_frame_pace();
-                entry.drag_tab = None;
-                entry.last_reorder_target = None;
+            entry.coord.request_bypass_frame_pace();
+            if !pressed {
                 entry.drag_window = None;
-                entry.any_mouse_button_down = false;
-                entry.mouse_in_terminal = false;
-            } else if action == MouseAction::Press {
-                entry.coord.request_bypass_frame_pace();
-                entry.any_mouse_button_down = button_down_state;
             }
-
-            let (_vp_size, cell_pt) = entry_viewport_and_cell(entry);
-            let Some(chrome) = &entry.last_chrome else {
-                return;
-            };
-            if action == MouseAction::Release
-                && button == Some(MouseButton::Left)
-                && entry.runtime.has_active_new_tab_press()
-            {
-                let release_hit = chrome.hit_test(x, y);
-                entry
-                    .runtime
-                    .set_viewport_geometry(entry_viewport_geometry(entry));
-                entry.runtime.end_new_tab_press(release_hit);
-                reconcile_status_anim_wake(entry, Instant::now());
-                return;
-            }
-            let vp = chrome.terminal_viewport;
-            match action {
-                MouseAction::Press => {
-                    if button == Some(MouseButton::Right)
-                        && let Some(tab) = chrome.tab_at(x, y)
-                    {
-                        let tab_id = tab.tab_id.clone();
-                        entry.runtime.open_tab_context_menu(&tab_id, x, y);
-                        return;
-                    }
-                    let hit = chrome.hit_test(x, y);
-                    if hit == HitTarget::ContextMenuBackdrop {
-                        entry
-                            .runtime
-                            .set_viewport_geometry(entry_viewport_geometry(entry));
-                        entry
-                            .runtime
-                            .handle_hit_target(HitTarget::ContextMenuBackdrop);
-                        if button != Some(MouseButton::Right) || !vp.contains(x, y) {
-                            return;
-                        }
-                    } else if hit != HitTarget::Terminal {
-                        return;
-                    } else if chrome.popover.is_some() || chrome.inline_tab_rename.is_some() {
-                        entry
-                            .runtime
-                            .set_viewport_geometry(entry_viewport_geometry(entry));
-                        entry.runtime.handle_hit_target(HitTarget::Terminal);
-                    }
-                    entry.mouse_in_terminal = true;
-                }
-                MouseAction::Motion | MouseAction::Release => {
-                    if !was_in_terminal {
-                        return;
-                    }
-                }
-            }
-            let (ox, oy) = entry.terminal_origin_pt(vp);
-            let input = make_mouse_input(
-                action,
+            let ev = PointerButtonEvent {
+                x_pt: x,
+                y_pt: y,
                 button,
                 mods,
-                x - ox,
-                y - oy,
-                vp,
-                cell_pt,
-                entry.any_mouse_button_down,
-            );
-            entry.runtime.send_mouse(input, (vp.w, vp.h), cell_pt);
+                click_count,
+            };
+            let dir = if pressed {
+                entry.runtime.pointer_down(ev)
+            } else {
+                entry.runtime.pointer_up(ev)
+            };
+            if dir.wake_animation {
+                reconcile_status_anim_wake(entry, Instant::now());
+            }
         });
     }
 }
@@ -4376,13 +4026,8 @@ fn dragging_operation_for_view(
     sender: &ProtocolObject<dyn NSDraggingInfo>,
 ) -> NSDragOperation {
     let wid = view.ivars().window_id.get();
-    let allow = with_app_state(|state| {
-        let entry = state.windows.get(&wid)?;
-        Some(!entry.runtime.is_recording_shortcut() && !entry.runtime.has_open_modal())
-    })
-    .flatten()
-    .unwrap_or(false);
-    if !allow {
+    let exists = with_app_state(|state| state.windows.contains_key(&wid)).unwrap_or(false);
+    if !exists {
         return NSDragOperation::None;
     }
     let pb = sender.draggingPasteboard();
@@ -4412,31 +4057,6 @@ pub fn compute_window_drag_origin(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn make_mouse_input(
-    action: MouseAction,
-    button: Option<MouseButton>,
-    mods: Mods,
-    x_vp: f32,
-    y_vp: f32,
-    vp: RectF,
-    cell_pt: (f32, f32),
-    any_button_pressed: bool,
-) -> MouseInput {
-    MouseInput {
-        action,
-        button,
-        mods,
-        x_px: x_vp,
-        y_px: y_vp,
-        screen_w_px: vp.w.round().max(1.0) as u32,
-        screen_h_px: vp.h.round().max(1.0) as u32,
-        cell_w_px: cell_pt.0.round().max(1.0) as u32,
-        cell_h_px: cell_pt.1.round().max(1.0) as u32,
-        any_button_pressed,
-    }
-}
-
 fn extract_ime_string(obj: &AnyObject) -> String {
     if let Some(ns_str) = obj.downcast_ref::<NSString>() {
         return ns_str.to_string();
@@ -4452,6 +4072,8 @@ fn extract_ime_string(obj: &AnyObject) -> String {
 // ---------------------------------------------------------------------------
 
 fn nsevent_mods_to_ghostty(flags: NSEventModifierFlags) -> Mods {
+    const NX_DEVICELALTKEYMASK: usize = 0x0020;
+    const NX_DEVICERALTKEYMASK: usize = 0x0040;
     let mut bits: u16 = 0;
     if flags.contains(NSEventModifierFlags::Shift) {
         bits |= Mods::SHIFT;
@@ -4461,6 +4083,9 @@ fn nsevent_mods_to_ghostty(flags: NSEventModifierFlags) -> Mods {
     }
     if flags.contains(NSEventModifierFlags::Option) {
         bits |= Mods::ALT;
+        if (flags.0 & NX_DEVICERALTKEYMASK) != 0 && (flags.0 & NX_DEVICELALTKEYMASK) == 0 {
+            bits |= Mods::ALT_SIDE;
+        }
     }
     if flags.contains(NSEventModifierFlags::Command) {
         bits |= Mods::SUPER;
@@ -4518,11 +4143,26 @@ fn macos_event_to_key_code(event: &NSEvent) -> Option<KeyCode> {
     }
 }
 
-fn build_key_input(event: &NSEvent, action: KeyAction, key: i32, mods: Mods) -> KeyInput {
-    let raw_chars = event
-        .characters()
-        .map(|s| s.to_string())
-        .unwrap_or_default();
+fn build_key_input(
+    event: &NSEvent,
+    action: KeyAction,
+    key: i32,
+    mods: Mods,
+    strip_option_from_utf8: bool,
+) -> KeyInput {
+    let raw_chars = if strip_option_from_utf8 {
+        let without_opt = event.modifierFlags() & !NSEventModifierFlags::Option;
+        event
+            .charactersByApplyingModifiers(without_opt)
+            .or_else(|| event.charactersIgnoringModifiers())
+            .map(|s| s.to_string())
+            .unwrap_or_default()
+    } else {
+        event
+            .characters()
+            .map(|s| s.to_string())
+            .unwrap_or_default()
+    };
     let utf8 = sanitize_ghostty_utf8(&raw_chars);
 
     let unshifted_str = event

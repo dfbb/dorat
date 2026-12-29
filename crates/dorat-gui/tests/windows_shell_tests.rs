@@ -1,10 +1,10 @@
 use std::collections::HashSet;
 
 use dorat_client::{
-    ActiveModal, ChromeLayout, ChromeViewState, EXIT_BANNER_HEIGHT, HitTarget, IconAtlasKind,
-    ModalAction, PlatformChrome, PopoverKind, RectF, SettingsCategory, SettingsFields, SnappedGrid,
-    TERMINAL_BOTTOM_PADDING_PT, TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics,
-    build_scene_with_status_anim, min_desktop_window_size, snap_terminal_grid,
+    ChromeLayout, EXIT_BANNER_HEIGHT, HitTarget, IconAtlasKind, ModalAction, PlatformChrome,
+    PopoverAction, PopoverKind, RectF, SettingsCategory, SnappedGrid, TERMINAL_BOTTOM_PADDING_PT,
+    TERMINAL_SIDE_PADDING_PT, TERMINAL_TOP_PADDING_PT, TopBarMetrics, WindowCommand,
+    WindowSessionView, build_scene_with_status_anim, min_desktop_window_size, snap_terminal_grid,
 };
 use dorat_core::config::{Config, SshHostConfig};
 use dorat_core::grid::{MIN_COLS, MIN_ROWS, ViewportTransform};
@@ -14,6 +14,7 @@ use dorat_core::icons::{
 };
 use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods, KeybindingsConfig};
 use dorat_core::power::SystemPowerSnapshot;
+use dorat_core::protocol::{ClientKind, ServerControl, WireFrame};
 use dorat_core::theme::{derive_chrome_palette, resolve_theme_spec};
 use dorat_core::workspace::{TabAgentStatus, TabExitState, TabMeta, Workspace};
 use dorat_gui::icons_atlas::{
@@ -91,15 +92,32 @@ fn sample_windows_chrome(win_w: f32, win_h: f32, popover: PopoverKind) -> Chrome
             runtime_status: Default::default(),
         },
     ];
-    let state = ChromeViewState {
-        workspaces: vec![ws],
-        active_workspace_id: Some("ws-1".to_string()),
-        tabs,
-        active_tab_id: Some("tab-1".to_string()),
-        popover,
-        ..ChromeViewState::default()
-    };
-    ChromeLayout::compute(PlatformChrome::Windows, win_w, win_h, &state)
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), false, None);
+    let _ = view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![ws],
+            tabs,
+            tab_sizes: std::collections::BTreeMap::new(),
+            active_workspace_id: Some("ws-1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    );
+    match popover {
+        PopoverKind::Settings => {
+            let _ = view.handle_hit_target(HitTarget::SettingsButton);
+        }
+        PopoverKind::Workspace => {
+            let _ = view.execute(WindowCommand::ToggleWorkspacePopover);
+        }
+        PopoverKind::SshHosts => {
+            let _ = view.execute(WindowCommand::ToggleSshPopover);
+        }
+        PopoverKind::None => {}
+    }
+    view.build_scene(PlatformChrome::Windows, win_w, win_h, 8.0, 16.0, None)
+        .unwrap()
+        .chrome
 }
 
 #[test]
@@ -315,7 +333,7 @@ fn test_nc_hit_test_chrome_controls_and_win11_snap_layouts_htmaxbutton() {
 fn test_nc_hit_test_open_popover_and_non_finite_guards() {
     let win_w = 1040.0;
     let win_h = 680.0;
-    let chrome = sample_windows_chrome(win_w, win_h, PopoverKind::Settings);
+    let chrome = sample_windows_chrome(win_w, win_h, PopoverKind::Workspace);
     let pop = chrome.popover.as_ref().expect("settings popover");
     let (px, py) = center(pop.rect);
     assert_eq!(
@@ -324,20 +342,13 @@ fn test_nc_hit_test_open_popover_and_non_finite_guards() {
     );
 
     // Open Settings modal & backdrop must classify strictly as HTCLIENT.
-    let modal_state = ChromeViewState {
-        active_modal: ActiveModal::Settings {
-            category: SettingsCategory::Appearance,
-            scroll_y: 0.0,
-            recording_action: None,
-            pending_conflict: None,
-            fields: Box::new(SettingsFields::from_config(&Config::default())),
-            confirm_clear_history: false,
-            confirm_stop_server: false,
-            save_feedback: None,
-        },
-        ..ChromeViewState::default()
-    };
-    let modal_chrome = ChromeLayout::compute(PlatformChrome::Windows, win_w, win_h, &modal_state);
+    let mut modal_view =
+        WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), false, None);
+    let _ = modal_view.execute(WindowCommand::OpenSettings(Some(SettingsCategory::Appearance)));
+    let modal_chrome = modal_view
+        .build_scene(PlatformChrome::Windows, win_w, win_h, 8.0, 16.0, None)
+        .unwrap()
+        .chrome;
     let modal_layout = modal_chrome.modal.as_ref().expect("settings modal layout");
     let (mx, my) = center(modal_layout.modal_rect);
     assert_eq!(
@@ -458,40 +469,46 @@ fn test_min_desktop_window_size_80x25_and_dpi_track_scaling() {
     );
 
     // With an abnormal-exit banner, using min_h_banner must still fit 80x25 unscaled cells.
-    let mut state_banner = ChromeViewState {
-        workspaces: vec![Workspace {
-            id: "ws-1".to_string(),
-            name: Some("Work".to_string()),
-            color: "#89b4fa".to_string(),
-            icon: "terminal".to_string(),
-            tab_ids: vec!["tab-1".to_string()],
-            last_active_tab_id: Some("tab-1".to_string()),
-        }],
-        active_workspace_id: Some("ws-1".to_string()),
-        tabs: vec![TabMeta {
-            id: "tab-1".to_string(),
-            workspace_id: "ws-1".to_string(),
-            title: "cmd".to_string(),
-            initial_title: None,
-            custom_title: None,
-            cwd: None,
-            shell: None,
-            cols: 80,
-            rows: 25,
-            exit_state: TabExitState::ExitedAbnormal {
-                code: 1,
-                signal: None,
-            },
-            attention: false,
-            agent_status: TabAgentStatus::None,
-            runtime_status: Default::default(),
-        }],
-        active_tab_id: Some("tab-1".to_string()),
-        ..ChromeViewState::default()
-    };
-    state_banner.metrics = metrics;
-    let chrome_banner =
-        ChromeLayout::compute(PlatformChrome::Windows, min_w_banner, min_h_banner, &state_banner);
+    let mut banner_view =
+        WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), false, None);
+    let _ = banner_view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![Workspace {
+                id: "ws-1".to_string(),
+                name: Some("Work".to_string()),
+                color: "#89b4fa".to_string(),
+                icon: "terminal".to_string(),
+                tab_ids: vec!["tab-1".to_string()],
+                last_active_tab_id: Some("tab-1".to_string()),
+            }],
+            tabs: vec![TabMeta {
+                id: "tab-1".to_string(),
+                workspace_id: "ws-1".to_string(),
+                title: "cmd".to_string(),
+                initial_title: None,
+                custom_title: None,
+                cwd: None,
+                shell: None,
+                cols: 80,
+                rows: 25,
+                exit_state: TabExitState::ExitedAbnormal {
+                    code: 1,
+                    signal: None,
+                },
+                attention: false,
+                agent_status: TabAgentStatus::None,
+                runtime_status: Default::default(),
+            }],
+            tab_sizes: std::collections::BTreeMap::new(),
+            active_workspace_id: Some("ws-1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    );
+    let chrome_banner = banner_view
+        .build_scene(PlatformChrome::Windows, min_w_banner, min_h_banner, cell_w, cell_h, None)
+        .unwrap()
+        .chrome;
     assert!(chrome_banner.exit_banner.is_some());
     assert!(chrome_banner.terminal_viewport.h + 1e-3 >= f32::from(MIN_ROWS) * cell_h);
 
@@ -596,42 +613,46 @@ fn test_embedded_icon_atlas_and_windows_app_ico_integrity() {
 fn test_windows_chrome_icon_only_workspace_and_64_icon_picker_hit_test() {
     let win_w = 1040.0;
     let win_h = 680.0;
-    let state = ChromeViewState {
-        workspaces: vec![Workspace {
-            id: "ws-1".to_string(),
-            name: Some("Work".to_string()),
-            color: "#89b4fa".to_string(),
-            icon: "terminal".to_string(),
-            tab_ids: vec!["tab-1".to_string()],
-            last_active_tab_id: Some("tab-1".to_string()),
-        }],
-        active_workspace_id: Some("ws-1".to_string()),
-        tabs: vec![TabMeta {
-            id: "tab-1".to_string(),
-            workspace_id: "ws-1".to_string(),
-            title: "shell".to_string(),
-            initial_title: None,
-            custom_title: None,
-            cwd: None,
-            shell: None,
-            cols: 80,
-            rows: 25,
-            exit_state: TabExitState::Running,
-            attention: false,
-            agent_status: TabAgentStatus::None,
-            runtime_status: Default::default(),
-        }],
-        active_tab_id: Some("tab-1".to_string()),
-        active_modal: ActiveModal::WorkspaceIconPicker {
-            workspace_id: "ws-1".to_string(),
-            workspace_name: "Work".to_string(),
-            current_icon: "terminal".to_string(),
-            scroll_y: 0.0,
-        },
-        ..ChromeViewState::default()
-    };
-
-    let chrome = ChromeLayout::compute(PlatformChrome::Windows, win_w, win_h, &state);
+    let mut view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), false, None);
+    let _ = view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![Workspace {
+                id: "ws-1".to_string(),
+                name: Some("Work".to_string()),
+                color: "#89b4fa".to_string(),
+                icon: "terminal".to_string(),
+                tab_ids: vec!["tab-1".to_string()],
+                last_active_tab_id: Some("tab-1".to_string()),
+            }],
+            tabs: vec![TabMeta {
+                id: "tab-1".to_string(),
+                workspace_id: "ws-1".to_string(),
+                title: "shell".to_string(),
+                initial_title: None,
+                custom_title: None,
+                cwd: None,
+                shell: None,
+                cols: 80,
+                rows: 25,
+                exit_state: TabExitState::Running,
+                attention: false,
+                agent_status: TabAgentStatus::None,
+                runtime_status: Default::default(),
+            }],
+            tab_sizes: std::collections::BTreeMap::new(),
+            active_workspace_id: Some("ws-1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    );
+    let _ = view.execute(WindowCommand::ToggleWorkspacePopover);
+    let _ = view.handle_hit_target(HitTarget::PopoverItem(
+        PopoverAction::ToggleWorkspaceIconPicker("ws-1".to_string()),
+    ));
+    let chrome = view
+        .build_scene(PlatformChrome::Windows, win_w, win_h, 8.0, 16.0, None)
+        .unwrap()
+        .chrome;
     assert!(chrome.workspace_button.label.is_empty());
     assert_eq!(chrome.workspace_button.icon_index, Some(0));
 
@@ -795,18 +816,22 @@ fn test_status_icon_atlas_bgra_uv_bounds_and_scene_batching() {
             runtime_status: Default::default(),
         },
     ];
-    let chrome = ChromeLayout::compute(
-        PlatformChrome::Windows,
-        1040.0,
-        680.0,
-        &ChromeViewState {
+    let mut status_view =
+        WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), false, None);
+    let _ = status_view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
             workspaces: vec![ws],
-            active_workspace_id: Some("ws-1".to_string()),
             tabs,
-            active_tab_id: Some("tab-1".to_string()),
-            ..ChromeViewState::default()
-        },
+            tab_sizes: std::collections::BTreeMap::new(),
+            active_workspace_id: Some("ws-1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
     );
+    let chrome = status_view
+        .build_scene(PlatformChrome::Windows, 1040.0, 680.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome;
     let theme = resolve_theme_spec("Catppuccin Mocha", true, &[]);
     let palette = derive_chrome_palette(&theme);
     let scene = build_scene_with_status_anim(
@@ -910,20 +935,21 @@ fn test_windows_shell_has_zero_native_dialogs_and_wires_v2_hooks() {
     for required in [
         "WM_SETCURSOR",
         "IDC_HAND",
-        "handle_modal_scroll",
+        "pointer_scroll",
+        "pointer_move",
+        "pointer_leave",
+        "pointer_cancel",
         "on_modifiers_changed",
-        "clear_url_hover",
         "ime_cursor_rect",
         "load_window_geometry",
         "save_window_geometry",
         "EnumDisplayMonitors",
-        "begin_inline_tab_rename",
-        "handle_paste_text",
+        "handle_clipboard_paste",
         "handle_key_down",
+        "handle_key_up",
         "handle_text_commit",
         "handle_text_preedit",
         "clear_text_preedit",
-        "inline_tab_rename.is_some()",
         "WM_SETICON",
         "DestroyIcon",
         "resolve_workspace_app_icon_index",
@@ -1034,6 +1060,64 @@ fn test_win32_vk_to_key_code_mapping_and_numpad_equivalents() {
         Some(KeyActionId::QuitStopServer)
     );
     assert_eq!(win_defaults.get(KeyActionId::MinimizeWindow), None);
+    assert_eq!(
+        win_defaults.match_binding(KeyMods::ALT, win32_vk_to_key_code(0x73).unwrap()),
+        Some(KeyActionId::CloseWindow)
+    );
+    assert_eq!(
+        win_defaults.match_binding(KeyMods::ALT, win32_vk_to_key_code(0x0D).unwrap()),
+        Some(KeyActionId::ToggleFullscreen)
+    );
+    assert_eq!(
+        win_defaults.match_binding(
+            KeyMods::new(true, false, true, false),
+            win32_vk_to_key_code(0xC0).unwrap()
+        ),
+        Some(KeyActionId::NextWindow)
+    );
+    assert_eq!(
+        win_defaults.match_binding(
+            KeyMods::new(true, true, false, false),
+            win32_vk_to_key_code(0x31).unwrap()
+        ),
+        Some(KeyActionId::SelectTab1)
+    );
+    assert_eq!(
+        win_defaults.match_binding(KeyMods::CTRL, win32_vk_to_key_code(0x56).unwrap()),
+        Some(KeyActionId::Paste)
+    );
+    assert_eq!(
+        win_defaults.match_binding(
+            KeyMods::new(true, false, true, false),
+            win32_vk_to_key_code(0x26).unwrap()
+        ),
+        Some(KeyActionId::ScrollLineUp)
+    );
+    assert_eq!(
+        win_defaults.match_binding(
+            KeyMods::new(true, false, true, false),
+            win32_vk_to_key_code(0x24).unwrap()
+        ),
+        Some(KeyActionId::ScrollToTop)
+    );
+    assert_eq!(
+        win_defaults.match_binding(
+            KeyMods::new(true, false, true, false),
+            win32_vk_to_key_code(0x23).unwrap()
+        ),
+        Some(KeyActionId::ScrollToBottom)
+    );
+    assert_eq!(
+        win_defaults.match_binding(KeyMods::CTRL, win32_vk_to_key_code(0x09).unwrap()),
+        Some(KeyActionId::NextTab)
+    );
+    assert_eq!(
+        win_defaults.match_binding(
+            KeyMods::new(true, true, true, false),
+            win32_vk_to_key_code(0xBC).unwrap()
+        ),
+        Some(KeyActionId::ReloadConfig)
+    );
 }
 
 #[test]
@@ -1172,7 +1256,7 @@ fn test_shaders_hlsl_contains_ps_glyph_alpha_and_preserves_cleartype_color() {
     }
 
     let window_src = include_str!("../src/windows/window.rs");
-    for required in ["last_snapped_grid", "last_mouse_px", "client_pos_px"] {
+    for required in ["ScreenToClient", "client_pos_px"] {
         assert!(
             window_src.contains(required),
             "windows/window.rs missing required snapped hit-test integration `{required}`"
@@ -1684,12 +1768,12 @@ fn test_windows_ssh_popover_settings_and_new_default_keybindings() {
         title: "Prod Bastion".to_string(),
         command: "ssh prod@bastion.example.com".to_string(),
     });
-    let pop_state = ChromeViewState {
-        config: cfg.clone(),
-        popover: PopoverKind::SshHosts,
-        ..ChromeViewState::default()
-    };
-    let pop_chrome = ChromeLayout::compute(PlatformChrome::Windows, 1040.0, 680.0, &pop_state);
+    let mut ssh_view = WindowSessionView::new(ClientKind::LocalDesktop, cfg, false, None);
+    let _ = ssh_view.execute(WindowCommand::ToggleSshPopover);
+    let pop_chrome = ssh_view
+        .build_scene(PlatformChrome::Windows, 1040.0, 680.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome;
     let pop = pop_chrome.popover.as_ref().expect("ssh hosts popover");
     let (px, py) = center(pop.rect);
     assert_eq!(
@@ -1697,22 +1781,11 @@ fn test_windows_ssh_popover_settings_and_new_default_keybindings() {
         HTCLIENT
     );
 
-    let ssh_modal_state = ChromeViewState {
-        config: cfg,
-        active_modal: ActiveModal::Settings {
-            category: SettingsCategory::Ssh,
-            scroll_y: 0.0,
-            recording_action: None,
-            pending_conflict: None,
-            fields: Box::new(SettingsFields::from_config(&Config::default())),
-            confirm_clear_history: false,
-            confirm_stop_server: false,
-            save_feedback: None,
-        },
-        ..ChromeViewState::default()
-    };
-    let modal_chrome =
-        ChromeLayout::compute(PlatformChrome::Windows, 1040.0, 680.0, &ssh_modal_state);
+    let _ = ssh_view.execute(WindowCommand::OpenSettings(Some(SettingsCategory::Ssh)));
+    let modal_chrome = ssh_view
+        .build_scene(PlatformChrome::Windows, 1040.0, 680.0, 8.0, 16.0, None)
+        .unwrap()
+        .chrome;
     let modal_layout = modal_chrome.modal.as_ref().expect("ssh settings modal");
     let (mx, my) = center(modal_layout.modal_rect);
     assert_eq!(
@@ -1740,13 +1813,13 @@ fn test_windows_ssh_popover_settings_and_new_default_keybindings() {
 fn test_windows_wave3_tracks_1_to_7_source_integration() {
     let window_src = include_str!("../src/windows/window.rs");
     for required in [
-        // Track 1 + P0-2
-        "new_tab_press_captured",
-        "begin_new_tab_press",
-        "update_new_tab_press_hover",
-        "end_new_tab_press",
-        "cancel_new_tab_press",
-        "has_active_new_tab_press",
+        // Track 1 + P0-2 (unified via WindowSessionView pointer state machine)
+        "pointer_down",
+        "pointer_move",
+        "pointer_up",
+        "pointer_scroll",
+        "pointer_leave",
+        "pointer_cancel",
         "WM_CANCELMODE",
         // Track 2
         "notifications::deliver_notification",
@@ -1761,9 +1834,7 @@ fn test_windows_wave3_tracks_1_to_7_source_integration() {
         "RegisterClipboardFormatW",
         "read_clipboard_payload",
         "CloseClipboard",
-        "handle_dropped_files",
-        "handle_pasted_image",
-        "handle_pasted_dib",
+        "handle_clipboard_paste",
         // Track 6
         "WM_POWERBROADCAST",
         "PBT_APMPOWERSTATUSCHANGE",
@@ -1773,9 +1844,6 @@ fn test_windows_wave3_tracks_1_to_7_source_integration() {
         "TIMER_FRAME_PACE",
         "SPI_GETWHEELSCROLLLINES",
         "classify_win_wheel_scroll",
-        "on_scroll_px",
-        "on_scroll_wheel_smooth",
-        "is_active_mouse_or_alt_screen",
         "set_power_tier",
         // Track 7
         "open_local_path",

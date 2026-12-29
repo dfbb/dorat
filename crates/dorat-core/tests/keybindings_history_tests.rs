@@ -275,20 +275,45 @@ new_tab = 42
 }
 
 #[test]
-fn test_keybindings_25_actions_platform_defaults_equivalents_conflicts_and_toml_serde() {
-    assert_eq!(KeyActionId::ALL.len(), 27);
+fn test_keybindings_50_actions_platform_defaults_equivalents_conflicts_and_toml_serde() {
+    use dorat_core::keybindings::KeyActionCategory;
+
+    assert_eq!(KeyActionId::ALL.len(), 50);
     let keys: HashSet<&str> = KeyActionId::ALL.iter().map(|a| a.toml_key()).collect();
-    assert_eq!(keys.len(), 27);
+    assert_eq!(keys.len(), 50);
+    assert!(!keys.contains("copy_plain_text"));
+    assert!(!keys.contains("reset_terminal"));
     for action in KeyActionId::ALL {
         assert_eq!(KeyActionId::from_toml_key(action.toml_key()), Some(action));
     }
+
+    // Category order and exact counts: 7 / 17 / 5 / 4 / 6 / 11
+    let counts: Vec<usize> = KeyActionCategory::ALL
+        .iter()
+        .map(|cat| cat.actions().len())
+        .collect();
+    assert_eq!(counts, vec![7, 17, 5, 4, 6, 11]);
+    let flattened: Vec<KeyActionId> = KeyActionCategory::ALL
+        .iter()
+        .flat_map(|cat| cat.actions().iter().copied())
+        .collect();
+    assert_eq!(flattened.as_slice(), &KeyActionId::ALL);
+
     assert_eq!(KeyActionId::SelectTab1.toml_key(), "select_tab_1");
     assert_eq!(KeyActionId::SelectTab9.toml_key(), "select_tab_9");
     assert_eq!(KeyActionId::MinimizeWindow.toml_key(), "minimize_window");
-    assert_eq!(KeyActionId::ResetTerminal.toml_key(), "reset_terminal");
+    assert_eq!(
+        KeyActionId::SoftResetTerminal.toml_key(),
+        "soft_reset_terminal"
+    );
+    assert_eq!(
+        KeyActionId::HardResetTerminal.toml_key(),
+        "hard_reset_terminal"
+    );
 
-    // macOS defaults
+    // macOS defaults: 50 bound, 0 unbound
     let mac = KeybindingsConfig::platform_defaults(true);
+    assert_eq!(mac.iter().filter(|(_, b)| b.is_some()).count(), 50);
     assert_eq!(
         mac.get(KeyActionId::QuitGui),
         Some(KeyBinding::new(KeyMods::SUPER, KeyCode::Char('q')))
@@ -301,8 +326,26 @@ fn test_keybindings_25_actions_platform_defaults_equivalents_conflicts_and_toml_
         ))
     );
     assert_eq!(
+        mac.get(KeyActionId::CloseWindow),
+        Some(KeyBinding::new(
+            KeyMods::new(false, false, true, true),
+            KeyCode::Char('w')
+        ))
+    );
+    assert_eq!(
+        mac.get(KeyActionId::NextWindow),
+        Some(KeyBinding::new(KeyMods::SUPER, KeyCode::Char('`')))
+    );
+    assert_eq!(
         mac.get(KeyActionId::MinimizeWindow),
         Some(KeyBinding::new(KeyMods::SUPER, KeyCode::Char('m')))
+    );
+    assert_eq!(
+        mac.get(KeyActionId::ToggleFullscreen),
+        Some(KeyBinding::new(
+            KeyMods::new(true, false, false, true),
+            KeyCode::Char('f')
+        ))
     );
     assert_eq!(
         mac.get(KeyActionId::OpenSettings),
@@ -317,15 +360,31 @@ fn test_keybindings_25_actions_platform_defaults_equivalents_conflicts_and_toml_
         Some(KeyBinding::new(KeyMods::SUPER, KeyCode::Char('9')))
     );
     assert_eq!(
-        mac.get(KeyActionId::ResetTerminal),
+        mac.get(KeyActionId::ScrollPageUp),
+        Some(KeyBinding::new(KeyMods::SUPER, KeyCode::PageUp))
+    );
+    assert_eq!(
+        mac.get(KeyActionId::ScrollPageDown),
+        Some(KeyBinding::new(KeyMods::SUPER, KeyCode::PageDown))
+    );
+    assert_eq!(
+        mac.get(KeyActionId::SoftResetTerminal),
         Some(KeyBinding::new(
             KeyMods::new(false, true, false, true),
             KeyCode::Char('r')
         ))
     );
+    assert_eq!(
+        mac.get(KeyActionId::HardResetTerminal),
+        Some(KeyBinding::new(
+            KeyMods::new(true, true, false, true),
+            KeyCode::Char('r')
+        ))
+    );
 
-    // Windows defaults
+    // Windows defaults: 47 bound, 3 unbound (MinimizeWindow, FindNext, FindPrevious)
     let win = KeybindingsConfig::platform_defaults(false);
+    assert_eq!(win.iter().filter(|(_, b)| b.is_some()).count(), 47);
     assert_eq!(
         win.get(KeyActionId::QuitGui),
         Some(KeyBinding::new(
@@ -340,26 +399,104 @@ fn test_keybindings_25_actions_platform_defaults_equivalents_conflicts_and_toml_
             KeyCode::Char('q')
         ))
     );
+    assert_eq!(
+        win.get(KeyActionId::CloseWindow),
+        Some(KeyBinding::new(KeyMods::ALT, KeyCode::F(4)))
+    );
+    assert_eq!(
+        win.get(KeyActionId::ToggleFullscreen),
+        Some(KeyBinding::new(KeyMods::ALT, KeyCode::Enter))
+    );
     assert_eq!(win.get(KeyActionId::MinimizeWindow), None);
+    assert_eq!(win.get(KeyActionId::FindNext), None);
+    assert_eq!(win.get(KeyActionId::FindPrevious), None);
+    assert_eq!(
+        win.get(KeyActionId::Paste),
+        Some(KeyBinding::new(KeyMods::CTRL, KeyCode::Char('v')))
+    );
+    assert_eq!(
+        win.get(KeyActionId::SelectTab1),
+        Some(KeyBinding::new(
+            KeyMods::new(true, true, false, false),
+            KeyCode::Char('1')
+        ))
+    );
     assert_eq!(
         win.get(KeyActionId::OpenSettings),
         Some(KeyBinding::new(KeyMods::CTRL, KeyCode::Char(',')))
     );
     assert_eq!(
         win.get(KeyActionId::ScrollPageUp),
-        Some(KeyBinding::new(KeyMods::SHIFT, KeyCode::PageUp))
+        Some(KeyBinding::new(
+            KeyMods::new(true, false, true, false),
+            KeyCode::PageUp
+        ))
     );
     assert_eq!(
         win.get(KeyActionId::ScrollPageDown),
-        Some(KeyBinding::new(KeyMods::SHIFT, KeyCode::PageDown))
-    );
-    assert_eq!(
-        win.get(KeyActionId::ResetTerminal),
         Some(KeyBinding::new(
             KeyMods::new(true, false, true, false),
+            KeyCode::PageDown
+        ))
+    );
+    assert_eq!(
+        win.get(KeyActionId::SoftResetTerminal),
+        Some(KeyBinding::new(
+            KeyMods::new(true, true, false, false),
             KeyCode::Char('r')
         ))
     );
+    assert_eq!(
+        win.get(KeyActionId::HardResetTerminal),
+        Some(KeyBinding::new(
+            KeyMods::new(true, true, true, false),
+            KeyCode::Char('r')
+        ))
+    );
+
+    // Shell pass-through chords must remain absent on both platforms.
+    let shell_passthrough = [
+        KeyBinding::new(KeyMods::NONE, KeyCode::ArrowLeft),
+        KeyBinding::new(KeyMods::NONE, KeyCode::ArrowRight),
+        KeyBinding::new(KeyMods::NONE, KeyCode::Backspace),
+        KeyBinding::new(KeyMods::NONE, KeyCode::Delete),
+        KeyBinding::new(KeyMods::ALT, KeyCode::ArrowLeft),
+        KeyBinding::new(KeyMods::ALT, KeyCode::ArrowRight),
+        KeyBinding::new(KeyMods::CTRL, KeyCode::Char('w')),
+        KeyBinding::new(KeyMods::CTRL, KeyCode::Char('a')),
+        KeyBinding::new(KeyMods::CTRL, KeyCode::Char('e')),
+        KeyBinding::new(KeyMods::CTRL, KeyCode::Char('u')),
+        KeyBinding::new(KeyMods::CTRL, KeyCode::Char('k')),
+        KeyBinding::new(KeyMods::CTRL, KeyCode::Char('_')),
+        KeyBinding::new(KeyMods::CTRL, KeyCode::Char('t')),
+        KeyBinding::new(KeyMods::CTRL, KeyCode::ArrowLeft),
+        KeyBinding::new(KeyMods::CTRL, KeyCode::ArrowRight),
+        KeyBinding::new(KeyMods::CTRL, KeyCode::Backspace),
+        KeyBinding::new(KeyMods::CTRL, KeyCode::Delete),
+        KeyBinding::new(KeyMods::NONE, KeyCode::Home),
+        KeyBinding::new(KeyMods::NONE, KeyCode::End),
+        KeyBinding::new(KeyMods::CTRL, KeyCode::Home),
+        KeyBinding::new(KeyMods::CTRL, KeyCode::Char('z')),
+        KeyBinding::new(KeyMods::NONE, KeyCode::ArrowUp),
+        KeyBinding::new(KeyMods::NONE, KeyCode::ArrowDown),
+        KeyBinding::new(KeyMods::CTRL, KeyCode::Char('r')),
+        KeyBinding::new(KeyMods::CTRL, KeyCode::Char('s')),
+        KeyBinding::new(KeyMods::NONE, KeyCode::Tab),
+        KeyBinding::new(KeyMods::CTRL, KeyCode::Space),
+        KeyBinding::new(KeyMods::CTRL, KeyCode::Char('l')),
+    ];
+    for kb in shell_passthrough {
+        assert_eq!(
+            mac.match_binding(kb.mods, kb.key),
+            None,
+            "macOS must not bind shell pass-through {kb:?}"
+        );
+        assert_eq!(
+            win.match_binding(kb.mods, kb.key),
+            None,
+            "Windows must not bind shell pass-through {kb:?}"
+        );
+    }
 
     // Parse & display formatting (including Cmd++, aliases, and "" unbound)
     assert_eq!(KeyBinding::parse("").unwrap(), None);
@@ -1001,7 +1138,7 @@ fn test_reopen_closed_tab_and_open_ssh_menu_defaults_zero_conflicts() {
         ))
     );
 
-    // Ensure zero default binding collisions across all 27 actions on both platforms.
+    // Ensure zero default binding collisions across all 50 actions on both platforms.
     for is_macos in [true, false] {
         let defaults = KeybindingsConfig::platform_defaults(is_macos);
         let mut seen = HashSet::new();
@@ -1054,5 +1191,180 @@ fn test_history_encrypt_scrollback_config_defaults_patch_and_warning() {
         bad_warns
             .iter()
             .any(|w| w.key == "history.encrypt_scrollback")
+    );
+}
+
+#[test]
+fn test_reset_terminal_migration_and_explicit_precedence_all_entrypoints() {
+    use dorat_core::config::{
+        Config, load_config_lenient, parse_config_lenient, update_config_in_place_batch,
+    };
+    use std::collections::BTreeMap;
+
+    let is_macos = cfg!(target_os = "macos");
+    let defaults = KeybindingsConfig::platform_defaults(is_macos);
+    let legacy_def = KeybindingsConfig::legacy_default_reset_terminal(is_macos).to_config_string();
+    let soft_def = defaults.get(KeyActionId::SoftResetTerminal);
+    let hard_def = defaults.get(KeyActionId::HardResetTerminal);
+    let custom_kb = KeyBinding::new(KeyMods::new(true, true, false, false), KeyCode::Char('9'));
+    let custom_str = custom_kb.to_config_string();
+    let explicit_soft = KeyBinding::new(KeyMods::new(true, true, false, false), KeyCode::Char('8'));
+    let explicit_soft_str = explicit_soft.to_config_string();
+
+    let assert_all_three = |name: &str,
+                            kb_body: &str,
+                            expected_soft: Option<KeyBinding>,
+                            expected_hard: Option<KeyBinding>,
+                            expected_extra: &[(KeyActionId, Option<KeyBinding>)]| {
+        let full_toml = format!("[keybindings]\n{kb_body}\n");
+
+        // 1. parse_config_lenient -> parse_keybindings_lenient
+        let (parsed_cfg, warns) = parse_config_lenient(&full_toml);
+        assert!(warns.is_empty(), "{name}: unexpected warnings: {warns:?}");
+
+        // 2. Deserialize for KeybindingsConfig
+        let de_kb: KeybindingsConfig =
+            toml::from_str(kb_body).expect("deserialize KeybindingsConfig");
+
+        // 3. materialize_missing_defaults via update_config_in_place_batch
+        let tmp = TempDir::new(&format!("reset-mig-{name}"));
+        let cfg_path = tmp.path().join("config.toml");
+        fs::write(&cfg_path, &full_toml).unwrap();
+        update_config_in_place_batch(&cfg_path, &Config::default(), &[]).unwrap();
+        let written = fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            !written.contains("reset_terminal =") || written.contains("soft_reset_terminal ="),
+            "{name}: written config:\n{written}"
+        );
+        assert!(
+            !written.lines().any(|l| l.trim_start().starts_with("reset_terminal")),
+            "{name}: legacy reset_terminal key must be removed on write:\n{written}"
+        );
+        let (reloaded_cfg, reload_warns) = load_config_lenient(&cfg_path);
+        assert!(
+            reload_warns.is_empty(),
+            "{name}: reload warnings: {reload_warns:?}"
+        );
+
+        for (entry, kb) in [
+            ("parse_lenient", &parsed_cfg.keybindings),
+            ("deserialize", &de_kb),
+            ("materialized", &reloaded_cfg.keybindings),
+        ] {
+            assert_eq!(
+                kb.get(KeyActionId::SoftResetTerminal),
+                expected_soft,
+                "{name}/{entry}: soft_reset_terminal mismatch"
+            );
+            assert_eq!(
+                kb.get(KeyActionId::HardResetTerminal),
+                expected_hard,
+                "{name}/{entry}: hard_reset_terminal mismatch"
+            );
+            for &(act, exp) in expected_extra {
+                assert_eq!(kb.get(act), exp, "{name}/{entry}: {act:?} mismatch");
+            }
+        }
+    };
+
+    // Legacy factory default upgrades cleanly to both new defaults.
+    assert_all_three(
+        "legacy-default",
+        &format!("reset_terminal = \"{legacy_def}\""),
+        soft_def,
+        hard_def,
+        &[],
+    );
+
+    // Custom reset_terminal transfers to hard_reset_terminal while soft takes new default.
+    assert_all_three(
+        "custom",
+        &format!("reset_terminal = \"{custom_str}\""),
+        soft_def,
+        Some(custom_kb),
+        &[],
+    );
+
+    // Explicit unbound reset_terminal = "" transfers as None to hard_reset_terminal.
+    assert_all_three(
+        "unbound",
+        "reset_terminal = \"\"",
+        soft_def,
+        None,
+        &[],
+    );
+
+    // Explicit soft_reset_terminal + custom reset_terminal + missing hard_reset_terminal.
+    assert_all_three(
+        "explicit-soft-custom",
+        &format!(
+            "soft_reset_terminal = \"{explicit_soft_str}\"\nreset_terminal = \"{custom_str}\""
+        ),
+        Some(explicit_soft),
+        Some(custom_kb),
+        &[],
+    );
+
+    // Tie-breaker: explicit soft_reset_terminal collides with inherited custom reset_terminal.
+    assert_all_three(
+        "tie-breaker",
+        &format!(
+            "soft_reset_terminal = \"{custom_str}\"\nreset_terminal = \"{custom_str}\""
+        ),
+        Some(custom_kb),
+        None,
+        &[],
+    );
+
+    // Explicit-binding precedence + preserved non-colliding legacy binding.
+    let home_def = defaults.get(KeyActionId::ScrollToTop).unwrap();
+    let home_str = home_def.to_config_string();
+    let legacy_scroll = KeyBinding::new(KeyMods::SHIFT, KeyCode::PageUp);
+    assert_all_three(
+        "explicit-precedence",
+        &format!(
+            "open_ssh_menu = \"{home_str}\"\nscroll_page_up = \"{}\"",
+            legacy_scroll.to_config_string()
+        ),
+        soft_def,
+        hard_def,
+        &[
+            (KeyActionId::OpenSshMenu, Some(home_def)),
+            (KeyActionId::ScrollToTop, None),
+            (KeyActionId::ScrollPageUp, Some(legacy_scroll)),
+        ],
+    );
+
+    // Cross-platform Windows check via resolve_with_legacy.
+    let win_defaults = KeybindingsConfig::platform_defaults(false);
+    let mut explicit = BTreeMap::new();
+    let win_resolved_default = KeybindingsConfig::resolve_with_legacy(
+        &explicit,
+        Some(Some(KeybindingsConfig::legacy_default_reset_terminal(false))),
+        &win_defaults,
+        false,
+    );
+    assert_eq!(
+        win_resolved_default.get(&KeyActionId::SoftResetTerminal).copied().flatten(),
+        win_defaults.get(KeyActionId::SoftResetTerminal)
+    );
+    assert_eq!(
+        win_resolved_default.get(&KeyActionId::HardResetTerminal).copied().flatten(),
+        win_defaults.get(KeyActionId::HardResetTerminal)
+    );
+    explicit.insert(KeyActionId::SoftResetTerminal, Some(custom_kb));
+    let win_resolved_tie = KeybindingsConfig::resolve_with_legacy(
+        &explicit,
+        Some(Some(custom_kb)),
+        &win_defaults,
+        false,
+    );
+    assert_eq!(
+        win_resolved_tie.get(&KeyActionId::SoftResetTerminal).copied().flatten(),
+        Some(custom_kb)
+    );
+    assert_eq!(
+        win_resolved_tie.get(&KeyActionId::HardResetTerminal).copied().flatten(),
+        None
     );
 }

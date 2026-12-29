@@ -560,6 +560,9 @@ pub enum ActiveModal {
         tab_title: String,
         guard: CloseTabGuardInfo,
     },
+    ConfirmCloseOtherTabs {
+        tab_ids: Vec<TabId>,
+    },
     ConfirmQuit {
         deadline: Instant,
         remaining_secs: u8,
@@ -591,6 +594,11 @@ pub enum ActiveModal {
         remember: bool,
         error_message: Option<String>,
         return_to: RemoteLoginReturn,
+    },
+    CommandPalette {
+        field: TextFieldState,
+        selected: usize,
+        scroll_y: f32,
     },
 }
 
@@ -634,6 +642,7 @@ impl ActiveModal {
             } => Some(search),
             Self::WorkspaceRename { field, .. } => Some(field),
             Self::RemoteLogin { url_field, .. } => Some(url_field),
+            Self::CommandPalette { field, .. } => Some(field),
             _ => None,
         }
     }
@@ -653,6 +662,7 @@ impl ActiveModal {
             } => Some(search),
             Self::WorkspaceRename { field, .. } => Some(field),
             Self::RemoteLogin { url_field, .. } => Some(url_field),
+            Self::CommandPalette { field, .. } => Some(field),
             _ => None,
         }
     }
@@ -824,6 +834,11 @@ pub enum ModalAction {
     // Track 4 + #23: Accidental Close Guard
     CloseTabConfirm(TabId),
     CloseTabCancel,
+    CloseOtherTabsConfirm,
+    CloseOtherTabsCancel,
+    CommandPaletteFocusField,
+    CommandPaletteExecute(KeyActionId),
+    CommandPaletteClose,
     SetConfirmCloseTabMode(ConfirmCloseTabMode),
     // Track 6: Power, Cursor & Smooth Scroll
     SetCursorStyle(CursorStyleConfig),
@@ -1141,7 +1156,7 @@ pub fn clamp_modal_rect(desired_w: f32, desired_h: f32, win_w: f32, win_h: f32) 
 }
 
 /// Context required to lay out any active modal cleanly.
-pub struct ModalLayoutInput<'a> {
+pub(crate) struct ModalLayoutInput<'a> {
     pub modal: &'a ActiveModal,
     pub win_w: f32,
     pub win_h: f32,
@@ -1268,7 +1283,7 @@ pub(crate) fn format_tunnel_log_entry(entry: &TunnelLogEntry) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02} [{level}] {}", entry.message)
 }
 
-pub fn compute_modal_layout(input: &ModalLayoutInput<'_>) -> Option<ModalLayout> {
+pub(crate) fn compute_modal_layout(input: &ModalLayoutInput<'_>) -> Option<ModalLayout> {
     match input.modal {
         ActiveModal::None => None,
         ActiveModal::Settings {
@@ -1354,6 +1369,19 @@ pub fn compute_modal_layout(input: &ModalLayoutInput<'_>) -> Option<ModalLayout>
             guard,
         } => Some(build_confirm_close_tab_modal(
             input, tab_id, tab_title, guard,
+        )),
+        ActiveModal::ConfirmCloseOtherTabs { tab_ids } => {
+            Some(build_confirm_close_other_tabs_modal(input, tab_ids.len()))
+        }
+        ActiveModal::CommandPalette {
+            field,
+            selected,
+            scroll_y,
+        } => Some(build_command_palette_modal(
+            input,
+            field,
+            *selected,
+            *scroll_y,
         )),
         ActiveModal::ConfirmQuit { remaining_secs, .. } => {
             Some(build_confirm_quit_modal(input, *remaining_secs))
@@ -3497,6 +3525,116 @@ fn build_confirm_quit_modal(input: &ModalLayoutInput<'_>, remaining_secs: u8) ->
     }
 }
 
+fn build_confirm_close_other_tabs_modal(
+    input: &ModalLayoutInput<'_>,
+    count: usize,
+) -> ModalLayout {
+    let lang = input.config.resolved_language();
+    let ui = input.ui_metrics();
+    let ui_font_holder = input.effective_ui_font_metrics();
+    let ui_char_w: &UiFontMetrics = ui_font_holder.as_ref();
+    let ui_line_h = input.effective_line_height();
+    let desired_w = (430.0 * ui.scale.clamp(1.0, 1.45)).max(430.0);
+    let pad = 12.0_f32;
+    let btn_h = ui.row_h;
+    let prompt_scale = 0.9_f32;
+    let prompt_lh = ui_line_h.max(20.0);
+    let header_off = ui.header_h + 10.0;
+    let count_str = count.to_string();
+    let prompt = tf(
+        lang,
+        StrKey::ModalCloseOtherTabsPrompt,
+        &[("count", count_str.as_str())],
+    );
+    let preview_w = clamp_modal_rect(desired_w, 152.0, input.win_w, input.win_h).w;
+    let preview_inner_w = (preview_w - pad * 2.0).max(0.0);
+    let lines = wrap_modal_text_with_advance(&prompt, preview_inner_w, prompt_scale, ui_char_w);
+    let needed_h = (header_off + (lines.len().max(1) as f32) * prompt_lh + 16.0 + btn_h + 12.0)
+        .max(152.0);
+    let modal_rect = clamp_modal_rect(desired_w, needed_h, input.win_w, input.win_h);
+    let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
+    let cancel_lbl = t(lang, StrKey::CommonCancel);
+    let confirm_lbl = t(lang, StrKey::ModalCloseOtherTabsConfirmBtn);
+    let max_each = ((inner_w - 8.0) * 0.5).max(0.0);
+    let cancel_w = measure_button_width_scaled(cancel_lbl, false, 88.0, max_each, ui_char_w);
+    let confirm_w = measure_button_width_scaled(confirm_lbl, false, 108.0, max_each, ui_char_w);
+    let btn_y = (modal_rect.bottom() - btn_h - 12.0).max(modal_rect.y + header_off + prompt_lh);
+
+    let mut static_labels = Vec::with_capacity(lines.len());
+    let mut y = modal_rect.y + header_off;
+    for line in lines {
+        static_labels.push(ModalLabelVisual {
+            x: modal_rect.x + pad,
+            y,
+            max_w: inner_w,
+            text: line,
+            bold: false,
+            muted: false,
+            danger: false,
+            scale: prompt_scale,
+        });
+        y += prompt_lh;
+    }
+
+    let static_buttons = vec![
+        ModalButtonVisual {
+            rect: RectF::new(
+                modal_rect.right() - confirm_w - cancel_w - 20.0,
+                btn_y,
+                cancel_w,
+                btn_h,
+            ),
+            label: cancel_lbl.to_string(),
+            target: ModalAction::CloseOtherTabsCancel,
+            enabled: true,
+            active: false,
+            hovered: is_modal_hovered(input.hovered_target, &ModalAction::CloseOtherTabsCancel),
+            danger: false,
+            ui_icon: None,
+            checkbox: None,
+        },
+        ModalButtonVisual {
+            rect: RectF::new(modal_rect.right() - confirm_w - 12.0, btn_y, confirm_w, btn_h),
+            label: confirm_lbl.to_string(),
+            target: ModalAction::CloseOtherTabsConfirm,
+            enabled: true,
+            active: false,
+            hovered: is_modal_hovered(input.hovered_target, &ModalAction::CloseOtherTabsConfirm),
+            danger: true,
+            ui_icon: None,
+            checkbox: None,
+        },
+    ];
+
+    ModalLayout {
+        backdrop_dismissible: false,
+        modal_rect,
+        title: t(lang, StrKey::ModalCloseOtherTabsTitle).to_string(),
+        close_button: None,
+        sidebar_rect: None,
+        static_cards: Vec::new(),
+        static_progress_bars: Vec::new(),
+        static_labels,
+        static_buttons,
+        static_fields: Vec::new(),
+        scroll_viewport: None,
+        scroll_content_h: 0.0,
+        scroll_y: 0.0,
+        scroll_cards: Vec::new(),
+        scroll_labels: Vec::new(),
+        scroll_buttons: Vec::new(),
+        scroll_fields: Vec::new(),
+        scroll_progress_bars: Vec::new(),
+        scroll_swatches: Vec::new(),
+        scroll_font_rows: Vec::new(),
+        scroll_icon_tiles: Vec::new(),
+        font_preview_rect: None,
+        font_preview_name: None,
+        font_preview_size: input.config.font_size,
+        font_preview_use_ui_font: false,
+    }
+}
+
 fn build_confirm_quit_stop_server_modal(input: &ModalLayoutInput<'_>) -> ModalLayout {
     let lang = input.config.resolved_language();
     let ui = input.ui_metrics();
@@ -4565,6 +4703,147 @@ fn build_remote_login_modal(
         scroll_cards: Vec::new(),
         scroll_labels: Vec::new(),
         scroll_buttons: Vec::new(),
+        scroll_fields: Vec::new(),
+        scroll_progress_bars: Vec::new(),
+        scroll_swatches: Vec::new(),
+        scroll_font_rows: Vec::new(),
+        scroll_icon_tiles: Vec::new(),
+        font_preview_rect: None,
+        font_preview_name: None,
+        font_preview_size: input.config.font_size,
+        font_preview_use_ui_font: false,
+    }
+}
+
+/// Filters all 50 `KeyActionId` actions case-insensitively across both the localized label
+/// and English alias (`action.label()`), ranking substring matches ahead of subsequence matches
+/// and breaking ties by canonical registry order (`KeyActionId::ALL`).
+pub fn filter_command_palette_actions(query: &str, lang: Language) -> Vec<KeyActionId> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return KeyActionId::ALL.to_vec();
+    }
+    let is_subsequence = |needle: &str, haystack: &str| -> bool {
+        let mut h = haystack.chars();
+        for nc in needle.chars() {
+            if !h.any(|hc| hc == nc) {
+                return false;
+            }
+        }
+        true
+    };
+    let mut ranked: Vec<(u8, usize, KeyActionId)> = Vec::new();
+    for (idx, action) in KeyActionId::ALL.into_iter().enumerate() {
+        let loc = t(lang, action.str_key()).to_lowercase();
+        let alias = action.label().to_lowercase();
+        if loc.contains(&q) || alias.contains(&q) {
+            ranked.push((0, idx, action));
+        } else if is_subsequence(&q, &loc) || is_subsequence(&q, &alias) {
+            ranked.push((1, idx, action));
+        }
+    }
+    ranked.sort_unstable_by_key(|&(tier, idx, _)| (tier, idx));
+    ranked.into_iter().map(|(_, _, action)| action).collect()
+}
+
+fn build_command_palette_modal(
+    input: &ModalLayoutInput<'_>,
+    field: &TextFieldState,
+    selected: usize,
+    scroll_y: f32,
+) -> ModalLayout {
+    let lang = input.config.resolved_language();
+    let ui = input.ui_metrics();
+    let desired_w = (540.0 * ui.scale.clamp(1.0, 1.35)).max(420.0);
+    let desired_h = (420.0 * ui.scale.clamp(1.0, 1.25)).max(280.0);
+    let modal_rect = clamp_modal_rect(desired_w, desired_h, input.win_w, input.win_h);
+    let pad = 12.0_f32;
+    let inner_w = (modal_rect.w - pad * 2.0).max(0.0);
+    let header_h = ui.header_h;
+    let search_h = (ui.field_h - 2.0).max(26.0);
+    let y0 = modal_rect.y + header_h + 6.0;
+    let static_fields = vec![ModalTextFieldVisual {
+        rect: RectF::new(modal_rect.x + pad, y0, inner_w, search_h),
+        field: field.clone(),
+        focused: true,
+        target: ModalAction::CommandPaletteFocusField,
+        reveal_button: None,
+    }];
+
+    let vp_y = y0 + search_h + 8.0;
+    let vp_h = (modal_rect.bottom() - pad - vp_y).max(0.0);
+    let scroll_viewport = Some(RectF::new(modal_rect.x + pad, vp_y, inner_w, vp_h));
+    let filtered = filter_command_palette_actions(&field.text, lang);
+    let row_h = (ui.row_h + 2.0).max(26.0);
+    let gap = 2.0_f32;
+    let content_h = (filtered.len() as f32) * (row_h + gap);
+    let max_scroll = (content_h - vp_h).max(0.0);
+    let clamped_scroll = scroll_y.clamp(0.0, max_scroll);
+    let vp_x = modal_rect.x + pad;
+    let mut scroll_buttons = Vec::with_capacity(filtered.len());
+    let mut cy = 0.0_f32;
+    for (idx, action) in filtered.into_iter().enumerate() {
+        let loc = t(lang, action.str_key());
+        let alias = action.label();
+        let binding = input
+            .config
+            .keybindings
+            .get(action)
+            .map(|b| b.format_display(input.is_macos))
+            .unwrap_or_default();
+        let label = if loc == alias {
+            if binding.is_empty() {
+                loc.to_string()
+            } else {
+                format!("{loc}  [{binding}]")
+            }
+        } else if binding.is_empty() {
+            format!("{loc} ({alias})")
+        } else {
+            format!("{loc} ({alias})  [{binding}]")
+        };
+        let target = ModalAction::CommandPaletteExecute(action);
+        scroll_buttons.push(ModalButtonVisual {
+            rect: RectF::new(vp_x, vp_y + cy - clamped_scroll, inner_w, row_h),
+            label,
+            target: target.clone(),
+            enabled: true,
+            active: idx == selected,
+            hovered: is_modal_hovered(input.hovered_target, &target),
+            danger: false,
+            ui_icon: None,
+            checkbox: None,
+        });
+        cy += row_h + gap;
+    }
+
+    ModalLayout {
+        backdrop_dismissible: true,
+        modal_rect,
+        title: t(lang, KeyActionId::CommandPalette.str_key()).to_string(),
+        close_button: Some(ModalButtonVisual {
+            rect: RectF::new(modal_rect.right() - 32.0, modal_rect.y + 6.0, 24.0, 24.0),
+            label: "×".to_string(),
+            target: ModalAction::CommandPaletteClose,
+            enabled: true,
+            active: false,
+            hovered: is_modal_hovered(input.hovered_target, &ModalAction::CommandPaletteClose),
+            danger: false,
+            ui_icon: None,
+            checkbox: None,
+        }),
+        sidebar_rect: None,
+        static_cards: Vec::new(),
+        static_progress_bars: Vec::new(),
+        static_labels: Vec::new(),
+        static_buttons: Vec::new(),
+        static_fields,
+        scroll_viewport,
+        scroll_content_h: cy,
+        scroll_y: clamped_scroll,
+        scroll_cards: Vec::new(),
+        scroll_labels: Vec::new(),
+        scroll_buttons,
         scroll_fields: Vec::new(),
         scroll_progress_bars: Vec::new(),
         scroll_swatches: Vec::new(),

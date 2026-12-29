@@ -122,6 +122,9 @@ pub enum PresentOutcome {
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostEffect {
     CopyClipboard(String),
+    RequestPaste {
+        escaped: bool,
+    },
     Notify {
         tab_id: TabId,
         title: String,
@@ -155,6 +158,8 @@ pub enum HostEffect {
     OpenNewWindow,
     MinimizeWindow,
     CloseWindow,
+    NextWindow,
+    ToggleFullscreen,
     QuitApp,
     SyncAppIcon,
 }
@@ -869,7 +874,10 @@ impl WindowCoordinator {
                 | HostEffect::SwitchToRemote { .. }
                 | HostEffect::SwitchToLocal { .. }
                 | HostEffect::RebuildNativeMenus
-                | HostEffect::OpenNewWindow => plan.post_effects.push(effect),
+                | HostEffect::OpenNewWindow
+                | HostEffect::NextWindow
+                | HostEffect::ToggleFullscreen
+                | HostEffect::RequestPaste { .. } => plan.post_effects.push(effect),
                 HostEffect::QuitApp | HostEffect::CloseWindow | HostEffect::MinimizeWindow => {
                     plan.exits = true;
                     plan.post_effects.push(effect);
@@ -1091,6 +1099,9 @@ impl WindowCoordinator {
                 ClientAction::CopyClipboard(text) => {
                     out.effects.push(HostEffect::CopyClipboard(text));
                 }
+                ClientAction::RequestPaste { escaped } => {
+                    out.effects.push(HostEffect::RequestPaste { escaped });
+                }
                 ClientAction::Notify {
                     tab_id,
                     title,
@@ -1130,6 +1141,8 @@ impl WindowCoordinator {
                 }
                 ClientAction::MinimizeWindow => out.effects.push(HostEffect::MinimizeWindow),
                 ClientAction::CloseWindow => out.effects.push(HostEffect::CloseWindow),
+                ClientAction::NextWindow => out.effects.push(HostEffect::NextWindow),
+                ClientAction::ToggleFullscreen => out.effects.push(HostEffect::ToggleFullscreen),
                 ClientAction::QuitGuiOnly | ClientAction::QuitAllDone => {
                     out.effects.push(HostEffect::QuitApp);
                 }

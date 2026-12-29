@@ -934,6 +934,244 @@ async fn test_remote_desktop_password_ws_connect_and_kick() {
 }
 
 #[tokio::test]
+async fn test_ws_auth_ceiling_clamps_cookie_and_downgrades_remote_desktop() {
+    let (_dir, mgr, handle) = start_test_server("auth-ceiling", remote_cfg(VALID_PASSWORD)).await;
+    let addr = handle.bound_addr();
+    let valid_origin = format!("http://{addr}");
+
+    // Seed a single workspace/tab so ResizeTab exercises real authorization.
+    let (local_id, local_out) = mgr.register_client(true, None);
+    mgr.process_client_control(
+        local_id,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(dorat_vt::vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
+        },
+    )
+    .await
+    .unwrap();
+    let (_, tabs, _) = mgr.workspaces_snapshot();
+    let tab_id = if let Some(t) = tabs.first() {
+        t.id.clone()
+    } else {
+        mgr.process_client_control(
+            local_id,
+            ClientControl::CreateWorkspace {
+                name: None,
+                color: String::new(),
+                icon: String::new(),
+                cwd: None,
+                cols: Some(80),
+                rows: Some(25),
+                cell_w_px: Some(8),
+                cell_h_px: Some(16),
+                custom_title: None,
+                initial_command: None,
+            },
+        )
+        .await
+        .unwrap();
+        mgr.workspaces_snapshot().1[0].id.clone()
+    };
+    mgr.disconnect_client(local_id);
+    drop(local_out);
+
+    // Obtain a valid browser Cookie session.
+    let login_body = serde_json::json!({ "password": VALID_PASSWORD }).to_string();
+    let (st_login, hdrs_login, _) = send_http(
+        addr,
+        Method::POST,
+        "/_remote/login",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &valid_origin),
+        ],
+        login_body,
+    )
+    .await;
+    assert_eq!(st_login, StatusCode::OK);
+    let set_cookie = hdrs_login
+        .get(header::SET_COOKIE)
+        .expect("Set-Cookie header")
+        .to_str()
+        .unwrap();
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+    async fn send_ctrl(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<TcpStream>,
+        >,
+        ctrl: ClientControl,
+    ) {
+        let frame = WireFrame::client_control(&ctrl).unwrap();
+        ws.send(Message::Binary(try_encode_frame(&frame).unwrap()))
+            .await
+            .expect("send control frame");
+    }
+
+    async fn collect_until_pong(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<TcpStream>,
+        >,
+        nonce: u64,
+    ) -> Vec<ServerControl> {
+        let mut out = Vec::new();
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("WS recv timeout")
+                .expect("WS stream item")
+                .expect("WS frame ok");
+            let Message::Binary(bytes) = msg else { continue };
+            for frame in decode_wire_packet(&bytes).unwrap() {
+                if let Ok(Some(ctrl)) = frame.parse_server_control() {
+                    let done = ctrl == ServerControl::Pong { nonce };
+                    out.push(ctrl);
+                    if done {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Cookie-authenticated WS claiming RemoteDesktop OR LocalDesktop MUST be clamped to Web.
+    for (idx, spoofed_kind) in [ClientKind::RemoteDesktop, ClientKind::LocalDesktop]
+        .into_iter()
+        .enumerate()
+    {
+        let ws_req = build_ws_request(
+            addr,
+            &[("Origin", &valid_origin), ("Cookie", &cookie_pair)],
+        );
+        let (mut ws, resp) = connect_async(ws_req).await.expect("cookie WS connect");
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+        let nonce = 100 + idx as u64;
+        send_ctrl(
+            &mut ws,
+            ClientControl::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_kind: spoofed_kind,
+                vt_build_id: Some(dorat_vt::vt_build_id().to_string()),
+                supports_snapshot: false,
+                dark: Some(true),
+                supports_compression: false,
+                initial_attach_size: None,
+            },
+        )
+        .await;
+        send_ctrl(
+            &mut ws,
+            ClientControl::ResizeTab {
+                tab_id: tab_id.clone(),
+                cols: 120,
+                rows: 40,
+                cell_w_px: 8,
+                cell_h_px: 16,
+                reason: ResizeReason::DesktopFocus,
+            },
+        )
+        .await;
+        send_ctrl(
+            &mut ws,
+            ClientControl::UpdateHostConfig {
+                patches: Vec::new(),
+            },
+        )
+        .await;
+        send_ctrl(&mut ws, ClientControl::Ping { nonce }).await;
+
+        let ctrls = collect_until_pong(&mut ws, nonce).await;
+        assert!(
+            ctrls
+                .iter()
+                .any(|c| matches!(c, ServerControl::Welcome { is_local: false, .. })),
+            "cookie WS claiming {spoofed_kind:?} must receive Welcome(is_local=false)"
+        );
+        assert!(
+            ctrls.iter().any(
+                |c| matches!(c, ServerControl::Error { code, .. } if code == "forbidden_resize_reason")
+            ),
+            "cookie WS claiming {spoofed_kind:?} must be clamped to Web and reject DesktopFocus; got {ctrls:?}"
+        );
+        assert!(
+            ctrls
+                .iter()
+                .any(|c| matches!(c, ServerControl::Error { code, .. } if code == "forbidden")),
+            "cookie WS claiming {spoofed_kind:?} must be clamped to Web and reject UpdateHostConfig; got {ctrls:?}"
+        );
+        let _ = ws.close(None).await;
+    }
+
+    // 2. Password-authenticated remote desktop WS claiming LocalDesktop MUST be downgraded to RemoteDesktop
+    //    (local-only admin commands forbidden, while desktop ResizeReason::DesktopFocus stays allowed).
+    let ws_req = build_ws_request(addr, &[(REMOTE_PASSWORD_HEADER, VALID_PASSWORD)]);
+    let (mut ws, resp) = connect_async(ws_req).await.expect("password WS connect");
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    send_ctrl(
+        &mut ws,
+        ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::LocalDesktop,
+            vt_build_id: Some(dorat_vt::vt_build_id().to_string()),
+            supports_snapshot: true,
+            dark: Some(true),
+            supports_compression: false,
+            initial_attach_size: None,
+        },
+    )
+    .await;
+    send_ctrl(&mut ws, ClientControl::ShutdownServer).await;
+    send_ctrl(&mut ws, ClientControl::RequestNewLocalWindow).await;
+    send_ctrl(
+        &mut ws,
+        ClientControl::ResizeTab {
+            tab_id: tab_id.clone(),
+            cols: 110,
+            rows: 32,
+            cell_w_px: 8,
+            cell_h_px: 16,
+            reason: ResizeReason::DesktopFocus,
+        },
+    )
+    .await;
+    send_ctrl(&mut ws, ClientControl::Ping { nonce: 202 }).await;
+
+    let ctrls = collect_until_pong(&mut ws, 202).await;
+    assert!(
+        ctrls
+            .iter()
+            .any(|c| matches!(c, ServerControl::Welcome { is_local: false, .. }))
+    );
+    let forbidden_count = ctrls
+        .iter()
+        .filter(|c| matches!(c, ServerControl::Error { code, .. } if code == "forbidden"))
+        .count();
+    assert_eq!(
+        forbidden_count, 2,
+        "password WS claiming LocalDesktop must reject ShutdownServer & RequestNewLocalWindow; got {ctrls:?}"
+    );
+    assert!(!mgr.is_shutting_down());
+    let tab = mgr.tab_session(&tab_id).expect("tab exists");
+    assert_eq!(
+        (tab.size().cols, tab.size().rows),
+        (110, 32),
+        "password WS downgraded to RemoteDesktop must still permit DesktopFocus resize"
+    );
+
+    let _ = ws.close(None).await;
+    handle.shutdown();
+    mgr.shutdown();
+}
+
+#[tokio::test]
 async fn test_static_web_assets_gzip_and_dorat_web_dir_traversal_guard() {
     // Hold env lock for static-asset tests so embedded & DORAT_WEB_DIR checks never race.
     let _lock = WEB_ENV_LOCK.lock().await;

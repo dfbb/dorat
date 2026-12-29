@@ -189,6 +189,7 @@ unsafe extern "C" fn pull_reader_read(
 pub struct SnapshotRestore {
     decoder: Option<sys::GhosttySnapshotDecoder>,
     terminal: Terminal,
+    expected_terminal_id: u64,
     reader_state: Pin<Box<PullReaderState>>,
 }
 
@@ -256,9 +257,11 @@ impl SnapshotRestore {
                         return Err(e);
                     }
                 };
+                let expected_terminal_id = terminal.instance_id;
                 Ok(Self {
                     decoder: Some(dec),
                     terminal,
+                    expected_terminal_id,
                     reader_state,
                 })
             }
@@ -289,6 +292,10 @@ impl SnapshotRestore {
         let Some(dec) = self.decoder else {
             return Ok(true);
         };
+        if self.terminal.instance_id != self.expected_terminal_id {
+            self.finish_history();
+            return Err(VtError::Code(sys::GHOSTTY_INVALID_VALUE));
+        }
         if !chunk.is_empty() {
             self.reader_state.as_mut().get_mut().buf.extend(chunk);
         }
@@ -324,6 +331,7 @@ impl SnapshotRestore {
         // SAFETY: `self.decoder` is already None; we swap a null Terminal into self before Drop.
         let empty = Terminal {
             raw: ptr::null_mut(),
+            instance_id: 0,
             cb_state: Box::pin(crate::terminal::CallbackState {
                 cols: 0,
                 rows: 0,
@@ -333,6 +341,8 @@ impl SnapshotRestore {
                 on_event: None,
             }),
             selection_anchor: None,
+            anchors: Vec::new(),
+            next_anchor_gen: 1,
         };
         std::mem::replace(&mut self.terminal, empty)
     }

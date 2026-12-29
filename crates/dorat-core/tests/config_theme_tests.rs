@@ -1662,3 +1662,73 @@ fn test_web_theme_payload_and_protocol_sync() {
     let changed_frame = WireFrame::server_control(&changed).unwrap();
     assert_eq!(changed_frame.parse_server_control().unwrap(), Some(changed));
 }
+
+#[test]
+fn test_macos_option_as_alt_config_bool_string_canonical_write_and_local_only() {
+    use dorat_core::config::MacosOptionAsAlt;
+    use dorat_core::protocol::RemoteHostConfig;
+
+    assert_eq!(Config::default().macos_option_as_alt, MacosOptionAsAlt::Left);
+
+    for (raw_val, expected) in [
+        ("false", MacosOptionAsAlt::False),
+        ("true", MacosOptionAsAlt::True),
+        ("\"false\"", MacosOptionAsAlt::False),
+        ("\"true\"", MacosOptionAsAlt::True),
+        ("\"left\"", MacosOptionAsAlt::Left),
+        ("\"right\"", MacosOptionAsAlt::Right),
+    ] {
+        let toml_src = format!("macos_option_as_alt = {raw_val}\n");
+        let (cfg, warns) = parse_config_lenient(&toml_src);
+        assert!(warns.is_empty(), "val={raw_val} warns={warns:?}");
+        assert_eq!(cfg.macos_option_as_alt, expected, "lenient val={raw_val}");
+
+        let serde_cfg: Config = toml::from_str(&toml_src).expect("serde Config");
+        assert_eq!(
+            serde_cfg.macos_option_as_alt, expected,
+            "serde val={raw_val}"
+        );
+    }
+
+    let (bad_cfg, bad_warns) = parse_config_lenient("macos_option_as_alt = \"both\"\n");
+    assert_eq!(bad_cfg.macos_option_as_alt, MacosOptionAsAlt::Left);
+    assert!(bad_warns.iter().any(|w| w.key == "macos_option_as_alt"));
+
+    let serialized = toml::to_string(&Config {
+        macos_option_as_alt: MacosOptionAsAlt::Right,
+        ..Config::default()
+    })
+    .unwrap();
+    assert!(serialized.contains("macos_option_as_alt = \"right\""));
+
+    let tmp = TempDir::new("macos-opt-alt");
+    let cfg_path = tmp.path().join("config.toml");
+    update_config_in_place_batch(&cfg_path, &Config::default(), &[]).unwrap();
+    let written = fs::read_to_string(&cfg_path).unwrap();
+    assert!(
+        written.contains("macos_option_as_alt = \"left\""),
+        "expected canonical string default in:\n{written}"
+    );
+
+    // Existing TOML boolean macos_option_as_alt is normalized to canonical string on in-place save.
+    let bool_path = tmp.path().join("bool-opt.toml");
+    fs::write(&bool_path, "macos_option_as_alt = true\n").unwrap();
+    update_config_in_place_batch(&bool_path, &Config::default(), &[]).unwrap();
+    let normalized = fs::read_to_string(&bool_path).unwrap();
+    assert!(
+        normalized.contains("macos_option_as_alt = \"true\""),
+        "expected boolean normalized to string in:\n{normalized}"
+    );
+    let bool_false_path = tmp.path().join("bool-opt-false.toml");
+    fs::write(&bool_false_path, "macos_option_as_alt = false\n").unwrap();
+    update_config_in_place_batch(&bool_false_path, &Config::default(), &[]).unwrap();
+    let normalized_false = fs::read_to_string(&bool_false_path).unwrap();
+    assert!(
+        normalized_false.contains("macos_option_as_alt = \"false\""),
+        "expected boolean false normalized to string in:\n{normalized_false}"
+    );
+
+    // Must not belong to RemoteHostConfig.
+    let host_json = serde_json::to_string(&RemoteHostConfig::default()).unwrap();
+    assert!(!host_json.contains("macos_option_as_alt"));
+}

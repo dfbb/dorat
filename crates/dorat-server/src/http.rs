@@ -25,8 +25,8 @@ use dorat_core::fixed_url::{
     LIVECODES_BASE_URL, LIVECODES_GH_PAGES_SANDBOX_ORIGIN, LIVECODES_SANDBOX_ORIGIN,
 };
 use dorat_core::protocol::{
-    ClientControl, ClientKind, MAX_FRAME_LEN, ProtocolError, WireFrame, decode_wire_packet,
-    encode_wire_packet, try_encode_frame,
+    ClientKind, MAX_FRAME_LEN, ProtocolError, WireFrame, decode_wire_packet, encode_wire_packet,
+    try_encode_frame,
 };
 use dorat_core::security::{
     AuthResult, REMOTE_PASSWORD_HEADER, SecurityError, TrustedProxy, canonical_ip,
@@ -257,7 +257,9 @@ impl RemoteRequestPipeline {
         // Register remote client BEFORE returning 101 so concurrent logout/password rotation
         // cannot miss this connection between handshake and stream handoff.
         let session_token = ws_auth.session_token();
-        let (client_id, outbound) = self.manager.register_client(false, session_token.clone());
+        let (client_id, outbound) = self
+            .manager
+            .register_ws_client(ws_auth.client_kind(), session_token.clone());
 
         #[cfg(test)]
         if let Some(ref hook) = self.after_ws_auth {
@@ -1498,7 +1500,6 @@ async fn drive_websocket_session_with_timeouts<S>(
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<WsCtrlMsg>(8);
     let idle_timed_out = Arc::new(AtomicBool::new(false));
 
-    let auth_kind = ws_auth.client_kind();
     let session_token = ws_auth.session_token();
     let writer_mgr = Arc::clone(&manager);
     let writer_http_shutting_down = Arc::clone(&http_shutting_down);
@@ -1692,7 +1693,6 @@ async fn drive_websocket_session_with_timeouts<S>(
                         match decode_wire_packet(&data) {
                             Ok(frames) => {
                                 for frame in frames {
-                                    let frame = enforce_ws_client_kind(frame, auth_kind);
                                     if let Err(e) = manager.process_client_frame(client_id, frame).await {
                                         tracing::debug!(client_id, error = %e, "error handling WS frame");
                                     }
@@ -1800,44 +1800,6 @@ pub fn select_server_close_frame(
         code: CloseCode::Policy,
         reason: "disconnected by server".into(),
     }
-}
-
-/// Prevents cookie-authenticated browser clients from claiming `RemoteDesktop` or
-/// `LocalDesktop` in their `Hello` handshake.
-fn enforce_ws_client_kind(frame: WireFrame, auth_kind: ClientKind) -> WireFrame {
-    if auth_kind != ClientKind::Web {
-        return frame;
-    }
-    if let WireFrame::ControlJson(ref raw) = frame
-        && let Ok(ClientControl::Hello {
-            protocol_version,
-            client_kind,
-            vt_build_id,
-            supports_snapshot,
-            dark,
-            supports_compression,
-            initial_attach_size,
-        }) = serde_json::from_str::<ClientControl>(raw)
-        && client_kind != ClientKind::Web
-    {
-        tracing::warn!(
-            requested = ?client_kind,
-            "cookie-authenticated WebSocket client attempted to claim non-Web ClientKind; clamping to Web"
-        );
-        let clamped = ClientControl::Hello {
-            protocol_version,
-            client_kind: ClientKind::Web,
-            vt_build_id,
-            supports_snapshot,
-            dark,
-            supports_compression,
-            initial_attach_size,
-        };
-        if let Ok(rewritten) = WireFrame::client_control(&clamped) {
-            return rewritten;
-        }
-    }
-    frame
 }
 
 fn handle_static_asset(
@@ -2089,6 +2051,8 @@ async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+
+    use dorat_core::protocol::ClientControl;
 
     use super::*;
     use crate::manager::ServerOpts;

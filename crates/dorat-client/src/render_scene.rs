@@ -562,6 +562,14 @@ pub struct SceneRenderOpts {
     pub scroll_offset_px: f32,
     /// Multiplier applied to tab status icon animation step durations (`1` = normal, `2` = Saver).
     pub status_anim_scale: u64,
+    /// Transient in-window toast for `ReloadConfig` (`(message, is_error)`).
+    pub reload_toast: Option<(String, bool)>,
+    /// Virtual cursor position in viewport cell coords when **Selection Mode** is active.
+    pub selection_mode_cursor: Option<(u16, u16)>,
+    /// Whether **Selection Mode** badge should be rendered.
+    pub selection_mode_active: bool,
+    /// Visible search match highlights in viewport cell coordinates: `(start_col, end_col, vp_row, is_current)`.
+    pub search_highlights: Vec<(u16, u16, u16, bool)>,
 }
 
 impl Default for SceneRenderOpts {
@@ -576,6 +584,10 @@ impl Default for SceneRenderOpts {
             cursor_alpha: 1.0,
             scroll_offset_px: 0.0,
             status_anim_scale: 1,
+            reload_toast: None,
+            selection_mode_cursor: None,
+            selection_mode_active: false,
+            search_highlights: Vec::new(),
         }
     }
 }
@@ -806,7 +818,11 @@ pub fn build_scene_with_opts(
         None
     };
 
-    let suppress_terminal_preedit = chrome.modal.is_some() || chrome.inline_tab_rename.is_some();
+    let suppress_terminal_preedit = chrome.modal.is_some()
+        || chrome.inline_tab_rename.is_some()
+        || chrome.context_menu.is_some()
+        || chrome.search_bar.as_ref().is_some_and(|sb| sb.focused)
+        || opts.selection_mode_active;
     let effective_terminal_preedit = if suppress_terminal_preedit {
         None
     } else {
@@ -877,6 +893,140 @@ pub fn build_scene_with_opts(
         font_metrics,
     };
 
+    if let Some(sb) = &chrome.search_bar {
+        let mut layer = OverlayLayer {
+            clip_rect: Some(RectF::new(
+                sb.rect.x - 1.0,
+                sb.rect.y - 1.0,
+                sb.rect.w + 2.0,
+                sb.rect.h + 2.0,
+            )),
+            ..OverlayLayer::default()
+        };
+        let border_color = if sb.has_error {
+            palette.danger.to_f32_rgba(0.95)
+        } else if sb.focused {
+            palette.accent.to_f32_rgba(0.9)
+        } else {
+            palette.border.to_f32_rgba(0.8)
+        };
+        layer.quads.push(QuadInstance {
+            x: sb.rect.x - 1.0,
+            y: sb.rect.y - 1.0,
+            w: sb.rect.w + 2.0,
+            h: sb.rect.h + 2.0,
+            color: border_color,
+            radius: 7.0,
+        });
+        layer.quads.push(QuadInstance {
+            x: sb.rect.x,
+            y: sb.rect.y,
+            w: sb.rect.w,
+            h: sb.rect.h,
+            color: palette.bar_bg.to_f32_rgba(0.96),
+            radius: 6.0,
+        });
+        let caret = emit_text_field(
+            sb.input_rect,
+            &sb.field,
+            sb.focused,
+            palette,
+            &ui,
+            &mut layer.quads,
+            &mut layer.ui_texts,
+        );
+        if sb.focused {
+            ime_cursor_rect = Some(caret);
+        }
+        let scale = 0.78_f32;
+        let line_h = ui.cell_h * scale;
+        let count_x = sb.input_rect.right() + 4.0;
+        let count_max_w = (sb.case_rect.x - count_x - 4.0).max(0.0);
+        layer.ui_texts.push(UiTextRun {
+            x: count_x,
+            y: sb.rect.y + ((sb.rect.h - line_h) * 0.5).max(0.0),
+            max_w: count_max_w,
+            line_h,
+            text: sb.count_label.clone(),
+            color: if sb.has_error {
+                palette.danger.to_f32_rgba(1.0)
+            } else {
+                palette.fg_muted.to_f32_rgba(1.0)
+            },
+            bold: false,
+            scale,
+            ellipsis: true,
+            scroll_x: 0.0,
+        });
+        for (rect, label, active) in [
+            (sb.case_rect, "Aa", sb.case_sensitive),
+            (sb.regex_rect, ".*", sb.regex_mode),
+            (sb.close_rect, "×", false),
+        ] {
+            if active {
+                layer.quads.push(QuadInstance {
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w,
+                    h: rect.h,
+                    color: palette.accent.to_f32_rgba(0.28),
+                    radius: 4.0,
+                });
+            }
+            let tw = ui.font_metrics.measure_text(label, active, scale);
+            layer.ui_texts.push(UiTextRun {
+                x: rect.x + ((rect.w - tw) * 0.5).max(0.0),
+                y: rect.y + ((rect.h - line_h) * 0.5).max(0.0),
+                max_w: rect.w,
+                line_h,
+                text: label.to_string(),
+                color: if active {
+                    palette.accent.to_f32_rgba(1.0)
+                } else {
+                    palette.fg.to_f32_rgba(0.9)
+                },
+                bold: active,
+                scale,
+                ellipsis: false,
+                scroll_x: 0.0,
+            });
+        }
+        overlay_layers.push(layer);
+    }
+
+    if opts.selection_mode_active {
+        let label = "SELECTION";
+        let scale = 0.78_f32;
+        let text_w = ui.font_metrics.measure_text(label, true, scale);
+        let pill_w = text_w + 16.0;
+        let line_h = ui.cell_h * scale;
+        let pill_h = (line_h + 8.0).max(20.0);
+        let pill_x = (vp.right() - pill_w - 10.0).max(vp.x + 4.0);
+        let pill_y = (vp.bottom() - pill_h - 10.0).max(vp.y + 4.0);
+        let mut layer = OverlayLayer::default();
+        layer.quads.push(QuadInstance {
+            x: pill_x,
+            y: pill_y,
+            w: pill_w,
+            h: pill_h,
+            color: palette.accent.to_f32_rgba(0.92),
+            radius: 5.0,
+        });
+        layer.ui_texts.push(UiTextRun {
+            x: pill_x + 8.0,
+            y: pill_y + ((pill_h - line_h) * 0.5).max(0.0),
+            max_w: text_w + 2.0,
+            line_h,
+            text: label.to_string(),
+            color: palette.bar_bg.to_f32_rgba(1.0),
+            bold: true,
+            scale,
+            ellipsis: false,
+            scroll_x: 0.0,
+        });
+        overlay_layers.push(layer);
+    }
+
     emit_chrome(
         &chrome,
         palette,
@@ -904,6 +1054,79 @@ pub fn build_scene_with_opts(
 
     if let Some(menu) = &chrome.context_menu {
         emit_context_menu(menu, palette, &ui, &mut overlay_layers);
+    }
+
+    if !opts.search_highlights.is_empty() {
+        let s = grid.scale.max(1.0);
+        let cw = grid.cell_w_px / s;
+        let ch = grid.cell_h_px / s;
+        let ox = grid.origin_x_px / s;
+        let oy = grid.origin_y_px / s + scroll_y_px / s;
+        for &(sc, ec, row, is_current) in &opts.search_highlights {
+            let color = palette.accent.to_f32_rgba(if is_current { 0.45 } else { 0.22 });
+            terminal_overlay_quads.push(QuadInstance {
+                x: ox + f32::from(sc) * cw,
+                y: oy + f32::from(row) * ch,
+                w: f32::from(ec.saturating_sub(sc) + 1) * cw,
+                h: ch,
+                color,
+                radius: 2.0,
+            });
+        }
+    }
+
+    if let Some((col, row)) = opts.selection_mode_cursor {
+        let s = grid.scale.max(1.0);
+        let cw = grid.cell_w_px / s;
+        let ch = grid.cell_h_px / s;
+        let cx = grid.origin_x_px / s + f32::from(col) * cw;
+        let cy = grid.origin_y_px / s + f32::from(row) * ch + scroll_y_px / s;
+        let accent = palette.accent.to_f32_rgba(0.95);
+        let t = 2.0_f32;
+        terminal_overlay_quads.push(QuadInstance { x: cx, y: cy, w: cw, h: t, color: accent, radius: 0.0 });
+        terminal_overlay_quads.push(QuadInstance { x: cx, y: cy + ch - t, w: cw, h: t, color: accent, radius: 0.0 });
+        terminal_overlay_quads.push(QuadInstance { x: cx, y: cy, w: t, h: ch, color: accent, radius: 0.0 });
+        terminal_overlay_quads.push(QuadInstance { x: cx + cw - t, y: cy, w: t, h: ch, color: accent, radius: 0.0 });
+    }
+
+    if let Some((msg, is_error)) = &opts.reload_toast {
+        let scale = 0.85_f32;
+        let max_w = (chrome.win_w - 40.0).max(80.0);
+        let text_w = ui
+            .font_metrics
+            .measure_text(msg, false, scale)
+            .min(max_w - 24.0);
+        let pill_w = (text_w + 24.0).clamp(80.0, max_w);
+        let line_h = ui.cell_h * scale;
+        let pill_h = (line_h + 14.0).max(28.0);
+        let pill_x = ((chrome.win_w - pill_w) * 0.5).max(8.0);
+        let pill_y = (chrome.win_h - pill_h - 16.0).max(chrome.terminal_viewport.y + 8.0);
+        let mut layer = OverlayLayer::default();
+        layer.quads.push(QuadInstance {
+            x: pill_x,
+            y: pill_y,
+            w: pill_w,
+            h: pill_h,
+            color: palette.bar_bg.to_f32_rgba(0.95),
+            radius: 8.0,
+        });
+        layer.ui_texts.push(UiTextRun {
+            x: pill_x + 12.0,
+            y: pill_y + ((pill_h - line_h) * 0.5).max(0.0),
+            max_w: (pill_w - 24.0).max(0.0),
+            line_h,
+            text: msg.clone(),
+            color: if *is_error {
+                palette.danger.to_f32_rgba(1.0)
+            } else {
+                palette.fg.to_f32_rgba(1.0)
+            },
+            bold: false,
+            scale,
+            ellipsis: true,
+            scroll_x: 0.0,
+        });
+        overlay_layers.push(layer);
     }
 
     SceneFrame {
@@ -2237,9 +2460,10 @@ fn emit_chrome(
         );
     }
 
-    // Popover panel (Workspace popover or legacy Settings popover)
+    // Popover panel (Workspace popover, SSH popover, or legacy Settings popover)
     if let Some(pop) = &chrome.popover {
-        overlay_quads.push(QuadInstance {
+        let mut pop_layer = OverlayLayer::default();
+        pop_layer.quads.push(QuadInstance {
             x: pop.rect.x - 1.0,
             y: pop.rect.y - 1.0,
             w: pop.rect.w + 2.0,
@@ -2247,7 +2471,7 @@ fn emit_chrome(
             color: palette.border.to_f32_rgba(0.85),
             radius: 9.0,
         });
-        overlay_quads.push(QuadInstance {
+        pop_layer.quads.push(QuadInstance {
             x: pop.rect.x,
             y: pop.rect.y,
             w: pop.rect.w,
@@ -2264,7 +2488,7 @@ fn emit_chrome(
             true,
             0.95,
             ui,
-            overlay_ui_texts,
+            &mut pop_layer.ui_texts,
         );
         let notice_step = (ui.cell_h * 0.82 + 5.0).round().max(18.0);
         let mut ny = pop.rect.y + (ui.cell_h + 12.5).round().max(28.0);
@@ -2278,7 +2502,7 @@ fn emit_chrome(
                 false,
                 0.82,
                 ui,
-                overlay_ui_texts,
+                &mut pop_layer.ui_texts,
             );
             ny += notice_step;
         }
@@ -2288,11 +2512,12 @@ fn emit_chrome(
                 palette,
                 5.0,
                 ui,
-                overlay_quads,
-                overlay_ui_texts,
-                overlay_icons,
+                &mut pop_layer.quads,
+                &mut pop_layer.ui_texts,
+                &mut pop_layer.icons,
             );
         }
+        overlay_layers.push(pop_layer);
     }
 }
 

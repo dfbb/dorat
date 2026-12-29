@@ -315,6 +315,8 @@ fn test_transitions_and_fold_actions_return_host_effects_without_executing() {
         ClientAction::MinimizeWindow,
         ClientAction::OpenNewWindow,
         ClientAction::CloseWindow,
+        ClientAction::NextWindow,
+        ClientAction::ToggleFullscreen,
         ClientAction::QuitAllDone,
     ]);
     assert_eq!(
@@ -330,6 +332,8 @@ fn test_transitions_and_fold_actions_return_host_effects_without_executing() {
             HostEffect::MinimizeWindow,
             HostEffect::OpenNewWindow,
             HostEffect::CloseWindow,
+            HostEffect::NextWindow,
+            HostEffect::ToggleFullscreen,
             HostEffect::QuitApp,
         ]
     );

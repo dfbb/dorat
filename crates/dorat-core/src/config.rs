@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -440,6 +441,85 @@ fn default_minimum_contrast() -> f32 {
     DEFAULT_MINIMUM_CONTRAST
 }
 
+/// Controls whether macOS Option keys encode Meta/Alt (`ESC` prefix) for terminal input.
+/// Local client preference only (excluded from `RemoteHostConfig`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MacosOptionAsAlt {
+    False,
+    True,
+    #[default]
+    Left,
+    Right,
+}
+
+impl MacosOptionAsAlt {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::False => "false",
+            Self::True => "true",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "false" => Some(Self::False),
+            "true" => Some(Self::True),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for MacosOptionAsAlt {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for MacosOptionAsAlt {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct MacosOptionAsAltVisitor;
+
+        impl serde::de::Visitor<'_> for MacosOptionAsAltVisitor {
+            type Value = MacosOptionAsAlt;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a boolean or one of 'false', 'true', 'left', 'right'")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(if value {
+                    MacosOptionAsAlt::True
+                } else {
+                    MacosOptionAsAlt::False
+                })
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                MacosOptionAsAlt::parse(value).ok_or_else(|| {
+                    E::custom(format!(
+                        "expected 'false', 'true', 'left', 'right', or a boolean, got '{value}'"
+                    ))
+                })
+            }
+        }
+
+        deserializer.deserialize_any(MacosOptionAsAltVisitor)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -469,6 +549,8 @@ pub struct Config {
     pub cursor_blink: CursorBlinkMode,
     #[serde(default = "default_true")]
     pub smooth_scroll: bool,
+    #[serde(default)]
+    pub macos_option_as_alt: MacosOptionAsAlt,
     pub history: HistoryConfig,
     #[serde(default)]
     pub notifications: NotificationsConfig,
@@ -507,6 +589,7 @@ impl Default for Config {
             cursor_style: CursorStyleConfig::default(),
             cursor_blink: CursorBlinkMode::default(),
             smooth_scroll: true,
+            macos_option_as_alt: MacosOptionAsAlt::default(),
             history: HistoryConfig::default(),
             notifications: NotificationsConfig::default(),
             tasks: TaskDetectionConfig::default(),
@@ -982,6 +1065,28 @@ pub fn parse_config_lenient(text: &str) -> (Config, Vec<ConfigWarning>) {
                 Some(b) => cfg.smooth_scroll = b,
                 None => push_warn(&mut warnings, "smooth_scroll", "expected a boolean"),
             },
+            "macos_option_as_alt" => match val {
+                TomlValue::Boolean(b) => {
+                    cfg.macos_option_as_alt = if *b {
+                        MacosOptionAsAlt::True
+                    } else {
+                        MacosOptionAsAlt::False
+                    };
+                }
+                TomlValue::String(s) => match MacosOptionAsAlt::parse(s) {
+                    Some(mode) => cfg.macos_option_as_alt = mode,
+                    None => push_warn(
+                        &mut warnings,
+                        "macos_option_as_alt",
+                        "expected 'false', 'true', 'left', 'right', or a boolean",
+                    ),
+                },
+                _ => push_warn(
+                    &mut warnings,
+                    "macos_option_as_alt",
+                    "expected 'false', 'true', 'left', 'right', or a boolean",
+                ),
+            },
             "history" => match val.as_table() {
                 Some(history_table) => {
                     parse_history_lenient(history_table, &mut cfg.history, &mut warnings);
@@ -1275,7 +1380,24 @@ fn parse_keybindings_lenient(
     keybindings: &mut KeybindingsConfig,
     warnings: &mut Vec<ConfigWarning>,
 ) {
+    let mut explicit = BTreeMap::new();
+    let mut legacy_reset: Option<Option<KeyBinding>> = None;
+
     for (key, val) in table {
+        if key == "reset_terminal" {
+            match val.as_str() {
+                Some(s) => match KeyBinding::parse(s) {
+                    Ok(parsed) => legacy_reset = Some(parsed),
+                    Err(msg) => push_warn(warnings, "keybindings.reset_terminal", msg),
+                },
+                None => push_warn(
+                    warnings,
+                    "keybindings.reset_terminal",
+                    "expected a shortcut string",
+                ),
+            }
+            continue;
+        }
         let Some(action) = KeyActionId::from_toml_key(key) else {
             push_warn(
                 warnings,
@@ -1286,7 +1408,9 @@ fn parse_keybindings_lenient(
         };
         match val.as_str() {
             Some(s) => match KeyBinding::parse(s) {
-                Ok(parsed) => keybindings.set(action, parsed),
+                Ok(parsed) => {
+                    explicit.insert(action, parsed);
+                }
                 Err(msg) => push_warn(warnings, format!("keybindings.{key}"), msg),
             },
             None => push_warn(
@@ -1296,6 +1420,10 @@ fn parse_keybindings_lenient(
             ),
         }
     }
+
+    let is_macos = cfg!(target_os = "macos");
+    keybindings.bindings =
+        KeybindingsConfig::resolve_with_legacy(&explicit, legacy_reset, keybindings, is_macos);
 }
 
 fn parse_remote_lenient(
@@ -1586,6 +1714,18 @@ fn materialize_missing_defaults(doc: &mut DocumentMut, defaults: &Config) {
         "smooth_scroll",
         EditValue::from(defaults.smooth_scroll),
     );
+    insert_root_if_missing(
+        root,
+        "macos_option_as_alt",
+        EditValue::from(defaults.macos_option_as_alt.as_str()),
+    );
+    if let Some(b) = root.get("macos_option_as_alt").and_then(|v| v.as_bool()) {
+        set_table_value_preserving_decor(
+            root,
+            "macos_option_as_alt",
+            EditValue::from(if b { "true" } else { "false" }),
+        );
+    }
 
     // [history]
     insert_section_key_if_missing(
@@ -1719,9 +1859,46 @@ fn materialize_missing_defaults(doc: &mut DocumentMut, defaults: &Config) {
         remove_section_key_if_present(doc, "remote", legacy_key);
     }
 
-    // [keybindings] — strictly preserves existing keys (including explicit `""` unbound entries).
+    // [keybindings] — migrate legacy `reset_terminal` before materializing missing defaults,
+    // honoring explicit-binding precedence and strictly preserving existing keys (incl. `""`).
+    let (explicit_kb, legacy_reset) = {
+        let mut explicit = BTreeMap::new();
+        let mut legacy = None;
+        let collect = |k: &str, v: &EditValue, explicit: &mut BTreeMap<_, _>, legacy: &mut Option<_>| {
+            let Some(s) = v.as_str() else { return };
+            let Ok(parsed) = KeyBinding::parse(s) else { return };
+            if k == "reset_terminal" {
+                *legacy = Some(parsed);
+            } else if let Some(action) = KeyActionId::from_toml_key(k) {
+                explicit.insert(action, parsed);
+            }
+        };
+        if let Some(item) = doc.as_table().get("keybindings") {
+            if let Some(tbl) = item.as_table() {
+                for (k, it) in tbl.iter() {
+                    if let Some(v) = it.as_value() {
+                        collect(k, v, &mut explicit, &mut legacy);
+                    }
+                }
+            } else if let Some(inline) = item.as_inline_table() {
+                for (k, v) in inline.iter() {
+                    collect(k, v, &mut explicit, &mut legacy);
+                }
+            }
+        }
+        (explicit, legacy)
+    };
+    let resolved_kb = KeybindingsConfig::resolve_with_legacy(
+        &explicit_kb,
+        legacy_reset,
+        &defaults.keybindings,
+        cfg!(target_os = "macos"),
+    );
+    if legacy_reset.is_some() {
+        remove_section_key_if_present(doc, "keybindings", "reset_terminal");
+    }
     for action in KeyActionId::ALL {
-        let val = KeyBinding::format_toml_opt(defaults.keybindings.get(action));
+        let val = KeyBinding::format_toml_opt(resolved_kb.get(&action).copied().flatten());
         insert_section_key_if_missing(doc, "keybindings", action.toml_key(), EditValue::from(val));
     }
 }

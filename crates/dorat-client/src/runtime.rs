@@ -20,7 +20,7 @@ use dorat_core::config::{
 };
 use dorat_core::fixed_url::build_livecodes_fixed_url;
 use dorat_core::i18n::{Language, StrKey, t, tf};
-use dorat_core::keybindings::{KeyActionId, KeyCode, KeyMods};
+use dorat_core::keybindings::KeyMods;
 use dorat_core::power::PowerTier;
 use dorat_core::protocol::{
     ClientControl, ClientKind, MAX_WIRE_BATCH_FRAMES, ProtocolError, WireFrame,
@@ -31,19 +31,22 @@ use dorat_core::remote_store::{
 };
 use dorat_core::security::NormalizedRemoteUrl;
 use dorat_core::workspace::{TabId, WorkspaceId};
-use dorat_vt::{KeyInput, MouseInput, VtError};
+use dorat_vt::{KeyInput, Mods, VtError};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use thiserror::Error;
 use tokio::sync::{Notify, mpsc, watch};
 
-use crate::chrome::{HitTarget, PlatformChrome, ViewportGeometry};
+use crate::chrome::{PlatformChrome, ViewportGeometry};
 use crate::modals::RemoteStopReason;
 use crate::render_scene::{SceneFrame, UiFontMetrics};
 use crate::session_view::{ClientViewError, ViewEffects, WindowSessionView};
 use crate::transport::{
     ClientTransport, Endpoint, ReconnectPolicy, TransportError, TransportReceiver,
 };
-use crate::view_input::{FixedUrlResult, KeyDownInput, KeyOutcome, RuntimeOp, WindowCommand};
+use crate::view_input::{
+    AttachmentPayload, ClipboardPayload, FixedUrlResult, KeyDownInput, KeyOutcome,
+    PointerButtonEvent, PointerDirective, PointerScrollEvent, RuntimeOp, WindowCommand,
+};
 const CONFIG_RELOAD_DEBOUNCE: Duration = Duration::from_millis(200);
 const MAX_DIRECT_THEME_FILE_WATCHES: usize = 64;
 const REMOTE_RTT_POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -66,6 +69,7 @@ pub enum ClientAction {
     Redraw,
     OpenNewWindow,
     CopyClipboard(String),
+    RequestPaste { escaped: bool },
     Notify {
         tab_id: TabId,
         title: String,
@@ -77,6 +81,8 @@ pub enum ClientAction {
     Bell,
     OpenConfigFile(PathBuf),
     CloseWindow,
+    NextWindow,
+    ToggleFullscreen,
     QuitGuiOnly,
     QuitAllDone,
     ConfigChanged(Config),
@@ -108,6 +114,10 @@ impl fmt::Debug for ClientAction {
                 .debug_tuple("CopyClipboard")
                 .field(&"[REDACTED]")
                 .finish(),
+            Self::RequestPaste { escaped } => f
+                .debug_struct("RequestPaste")
+                .field("escaped", escaped)
+                .finish(),
             Self::Notify {
                 tab_id,
                 title,
@@ -128,6 +138,8 @@ impl fmt::Debug for ClientAction {
             Self::Bell => f.write_str("Bell"),
             Self::OpenConfigFile(path) => f.debug_tuple("OpenConfigFile").field(path).finish(),
             Self::CloseWindow => f.write_str("CloseWindow"),
+            Self::NextWindow => f.write_str("NextWindow"),
+            Self::ToggleFullscreen => f.write_str("ToggleFullscreen"),
             Self::QuitGuiOnly => f.write_str("QuitGuiOnly"),
             Self::QuitAllDone => f.write_str("QuitAllDone"),
             Self::ConfigChanged(cfg) => f.debug_tuple("ConfigChanged").field(cfg).finish(),
@@ -268,15 +280,6 @@ struct AttachmentJob {
     tab_id: TabId,
     conn_gen: u64,
     payload: AttachmentPayload,
-}
-
-enum AttachmentPayload {
-    DroppedFiles { paths: Vec<PathBuf> },
-    PastedImage {
-        raw_image_bytes: Vec<u8>,
-        filename_hint: String,
-    },
-    PastedDib { dib_bytes: Vec<u8> },
 }
 
 struct RuntimeShared {
@@ -731,15 +734,6 @@ impl ClientRuntime {
         }
     }
 
-    /// Updates the hovered UI chrome / popover target, bumping `dirty_gen` and waking GUI
-    /// ONLY when the hovered target actually changes.
-    pub fn set_hovered_target(&self, target: Option<HitTarget>) {
-        self.run_view_mutation(|view| {
-            let _ = view.set_hovered_target(target);
-            ((), ViewEffects::default())
-        });
-    }
-
     /// Drains all pending `ClientAction`s queued for the native GUI shell.
     pub fn poll_actions(&self) -> Vec<ClientAction> {
         let _ = self.tick_modal_timers_at(Instant::now());
@@ -794,14 +788,44 @@ impl ClientRuntime {
         ret
     }
 
-    /// Handles a clicked chrome, popover, modal, context-menu, or inline-rename `HitTarget`.
-    pub fn handle_hit_target(&self, target: HitTarget) {
-        self.run_view_mutation(|view| ((), view.handle_hit_target(target)));
-    }
-
     /// Executes a unified [`WindowCommand`] through `WindowSessionView` and `run_view_mutation`.
     pub fn execute(&self, cmd: WindowCommand) {
         self.run_view_mutation(|view| ((), view.execute(cmd)));
+    }
+
+    /// Handles a logical-point pointer button press under one lock.
+    pub fn pointer_down(&self, ev: PointerButtonEvent) -> PointerDirective {
+        self.run_view_mutation(|view| view.pointer_down(ev))
+    }
+
+    /// Handles a logical-point pointer move/drag under one lock.
+    pub fn pointer_move(&self, x_pt: f32, y_pt: f32, mods: Mods) -> PointerDirective {
+        self.run_view_mutation(|view| view.pointer_move(x_pt, y_pt, mods))
+    }
+
+    /// Handles a logical-point pointer button release under one lock.
+    pub fn pointer_up(&self, ev: PointerButtonEvent) -> PointerDirective {
+        self.run_view_mutation(|view| view.pointer_up(ev))
+    }
+
+    /// Handles modal, smooth, and discrete terminal wheel scrolling under one lock.
+    pub fn pointer_scroll(&self, ev: PointerScrollEvent) -> PointerDirective {
+        self.run_view_mutation(|view| view.pointer_scroll(ev))
+    }
+
+    /// Clears hover highlights and URL hand cursor when the pointer exits the window.
+    pub fn pointer_leave(&self) -> PointerDirective {
+        self.run_view_mutation(|view| view.pointer_leave())
+    }
+
+    /// Cancels active drags, `+` long-press, and terminal mouse capture (releasing selection drag).
+    pub fn pointer_cancel(&self) -> PointerDirective {
+        self.run_view_mutation(|view| view.pointer_cancel())
+    }
+
+    /// Executes an OS menu command under the single-lock focus priority gate.
+    pub fn execute_menu_command(&self, cmd: WindowCommand) {
+        self.run_view_mutation(|view| ((), view.execute_menu_command(cmd)));
     }
 
     /// Single-lock key dispatch combining shortcut recording, text-field capture, modal/menu
@@ -810,33 +834,62 @@ impl ClientRuntime {
         self.run_view_mutation(|view| view.handle_key_down(input))
     }
 
-    pub fn is_capturing_text_input(&self) -> bool {
-        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-        view.is_capturing_text_input()
+    /// Single-lock key release dispatch honoring suppressed keys and focus layers.
+    pub fn handle_key_up(&self, key_input: KeyInput) {
+        self.run_view_mutation(|view| ((), view.handle_key_up(key_input)));
     }
 
-    /// Returns `true` when any foreground modal, inline tab rename, or context menu is open.
-    pub fn has_open_modal(&self) -> bool {
-        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-        view.is_capturing_input_modal()
-    }
-
-    /// Returns `true` when the Settings shortcut recorder is actively waiting for a chord.
-    pub fn is_recording_shortcut(&self) -> bool {
-        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-        view.is_recording_shortcut()
-    }
-
-    /// Queries the active `KeybindingsConfig` for `(mods, key)`.
-    pub fn match_keybinding(&self, mods: KeyMods, key: KeyCode) -> Option<KeyActionId> {
-        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-        view.local_config.keybindings.match_binding(mods, key)
+    /// Single-lock macOS Option key dispatch that checks text capture and `macos_option_as_alt`
+    /// under the same lock as `handle_key_down`.
+    pub fn handle_key_down_with_option_meta(
+        &self,
+        mut input: KeyDownInput,
+        opt_left: bool,
+        opt_right: bool,
+        opt_key_input: Option<KeyInput>,
+    ) -> KeyOutcome {
+        self.run_view_mutation(|view| {
+            if opt_key_input.is_some()
+                && !view.is_capturing_text_input()
+                && !view.overlays.modal().is_open()
+                && match view.local_config.macos_option_as_alt {
+                    dorat_core::config::MacosOptionAsAlt::False => false,
+                    dorat_core::config::MacosOptionAsAlt::True => true,
+                    dorat_core::config::MacosOptionAsAlt::Left => opt_left,
+                    dorat_core::config::MacosOptionAsAlt::Right => opt_right && !opt_left,
+                }
+            {
+                input.key_input = opt_key_input;
+            }
+            view.handle_key_down(input)
+        })
     }
 
     /// Routes committed text / IME result text (`insertText:`, `WM_CHAR`, `GCS_RESULTSTR`).
     /// Returns `true` when consumed by an active text field or open modal (never leaking to PTY).
     pub fn handle_text_commit(&self, text: &str) -> bool {
         self.run_view_mutation(|view| (view.handle_text_commit(text), ViewEffects::default()))
+    }
+
+    /// Atomically routes committed text to focused UI text input, falling back to encoding
+    /// `fallback_key` to the active terminal session under the same `view` lock.
+    pub fn handle_text_commit_or_send_key(&self, text: &str, fallback_key: KeyInput) -> bool {
+        self.run_view_mutation(|view| {
+            if view.handle_text_commit(text) {
+                return (true, ViewEffects::default());
+            }
+            if view.is_blocking_terminal_input() {
+                return (false, ViewEffects::default());
+            }
+            let outbound = view.encode_key(fallback_key).into_iter().collect();
+            (
+                false,
+                ViewEffects {
+                    outbound,
+                    ..Default::default()
+                },
+            )
+        })
     }
 
     /// Routes IME composition preedit text (`setMarkedText:`, `GCS_COMPSTR`).
@@ -851,11 +904,18 @@ impl ClientRuntime {
         self.run_view_mutation(|view| (view.clear_text_preedit(), ViewEffects::default()))
     }
 
-    /// Routes pasted clipboard text (`Cmd/Ctrl+V`, `pasteClipboard:`).
-    /// Returns `true` when consumed by a focused text field or open modal (guaranteeing
-    /// password/modal pastes NEVER leak bytes into the background PTY).
-    pub fn handle_paste_text(&self, text: &str) -> bool {
-        self.run_view_mutation(|view| (view.handle_paste_text(text), ViewEffects::default()))
+    /// Routes clipboard paste and OS drag-drop payloads under one lock, enqueueing async
+    /// attachment I/O/uploads only when targeting the active terminal session.
+    pub fn handle_clipboard_paste(&self, payload: ClipboardPayload, escaped: bool) {
+        if let Some((tab_id, conn_gen, att)) =
+            self.run_view_mutation(|view| view.handle_clipboard_paste(payload, escaped))
+        {
+            let _ = self.attachment_tx.send(AttachmentJob {
+                tab_id,
+                conn_gen,
+                payload: att,
+            });
+        }
     }
 
     /// Returns the selected text from either the focused UI text field (never exposing
@@ -863,46 +923,6 @@ impl ClientRuntime {
     pub fn handle_copy_request(&self) -> Option<String> {
         let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
         view.handle_copy_request()
-    }
-
-    /// Unified keyboard dispatcher for shortcut recording, inline tab rename, open modals,
-    /// context menu navigation, popover dismissal, and all 24 configurable keybindings.
-    ///
-    /// Returns `true` when the key event was consumed by UI or a global shortcut (do NOT
-    /// forward to terminal PTY); returns `false` when it should proceed to terminal encoding.
-    pub fn handle_key_event(&self, mods: KeyMods, key: KeyCode, is_macos: bool) -> bool {
-        let outcome = self.handle_key_down(KeyDownInput {
-            mods,
-            key,
-            is_macos,
-            has_marked_text: false,
-            key_input: None,
-        });
-        !matches!(outcome, KeyOutcome::PassThrough | KeyOutcome::TextInput)
-    }
-
-    /// Routes mouse-wheel / trackpad scroll deltas (`delta_y_pt > 0` scrolls down) to open
-    /// scrollable modals BEFORE terminal hit-testing. Returns `true` when consumed by a modal.
-    pub fn handle_modal_scroll(&self, x_pt: f32, y_pt: f32, delta_y_pt: f32) -> bool {
-        self.run_view_mutation(|view| {
-            (
-                view.handle_modal_scroll(x_pt, y_pt, delta_y_pt),
-                ViewEffects::default(),
-            )
-        })
-    }
-
-    /// Resets hovered URL underline and hand cursor (e.g., on `mouseExited:` / `WM_MOUSELEAVE`).
-    pub fn clear_url_hover(&self) {
-        self.run_view_mutation(|view| {
-            (
-                (),
-                ViewEffects {
-                    actions: view.clear_url_hover(),
-                    ..Default::default()
-                },
-            )
-        });
     }
 
     /// Updates the enumerated system monospace fonts list (used by terminal `FontBrowser`).
@@ -951,27 +971,9 @@ impl ClientRuntime {
         });
     }
 
-    /// Enters inline double-click rename mode for `tab_id` inside its topbar tab pill.
-    pub fn begin_inline_tab_rename(&self, tab_id: &str) {
-        self.run_view_mutation(|view| {
-            let _ = view.begin_inline_tab_rename(tab_id);
-            ((), ViewEffects::default())
-        });
-    }
-
-    /// Opens the self-drawn tab right-click context menu (`New`, `Rename`, `Move to` -> Workspaces).
-    pub fn open_tab_context_menu(&self, tab_id: &str, x: f32, y: f32) -> bool {
-        self.run_view_mutation(|view| {
-            (
-                view.open_tab_context_menu(tab_id, x, y),
-                ViewEffects::default(),
-            )
-        })
-    }
-
     pub fn send_key(&self, input: KeyInput) {
         self.run_view_mutation(|view| {
-            if view.is_capturing_input_modal() {
+            if view.is_blocking_terminal_input() {
                 return ((), ViewEffects::default());
             }
             let outbound = view.encode_key(input).into_iter().collect();
@@ -985,47 +987,9 @@ impl ClientRuntime {
         });
     }
 
-    /// Encodes and sends a mouse event if terminal mouse reporting consumes it,
-    /// while collecting & forwarding all `ViewEffects.actions` (`SetCursorHand`,
-    /// `OpenExternalUrl`, `Redraw`, etc.) and waking the GUI event loop.
-    pub fn send_mouse(&self, input: MouseInput, view_px: (f32, f32), cell_px: (f32, f32)) -> bool {
-        self.run_view_mutation(|view| {
-            let effects = view.encode_mouse_with_effects(input, view_px, cell_px);
-            let sent = !self.outbound_tx.is_closed()
-                && effects
-                    .outbound
-                    .iter()
-                    .any(|f| matches!(f, WireFrame::PtyInput { .. }));
-            (sent, effects)
-        })
-    }
-
-    pub fn send_paste(&self, text: &str) {
-        self.run_view_mutation(|view| {
-            if view.is_capturing_input_modal() {
-                return ((), ViewEffects::default());
-            }
-            let outbound = view.encode_paste(text).into_iter().collect();
-            (
-                (),
-                ViewEffects {
-                    outbound,
-                    ..Default::default()
-                },
-            )
-        });
-    }
-
     pub fn copy_selection(&self) -> Option<String> {
         let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
         view.copy_selection()
-    }
-
-    pub fn on_scroll(&self, delta_lines: isize) {
-        self.run_view_mutation(|view| {
-            let _ = view.on_scroll(delta_lines);
-            ((), ViewEffects::default())
-        });
     }
 
     pub fn set_viewport_geometry(&self, geometry: ViewportGeometry) {
@@ -1092,119 +1056,7 @@ impl ClientRuntime {
         view.closed_tab_count
     }
 
-    // --- Track 1: `+` Long-Press & SSH Popover Public API ---
-
-    pub fn begin_new_tab_press(&self) -> bool {
-        self.run_view_mutation(|view| {
-            let started = view.begin_new_tab_press_at(Instant::now());
-            (
-                started,
-                ViewEffects {
-                    actions: vec![ClientAction::Redraw],
-                    ..Default::default()
-                },
-            )
-        })
-    }
-
-    pub fn update_new_tab_press_hover(&self, hit: Option<HitTarget>) -> bool {
-        self.run_view_mutation(|view| {
-            let changed = view.update_new_tab_press_hover(hit);
-            (
-                changed,
-                ViewEffects {
-                    actions: if changed {
-                        vec![ClientAction::Redraw]
-                    } else {
-                        Vec::new()
-                    },
-                    ..Default::default()
-                },
-            )
-        })
-    }
-
-    pub fn end_new_tab_press(&self, release_hit: HitTarget) -> bool {
-        self.run_view_mutation(|view| view.end_new_tab_press(release_hit))
-    }
-
-    pub fn cancel_new_tab_press(&self) -> bool {
-        self.run_view_mutation(|view| {
-            let cancelled = view.cancel_new_tab_press();
-            (
-                cancelled,
-                ViewEffects {
-                    actions: if cancelled {
-                        vec![ClientAction::Redraw]
-                    } else {
-                        Vec::new()
-                    },
-                    ..Default::default()
-                },
-            )
-        })
-    }
-
-    pub fn has_active_new_tab_press(&self) -> bool {
-        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-        view.new_tab_press.is_some()
-    }
-
-    // --- Track 3: Non-Blocking Attachment Drop & Clipboard Image Paste API ---
-
-    fn capture_attachment_target(&self) -> Option<(TabId, u64)> {
-        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-        if view.is_capturing_input_modal() {
-            return None;
-        }
-        let tab_id = view.viewed_tab_id.clone()?;
-        Some((tab_id, view.connection_gen()))
-    }
-
-    pub fn handle_dropped_files(&self, paths: Vec<PathBuf>) {
-        if paths.is_empty() {
-            return;
-        }
-        let Some((tab_id, conn_gen)) = self.capture_attachment_target() else {
-            return;
-        };
-        let _ = self.attachment_tx.send(AttachmentJob {
-            tab_id,
-            conn_gen,
-            payload: AttachmentPayload::DroppedFiles { paths },
-        });
-    }
-
-    pub fn handle_pasted_image(&self, raw_image_bytes: Vec<u8>, filename_hint: &str) {
-        if raw_image_bytes.is_empty() {
-            return;
-        }
-        let Some((tab_id, conn_gen)) = self.capture_attachment_target() else {
-            return;
-        };
-        let _ = self.attachment_tx.send(AttachmentJob {
-            tab_id,
-            conn_gen,
-            payload: AttachmentPayload::PastedImage {
-                raw_image_bytes,
-                filename_hint: filename_hint.to_string(),
-            },
-        });
-    }
-
-    pub fn handle_pasted_dib(&self, dib_bytes: Vec<u8>) {
-        if dib_bytes.is_empty() {
-            return;
-        }
-        let Some((tab_id, conn_gen)) = self.capture_attachment_target() else {
-            return;
-        };
-        let _ = self.attachment_tx.send(AttachmentJob {
-            tab_id,
-            conn_gen,
-            payload: AttachmentPayload::PastedDib { dib_bytes },
-        });
-    }
+    // --- Track 3: Non-Blocking Attachment Dir Override ---
 
     /// Overrides the local attachment save directory (intended for isolated integration tests
     /// so tests never touch host `/tmp/dorat-paste`).
@@ -1230,11 +1082,6 @@ impl ClientRuntime {
         view.power_tier()
     }
 
-    pub fn is_active_mouse_or_alt_screen(&self) -> bool {
-        let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
-        view.is_active_mouse_or_alt_screen()
-    }
-
     pub fn tab_has_exit_banner(&self, tab_id: &str) -> bool {
         let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
         view.tab_has_exit_banner(tab_id)
@@ -1248,40 +1095,6 @@ impl ClientRuntime {
     pub fn workspace_target_tab_has_exit_banner(&self, ws_id: &str) -> bool {
         let view = self.shared.view.lock().unwrap_or_else(|e| e.into_inner());
         view.workspace_target_tab_has_exit_banner(ws_id)
-    }
-
-    pub fn on_scroll_px(&self, delta_px: f32, cell_h_px: f32) -> bool {
-        self.run_view_mutation(|view| {
-            let changed = view.on_scroll_px(delta_px, cell_h_px);
-            (
-                changed,
-                ViewEffects {
-                    actions: if changed {
-                        vec![ClientAction::Redraw]
-                    } else {
-                        Vec::new()
-                    },
-                    ..Default::default()
-                },
-            )
-        })
-    }
-
-    pub fn on_scroll_wheel_smooth(&self, delta_px: f32, cell_h_px: f32) -> bool {
-        self.run_view_mutation(|view| {
-            let changed = view.on_scroll_wheel_smooth(delta_px, cell_h_px, Instant::now());
-            (
-                changed,
-                ViewEffects {
-                    actions: if changed {
-                        vec![ClientAction::Redraw]
-                    } else {
-                        Vec::new()
-                    },
-                    ..Default::default()
-                },
-            )
-        })
     }
 
     pub fn select_tab_index(&self, index: usize) {
@@ -1335,16 +1148,6 @@ impl ClientRuntime {
         if let Ok(f) = WireFrame::client_control(&ClientControl::RenameTab {
             tab_id: tab_id.as_ref().to_string(),
             custom_title: normalized,
-        }) {
-            let _ = self.outbound_tx.send(f);
-        }
-    }
-
-    pub fn reorder_tab(&self, workspace_id: WorkspaceId, tab_id: TabId, new_index: usize) {
-        if let Ok(f) = WireFrame::client_control(&ClientControl::ReorderTab {
-            workspace_id,
-            tab_id,
-            new_index,
         }) {
             let _ = self.outbound_tx.send(f);
         }
@@ -1598,6 +1401,45 @@ fn run_runtime_ops(
                     }
                 }
             }
+            RuntimeOp::ReloadConfig => {
+                let (dark_appearance, extra_theme_dirs) = {
+                    let view = shared.view.lock().unwrap_or_else(|e| e.into_inner());
+                    (view.dark_appearance, view.extra_theme_dirs().to_vec())
+                };
+                let res = match std::fs::read_to_string(config_path) {
+                    Ok(text) => {
+                        let (new_cfg, warnings) = dorat_core::config::parse_config_lenient(&text);
+                        match warnings
+                            .iter()
+                            .find(|w| w.key == "<syntax>" || w.key == "<file>")
+                            .map(|w| w.message.clone())
+                        {
+                            Some(msg) => Err(msg),
+                            None => dorat_core::theme::try_resolve_theme_spec(
+                                &new_cfg.theme,
+                                dark_appearance,
+                                &extra_theme_dirs,
+                            )
+                            .map(|theme| {
+                                let available =
+                                    dorat_core::theme::list_available_themes(&extra_theme_dirs);
+                                (new_cfg, theme, available)
+                            }),
+                        }
+                    }
+                    Err(e) => Err(format!("failed to read config file: {e}")),
+                };
+                let (eff, d) = shared.with_view_mut(|view| {
+                    let before = view.dirty_gen();
+                    let eff = view.apply_reload_config_resolved(res, Instant::now());
+                    (eff, view.dirty_gen() != before)
+                });
+                dirtied |= d;
+                for frame in eff.outbound {
+                    let _ = outbound_tx.send(frame);
+                }
+                all_actions.extend(eff.actions);
+            }
         }
     }
     dirtied
@@ -1731,7 +1573,7 @@ async fn run_attachment_worker_loop(
             let view = shared.view.lock().unwrap_or_else(|e| e.into_inner());
             let ok = view.connection_gen() == conn_gen
                 && view.viewed_tab_id.as_deref() == Some(tab_id.as_str())
-                && !view.is_capturing_input_modal();
+                && !view.is_blocking_terminal_input();
             (
                 ok,
                 view.is_remote,
@@ -2089,7 +1931,7 @@ async fn run_attachment_worker_loop(
                 let maybe_req_ids = shared.with_view_mut(|view| {
                     if view.connection_gen() != conn_gen
                         || view.viewed_tab_id.as_deref() != Some(tab_id.as_str())
-                        || view.is_capturing_input_modal()
+                        || view.is_blocking_terminal_input()
                     {
                         return None;
                     }
@@ -2138,7 +1980,7 @@ async fn run_attachment_worker_loop(
                 let maybe_req_id = shared.with_view_mut(|view| {
                     if view.connection_gen() != conn_gen
                         || view.viewed_tab_id.as_deref() != Some(tab_id.as_str())
-                        || view.is_capturing_input_modal()
+                        || view.is_blocking_terminal_input()
                     {
                         return None;
                     }
@@ -2181,7 +2023,7 @@ async fn run_attachment_worker_loop(
                         let maybe_req_id = shared.with_view_mut(|view| {
                             if view.connection_gen() != conn_gen
                                 || view.viewed_tab_id.as_deref() != Some(tab_id.as_str())
-                                || view.is_capturing_input_modal()
+                                || view.is_blocking_terminal_input()
                             {
                                 return None;
                             }
@@ -3473,7 +3315,7 @@ mod runtime_command_tests {
             frame.parse_client_control(),
             Ok(Some(ClientControl::QueryServerStatus))
         ));
-        assert!(rt.has_open_modal());
+        assert!(rt.shared.view.lock().unwrap().overlays.modal().is_open());
         assert!(rt.poll_actions().iter().any(|a| matches!(a, ClientAction::Redraw)));
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
 

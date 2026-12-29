@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use dorat_client::{
-    ChromeLayout, ChromeViewState, GlyphKind, GlyphRequest, IconAtlasKind, IconInstance,
+    ChromeLayout, GlyphKind, GlyphRequest, IconAtlasKind, IconInstance,
     OverlayLayer, PlatformChrome, QuadInstance, RectF, SceneFrame, SceneRenderOpts, SnappedGrid,
-    UiTextRun, build_scene, build_scene_with_opts, rasterize_procedural_mask,
+    UiTextRun, WindowSessionView, build_scene, build_scene_with_opts, rasterize_procedural_mask,
 };
 use dorat_core::{Rgb, is_nerd_font_symbol};
-use dorat_core::config::PowerSavingMode;
+use dorat_core::config::{Config, PowerSavingMode};
+use dorat_core::protocol::{ClientKind, ServerControl, WireFrame};
 use dorat_core::grid::ViewportTransform;
 use dorat_core::icons::{UiIconId, status_icon_frame_index, workspace_icon_index};
 use dorat_core::power::PowerPolicyState;
@@ -144,35 +145,42 @@ fn test_coretext_atlas_and_metal_iosurface_offscreen_render() {
 
     let win_w = 800.0_f32;
     let win_h = 520.0_f32;
-    let chrome_state = ChromeViewState {
-        workspaces: vec![Workspace {
-            id: "ws-1".to_string(),
-            name: Some("Dev".to_string()),
-            color: "#89b4fa".to_string(),
-            icon: "terminal".to_string(),
-            tab_ids: vec!["tab-1".to_string()],
-            last_active_tab_id: Some("tab-1".to_string()),
-        }],
-        active_workspace_id: Some("ws-1".to_string()),
-        tabs: vec![TabMeta {
-            id: "tab-1".to_string(),
-            workspace_id: "ws-1".to_string(),
-            title: "zsh".to_string(),
-            initial_title: None,
-            custom_title: None,
-            cwd: None,
-            shell: None,
-            attention: false,
-            agent_status: TabAgentStatus::None,
-            runtime_status: Default::default(),
-            exit_state: TabExitState::Running,
-            cols: 80,
-            rows: 25,
-        }],
-        active_tab_id: Some("tab-1".to_string()),
-        ..ChromeViewState::default()
-    };
-    let chrome = ChromeLayout::compute(PlatformChrome::MacOs, win_w, win_h, &chrome_state);
+    let mut chrome_view = WindowSessionView::new(ClientKind::LocalDesktop, Config::default(), true, None);
+    let _ = chrome_view.handle_server_frame(
+        WireFrame::server_control(&ServerControl::StateSnapshot {
+            workspaces: vec![Workspace {
+                id: "ws-1".to_string(),
+                name: Some("Dev".to_string()),
+                color: "#89b4fa".to_string(),
+                icon: "terminal".to_string(),
+                tab_ids: vec!["tab-1".to_string()],
+                last_active_tab_id: Some("tab-1".to_string()),
+            }],
+            tabs: vec![TabMeta {
+                id: "tab-1".to_string(),
+                workspace_id: "ws-1".to_string(),
+                title: "zsh".to_string(),
+                initial_title: None,
+                custom_title: None,
+                cwd: None,
+                shell: None,
+                attention: false,
+                agent_status: TabAgentStatus::None,
+                runtime_status: Default::default(),
+                exit_state: TabExitState::Running,
+                cols: 80,
+                rows: 25,
+            }],
+            tab_sizes: std::collections::BTreeMap::new(),
+            active_workspace_id: Some("ws-1".to_string()),
+            closed_tab_count: 0,
+        })
+        .unwrap(),
+    );
+    let chrome = chrome_view
+        .build_scene(PlatformChrome::MacOs, win_w, win_h, metrics.cell_w_pt(), metrics.cell_h_pt(), None)
+        .unwrap()
+        .chrome;
     assert!((chrome.topbar_rect.h - 36.0).abs() < 0.01);
 
     let scene = build_scene(
@@ -260,7 +268,10 @@ fn test_coretext_atlas_and_metal_iosurface_offscreen_render() {
     // 5. Verify desktop strictly 1:1 unscaled rendering (no font shrinking) & resize reallocation
     let small_w = 360.0_f32;
     let small_h = 220.0_f32;
-    let small_chrome = ChromeLayout::compute(PlatformChrome::MacOs, small_w, small_h, &chrome_state);
+    let small_chrome = chrome_view
+        .build_scene(PlatformChrome::MacOs, small_w, small_h, metrics.cell_w_pt(), metrics.cell_h_pt(), None)
+        .unwrap()
+        .chrome;
     let small_scene = build_scene(
         Some(&vt_frame),
         small_chrome,
@@ -361,7 +372,7 @@ fn test_metal_burst_deferral_signals_wake_and_presents_final_frame() {
 
     let win_w = 800.0_f32;
     let win_h = 520.0_f32;
-    let chrome = ChromeLayout::compute(PlatformChrome::MacOs, win_w, win_h, &ChromeViewState::default());
+    let chrome = ChromeLayout::initial(PlatformChrome::MacOs, win_w, win_h, Config::default().ui_font_size);
 
     let wake_count = Arc::new(AtomicUsize::new(0));
     let wake_cb: Arc<dyn Fn() + Send + Sync> = {
@@ -482,11 +493,11 @@ fn test_metal_renders_workspace_icons_from_atlas() {
 
     let win_w = 200.0_f32;
     let win_h = 80.0_f32;
-    let chrome = ChromeLayout::compute(
+    let chrome = ChromeLayout::initial(
         PlatformChrome::MacOs,
         win_w,
         win_h,
-        &ChromeViewState::default(),
+        Config::default().ui_font_size,
     );
     let scene = SceneFrame {
         win_w,
@@ -607,11 +618,11 @@ fn test_metal_overlay_layer_scissor_clipping_and_zero_area_skip() {
 
     let win_w = 240.0_f32;
     let win_h = 160.0_f32;
-    let chrome = ChromeLayout::compute(
+    let chrome = ChromeLayout::initial(
         PlatformChrome::MacOs,
         win_w,
         win_h,
-        &ChromeViewState::default(),
+        Config::default().ui_font_size,
     );
 
     let scene = SceneFrame {
@@ -797,11 +808,11 @@ fn test_metal_renders_ui_icons_from_atlas() {
 
     let win_w = 200.0_f32;
     let win_h = 80.0_f32;
-    let chrome = ChromeLayout::compute(
+    let chrome = ChromeLayout::initial(
         PlatformChrome::MacOs,
         win_w,
         win_h,
-        &ChromeViewState::default(),
+        Config::default().ui_font_size,
     );
 
     let scene = SceneFrame {
@@ -914,11 +925,11 @@ fn test_metal_renders_status_icons_from_atlas() {
 
     let win_w = 240.0_f32;
     let win_h = 80.0_f32;
-    let chrome = ChromeLayout::compute(
+    let chrome = ChromeLayout::initial(
         PlatformChrome::MacOs,
         win_w,
         win_h,
-        &ChromeViewState::default(),
+        Config::default().ui_font_size,
     );
 
     let working_f0 = status_icon_frame_index(TabAgentStatus::Working, 0).unwrap();
@@ -1227,11 +1238,11 @@ fn test_macos_jetbrains_mono_ligature_positive_and_negative_cache() {
 
     let win_w = 200.0_f32;
     let win_h = 100.0_f32;
-    let chrome = ChromeLayout::compute(
+    let chrome = ChromeLayout::initial(
         PlatformChrome::MacOs,
         win_w,
         win_h,
-        &ChromeViewState::default(),
+        Config::default().ui_font_size,
     );
     let scene = SceneFrame {
         win_w,
@@ -1496,11 +1507,11 @@ fn test_macos_bg_quads_and_powerline_seamless_offscreen() {
     let palette = derive_chrome_palette(&theme);
     let win_w = 400.0_f32;
     let win_h = 200.0_f32;
-    let chrome = ChromeLayout::compute(
+    let chrome = ChromeLayout::initial(
         PlatformChrome::MacOs,
         win_w,
         win_h,
-        &ChromeViewState::default(),
+        Config::default().ui_font_size,
     );
 
     let scene = build_scene_with_opts(
@@ -1843,11 +1854,11 @@ fn test_macos_dual_font_atlas_mixed_ui_banner_and_sprite_font_offscreen() {
 
     let win_w = 500.0_f32;
     let win_h = 300.0_f32;
-    let chrome = ChromeLayout::compute(
+    let chrome = ChromeLayout::initial(
         PlatformChrome::MacOs,
         win_w,
         win_h,
-        &ChromeViewState::default(),
+        Config::default().ui_font_size,
     );
     let scene = SceneFrame {
         win_w,
@@ -1951,11 +1962,11 @@ fn metal_terminal_scissor_clips_overscan_and_cursor_without_bleeding_topbar() {
     let win_w = 240.0_f32;
     let win_h = 160.0_f32;
     let vp = RectF::new(10.0, 40.0, 220.0, 110.0);
-    let chrome = ChromeLayout::compute(
+    let chrome = ChromeLayout::initial(
         PlatformChrome::MacOs,
         win_w,
         win_h,
-        &ChromeViewState::default(),
+        Config::default().ui_font_size,
     );
 
     let scene = SceneFrame {
@@ -2257,11 +2268,11 @@ fn metal_ui_text_run_shapes_jetbrains_mono_uniformly_and_proportional_natively()
             .expect("MetalRenderer::new_with_ui_font should succeed");
     let win_w = 320.0_f32;
     let win_h = 180.0_f32;
-    let chrome = ChromeLayout::compute(
+    let chrome = ChromeLayout::initial(
         PlatformChrome::MacOs,
         win_w,
         win_h,
-        &ChromeViewState::default(),
+        Config::default().ui_font_size,
     );
     let scene = SceneFrame {
         win_w,

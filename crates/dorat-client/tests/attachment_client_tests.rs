@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use dorat_client::{
-    ClientRuntime, Endpoint, PlatformChrome, ViewEffects, WindowCommand, WindowSessionView,
-    coalesce_outbound_frames, partition_outbound_for_send,
+    ClientRuntime, ClipboardPayload, Endpoint, KeyDownInput, PlatformChrome, ViewEffects,
+    WindowCommand, WindowSessionView, coalesce_outbound_frames, partition_outbound_for_send,
 };
 use dorat_core::attachment::{MAX_ATTACHMENT_BYTES, encode_rgba_to_png};
 use dorat_core::config::Config;
@@ -323,28 +323,48 @@ impl Drop for AttachmentTestHarness {
     }
 }
 
+fn runtime_has_open_modal(rt: &ClientRuntime) -> bool {
+    rt.prepare_scene(
+        PlatformChrome::MacOs,
+        1024.0,
+        680.0,
+        2.0,
+        8.0,
+        16.0,
+        None,
+        0,
+        None,
+        true,
+    )
+    .is_some_and(|p| p.scene.chrome.modal.is_some())
+}
+
 #[test]
 fn test_local_drop_files_and_pasted_image_dib_save_and_modal_block() {
     let h = AttachmentTestHarness::spawn("local", true, Some(MAX_ATTACHMENT_BYTES), false, false);
 
     // 1. Local file drop escapes paths with spaces and pastes to active tab without disconnecting.
-    h.runtime.handle_dropped_files(vec![
-        PathBuf::from("/tmp/hello world.txt"),
-        PathBuf::from("/tmp/plain.rs"),
-    ]);
+    h.runtime.handle_clipboard_paste(
+        ClipboardPayload::Files(vec![
+            PathBuf::from("/tmp/hello world.txt"),
+            PathBuf::from("/tmp/plain.rs"),
+        ]),
+        false,
+    );
     assert!(h.wait_for_pty_text("hello world.txt"));
     assert!(h.wait_for_pty_text("plain.rs"));
     assert_eq!(h.disconnect_count.load(Ordering::SeqCst), 0);
 
     // 2. Local image paste writes PNG to isolated paste_dir and pastes escaped path.
     h.runtime
-        .handle_pasted_image(sample_png_bytes(), "shot.png");
+        .handle_clipboard_paste(ClipboardPayload::Png(sample_png_bytes()), false);
     assert!(h.wait_for_pty_text(&h.paste_dir.to_string_lossy()));
     assert_eq!(h.disconnect_count.load(Ordering::SeqCst), 0);
 
     // 3. Local Win32 DIB paste decodes -> encodes PNG -> saves to paste_dir -> pastes path.
     let before_count = h.pty_inputs.lock().unwrap().len();
-    h.runtime.handle_pasted_dib(sample_dib_bytes());
+    h.runtime
+        .handle_clipboard_paste(ClipboardPayload::Dib(sample_dib_bytes()), false);
     let mut got_dib = false;
     for _ in 0..100 {
         if h.pty_inputs.lock().unwrap().len() > before_count {
@@ -359,8 +379,10 @@ fn test_local_drop_files_and_pasted_image_dib_save_and_modal_block() {
     // 4. Open modal blocks drop/paste into PTY.
     h.runtime.execute(WindowCommand::OpenSettings(None));
     let count_modal = h.pty_inputs.lock().unwrap().len();
-    h.runtime
-        .handle_dropped_files(vec![PathBuf::from("/tmp/blocked.txt")]);
+    h.runtime.handle_clipboard_paste(
+        ClipboardPayload::Files(vec![PathBuf::from("/tmp/blocked.txt")]),
+        false,
+    );
     std::thread::sleep(Duration::from_millis(80));
     assert_eq!(
         h.pty_inputs.lock().unwrap().len(),
@@ -373,11 +395,11 @@ fn test_local_drop_files_and_pasted_image_dib_save_and_modal_block() {
 fn test_remote_old_server_without_max_attachment_bytes_shows_notice_and_zero_frames() {
     let h = AttachmentTestHarness::spawn("remote-old", false, None, false, false);
     h.runtime
-        .handle_pasted_image(sample_png_bytes(), "shot.png");
+        .handle_clipboard_paste(ClipboardPayload::Png(sample_png_bytes()), false);
 
     let mut opened_notice = false;
     for _ in 0..100 {
-        if h.runtime.has_open_modal() {
+        if runtime_has_open_modal(&h.runtime) {
             opened_notice = true;
             break;
         }
@@ -403,7 +425,8 @@ fn test_remote_out_of_order_batch_pastes_in_original_order_and_never_disconnects
     std::fs::write(&f1, sample_png_bytes()).unwrap();
     std::fs::write(&f2, sample_png_bytes()).unwrap();
 
-    h.runtime.handle_dropped_files(vec![f1, f2]);
+    h.runtime
+        .handle_clipboard_paste(ClipboardPayload::Files(vec![f1, f2]), false);
     assert!(
         h.wait_for_pty_text("'/tmp/dorat-paste/first.png' '/tmp/dorat-paste/second.png'"),
         "out-of-order AttachmentUploaded replies must still paste in original drop order; got: {:?}",
@@ -433,11 +456,12 @@ fn test_remote_non_image_or_failed_upload_never_falls_back_to_local_path() {
     );
     let txt_file = h.tmp_dir.join("secret_local.txt");
     std::fs::write(&txt_file, b"not an image").unwrap();
-    h.runtime.handle_dropped_files(vec![txt_file]);
+    h.runtime
+        .handle_clipboard_paste(ClipboardPayload::Files(vec![txt_file]), false);
 
     let mut saw_notice = false;
     for _ in 0..100 {
-        if h.runtime.has_open_modal() {
+        if runtime_has_open_modal(&h.runtime) {
             saw_notice = true;
             break;
         }
@@ -451,20 +475,25 @@ fn test_remote_non_image_or_failed_upload_never_falls_back_to_local_path() {
     );
 
     // Dismiss notice, then drop a valid PNG when server replies AttachmentUploadFailed.
-    let _ = h.runtime.handle_key_event(
-        dorat_core::keybindings::KeyMods::NONE,
-        dorat_core::keybindings::KeyCode::Escape,
-        true,
-    );
-    assert!(!h.runtime.has_open_modal());
+    let _ = h.runtime.handle_key_down(KeyDownInput {
+        mods: dorat_core::keybindings::KeyMods::NONE,
+        key: Some(dorat_core::keybindings::KeyCode::Escape),
+        is_macos: true,
+        is_key_equivalent: false,
+        has_marked_text: false,
+        physical_key: 0,
+        key_input: None,
+    });
+    assert!(!runtime_has_open_modal(&h.runtime));
 
     let png_file = h.tmp_dir.join("valid.png");
     std::fs::write(&png_file, sample_png_bytes()).unwrap();
-    h.runtime.handle_dropped_files(vec![png_file]);
+    h.runtime
+        .handle_clipboard_paste(ClipboardPayload::Files(vec![png_file]), false);
 
     let mut saw_fail_notice = false;
     for _ in 0..100 {
-        if h.runtime.has_open_modal() {
+        if runtime_has_open_modal(&h.runtime) {
             saw_fail_notice = true;
             break;
         }
@@ -619,7 +648,8 @@ fn test_remote_mixed_drop_pastes_valid_before_error_and_respects_conn_gen_and_ba
         Some("Unsupported file skipped".to_string()),
     );
     assert!(
-        !view.is_capturing_input_modal(),
+        view.build_scene(PlatformChrome::MacOs, 1024.0, 680.0, 8.0, 16.0, None)
+            .is_ok_and(|s| s.chrome.modal.is_none()),
         "deferred pre-validation error must NOT block paste while upload is in-flight"
     );
     let eff = view
@@ -665,8 +695,10 @@ fn test_local_drop_bound_to_originating_tab_when_switched_before_dequeue() {
     // Queue a paste + drop while on t1, then switch to t2 immediately.
     // Even if the second job is still queued behind the first when the user switches away,
     // P1-04 ensures the job stays bound to t1 and NEVER pastes into t2!
-    h.runtime.handle_pasted_image(sample_png_bytes(), "p.png");
-    h.runtime.handle_dropped_files(vec![drop_file]);
+    h.runtime
+        .handle_clipboard_paste(ClipboardPayload::Png(sample_png_bytes()), false);
+    h.runtime
+        .handle_clipboard_paste(ClipboardPayload::Files(vec![drop_file]), false);
     h.runtime.select_tab_index(1);
 
     std::thread::sleep(Duration::from_millis(250));

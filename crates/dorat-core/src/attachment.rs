@@ -224,6 +224,45 @@ pub fn escape_path_for_posix_shell(raw: &str) -> String {
     out
 }
 
+/// Escapes text or a local path for `PasteEscaped`:
+/// - Strips NUL bytes so they never reach the PTY.
+/// - Items containing ASCII control chars (`< 0x20` or `0x7f`, incl. CR/LF) reuse `$'...'`
+///   quoting from [`escape_path_for_posix_shell`] so zero raw `\r`/`\n` reach the PTY.
+/// - Ordinary ASCII outside the POSIX safe set `[A-Za-z0-9_./:@+-]` gets backslash-escaped;
+///   non-ASCII characters pass through unchanged.
+pub fn escape_for_paste_escaped(raw: &str) -> String {
+    let cleaned_owned;
+    let s: &str = if raw.contains('\0') {
+        cleaned_owned = raw.replace('\0', "");
+        &cleaned_owned
+    } else {
+        raw
+    };
+    if s.is_empty() {
+        return String::new();
+    }
+    if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return escape_path_for_posix_shell(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_ascii() && !is_posix_safe_unquoted_byte(ch as u8) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Escapes each local path independently for `PasteEscaped` and joins them with spaces.
+pub fn join_paste_escaped_paths(paths: &[std::path::PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| escape_for_paste_escaped(&p.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Escapes a filesystem path for the `fish` shell (P2-7).
 ///
 /// Unlike POSIX Bourne shells, `fish` interprets `\\` and `\'` as escape sequences inside single

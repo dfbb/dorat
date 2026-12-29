@@ -1313,3 +1313,33 @@ test("server_shutting_down (snake_case) and WS Close 1008 wipe state, stop recon
     assert.equal(elText.textContent, TRANSLATIONS.en["login.connect"]);
     assert.equal(elPh.attrs.get("placeholder"), TRANSLATIONS.en["login.password_placeholder"]);
 });
+
+test("DECSTR preserves bracketedPasteMode for both true and false", async () => {
+    const term = new Terminal({ cols: 80, rows: 25 });
+    const handle = installAutoReplySuppressors(term);
+
+    // Case 1: bracketedPasteMode == true stays true across DECSTR (\x1b[!p).
+    await writeSync(term, "\x1b[?2004h");
+    assert.equal(term._core.coreService.decPrivateModes.bracketedPasteMode, true);
+    await writeSync(term, "\x1b[!p");
+    assert.equal(term._core.coreService.decPrivateModes.bracketedPasteMode, true);
+
+    // Case 2: bracketedPasteMode == false stays false across DECSTR (\x1b[!p).
+    await writeSync(term, "\x1b[?2004l");
+    assert.equal(term._core.coreService.decPrivateModes.bracketedPasteMode, false);
+    await writeSync(term, "\x1b[!p");
+    assert.equal(term._core.coreService.decPrivateModes.bracketedPasteMode, false);
+
+    // Case 3: synchronizedOutput (DEC 2026) stays true and false across DECSTR (\x1b[!p).
+    await writeSync(term, "\x1b[?2026h");
+    assert.equal(term._core.coreService.decPrivateModes.synchronizedOutput, true);
+    await writeSync(term, "\x1b[!p");
+    assert.equal(term._core.coreService.decPrivateModes.synchronizedOutput, true);
+    await writeSync(term, "\x1b[?2026l");
+    assert.equal(term._core.coreService.decPrivateModes.synchronizedOutput, false);
+    await writeSync(term, "\x1b[!p");
+    assert.equal(term._core.coreService.decPrivateModes.synchronizedOutput, false);
+
+    handle.dispose();
+    term.dispose();
+});

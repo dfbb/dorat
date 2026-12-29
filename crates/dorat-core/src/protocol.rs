@@ -939,6 +939,12 @@ pub enum ClientControl {
     RestartTab {
         tab_id: TabId,
     },
+    ClearScrollback {
+        tab_id: TabId,
+    },
+    SoftResetTerminal {
+        tab_id: TabId,
+    },
     ResetTerminal {
         tab_id: TabId,
     },

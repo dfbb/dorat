@@ -6,6 +6,8 @@
 
 use std::sync::Arc;
 
+use crate::TextFieldState;
+
 use dorat_core::Rgb;
 use dorat_core::config::{Config, DEFAULT_UI_FONT_SIZE, MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE};
 use dorat_core::grid::{MIN_COLS, MIN_ROWS, compute_desktop_target_grid};
@@ -237,6 +239,11 @@ pub enum HitTarget {
     ModalItem(ModalAction),
     ContextMenuBackdrop,
     ContextMenuItem(ContextMenuAction),
+    SearchBarSurface,
+    SearchBarInput,
+    SearchBarToggleCase,
+    SearchBarToggleRegex,
+    SearchBarClose,
     Terminal,
 }
 
@@ -291,9 +298,36 @@ pub struct PopoverLayout {
     pub items: Vec<ChromeButton>,
 }
 
-/// Snapshot of state required to compute the pure UI Chrome layout.
+/// Named chrome snapshot for the top-right Search Bar overlay.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ChromeViewState {
+pub(crate) struct SearchBarChrome {
+    pub field: TextFieldState,
+    pub focused: bool,
+    pub case_sensitive: bool,
+    pub regex_mode: bool,
+    pub count_label: String,
+    pub has_error: bool,
+}
+
+/// Snapshot of state required to compute the pure UI Chrome layout.
+/// Layout snapshot of the non-modal top-right Search Bar overlay.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchBarLayout {
+    pub rect: RectF,
+    pub input_rect: RectF,
+    pub case_rect: RectF,
+    pub regex_rect: RectF,
+    pub close_rect: RectF,
+    pub field: TextFieldState,
+    pub focused: bool,
+    pub case_sensitive: bool,
+    pub regex_mode: bool,
+    pub count_label: String,
+    pub has_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ChromeViewState {
     pub workspaces: Vec<Workspace>,
     pub active_workspace_id: Option<WorkspaceId>,
     pub tabs: Vec<TabMeta>,
@@ -330,6 +364,7 @@ pub struct ChromeViewState {
     pub icon_picker_workspace: Option<WorkspaceId>,
     pub pending_stop_server_confirm: bool,
     pub status_message: Option<String>,
+    pub search_bar: Option<SearchBarChrome>,
     pub hovered_target: Option<HitTarget>,
     pub metrics: TopBarMetrics,
     /// Optional measured logical UI font advance width in pt (falls back to `UiMetrics`).
@@ -382,6 +417,7 @@ impl Default for ChromeViewState {
             icon_picker_workspace: None,
             pending_stop_server_confirm: false,
             status_message: None,
+            search_bar: None,
             hovered_target: None,
             metrics: TopBarMetrics::default(),
             ui_cell_w: None,
@@ -413,6 +449,7 @@ pub struct ChromeLayout {
     pub modal: Option<ModalLayout>,
     pub inline_tab_rename: Option<InlineTabRename>,
     pub context_menu: Option<ContextMenuLayout>,
+    pub search_bar: Option<SearchBarLayout>,
     pub hovered_url_spans: Vec<CellSpan>,
     pub hovered_url_clickable: bool,
     pub terminal_viewport: RectF,
@@ -521,7 +558,23 @@ pub fn min_desktop_window_size(
 }
 
 impl ChromeLayout {
-    pub fn compute(
+    /// Builds an initial read-only layout before the first scene frame renders
+    /// (used by native shells for lock-free hit-testing and minimum-size queries).
+    pub fn initial(platform: PlatformChrome, win_w: f32, win_h: f32, ui_font_size: f32) -> Self {
+        let is_macos = platform == PlatformChrome::MacOs;
+        let state = ChromeViewState {
+            config: Config {
+                ui_font_size,
+                ..Config::default()
+            },
+            is_macos,
+            metrics: TopBarMetrics::for_ui_font_size(ui_font_size, is_macos),
+            ..ChromeViewState::default()
+        };
+        Self::compute(platform, win_w, win_h, &state)
+    }
+
+    pub(crate) fn compute(
         platform: PlatformChrome,
         win_w: f32,
         win_h: f32,
@@ -935,6 +988,37 @@ impl ChromeLayout {
             )
         });
 
+        let search_bar = state.search_bar.as_ref().map(|sb| {
+            let bar_w = 340.0_f32.min((terminal_viewport.w - 16.0).max(200.0));
+            let bar_h = 30.0_f32;
+            let bar_x = (terminal_viewport.right() - bar_w - 10.0).max(terminal_viewport.x + 4.0);
+            let bar_y = terminal_viewport.y + 8.0;
+            let rect = RectF::new(bar_x, bar_y, bar_w, bar_h);
+            let close_rect = RectF::new(rect.right() - 24.0, bar_y + 4.0, 20.0, 22.0);
+            let regex_rect = RectF::new(close_rect.x - 28.0, bar_y + 4.0, 24.0, 22.0);
+            let case_rect = RectF::new(regex_rect.x - 28.0, bar_y + 4.0, 24.0, 22.0);
+            let count_w = 50.0_f32;
+            let input_rect = RectF::new(
+                bar_x + 6.0,
+                bar_y + 4.0,
+                (case_rect.x - count_w - bar_x - 10.0).max(60.0),
+                22.0,
+            );
+            SearchBarLayout {
+                rect,
+                input_rect,
+                case_rect,
+                regex_rect,
+                close_rect,
+                field: sb.field.clone(),
+                focused: sb.focused,
+                case_sensitive: sb.case_sensitive,
+                regex_mode: sb.regex_mode,
+                count_label: sb.count_label.clone(),
+                has_error: sb.has_error,
+            }
+        });
+
         Self {
             platform,
             win_w,
@@ -955,6 +1039,7 @@ impl ChromeLayout {
             modal,
             inline_tab_rename: state.inline_tab_rename.clone(),
             context_menu,
+            search_bar,
             hovered_url_spans: state.hovered_url_spans.clone(),
             hovered_url_clickable: state.hovered_url_clickable,
             terminal_viewport,
@@ -1090,6 +1175,25 @@ impl ChromeLayout {
             && empty.new_tab_button.rect.contains(x, y)
         {
             return HitTarget::EmptyStateNewTab;
+        }
+
+        // 5b. Non-modal top-right Search Bar overlay.
+        if let Some(sb) = &self.search_bar {
+            if sb.close_rect.contains(x, y) {
+                return HitTarget::SearchBarClose;
+            }
+            if sb.regex_rect.contains(x, y) {
+                return HitTarget::SearchBarToggleRegex;
+            }
+            if sb.case_rect.contains(x, y) {
+                return HitTarget::SearchBarToggleCase;
+            }
+            if sb.input_rect.contains(x, y) {
+                return HitTarget::SearchBarInput;
+            }
+            if sb.rect.contains(x, y) {
+                return HitTarget::SearchBarSurface;
+            }
         }
 
         // 6. Terminal viewport.

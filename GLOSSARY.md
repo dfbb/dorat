@@ -16,6 +16,10 @@ _Avoid_: Session (unqualified), tab state, PTY
 The authoritative settings owned by the machine hosting **Terminal Sessions**—including shell, scrollback limits, history, notifications, task detection, and SSH quick-connect entries—synchronized to connected desktop clients.
 _Avoid_: Server config, remote config
 
+**Client Hub**:
+The host-side coordinator tracking connected desktop and browser clients, enforcing client identity, arbitrating **Terminal Session** focus and sizing, and broadcasting state updates.
+_Avoid_: Client manager, connection registry
+
 ## Client & Native Window
 
 **Window View**:
@@ -25,6 +29,28 @@ _Avoid_: Session (client-side), runtime, UI state
 **Window Shell**:
 The desktop window coordinator that manages frame pacing, user-triggered actions, live font previews, and switching a **Window View** between local and remote hosts.
 _Avoid_: Window entry, window state
+
+## Shortcuts & Interaction
+
+**Shortcut Action**:
+A configurable command intercepted and dispatched by **dorat** rather than forwarded to the foreground process.
+_Avoid_: Hotkey, raw binding
+
+**Shell Pass-through**:
+A keystroke forwarded untouched to the active **Terminal Session** so the foreground shell or TUI handles editing, history, or screen control.
+_Avoid_: Unbound key, passthrough shortcut
+
+**Selection Mode**:
+A keyboard-driven modal state inside a **Window View** for moving a virtual cursor across terminal output and expanding a text selection without a pointer.
+_Avoid_: Copy Mode, Mark Mode, visual mode
+
+**Terminal Soft Reset**:
+A non-destructive reset of a **Terminal Session**'s input and display modes that preserves existing screen content and scrollback history.
+_Avoid_: Reset, soft clear
+
+**Terminal Hard Reset**:
+A full reset of a **Terminal Session** that restores default terminal state and clears active screen content.
+_Avoid_: Reset (unqualified), full clear
 
 ## Remote Access & Discovery
 

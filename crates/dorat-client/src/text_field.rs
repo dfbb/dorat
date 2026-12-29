@@ -517,7 +517,7 @@ impl TextFieldState {
         let primary = if is_macos {
             mods.super_key && !mods.ctrl && !mods.alt
         } else {
-            mods.ctrl && !mods.super_key && !mods.alt
+            mods.ctrl && !mods.super_key && !mods.alt && !mods.shift
         };
 
         if primary {

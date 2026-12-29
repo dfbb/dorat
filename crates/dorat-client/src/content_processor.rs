@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use dorat_core::config::is_valid_search_url_template;
 use dorat_core::user_home_dir;
-use dorat_vt::Terminal;
+use dorat_vt::{RowWrapFlags, Terminal};
 
 /// TTL for per-path filesystem existence cache entries used during hover probing.
 const PATH_EXISTS_CACHE_TTL: Duration = Duration::from_secs(2);
@@ -23,6 +23,10 @@ const PATH_EXISTS_CACHE_MAX_ENTRIES: usize = 256;
 /// Maximum number of soft-wrapped viewport rows walked when reconstructing a
 /// logical line for plain-text URL / file-path scanning.
 pub const MAX_SOFT_WRAP_ROWS: usize = 64;
+
+/// Maximum number of adjacent viewport rows stitched when reconstructing a
+/// hard-wrapped SGR-underlined file path or URL (e.g. TUI / Ink / FormatterSync wraps).
+const MAX_HARD_WRAP_UNDERLINE_ROWS: usize = 12;
 
 /// Maximum UTF-8 byte length of a selection query passed into search URL templates.
 pub const MAX_SEARCH_QUERY_BYTES: usize = 2048;
@@ -101,6 +105,7 @@ struct CachedLogicalLine {
     logical_end_row: u16,
     cwd: Option<String>,
     allow_local_files: bool,
+    styled_spans: Vec<CellSpan>,
     matches: Vec<ContentMatch>,
 }
 
@@ -120,6 +125,7 @@ struct CachedOsc8Span {
 #[derive(Debug, Default, Clone)]
 pub struct LogicalLineCache {
     osc8_hit: Option<CachedOsc8Span>,
+    underlined_wrap_hit: Option<CachedOsc8Span>,
     line: Option<CachedLogicalLine>,
     path_exists_cache: HashMap<PathBuf, (Instant, bool)>,
     ffi_reads: u64,
@@ -133,6 +139,7 @@ impl LogicalLineCache {
 
     pub fn clear(&mut self) {
         self.osc8_hit = None;
+        self.underlined_wrap_hit = None;
         self.line = None;
         self.path_exists_cache.clear();
     }
@@ -152,6 +159,11 @@ impl LogicalLineCache {
         self.line
             .as_ref()
             .map(|l| (l.tab_id.as_str(), l.viewport_gen, l.logical_start_row))
+            .or_else(|| {
+                self.underlined_wrap_hit
+                    .as_ref()
+                    .map(|u| (u.tab_id.as_str(), u.viewport_gen, u.logical_start_row))
+            })
             .or_else(|| {
                 self.osc8_hit
                     .as_ref()
@@ -245,9 +257,8 @@ pub fn strip_file_location_suffix(raw: &str) -> (&str, Option<u32>, Option<u32>)
     (raw, None, None)
 }
 
-fn parse_hash_line_fragment(frag: &str) -> Option<(u32, Option<u32>)> {
-    let first = frag.split('-').next()?;
-    let rest = first.strip_prefix('L').or_else(|| first.strip_prefix('l'))?;
+fn parse_hash_line_point(part: &str) -> Option<(u32, Option<u32>)> {
+    let rest = part.strip_prefix('L').or_else(|| part.strip_prefix('l'))?;
     if rest.is_empty() {
         return None;
     }
@@ -258,6 +269,16 @@ fn parse_hash_line_fragment(frag: &str) -> Option<(u32, Option<u32>)> {
     } else {
         let line: u32 = rest.parse().ok()?;
         Some((line, None))
+    }
+}
+
+fn parse_hash_line_fragment(frag: &str) -> Option<(u32, Option<u32>)> {
+    if let Some((first, second)) = frag.split_once('-') {
+        let start = parse_hash_line_point(first)?;
+        let _end = parse_hash_line_point(second)?;
+        Some(start)
+    } else {
+        parse_hash_line_point(frag)
     }
 }
 
@@ -281,8 +302,13 @@ fn parse_colon_line_col(raw: &str) -> Option<(&str, u32, Option<u32>)> {
         return None;
     }
     let last_part = &s[last_colon + 1..];
-    let last_num_str = last_part.split('-').next()?;
-    let last_num: u32 = last_num_str.parse().ok()?;
+    let last_num: u32 = if let Some((a, b)) = last_part.split_once('-') {
+        let start: u32 = a.parse().ok()?;
+        let _end: u32 = b.parse().ok()?;
+        start
+    } else {
+        last_part.parse().ok()?
+    };
     let before_last = &s[..last_colon];
     if before_last.is_empty() {
         return None;
@@ -672,6 +698,20 @@ where
         return Some(osc8.content_match.clone());
     }
 
+    if let Some(ul) = &cache.underlined_wrap_hit
+        && ul.tab_id == tab_id
+        && ul.viewport_gen == viewport_gen
+        && ul.cwd.as_deref() == norm_cwd
+        && ul.allow_local_files == ctx.allow_local_files
+        && ul
+            .content_match
+            .segments
+            .iter()
+            .any(|s| s.contains(col, row))
+    {
+        return Some(ul.content_match.clone());
+    }
+
     if let Some(line) = &cache.line
         && line.tab_id == tab_id
         && line.viewport_gen == viewport_gen
@@ -679,6 +719,7 @@ where
         && line.allow_local_files == ctx.allow_local_files
         && row >= line.logical_start_row
         && row <= line.logical_end_row
+        && !line.styled_spans.iter().any(|s| s.contains(col, row))
     {
         return find_match_in_slice(&line.matches, col, row);
     }
@@ -688,136 +729,77 @@ where
         return None;
     }
 
+    let mut reader = ViewportSpanReader::new(term, cache, cols, rows);
+
     // 1. O(1) OSC 8 hyperlink fast check via row flag pruning + single-cell URI read.
-    cache.ffi_reads = cache.ffi_reads.saturating_add(1);
-    let row_flags = term.viewport_row_flags(row)?;
-    if row_flags.has_hyperlink {
-        cache.ffi_reads = cache.ffi_reads.saturating_add(1);
-        if let Some(uri) = term.viewport_cell_hyperlink_uri(col, row)
-            && let Some(action) = resolve_osc8_uri(&uri, ctx.allow_local_files, &mut cache.stat_checks, &mut exists)
-        {
-            let (logical_start_row, segments) =
-                expand_osc8_segments(term, cache, cols, rows, col, row, &uri);
-            if !segments.is_empty() {
-                let m = ContentMatch { action, segments };
-                cache.osc8_hit = Some(CachedOsc8Span {
-                    tab_id: tab_id.to_string(),
-                    viewport_gen,
-                    logical_start_row,
-                    cwd: norm_cwd.map(str::to_string),
-                    allow_local_files: ctx.allow_local_files,
-                    content_match: m.clone(),
-                });
-                return Some(m);
-            }
+    let row_flags = reader.row_flags(row)?;
+    if row_flags.has_hyperlink
+        && let Some(uri) = reader.cell_hyperlink_uri(col, row)
+        && let Some(action) =
+            resolve_osc8_uri(&uri, ctx.allow_local_files, &mut reader.cache.stat_checks, &mut exists)
+    {
+        let (logical_start_row, segments) = reader.expand_osc8_segments(col, row, &uri);
+        if !segments.is_empty() {
+            let m = ContentMatch { action, segments };
+            reader.cache.osc8_hit = Some(CachedOsc8Span {
+                tab_id: tab_id.to_string(),
+                viewport_gen,
+                logical_start_row,
+                cwd: norm_cwd.map(str::to_string),
+                allow_local_files: ctx.allow_local_files,
+                content_match: m.clone(),
+            });
+            return Some(m);
         }
     }
 
     // 2. Soft-wrap walk backward and forward up to MAX_SOFT_WRAP_ROWS (64).
-    let mut start_row = row;
-    let mut start_flags = row_flags;
-    let mut row_count: usize = 1;
-    let mut exceeded_cap = false;
-
-    while start_flags.wrap_continuation {
-        if start_row == 0 {
-            break;
-        }
-        if row_count >= MAX_SOFT_WRAP_ROWS {
-            exceeded_cap = true;
-            break;
-        }
-        let prev_row = start_row - 1;
-        cache.ffi_reads = cache.ffi_reads.saturating_add(1);
-        let Some(prev_flags) = term.viewport_row_flags(prev_row) else {
-            break;
-        };
-        if !prev_flags.wrap {
-            break;
-        }
-        start_row = prev_row;
-        start_flags = prev_flags;
-        row_count += 1;
-    }
-
-    let mut end_row = row;
-    let mut end_flags = row_flags;
-    if !exceeded_cap {
-        while end_flags.wrap {
-            if end_row + 1 >= rows {
-                break;
-            }
-            if row_count >= MAX_SOFT_WRAP_ROWS {
-                exceeded_cap = true;
-                break;
-            }
-            let next_row = end_row + 1;
-            cache.ffi_reads = cache.ffi_reads.saturating_add(1);
-            let Some(next_flags) = term.viewport_row_flags(next_row) else {
-                break;
-            };
-            if !next_flags.wrap_continuation {
-                break;
-            }
-            end_row = next_row;
-            end_flags = next_flags;
-            row_count += 1;
-        }
-    }
-
-    if exceeded_cap {
-        cache.line = Some(CachedLogicalLine {
+    let bounds = reader.soft_wrap_bounds(row, row_flags);
+    if bounds.exceeded_cap {
+        reader.cache.line = Some(CachedLogicalLine {
             tab_id: tab_id.to_string(),
             viewport_gen,
-            logical_start_row: start_row,
-            logical_end_row: end_row,
+            logical_start_row: bounds.start_row,
+            logical_end_row: bounds.end_row,
             cwd: norm_cwd.map(str::to_string),
             allow_local_files: ctx.allow_local_files,
+            styled_spans: Vec::new(),
             matches: Vec::new(),
         });
         return None;
     }
 
-    // 3. Read all rows of the logical line once and scan linearly in priority order.
-    let mut logical_cells: Vec<LogicalCell> = Vec::with_capacity(row_count * usize::from(cols));
-    for r in start_row..=end_row {
-        cache.ffi_reads = cache.ffi_reads.saturating_add(1);
-        let row_cells = term.viewport_row_cells(r);
-        let mut idx = 0usize;
-        while idx < row_cells.len() {
-            let cell = &row_cells[idx];
-            if cell.wide_spacer {
-                idx += 1;
-                continue;
-            }
-            let width: u16 = if row_cells
-                .get(idx + 1)
-                .is_some_and(|next| next.wide_spacer)
-            {
-                2
-            } else {
-                1
-            };
-            logical_cells.push(LogicalCell {
-                row: r,
-                col: cell.col,
-                width,
-                ch: cell.codepoint,
-                grapheme: cell.grapheme.clone(),
-                underlined: cell.underlined,
-                has_hyperlink: cell.has_hyperlink,
-            });
-            idx += 1;
-        }
+    // 3. Read all rows of the logical line once via the unified span reader.
+    let logical_cells = reader.collect_row_range(bounds.start_row, bounds.end_row);
+
+    // 3.5. Multi-row wrapped SGR-underlined link resolution (handles TUI/Ink/Rich/FormatterSync
+    //      hard-wrapped underlined filenames & URLs with optional indentation or box borders,
+    //      plus soft-wrapped underlined paths padded with spaces at the wrap seam).
+    if let Some(wrapped_ul) =
+        reader.match_wrapped_underlined_at(col, row, norm_cwd, ctx.allow_local_files, &mut exists)
+    {
+        let logical_start_row = wrapped_ul
+            .segments
+            .iter()
+            .map(|s| s.row)
+            .min()
+            .unwrap_or(row);
+        reader.cache.underlined_wrap_hit = Some(CachedOsc8Span {
+            tab_id: tab_id.to_string(),
+            viewport_gen,
+            logical_start_row,
+            cwd: norm_cwd.map(str::to_string),
+            allow_local_files: ctx.allow_local_files,
+            content_match: wrapped_ul.clone(),
+        });
+        return Some(wrapped_ul);
     }
 
     let mut occupied = vec![false; logical_cells.len()];
     let mut all_matches: Vec<ContentMatch> = Vec::new();
 
     // Priority 1: OSC 8 hyperlinks (`http://`, `https://`, `mailto:`, and local `file://`).
-    collect_osc8_matches_in_logical_line(
-        term,
-        cache,
+    reader.collect_osc8_matches_in_logical_line(
         &logical_cells,
         ctx.allow_local_files,
         &mut exists,
@@ -825,8 +807,8 @@ where
         &mut all_matches,
     );
 
-    let clipped_top = start_row == 0 && start_flags.wrap_continuation;
-    let clipped_bottom = end_row + 1 >= rows && end_flags.wrap;
+    let clipped_top = bounds.start_row == 0 && bounds.start_flags.wrap_continuation;
+    let clipped_bottom = bounds.end_row + 1 >= rows && bounds.end_flags.wrap;
 
     // Priority 2: SGR-underlined local file spans (whole-span first, then tokenization fallback).
     if ctx.allow_local_files {
@@ -863,14 +845,27 @@ where
         scan_plain_local_files(&mut scan);
     }
 
+    let styled_cells: Vec<LogicalCell> = logical_cells
+        .iter()
+        .filter(|c| c.has_hyperlink || c.underlined)
+        .cloned()
+        .collect();
+    // Exclude any styled span already checked at `(col, row)` by steps 1 & 3.5 so subsequent
+    // horizontal hovers along the same single-row underlined link hit `cache.line` with 0 FFI.
+    let styled_spans: Vec<CellSpan> = build_cell_spans(&styled_cells)
+        .into_iter()
+        .filter(|s| !s.contains(col, row))
+        .collect();
+
     let result = find_match_in_slice(&all_matches, col, row);
     cache.line = Some(CachedLogicalLine {
         tab_id: tab_id.to_string(),
         viewport_gen,
-        logical_start_row: start_row,
-        logical_end_row: end_row,
+        logical_start_row: bounds.start_row,
+        logical_end_row: bounds.end_row,
         cwd: norm_cwd.map(str::to_string),
         allow_local_files: ctx.allow_local_files,
+        styled_spans,
         matches: all_matches,
     });
     result
@@ -919,6 +914,704 @@ struct LogicalCell {
     has_hyperlink: bool,
 }
 
+struct SoftWrapBounds {
+    start_row: u16,
+    end_row: u16,
+    start_flags: RowWrapFlags,
+    end_flags: RowWrapFlags,
+    exceeded_cap: bool,
+}
+
+/// Unified private viewport logical-span reader consolidating row reading (with wide-char
+/// spacer merging), soft-wrap traversal, TUI box-border edge continuation (strictly scoped to
+/// OSC 8 and SGR-underlined spans), and cached row reuse across all three viewport consumers.
+struct ViewportSpanReader<'a> {
+    term: &'a Terminal,
+    cache: &'a mut LogicalLineCache,
+    cols: u16,
+    rows: u16,
+    row_cache: Vec<(u16, Vec<LogicalCell>)>,
+}
+
+impl<'a> ViewportSpanReader<'a> {
+    fn new(term: &'a Terminal, cache: &'a mut LogicalLineCache, cols: u16, rows: u16) -> Self {
+        Self {
+            term,
+            cache,
+            cols,
+            rows,
+            row_cache: Vec::new(),
+        }
+    }
+
+    fn row_flags(&mut self, row: u16) -> Option<RowWrapFlags> {
+        self.cache.ffi_reads = self.cache.ffi_reads.saturating_add(1);
+        self.term.viewport_row_flags(row)
+    }
+
+    fn cell_hyperlink_uri(&mut self, col: u16, row: u16) -> Option<String> {
+        self.cache.ffi_reads = self.cache.ffi_reads.saturating_add(1);
+        self.term.viewport_cell_hyperlink_uri(col, row)
+    }
+
+    fn row_cells(&mut self, row: u16) -> &[LogicalCell] {
+        if let Some(pos) = self.row_cache.iter().position(|(r, _)| *r == row) {
+            return &self.row_cache[pos].1;
+        }
+        self.cache.ffi_reads = self.cache.ffi_reads.saturating_add(1);
+        let raw = self.term.viewport_row_cells(row);
+        let mut cells = Vec::with_capacity(raw.len());
+        let mut idx = 0usize;
+        while idx < raw.len() {
+            let cell = &raw[idx];
+            if cell.wide_spacer {
+                idx += 1;
+                continue;
+            }
+            let width: u16 = if raw.get(idx + 1).is_some_and(|next| next.wide_spacer) {
+                2
+            } else {
+                1
+            };
+            cells.push(LogicalCell {
+                row,
+                col: cell.col,
+                width,
+                ch: cell.codepoint,
+                grapheme: cell.grapheme.clone(),
+                underlined: cell.underlined,
+                has_hyperlink: cell.has_hyperlink,
+            });
+            idx += 1;
+        }
+        self.row_cache.push((row, cells));
+        &self.row_cache.last().unwrap().1
+    }
+
+    fn collect_row_range(&mut self, start_row: u16, end_row: u16) -> Vec<LogicalCell> {
+        let row_count = usize::from(end_row.saturating_sub(start_row)) + 1;
+        let mut out = Vec::with_capacity(row_count * usize::from(self.cols));
+        for r in start_row..=end_row {
+            out.extend_from_slice(self.row_cells(r));
+        }
+        out
+    }
+
+    fn soft_wrap_bounds(&mut self, row: u16, row_flags: RowWrapFlags) -> SoftWrapBounds {
+        let mut start_row = row;
+        let mut start_flags = row_flags;
+        let mut row_count: usize = 1;
+        let mut exceeded_cap = false;
+
+        while start_flags.wrap_continuation && start_row > 0 {
+            if row_count >= MAX_SOFT_WRAP_ROWS {
+                exceeded_cap = true;
+                break;
+            }
+            let prev_row = start_row - 1;
+            let Some(prev_flags) = self.row_flags(prev_row) else {
+                break;
+            };
+            if !prev_flags.wrap {
+                break;
+            }
+            start_row = prev_row;
+            start_flags = prev_flags;
+            row_count += 1;
+        }
+
+        let mut end_row = row;
+        let mut end_flags = row_flags;
+        if !exceeded_cap {
+            while end_flags.wrap && end_row + 1 < self.rows {
+                if row_count >= MAX_SOFT_WRAP_ROWS {
+                    exceeded_cap = true;
+                    break;
+                }
+                let next_row = end_row + 1;
+                let Some(next_flags) = self.row_flags(next_row) else {
+                    break;
+                };
+                if !next_flags.wrap_continuation {
+                    break;
+                }
+                end_row = next_row;
+                end_flags = next_flags;
+                row_count += 1;
+            }
+        }
+
+        SoftWrapBounds {
+            start_row,
+            end_row,
+            start_flags,
+            end_flags,
+            exceeded_cap,
+        }
+    }
+
+    fn osc8_span_starts_at_visual_start(&mut self, row: u16, span_start_col: u16) -> bool {
+        if span_start_col == 0 {
+            return true;
+        }
+        let cells = self.row_cells(row);
+        let idx = cells
+            .iter()
+            .position(|c| c.col >= span_start_col)
+            .unwrap_or(cells.len());
+        is_visual_row_prefix(cells, idx)
+    }
+
+    fn osc8_span_ends_at_visual_end(&mut self, row: u16, span_end_col: u16) -> bool {
+        let cells = self.row_cells(row);
+        let idx = cells
+            .iter()
+            .position(|c| c.col >= span_end_col)
+            .unwrap_or(cells.len());
+        is_visual_row_suffix(cells, idx)
+    }
+
+    fn expand_osc8_on_row(&mut self, row: u16, seed_col: u16, target_uri: &str) -> (u16, u16) {
+        let mut start_col = seed_col;
+        while start_col > 0 {
+            match self.cell_hyperlink_uri(start_col - 1, row) {
+                Some(ref u) if u == target_uri => start_col -= 1,
+                _ => break,
+            }
+        }
+        let mut end_col = seed_col + 1;
+        while end_col < self.cols {
+            match self.cell_hyperlink_uri(end_col, row) {
+                Some(ref u) if u == target_uri => end_col += 1,
+                _ => break,
+            }
+        }
+        (start_col, end_col)
+    }
+
+    fn expand_osc8_segments(&mut self, col: u16, row: u16, target_uri: &str) -> (u16, Vec<CellSpan>) {
+        let (cur_start, cur_end) = self.expand_osc8_on_row(row, col, target_uri);
+        let mut above: Vec<CellSpan> = Vec::new();
+        let mut below: Vec<CellSpan> = Vec::new();
+        let mut walked_rows: usize = 1;
+
+        // Walk upward across soft-wrapped rows (incl. wide-char spacer at cols-1) and hard-wrapped
+        // TUI rows carrying the exact same OSC 8 URI at their visual edges.
+        let mut cur_r = row;
+        let mut cur_s = cur_start;
+        while cur_r > 0 && walked_rows < MAX_SOFT_WRAP_ROWS {
+            let prev_r = cur_r - 1;
+            let Some(prev_f) = self.row_flags(prev_r) else {
+                break;
+            };
+            if !prev_f.has_hyperlink {
+                break;
+            }
+            let Some(cur_f) = self.row_flags(cur_r) else {
+                break;
+            };
+            let is_soft = cur_s == 0 && cur_f.wrap_continuation && prev_f.wrap;
+            let prev_seed = if is_soft {
+                if self.cell_hyperlink_uri(self.cols - 1, prev_r).as_deref() == Some(target_uri) {
+                    Some(self.cols - 1)
+                } else if self.cols >= 2 {
+                    (self.cell_hyperlink_uri(self.cols - 2, prev_r).as_deref() == Some(target_uri))
+                        .then_some(self.cols - 2)
+                } else {
+                    None
+                }
+            } else if self.osc8_span_starts_at_visual_start(cur_r, cur_s) {
+                let edge = {
+                    let prev_cells = self.row_cells(prev_r);
+                    visual_content_end_inclusive(prev_cells).and_then(|end_idx| {
+                        let cell = &prev_cells[end_idx];
+                        cell.has_hyperlink.then_some(cell.col)
+                    })
+                };
+                edge.filter(|&c| self.cell_hyperlink_uri(c, prev_r).as_deref() == Some(target_uri))
+            } else {
+                None
+            };
+
+            let Some(seed_c) = prev_seed else {
+                break;
+            };
+            let (ps, pe) = self.expand_osc8_on_row(prev_r, seed_c, target_uri);
+            above.push(CellSpan {
+                row: prev_r,
+                col_start: ps,
+                col_end: pe,
+            });
+            cur_r = prev_r;
+            cur_s = ps;
+            walked_rows += 1;
+        }
+
+        // Walk downward symmetrically across soft-wrapped and hard-wrapped rows.
+        let mut cur_r = row;
+        let mut cur_e = cur_end;
+        while cur_r + 1 < self.rows && walked_rows < MAX_SOFT_WRAP_ROWS {
+            let next_r = cur_r + 1;
+            let Some(next_f) = self.row_flags(next_r) else {
+                break;
+            };
+            if !next_f.has_hyperlink {
+                break;
+            }
+            let Some(cur_f) = self.row_flags(cur_r) else {
+                break;
+            };
+            let is_soft = cur_f.wrap && next_f.wrap_continuation && cur_e + 1 >= self.cols;
+            let next_seed = if is_soft {
+                (self.cell_hyperlink_uri(0, next_r).as_deref() == Some(target_uri)).then_some(0)
+            } else if self.osc8_span_ends_at_visual_end(cur_r, cur_e) {
+                let edge = {
+                    let next_cells = self.row_cells(next_r);
+                    visual_content_start(next_cells).and_then(|start_idx| {
+                        let cell = &next_cells[start_idx];
+                        cell.has_hyperlink.then_some(cell.col)
+                    })
+                };
+                edge.filter(|&c| self.cell_hyperlink_uri(c, next_r).as_deref() == Some(target_uri))
+            } else {
+                None
+            };
+
+            let Some(seed_c) = next_seed else {
+                break;
+            };
+            let (ns, ne) = self.expand_osc8_on_row(next_r, seed_c, target_uri);
+            below.push(CellSpan {
+                row: next_r,
+                col_start: ns,
+                col_end: ne,
+            });
+            cur_r = next_r;
+            cur_e = ne;
+            walked_rows += 1;
+        }
+
+        above.reverse();
+        let mut segments = Vec::with_capacity(above.len() + 1 + below.len());
+        segments.extend(above);
+        segments.push(CellSpan {
+            row,
+            col_start: cur_start,
+            col_end: cur_end,
+        });
+        segments.extend(below);
+        let start_row = segments.first().map(|s| s.row).unwrap_or(row);
+        (start_row, segments)
+    }
+
+    fn collect_osc8_matches_in_logical_line<F>(
+        &mut self,
+        cells: &[LogicalCell],
+        allow_local_files: bool,
+        exists: &mut F,
+        occupied: &mut [bool],
+        out: &mut Vec<ContentMatch>,
+    ) where
+        F: FnMut(&Path) -> bool,
+    {
+        let mut i = 0usize;
+        while i < cells.len() {
+            if !cells[i].has_hyperlink {
+                i += 1;
+                continue;
+            }
+            let Some(uri) = self.cell_hyperlink_uri(cells[i].col, cells[i].row) else {
+                i += 1;
+                continue;
+            };
+            let start = i;
+            i += 1;
+            while i < cells.len() && cells[i].has_hyperlink {
+                match self.cell_hyperlink_uri(cells[i].col, cells[i].row) {
+                    Some(ref next_uri) if next_uri == &uri => i += 1,
+                    _ => break,
+                }
+            }
+            if let Some(action) =
+                resolve_osc8_uri(&uri, allow_local_files, &mut self.cache.stat_checks, exists)
+            {
+                let segments = build_cell_spans(&cells[start..i]);
+                if !segments.is_empty() {
+                    for occ in &mut occupied[start..i] {
+                        *occ = true;
+                    }
+                    out.push(ContentMatch { action, segments });
+                }
+            }
+        }
+    }
+
+    fn match_wrapped_underlined_at<F>(
+        &mut self,
+        col: u16,
+        row: u16,
+        norm_cwd: Option<&str>,
+        allow_local_files: bool,
+        exists: &mut F,
+    ) -> Option<ContentMatch>
+    where
+        F: FnMut(&Path) -> bool,
+    {
+        let cur_row_cells = self.row_cells(row).to_vec();
+        let hover_idx = cur_row_cells.iter().position(|c| cell_contains_col(c, col))?;
+        if !cur_row_cells[hover_idx].underlined || cur_row_cells[hover_idx].has_hyperlink {
+            return None;
+        }
+
+        let mut run_start = hover_idx;
+        while run_start > 0
+            && cur_row_cells[run_start - 1].underlined
+            && !cur_row_cells[run_start - 1].has_hyperlink
+        {
+            run_start -= 1;
+        }
+        let mut run_end = hover_idx + 1;
+        while run_end < cur_row_cells.len()
+            && cur_row_cells[run_end].underlined
+            && !cur_row_cells[run_end].has_hyperlink
+        {
+            run_end += 1;
+        }
+        let (cur_start, cur_end) = trim_blank_edges(&cur_row_cells, run_start, run_end);
+        if cur_start >= cur_end {
+            return None;
+        }
+
+        let mut can_go_up = is_visual_row_prefix(&cur_row_cells, cur_start);
+        let mut can_go_down = is_visual_row_suffix(&cur_row_cells, cur_end);
+        if !can_go_up && !can_go_down {
+            return None;
+        }
+
+        let mut above: Vec<UnderlinedRowSeg> = Vec::new();
+        let mut up_row = row;
+        while can_go_up && up_row > 0 && above.len() + 1 < MAX_HARD_WRAP_UNDERLINE_ROWS {
+            up_row -= 1;
+            let r_cells = self.row_cells(up_row).to_vec();
+            let Some(end_idx) = visual_content_end_inclusive(&r_cells) else {
+                break;
+            };
+            if !r_cells[end_idx].underlined || r_cells[end_idx].has_hyperlink {
+                break;
+            }
+            let mut s = end_idx;
+            while s > 0 && r_cells[s - 1].underlined && !r_cells[s - 1].has_hyperlink {
+                s -= 1;
+            }
+            let (seg_start, seg_end) = trim_blank_edges(&r_cells, s, end_idx + 1);
+            if seg_start >= seg_end {
+                break;
+            }
+            can_go_up = is_visual_row_prefix(&r_cells, seg_start);
+            above.push(UnderlinedRowSeg {
+                cells: r_cells,
+                seg_start,
+                seg_end,
+            });
+        }
+
+        let mut below: Vec<UnderlinedRowSeg> = Vec::new();
+        let mut dn_row = row;
+        while can_go_down
+            && dn_row + 1 < self.rows
+            && above.len() + 1 + below.len() < MAX_HARD_WRAP_UNDERLINE_ROWS
+        {
+            dn_row += 1;
+            let r_cells = self.row_cells(dn_row).to_vec();
+            let Some(start_idx) = visual_content_start(&r_cells) else {
+                break;
+            };
+            if !r_cells[start_idx].underlined || r_cells[start_idx].has_hyperlink {
+                break;
+            }
+            let mut e = start_idx + 1;
+            while e < r_cells.len() && r_cells[e].underlined && !r_cells[e].has_hyperlink {
+                e += 1;
+            }
+            let (seg_start, seg_end) = trim_blank_edges(&r_cells, start_idx, e);
+            if seg_start >= seg_end {
+                break;
+            }
+            can_go_down = is_visual_row_suffix(&r_cells, seg_end);
+            below.push(UnderlinedRowSeg {
+                cells: r_cells,
+                seg_start,
+                seg_end,
+            });
+        }
+
+        if above.is_empty() && below.is_empty() {
+            return None;
+        }
+
+        above.reverse();
+        let cur_idx = above.len();
+        let mut chain: Vec<UnderlinedRowSeg> = Vec::with_capacity(above.len() + 1 + below.len());
+        chain.extend(above);
+        chain.push(UnderlinedRowSeg {
+            cells: cur_row_cells,
+            seg_start: cur_start,
+            seg_end: cur_end,
+        });
+        chain.extend(below);
+
+        // Search multi-row windows containing `cur_idx` from longest to shortest so full wrapped
+        // paths beat partial directory prefixes (e.g. `crates/dorat-client/src/` + `foo.rs`).
+        for span_len in (2..=chain.len()).rev() {
+            let min_a = cur_idx.saturating_sub(span_len - 1);
+            let max_a = cur_idx.min(chain.len() - span_len);
+            for a in min_a..=max_a {
+                let b = a + span_len - 1;
+                let mut joined_cells: Vec<LogicalCell> = Vec::new();
+                let mut row_boundaries: Vec<usize> = Vec::with_capacity(span_len);
+                for seg in &chain[a..=b] {
+                    if !joined_cells.is_empty() {
+                        row_boundaries.push(joined_cells.len());
+                    }
+                    joined_cells.extend_from_slice(&seg.cells[seg.seg_start..seg.seg_end]);
+                }
+                if joined_cells.is_empty() {
+                    continue;
+                }
+
+                let (t_start, t_end) =
+                    trim_wrapped_cell_range(&joined_cells, 0, joined_cells.len());
+                if t_start < t_end {
+                    let whole_text = collect_cells_text(&joined_cells[t_start..t_end]);
+                    if is_url_scheme_text(&whole_text) {
+                        let url_end = trim_url_end(&joined_cells, t_start, t_end);
+                        if url_end > t_start {
+                            let url = collect_cells_text(&joined_cells[t_start..url_end]);
+                            if is_safe_external_url(&url) {
+                                let segments = build_cell_spans(&joined_cells[t_start..url_end]);
+                                if spans_multiple_rows(&segments)
+                                    && segments.iter().any(|s| s.contains(col, row))
+                                {
+                                    return Some(ContentMatch {
+                                        action: ContentAction::OpenUrl {
+                                            url,
+                                            is_explicit_underline: true,
+                                        },
+                                        segments,
+                                    });
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    if allow_local_files && whole_text.len() <= MAX_LOCAL_FILE_PATH_BYTES {
+                        // 1. Direct concatenation across wrapped rows (standard path wrap).
+                        let mut occ = vec![false; joined_cells.len()];
+                        let mut out = Vec::new();
+                        {
+                            let mut scan = FileScanCtx {
+                                cells: &joined_cells,
+                                cwd: norm_cwd,
+                                stat_checks: &mut self.cache.stat_checks,
+                                exists,
+                                occupied: &mut occ,
+                                out: &mut out,
+                            };
+                            let _ = try_match_file_span(&mut scan, t_start, t_end, true);
+                        }
+                        if let Some(m) = out.into_iter().find(|m| {
+                            spans_multiple_rows(&m.segments)
+                                && m.segments.iter().any(|s| s.contains(col, row))
+                        }) {
+                            return Some(m);
+                        }
+
+                        // 2. Single-space join at non-slash row boundaries (handles filenames with
+                        //    spaces where a TUI word-wrapper dropped the space at the line break).
+                        let mut spaced =
+                            String::with_capacity(whole_text.len() + row_boundaries.len());
+                        let mut b_iter = row_boundaries.iter().copied().peekable();
+                        for (idx, cell) in joined_cells[t_start..t_end].iter().enumerate() {
+                            let abs_idx = t_start + idx;
+                            while b_iter.peek().is_some_and(|&bnd| bnd < abs_idx) {
+                                let _ = b_iter.next();
+                            }
+                            if idx > 0 && b_iter.peek().is_some_and(|&bnd| bnd == abs_idx) {
+                                let prev_is_sep =
+                                    spaced.ends_with('/') || spaced.ends_with('\\');
+                                let next_is_sep =
+                                    cell.grapheme.is_none() && matches!(cell.ch, '/' | '\\');
+                                if !prev_is_sep && !next_is_sep {
+                                    spaced.push(' ');
+                                }
+                                let _ = b_iter.next();
+                            }
+                            if let Some(ref g) = cell.grapheme {
+                                spaced.push_str(g);
+                            } else {
+                                spaced.push(cell.ch);
+                            }
+                        }
+                        if spaced.len() <= MAX_LOCAL_FILE_PATH_BYTES && spaced != whole_text {
+                            let mut hit: Option<(usize, PathBuf, Option<u32>, Option<u32>)> = {
+                                let mut checked = |p: &Path| {
+                                    self.cache.stat_checks =
+                                        self.cache.stat_checks.saturating_add(1);
+                                    exists(p)
+                                };
+                                resolve_local_file_path(&spaced, norm_cwd, &mut checked)
+                                    .map(|(path, line, col_num)| (t_end, path, line, col_num))
+                            };
+                            if hit.is_none() && spaced.ends_with('.') && t_end > t_start + 1 {
+                                let mut cut = t_end;
+                                while cut > t_start
+                                    && joined_cells[cut - 1].grapheme.is_none()
+                                    && joined_cells[cut - 1].ch == '.'
+                                {
+                                    cut -= 1;
+                                }
+                                let trimmed_spaced = spaced.trim_end_matches('.');
+                                if cut < t_end && cut > t_start && !trimmed_spaced.is_empty() {
+                                    let mut checked = |p: &Path| {
+                                        self.cache.stat_checks =
+                                            self.cache.stat_checks.saturating_add(1);
+                                        exists(p)
+                                    };
+                                    hit = resolve_local_file_path(
+                                        trimmed_spaced,
+                                        norm_cwd,
+                                        &mut checked,
+                                    )
+                                    .map(|(path, line, col_num)| (cut, path, line, col_num));
+                                }
+                            }
+                            if let Some((hit_end, path, line, col_num)) = hit {
+                                let segments = build_cell_spans(&joined_cells[t_start..hit_end]);
+                                if spans_multiple_rows(&segments)
+                                    && segments.iter().any(|s| s.contains(col, row))
+                                {
+                                    return Some(ContentMatch {
+                                        action: ContentAction::OpenLocalFile {
+                                            path,
+                                            line,
+                                            col: col_num,
+                                            is_explicit_underline: true,
+                                        },
+                                        segments,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Tokenization fallback across wrapped underlined sentences containing a wrapped path.
+                if allow_local_files {
+                    let mut occ = vec![false; joined_cells.len()];
+                    let mut out = Vec::new();
+                    {
+                        let mut scan = FileScanCtx {
+                            cells: &joined_cells,
+                            cwd: norm_cwd,
+                            stat_checks: &mut self.cache.stat_checks,
+                            exists,
+                            occupied: &mut occ,
+                            out: &mut out,
+                        };
+                        tokenize_and_scan_file_paths(&mut scan, 0, joined_cells.len(), true);
+                    }
+                    if let Some(m) = out.into_iter().find(|m| {
+                        spans_multiple_rows(&m.segments)
+                            && m.segments.iter().any(|s| s.contains(col, row))
+                    }) {
+                        return Some(m);
+                    }
+                }
+            }
+        }
+
+        None
+    }
+}
+
+fn is_margin_box_char(ch: char) -> bool {
+    matches!(ch, '│' | '┃' | '║' | '┆' | '┇' | '┊' | '┋' | '|')
+}
+
+fn is_blank_cell(cell: &LogicalCell) -> bool {
+    cell.grapheme.is_none() && (cell.ch.is_whitespace() || cell.ch == '\0')
+}
+
+fn is_visual_row_prefix(cells: &[LogicalCell], end: usize) -> bool {
+    visual_content_start(cells).is_none_or(|start| end <= start)
+}
+
+fn is_visual_row_suffix(cells: &[LogicalCell], start: usize) -> bool {
+    visual_content_end_inclusive(cells).is_none_or(|end| start > end)
+}
+
+fn visual_content_start(cells: &[LogicalCell]) -> Option<usize> {
+    let mut seen_border = false;
+    for (idx, cell) in cells.iter().enumerate() {
+        if is_blank_cell(cell) {
+            continue;
+        }
+        if !seen_border
+            && cell.grapheme.is_none()
+            && (is_margin_box_char(cell.ch) || cell.ch == '>')
+        {
+            seen_border = true;
+            continue;
+        }
+        return Some(idx);
+    }
+    None
+}
+
+fn visual_content_end_inclusive(cells: &[LogicalCell]) -> Option<usize> {
+    let mut seen_border = false;
+    for idx in (0..cells.len()).rev() {
+        let cell = &cells[idx];
+        if is_blank_cell(cell) {
+            continue;
+        }
+        if !seen_border && cell.grapheme.is_none() && is_margin_box_char(cell.ch) {
+            seen_border = true;
+            continue;
+        }
+        return Some(idx);
+    }
+    None
+}
+
+fn spans_multiple_rows(segments: &[CellSpan]) -> bool {
+    let Some(first_row) = segments.first().map(|s| s.row) else {
+        return false;
+    };
+    segments.iter().any(|s| s.row != first_row)
+}
+
+fn cell_contains_col(cell: &LogicalCell, col: u16) -> bool {
+    col >= cell.col && col < cell.col.saturating_add(cell.width.max(1))
+}
+
+struct UnderlinedRowSeg {
+    cells: Vec<LogicalCell>,
+    seg_start: usize,
+    seg_end: usize,
+}
+
+fn trim_blank_edges(cells: &[LogicalCell], mut start: usize, mut end: usize) -> (usize, usize) {
+    while start < end && is_blank_cell(&cells[start]) {
+        start += 1;
+    }
+    while end > start && is_blank_cell(&cells[end - 1]) {
+        end -= 1;
+    }
+    (start, end)
+}
+
 fn collect_cells_text(slice: &[LogicalCell]) -> String {
     let mut out = String::with_capacity(slice.len());
     for cell in slice {
@@ -936,154 +1629,6 @@ fn find_match_in_slice(matches: &[ContentMatch], col: u16, row: u16) -> Option<C
         .iter()
         .find(|m| m.segments.iter().any(|s| s.contains(col, row)))
         .cloned()
-}
-
-fn expand_osc8_segments(
-    term: &Terminal,
-    cache: &mut LogicalLineCache,
-    cols: u16,
-    rows: u16,
-    col: u16,
-    row: u16,
-    target_uri: &str,
-) -> (u16, Vec<CellSpan>) {
-    let mut left_cells: Vec<(u16, u16)> = Vec::new();
-    let mut r = row;
-    let mut c = col;
-    let mut walked_rows: usize = 1;
-
-    loop {
-        if c > 0 {
-            c -= 1;
-        } else {
-            if r == 0 || walked_rows >= MAX_SOFT_WRAP_ROWS {
-                break;
-            }
-            cache.ffi_reads = cache.ffi_reads.saturating_add(1);
-            let Some(cur_f) = term.viewport_row_flags(r) else {
-                break;
-            };
-            if !cur_f.wrap_continuation {
-                break;
-            }
-            let prev_r = r - 1;
-            cache.ffi_reads = cache.ffi_reads.saturating_add(1);
-            let Some(prev_f) = term.viewport_row_flags(prev_r) else {
-                break;
-            };
-            if !prev_f.wrap || !prev_f.has_hyperlink {
-                break;
-            }
-            r = prev_r;
-            c = cols - 1;
-            walked_rows += 1;
-        }
-
-        cache.ffi_reads = cache.ffi_reads.saturating_add(1);
-        match term.viewport_cell_hyperlink_uri(c, r) {
-            Some(ref u) if u == target_uri => left_cells.push((r, c)),
-            _ => break,
-        }
-    }
-    left_cells.reverse();
-    left_cells.push((row, col));
-
-    let mut r = row;
-    let mut c = col;
-    loop {
-        if c + 1 < cols {
-            c += 1;
-        } else {
-            if r + 1 >= rows || walked_rows >= MAX_SOFT_WRAP_ROWS {
-                break;
-            }
-            cache.ffi_reads = cache.ffi_reads.saturating_add(1);
-            let Some(cur_f) = term.viewport_row_flags(r) else {
-                break;
-            };
-            if !cur_f.wrap {
-                break;
-            }
-            let next_r = r + 1;
-            cache.ffi_reads = cache.ffi_reads.saturating_add(1);
-            let Some(next_f) = term.viewport_row_flags(next_r) else {
-                break;
-            };
-            if !next_f.wrap_continuation || !next_f.has_hyperlink {
-                break;
-            }
-            r = next_r;
-            c = 0;
-            walked_rows += 1;
-        }
-
-        cache.ffi_reads = cache.ffi_reads.saturating_add(1);
-        match term.viewport_cell_hyperlink_uri(c, r) {
-            Some(ref u) if u == target_uri => left_cells.push((r, c)),
-            _ => break,
-        }
-    }
-
-    let start_row = left_cells.first().map(|(rr, _)| *rr).unwrap_or(row);
-    let mut segments: Vec<CellSpan> = Vec::new();
-    for (rr, cc) in left_cells {
-        if let Some(last) = segments.last_mut()
-            && last.row == rr
-            && last.col_end == cc
-        {
-            last.col_end = cc + 1;
-            continue;
-        }
-        segments.push(CellSpan {
-            row: rr,
-            col_start: cc,
-            col_end: cc + 1,
-        });
-    }
-    (start_row, segments)
-}
-
-fn collect_osc8_matches_in_logical_line<F>(
-    term: &Terminal,
-    cache: &mut LogicalLineCache,
-    cells: &[LogicalCell],
-    allow_local_files: bool,
-    exists: &mut F,
-    occupied: &mut [bool],
-    out: &mut Vec<ContentMatch>,
-) where
-    F: FnMut(&Path) -> bool,
-{
-    let mut i = 0usize;
-    while i < cells.len() {
-        if !cells[i].has_hyperlink {
-            i += 1;
-            continue;
-        }
-        cache.ffi_reads = cache.ffi_reads.saturating_add(1);
-        let Some(uri) = term.viewport_cell_hyperlink_uri(cells[i].col, cells[i].row) else {
-            i += 1;
-            continue;
-        };
-        let start = i;
-        i += 1;
-        while i < cells.len() && cells[i].has_hyperlink {
-            cache.ffi_reads = cache.ffi_reads.saturating_add(1);
-            match term.viewport_cell_hyperlink_uri(cells[i].col, cells[i].row) {
-                Some(ref next_uri) if next_uri == &uri => i += 1,
-                _ => break,
-            }
-        }
-        if let Some(action) = resolve_osc8_uri(&uri, allow_local_files, &mut cache.stat_checks, exists) {
-            let segments = build_cell_spans(&cells[start..i]);
-            if !segments.is_empty() {
-                for occ in &mut occupied[start..i] {
-                    *occ = true;
-                }
-                out.push(ContentMatch { action, segments });
-            }
-        }
-    }
 }
 
 fn trim_wrapped_cell_range(cells: &[LogicalCell], mut start: usize, mut end: usize) -> (usize, usize) {

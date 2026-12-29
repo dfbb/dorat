@@ -6526,6 +6526,134 @@ async fn test_reset_terminal_resets_stuck_modes_and_broadcasts_ris() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_clear_scrollback_and_soft_reset_broadcast_and_preserve_state() {
+    let tmp = TempDirGuard::new("clear-soft-reset-broadcast");
+    let opts = tmp.opts();
+    std::fs::write(&opts.config_path, "shell = \"/bin/sh\"\n").unwrap();
+
+    let mgr = ServerManager::new(opts).expect("create server manager");
+    let (cid1, mut out1) = mgr.register_client(true, None);
+    let (cid2, mut out2) = mgr.register_client(true, None);
+    for cid in [cid1, cid2] {
+        mgr.process_client_control(
+            cid,
+            ClientControl::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_kind: ClientKind::LocalDesktop,
+                vt_build_id: Some(vt_build_id().to_string()),
+                supports_snapshot: true,
+                dark: Some(true),
+                supports_compression: false,
+                initial_attach_size: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let _ = drain_available_frames(&mut out1);
+    let _ = drain_available_frames(&mut out2);
+    let (_, tabs, _) = mgr.workspaces_snapshot();
+    let tab_id = tabs[0].id.clone();
+    for cid in [cid1, cid2] {
+        mgr.process_client_control(
+            cid,
+            ClientControl::AttachTab {
+                tab_id: tab_id.clone(),
+                last_seq: None,
+                prefer_snapshot: false,
+                cols: None,
+                rows: None,
+                cell_w_px: None,
+                cell_h_px: None,
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let _ = drain_available_frames(&mut out1);
+    let _ = drain_available_frames(&mut out2);
+
+    // Seed visible screen content on primary screen, then clear scrollback.
+    mgr.inject_tab_output(&tab_id, b"keep-visible-marker\r\n".to_vec());
+    let _ = drain_available_frames(&mut out1);
+    let _ = drain_available_frames(&mut out2);
+    mgr.process_client_control(
+        cid1,
+        ClientControl::ClearScrollback {
+            tab_id: tab_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let tab = mgr.tab_session(&tab_id).unwrap();
+    assert!(tab.viewport_plain_text().unwrap().contains("keep-visible-marker"));
+    for (label, out) in [("client1", &mut out1), ("client2", &mut out2)] {
+        let frames = drain_available_frames(out);
+        assert!(
+            frames.iter().any(|f| matches!(
+                f,
+                WireFrame::PtyOutput { tab_id: tid, data, .. }
+                    if tid == &tab_id && data.as_ref() == b"\x1b[3J"
+            )),
+            "{label} must receive ED3 clear_scrollback broadcast"
+        );
+    }
+
+    // Enter alt screen with mouse tracking, bracketed paste, and text; soft reset preserves them.
+    mgr.inject_tab_output(
+        &tab_id,
+        b"\x1b[?1049h\x1b[?1000h\x1b[?2004hsoft-keep-marker".to_vec(),
+    );
+    assert!(tab.is_alt_screen());
+    assert!(tab.is_mouse_tracking_enabled());
+    assert!(tab.is_mode_enabled(2004, false));
+    let _ = drain_available_frames(&mut out1);
+    let _ = drain_available_frames(&mut out2);
+    mgr.process_client_control(
+        cid1,
+        ClientControl::SoftResetTerminal {
+            tab_id: tab_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(tab.is_alt_screen());
+    assert!(tab.is_mouse_tracking_enabled());
+    assert!(tab.is_mode_enabled(2004, false));
+    assert!(tab.viewport_plain_text().unwrap().contains("soft-keep-marker"));
+    for (label, out) in [("client1", &mut out1), ("client2", &mut out2)] {
+        let frames = drain_available_frames(out);
+        assert!(
+            frames.iter().any(|f| matches!(
+                f,
+                WireFrame::PtyOutput { tab_id: tid, data, .. }
+                    if tid == &tab_id && data.as_ref() == b"\x1b[!p"
+            )),
+            "{label} must receive DECSTR soft_reset_terminal broadcast"
+        );
+    }
+
+    // Unknown tab returns tab_not_found error for both new controls.
+    for msg in [
+        ClientControl::ClearScrollback {
+            tab_id: "missing-tab".to_string(),
+        },
+        ClientControl::SoftResetTerminal {
+            tab_id: "missing-tab".to_string(),
+        },
+    ] {
+        mgr.process_client_control(cid1, msg).await.unwrap();
+        let ctrls = extract_controls(&drain_available_frames(&mut out1));
+        assert!(ctrls.iter().any(|c| matches!(
+            c,
+            ServerControl::Error { code, .. } if code == "tab_not_found"
+        )));
+    }
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_wal_restore_clears_nested_kitty_keyboard_and_modify_other_keys() {
     let tmp = TempDirGuard::new("wal-restore-kitty-reset");
     let opts = tmp.opts();

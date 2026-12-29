@@ -629,3 +629,46 @@ fn test_attachment_store_rejects_symlink_dir() {
     let err = AttachmentStore::new(link_path).expect_err("must reject symlink directory");
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
 }
+
+#[test]
+fn test_paste_escaped_backslash_control_quoting_files_and_dnd_unchanged() {
+    use dorat_core::attachment::{escape_for_paste_escaped, join_paste_escaped_paths};
+    use std::path::PathBuf;
+
+    // Safe ASCII stays unquoted.
+    assert_eq!(escape_for_paste_escaped("/tmp/foo_bar-1.txt"), "/tmp/foo_bar-1.txt");
+    assert_eq!(escape_for_paste_escaped(""), "");
+
+    // Ordinary ASCII outside POSIX safe set gets backslash-escaped; non-ASCII stays unchanged.
+    assert_eq!(
+        escape_for_paste_escaped("/tmp/my file (1)$x'\"!.txt"),
+        r#"/tmp/my\ file\ \(1\)\$x\'\"\!.txt"#
+    );
+    assert_eq!(
+        escape_for_paste_escaped("/tmp/中文 目录/a b.md"),
+        r#"/tmp/中文\ 目录/a\ b.md"#
+    );
+
+    // Control characters (incl. CR/LF) switch that item to $'...' with zero raw \r or \n.
+    let multiline = escape_for_paste_escaped("line1\nline2\r\n\t\x1b");
+    assert!(multiline.starts_with("$'") && multiline.ends_with('\''));
+    assert!(!multiline.contains('\n') && !multiline.contains('\r'));
+    assert_eq!(multiline, "$'line1\\nline2\\r\\n\\t\\e'");
+
+    // NUL stripped cleanly.
+    assert_eq!(escape_for_paste_escaped("a\0b c"), r#"ab\ c"#);
+
+    // File list escapes each item independently and joins with spaces.
+    let joined = join_paste_escaped_paths(&[
+        PathBuf::from("/tmp/a b.txt"),
+        PathBuf::from("/tmp/c\nd.txt"),
+        PathBuf::from("/tmp/plain.rs"),
+    ]);
+    assert_eq!(joined, "/tmp/a\\ b.txt $'/tmp/c\\nd.txt' /tmp/plain.rs");
+
+    // Existing drag-and-drop single-quote path escaping remains unchanged.
+    assert_eq!(
+        escape_path_for_posix_shell("/tmp/my file.txt"),
+        "'/tmp/my file.txt'"
+    );
+}
