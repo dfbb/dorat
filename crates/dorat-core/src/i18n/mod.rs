@@ -1154,11 +1154,10 @@ pub const fn t(lang: Language, key: StrKey) -> &'static str {
     }
 }
 
-/// Formats a localized template string in a single pass, replacing `{name}` placeholders
-/// matched in `args` while leaving unmatched `{tokens}` (such as literal `{query}`) intact
+/// Formats a template string in a single pass, replacing `{name}` placeholders matched
+/// in `args` while leaving unmatched `{tokens}` (such as literal `{query}`) intact
 /// and preventing substituted values from triggering chained replacements.
-pub fn tf(lang: Language, key: StrKey, args: &[(&str, &str)]) -> String {
-    let template = t(lang, key);
+pub fn format_template(template: &str, args: &[(&str, &str)]) -> String {
     if args.is_empty() {
         return template.to_string();
     }
@@ -1185,4 +1184,9 @@ pub fn tf(lang: Language, key: StrKey, args: &[(&str, &str)]) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Formats a localized template string in a single pass via [`format_template`].
+pub fn tf(lang: Language, key: StrKey, args: &[(&str, &str)]) -> String {
+    format_template(t(lang, key), args)
 }

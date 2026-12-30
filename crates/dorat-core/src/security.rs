@@ -309,7 +309,15 @@ fn select_proxy_header_value(header: &str, mode: TrustedProxy) -> Option<&str> {
     }
 }
 
-fn parse_authority_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
+fn parse_strict_port(port_str: &str) -> Option<u16> {
+    if !(1..=5).contains(&port_str.len()) || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let p: u16 = port_str.parse().ok()?;
+    (p != 0).then_some(p)
+}
+
+pub(crate) fn parse_authority_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
     let s = authority.trim();
     if s.is_empty()
         || s.contains('@')
@@ -330,11 +338,7 @@ fn parse_authority_host_port(authority: &str, default_port: u16) -> Option<(Stri
             default_port
         } else {
             let port_str = after.strip_prefix(':')?;
-            let p: u16 = port_str.parse().ok()?;
-            if p == 0 {
-                return None;
-            }
-            p
+            parse_strict_port(port_str)?
         };
         return Some((format!("[{ipv6}]"), port));
     }
@@ -346,10 +350,7 @@ fn parse_authority_host_port(authority: &str, default_port: u16) -> Option<(Stri
     }
 
     let (host, port) = if let Some((h, p_str)) = s.split_once(':') {
-        let p: u16 = p_str.parse().ok()?;
-        if p == 0 {
-            return None;
-        }
+        let p = parse_strict_port(p_str)?;
         (h, p)
     } else {
         (s, default_port)

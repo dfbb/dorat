@@ -57,20 +57,20 @@ use crate::GuiError;
 use crate::bundled_fonts::{
     BundledFontVariant, JETBRAINS_MONO_BOLD_TTF, JETBRAINS_MONO_REGULAR_TTF, match_bundled_font,
 };
+use crate::glyph_atlas::{
+    AtlasPolicy, PackerCheckpoint, ShapedUiLineKey, ShelfPacker, UI_LINE_CACHE_CAPACITY,
+    needs_ui_line_truncation, quantize_ui_line_key, truncate_clusters_prefix,
+};
 use crate::win_chrome::compute_cleartype_gamma_ratios;
 
 /// Initial RGBA8 text glyph atlas dimension (`1024×1024`).
-pub const INITIAL_ATLAS_SIZE: u32 = 1024;
+pub const INITIAL_ATLAS_SIZE: u32 = AtlasPolicy::WINDOWS.initial_size;
 /// Initial RGBA8 color Emoji atlas dimension (`512×512`, lazily allocated on first color glyph).
-pub const INITIAL_COLOR_ATLAS_SIZE: u32 = 512;
+pub const INITIAL_COLOR_ATLAS_SIZE: u32 = AtlasPolicy::WINDOWS.initial_color_size;
 /// Maximum RGBA8 glyph atlas dimension (`4096×4096`) when auto-growing on demand.
-pub const MAX_ATLAS_SIZE: u32 = 4096;
-/// Maximum single rasterized glyph / cluster bitmap dimension.
-const MAX_GLYPH_DIM: u32 = 256;
+pub const MAX_ATLAS_SIZE: u32 = AtlasPolicy::WINDOWS.max_size;
 /// Maximum glyphs per shaped grapheme cluster.
 const MAX_CLUSTER_GLYPHS: usize = 16;
-/// Padding pixels between packed glyphs to prevent linear-sampler bleed when `< 80×25` scaled.
-const ATLAS_PADDING: u32 = 1;
 /// Sentinel palette index indicating an uncolored COLR layer.
 const DWRITE_NO_PALETTE_INDEX: u16 = 0xFFFF;
 /// Preferred system Nerd Font Symbols Only families probed once at font context init.
@@ -146,14 +146,6 @@ struct AtlasCacheKey {
     ligature: bool,
     /// Physical pixel target line height (`0` for standard base-size glyphs & ligatures).
     target_height_px: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ShapedUiLineKey {
-    text: String,
-    bold: bool,
-    em_q: u32,
-    trunc_w_q: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1796,95 +1788,6 @@ fn is_default_emoji_presentation(cp: u32) -> bool {
     )
 }
 
-/// Snapshot of `AtlasPacker` cursor state used to roll back a region allocation if Direct2D
-/// color-glyph rasterization fails and falls back to ClearType.
-#[derive(Clone, Copy)]
-struct PackerCheckpoint {
-    cursor_x: u32,
-    cursor_y: u32,
-    shelf_h: u32,
-}
-
-/// Simple shelf packer for the RGBA8 glyph atlas with dynamic doubling growth.
-struct AtlasPacker {
-    size: u32,
-    cursor_x: u32,
-    cursor_y: u32,
-    shelf_h: u32,
-}
-
-impl AtlasPacker {
-    fn new(size: u32) -> Self {
-        Self {
-            size,
-            cursor_x: ATLAS_PADDING,
-            cursor_y: ATLAS_PADDING,
-            shelf_h: 0,
-        }
-    }
-
-    fn checkpoint(&self) -> PackerCheckpoint {
-        PackerCheckpoint {
-            cursor_x: self.cursor_x,
-            cursor_y: self.cursor_y,
-            shelf_h: self.shelf_h,
-        }
-    }
-
-    fn restore(&mut self, cp: PackerCheckpoint) {
-        self.cursor_x = cp.cursor_x;
-        self.cursor_y = cp.cursor_y;
-        self.shelf_h = cp.shelf_h;
-    }
-
-    fn can_alloc(&self, w: u32, h: u32) -> bool {
-        if w == 0 || h == 0 || w + ATLAS_PADDING * 2 > self.size || h + ATLAS_PADDING * 2 > self.size
-        {
-            return false;
-        }
-        let mut cx = self.cursor_x;
-        let mut cy = self.cursor_y;
-        if cx + w + ATLAS_PADDING > self.size {
-            cx = ATLAS_PADDING;
-            cy = cy.saturating_add(self.shelf_h).saturating_add(ATLAS_PADDING);
-        }
-        cx + w + ATLAS_PADDING <= self.size && cy + h + ATLAS_PADDING <= self.size
-    }
-
-    fn alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
-        if w == 0 || h == 0 || w + ATLAS_PADDING * 2 > self.size || h + ATLAS_PADDING * 2 > self.size
-        {
-            return None;
-        }
-        if self.cursor_x + w + ATLAS_PADDING > self.size {
-            self.cursor_x = ATLAS_PADDING;
-            self.cursor_y = self
-                .cursor_y
-                .saturating_add(self.shelf_h)
-                .saturating_add(ATLAS_PADDING);
-            self.shelf_h = 0;
-        }
-        if self.cursor_y + h + ATLAS_PADDING > self.size {
-            return None;
-        }
-        let pos = (self.cursor_x, self.cursor_y);
-        self.cursor_x += w + ATLAS_PADDING;
-        self.shelf_h = self.shelf_h.max(h);
-        Some(pos)
-    }
-
-    fn grow(&mut self, new_size: u32) {
-        debug_assert!(new_size > self.size);
-        self.size = new_size;
-    }
-
-    fn reset(&mut self) {
-        self.cursor_x = ATLAS_PADDING;
-        self.cursor_y = ATLAS_PADDING;
-        self.shelf_h = 0;
-    }
-}
-
 struct TextAtlasGpu {
     texture: ID3D11Texture2D,
     srv: ID3D11ShaderResourceView,
@@ -1909,10 +1812,10 @@ pub struct GlyphAtlas {
     ctx: ID3D11DeviceContext,
     d2d_factory: Option<ID2D1Factory>,
     text_gpu: TextAtlasGpu,
-    text_packer: AtlasPacker,
+    text_packer: ShelfPacker,
     text_generation: u64,
     color_gpu: Option<ColorAtlasGpu>,
-    color_packer: AtlasPacker,
+    color_packer: ShelfPacker,
     color_generation: u64,
     cache: HashMap<AtlasCacheKey, AtlasEntry>,
     procedural_cache: HashMap<(char, u32, u32), AtlasEntry>,
@@ -1939,10 +1842,10 @@ impl GlyphAtlas {
             ctx,
             d2d_factory,
             text_gpu,
-            text_packer: AtlasPacker::new(INITIAL_ATLAS_SIZE),
+            text_packer: ShelfPacker::for_text(AtlasPolicy::WINDOWS),
             text_generation: 0,
             color_gpu: None,
-            color_packer: AtlasPacker::new(INITIAL_COLOR_ATLAS_SIZE),
+            color_packer: ShelfPacker::for_color(AtlasPolicy::WINDOWS),
             color_generation: 0,
             cache: HashMap::with_capacity(512),
             procedural_cache: HashMap::with_capacity(64),
@@ -1950,8 +1853,8 @@ impl GlyphAtlas {
             ui_face_key_map: HashMap::new(),
             ui_glyph_cache: HashMap::with_capacity(256),
             ui_line_cache: HashMap::with_capacity(128),
-            ct_buf: vec![0u8; (MAX_GLYPH_DIM * MAX_GLYPH_DIM * 3) as usize],
-            rgba_buf: vec![0u8; (MAX_GLYPH_DIM * MAX_GLYPH_DIM * 4) as usize],
+            ct_buf: vec![0u8; (AtlasPolicy::WINDOWS.max_glyph_dim * AtlasPolicy::WINDOWS.max_glyph_dim * 3) as usize],
+            rgba_buf: vec![0u8; (AtlasPolicy::WINDOWS.max_glyph_dim * AtlasPolicy::WINDOWS.max_glyph_dim * 4) as usize],
         })
     }
 
@@ -1960,7 +1863,7 @@ impl GlyphAtlas {
     }
 
     pub fn text_size(&self) -> u32 {
-        self.text_packer.size
+        self.text_packer.size()
     }
 
     pub fn text_srv(&self) -> &ID3D11ShaderResourceView {
@@ -1968,7 +1871,7 @@ impl GlyphAtlas {
     }
 
     pub fn color_size(&self) -> u32 {
-        self.color_packer.size
+        self.color_packer.size()
     }
 
     pub fn color_srv(&self) -> Option<&ID3D11ShaderResourceView> {
@@ -1981,9 +1884,9 @@ impl GlyphAtlas {
     pub fn clear_all(&mut self, _font: &DWriteFontContext) -> Result<(), GuiError> {
         let text_gpu = create_text_atlas_gpu(&self.device, INITIAL_ATLAS_SIZE)?;
         self.text_gpu = text_gpu;
-        self.text_packer = AtlasPacker::new(INITIAL_ATLAS_SIZE);
+        self.text_packer = ShelfPacker::for_text(AtlasPolicy::WINDOWS);
         self.color_gpu = None;
-        self.color_packer = AtlasPacker::new(INITIAL_COLOR_ATLAS_SIZE);
+        self.color_packer = ShelfPacker::for_color(AtlasPolicy::WINDOWS);
         self.cache.clear();
         self.procedural_cache.clear();
         self.ui_face_pool.clear();
@@ -2013,29 +1916,13 @@ impl GlyphAtlas {
         max_w: f32,
         ellipsis: bool,
     ) -> (ShapedUiLineKey, f32) {
-        let s = if scale.is_finite() && scale > 0.05 {
-            scale
-        } else {
-            1.0
-        };
-        let effective_em_dip = ((font.metrics().em_size_dip * s) * 4.0)
-            .round()
-            .clamp(16.0, 512.0)
-            / 4.0;
-        let em_q = (effective_em_dip * 4.0).round() as u32;
-        let trunc_w_q = if ellipsis && max_w.is_finite() && max_w > 0.0 {
-            (max_w * 4.0).round().max(1.0) as u32
-        } else {
-            0
-        };
-        (
-            ShapedUiLineKey {
-                text: text.to_string(),
-                bold,
-                em_q,
-                trunc_w_q,
-            },
-            effective_em_dip,
+        quantize_ui_line_key(
+            font.metrics().em_size_dip,
+            text,
+            bold,
+            scale,
+            max_w,
+            ellipsis,
         )
     }
 
@@ -2204,7 +2091,7 @@ impl GlyphAtlas {
         }
         let (cache_key, effective_em_dip) =
             Self::quantize_ui_line_key(font, text, bold, scale, max_w, ellipsis);
-        let em_q = cache_key.em_q;
+        let em_q = cache_key.size_q;
 
         let line = if let Some(cached) = self.ui_line_cache.get(&cache_key) {
             Arc::clone(cached)
@@ -2218,39 +2105,26 @@ impl GlyphAtlas {
             let (mut glyphs, clusters, mut total_w) =
                 self.shape_ui_utf16_runs(font, &utf16, style, effective_em_dip);
 
-            if cache_key.trunc_w_q != 0 && total_w > max_w + 0.25 {
+            if needs_ui_line_truncation(cache_key.trunc_w_q, total_w, max_w) {
                 let ell_utf16: Vec<u16> = "\u{2026}".encode_utf16().collect();
                 let (ell_glyphs, _, ell_w) =
                     self.shape_ui_utf16_runs(font, &ell_utf16, style, effective_em_dip);
-                if max_w < ell_w {
-                    glyphs.clear();
-                    total_w = 0.0;
-                } else {
-                    let budget = (max_w - ell_w).max(0.0);
-                    let mut keep = 0usize;
-                    let mut prefix_w = 0.0f32;
-                    let mut i = 0usize;
-                    while i < glyphs.len() {
-                        let cl = clusters[i];
-                        let mut j = i + 1;
-                        while j < glyphs.len() && clusters[j] == cl {
-                            j += 1;
-                        }
-                        let cluster_w: f32 = glyphs[i..j].iter().map(|g| g.advance_dip).sum();
-                        if prefix_w + cluster_w <= budget + 0.05 {
-                            prefix_w += cluster_w;
-                            keep = j;
-                            i = j;
-                        } else {
-                            break;
-                        }
-                    }
+                if let Some((keep, prefix_w)) = truncate_clusters_prefix(
+                    &glyphs,
+                    &clusters,
+                    max_w,
+                    ell_w,
+                    |g| g.advance_dip,
+                ) {
                     glyphs.truncate(keep);
                     for mut eg in ell_glyphs {
                         eg.pos_x_dip += prefix_w;
                         glyphs.push(eg);
                     }
                     total_w = prefix_w + ell_w;
+                } else {
+                    glyphs.clear();
+                    total_w = 0.0;
                 }
             }
 
@@ -2262,7 +2136,7 @@ impl GlyphAtlas {
                 width_dip: total_w,
                 glyphs,
             });
-            if self.ui_line_cache.len() >= 512 {
+            if self.ui_line_cache.len() >= UI_LINE_CACHE_CAPACITY {
                 self.ui_line_cache.clear();
             }
             self.ui_line_cache.insert(cache_key, Arc::clone(&shaped));
@@ -2489,11 +2363,7 @@ impl GlyphAtlas {
         w_px: u32,
         h_px: u32,
     ) -> Option<AtlasEntry> {
-        if w_px == 0
-            || h_px == 0
-            || w_px > MAX_ATLAS_SIZE - ATLAS_PADDING * 2
-            || h_px > MAX_ATLAS_SIZE - ATLAS_PADDING * 2
-        {
+        if !AtlasPolicy::WINDOWS.fits_procedural_dim(w_px, h_px) {
             return None;
         }
         let key = (ch, w_px, h_px);
@@ -2557,9 +2427,9 @@ impl GlyphAtlas {
     }
 
     fn reset_text_atlas(&mut self) -> Result<(), GuiError> {
-        let text_gpu = create_text_atlas_gpu(&self.device, self.text_packer.size)?;
+        let text_gpu = create_text_atlas_gpu(&self.device, self.text_packer.size())?;
         self.text_gpu = text_gpu;
-        self.text_packer.reset();
+        self.text_packer.rewind();
         self.cache.retain(|_, v| v.is_color);
         self.ui_glyph_cache.retain(|_, v| v.is_color);
         self.procedural_cache.clear();
@@ -2573,9 +2443,8 @@ impl GlyphAtlas {
         }
 
         // Grow text texture up to MAX_ATLAS_SIZE (1024 -> 2048 -> 4096), preserving text glyphs.
-        while self.text_packer.size < MAX_ATLAS_SIZE {
-            let old_size = self.text_packer.size;
-            let new_size = (old_size * 2).min(MAX_ATLAS_SIZE);
+        while let Some(new_size) = self.text_packer.next_grow_size() {
+            let old_size = self.text_packer.size();
             if !self.grow_text_texture(old_size, new_size) {
                 break;
             }
@@ -2597,7 +2466,7 @@ impl GlyphAtlas {
         if !self.prepare_text_allocation_space(w, h) {
             return None;
         }
-        self.text_packer.alloc(w, h)
+        self.text_packer.try_pack(w, h)
     }
 
     fn grow_text_texture(&mut self, old_size: u32, new_size: u32) -> bool {
@@ -2626,7 +2495,7 @@ impl GlyphAtlas {
             );
         }
         self.text_gpu = new_gpu;
-        self.text_packer.grow(new_size);
+        self.text_packer.set_grown_size(new_size);
         tracing::debug!(old_size, new_size, "grew Windows D3D11 text glyph atlas");
         true
     }
@@ -2638,7 +2507,7 @@ impl GlyphAtlas {
         let d2d_factory = self.d2d_factory.as_ref()?;
         let gpu = create_color_atlas_gpu(
             &self.device,
-            self.color_packer.size,
+            self.color_packer.size(),
             d2d_factory,
             font.rendering_params(),
             font.metrics().dpi_scale,
@@ -2655,13 +2524,13 @@ impl GlyphAtlas {
             .ok_or_else(|| GuiError::Platform("Direct2D factory unavailable".to_string()))?;
         let color_gpu = create_color_atlas_gpu(
             &self.device,
-            self.color_packer.size,
+            self.color_packer.size(),
             d2d_factory,
             font.rendering_params(),
             font.metrics().dpi_scale,
         )?;
         self.color_gpu = Some(color_gpu);
-        self.color_packer.reset();
+        self.color_packer.rewind();
         self.cache.retain(|_, v| !v.is_color);
         self.ui_glyph_cache.retain(|_, v| !v.is_color);
         self.color_generation = self.color_generation.wrapping_add(1);
@@ -2674,9 +2543,8 @@ impl GlyphAtlas {
         }
 
         // Grow color texture up to MAX_ATLAS_SIZE (512 -> 1024 -> 2048 -> 4096).
-        while self.color_packer.size < MAX_ATLAS_SIZE {
-            let old_size = self.color_packer.size;
-            let new_size = (old_size * 2).min(MAX_ATLAS_SIZE);
+        while let Some(new_size) = self.color_packer.next_grow_size() {
+            let old_size = self.color_packer.size();
             if !self.grow_color_texture(old_size, new_size, font) {
                 break;
             }
@@ -2704,7 +2572,7 @@ impl GlyphAtlas {
             return None;
         }
         let checkpoint = self.color_packer.checkpoint();
-        let (ax, ay) = self.color_packer.alloc(w, h)?;
+        let (ax, ay) = self.color_packer.try_pack(w, h)?;
         Some((ax, ay, checkpoint))
     }
 
@@ -2751,7 +2619,7 @@ impl GlyphAtlas {
             );
         }
         self.color_gpu = Some(new_gpu);
-        self.color_packer.grow(new_size);
+        self.color_packer.set_grown_size(new_size);
         tracing::debug!(old_size, new_size, "grew Windows D3D11 color glyph atlas");
         true
     }
@@ -2831,7 +2699,7 @@ impl GlyphAtlas {
 
         let w = gw as u32;
         let h = gh as u32;
-        if w > MAX_GLYPH_DIM || h > MAX_GLYPH_DIM {
+        if !AtlasPolicy::WINDOWS.fits_glyph_dim(w, h) {
             return None;
         }
 
@@ -3027,7 +2895,7 @@ impl GlyphAtlas {
         }
         let w = gw as u32;
         let h = gh as u32;
-        if w > MAX_GLYPH_DIM || h > MAX_GLYPH_DIM {
+        if !AtlasPolicy::WINDOWS.fits_glyph_dim(w, h) {
             return None;
         }
 

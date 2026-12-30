@@ -925,7 +925,12 @@ fn test_window_geometry_clamp_offscreen_min_80x25_and_url_allowlist() {
 
 #[test]
 fn test_windows_shell_has_zero_native_dialogs_and_wires_v2_hooks() {
-    let window_src = include_str!("../src/windows/window.rs");
+    let window_src = concat!(
+        include_str!("../src/windows/window/mod.rs"),
+        include_str!("../src/windows/window/lifecycle.rs"),
+        include_str!("../src/windows/window/input.rs"),
+        include_str!("../src/windows/window/dialogs.rs"),
+    );
     for forbidden in ["prompt_text_input", "TrackPopupMenu", "PromptRenameWorkspace"] {
         assert!(
             !window_src.contains(forbidden),
@@ -1255,7 +1260,12 @@ fn test_shaders_hlsl_contains_ps_glyph_alpha_and_preserves_cleartype_color() {
         );
     }
 
-    let window_src = include_str!("../src/windows/window.rs");
+    let window_src = concat!(
+        include_str!("../src/windows/window/mod.rs"),
+        include_str!("../src/windows/window/lifecycle.rs"),
+        include_str!("../src/windows/window/input.rs"),
+        include_str!("../src/windows/window/dialogs.rs"),
+    );
     for required in ["ScreenToClient", "client_pos_px"] {
         assert!(
             window_src.contains(required),
@@ -1386,7 +1396,12 @@ fn test_windows_dual_ui_font_atlas_source_integration() {
         );
     }
 
-    let window_src = include_str!("../src/windows/window.rs");
+    let window_src = concat!(
+        include_str!("../src/windows/window/mod.rs"),
+        include_str!("../src/windows/window/lifecycle.rs"),
+        include_str!("../src/windows/window/input.rs"),
+        include_str!("../src/windows/window/dialogs.rs"),
+    );
     for required in [
         "enumerate_all_fonts",
         "set_available_all_fonts",
@@ -1811,7 +1826,12 @@ fn test_windows_ssh_popover_settings_and_new_default_keybindings() {
 
 #[test]
 fn test_windows_wave3_tracks_1_to_7_source_integration() {
-    let window_src = include_str!("../src/windows/window.rs");
+    let window_src = concat!(
+        include_str!("../src/windows/window/mod.rs"),
+        include_str!("../src/windows/window/lifecycle.rs"),
+        include_str!("../src/windows/window/input.rs"),
+        include_str!("../src/windows/window/dialogs.rs"),
+    );
     for required in [
         // Track 1 + P0-2 (unified via WindowSessionView pointer state machine)
         "pointer_down",

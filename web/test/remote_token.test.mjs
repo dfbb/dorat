@@ -279,7 +279,11 @@ test("bootstrapRemoteAuth handles 401, 429, and network failures cleanly without
 
 test("web/js/app.js scrubs #token= at the start of initApp and wires bootstrapRemoteAuth in boot", () => {
     const __dirname = path.dirname(fileURLToPath(import.meta.url));
-    const appJs = fs.readFileSync(path.resolve(__dirname, "../js/app.js"), "utf8");
+    const appJs = [
+        fs.readFileSync(path.resolve(__dirname, "../js/app.js"), "utf8"),
+        fs.readFileSync(path.resolve(__dirname, "../js/remote_auth.js"), "utf8"),
+        fs.readFileSync(path.resolve(__dirname, "../js/overlays.js"), "utf8"),
+    ].join("\n");
 
     const initIdx = appJs.indexOf("function initApp()");
     assert.ok(initIdx !== -1, "initApp must exist in web/js/app.js");

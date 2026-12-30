@@ -279,7 +279,11 @@ test("terminal.js and style.css list JetBrains Mono first in monospace font stac
 test("web/index.html defaults to data-theme=dark and web/style.css removes prefers-color-scheme override", () => {
     const html = fs.readFileSync(path.join(WEB_DIR, "index.html"), "utf8");
     const css = fs.readFileSync(path.join(WEB_DIR, "style.css"), "utf8");
-    const appJs = fs.readFileSync(path.join(WEB_DIR, "js/app.js"), "utf8");
+    const appJs = [
+        fs.readFileSync(path.join(WEB_DIR, "js/app.js"), "utf8"),
+        fs.readFileSync(path.join(WEB_DIR, "js/remote_auth.js"), "utf8"),
+        fs.readFileSync(path.join(WEB_DIR, "js/overlays.js"), "utf8"),
+    ].join("\n");
 
     assert.match(html, /<html[^>]*data-theme="dark"/);
     assert.doesNotMatch(css, /@media\s*\(\s*prefers-color-scheme:\s*light\s*\)/);
@@ -514,7 +518,11 @@ test("resolveSpriteRequest and app.js sync bootstrap credentials and cross-origi
         },
     );
 
-    const appJs = fs.readFileSync(path.join(WEB_DIR, "js/app.js"), "utf8");
+    const appJs = [
+        fs.readFileSync(path.join(WEB_DIR, "js/app.js"), "utf8"),
+        fs.readFileSync(path.join(WEB_DIR, "js/remote_auth.js"), "utf8"),
+        fs.readFileSync(path.join(WEB_DIR, "js/overlays.js"), "utf8"),
+    ].join("\n");
     assert.match(appJs, /boot\.setPassword\?\.\(password\)|typeof boot\.setPassword === "function"/);
     assert.match(appJs, /boot\.clearCredentials\(\)/);
     assert.match(appJs, /onAuthLost\(info\)\s*\{\s*clearBootstrapCredentials\(\);/);
@@ -531,7 +539,11 @@ test("web font zoom preserves non-default persisted dorat_web_font_size across A
     const dec = windowView.dispatch({ type: "adjust_font_size", delta: -1 });
     assert.equal(dec.state.fontSize, 20);
 
-    const appJs = fs.readFileSync(path.join(WEB_DIR, "js/app.js"), "utf8");
+    const appJs = [
+        fs.readFileSync(path.join(WEB_DIR, "js/app.js"), "utf8"),
+        fs.readFileSync(path.join(WEB_DIR, "js/remote_auth.js"), "utf8"),
+        fs.readFileSync(path.join(WEB_DIR, "js/overlays.js"), "utf8"),
+    ].join("\n");
     assert.match(appJs, /dorat_web_font_size/);
     assert.match(appJs, /createWindowView\(\{\s*fontSize:/);
     assert.doesNotMatch(appJs, /createWindowView\(\{\s*fontSize:\s*DEFAULT_WEB_FONT_SIZE\s*\}\)/);

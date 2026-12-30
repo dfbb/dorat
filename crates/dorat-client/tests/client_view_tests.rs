@@ -45,7 +45,7 @@ fn click_rt_point(rt: &ClientRuntime, x_pt: f32, y_pt: f32) {
         button: MouseButton::Left,
         mods: Mods::default(),
         click_count: 1,
-    };
+     clipboard_has_content: None };
     let _ = rt.pointer_down(ev);
     let _ = rt.pointer_up(ev);
 }
@@ -2026,7 +2026,7 @@ fn test_send_mouse_bool_return_prompt_rename_workspace_and_no_redundant_resize()
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(outcome, KeyOutcome::Consumed);
     assert!(tab_eff.outbound.iter().any(|f| matches!(
         f.parse_client_control().ok().flatten(),
@@ -2917,7 +2917,7 @@ fn test_icon_only_workspace_button_and_64_icon_picker() {
 
     // 4. Selecting an icon emits ClientControl::UpdateWorkspace { icon: Some(...) } and closes modal!
     let out = view.select_workspace_icon("ws-2".to_string(), "brain");
-    assert!(view.icon_picker_workspace.is_none());
+    assert!(view.icon_picker_workspace().is_none());
     assert!(
         view.build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
             .unwrap()
@@ -6710,7 +6710,7 @@ fn new_tab_long_press_state_machine_and_zero_idle_timers() {
         Some(NEW_TAB_LONG_PRESS_DELAY.as_millis() as u64 + 1)
     );
     assert!(view.update_new_tab_press_hover(Some(HitTarget::WindowDrag)));
-    assert!(view.new_tab_press.is_none());
+    assert!(view.new_tab_press().is_none());
     assert_eq!(view.next_modal_timer_delay_ms_at(t0), None);
     let _ = view.tick_modal_timers_at(t0 + Duration::from_millis(400));
     assert!(
@@ -6732,7 +6732,7 @@ fn new_tab_long_press_state_machine_and_zero_idle_timers() {
             .popover
             .is_some_and(|p| p.kind == PopoverKind::SshHosts)
     );
-    assert!(view.new_tab_press.as_ref().unwrap().triggered_long_press);
+    assert!(view.new_tab_press().as_ref().unwrap().triggered_long_press);
     assert_eq!(view.next_modal_timer_delay_ms_at(t0 + NEW_TAB_LONG_PRESS_DELAY), None);
 
     // 3. Clicking `+` while SshHosts popover is already open closes it without arming timer.
@@ -6744,13 +6744,13 @@ fn new_tab_long_press_state_machine_and_zero_idle_timers() {
             .popover
             .is_none()
     );
-    assert!(view.new_tab_press.is_none());
+    assert!(view.new_tab_press().is_none());
 
     // 4. Focus loss cancels active press cleanly.
     assert!(view.begin_new_tab_press_at(t0));
     assert!(view.cancel_new_tab_press());
     assert!(!view.cancel_new_tab_press());
-    assert!(view.new_tab_press.is_none());
+    assert!(view.new_tab_press().is_none());
 }
 
 #[test]
@@ -8163,7 +8163,7 @@ fn regression_stale_banner_windows_hidpi_modal_page_scroll_uses_logical_center()
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(outcome, KeyOutcome::Consumed);
     let after = view
         .build_scene_at_scaled(
@@ -8323,7 +8323,7 @@ fn test_window_command_parity_across_input_surfaces() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(o4, KeyOutcome::Consumed);
     for e in [&e1, &e2, &e3, &e4] {
         assert_eq!(e.runtime_ops.len(), 1);
@@ -8348,7 +8348,7 @@ fn test_window_command_parity_across_input_surfaces() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(no3, KeyOutcome::Consumed);
     let extract_create = |eff: &dorat_client::ViewEffects| {
         eff.outbound
@@ -8432,7 +8432,7 @@ fn test_ticket03_scroll_actions_tab_wrap_reorder_close_other_and_reload_toast() 
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     let top_off = v.viewed_tab_scroll_offset();
     assert!(top_off > 0, "ScrollToTop must move into scrollback");
 
@@ -8444,7 +8444,7 @@ fn test_ticket03_scroll_actions_tab_wrap_reorder_close_other_and_reload_toast() 
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(v.viewed_tab_scroll_offset(), 0);
 
     let _ = v.handle_key_down(KeyDownInput {
@@ -8455,7 +8455,7 @@ fn test_ticket03_scroll_actions_tab_wrap_reorder_close_other_and_reload_toast() 
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(v.viewed_tab_scroll_offset(), 1);
 
     let _ = v.handle_key_down(KeyDownInput {
@@ -8466,7 +8466,7 @@ fn test_ticket03_scroll_actions_tab_wrap_reorder_close_other_and_reload_toast() 
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert!(v.viewed_tab_scroll_offset() > 1);
 
     let after_pgup = v.viewed_tab_scroll_offset();
@@ -8478,7 +8478,7 @@ fn test_ticket03_scroll_actions_tab_wrap_reorder_close_other_and_reload_toast() 
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(v.viewed_tab_scroll_offset(), after_pgup - 1);
 
     let _ = v.handle_key_down(KeyDownInput {
@@ -8489,7 +8489,7 @@ fn test_ticket03_scroll_actions_tab_wrap_reorder_close_other_and_reload_toast() 
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(v.viewed_tab_scroll_offset(), 0);
 
     // 2. PrevTab / NextTab wrap strictly within active workspace (t1 <-> t3 <-> t2).
@@ -8599,7 +8599,7 @@ fn test_ticket06_paste_escaped_dispatch_and_host_paste_action() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(
         out,
         KeyOutcome::RequestPaste {
@@ -8616,7 +8616,7 @@ fn test_ticket06_paste_escaped_dispatch_and_host_paste_action() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(
         out_plain,
         KeyOutcome::RequestPaste {
@@ -8700,7 +8700,7 @@ fn test_ticket07_select_all_selection_mode_freeze_and_kitty_exclusivity() {
             has_marked_text: false,
             physical_key: 0,
             key_input: None,
-        });
+         option_meta: None });
         assert_eq!(out, KeyOutcome::Consumed);
     }
     let (y_out, y_eff) = v.handle_key_down(KeyDownInput {
@@ -8711,7 +8711,7 @@ fn test_ticket07_select_all_selection_mode_freeze_and_kitty_exclusivity() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(y_out, KeyOutcome::Consumed);
     assert!(!v.is_selection_mode_active());
     assert!(
@@ -8757,7 +8757,7 @@ fn test_ticket07_select_all_selection_mode_freeze_and_kitty_exclusivity() {
             utf8: "z".to_string(),
             unshifted_codepoint: 'z' as u32,
         }),
-    });
+     option_meta: None });
     assert_eq!(swallow, KeyOutcome::Consumed);
     assert!(sw_eff.outbound.is_empty());
     assert!(
@@ -8784,7 +8784,7 @@ fn test_ticket07_select_all_selection_mode_freeze_and_kitty_exclusivity() {
         has_marked_text: false,
         physical_key: 120,
         key_input: None,
-    });
+     option_meta: None });
     assert!(!v.is_selection_mode_active());
     assert!(
         v.handle_key_up(KeyInput {
@@ -8811,7 +8811,7 @@ fn test_ticket07_select_all_selection_mode_freeze_and_kitty_exclusivity() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert!(v.copy_selection().is_some());
     // Cmd+2 (SelectTab2) exits Selection Mode (preserving selection on t1) and switches to t2.
     let _ = v.handle_key_down(KeyDownInput {
@@ -8822,7 +8822,7 @@ fn test_ticket07_select_all_selection_mode_freeze_and_kitty_exclusivity() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert!(!v.is_selection_mode_active());
     assert_eq!(v.viewed_tab_id.as_deref(), Some("t2"));
 }
@@ -8877,7 +8877,7 @@ fn test_ticket08_search_bar_regex_debounce_self_copy_focus_and_kitty_esc() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(v.search_match_status(), (Some(1), 3, false));
     let _ = v.handle_key_down(KeyDownInput {
         mods: KeyMods::SHIFT,
@@ -8887,7 +8887,7 @@ fn test_ticket08_search_bar_regex_debounce_self_copy_focus_and_kitty_esc() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(v.search_match_status(), (Some(0), 3, false));
 
     // 3. Toggle Aa (case sensitive) -> only 2 lowercase "foobar" matches.
@@ -8906,7 +8906,7 @@ fn test_ticket08_search_bar_regex_debounce_self_copy_focus_and_kitty_esc() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert!(v.handle_text_commit("[bad"));
     assert_eq!(v.search_match_status(), (None, 0, true));
 
@@ -8918,7 +8918,7 @@ fn test_ticket08_search_bar_regex_debounce_self_copy_focus_and_kitty_esc() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert!(v.handle_text_commit("^"));
     assert_eq!(v.search_match_status(), (None, 0, false));
 
@@ -8932,7 +8932,7 @@ fn test_ticket08_search_bar_regex_debounce_self_copy_focus_and_kitty_esc() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert!(v.handle_text_commit("foobarwrapped"));
     assert_eq!(v.search_match_status(), (Some(0), 1, false));
 
@@ -8946,7 +8946,7 @@ fn test_ticket08_search_bar_regex_debounce_self_copy_focus_and_kitty_esc() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     let (_, copy_eff) = v.handle_key_down(KeyDownInput {
         mods: KeyMods::SUPER,
         key: Some(KeyCode::Char('c')),
@@ -8955,7 +8955,7 @@ fn test_ticket08_search_bar_regex_debounce_self_copy_focus_and_kitty_esc() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert!(
         copy_eff
             .actions
@@ -9007,7 +9007,7 @@ fn test_ticket08_search_bar_regex_debounce_self_copy_focus_and_kitty_esc() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert!(!v.is_selection_mode_active());
     assert!(v.is_search_bar_visible() && !v.is_search_bar_focused());
 
@@ -9020,7 +9020,7 @@ fn test_ticket08_search_bar_regex_debounce_self_copy_focus_and_kitty_esc() {
         has_marked_text: false,
         physical_key: 120,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(esc_out, KeyOutcome::Consumed);
     assert!(!v.is_search_bar_visible());
     assert!(
@@ -9054,7 +9054,7 @@ fn test_ticket08_search_bar_regex_debounce_self_copy_focus_and_kitty_esc() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert!(!view_has_blocking_overlay(&mut v));
     assert!(v.is_search_bar_visible());
 }
@@ -9139,7 +9139,7 @@ fn test_ticket09_command_palette_ranking_close_before_exec_and_full_priority_sta
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert!(v.is_command_palette_open());
     assert!(v.is_search_bar_visible() && !v.is_search_bar_focused());
 
@@ -9152,7 +9152,7 @@ fn test_ticket09_command_palette_ranking_close_before_exec_and_full_priority_sta
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(blk_out, KeyOutcome::Consumed);
     assert!(blk_eff.outbound.is_empty());
 
@@ -9165,7 +9165,7 @@ fn test_ticket09_command_palette_ranking_close_before_exec_and_full_priority_sta
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert!(!v.is_command_palette_open());
     assert!(view_has_blocking_overlay(&mut v)); // ConfirmQuit modal opened!
     assert!(quit_eff.outbound.is_empty());
@@ -9179,7 +9179,7 @@ fn test_ticket09_command_palette_ranking_close_before_exec_and_full_priority_sta
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     let _ = v.execute(WindowCommand::CommandPalette);
     assert!(v.is_command_palette_open());
     assert!(v.handle_text_commit("paste escaped"));
@@ -9191,7 +9191,7 @@ fn test_ticket09_command_palette_ranking_close_before_exec_and_full_priority_sta
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert!(!v.is_command_palette_open());
     assert!(
         paste_eff
@@ -9210,7 +9210,7 @@ fn test_ticket09_command_palette_ranking_close_before_exec_and_full_priority_sta
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert!(!v.is_command_palette_open());
     assert!(view_has_blocking_overlay(&mut v));
 
@@ -9223,7 +9223,7 @@ fn test_ticket09_command_palette_ranking_close_before_exec_and_full_priority_sta
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert!(v.is_search_bar_visible() && !v.is_search_bar_focused());
     let _ = v.handle_key_down(KeyDownInput {
         mods: KeyMods::NONE,
@@ -9233,7 +9233,7 @@ fn test_ticket09_command_palette_ranking_close_before_exec_and_full_priority_sta
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert!(!v.is_search_bar_visible());
 
     // 7. Click row executes Paste with escaped = false, and arrow navigation works.
@@ -9246,7 +9246,7 @@ fn test_ticket09_command_palette_ranking_close_before_exec_and_full_priority_sta
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     let _ = v.handle_key_down(KeyDownInput {
         mods: KeyMods::NONE,
         key: Some(KeyCode::ArrowUp),
@@ -9255,7 +9255,7 @@ fn test_ticket09_command_palette_ranking_close_before_exec_and_full_priority_sta
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     let row_eff = v.handle_hit_target(HitTarget::ModalItem(ModalAction::CommandPaletteExecute(
         KeyActionId::Paste,
     )));
@@ -9279,7 +9279,7 @@ fn test_ticket09_command_palette_ranking_close_before_exec_and_full_priority_sta
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(rec_out, KeyOutcome::Consumed);
     assert!(!v.is_command_palette_open());
 }
@@ -9356,7 +9356,7 @@ fn test_stage6_review_must_fixes_regressions() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
 
     // Item 2 & 3 & 13: Selection Mode wide-char right movement, Shift-extend non-sticky v,
     // v toggle, alt-screen exit, FormatterSync exit, StateSnapshot tab change exit, mouse-click exit,
@@ -9372,7 +9372,7 @@ fn test_stage6_review_must_fixes_regressions() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(v.selection_mode_cursor_viewport().map(|p| p.0), Some(0));
     // Right arrow skips spacer tail -> lands on col 2 ('a').
     let _ = v.handle_key_down(KeyDownInput {
@@ -9383,7 +9383,7 @@ fn test_stage6_review_must_fixes_regressions() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(v.selection_mode_cursor_viewport().map(|p| p.0), Some(2));
     // Move back to col 0 and test 'l' skips spacer tail -> col 2.
     let _ = v.handle_key_down(KeyDownInput {
@@ -9394,7 +9394,7 @@ fn test_stage6_review_must_fixes_regressions() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     let _ = v.handle_key_down(KeyDownInput {
         mods: KeyMods::NONE,
         key: Some(KeyCode::Char('l')),
@@ -9403,7 +9403,7 @@ fn test_stage6_review_must_fixes_regressions() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(v.selection_mode_cursor_viewport().map(|p| p.0), Some(2));
     // Shift+Right extends selection across 'a' -> 'b' (col 3), keeping granularity None (non-sticky).
     let _ = v.handle_key_down(KeyDownInput {
@@ -9414,7 +9414,7 @@ fn test_stage6_review_must_fixes_regressions() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert!(v.copy_selection().is_some());
     // Unshifted ArrowRight clears anchor AND VT selection (non-sticky Shift-extend).
     let _ = v.handle_key_down(KeyDownInput {
@@ -9425,7 +9425,7 @@ fn test_stage6_review_must_fixes_regressions() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert!(
         v.copy_selection().is_none(),
         "plain move after Shift+Right must clear VT selection"
@@ -9439,7 +9439,7 @@ fn test_stage6_review_must_fixes_regressions() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     let _ = v.handle_key_down(KeyDownInput {
         mods: KeyMods::NONE,
         key: Some(KeyCode::Char('h')),
@@ -9448,7 +9448,7 @@ fn test_stage6_review_must_fixes_regressions() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert!(v.copy_selection().is_some());
 
     // Item 8: Inline tab rename exits Selection Mode and receives text commit.
@@ -9463,7 +9463,7 @@ fn test_stage6_review_must_fixes_regressions() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
 
     // Kitty non-Esc exit keyUp suppression ('q' = 36, 'y' = 44, Enter = 58).
     let _ = v.handle_server_frame(WireFrame::PtyOutput {
@@ -9486,7 +9486,7 @@ fn test_stage6_review_must_fixes_regressions() {
             has_marked_text: false,
             physical_key: ghostty_code,
             key_input: None,
-        });
+         option_meta: None });
         assert!(!v.is_selection_mode_active());
         assert!(
             v.handle_key_up(KeyInput {
@@ -9657,7 +9657,7 @@ fn test_stage6_review_must_fixes_regressions() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(opt_outcome, KeyOutcome::Consumed);
     assert!(!opt_eff.outbound.is_empty());
 
@@ -9732,7 +9732,7 @@ fn test_c1_static_focus_priority_key_equivalent_none_menu_and_kitty_release() {
         has_marked_text: false,
         physical_key: 120,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(pk_out, KeyOutcome::PassThrough);
     assert!(pk_eff.outbound.is_empty());
     // Because Esc was NOT suppressed, terminal still receives Esc release.
@@ -9762,7 +9762,7 @@ fn test_c1_static_focus_priority_key_equivalent_none_menu_and_kitty_release() {
         has_marked_text: false,
         physical_key: 121,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(rec_pk, KeyOutcome::Consumed);
     // Recording exited after capturing Shift+PageUp, leaving Settings open.
 
@@ -9787,7 +9787,7 @@ fn test_c1_static_focus_priority_key_equivalent_none_menu_and_kitty_release() {
         has_marked_text: false,
         physical_key: 120,
         key_input: None,
-    });
+     option_meta: None });
 
     // 3. key: None routing across SearchBar(focused), Windows AltGr, non-text modal, and terminal.
     let _ = v.execute(WindowCommand::Find);
@@ -9800,7 +9800,7 @@ fn test_c1_static_focus_priority_key_equivalent_none_menu_and_kitty_release() {
         has_marked_text: false,
         physical_key: 99,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(none_print, KeyOutcome::TextInput);
     let (none_altgr, _) = v.handle_key_down(KeyDownInput {
         mods: KeyMods::new(true, true, false, false),
@@ -9810,7 +9810,7 @@ fn test_c1_static_focus_priority_key_equivalent_none_menu_and_kitty_release() {
         has_marked_text: false,
         physical_key: 99,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(none_altgr, KeyOutcome::TextInput);
     let (none_ctrl, _) = v.handle_key_down(KeyDownInput {
         mods: KeyMods::CTRL,
@@ -9820,7 +9820,7 @@ fn test_c1_static_focus_priority_key_equivalent_none_menu_and_kitty_release() {
         has_marked_text: false,
         physical_key: 99,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(none_ctrl, KeyOutcome::Consumed);
 
     // Non-text modal blocks key: None and never leaks to PTY.
@@ -9841,7 +9841,7 @@ fn test_c1_static_focus_priority_key_equivalent_none_menu_and_kitty_release() {
             utf8: "1".to_string(),
             unshifted_codepoint: '1' as u32,
         }),
-    });
+     option_meta: None });
     assert_eq!(none_modal, KeyOutcome::Consumed);
     assert!(none_modal_eff.outbound.is_empty());
     let _ = v.handle_key_down(KeyDownInput {
@@ -9852,7 +9852,7 @@ fn test_c1_static_focus_priority_key_equivalent_none_menu_and_kitty_release() {
         has_marked_text: false,
         physical_key: 120,
         key_input: None,
-    });
+     option_meta: None });
     let _ = v.handle_key_down(KeyDownInput {
         mods: KeyMods::NONE,
         key: Some(KeyCode::Escape),
@@ -9861,7 +9861,7 @@ fn test_c1_static_focus_priority_key_equivalent_none_menu_and_kitty_release() {
         has_marked_text: false,
         physical_key: 120,
         key_input: None,
-    });
+     option_meta: None });
 
     // Terminal state with key: None + key_input encodes directly and returns Consumed.
     let (none_term, none_term_eff) = v.handle_key_down(KeyDownInput {
@@ -9880,7 +9880,7 @@ fn test_c1_static_focus_priority_key_equivalent_none_menu_and_kitty_release() {
             utf8: "1".to_string(),
             unshifted_codepoint: '1' as u32,
         }),
-    });
+     option_meta: None });
     assert_eq!(none_term, KeyOutcome::Consumed);
     assert!(!none_term_eff.outbound.is_empty());
 
@@ -9903,7 +9903,7 @@ fn test_c1_static_focus_priority_key_equivalent_none_menu_and_kitty_release() {
             utf8: "a".to_string(),
             unshifted_codepoint: 'a' as u32,
         }),
-    });
+     option_meta: None });
     assert_eq!(pass_out, KeyOutcome::Consumed);
     assert!(!pass_eff.outbound.is_empty());
     let pass_rel = v.handle_key_up(KeyInput {
@@ -9927,7 +9927,7 @@ fn test_c1_static_focus_priority_key_equivalent_none_menu_and_kitty_release() {
             has_marked_text: false,
             physical_key: 112,
             key_input: None,
-        });
+         option_meta: None });
     }
     assert!(
         v.handle_key_up(KeyInput {
@@ -9950,7 +9950,7 @@ fn test_c1_static_focus_priority_key_equivalent_none_menu_and_kitty_release() {
         has_marked_text: false,
         physical_key: 120,
         key_input: None,
-    });
+     option_meta: None });
     assert!(
         v.handle_key_up(KeyInput {
             action: KeyAction::Release,
@@ -9975,7 +9975,7 @@ fn test_c1_static_focus_priority_key_equivalent_none_menu_and_kitty_release() {
         has_marked_text: false,
         physical_key: 33,
         key_input: None,
-    });
+     option_meta: None });
     let _ = v.handle_key_down(KeyDownInput {
         mods: KeyMods::NONE,
         key: Some(KeyCode::Char('j')),
@@ -9984,7 +9984,7 @@ fn test_c1_static_focus_priority_key_equivalent_none_menu_and_kitty_release() {
         has_marked_text: false,
         physical_key: 33,
         key_input: None,
-    });
+     option_meta: None });
     let _ = v.handle_key_down(KeyDownInput {
         mods: KeyMods::NONE,
         key: Some(KeyCode::Char('q')),
@@ -9993,7 +9993,7 @@ fn test_c1_static_focus_priority_key_equivalent_none_menu_and_kitty_release() {
         has_marked_text: false,
         physical_key: 36,
         key_input: None,
-    });
+     option_meta: None });
     assert!(
         v.handle_key_up(KeyInput {
             action: KeyAction::Release,
@@ -10106,7 +10106,7 @@ fn test_c2_selection_mode_eviction_resize_and_cross_tab_search_isolation() {
         has_marked_text: false,
         physical_key: 120,
         key_input: None,
-    });
+     option_meta: None });
 
     // 2. Selection Mode survives resize reflow and scrollback eviction (re-pins at (0,0)),
     //    and exits cleanly on alt-screen flip.
@@ -10121,7 +10121,7 @@ fn test_c2_selection_mode_eviction_resize_and_cross_tab_search_isolation() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     let _ = v.handle_key_down(KeyDownInput {
         mods: KeyMods::NONE,
         key: Some(KeyCode::Char('v')),
@@ -10130,7 +10130,7 @@ fn test_c2_selection_mode_eviction_resize_and_cross_tab_search_isolation() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     let _ = v.handle_key_down(KeyDownInput {
         mods: KeyMods::NONE,
         key: Some(KeyCode::Char('e')),
@@ -10139,7 +10139,7 @@ fn test_c2_selection_mode_eviction_resize_and_cross_tab_search_isolation() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert_eq!(v.copy_selection().as_deref(), Some("alpha"));
 
     // Resize narrows columns; Selection Mode remains active and tracks "alpha".
@@ -10225,7 +10225,7 @@ fn test_c2_selection_mode_eviction_resize_and_cross_tab_search_isolation() {
             button: MouseButton::Left,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0,
     );
     let _ = v_surv.pointer_cancel_at(t0);
@@ -10245,7 +10245,7 @@ fn test_c2_selection_mode_eviction_resize_and_cross_tab_search_isolation() {
             has_marked_text: false,
             physical_key: 0,
             key_input: None,
-        });
+         option_meta: None });
     }
     assert_eq!(v_surv.copy_selection().as_deref(), Some("SURVIVOR_TAG"));
     let vp_cursor_before = v_surv.selection_mode_cursor_viewport();
@@ -10372,7 +10372,7 @@ fn test_c3_command_palette_32pt_scroll_reveal_and_layout_cache_invalidation() {
             has_marked_text: false,
             physical_key: 0,
             key_input: None,
-        });
+         option_meta: None });
         let modal = v
             .build_scene(PlatformChrome::MacOs, 900.0, 560.0, 8.0, 16.0, None)
             .unwrap()
@@ -10404,7 +10404,7 @@ fn test_c3_command_palette_32pt_scroll_reveal_and_layout_cache_invalidation() {
             has_marked_text: false,
             physical_key: 0,
             key_input: None,
-        });
+         option_meta: None });
         let modal = v
             .build_scene(PlatformChrome::MacOs, 900.0, 560.0, 8.0, 16.0, None)
             .unwrap()
@@ -10545,14 +10545,14 @@ fn test_c3_command_palette_32pt_scroll_reveal_and_layout_cache_invalidation() {
     for _ in 0..40 {
         assert!(v_ssh.handle_modal_scroll(px, py, 100.0));
     }
-    let max_off = v_ssh.ssh_popover_scroll_offset;
+    let max_off = v_ssh.ssh_popover_scroll_offset();
     assert!(max_off > 0, "expected overflowing SshHosts popover to scroll");
     assert!(v_ssh.handle_modal_scroll(px, py, 100.0));
-    assert_eq!(v_ssh.ssh_popover_scroll_offset, max_off);
+    assert_eq!(v_ssh.ssh_popover_scroll_offset(), max_off);
     for _ in 0..40 {
         assert!(v_ssh.handle_modal_scroll(px, py, -100.0));
     }
-    assert_eq!(v_ssh.ssh_popover_scroll_offset, 0);
+    assert_eq!(v_ssh.ssh_popover_scroll_offset(), 0);
 }
 
 #[test]
@@ -10654,7 +10654,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
                 button: MouseButton::Left,
                 mods: Mods::default(),
                 click_count: 1,
-            },
+             clipboard_has_content: None },
             t0,
         );
         assert_eq!(down_dir.capture, PointerCapture::Capture);
@@ -10713,7 +10713,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
                 button: MouseButton::Left,
                 mods: Mods::default(),
                 click_count: 1,
-            },
+             clipboard_has_content: None },
             t0,
         );
         assert_eq!(up_dir.capture, PointerCapture::Release);
@@ -10740,7 +10740,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
                 button: MouseButton::Right,
                 mods: Mods::default(),
                 click_count: 1,
-            },
+             clipboard_has_content: None },
             t0,
         );
         assert_eq!(r_dir.capture, PointerCapture::None);
@@ -10761,7 +10761,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
                 button: MouseButton::Left,
                 mods: Mods(Mods::CTRL),
                 click_count: 1,
-            },
+             clipboard_has_content: None },
             t0,
         );
         let has_menu = v2
@@ -10784,7 +10784,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
                 button: MouseButton::Left,
                 mods: Mods::default(),
                 click_count: 2,
-            },
+             clipboard_has_content: None },
             t0,
         );
         assert_eq!(d_dir.capture, PointerCapture::None);
@@ -10803,7 +10803,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
                 button: MouseButton::Left,
                 mods: Mods::default(),
                 click_count: 1,
-            },
+             clipboard_has_content: None },
             t0,
         );
         let (wd2, _) = v3.pointer_down_at(
@@ -10813,7 +10813,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
                 button: MouseButton::Left,
                 mods: Mods::default(),
                 click_count: 2,
-            },
+             clipboard_has_content: None },
             t0,
         );
         if is_macos {
@@ -10839,7 +10839,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             button: MouseButton::Left,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0,
     );
     assert_eq!(nt_down.capture, PointerCapture::Capture);
@@ -10851,7 +10851,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             button: MouseButton::Left,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0 + Duration::from_millis(120),
     );
     assert_eq!(nt_up.capture, PointerCapture::Release);
@@ -10869,7 +10869,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             button: MouseButton::Left,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0,
     );
     let _ = vp.pointer_move_at(dx, dy, Mods::default(), t0 + Duration::from_millis(50));
@@ -10888,7 +10888,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             button: MouseButton::Left,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0 + Duration::from_millis(410),
     );
 
@@ -10899,7 +10899,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             button: MouseButton::Left,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0,
     );
     let _ = vp.tick_modal_timers_at(t0 + NEW_TAB_LONG_PRESS_DELAY);
@@ -10918,7 +10918,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             button: MouseButton::Left,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0 + NEW_TAB_LONG_PRESS_DELAY,
     );
     let (term_x, term_y) = center(sp.chrome.terminal_viewport);
@@ -10929,7 +10929,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             button: MouseButton::Left,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0,
     );
     let _ = vp.pointer_up_at(
@@ -10939,7 +10939,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             button: MouseButton::Left,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0,
     );
     assert!(
@@ -10960,7 +10960,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             button: MouseButton::Left,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0,
     );
     assert!(!vp.is_search_bar_focused());
@@ -10992,7 +10992,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             button: MouseButton::Left,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0,
     );
     assert_eq!(r_dir.capture, PointerCapture::Capture);
@@ -11015,7 +11015,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             button: MouseButton::Right,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0,
     );
     let cm_sel = v_sel
@@ -11076,7 +11076,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             y_pt: click_y,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0,
     );
     assert_eq!(pty_inputs(&r_down), vec!["\x1b[<2;4;3M".to_string()]);
@@ -11094,7 +11094,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             y_pt: click_y,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0,
     );
     assert_eq!(pty_inputs(&oob_down), vec!["\x1b[<1;4;3M".to_string()]);
@@ -11105,7 +11105,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             y_pt: -50.0,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0,
     );
     assert!(
@@ -11136,7 +11136,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             y_pt: url_y,
             mods: Mods(Mods::SUPER),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0,
     );
     let (_, url_cancel_eff) = vu.pointer_cancel_at(t0);
@@ -11188,7 +11188,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             y_pt: hy,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0,
     );
     let (up1_dir, _) = vdbl.pointer_up_at(
@@ -11198,7 +11198,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             y_pt: hy,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0 + Duration::from_millis(20),
     );
     assert_eq!(up1_dir.capture, PointerCapture::Release);
@@ -11211,7 +11211,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             y_pt: hy,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0 + Duration::from_millis(120),
     );
     let _ = vdbl.pointer_up_at(
@@ -11221,7 +11221,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             y_pt: hy,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0 + Duration::from_millis(140),
     );
     assert_eq!(
@@ -11245,7 +11245,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             y_pt: ws_y,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0,
     );
     let _ = vplus
@@ -11259,7 +11259,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             y_pt: plus_y,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0,
     );
     assert!(
@@ -11278,7 +11278,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             y_pt: plus_y,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0 + Duration::from_millis(351),
     );
     assert!(
@@ -11304,7 +11304,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             y_pt: click_y,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0,
     );
     let (_, bd_up) = vr.pointer_up_at(
@@ -11314,7 +11314,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             y_pt: click_y,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0,
     );
     assert!(pty_inputs(&bd_down).is_empty());
@@ -11354,7 +11354,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
                 utf8: "a".to_string(),
                 unshifted_codepoint: 'a' as u32,
             }),
-        },
+         option_meta: None },
         t0,
     );
     assert_eq!(ti_out, KeyOutcome::TextInput);
@@ -11367,7 +11367,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             y_pt: ky,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0,
     );
     let _ = vk.pointer_up_at(
@@ -11377,7 +11377,7 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             y_pt: ky,
             mods: Mods::default(),
             click_count: 1,
-        },
+         clipboard_has_content: None },
         t0,
     );
     let keyup_eff = vk.handle_key_up(KeyInput {
@@ -11512,4 +11512,174 @@ fn test_c6_pointer_state_machine_drag_gestures_scroll_retina_and_cancel() {
             > 0.0
     );
     let _ = KeyMods::NONE;
+}
+
+#[test]
+fn test_c4_option_as_alt_gating_modes_capture_modal_and_suppressed_key_ups() {
+    use dorat_client::MacosOptionMeta;
+    use dorat_core::config::MacosOptionAsAlt;
+    use dorat_core::keybindings::KeyMods;
+
+    let make_view = |mode: MacosOptionAsAlt| {
+        let mut cfg = Config {
+            macos_option_as_alt: mode,
+            ..Config::default()
+        };
+        cfg.keybindings.bindings.clear();
+        let mut v = WindowSessionView::new(ClientKind::LocalDesktop, cfg, false, None);
+        let ws = make_workspace("ws1", Some("Work"), &["t1"]);
+        let tabs = vec![make_tab("t1", "ws1", "Tab 1")];
+        let _ = v.handle_server_frame(
+            WireFrame::server_control(&ServerControl::StateSnapshot {
+                workspaces: vec![ws],
+                tabs,
+                tab_sizes: BTreeMap::new(),
+                active_workspace_id: Some("ws1".to_string()),
+                closed_tab_count: 0,
+            })
+            .unwrap(),
+        );
+        let (_srv, snap) = make_server_snapshot_terminal("c4");
+        let _ = v.handle_server_frame(WireFrame::SnapshotChunk {
+            tab_id: "t1".to_string(),
+            sync_id: 1,
+            snapshot_seq: 1,
+            phase: SnapshotPhase::Ready,
+            data: Bytes::copy_from_slice(snap.ready_bytes()),
+        });
+        let _ = v.handle_server_frame(WireFrame::SnapshotChunk {
+            tab_id: "t1".to_string(),
+            sync_id: 1,
+            snapshot_seq: 1,
+            phase: SnapshotPhase::Finish,
+            data: Bytes::new(),
+        });
+        let _ = v.handle_server_frame(WireFrame::PtyOutput {
+            tab_id: "t1".to_string(),
+            seq: 2,
+            data: Bytes::from_static(b"\x1b[>3u"),
+        });
+        let _ = v.build_scene_at_scaled(
+            PlatformChrome::MacOs,
+            800.0,
+            600.0,
+            1.0,
+            8.0,
+            16.0,
+            None,
+            Instant::now(),
+        );
+        v
+    };
+    let meta_key = |left: bool, right: bool| {
+        Some(MacosOptionMeta {
+            left,
+            right,
+            key_input: KeyInput {
+                action: KeyAction::Press,
+                key: 32, // 'f'
+                mods: Mods(0x0004), // alt
+                consumed_mods: Mods(0),
+                composing: false,
+                utf8: "f".to_string(),
+                unshifted_codepoint: 'f' as u32,
+            },
+        })
+    };
+    let send_opt = |v: &mut WindowSessionView, left: bool, right: bool, marked: bool| {
+        v.handle_key_down(KeyDownInput {
+            mods: KeyMods::ALT,
+            key: None,
+            is_macos: true,
+            is_key_equivalent: false,
+            has_marked_text: marked,
+            physical_key: 0,
+            key_input: None,
+            option_meta: meta_key(left, right),
+        })
+    };
+
+    // False never promotes.
+    let mut v = make_view(MacosOptionAsAlt::False);
+    let (out, eff) = send_opt(&mut v, true, false, false);
+    assert_eq!(out, KeyOutcome::PassThrough);
+    assert!(eff.outbound.is_empty());
+
+    // True promotes regardless of side.
+    let mut v = make_view(MacosOptionAsAlt::True);
+    let (out, eff) = send_opt(&mut v, true, false, false);
+    assert_eq!(out, KeyOutcome::Consumed);
+    assert!(!eff.outbound.is_empty());
+
+    // Left promotes only left Option.
+    let mut v = make_view(MacosOptionAsAlt::Left);
+    let (out, eff) = send_opt(&mut v, false, true, false);
+    assert_eq!(out, KeyOutcome::PassThrough);
+    assert!(eff.outbound.is_empty());
+    let (out, eff) = send_opt(&mut v, true, false, false);
+    assert_eq!(out, KeyOutcome::Consumed);
+    assert!(!eff.outbound.is_empty());
+
+    // Right promotes only right Option when left is NOT pressed.
+    let mut v = make_view(MacosOptionAsAlt::Right);
+    let (out, eff) = send_opt(&mut v, true, true, false);
+    assert_eq!(out, KeyOutcome::PassThrough);
+    assert!(eff.outbound.is_empty());
+    let (out, eff) = send_opt(&mut v, false, true, false);
+    assert_eq!(out, KeyOutcome::Consumed);
+    assert!(!eff.outbound.is_empty());
+
+    // Focused search bar (text capture) blocks promotion.
+    let mut v = make_view(MacosOptionAsAlt::True);
+    let _ = v.execute(WindowCommand::Find);
+    let (out, eff) = send_opt(&mut v, true, false, false);
+    assert_eq!(out, KeyOutcome::TextInput);
+    assert!(eff.outbound.is_empty());
+
+    // Open modal blocks promotion.
+    let mut v = make_view(MacosOptionAsAlt::True);
+    let _ = v.execute(WindowCommand::OpenSettings(None));
+    let (out, eff) = send_opt(&mut v, true, false, false);
+    assert_eq!(out, KeyOutcome::Consumed);
+    assert!(eff.outbound.is_empty());
+
+    // Promotion happens BEFORE eff_key so suppressed_key_ups captures meta.key_input.key (32).
+    let mut v = make_view(MacosOptionAsAlt::True);
+    let scene = v
+        .build_scene_at_scaled(
+            PlatformChrome::MacOs,
+            800.0,
+            600.0,
+            1.0,
+            8.0,
+            16.0,
+            None,
+            Instant::now(),
+        )
+        .unwrap();
+    let (ox, oy) = scene.terminal_snapped_grid.origin_pt();
+    let _ = v.pointer_down_at(
+        PointerButtonEvent {
+            x_pt: ox + 16.0,
+            y_pt: oy + 16.0,
+            button: MouseButton::Right,
+            mods: Mods::default(),
+            click_count: 1,
+         clipboard_has_content: None },
+        Instant::now(),
+    );
+    assert_eq!(send_opt(&mut v, true, false, true).0, KeyOutcome::TextInput);
+    let rel = v.handle_key_up(KeyInput {
+        action: KeyAction::Release,
+        key: 32,
+        mods: Mods(0),
+        consumed_mods: Mods(0),
+        composing: false,
+        utf8: "f".to_string(),
+        unshifted_codepoint: 'f' as u32,
+    });
+    assert!(
+        rel.outbound.is_empty(),
+        "promoted Option key_input must populate suppressed_key_ups before eff_key"
+    );
 }

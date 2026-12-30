@@ -2,11 +2,13 @@ use std::time::{Duration, Instant};
 
 use dorat_client::{ClientAction, Endpoint, PlatformChrome, RenderKey};
 use dorat_core::config::Config;
+use dorat_core::i18n::Language;
 use dorat_core::security::normalize_remote_host;
+use dorat_gui::GuiEndpoint;
 use dorat_gui::coordinator::{
     FontWorkOutcome, FrameInput, FramePlan, HostEffect, LocalEndpointPort, LocalSwitchOutcome,
     ManualLocalEndpointAdapter, PresentOutcome, SceneProbe, ThreadedLocalEndpointAdapter,
-    TimerKind, WindowCoordinator,
+    TimerKind, WindowCoordinator, local_switch_failure_summary,
 };
 
 fn sample_key(win_w: f32, win_h: f32, anim_sig: u64) -> RenderKey {
@@ -898,4 +900,66 @@ fn regression_windows_switch_to_local_restores_endpoint_and_icon_ignoring_stale(
             effects: vec![HostEffect::RebuildNativeMenus, HostEffect::SyncAppIcon],
         }
     );
+}
+
+#[test]
+fn local_switch_spawn_failure_returns_failed_and_formats_summary() {
+    let mut coord = WindowCoordinator::new(PlatformChrome::MacOs, Config::default(), (8.0, 16.0));
+    let w1 = coord.plan_wake(vec![ClientAction::SwitchToLocalMode], (8.0, 16.0));
+    let Some(HostEffect::SwitchToLocal { switch_seq: seq1 }) = w1.post_effects.first() else {
+        panic!("expected SwitchToLocal");
+    };
+    let seq1 = *seq1;
+
+    let remote_url =
+        normalize_remote_host("https://demo.trycloudflare.com", false).expect("valid url");
+    let w2 = coord.plan_wake(
+        vec![ClientAction::SwitchToRemoteMode {
+            url: remote_url,
+            password: "pw".to_string(),
+        }],
+        (8.0, 16.0),
+    );
+    assert!(matches!(
+        w2.post_effects.first(),
+        Some(HostEffect::SwitchToRemote { .. })
+    ));
+
+    let w3 = coord.plan_wake(vec![ClientAction::SwitchToLocalMode], (8.0, 16.0));
+    let Some(HostEffect::SwitchToLocal { switch_seq: seq2 }) = w3.post_effects.first() else {
+        panic!("expected second SwitchToLocal");
+    };
+    assert!(*seq2 > seq1);
+    assert_eq!(
+        coord.complete_local_switch(*seq2, Err("boom".to_string())),
+        LocalSwitchOutcome::Failed("boom".to_string())
+    );
+    let summary = local_switch_failure_summary(Language::En, "boom");
+    assert!(summary.contains("boom"), "expected detail in summary: {summary}");
+}
+
+#[test]
+fn gui_endpoint_from_endpoint_preserves_local_and_remote_variants() {
+    let state_dir = std::path::PathBuf::from("/tmp/dorat-ep");
+    match GuiEndpoint::from(Endpoint::Local {
+        state_dir: state_dir.clone(),
+    }) {
+        GuiEndpoint::Local { state_dir: got } => assert_eq!(got, state_dir),
+        GuiEndpoint::Remote { .. } => panic!("expected GuiEndpoint::Local"),
+    }
+
+    let url = normalize_remote_host("https://demo.trycloudflare.com", false).expect("valid url");
+    match GuiEndpoint::from(Endpoint::Remote {
+        url: url.clone(),
+        password: "secret".to_string(),
+    }) {
+        GuiEndpoint::Remote {
+            url: got_url,
+            password,
+        } => {
+            assert_eq!(got_url, url);
+            assert_eq!(password, "secret");
+        }
+        GuiEndpoint::Local { .. } => panic!("expected GuiEndpoint::Remote"),
+    }
 }

@@ -9,8 +9,12 @@ A named collection of **Terminal Sessions** presented together in a window's tab
 _Avoid_: Group, project
 
 **Terminal Session**:
-A single live shell or coding-agent process together with its terminal screen, scrollback history, and detected runtime status.
+A single live shell or coding-agent process together with its terminal screen, scrollback history, and detected **Agent Status**.
 _Avoid_: Session (unqualified), tab state, PTY
+
+**Agent Status**:
+The classified runtime state of a coding agent inside a **Terminal Session** (such as working, waiting for input, idle, or errored), distinct from the underlying shell process exit code.
+_Avoid_: Tab status, heuristics, tracker state
 
 **Host Config**:
 The authoritative settings owned by the machine hosting **Terminal Sessions**—including shell, scrollback limits, history, notifications, task detection, and SSH quick-connect entries—synchronized to connected desktop clients.
@@ -19,6 +23,10 @@ _Avoid_: Server config, remote config
 **Client Hub**:
 The host-side coordinator tracking connected desktop and browser clients, enforcing client identity, arbitrating **Terminal Session** focus and sizing, and broadcasting state updates.
 _Avoid_: Client manager, connection registry
+
+**Shell History Sync**:
+The host-side synchronization of per-tab shell command history deltas with the user's host shell history file using watermarks.
+_Avoid_: History flush helper, history merger
 
 ## Client & Native Window
 
@@ -43,6 +51,10 @@ _Avoid_: Unbound key, passthrough shortcut
 **Selection Mode**:
 A keyboard-driven modal state inside a **Window View** for moving a virtual cursor across terminal output and expanding a text selection without a pointer.
 _Avoid_: Copy Mode, Mark Mode, visual mode
+
+**Terminal Search**:
+A client-local search over a **Terminal Session**'s screen and scrollback output with pinned match navigation.
+_Avoid_: Search cache, find bar state
 
 **Terminal Soft Reset**:
 A non-destructive reset of a **Terminal Session**'s input and display modes that preserves existing screen content and scrollback history.

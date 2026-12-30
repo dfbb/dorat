@@ -814,7 +814,7 @@ impl SettingsCategoryPane for RemotePane {
     ) -> bool {
         match action {
             ModalAction::TogglePasswordReveal => {
-                if let ActiveModal::Settings { fields, .. } = view.overlays.modal_mut() {
+                if let Some(ActiveModal::Settings { fields, .. }) = view.overlays.open_modal_mut() {
                     fields.remote_password.toggle_reveal();
                     view.mark_dirty();
                 }
@@ -866,7 +866,7 @@ impl SettingsCategoryPane for RemotePane {
                             }
                         } else if pending_pw.chars().count() < MIN_REMOTE_PASSWORD_LEN {
                             let min_str = MIN_REMOTE_PASSWORD_LEN.to_string();
-                            if let ActiveModal::Settings { fields, .. } = view.overlays.modal_mut() {
+                            if let Some(ActiveModal::Settings { fields, .. }) = view.overlays.open_modal_mut() {
                                 fields.remote_password.set_error(Some(tf(
                                     lang,
                                     StrKey::ValidationPasswordMinOnly,
@@ -1078,10 +1078,10 @@ impl SettingsCategoryPane for RemotePane {
             }
             ModalAction::RequestStopServer => {
                 if !view.is_remote
-                    && let ActiveModal::Settings {
+                    && let Some(ActiveModal::Settings {
                         confirm_stop_server,
                         ..
-                    } = view.overlays.modal_mut()
+                    }) = view.overlays.open_modal_mut()
                 {
                     *confirm_stop_server = true;
                     view.mark_dirty();
@@ -1096,10 +1096,10 @@ impl SettingsCategoryPane for RemotePane {
                 true
             }
             ModalAction::CancelStopServer => {
-                if let ActiveModal::Settings {
+                if let Some(ActiveModal::Settings {
                     confirm_stop_server,
                     ..
-                } = view.overlays.modal_mut()
+                }) = view.overlays.open_modal_mut()
                 {
                     *confirm_stop_server = false;
                     view.mark_dirty();

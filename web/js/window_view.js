@@ -26,10 +26,12 @@ const DEFAULT_WEB_FONT_SIZE = 14;
 const MIN_WEB_FONT_SIZE = 10;
 const MAX_WEB_FONT_SIZE = 32;
 const TASK_STATE_SET = new Set(["working", "blocked", "done", "error"]);
+const UNICODE_CTRL_OR_WS_RE = /[\p{Cc}\p{White_Space}]/u;
+const FORBIDDEN_HOST_CHARS_RE = /[\[\]\\%<>"`^|]/;
 const LEADING_SPINNER_GLYPH_RE =
-    /^(?:[\u2800-\u28FF\u25D0-\u25D3✳✻✦✧✴✸✺✽✶✢✣✤✥][\uFE0E\uFE0F]?)\s+/u;
+    /^(?:[\u2800-\u28FF\u25D0-\u25D3✳✻✦✧✴✸✺✽✶✢✣✤✥][\uFE0E\uFE0F]*)\s+/u;
 const LEADING_STATUS_OR_EMOJI_PREFIX_RE =
-    /^(?:[●○◉◎◌◍✓✔✗✘⚠⏳⌛⚡\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}][\uFE0E\uFE0F]?)\s+/u;
+    /^(?:[●○◉◎◌◍✓✔✗✘⚠⏳⌛⚡\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}][\uFE0E\uFE0F]*)\s+/u;
 
 function clampFontSize(value) {
     const num = Number(value);
@@ -343,12 +345,12 @@ function formatWorkspaceLabel(ws) {
     return "Workspace";
 }
 
-function sanitizeTabDisplayTitle(raw, stripLeadingEmoji = false) {
+export function sanitizeTabDisplayTitle(raw, stripLeadingEmoji = false) {
     let cur = typeof raw === "string" ? raw.trim() : "";
     if (!cur) {
         return "";
     }
-    for (let i = 0; i < 4; i += 1) {
+    while (true) {
         let next = cur.replace(LEADING_SPINNER_GLYPH_RE, "");
         if (next === cur && stripLeadingEmoji) {
             next = cur.replace(LEADING_STATUS_OR_EMOJI_PREFIX_RE, "");
@@ -517,7 +519,98 @@ function evaluateWorkspaceDelete(ws, index = 0) {
     };
 }
 
-function isValidSearchUrlTemplate(template) {
+function isValidStrictPort(portStr) {
+    if (!/^[0-9]{1,5}$/.test(portStr)) {
+        return false;
+    }
+    const port = Number(portStr);
+    return port >= 1 && port <= 65535;
+}
+
+function hasValidPunycodeLabels(host) {
+    for (const label of host.split(".")) {
+        if (/^xn--/i.test(label)) {
+            const suffix = label.slice(4);
+            if (
+                !suffix ||
+                suffix.startsWith("-") ||
+                suffix.endsWith("-") ||
+                !/^[a-zA-Z0-9-]+$/.test(suffix)
+            ) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+function isNumericOrHexLabel(label) {
+    return /^(?:[0-9]+|0[xX][0-9a-fA-F]*)$/.test(label);
+}
+
+function isStrictIpv4(host) {
+    const parts = host.split(".");
+    if (parts.length !== 4) {
+        return false;
+    }
+    return parts.every((part) => /^(?:0|[1-9][0-9]{0,2})$/.test(part) && Number(part) <= 255);
+}
+
+function isValidAuthority(authority) {
+    if (!authority || /[@{}]/.test(authority)) {
+        return false;
+    }
+    if (authority.startsWith("[")) {
+        const closeIdx = authority.indexOf("]");
+        if (closeIdx === -1) {
+            return false;
+        }
+        const ipv6Raw = authority.slice(1, closeIdx);
+        if (!ipv6Raw || !/^[0-9a-fA-F:.]+$/.test(ipv6Raw)) {
+            return false;
+        }
+        const after = authority.slice(closeIdx + 1);
+        if (after.length > 0 && (!after.startsWith(":") || !isValidStrictPort(after.slice(1)))) {
+            return false;
+        }
+        try {
+            const parsed = new URL(`http://[${ipv6Raw}]/`);
+            return parsed.hostname.startsWith("[") && parsed.hostname.endsWith("]");
+        } catch {
+            return false;
+        }
+    }
+    const colonCount = (authority.match(/:/g) || []).length;
+    if (colonCount > 1) {
+        return false;
+    }
+    let host = authority;
+    if (colonCount === 1) {
+        const sep = authority.indexOf(":");
+        host = authority.slice(0, sep);
+        if (!isValidStrictPort(authority.slice(sep + 1))) {
+            return false;
+        }
+    }
+    if (!host || FORBIDDEN_HOST_CHARS_RE.test(host) || !hasValidPunycodeLabels(host)) {
+        return false;
+    }
+    const stripped = host.endsWith(".") ? host.slice(0, -1) : host;
+    const parts = stripped.split(".");
+    let lastLabel = "";
+    for (let i = parts.length - 1; i >= 0; i -= 1) {
+        if (parts[i]) {
+            lastLabel = parts[i];
+            break;
+        }
+    }
+    if (isNumericOrHexLabel(lastLabel) && !isStrictIpv4(host)) {
+        return false;
+    }
+    return true;
+}
+
+export function isValidSearchUrlTemplate(template) {
     if (typeof template !== "string") {
         return false;
     }
@@ -525,10 +618,20 @@ function isValidSearchUrlTemplate(template) {
     if (!trimmed || !trimmed.includes("{query}")) {
         return false;
     }
-    if (/[\u0000-\u0020\u007f]/.test(trimmed)) {
+    if (UNICODE_CTRL_OR_WS_RE.test(trimmed)) {
         return false;
     }
-    if (!/^https?:\/\//i.test(trimmed)) {
+    const schemeSep = trimmed.indexOf("://");
+    if (schemeSep === -1) {
+        return false;
+    }
+    const scheme = trimmed.slice(0, schemeSep).toLowerCase();
+    if (scheme !== "http" && scheme !== "https") {
+        return false;
+    }
+    const rest = trimmed.slice(schemeSep + 3);
+    const authority = rest.split(/[/?#\\]/, 1)[0];
+    if (!isValidAuthority(authority)) {
         return false;
     }
     try {
@@ -582,7 +685,7 @@ function buildSearchUrl(template, query) {
         return null;
     }
     const url = template.trim().replaceAll("{query}", encodeRfc3986(normalized));
-    if (/[\u0000-\u0020\u007f]/.test(url)) {
+    if (UNICODE_CTRL_OR_WS_RE.test(url)) {
         return null;
     }
     try {

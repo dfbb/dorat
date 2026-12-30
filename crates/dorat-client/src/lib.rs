@@ -71,6 +71,6 @@ pub use transport::{
 };
 pub use view_input::{
     ClipboardPayload, ConfigCommit, ConfigCommitPostAction, FixedUrlResult, KeyDownInput,
-    KeyOutcome, PointerButtonEvent, PointerCapture, PointerDirective, PointerScrollEvent,
-    PointerWindowOp, RuntimeOp, WindowCommand,
+    KeyOutcome, MacosOptionMeta, PointerButtonEvent, PointerCapture, PointerDirective,
+    PointerScrollEvent, PointerWindowOp, RuntimeOp, WindowCommand,
 };

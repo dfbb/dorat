@@ -231,11 +231,11 @@ impl SettingsCategoryPane for SshPane {
             }
             ModalAction::CancelEditSshHost => {
                 let lang = view.resolved_language();
-                if let ActiveModal::Settings {
+                if let Some(ActiveModal::Settings {
                     fields,
                     save_feedback,
                     ..
-                } = view.overlays.modal_mut()
+                }) = view.overlays.open_modal_mut()
                 {
                     fields.reset_ssh_form(lang);
                     *save_feedback = None;
@@ -245,12 +245,12 @@ impl SettingsCategoryPane for SshPane {
             }
             ModalAction::EditSshHost(idx) => {
                 if let Some(host) = view.effective_ssh_hosts().get(*idx).cloned()
-                    && let ActiveModal::Settings {
+                    && let Some(ActiveModal::Settings {
                         fields,
                         scroll_y,
                         save_feedback,
                         ..
-                    } = view.overlays.modal_mut()
+                    }) = view.overlays.open_modal_mut()
                 {
                     fields.ssh_host_title.set_text(&host.title);
                     fields.ssh_host_title.set_error(None);

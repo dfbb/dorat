@@ -1,4 +1,5 @@
-pub mod dorat_rules;
+pub mod classifier;
+mod dorat_rules;
 pub mod manifest;
 pub mod notification_content;
 pub mod notifications;
@@ -18,7 +19,8 @@ use dorat_vt::{
     SemanticPromptKind, SemanticPromptPromptKind,
 };
 
-use self::manifest::{ManifestState, PreprocessedScreen, Region, contains_ascii_ci_bytes};
+use self::classifier::ScreenClassification;
+use self::manifest::PreprocessedScreen;
 use self::notifications::{AttentionCategory, SemanticAttentionEvent};
 use self::osc7501::ProgramStatusStore;
 use self::runtime::PaneRuntimeTracker;
@@ -596,7 +598,7 @@ impl TabAgentStatusTracker {
     /// title (and the title lacks an unmistakable agent signature), preventing stale shell
     /// titles from triggering `codex.toml`'s `osc_title_idle`.
     pub fn effective_osc_title(&self) -> &str {
-        if self.agent_updated_title || title_has_agent_signature(&self.raw_osc_title) {
+        if self.agent_updated_title || classifier::title_has_agent_signature(&self.raw_osc_title) {
             &self.raw_osc_title
         } else {
             ""
@@ -986,7 +988,7 @@ impl TabAgentStatusTracker {
         if self.agent.is_some()
             && !self.agent_updated_title
             && (self.raw_osc_title != self.pre_agent_title
-                || title_has_agent_signature(&self.raw_osc_title))
+                || classifier::title_has_agent_signature(&self.raw_osc_title))
         {
             self.agent_updated_title = true;
         }
@@ -995,7 +997,8 @@ impl TabAgentStatusTracker {
             return self.status();
         }
 
-        if self.agent.is_none() && detect_agent_from_title(&self.raw_osc_title).is_some() {
+        if self.agent.is_none() && classifier::detect_agent_from_title(&self.raw_osc_title).is_some()
+        {
             self.refresh_identity(ctx, false);
         }
 
@@ -1365,7 +1368,8 @@ impl TabAgentStatusTracker {
                     let switching_app = self.agent != Some(app);
                     if switching_app {
                         self.pre_agent_title = self.raw_osc_title.clone();
-                        self.agent_updated_title = title_has_agent_signature(&self.raw_osc_title);
+                        self.agent_updated_title =
+                            classifier::title_has_agent_signature(&self.raw_osc_title);
                         self.screen_state = TabAgentStatus::None;
                         self.visible_idle_since = None;
                         self.last_bottom_error = false;
@@ -1402,7 +1406,7 @@ impl TabAgentStatusTracker {
                     let alt_owned = alt_active && !self.saw_multiplexer_chrome;
                     let live_ui = alt_owned
                         || self.agent.is_some_and(|app| {
-                            dorat_rules::screen_shows_live_agent_ui_preprocessed(app, &preprocessed)
+                            classifier::screen_shows_live_agent_ui(app, &preprocessed)
                         });
                     if live_ui {
                         self.osc_idle_absent_scans = 0;
@@ -1424,7 +1428,7 @@ impl TabAgentStatusTracker {
                 if allow_title_miss_increment {
                     let live_ui = ctx.read_screen().is_none_or(|screen| {
                         let preprocessed = PreprocessedScreen::from_raw(&screen, ctx.is_alt_screen());
-                        dorat_rules::screen_shows_live_agent_ui_preprocessed(cur_app, &preprocessed)
+                        classifier::screen_shows_live_agent_ui(cur_app, &preprocessed)
                     });
                     if live_ui {
                         self.title_miss_ticks = 0;
@@ -1439,7 +1443,7 @@ impl TabAgentStatusTracker {
             }
 
             if self.identity == IdentitySource::Title {
-                if title_keeps_agent(cur_app, &self.raw_osc_title) {
+                if classifier::title_keeps_agent(cur_app, &self.raw_osc_title) {
                     self.title_miss_ticks = 0;
                 } else if allow_title_miss_increment {
                     self.title_miss_ticks = self.title_miss_ticks.saturating_add(1);
@@ -1452,7 +1456,7 @@ impl TabAgentStatusTracker {
         }
 
         // Priority-2 title fallback (only reachable when foreground is NOT confirmed to be shell).
-        if let Some(app) = detect_agent_from_title(&self.raw_osc_title) {
+        if let Some(app) = classifier::detect_agent_from_title(&self.raw_osc_title) {
             // OSC 7501 anti-resurrection: never resurrect an OSC 7501 reporter from title/screen.
             if self.osc_store.has_reported_agent(app) {
                 return;
@@ -1465,7 +1469,7 @@ impl TabAgentStatusTracker {
             if title_suppressed {
                 let live_ui = ctx.read_screen().is_some_and(|screen| {
                     let preprocessed = PreprocessedScreen::from_raw(&screen, ctx.is_alt_screen());
-                    dorat_rules::screen_shows_live_agent_ui_preprocessed(app, &preprocessed)
+                    classifier::screen_shows_live_agent_ui(app, &preprocessed)
                 });
                 if !live_ui {
                     return;
@@ -1526,36 +1530,26 @@ impl TabAgentStatusTracker {
         }
 
         let osc_title = self.effective_osc_title().to_string();
-        let Ok((screen_only, full)) =
-            manifest::detect_preprocessed(app, &preprocessed, &osc_title, &self.osc_progress)
-        else {
+        let Some(class) = classifier::classify_screen(
+            app,
+            &preprocessed,
+            &osc_title,
+            &self.osc_progress,
+            self.screen_state,
+        ) else {
             return;
         };
 
-        // Dual-path arbitration: a live-anchored visible blocker on screen defeats a still-spinning
-        // `osc_title_working`, while stale `whole_recent` approval prose in scrollback cannot.
-        let live_blocker = screen_only.visible_blocker
-            && screen_only
-                .matched_region
-                .is_some_and(Region::is_live_anchored);
-        let raw = if live_blocker || self.screen_state == TabAgentStatus::Blocked {
-            screen_only
-        } else {
-            full
-        };
-
-        if raw.skip_state_update {
-            if matches!(
-                self.screen_state,
-                TabAgentStatus::Working | TabAgentStatus::Blocked
-            ) {
-                self.visible_idle_since = None;
+        match class {
+            ScreenClassification::Skip => {
+                if matches!(
+                    self.screen_state,
+                    TabAgentStatus::Working | TabAgentStatus::Blocked
+                ) {
+                    self.visible_idle_since = None;
+                }
             }
-            return;
-        }
-
-        match raw.state {
-            ManifestState::Working => {
+            ScreenClassification::Working => {
                 if self.osc_progress.starts_with("4;0") {
                     self.osc_progress.clear();
                 }
@@ -1566,7 +1560,7 @@ impl TabAgentStatusTracker {
                 self.screen_state = TabAgentStatus::Working;
                 self.presentation.on_active_signal();
             }
-            ManifestState::Blocked => {
+            ScreenClassification::Blocked => {
                 if self.osc_progress.starts_with("4;0") {
                     self.osc_progress.clear();
                 }
@@ -1581,27 +1575,20 @@ impl TabAgentStatusTracker {
                         prompt_summary::extract_prompt_summary(&refs, ctx.screen_cols());
                 }
             }
-            ManifestState::Idle | ManifestState::Unknown => {
+            ScreenClassification::BottomError => {
                 self.agent_prompt_summary = None;
-                if dorat_rules::detect_active_bottom_error_preprocessed(app, &preprocessed) {
-                    self.visible_idle_since = None;
-                    if !self.last_bottom_error {
-                        self.last_bottom_error = true;
-                        self.screen_state = TabAgentStatus::Idle;
-                        self.presentation.on_terminal_signal(TabAgentStatus::Error);
-                        self.sync_agent_event(now, true);
-                    }
-                    return;
+                self.visible_idle_since = None;
+                if !self.last_bottom_error {
+                    self.last_bottom_error = true;
+                    self.screen_state = TabAgentStatus::Idle;
+                    self.presentation.on_terminal_signal(TabAgentStatus::Error);
+                    self.sync_agent_event(now, true);
                 }
+            }
+            ScreenClassification::VisibleIdle | ScreenClassification::NoMatch => {
+                self.agent_prompt_summary = None;
                 self.last_bottom_error = false;
-
-                let visible_idle = raw.visible_idle
-                    || dorat_rules::supplement_visible_idle_preprocessed(
-                        app,
-                        &preprocessed,
-                        &self.osc_progress,
-                        &raw,
-                    );
+                let visible_idle = matches!(class, ScreenClassification::VisibleIdle);
 
                 match self.screen_state {
                     TabAgentStatus::Working => {
@@ -1709,140 +1696,6 @@ fn format_osc_progress(state: ProgressReportState, progress: Option<u8>) -> Stri
             Some(p) => format!("4;4;{p}"),
             None => "4;4".to_string(),
         },
-    }
-}
-
-fn title_starts_with_claude_glyph(title: &str) -> bool {
-    title.starts_with("✳ ") || title.starts_with("✻ ")
-}
-
-fn title_starts_with_spinner_space(title: &str) -> bool {
-    let mut chars = title.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    let is_spinner = matches!(first, '\u{2800}'..='\u{28FF}' | '\u{25D0}'..='\u{25D3}');
-    is_spinner && chars.next() == Some(' ')
-}
-
-fn title_has_codex_spinner(title: &str) -> bool {
-    const CODEX_SPINNERS: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-    for (idx, ch) in title.char_indices() {
-        if CODEX_SPINNERS.contains(&ch) {
-            let prev_ok = idx == 0 || title[..idx].ends_with(' ');
-            let after = &title[idx + ch.len_utf8()..];
-            let next_ok = after.is_empty() || after.starts_with(' ');
-            if prev_ok && next_ok {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn title_has_any_braille_spinner(title: &str) -> bool {
-    title.chars().any(|c| matches!(c, '\u{2800}'..='\u{28FF}'))
-}
-
-/// Disambiguates Oh My Pi (`π!`, `π>`, `π:`, `π⠋`, with optional whitespace after `π`)
-/// from Pi Agent (`π - ...`).
-fn title_is_omp(trimmed: &str) -> bool {
-    let Some(rest) = trimmed.strip_prefix('π') else {
-        return false;
-    };
-    let rest = rest.trim_start();
-    let Some(first) = rest.chars().next() else {
-        return false;
-    };
-    matches!(first, '!' | '>' | ':' | '\u{2800}'..='\u{28FF}')
-}
-
-/// Returns `true` when `title` carries an unmistakable agent-owned signature
-/// (`✳ ` / `✻ ` / Braille or half-circle spinner / `Action Required` / Oh My Pi `π!`/`π>`/`π:`/`π⠋`).
-fn title_has_agent_signature(title: &str) -> bool {
-    title_starts_with_claude_glyph(title)
-        || title_starts_with_spinner_space(title)
-        || title_has_codex_spinner(title)
-        || contains_ascii_ci_bytes(title, "action required")
-        || title_is_omp(title.trim())
-}
-
-/// Priority-2 window-title identification (for SSH / remote containers / Windows `node.exe`).
-/// Must NEVER be called when local foreground process is confirmed to be `is_shell == true`.
-fn detect_agent_from_title(title: &str) -> Option<AgentApp> {
-    if title.is_empty() {
-        return None;
-    }
-    if title_starts_with_claude_glyph(title) {
-        return Some(AgentApp::ClaudeCode);
-    }
-    if contains_ascii_ci_bytes(title, "codex")
-        || (title_has_any_braille_spinner(title)
-            && contains_ascii_ci_bytes(title, "action required"))
-    {
-        return Some(AgentApp::Codex);
-    }
-    let trimmed = title.trim();
-    if trimmed.eq_ignore_ascii_case("agy") || contains_ascii_ci_bytes(trimmed, "antigravity") {
-        return Some(AgentApp::Antigravity);
-    }
-    if contains_ascii_ci_bytes(trimmed, "opencode") {
-        return Some(AgentApp::OpenCode);
-    }
-    // Check Oh My Pi (`π!`, `π>`, `π:`, `π⠋`, `oh-my-pi`) BEFORE Pi Agent (`π - ...`).
-    if title_is_omp(trimmed)
-        || trimmed.eq_ignore_ascii_case("omp")
-        || contains_ascii_ci_bytes(trimmed, "oh-my-pi")
-    {
-        return Some(AgentApp::Omp);
-    }
-    if trimmed.eq_ignore_ascii_case("pi")
-        || trimmed.starts_with("π ")
-        || trimmed.starts_with("π -")
-        || trimmed.starts_with("pi - ")
-        || trimmed.starts_with("pi: ")
-        || contains_ascii_ci_bytes(trimmed, "pi-coding-agent")
-        || contains_ascii_ci_bytes(trimmed, "piagent")
-    {
-        return Some(AgentApp::PiAgent);
-    }
-    if trimmed.eq_ignore_ascii_case("dsh")
-        || contains_ascii_ci_bytes(trimmed, "dsh-tui")
-        || contains_ascii_ci_bytes(trimmed, "deepseek-harness")
-        || title.contains('🐋')
-    {
-        return Some(AgentApp::Dsh);
-    }
-    if trimmed.eq_ignore_ascii_case("cursor")
-        || contains_ascii_ci_bytes(trimmed, "cursor-agent")
-        || contains_ascii_ci_bytes(trimmed, "cursor agent")
-        || contains_ascii_ci_bytes(trimmed, "cursor cli")
-    {
-        return Some(AgentApp::Cursor);
-    }
-    if contains_ascii_ci_bytes(trimmed, "copilot") || trimmed.eq_ignore_ascii_case("ghcs") {
-        return Some(AgentApp::Copilot);
-    }
-    None
-}
-
-fn title_keeps_agent(app: AgentApp, title: &str) -> bool {
-    match app {
-        AgentApp::ClaudeCode => {
-            title_starts_with_claude_glyph(title) || title_starts_with_spinner_space(title)
-        }
-        AgentApp::Codex => {
-            detect_agent_from_title(title) == Some(AgentApp::Codex)
-                || title_has_codex_spinner(title)
-                || contains_ascii_ci_bytes(title, "action required")
-        }
-        AgentApp::Antigravity
-        | AgentApp::OpenCode
-        | AgentApp::PiAgent
-        | AgentApp::Dsh
-        | AgentApp::Cursor
-        | AgentApp::Copilot
-        | AgentApp::Omp => detect_agent_from_title(title) == Some(app),
     }
 }
 

@@ -483,7 +483,7 @@ fn test_remote_non_image_or_failed_upload_never_falls_back_to_local_path() {
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    });
+     option_meta: None });
     assert!(!runtime_has_open_modal(&h.runtime));
 
     let png_file = h.tmp_dir.join("valid.png");

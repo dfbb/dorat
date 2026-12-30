@@ -1396,7 +1396,11 @@ test("pickRandomWorkspaceIconId avoids used icons and workspace popover omits co
     // Verify web/js/app.js workspace popover rows omit color-picker and redundant icon-grid buttons,
     // and open the foreground #ws-icon-modal instead of expanding inline inside the popover.
     const dir = path.dirname(fileURLToPath(import.meta.url));
-    const appSrc = fs.readFileSync(path.join(dir, "..", "js", "app.js"), "utf8");
+    const appSrc = [
+        fs.readFileSync(path.join(dir, "..", "js", "app.js"), "utf8"),
+        fs.readFileSync(path.join(dir, "..", "js", "remote_auth.js"), "utf8"),
+        fs.readFileSync(path.join(dir, "..", "js", "overlays.js"), "utf8"),
+    ].join("\n");
     const htmlSrc = fs.readFileSync(path.join(dir, "..", "index.html"), "utf8");
     assert.doesNotMatch(appSrc, /createUiIconSvg\("palette"/);
     assert.doesNotMatch(appSrc, /createUiIconSvg\("icon-grid"/);

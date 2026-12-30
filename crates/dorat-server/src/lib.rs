@@ -1,6 +1,7 @@
 pub mod agent_status;
 pub mod announcement;
 mod client_hub;
+pub mod client_outbound;
 pub mod closed_tabs;
 pub mod history;
 pub mod http;
@@ -9,12 +10,19 @@ pub mod manager;
 pub mod mqtt5;
 pub mod remote_access;
 pub mod session;
+mod shell_history_sync;
 pub mod web_assets;
 
 pub use announcement::{
     ANNOUNCEMENT_RETRY_BACKOFF_SECS, AnnouncementChannel, AnnouncementChannels, AnnouncementConfig,
     AnnouncementTarget, DiscoveryPublishError, EndpointAnnouncementHandle, HttpsNtfyChannel,
     MockAnnouncementChannel, Mqtt5TlsChannel,
+};
+pub use client_outbound::{
+    ClientOutbound, ClientSender, CloseMode, HISTORY_INTERLEAVE_INTERVAL, HistoryCursor,
+    MAX_GLOBAL_SNAPSHOT_BYTES, MAX_OUTBOUND_BYTES, MAX_OUTBOUND_FRAMES, REMOTE_HISTORY_MAX_BYTES,
+    REMOTE_HISTORY_MAX_CHUNKS, REMOTE_HISTORY_WINDOW, RemoteHistoryPacer, SnapshotBudget,
+    SnapshotBudgetLease, create_client_outbound, create_client_outbound_with_limits,
 };
 pub use history::{HistoryThresholds, HistoryWriter};
 pub use http::{
@@ -33,12 +41,8 @@ pub use remote_access::{
     RemoteAccessSpec, RetryOutcome,
 };
 pub use session::{
-    CONTINUATION_GROUND_WAIT, CONTINUATION_MAX_BYTES, ClientOutbound, ClientSender,
-    DEFAULT_EVENT_RING_BYTES, FORMATTER_MAX_SCROLLBACK_ROWS, HISTORY_INTERLEAVE_INTERVAL,
-    HistoryCursor, IDLE_COMPRESS_AFTER, MAX_GLOBAL_SNAPSHOT_BYTES, MAX_OUTBOUND_BYTES,
-    MAX_OUTBOUND_FRAMES, REMOTE_HISTORY_MAX_BYTES, REMOTE_HISTORY_MAX_CHUNKS,
-    REMOTE_HISTORY_WINDOW, RemoteHistoryPacer, SnapshotBudget, SnapshotBudgetLease, TabSession,
-    create_client_outbound, create_client_outbound_with_limits, ghostty_theme_to_vt,
+    CONTINUATION_GROUND_WAIT, CONTINUATION_MAX_BYTES, DEFAULT_EVENT_RING_BYTES,
+    FORMATTER_MAX_SCROLLBACK_ROWS, IDLE_COMPRESS_AFTER, TabSession, ghostty_theme_to_vt,
 };
 
 #[derive(Debug, thiserror::Error)]

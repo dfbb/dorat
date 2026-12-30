@@ -163,17 +163,7 @@ fn has_prompt_box_near_bottom(lines: &Lines<'_>) -> bool {
 }
 
 /// Pure Rust post-classifier extending the manifests with high-precision visible-idle cues.
-pub fn supplement_visible_idle(
-    app: AgentApp,
-    screen: &str,
-    osc_progress: &str,
-    raw_res: &ManifestResult,
-) -> bool {
-    let preprocessed = PreprocessedScreen::from_raw(screen, false);
-    supplement_visible_idle_preprocessed(app, &preprocessed, osc_progress, raw_res)
-}
-
-pub(crate) fn supplement_visible_idle_preprocessed(
+pub(super) fn supplement_visible_idle_preprocessed(
     app: AgentApp,
     screen: &PreprocessedScreen,
     osc_progress: &str,
@@ -282,12 +272,7 @@ pub(crate) fn supplement_visible_idle_preprocessed(
 ///
 /// Callers must only invoke this when the manifest did not match `Working`, `Blocked`,
 /// or `skip_state_update`.
-pub fn detect_active_bottom_error(app: AgentApp, screen: &str) -> bool {
-    let preprocessed = PreprocessedScreen::from_raw(screen, false);
-    detect_active_bottom_error_preprocessed(app, &preprocessed)
-}
-
-pub(crate) fn detect_active_bottom_error_preprocessed(
+pub(super) fn detect_active_bottom_error_preprocessed(
     app: AgentApp,
     screen: &PreprocessedScreen,
 ) -> bool {
@@ -382,12 +367,7 @@ pub(crate) fn detect_active_bottom_error_preprocessed(
 /// process (e.g. inside `ssh`, `limactl`, `tmux`, or a local subshell) so exiting an
 /// `Idle` coding agent without an `OSC 0` reset or `OSC 133` / `OSC 7501 state=clear`
 /// cleanly stops the bubbling animation.
-pub fn screen_shows_live_agent_ui(app: AgentApp, screen: &str) -> bool {
-    let preprocessed = PreprocessedScreen::from_raw(screen, false);
-    screen_shows_live_agent_ui_preprocessed(app, &preprocessed)
-}
-
-pub(crate) fn screen_shows_live_agent_ui_preprocessed(
+pub(super) fn screen_shows_live_agent_ui_preprocessed(
     app: AgentApp,
     screen: &PreprocessedScreen,
 ) -> bool {

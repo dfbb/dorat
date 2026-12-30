@@ -269,10 +269,10 @@ impl SettingsCategoryPane for HistoryPane {
                 true
             }
             ModalAction::RequestClearHistoryCache => {
-                if let ActiveModal::Settings {
+                if let Some(ActiveModal::Settings {
                     confirm_clear_history,
                     ..
-                } = view.overlays.modal_mut()
+                }) = view.overlays.open_modal_mut()
                 {
                     *confirm_clear_history = true;
                     view.mark_dirty();
@@ -281,11 +281,11 @@ impl SettingsCategoryPane for HistoryPane {
             }
             ModalAction::ConfirmClearHistoryCache => {
                 let lang = view.resolved_language();
-                if let ActiveModal::Settings {
+                if let Some(ActiveModal::Settings {
                     confirm_clear_history,
                     save_feedback,
                     ..
-                } = view.overlays.modal_mut()
+                }) = view.overlays.open_modal_mut()
                 {
                     *confirm_clear_history = false;
                     *save_feedback =
@@ -298,10 +298,10 @@ impl SettingsCategoryPane for HistoryPane {
                 true
             }
             ModalAction::CancelClearHistoryCache => {
-                if let ActiveModal::Settings {
+                if let Some(ActiveModal::Settings {
                     confirm_clear_history,
                     ..
-                } = view.overlays.modal_mut()
+                }) = view.overlays.open_modal_mut()
                 {
                     *confirm_clear_history = false;
                     view.mark_dirty();

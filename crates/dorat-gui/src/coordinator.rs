@@ -10,14 +10,15 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use dorat_client::{
-    ClientAction, Endpoint, PlatformChrome, RenderKey, TopBarMetrics, ViewportGeometry,
-    min_desktop_window_size,
+    ClientAction, ClientRuntime, Endpoint, PlatformChrome, RenderKey, TopBarMetrics,
+    ViewportGeometry, min_desktop_window_size,
 };
 use dorat_core::config::Config;
+use dorat_core::i18n::{Language, StrKey, tf};
 use dorat_core::security::NormalizedRemoteUrl;
 use dorat_core::workspace::TabId;
 
-use crate::LocalServerStarter;
+use crate::{GuiEndpoint, LocalServerStarter};
 
 /// Per-frame snapshot supplied by the OS adapter to [`WindowCoordinator::plan_frame`].
 #[derive(Debug, Clone)]
@@ -316,6 +317,38 @@ pub enum LocalSwitchOutcome {
         effects: HostEffects,
     },
     Failed(String),
+}
+
+impl From<Endpoint> for GuiEndpoint {
+    fn from(ep: Endpoint) -> Self {
+        match ep {
+            Endpoint::Local { state_dir } => Self::Local { state_dir },
+            Endpoint::Remote { url, password } => Self::Remote { url, password },
+        }
+    }
+}
+
+pub fn local_switch_failure_summary(lang: Language, detail: &str) -> String {
+    tf(lang, StrKey::RemoteErrStartLocalFailed, &[("detail", detail)])
+}
+
+/// Phase-3 (borrow depth 0) post-switch step over [`ClientRuntime`].
+pub fn finish_local_switch(
+    rt: &ClientRuntime,
+    outcome: LocalSwitchOutcome,
+) -> Option<HostEffects> {
+    match outcome {
+        LocalSwitchOutcome::ApplyLocal { endpoint, effects } => {
+            rt.switch_to_local(endpoint);
+            Some(effects)
+        }
+        LocalSwitchOutcome::Failed(detail) => {
+            let summary = local_switch_failure_summary(rt.resolved_language(), &detail);
+            rt.set_remote_connect_error(summary, String::new(), false);
+            None
+        }
+        LocalSwitchOutcome::Ignored => None,
+    }
 }
 
 /// Shared platform-neutral coordinator for one desktop window.

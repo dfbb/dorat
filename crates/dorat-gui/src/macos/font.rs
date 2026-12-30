@@ -28,13 +28,13 @@ use crate::GuiError;
 use crate::bundled_fonts::{
     BundledFontVariant, JETBRAINS_MONO_BOLD_TTF, JETBRAINS_MONO_REGULAR_TTF, match_bundled_font,
 };
+use crate::glyph_atlas::{
+    AtlasPolicy, ShapedUiLineKey, ShelfPacker, UI_LINE_CACHE_CAPACITY, needs_ui_line_truncation,
+    quantize_ui_line_key,
+};
 
-pub const INITIAL_ATLAS_SIZE: u32 = 1024;
-pub const MAX_ATLAS_SIZE: u32 = 4096;
-/// Padding around every packed glyph in texels so bilinear filtering (`< 80x25` scaled mode)
-/// never bleeds adjacent glyph edges.
-const ATLAS_PADDING: u32 = 2;
-const MAX_GLYPH_BITMAP_DIM: u32 = 512;
+pub const INITIAL_ATLAS_SIZE: u32 = AtlasPolicy::MACOS.initial_size;
+pub const MAX_ATLAS_SIZE: u32 = AtlasPolicy::MACOS.max_size;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FontMetrics {
@@ -127,14 +127,6 @@ struct GlyphKey {
     height_px: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ShapedUiLineKey {
-    text: String,
-    bold: bool,
-    size_q: u32,
-    trunc_w_q: u32,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct UiGlyphKey {
     face_id: u32,
@@ -160,93 +152,6 @@ pub struct ShapedUiLine {
     pub descent_px: f32,
     pub width_pt: f32,
     pub glyphs: Vec<ShapedUiGlyph>,
-}
-
-#[derive(Debug, Clone)]
-struct Shelf {
-    y: u32,
-    height: u32,
-    cursor_x: u32,
-}
-
-#[derive(Debug, Clone)]
-struct ShelfPacker {
-    size: u32,
-    shelves: Vec<Shelf>,
-    next_y: u32,
-}
-
-impl ShelfPacker {
-    fn new(size: u32) -> Self {
-        Self {
-            size,
-            shelves: Vec::new(),
-            next_y: ATLAS_PADDING,
-        }
-    }
-
-    fn rewind(&mut self) {
-        self.shelves.clear();
-        self.next_y = ATLAS_PADDING;
-    }
-
-    fn try_pack(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
-        if w == 0 || h == 0 {
-            return Some((0, 0));
-        }
-        let need_w = w.checked_add(ATLAS_PADDING)?;
-        let need_h = h.checked_add(ATLAS_PADDING)?;
-        if need_w > self.size || need_h > self.size {
-            return None;
-        }
-
-        // Fit into an existing shelf with close height to minimize wasted area.
-        let mut best_idx: Option<usize> = None;
-        let mut best_waste = u32::MAX;
-        for (i, shelf) in self.shelves.iter().enumerate() {
-            if h <= shelf.height
-                && shelf.cursor_x.saturating_add(need_w) <= self.size
-            {
-                let waste = shelf.height - h;
-                if waste <= shelf.height / 2 + 8 && waste < best_waste {
-                    best_waste = waste;
-                    best_idx = Some(i);
-                }
-            }
-        }
-        if let Some(idx) = best_idx {
-            let shelf = &mut self.shelves[idx];
-            let x = shelf.cursor_x;
-            let y = shelf.y;
-            shelf.cursor_x += need_w;
-            return Some((x, y));
-        }
-
-        // Open a new shelf below existing shelves.
-        if self.next_y.saturating_add(need_h) <= self.size {
-            let y = self.next_y;
-            let x = ATLAS_PADDING;
-            self.shelves.push(Shelf {
-                y,
-                height: h,
-                cursor_x: x + need_w,
-            });
-            self.next_y += need_h;
-            return Some((x, y));
-        }
-
-        None
-    }
-
-    /// Doubles atlas dimension up to `MAX_ATLAS_SIZE`, preserving all existing `(x, y)` placements.
-    fn grow(&mut self) -> Option<u32> {
-        let next = self.size.checked_mul(2)?;
-        if next > MAX_ATLAS_SIZE {
-            return None;
-        }
-        self.size = next;
-        Some(next)
-    }
 }
 
 struct StyledFace {
@@ -332,8 +237,8 @@ impl CoreTextFontAtlas {
             ui_face_map: HashMap::new(),
             ui_glyph_cache: HashMap::with_capacity(256),
             ui_line_cache: HashMap::with_capacity(128),
-            gray_packer: ShelfPacker::new(INITIAL_ATLAS_SIZE),
-            color_packer: ShelfPacker::new(INITIAL_ATLAS_SIZE),
+            gray_packer: ShelfPacker::for_text(AtlasPolicy::MACOS),
+            color_packer: ShelfPacker::for_color(AtlasPolicy::MACOS),
             pending_uploads: Vec::new(),
             gray_grows: 0,
             color_grows: 0,
@@ -357,11 +262,11 @@ impl CoreTextFontAtlas {
     }
 
     pub fn gray_atlas_size(&self) -> u32 {
-        self.gray_packer.size
+        self.gray_packer.size()
     }
 
     pub fn color_atlas_size(&self) -> u32 {
-        self.color_packer.size
+        self.color_packer.size()
     }
 
     pub fn gray_grows(&self) -> u32 {
@@ -639,11 +544,7 @@ impl CoreTextFontAtlas {
         w_px: u32,
         h_px: u32,
     ) -> Option<AtlasEntry> {
-        if w_px == 0
-            || h_px == 0
-            || w_px.saturating_add(ATLAS_PADDING * 2) > MAX_ATLAS_SIZE
-            || h_px.saturating_add(ATLAS_PADDING * 2) > MAX_ATLAS_SIZE
-        {
+        if !AtlasPolicy::MACOS.fits_procedural_dim(w_px, h_px) {
             return None;
         }
         let key = (ch, w_px, h_px);
@@ -864,28 +765,16 @@ impl CoreTextFontAtlas {
         max_w: f32,
         ellipsis: bool,
     ) -> Arc<ShapedUiLine> {
-        let s = if scale.is_finite() && scale > 0.05 {
-            scale
-        } else {
-            1.0
-        };
-        let effective_pt = ((self.metrics.font_size_pt * s) * 4.0)
-            .round()
-            .clamp(16.0, 512.0)
-            / 4.0;
-        let size_q = (effective_pt * 4.0).round() as u32;
-        let trunc_w_q = if ellipsis && max_w.is_finite() && max_w > 0.0 {
-            (max_w * 4.0).round().max(1.0) as u32
-        } else {
-            0
-        };
-
-        let cache_key = ShapedUiLineKey {
-            text: text.to_string(),
+        let (cache_key, effective_pt) = quantize_ui_line_key(
+            self.metrics.font_size_pt,
+            text,
             bold,
-            size_q,
-            trunc_w_q,
-        };
+            scale,
+            max_w,
+            ellipsis,
+        );
+        let size_q = cache_key.size_q;
+        let trunc_w_q = cache_key.trunc_w_q;
         if let Some(cached) = self.ui_line_cache.get(&cache_key) {
             return Arc::clone(cached);
         }
@@ -925,7 +814,7 @@ impl CoreTextFontAtlas {
             line.typographic_bounds(ptr::null_mut(), ptr::null_mut(), ptr::null_mut())
         } as f32;
 
-        if trunc_w_q != 0 && line_w_pt > max_w + 0.25 {
+        if needs_ui_line_truncation(trunc_w_q, line_w_pt, max_w) {
             let ell_cf = CFString::from_str("\u{2026}");
             let ell_line = unsafe {
                 CFAttributedString::new(None, Some(&ell_cf), Some(attrs.as_opaque()))
@@ -943,7 +832,7 @@ impl CoreTextFontAtlas {
                         width_pt: 0.0,
                         glyphs: Vec::new(),
                     });
-                    if self.ui_line_cache.len() >= 512 {
+                    if self.ui_line_cache.len() >= UI_LINE_CACHE_CAPACITY {
                         self.ui_line_cache.clear();
                     }
                     self.ui_line_cache.insert(cache_key, Arc::clone(&empty));
@@ -1092,7 +981,7 @@ impl CoreTextFontAtlas {
             width_pt: line_w_pt.max(0.0),
             glyphs: out_glyphs,
         });
-        if self.ui_line_cache.len() >= 512 {
+        if self.ui_line_cache.len() >= UI_LINE_CACHE_CAPACITY {
             self.ui_line_cache.clear();
         }
         self.ui_line_cache
@@ -1811,7 +1700,7 @@ fn rasterize_single_ct_glyph(
     let y1 = (ry1 * s).ceil();
     let gw = (x1 - x0).max(0.0) as u32;
     let gh = (y1 - y0).max(0.0) as u32;
-    if gw == 0 || gh == 0 || gw > MAX_GLYPH_BITMAP_DIM || gh > MAX_GLYPH_BITMAP_DIM {
+    if !AtlasPolicy::MACOS.fits_glyph_dim(gw, gh) {
         return Some(RasterizedGlyph {
             width_px: 0,
             height_px: 0,
@@ -2197,7 +2086,7 @@ fn rasterize_shaped_runs(
     let gw = (x1 - x0).max(0.0) as u32;
     let gh = (y1 - y0).max(0.0) as u32;
 
-    if gw == 0 || gh == 0 || gw > MAX_GLYPH_BITMAP_DIM || gh > MAX_GLYPH_BITMAP_DIM {
+    if !AtlasPolicy::MACOS.fits_glyph_dim(gw, gh) {
         return Some(RasterizedGlyph {
             width_px: 0,
             height_px: 0,

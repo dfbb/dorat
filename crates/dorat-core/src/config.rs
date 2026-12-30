@@ -415,18 +415,91 @@ impl Default for ContentConfig {
     }
 }
 
-/// Validates a search URL template: must be non-empty, use `http://` or `https://`,
-/// contain `{query}`, and contain no whitespace or ASCII control characters.
+fn has_valid_punycode_labels(host: &str) -> bool {
+    host.split('.').all(|label| {
+        if label
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("xn--"))
+        {
+            let suffix = &label[4..];
+            !suffix.is_empty()
+                && !suffix.starts_with('-')
+                && !suffix.ends_with('-')
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        } else {
+            true
+        }
+    })
+}
+
+fn is_numeric_or_hex_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        return hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
+/// Validates a search URL template under strict intersection rules shared with `web/js/window_view.js`:
+/// non-empty, contains `{query}`, no Unicode control/whitespace characters, ASCII case-insensitive
+/// `http://` or `https://` scheme, and an explicit valid `host[:port]` authority (rejecting `{}`/`@`,
+/// non-ASCII/out-of-range ports, forbidden host characters, invalid `xn--` labels, and non-canonical
+/// numeric/hex IPv4 hosts).
 pub fn is_valid_search_url_template(template: &str) -> bool {
     let trimmed = template.trim();
     if trimmed.is_empty() || !trimmed.contains("{query}") {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
-    !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    let default_port = if scheme_raw.eq_ignore_ascii_case("https") {
+        443
+    } else if scheme_raw.eq_ignore_ascii_case("http") {
+        80
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains(['{', '}', '@']) {
+        return false;
+    }
+    let Some((host, _port)) = crate::security::parse_authority_host_port(authority, default_port)
+    else {
+        return false;
+    };
+    if !host.starts_with('[') {
+        if host.bytes().any(|b| {
+            matches!(
+                b,
+                b'[' | b']' | b'\\' | b'%' | b'<' | b'>' | b'"' | b'`' | b'^' | b'|'
+            )
+        }) {
+            return false;
+        }
+        if !has_valid_punycode_labels(&host) {
+            return false;
+        }
+        let stripped = host.strip_suffix('.').unwrap_or(&host);
+        let last_label = stripped.rsplit('.').find(|s| !s.is_empty()).unwrap_or("");
+        if is_numeric_or_hex_label(last_label) && host.parse::<std::net::Ipv4Addr>().is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 fn default_ui_font_family() -> String {

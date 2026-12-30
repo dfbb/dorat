@@ -1098,7 +1098,13 @@ fn test_macos_workspace_app_icon_resolution_and_nsimage_decode() {
     }
 
     // Verify macOS Workspace menu structure in window.rs (renamed from Shell, workspace items + New Workspace, no tab/workspace switcher items).
-    let win_src = include_str!("../src/macos/window.rs");
+    let win_src = concat!(
+        include_str!("../src/macos/window/mod.rs"),
+        include_str!("../src/macos/window/menus.rs"),
+        include_str!("../src/macos/window/lifecycle.rs"),
+        include_str!("../src/macos/window/delegates.rs"),
+        include_str!("../src/macos/window/view_input.rs"),
+    );
     assert!(win_src.contains("StrKey::MenuWorkspace"));
     assert!(win_src.contains("sel!(selectWorkspaceByTag:)"));
     assert!(win_src.contains("sel!(createWorkspace:)"));

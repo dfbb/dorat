@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use dorat_core::protocol::{ClientKind, ServerControl, WireFrame};
 use dorat_core::workspace::{TabId, WorkspaceId};
 
-use crate::session::{
-    ClientOutbound, ClientSender, create_client_outbound, create_client_outbound_with_limits,
+use crate::client_outbound::{
+    ClientOutbound, ClientSender, CloseMode, create_client_outbound,
+    create_client_outbound_with_limits,
 };
 
 /// Client identity ceiling locked by the authenticated transport at registration time.
@@ -147,7 +148,7 @@ impl ClientHub {
 
     pub(crate) fn close_outbound(&self, client_id: u64) {
         if let Some(sender) = self.sender(client_id) {
-            sender.close();
+            sender.close(CloseMode::Immediate);
         }
     }
 
@@ -168,7 +169,7 @@ impl ClientHub {
         let Some(rec) = removed else {
             return false;
         };
-        rec.sender.close();
+        rec.sender.close(CloseMode::Immediate);
         true
     }
 
@@ -201,7 +202,7 @@ impl ClientHub {
         };
         let mut notified = 0usize;
         for sender in remote_senders {
-            if sender.close_with_graceful_frame(Some(frame.clone())) {
+            if sender.close(CloseMode::Graceful(Some(frame.clone()))) {
                 notified += 1;
             }
         }

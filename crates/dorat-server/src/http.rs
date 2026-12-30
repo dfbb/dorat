@@ -54,8 +54,8 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, Role, WebSocketConfig};
 
+use crate::client_outbound::{ClientOutbound, RemoteHistoryPacer, approx_frame_bytes};
 use crate::manager::ServerManager;
-use crate::session::{ClientOutbound, RemoteHistoryPacer, approx_frame_bytes};
 use crate::web_assets::serve_web_asset;
 
 const MAX_LOGIN_BODY_BYTES: usize = 4096;

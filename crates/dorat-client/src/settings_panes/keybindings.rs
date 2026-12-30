@@ -196,12 +196,12 @@ impl SettingsCategoryPane for KeybindingsPane {
     ) -> bool {
         match action {
             ModalAction::StartRecordKeybinding(act) => {
-                if let ActiveModal::Settings {
+                if let Some(ActiveModal::Settings {
                     recording_action,
                     pending_conflict,
                     fields,
                     ..
-                } = view.overlays.modal_mut()
+                }) = view.overlays.open_modal_mut()
                 {
                     *recording_action = Some(*act);
                     *pending_conflict = None;
@@ -211,9 +211,9 @@ impl SettingsCategoryPane for KeybindingsPane {
                 true
             }
             ModalAction::CancelRecordKeybinding => {
-                if let ActiveModal::Settings {
+                if let Some(ActiveModal::Settings {
                     recording_action, ..
-                } = view.overlays.modal_mut()
+                }) = view.overlays.open_modal_mut()
                 {
                     *recording_action = None;
                     view.mark_dirty();
@@ -226,11 +226,11 @@ impl SettingsCategoryPane for KeybindingsPane {
                     && let Some(conflict) =
                         view.local_config.keybindings.find_conflict(*act, binding)
                 {
-                    if let ActiveModal::Settings {
+                    if let Some(ActiveModal::Settings {
                         recording_action,
                         pending_conflict,
                         ..
-                    } = view.overlays.modal_mut()
+                    }) = view.overlays.open_modal_mut()
                     {
                         *recording_action = None;
                         *pending_conflict = Some((*act, conflict, binding));
@@ -238,11 +238,11 @@ impl SettingsCategoryPane for KeybindingsPane {
                     }
                     return true;
                 }
-                if let ActiveModal::Settings {
+                if let Some(ActiveModal::Settings {
                     recording_action,
                     pending_conflict,
                     ..
-                } = view.overlays.modal_mut()
+                }) = view.overlays.open_modal_mut()
                 {
                     *recording_action = None;
                     *pending_conflict = None;
@@ -255,11 +255,11 @@ impl SettingsCategoryPane for KeybindingsPane {
                 true
             }
             ModalAction::ResetAllKeybindings => {
-                if let ActiveModal::Settings {
+                if let Some(ActiveModal::Settings {
                     recording_action,
                     pending_conflict,
                     ..
-                } = view.overlays.modal_mut()
+                }) = view.overlays.open_modal_mut()
                 {
                     *recording_action = None;
                     *pending_conflict = None;
@@ -272,9 +272,9 @@ impl SettingsCategoryPane for KeybindingsPane {
                 true
             }
             ModalAction::ConfirmConflictReplace => {
-                let conflict = if let ActiveModal::Settings {
+                let conflict = if let Some(ActiveModal::Settings {
                     pending_conflict, ..
-                } = view.overlays.modal_mut()
+                }) = view.overlays.open_modal_mut()
                 {
                     pending_conflict.take()
                 } else {
@@ -293,9 +293,9 @@ impl SettingsCategoryPane for KeybindingsPane {
                 true
             }
             ModalAction::CancelConflict => {
-                if let ActiveModal::Settings {
+                if let Some(ActiveModal::Settings {
                     pending_conflict, ..
-                } = view.overlays.modal_mut()
+                }) = view.overlays.open_modal_mut()
                 {
                     *pending_conflict = None;
                     view.mark_dirty();

@@ -1521,11 +1521,11 @@ export const TRANSLATIONS = {
 
 let currentLang = "en";
 
-function matchLanguageTag(tag) {
+export function matchLanguageTag(tag) {
     if (typeof tag !== "string") {
         return null;
     }
-    const cleaned = tag.trim().toLowerCase().replace(/_/g, "-").split(/[.@]/)[0];
+    const cleaned = tag.trim().toLowerCase().replace(/_/g, "-").split(/[.@]/)[0].trim();
     if (!cleaned) {
         return null;
     }
@@ -1538,9 +1538,6 @@ function matchLanguageTag(tag) {
 
     switch (primary) {
         case "zh":
-            if (subtags.includes("hans")) {
-                return "zh-CN";
-            }
             if (
                 subtags.some(
                     (s) => s === "hant" || s === "tw" || s === "hk" || s === "mo",
@@ -1607,6 +1604,41 @@ export function getLanguage() {
 }
 
 /**
+ * Format a template string in a single pass, replacing `{name}` placeholders present in `params`
+ * while preserving unmatched `{tokens}` and preventing substituted values from re-triggering
+ * chained replacements.
+ */
+export function formatTemplate(template, params) {
+    if (!params || typeof params !== "object") {
+        return template;
+    }
+    let out = "";
+    let rest = template;
+    while (true) {
+        const start = rest.indexOf("{");
+        if (start === -1) {
+            out += rest;
+            break;
+        }
+        out += rest.slice(0, start);
+        const afterOpen = rest.slice(start + 1);
+        const end = afterOpen.indexOf("}");
+        if (end === -1) {
+            out += rest.slice(start);
+            break;
+        }
+        const token = afterOpen.slice(0, end);
+        if (Object.prototype.hasOwnProperty.call(params, token) && params[token] != null) {
+            out += String(params[token]);
+        } else {
+            out += `{${token}}`;
+        }
+        rest = afterOpen.slice(end + 1);
+    }
+    return out;
+}
+
+/**
  * Look up a localized string by key with fallback to English and optional `{param}` interpolation.
  */
 export function t(key, params) {
@@ -1620,11 +1652,7 @@ export function t(key, params) {
             : TRANSLATIONS.en[key] ?? key;
 
     if (params && typeof params === "object") {
-        template = template.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, name) =>
-            Object.prototype.hasOwnProperty.call(params, name) && params[name] != null
-                ? String(params[name])
-                : match,
-        );
+        template = formatTemplate(template, params);
     }
     return template;
 }
@@ -1688,9 +1716,11 @@ if (typeof globalThis.window !== "undefined") {
     globalThis.window.DoratI18n = {
         SUPPORTED_LANGUAGES,
         TRANSLATIONS,
+        matchLanguageTag,
         resolveLanguage,
         setLanguage,
         getLanguage,
+        formatTemplate,
         t,
         applyDomTranslations,
     };

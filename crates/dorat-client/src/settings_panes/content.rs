@@ -133,7 +133,7 @@ impl SettingsCategoryPane for ContentPane {
     ) -> bool {
         match action {
             ModalAction::SetSearchTemplatePreset(tpl) => {
-                if let ActiveModal::Settings { fields, .. } = view.overlays.modal_mut() {
+                if let Some(ActiveModal::Settings { fields, .. }) = view.overlays.open_modal_mut() {
                     fields.content_search_url_template.set_text(tpl);
                 }
                 view.prepare_config_commit(

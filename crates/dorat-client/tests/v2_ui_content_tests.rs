@@ -58,7 +58,7 @@ fn click_rt_modal_action(rt: &ClientRuntime, win_w: f32, win_h: f32, target: Mod
         button: MouseButton::Left,
         mods: Mods::default(),
         click_count: 1,
-    };
+     clipboard_has_content: None };
     let _ = rt.pointer_down(ev);
     let _ = rt.pointer_up(ev);
 }
@@ -215,7 +215,7 @@ fn press_key(
         has_marked_text: false,
         physical_key: 0,
         key_input: None,
-    })
+     option_meta: None })
 }
 
 fn view_has_blocking_overlay(view: &mut WindowSessionView) -> bool {
@@ -360,7 +360,7 @@ fn test_text_field_utf8_selection_masking_ime_and_zero_pty_leak() {
             utf8: "a".to_string(),
             unshifted_codepoint: 'a' as u32,
         }),
-    });
+     option_meta: None });
     assert_eq!(modal_key_outcome, KeyOutcome::TextInput);
     assert!(modal_key_eff.outbound.is_empty());
     assert!(view_has_blocking_overlay(&mut view));
@@ -889,16 +889,22 @@ fn test_context_menu_search_rfc3986_and_scheme_allowlist() {
         assert!(!eff.outbound.iter().any(|f| matches!(f, WireFrame::PtyInput { .. })));
     }
 
-    // Right-click opens context menu.
-    let rclick = MouseInput {
-        action: MouseAction::Press,
-        button: Some(MouseButton::Right),
-        x_px: 24.0,
-        y_px: 6.0,
-        any_button_pressed: true,
-        ..press
-    };
-    let rclick_eff = view.encode_mouse_with_effects(rclick, (640.0, 400.0), (8.0, 16.0));
+    // Right-click opens context menu via pointer_down_at.
+    let pre_scene = view
+        .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
+        .unwrap();
+    let vp = pre_scene.chrome.terminal_viewport;
+    let (_, rclick_eff) = view.pointer_down_at(
+        PointerButtonEvent {
+            x_pt: vp.x + 24.0,
+            y_pt: vp.y + 6.0,
+            button: MouseButton::Right,
+            mods: Mods::default(),
+            click_count: 1,
+            clipboard_has_content: None,
+        },
+        std::time::Instant::now(),
+    );
     assert!(!rclick_eff.outbound.iter().any(|f| matches!(f, WireFrame::PtyInput { .. })));
     let scene = view
         .build_scene(PlatformChrome::MacOs, 1024.0, 720.0, 8.0, 16.0, None)
@@ -908,7 +914,13 @@ fn test_context_menu_search_rfc3986_and_scheme_allowlist() {
         .context_menu
         .as_ref()
         .expect("selection right-click must open ContextMenu");
-    assert_eq!(menu.items.len(), 2);
+    assert_eq!(menu.items.len(), 3);
+    assert_eq!(menu.items[0].action, ContextMenuAction::Copy);
+    assert!(menu.items[0].enabled);
+    assert_eq!(menu.items[1].action, ContextMenuAction::Paste);
+    assert!(!menu.items[1].enabled, "default empty clipboard must gray out Paste");
+    assert_eq!(menu.items[2].action, ContextMenuAction::Search);
+    assert!(menu.items[2].enabled);
 
     // Click Search item -> emits OpenExternalUrl!
     let search_eff = view.handle_hit_target(HitTarget::ContextMenuItem(ContextMenuAction::Search));
@@ -919,6 +931,430 @@ fn test_context_menu_search_rfc3986_and_scheme_allowlist() {
         )),
         "expected RFC 3986 encoded search URL action, got: {:?}",
         search_eff.actions
+    );
+}
+
+#[test]
+fn test_terminal_right_click_paste_empty_vs_non_empty_and_keyboard_nav() {
+    use dorat_client::{ClipboardPayload, KeyDownInput, PointerButtonEvent, PointerCapture};
+    use dorat_core::keybindings::{KeyCode, KeyMods};
+
+    let mut view = make_view_with_state(
+        Config::default(),
+        vec![make_workspace("ws1", Some("Work"), &["t1"])],
+        vec![make_tab("t1", "ws1", "Shell")],
+        b"dorat paste menu test",
+    );
+    let t0 = std::time::Instant::now();
+    let scene0 = view
+        .build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 1.0, 8.0, 16.0, None, t0)
+        .unwrap();
+    let vp = scene0.chrome.terminal_viewport;
+    let rx = vp.x + 24.0;
+    let ry = vp.y + 20.0;
+    let rclick_ev = PointerButtonEvent {
+        x_pt: rx,
+        y_pt: ry,
+        button: MouseButton::Right,
+        mods: Mods::default(),
+        click_count: 1,
+     clipboard_has_content: None };
+
+    // 1. No selection + empty clipboard -> opens menu with single disabled (grayed out) Paste item.
+    let (dir, _) = view.pointer_down_at(
+        PointerButtonEvent {
+            clipboard_has_content: Some(false),
+            ..rclick_ev
+        },
+        t0,
+    );
+    assert_eq!(dir.capture, PointerCapture::None);
+    let scene = view
+        .build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 1.0, 8.0, 16.0, None, t0)
+        .unwrap();
+    let menu = scene
+        .chrome
+        .context_menu
+        .as_ref()
+        .expect("idle right-click must open ContextMenu");
+    assert_eq!(menu.items.len(), 1);
+    assert_eq!(menu.items[0].action, ContextMenuAction::Paste);
+    assert!(!menu.items[0].enabled);
+
+    // Clicking disabled Paste hits ModalSurface and does NOT request paste or dismiss menu.
+    let paste_rect = menu.items[0].rect;
+    let (_, click_disabled_eff) = view.pointer_down_at(
+        PointerButtonEvent {
+            x_pt: paste_rect.x + 12.0,
+            y_pt: paste_rect.y + 12.0,
+            button: MouseButton::Left,
+            mods: Mods::default(),
+            click_count: 1,
+         clipboard_has_content: None },
+        t0,
+    );
+    assert!(!click_disabled_eff
+        .actions
+        .iter()
+        .any(|a| matches!(a, ClientAction::RequestPaste { .. })));
+
+    // Pressing Enter when Paste is disabled must NOT request paste; Escape closes the menu.
+    let (_, enter_eff) = view.handle_key_down_at(
+        KeyDownInput {
+            mods: KeyMods::NONE,
+            key: Some(KeyCode::Enter),
+            is_macos: true,
+            is_key_equivalent: false,
+            has_marked_text: false,
+            physical_key: 0,
+            key_input: None,
+         option_meta: None },
+        t0,
+    );
+    assert!(!enter_eff
+        .actions
+        .iter()
+        .any(|a| matches!(a, ClientAction::RequestPaste { .. })));
+    let _ = view.handle_key_down_at(
+        KeyDownInput {
+            mods: KeyMods::NONE,
+            key: Some(KeyCode::Escape),
+            is_macos: true,
+            is_key_equivalent: false,
+            has_marked_text: false,
+            physical_key: 0,
+            key_input: None,
+         option_meta: None },
+        t0,
+    );
+    assert!(
+        view.build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 1.0, 8.0, 16.0, None, t0)
+            .unwrap()
+            .chrome
+            .context_menu
+            .is_none()
+    );
+
+    // 2. No selection + non-empty clipboard -> Paste is enabled; clicking emits RequestPaste and closes menu.
+    let _ = view.pointer_down_at(
+        PointerButtonEvent {
+            clipboard_has_content: Some(true),
+            ..rclick_ev
+        },
+        t0,
+    );
+    let scene = view
+        .build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 1.0, 8.0, 16.0, None, t0)
+        .unwrap();
+    let menu = scene
+        .chrome
+        .context_menu
+        .as_ref()
+        .expect("idle right-click with clipboard must open ContextMenu");
+    assert_eq!(menu.items.len(), 1);
+    assert_eq!(menu.items[0].action, ContextMenuAction::Paste);
+    assert!(menu.items[0].enabled);
+
+    let paste_rect = menu.items[0].rect;
+    let (_, paste_click_eff) = view.pointer_down_at(
+        PointerButtonEvent {
+            x_pt: paste_rect.x + 12.0,
+            y_pt: paste_rect.y + 12.0,
+            button: MouseButton::Left,
+            mods: Mods::default(),
+            click_count: 1,
+         clipboard_has_content: None },
+        t0,
+    );
+    assert!(paste_click_eff
+        .actions
+        .contains(&ClientAction::RequestPaste { escaped: false }));
+    let (_, pasted_eff) = view.handle_clipboard_paste(ClipboardPayload::Text("hello".into()), false);
+    assert!(pasted_eff
+        .outbound
+        .iter()
+        .any(|f| matches!(f, WireFrame::PtyInput { data, .. } if data.as_ref() == b"hello")));
+
+    // 3. Active selection + empty clipboard -> Copy (enabled), Paste (disabled), Search (enabled);
+    //    ArrowDown skips disabled Paste and lands directly on Search.
+    let _ = view.execute(WindowCommand::SelectAll);
+    let _ = view.pointer_down_at(
+        PointerButtonEvent {
+            clipboard_has_content: Some(false),
+            ..rclick_ev
+        },
+        t0,
+    );
+    let scene = view
+        .build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 1.0, 8.0, 16.0, None, t0)
+        .unwrap();
+    let menu = scene.chrome.context_menu.as_ref().unwrap();
+    assert_eq!(menu.items.len(), 3);
+    assert!(menu.items[0].enabled && menu.items[0].action == ContextMenuAction::Copy);
+    assert!(!menu.items[1].enabled && menu.items[1].action == ContextMenuAction::Paste);
+    assert!(menu.items[2].enabled && menu.items[2].action == ContextMenuAction::Search);
+
+    // ArrowDown twice: None -> Copy (0) -> Search (2), skipping disabled Paste (1).
+    for _ in 0..2 {
+        let _ = view.handle_key_down_at(
+            KeyDownInput {
+                mods: KeyMods::NONE,
+                key: Some(KeyCode::ArrowDown),
+                is_macos: true,
+                is_key_equivalent: false,
+                has_marked_text: false,
+                physical_key: 0,
+                key_input: None,
+             option_meta: None },
+            t0,
+        );
+    }
+    let (_, search_enter_eff) = view.handle_key_down_at(
+        KeyDownInput {
+            mods: KeyMods::NONE,
+            key: Some(KeyCode::Enter),
+            is_macos: true,
+            is_key_equivalent: false,
+            has_marked_text: false,
+            physical_key: 0,
+            key_input: None,
+         option_meta: None },
+        t0,
+    );
+    assert!(search_enter_eff
+        .actions
+        .iter()
+        .any(|a| matches!(a, ClientAction::OpenExternalUrl(_))));
+
+    // 4. Active selection + non-empty clipboard -> all 3 enabled; clicking Paste works.
+    let _ = view.pointer_down_at(
+        PointerButtonEvent {
+            clipboard_has_content: Some(true),
+            ..rclick_ev
+        },
+        t0,
+    );
+    let scene = view
+        .build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 1.0, 8.0, 16.0, None, t0)
+        .unwrap();
+    let menu = scene.chrome.context_menu.as_ref().unwrap();
+    assert_eq!(menu.items.len(), 3);
+    assert!(menu.items[1].enabled && menu.items[1].action == ContextMenuAction::Paste);
+    let paste_rect = menu.items[1].rect;
+    let (_, sel_paste_eff) = view.pointer_down_at(
+        PointerButtonEvent {
+            x_pt: paste_rect.x + 12.0,
+            y_pt: paste_rect.y + 12.0,
+            button: MouseButton::Left,
+            mods: Mods::default(),
+            click_count: 1,
+         clipboard_has_content: None },
+        t0,
+    );
+    assert!(sel_paste_eff
+        .actions
+        .contains(&ClientAction::RequestPaste { escaped: false }));
+}
+
+#[test]
+fn test_c1_enter_search_notice_key_and_mf1_mf2_regressions() {
+    use dorat_client::{PointerButtonEvent, PointerCapture};
+    use dorat_core::i18n::{Language, StrKey, t};
+    use dorat_core::keybindings::{KeyCode, KeyMods};
+
+    // 1. Enter on Search with invalid URL template emits RuntimeInvalidSearchUrlBody (not ShortBody).
+    let mut cfg = Config::default();
+    cfg.content.search_url_template = "https://invalid.example/no-placeholder".to_string();
+    let mut view = make_view_with_state(
+        cfg,
+        vec![make_workspace("ws1", Some("Work"), &["t1"])],
+        vec![make_tab("t1", "ws1", "Shell")],
+        b"dorat search invalid",
+    );
+    let t0 = std::time::Instant::now();
+    let scene0 = view
+        .build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 1.0, 8.0, 16.0, None, t0)
+        .unwrap();
+    let vp = scene0.chrome.terminal_viewport;
+    let _ = view.execute(WindowCommand::SelectAll);
+    let _ = view.pointer_down_at(
+        PointerButtonEvent {
+            x_pt: vp.x + 24.0,
+            y_pt: vp.y + 20.0,
+            button: MouseButton::Right,
+            mods: Mods::default(),
+            click_count: 1,
+            clipboard_has_content: Some(false),
+        },
+        t0,
+    );
+    for _ in 0..2 {
+        let _ = view.handle_key_down_at(
+            KeyDownInput {
+                mods: KeyMods::NONE,
+                key: Some(KeyCode::ArrowDown),
+                is_macos: true,
+                is_key_equivalent: false,
+                has_marked_text: false,
+                physical_key: 0,
+                key_input: None,
+                option_meta: None,
+            },
+            t0,
+        );
+    }
+    let _ = view.handle_key_down_at(
+        KeyDownInput {
+            mods: KeyMods::NONE,
+            key: Some(KeyCode::Enter),
+            is_macos: true,
+            is_key_equivalent: false,
+            has_marked_text: false,
+            physical_key: 0,
+            key_input: None,
+            option_meta: None,
+        },
+        t0,
+    );
+    let scene_notice = view
+        .build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 1.0, 8.0, 16.0, None, t0)
+        .unwrap();
+    let modal = scene_notice
+        .chrome
+        .modal
+        .as_ref()
+        .expect("invalid search template Enter must open Notice modal");
+    let rendered_text: String = modal
+        .static_labels
+        .iter()
+        .chain(modal.scroll_labels.iter())
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let expected_body = t(Language::En, StrKey::RuntimeInvalidSearchUrlBody);
+    assert!(
+        rendered_text.contains(expected_body),
+        "expected full RuntimeInvalidSearchUrlBody ({expected_body:?}) in Notice, got {rendered_text:?}"
+    );
+
+    // 2. MF-1: Middle-click on ContextMenuBackdrop only dismisses (no mouse encoding, no capture).
+    let mut tui = make_view_with_state(
+        Config::default(),
+        vec![make_workspace("ws1", Some("Work"), &["t1"])],
+        vec![make_tab("t1", "ws1", "Shell")],
+        b"\x1b[?1000h\x1b[?1006h",
+    );
+    let s_tui = tui
+        .build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 1.0, 8.0, 16.0, None, t0)
+        .unwrap();
+    let tvp = s_tui.chrome.terminal_viewport;
+    let _ = tui.pointer_down_at(
+        PointerButtonEvent {
+            x_pt: tvp.x + 24.0,
+            y_pt: tvp.y + 20.0,
+            button: MouseButton::Right,
+            mods: Mods(Mods::SHIFT),
+            click_count: 1,
+            clipboard_has_content: Some(true),
+        },
+        t0,
+    );
+    assert!(
+        tui.build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 1.0, 8.0, 16.0, None, t0)
+            .unwrap()
+            .chrome
+            .context_menu
+            .is_some()
+    );
+    let (mid_dir, mid_eff) = tui.pointer_down_at(
+        PointerButtonEvent {
+            x_pt: tvp.x + 400.0,
+            y_pt: tvp.y + 300.0,
+            button: MouseButton::Middle,
+            mods: Mods::default(),
+            click_count: 1,
+            clipboard_has_content: None,
+        },
+        t0,
+    );
+    assert_eq!(mid_dir.capture, PointerCapture::None);
+    assert!(!mid_eff.outbound.iter().any(|f| matches!(f, WireFrame::PtyInput { .. })));
+    assert!(
+        tui.build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 1.0, 8.0, 16.0, None, t0)
+            .unwrap()
+            .chrome
+            .context_menu
+            .is_none()
+    );
+
+    // 3. MF-2: ArrowLeft/ArrowRight dismiss Selection menu; ArrowLeft in Tab menu with closed submenu keeps it open.
+    for key in [KeyCode::ArrowLeft, KeyCode::ArrowRight] {
+        let _ = tui.pointer_down_at(
+            PointerButtonEvent {
+                x_pt: tvp.x + 24.0,
+                y_pt: tvp.y + 20.0,
+                button: MouseButton::Right,
+                mods: Mods(Mods::SHIFT),
+                click_count: 1,
+                clipboard_has_content: Some(true),
+            },
+            t0,
+        );
+        let _ = tui.handle_key_down_at(
+            KeyDownInput {
+                mods: KeyMods::NONE,
+                key: Some(key),
+                is_macos: true,
+                is_key_equivalent: false,
+                has_marked_text: false,
+                physical_key: 0,
+                key_input: None,
+                option_meta: None,
+            },
+            t0,
+        );
+        assert!(
+            tui.build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 1.0, 8.0, 16.0, None, t0)
+                .unwrap()
+                .chrome
+                .context_menu
+                .is_none(),
+            "Selection menu must dismiss on {key:?}"
+        );
+    }
+
+    let tab_rect = s_tui.chrome.tabs[0].rect;
+    let _ = tui.pointer_down_at(
+        PointerButtonEvent {
+            x_pt: tab_rect.x + 12.0,
+            y_pt: tab_rect.y + 8.0,
+            button: MouseButton::Right,
+            mods: Mods::default(),
+            click_count: 1,
+            clipboard_has_content: None,
+        },
+        t0,
+    );
+    let _ = tui.handle_key_down_at(
+        KeyDownInput {
+            mods: KeyMods::NONE,
+            key: Some(KeyCode::ArrowLeft),
+            is_macos: true,
+            is_key_equivalent: false,
+            has_marked_text: false,
+            physical_key: 0,
+            key_input: None,
+            option_meta: None,
+        },
+        t0,
+    );
+    assert!(
+        tui.build_scene_at_scaled(PlatformChrome::MacOs, 1024.0, 680.0, 1.0, 8.0, 16.0, None, t0)
+            .unwrap()
+            .chrome
+            .context_menu
+            .is_some(),
+        "Tab menu with closed submenu must remain open on ArrowLeft"
     );
 }
 
@@ -2762,7 +3198,7 @@ fn test_settings_remote_login_logout_flip_and_save_on_success_remembered_url() {
             has_marked_text: false,
             physical_key: 0,
             key_input: None,
-        }),
+         option_meta: None }),
         KeyOutcome::Consumed
     );
     runtime.handle_clipboard_paste(ClipboardPayload::Text(bad_url.clone()), false);
@@ -2853,7 +3289,7 @@ fn test_settings_remote_login_logout_flip_and_save_on_success_remembered_url() {
             has_marked_text: false,
             physical_key: 0,
             key_input: None,
-        }),
+         option_meta: None }),
         KeyOutcome::Consumed
     );
     runtime.handle_clipboard_paste(ClipboardPayload::Text(ok_url.clone()), false);
@@ -4147,8 +4583,8 @@ fn ssh_popover_layout_keyboard_windowing_and_hot_reload_clamp() {
     for _ in 0..10 {
         view.move_ssh_popover_selection(1);
     }
-    assert_eq!(view.ssh_popover_selected_index, 10);
-    assert!(view.ssh_popover_scroll_offset > 0);
+    assert_eq!(view.ssh_popover_selected_index(), 10);
+    assert!(view.ssh_popover_scroll_offset() > 0);
     let pop_rect = compact_pop.rect;
     assert!(view.handle_modal_scroll(
         pop_rect.x + 12.0,
@@ -4159,8 +4595,8 @@ fn ssh_popover_layout_keyboard_windowing_and_hot_reload_clamp() {
     let mut shrunk = cfg;
     shrunk.ssh_hosts.truncate(2);
     assert!(view.reload_local_config(shrunk));
-    assert!(view.ssh_popover_selected_index <= 2);
-    assert_eq!(view.ssh_popover_scroll_offset, 0);
+    assert!(view.ssh_popover_selected_index() <= 2);
+    assert_eq!(view.ssh_popover_scroll_offset(), 0);
 }
 
 #[test]
@@ -6157,7 +6593,7 @@ fn test_ticket05_focused_textfield_option_altgr_and_ctrl_shift_rules() {
                 has_marked_text: false,
                 physical_key: 0,
                 key_input: None,
-            },
+             option_meta: None },
             std::time::Instant::now(),
         );
         assert_eq!(
@@ -6188,7 +6624,7 @@ fn test_ticket05_focused_textfield_option_altgr_and_ctrl_shift_rules() {
             has_marked_text: false,
             physical_key: 0,
             key_input: None,
-        },
+         option_meta: None },
         std::time::Instant::now(),
     );
     assert_eq!(bound_out, KeyOutcome::Consumed);
@@ -6203,7 +6639,7 @@ fn test_ticket05_focused_textfield_option_altgr_and_ctrl_shift_rules() {
             has_marked_text: false,
             physical_key: 0,
             key_input: None,
-        },
+         option_meta: None },
         std::time::Instant::now(),
     );
     assert_eq!(unbound_out, KeyOutcome::PassThrough);
@@ -6220,7 +6656,7 @@ fn test_ticket05_focused_textfield_option_altgr_and_ctrl_shift_rules() {
             has_marked_text: false,
             physical_key: 0,
             key_input: None,
-        },
+         option_meta: None },
         std::time::Instant::now(),
     );
     assert_eq!(altgr_out, KeyOutcome::TextInput);
@@ -6236,7 +6672,7 @@ fn test_ticket05_focused_textfield_option_altgr_and_ctrl_shift_rules() {
             has_marked_text: false,
             physical_key: 0,
             key_input: None,
-        },
+         option_meta: None },
         std::time::Instant::now(),
     );
     // 4. Windows focused TextField: Ctrl+Shift+A/C/X/V must NOT trigger text-field select/copy/cut/paste.
@@ -6251,7 +6687,7 @@ fn test_ticket05_focused_textfield_option_altgr_and_ctrl_shift_rules() {
                 has_marked_text: false,
                 physical_key: 0,
                 key_input: None,
-            },
+             option_meta: None },
             std::time::Instant::now(),
         );
         assert!(
@@ -6273,7 +6709,7 @@ fn test_ticket05_focused_textfield_option_altgr_and_ctrl_shift_rules() {
             has_marked_text: false,
             physical_key: 0,
             key_input: None,
-        },
+         option_meta: None },
         std::time::Instant::now(),
     );
     let (_, submit_eff) = win_view.handle_key_down_at(
@@ -6285,7 +6721,7 @@ fn test_ticket05_focused_textfield_option_altgr_and_ctrl_shift_rules() {
             has_marked_text: false,
             physical_key: 0,
             key_input: None,
-        },
+         option_meta: None },
         std::time::Instant::now(),
     );
     assert!(submit_eff.outbound.iter().any(|f| matches!(
