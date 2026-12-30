@@ -205,7 +205,7 @@ pub enum WindowCommand {
 /// Deferred off-lock runtime operation emitted by `WindowSessionView`.
 #[derive(Debug, Clone)]
 pub enum RuntimeOp {
-    CommitConfig(ConfigCommit),
+    CommitConfig(Box<ConfigCommit>),
     CopyFixedUrl { state_dir: PathBuf },
     LoadRememberedRemoteUrl,
     SaveRememberedRemoteUrl { raw_url: String },

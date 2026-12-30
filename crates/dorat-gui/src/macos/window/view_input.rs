@@ -413,7 +413,7 @@ define_class!(
                 };
                 let had_marked = !entry.preedit.is_empty();
                 entry.coord.request_bypass_frame_pace();
-                entry.drag_window = None;
+                entry.drag_last_mouse = None;
 
                 let dir = entry.runtime.pointer_down(PointerButtonEvent {
                     x_pt: x,
@@ -429,8 +429,7 @@ define_class!(
                 let zoom_window = match dir.window_op {
                     Some(PointerWindowOp::ZoomWindow) => Some(entry.window.clone()),
                     Some(PointerWindowOp::BeginWindowDrag) => {
-                        entry.drag_window =
-                            Some((NSEvent::mouseLocation(), entry.window.frame().origin));
+                        entry.drag_last_mouse = Some(NSEvent::mouseLocation());
                         None
                     }
                     None => None,
@@ -471,12 +470,16 @@ define_class!(
 
             let window_move = with_app_state(|state| {
                 let entry = state.windows.get_mut(&wid)?;
-                if let Some((start_mouse, start_origin)) = entry.drag_window {
+                if let Some(last_mouse) = entry.drag_last_mouse {
                     let cur = NSEvent::mouseLocation();
+                    entry.drag_last_mouse = Some(cur);
+                    // Read live window origin so external mid-drag resizes (e.g. Rectangle Pro
+                    // unsnapRestore) never teleport the window back to a stale bottom-left origin.
+                    let live_origin = entry.window.frame().origin;
                     let (nx, ny) = compute_window_drag_origin(
-                        (start_mouse.x, start_mouse.y),
+                        (last_mouse.x, last_mouse.y),
                         (cur.x, cur.y),
-                        (start_origin.x, start_origin.y),
+                        (live_origin.x, live_origin.y),
                     );
                     return Some((entry.window.clone(), NSPoint::new(nx, ny)));
                 }
@@ -1022,7 +1025,7 @@ impl DoratView {
             };
             entry.coord.request_bypass_frame_pace();
             if !pressed {
-                entry.drag_window = None;
+                entry.drag_last_mouse = None;
             }
             let ev = PointerButtonEvent {
                 x_pt: x,
@@ -1069,14 +1072,15 @@ fn dragging_operation_for_view(
     }
 }
 
+
 pub fn compute_window_drag_origin(
-    start_mouse: (f64, f64),
+    prev_mouse: (f64, f64),
     current_mouse: (f64, f64),
-    start_origin: (f64, f64),
+    live_origin: (f64, f64),
 ) -> (f64, f64) {
     (
-        start_origin.0 + (current_mouse.0 - start_mouse.0),
-        start_origin.1 + (current_mouse.1 - start_mouse.1),
+        live_origin.0 + (current_mouse.0 - prev_mouse.0),
+        live_origin.1 + (current_mouse.1 - prev_mouse.1),
     )
 }
 

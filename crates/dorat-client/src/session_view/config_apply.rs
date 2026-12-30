@@ -608,12 +608,12 @@ impl WindowSessionView {
                     normalized.push(patch.clone());
                 }
             }
-            eff.runtime_ops.push(RuntimeOp::CommitConfig(ConfigCommit {
+            eff.runtime_ops.push(RuntimeOp::CommitConfig(Box::new(ConfigCommit {
                 base_config: self.local_config.clone(),
                 local_patches: normalized,
                 remote_patches: Vec::new(),
                 post_action,
-            }));
+            })));
             return true;
         }
 
@@ -636,12 +636,12 @@ impl WindowSessionView {
         };
 
         if !local_patches.is_empty() {
-            eff.runtime_ops.push(RuntimeOp::CommitConfig(ConfigCommit {
+            eff.runtime_ops.push(RuntimeOp::CommitConfig(Box::new(ConfigCommit {
                 base_config: self.local_config.clone(),
                 local_patches,
                 remote_patches: validated_remote,
                 post_action,
-            }));
+            })));
             return true;
         }
 

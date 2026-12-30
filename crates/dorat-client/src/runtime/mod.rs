@@ -1277,7 +1277,7 @@ fn run_runtime_ops(
                 };
                 let (eff, d) = shared.with_view_mut(|view| {
                     let before = view.dirty_gen();
-                    let eff = view.complete_config_commit(commit, res);
+                    let eff = view.complete_config_commit(*commit, res);
                     (eff, view.dirty_gen() != before)
                 });
                 dirtied |= d;

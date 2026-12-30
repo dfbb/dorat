@@ -2579,8 +2579,10 @@ fn test_host_config_patch_optimistic_apply_commutes_with_toml_persist_reload() {
     const SEQUENCES: usize = 256;
     let mut rng = XorShift64(SEED);
 
-    let mut base_cfg = Config::default();
-    base_cfg.shell = Some("/bin/sh".to_string());
+    let base_cfg = Config {
+        shell: Some("/bin/sh".to_string()),
+        ..Default::default()
+    };
     let mut optimistic = RemoteHostConfig::from_config(&base_cfg, None);
     let mut disk_cfg = base_cfg;
 

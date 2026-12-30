@@ -471,7 +471,8 @@ fn test_metal_burst_deferral_signals_wake_and_presents_final_frame() {
         "final VT render state must include final scrolled prompt"
     );
 
-    // Also verify manual window drag coordinate math used to avoid performWindowDragWithEvent warnings.
+    // Verify incremental window drag delta applied to live origin (preserves cursor alignment
+    // even when external window managers unsnap/resize the window mid-drag).
     assert_eq!(
         compute_window_drag_origin((100.0, 200.0), (145.0, 175.0), (50.0, 80.0)),
         (95.0, 55.0)

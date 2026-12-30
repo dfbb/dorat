@@ -193,7 +193,7 @@ fn commit_config_ops(view: &mut WindowSessionView, eff: ViewEffects) -> ViewEffe
                     .any(|a| matches!(a, ClientAction::ConfigChanged(_))),
                 "settings save must not emit ConfigChanged before complete_config_commit"
             );
-            merged.merge(view.complete_config_commit(commit, Ok(())));
+            merged.merge(view.complete_config_commit(*commit, Ok(())));
         } else {
             merged.runtime_ops.push(op);
         }

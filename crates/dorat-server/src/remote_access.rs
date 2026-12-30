@@ -957,11 +957,9 @@ mod tests {
         }
     }
 
-    fn make_stub_spawner() -> (
-        TunnelSpawner,
-        Arc<AtomicUsize>,
-        Arc<Mutex<Vec<Arc<dyn Fn(TunnelEvent) + Send + Sync>>>>,
-    ) {
+    type EventCallbacks = Arc<Mutex<Vec<Arc<dyn Fn(TunnelEvent) + Send + Sync>>>>;
+
+    fn make_stub_spawner() -> (TunnelSpawner, Arc<AtomicUsize>, EventCallbacks) {
         let spawns = Arc::new(AtomicUsize::new(0));
         let callbacks = Arc::new(Mutex::new(Vec::new()));
         let sp = Arc::clone(&spawns);
@@ -980,7 +978,7 @@ mod tests {
         Arc<FakeHost>,
         Arc<MockAnnouncementChannel>,
         Arc<AtomicUsize>,
-        Arc<Mutex<Vec<Arc<dyn Fn(TunnelEvent) + Send + Sync>>>>,
+        EventCallbacks,
     ) {
         let auth = Arc::new(AuthGuard::new("", TrustedProxy::None, Vec::new()));
         let host = FakeHost::new();
@@ -1082,15 +1080,16 @@ mod tests {
         assert!(host.kicked_count.load(Ordering::Acquire) >= 1);
         assert_eq!(spawns.load(Ordering::Acquire), 1);
 
-        let broadcasts = host.broadcasts.lock().unwrap();
-        assert!(broadcasts.iter().any(|(s, _)| matches!(
-            s,
-            RemoteTunnelState::Error {
-                retry_in_secs: None,
-                ..
-            }
-        )));
-        drop(broadcasts);
+        {
+            let broadcasts = host.broadcasts.lock().unwrap();
+            assert!(broadcasts.iter().any(|(s, _)| matches!(
+                s,
+                RemoteTunnelState::Error {
+                    retry_in_secs: None,
+                    ..
+                }
+            )));
+        }
 
         host.clear_password_error();
         coord.shutdown().await;

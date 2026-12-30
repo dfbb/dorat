@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -237,6 +237,10 @@ test("web/index.html embeds JetBrains Mono Regular & Bold WOFF2 with Powerline g
     assert.deepEqual([...weights].sort(), ["400", "700"]);
 
     // Verify Powerline codepoints via Python fontTools when uv is available
+    const hasUv = spawnSync("uv", ["--version"], { stdio: "ignore" }).status === 0;
+    if (!hasUv) {
+        return;
+    }
     const pyScript = `
 import io, sys, json
 from fontTools.ttLib import TTFont

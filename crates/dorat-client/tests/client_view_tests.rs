@@ -3575,7 +3575,7 @@ fn test_modal_actions_copy_url_copy_token_regenerate_retry_copy_log() {
         .runtime_ops
         .into_iter()
         .find_map(|op| match op {
-            RuntimeOp::CommitConfig(c) => Some(c),
+            RuntimeOp::CommitConfig(c) => Some(*c),
             _ => None,
         })
         .expect("expected RuntimeOp::CommitConfig");
@@ -3650,7 +3650,7 @@ fn test_toggle_remote_enabled_auto_generates_password_and_rejects_short_draft() 
         .runtime_ops
         .into_iter()
         .find_map(|op| match op {
-            RuntimeOp::CommitConfig(c) => Some(c),
+            RuntimeOp::CommitConfig(c) => Some(*c),
             _ => None,
         })
         .expect("expected CommitConfig");
@@ -3665,7 +3665,7 @@ fn test_toggle_remote_enabled_auto_generates_password_and_rejects_short_draft() 
         .runtime_ops
         .into_iter()
         .find_map(|op| match op {
-            RuntimeOp::CommitConfig(c) => Some(c),
+            RuntimeOp::CommitConfig(c) => Some(*c),
             _ => None,
         })
         .expect("expected CommitConfig for off");
@@ -3680,7 +3680,7 @@ fn test_toggle_remote_enabled_auto_generates_password_and_rejects_short_draft() 
         .runtime_ops
         .into_iter()
         .find_map(|op| match op {
-            RuntimeOp::CommitConfig(c) => Some(c),
+            RuntimeOp::CommitConfig(c) => Some(*c),
             _ => None,
         })
         .expect("expected CommitConfig from popover");
@@ -8200,7 +8200,7 @@ fn test_settings_save_emits_commit_config_without_config_changed_until_commit_su
         .runtime_ops
         .into_iter()
         .find_map(|op| match op {
-            RuntimeOp::CommitConfig(c) => Some(c),
+            RuntimeOp::CommitConfig(c) => Some(*c),
             _ => None,
         })
         .expect("save must emit RuntimeOp::CommitConfig");

@@ -92,7 +92,7 @@ struct WindowEntry {
     key_text_accumulator: Option<Vec<String>>,
     last_chrome: Option<ChromeLayout>,
     last_ime_cursor_rect: Option<RectF>,
-    drag_window: Option<(NSPoint, NSPoint)>,
+    drag_last_mouse: Option<NSPoint>,
 }
 
 impl WindowEntry {

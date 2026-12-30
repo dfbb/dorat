@@ -450,7 +450,7 @@ pub(super) fn open_new_window(mtm: MainThreadMarker) -> Result<u64, GuiError> {
         key_text_accumulator: None,
         last_chrome: None,
         last_ime_cursor_rect: None,
-        drag_window: None,
+        drag_last_mouse: None,
     };
 
     with_app_state(|state| {
