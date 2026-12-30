@@ -165,12 +165,15 @@ impl ServerManager {
                                 }
                             }
                         }
-                        mgr.reload_config().await;
                         // Re-attach direct file watches (config.toml + external theme files)
-                        // in case an editor atomically replaced files with new inodes, and
-                        // synchronize theme directories if config.toml switched themes.
+                        // BEFORE reading disk: if an editor atomically replaced a file with a
+                        // new inode, re-watching first ensures reload_config() reads the latest
+                        // file even if another rename lands during unwatch->watch, and leaves
+                        // no post-reload unwatch gap when a subsequent atomic rename runs
+                        // immediately after reload side effects (e.g. client kick).
                         let active_cfg = mgr.config();
                         mgr.sync_config_watches(&active_cfg, true);
+                        mgr.reload_config().await;
                     }
                 }
             }

@@ -1890,6 +1890,9 @@ fn test_scroll_viewport_top_and_row() {
     assert!(term.is_viewport_active());
 }
 
+// Upstream libghostty-vt (`src/input/key_encode.zig`) compiles `macos_option_as_alt`
+// gating only under `comptime builtin.target.os.tag == .macos`.
+#[cfg(target_os = "macos")]
 #[test]
 fn test_macos_option_as_alt_encoding_and_sync_persistence() {
     use dorat_vt::{KeyAction, KeyEncoder, KeyInput, Mods, OptionAsAlt};
