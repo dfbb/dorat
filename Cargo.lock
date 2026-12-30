@@ -397,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "dorat"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "bytes",
  "dorat-client",
@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "dorat-client"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "base64",
  "bytes",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "dorat-core"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "base64",
  "bytes",
@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "dorat-gui"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "block2",
  "dispatch2",
@@ -491,7 +491,7 @@ dependencies = [
 
 [[package]]
 name = "dorat-pty"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "libc",
  "tracing",
@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "dorat-server"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "base64",
  "bytes",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "dorat-tunnel"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "base64",
  "bytes",
@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "dorat-vt"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "ghostty-vt-sys",
  "smallvec",
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "ghostty-vt-sys"
-version = "0.1.14"
+version = "0.1.15"
 
 [[package]]
 name = "hashbrown"
