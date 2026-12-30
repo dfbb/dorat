@@ -4608,6 +4608,7 @@ fn ssh_popover_keyboard_enter_connects_and_settings_ssh_crud_persists() {
             title: "Staging".to_string(),
             command: "ssh deploy@staging".to_string(),
         }],
+        keybindings: dorat_core::keybindings::KeybindingsConfig::platform_defaults(true),
         ..Config::default()
     };
     let mut view = make_view_with_state(
@@ -4616,6 +4617,7 @@ fn ssh_popover_keyboard_enter_connects_and_settings_ssh_crud_persists() {
         vec![make_tab("t1", "ws1", "shell")],
         b"ready",
     );
+    view.is_macos = true;
 
     // 1. Open SSH menu via OpenSshMenu shortcut (Cmd+Shift+S on macOS), Enter connects host 0.
     assert!(
@@ -4802,11 +4804,15 @@ fn test_confirm_close_tab_second_shortcut_and_esc_in_runtime() {
     };
 
     let mut view = make_view_with_state(
-        Config::default(),
+        Config {
+            keybindings: dorat_core::keybindings::KeybindingsConfig::platform_defaults(true),
+            ..Config::default()
+        },
         vec![make_workspace("ws1", Some("Work"), &["t1"])],
         vec![busy_tab],
         b"running...",
     );
+    view.is_macos = true;
 
     // 1. First Cmd+W opens ConfirmCloseTab without sending CloseTab.
     let (c1, eff1) = key_consumed(&mut view, KeyMods::SUPER, KeyCode::Char('w'), true);
@@ -5011,11 +5017,25 @@ fn test_underlined_relative_file_link_resolves_cwd_strips_line_and_opens_local_p
         "Smart mode must NOT set hand cursor on plain URL without Cmd"
     );
     assert!(!hover_plain.actions.contains(&ClientAction::SetCursorHand(true)));
-    let mod_on = view.on_modifiers_changed(KeyMods::SUPER);
+    let open_mod = if cfg!(target_os = "macos") {
+        KeyMods::SUPER
+    } else {
+        KeyMods::CTRL
+    };
+    let mod_on = view.on_modifiers_changed(open_mod);
     assert!(mod_on.contains(&ClientAction::SetCursorHand(true)));
     assert!(view.cursor_hand_active());
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+fn local_path_to_file_uri(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') {
+        format!("file://{s}")
+    } else {
+        format!("file:///{s}")
+    }
 }
 
 #[test]
@@ -5028,7 +5048,7 @@ fn test_osc8_file_url_and_remote_session_disables_local_file_open() {
     let fpath = tmp.join("hello_world.txt");
     std::fs::write(&fpath, "hi\n").unwrap();
     let cwd_str = tmp.to_string_lossy().into_owned();
-    let file_uri = format!("file://{}", fpath.to_string_lossy());
+    let file_uri = local_path_to_file_uri(&fpath);
 
     let mut term = Terminal::new(
         TerminalConfig {
@@ -6338,7 +6358,7 @@ fn test_wrapped_underlined_file_links_soft_hard_formatter_and_osc8() {
         None,
     )
     .unwrap();
-    let file_uri = format!("file://{}", long_rs.to_string_lossy());
+    let file_uri = local_path_to_file_uri(&long_rs);
     term2.vt_write(b"  \x1b[4mREADME.md\x1b[24m\r\n");
     term2.vt_write(b"  \x1b[4mcrates/dorat-client/src/set\x1b[24m\r\n");
     term2.vt_write(b"  \x1b[4mtings_panes/keybindings.rs\x1b[24m\r\n");

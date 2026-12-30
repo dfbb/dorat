@@ -722,7 +722,7 @@ async fn test_focus_or_aggregation_gated_by_mode_1004() {
     mgr.process_client_control(
         client_a,
         ClientControl::CreateTab {
-            workspace_id: ws_id,
+            workspace_id: ws_id.clone(),
             source_tab_id: None,
             cwd: None,
             cols: None,
@@ -859,14 +859,37 @@ async fn test_focus_or_aggregation_gated_by_mode_1004() {
     assert_eq!(ev2, b"\x1b[O");
 
     // Phase 3: Side-effect routing (OSC 52 write, OSC 9 notification, Bell).
-    // Disable mode ?1004 first so focusing tab1 below does not inject `\x1b[I` into `/bin/sh`
-    // (whose line editor rings BEL on unknown CSI sequences, which would pre-set attention=true).
+    // Use a fresh clean tab3 (never sent Phase-2 `\x1b[I`/`\x1b[O` into `/bin/sh`, whose line
+    // editor may asynchronously ring BEL and pre-set attention=true on tab1).
     mgr.inject_tab_output(&tab1_id, b"\x1b[?1004l".to_vec());
-    // Client A focuses tab1; then Client B focuses tab2 (making Client B the single most-recently-focused client!).
+    mgr.process_client_control(
+        client_a,
+        ClientControl::CreateTab {
+            workspace_id: ws_id,
+            source_tab_id: None,
+            cwd: None,
+            cols: None,
+            rows: None,
+            cell_w_px: None,
+            cell_h_px: None,
+            custom_title: None,
+            initial_command: None,
+        },
+    )
+    .await
+    .unwrap();
+    let (_, tabs3, _) = mgr.workspaces_snapshot();
+    let tab3_id = tabs3
+        .iter()
+        .find(|t| t.id != tab1_id && t.id != tab2_id)
+        .unwrap()
+        .id
+        .clone();
+    // Client A focuses tab3; then Client B focuses tab2 (making Client B the single most-recently-focused client!).
     mgr.process_client_control(
         client_a,
         ClientControl::SetFocus {
-            tab_id: Some(tab1_id.clone()),
+            tab_id: Some(tab3_id.clone()),
             focused: true,
         },
     )
@@ -884,37 +907,37 @@ async fn test_focus_or_aggregation_gated_by_mode_1004() {
     let _ = drain_available_frames(&mut out_a);
     let _ = drain_available_frames(&mut out_b);
 
-    // OSC 52 clipboard write on tab1 ("hello" == base64 "aGVsbG8="): ONLY Client A receives it!
-    mgr.inject_tab_output(&tab1_id, b"\x1b]52;c;aGVsbG8=\x07".to_vec());
+    // OSC 52 clipboard write on tab3 ("hello" == base64 "aGVsbG8="): ONLY Client A receives it!
+    mgr.inject_tab_output(&tab3_id, b"\x1b]52;c;aGVsbG8=\x07".to_vec());
     let ctrls_a = extract_controls(&drain_available_frames(&mut out_a));
     let ctrls_b = extract_controls(&drain_available_frames(&mut out_b));
     assert!(
         ctrls_a.iter().any(|c| matches!(
             c,
-            ServerControl::ClipboardWrite { tab_id, text } if tab_id == &tab1_id && text == "hello"
+            ServerControl::ClipboardWrite { tab_id, text } if tab_id == &tab3_id && text == "hello"
         )),
-        "focused viewer of tab1 (Client A) must receive OSC 52 ClipboardWrite; got {ctrls_a:?}"
+        "focused viewer of tab3 (Client A) must receive OSC 52 ClipboardWrite; got {ctrls_a:?}"
     );
     assert!(
         !ctrls_b
             .iter()
             .any(|c| matches!(c, ServerControl::ClipboardWrite { .. })),
-        "client viewing tab2 (Client B) must NOT receive tab1's OSC 52 ClipboardWrite"
+        "client viewing tab2 (Client B) must NOT receive tab3's OSC 52 ClipboardWrite"
     );
 
-    // OSC 9 DesktopNotification on tab1:
+    // OSC 9 DesktopNotification on tab3:
     // - TabAttention broadcasts to BOTH A and B
     // - DesktopNotification unicasts ONLY to single most-recently-focused client (Client B, even though viewing tab2!)
-    mgr.inject_tab_output(&tab1_id, b"\x1b]9;Agent completed build\x07".to_vec());
+    mgr.inject_tab_output(&tab3_id, b"\x1b]9;Agent completed build\x07".to_vec());
     let ctrls_a = extract_controls(&drain_available_frames(&mut out_a));
     let ctrls_b = extract_controls(&drain_available_frames(&mut out_b));
     assert!(ctrls_a.iter().any(|c| matches!(
         c,
-        ServerControl::TabAttention { tab_id, attention: true } if tab_id == &tab1_id
+        ServerControl::TabAttention { tab_id, attention: true } if tab_id == &tab3_id
     )));
     assert!(ctrls_b.iter().any(|c| matches!(
         c,
-        ServerControl::TabAttention { tab_id, attention: true } if tab_id == &tab1_id
+        ServerControl::TabAttention { tab_id, attention: true } if tab_id == &tab3_id
     )));
     assert!(
         !ctrls_a
@@ -926,9 +949,9 @@ async fn test_focus_or_aggregation_gated_by_mode_1004() {
         ctrls_b.iter().any(|c| matches!(
             c,
             ServerControl::DesktopNotification { tab_id, body, .. }
-                if tab_id == &tab1_id && body.contains("Agent completed build")
+                if tab_id == &tab3_id && body.contains("Agent completed build")
         )),
-        "single most-recently-focused client (Client B) must receive tab1's DesktopNotification; got {ctrls_b:?}"
+        "single most-recently-focused client (Client B) must receive tab3's DesktopNotification; got {ctrls_b:?}"
     );
 
     // Bell on tab2 (clean tab without Phase-2 mode-1004 shell BEL): broadcasts TabAttention to
