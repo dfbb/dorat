@@ -670,7 +670,9 @@ fn build_bootstrap_js(
 
     const BOOTSTRAP_JS_TEMPLATE: &str = include_str!("../../../web/bootstrap/bootstrap.js");
 
-    BOOTSTRAP_JS_TEMPLATE.replace("__DORAT_CFG_JSON__", &cfg_json)
+    BOOTSTRAP_JS_TEMPLATE
+        .replace("\r\n", "\n")
+        .replace("__DORAT_CFG_JSON__", &cfg_json)
 }
 
 /// Builds a complete standalone bootstrap HTML document embedding ONLY non-secret discovery

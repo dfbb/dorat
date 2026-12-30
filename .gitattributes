@@ -1,0 +1,2 @@
+# Keep embedded web assets and bootstrap templates LF across macOS and Windows checkouts.
+web/** text eol=lf
