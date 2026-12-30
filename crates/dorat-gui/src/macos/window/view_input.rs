@@ -20,6 +20,7 @@ use objc2_app_kit::{
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound,
     NSObjectProtocol, NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString, NSUInteger,
+    NSUserDefaults,
 };
 
 use super::delegates::entry_viewport_and_cell;
@@ -68,6 +69,9 @@ define_class!(
             true
         }
 
+        // Prevent NSThemeFrame from initiating a competing titlebar drag on tabs/buttons/terminal
+        // inside FullSizeContentView; blank drag-gap clicks start native WindowServer drags via
+        // `NSWindow::performWindowDragWithEvent:` in `mouseDown:`.
         #[unsafe(method(mouseDownCanMoveWindow))]
         fn mouse_down_can_move_window(&self) -> bool {
             false
@@ -399,21 +403,26 @@ define_class!(
             let click_count = event.clickCount().clamp(0, u8::MAX as isize) as u8;
             let mods = nsevent_mods_to_ghostty(event.modifierFlags());
 
+            enum MouseDownWindowOp {
+                None,
+                BeginDrag(Retained<NSWindow>),
+                DoubleClickTitlebar(Retained<NSWindow>),
+            }
+
             struct MouseDownResult {
-                zoom_window: Option<Retained<NSWindow>>,
+                window_op: MouseDownWindowOp,
                 discard_marked_text: bool,
             }
 
             let res = with_app_state(|state| {
                 let Some(entry) = state.windows.get_mut(&wid) else {
                     return MouseDownResult {
-                        zoom_window: None,
+                        window_op: MouseDownWindowOp::None,
                         discard_marked_text: false,
                     };
                 };
                 let had_marked = !entry.preedit.is_empty();
                 entry.coord.request_bypass_frame_pace();
-                entry.drag_last_mouse = None;
 
                 let dir = entry.runtime.pointer_down(PointerButtonEvent {
                     x_pt: x,
@@ -426,13 +435,14 @@ define_class!(
                 if dir.wake_animation {
                     reconcile_status_anim_wake(entry, Instant::now());
                 }
-                let zoom_window = match dir.window_op {
-                    Some(PointerWindowOp::ZoomWindow) => Some(entry.window.clone()),
+                let window_op = match dir.window_op {
                     Some(PointerWindowOp::BeginWindowDrag) => {
-                        entry.drag_last_mouse = Some(NSEvent::mouseLocation());
-                        None
+                        MouseDownWindowOp::BeginDrag(entry.window.clone())
                     }
-                    None => None,
+                    Some(PointerWindowOp::ZoomWindow) => {
+                        MouseDownWindowOp::DoubleClickTitlebar(entry.window.clone())
+                    }
+                    None => MouseDownWindowOp::None,
                 };
 
                 let discard_marked_text = had_marked;
@@ -443,12 +453,12 @@ define_class!(
                 }
 
                 MouseDownResult {
-                    zoom_window,
+                    window_op,
                     discard_marked_text,
                 }
             })
             .unwrap_or(MouseDownResult {
-                zoom_window: None,
+                window_op: MouseDownWindowOp::None,
                 discard_marked_text: false,
             });
 
@@ -457,8 +467,12 @@ define_class!(
             {
                 ctx.discardMarkedText();
             }
-            if let Some(win) = res.zoom_window {
-                win.zoom(None);
+            match res.window_op {
+                MouseDownWindowOp::BeginDrag(win) => win.performWindowDragWithEvent(event),
+                MouseDownWindowOp::DoubleClickTitlebar(win) => {
+                    perform_macos_titlebar_double_click(&win);
+                }
+                MouseDownWindowOp::None => {}
             }
         }
 
@@ -468,32 +482,14 @@ define_class!(
             let (x, y) = self.event_point_top_left(event);
             let mods = nsevent_mods_to_ghostty(event.modifierFlags());
 
-            let window_move = with_app_state(|state| {
-                let entry = state.windows.get_mut(&wid)?;
-                if let Some(last_mouse) = entry.drag_last_mouse {
-                    let cur = NSEvent::mouseLocation();
-                    entry.drag_last_mouse = Some(cur);
-                    // Read live window origin so external mid-drag resizes (e.g. Rectangle Pro
-                    // unsnapRestore) never teleport the window back to a stale bottom-left origin.
-                    let live_origin = entry.window.frame().origin;
-                    let (nx, ny) = compute_window_drag_origin(
-                        (last_mouse.x, last_mouse.y),
-                        (cur.x, cur.y),
-                        (live_origin.x, live_origin.y),
-                    );
-                    return Some((entry.window.clone(), NSPoint::new(nx, ny)));
+            with_app_state(|state| {
+                if let Some(entry) = state.windows.get_mut(&wid) {
+                    let dir = entry.runtime.pointer_move(x, y, mods);
+                    if dir.wake_animation {
+                        reconcile_status_anim_wake(entry, Instant::now());
+                    }
                 }
-                let dir = entry.runtime.pointer_move(x, y, mods);
-                if dir.wake_animation {
-                    reconcile_status_anim_wake(entry, Instant::now());
-                }
-                None
-            })
-            .flatten();
-
-            if let Some((win, new_origin)) = window_move {
-                win.setFrameOrigin(new_origin);
-            }
+            });
         }
 
         #[unsafe(method(mouseUp:))]
@@ -1024,9 +1020,6 @@ impl DoratView {
                 return;
             };
             entry.coord.request_bypass_frame_pace();
-            if !pressed {
-                entry.drag_last_mouse = None;
-            }
             let ev = PointerButtonEvent {
                 x_pt: x,
                 y_pt: y,
@@ -1073,15 +1066,34 @@ fn dragging_operation_for_view(
 }
 
 
-pub fn compute_window_drag_origin(
-    prev_mouse: (f64, f64),
-    current_mouse: (f64, f64),
-    live_origin: (f64, f64),
-) -> (f64, f64) {
-    (
-        live_origin.0 + (current_mouse.0 - prev_mouse.0),
-        live_origin.1 + (current_mouse.1 - prev_mouse.1),
-    )
+/// Resolved macOS titlebar double-click behavior matching `AppleActionOnDoubleClick`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacosTitlebarDoubleClickAction {
+    Zoom,
+    Minimize,
+    None,
+}
+
+/// Maps the `NSGlobalDomain` `AppleActionOnDoubleClick` preference to a native window action.
+pub fn resolve_macos_titlebar_double_click_action(
+    pref: Option<&str>,
+) -> MacosTitlebarDoubleClickAction {
+    match pref {
+        Some("Minimize") => MacosTitlebarDoubleClickAction::Minimize,
+        Some("None") => MacosTitlebarDoubleClickAction::None,
+        _ => MacosTitlebarDoubleClickAction::Zoom,
+    }
+}
+
+fn perform_macos_titlebar_double_click(window: &NSWindow) {
+    let pref = NSUserDefaults::standardUserDefaults()
+        .stringForKey(&NSString::from_str("AppleActionOnDoubleClick"))
+        .map(|s| s.to_string());
+    match resolve_macos_titlebar_double_click_action(pref.as_deref()) {
+        MacosTitlebarDoubleClickAction::Zoom => window.zoom(None),
+        MacosTitlebarDoubleClickAction::Minimize => window.performMiniaturize(None),
+        MacosTitlebarDoubleClickAction::None => {}
+    }
 }
 
 fn extract_ime_string(obj: &AnyObject) -> String {

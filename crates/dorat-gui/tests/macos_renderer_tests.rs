@@ -28,8 +28,8 @@ use dorat_gui::macos::notifications::{
 };
 use dorat_gui::macos::power::{MacPowerMonitor, read_system_power_snapshot};
 use dorat_gui::macos::window::{
-    compute_window_drag_origin, decode_workspace_app_icon_image, macos_keycode_to_ghostty_key,
-    resolve_active_macos_app_icon_index,
+    MacosTitlebarDoubleClickAction, decode_workspace_app_icon_image, macos_keycode_to_ghostty_key,
+    resolve_active_macos_app_icon_index, resolve_macos_titlebar_double_click_action,
 };
 use dorat_vt::{RenderState, Terminal, TerminalConfig};
 use smallvec::smallvec;
@@ -471,11 +471,26 @@ fn test_metal_burst_deferral_signals_wake_and_presents_final_frame() {
         "final VT render state must include final scrolled prompt"
     );
 
-    // Verify incremental window drag delta applied to live origin (preserves cursor alignment
-    // even when external window managers unsnap/resize the window mid-drag).
+    // Verify macOS titlebar double-click respects `AppleActionOnDoubleClick` defaults.
     assert_eq!(
-        compute_window_drag_origin((100.0, 200.0), (145.0, 175.0), (50.0, 80.0)),
-        (95.0, 55.0)
+        resolve_macos_titlebar_double_click_action(None),
+        MacosTitlebarDoubleClickAction::Zoom
+    );
+    assert_eq!(
+        resolve_macos_titlebar_double_click_action(Some("Maximize")),
+        MacosTitlebarDoubleClickAction::Zoom
+    );
+    assert_eq!(
+        resolve_macos_titlebar_double_click_action(Some("Fill")),
+        MacosTitlebarDoubleClickAction::Zoom
+    );
+    assert_eq!(
+        resolve_macos_titlebar_double_click_action(Some("Minimize")),
+        MacosTitlebarDoubleClickAction::Minimize
+    );
+    assert_eq!(
+        resolve_macos_titlebar_double_click_action(Some("None")),
+        MacosTitlebarDoubleClickAction::None
     );
 }
 

@@ -54,7 +54,10 @@ use self::lifecycle::{focus_tab_from_notification, handle_power_event, handle_si
 use self::menus::{DoratMenuHandler, rebuild_native_menus, sync_native_menus_for_active_window};
 use self::view_input::DoratView;
 
-pub use self::view_input::{compute_window_drag_origin, macos_keycode_to_ghostty_key};
+pub use self::view_input::{
+    MacosTitlebarDoubleClickAction, macos_keycode_to_ghostty_key,
+    resolve_macos_titlebar_double_click_action,
+};
 
 const DEFAULT_WINDOW_W: f64 = 1040.0;
 const DEFAULT_WINDOW_H: f64 = 680.0;
@@ -92,7 +95,6 @@ struct WindowEntry {
     key_text_accumulator: Option<Vec<String>>,
     last_chrome: Option<ChromeLayout>,
     last_ime_cursor_rect: Option<RectF>,
-    drag_last_mouse: Option<NSPoint>,
 }
 
 impl WindowEntry {

@@ -50,9 +50,17 @@ fn click_rt_point(rt: &ClientRuntime, x_pt: f32, y_pt: f32) {
     let _ = rt.pointer_up(ev);
 }
 
+fn host_platform_chrome() -> PlatformChrome {
+    if cfg!(target_os = "macos") {
+        PlatformChrome::MacOs
+    } else {
+        PlatformChrome::Windows
+    }
+}
+
 fn click_rt_modal_action(rt: &ClientRuntime, win_w: f32, win_h: f32, target: ModalAction) {
     let prep = rt
-        .prepare_scene(PlatformChrome::MacOs, win_w, win_h, 2.0, 8.0, 16.0, None, 0, None, true)
+        .prepare_scene(host_platform_chrome(), win_w, win_h, 2.0, 8.0, 16.0, None, 0, None, true)
         .expect("scene for modal button click");
     let modal = prep.scene.chrome.modal.expect("modal must be open");
     let rect = modal
@@ -68,7 +76,7 @@ fn click_rt_modal_action(rt: &ClientRuntime, win_w: f32, win_h: f32, target: Mod
 
 fn click_rt_settings_button(rt: &ClientRuntime, win_w: f32, win_h: f32) {
     let prep = rt
-        .prepare_scene(PlatformChrome::MacOs, win_w, win_h, 2.0, 8.0, 16.0, None, 0, None, true)
+        .prepare_scene(host_platform_chrome(), win_w, win_h, 2.0, 8.0, 16.0, None, 0, None, true)
         .expect("scene for settings button click");
     let rect = prep.scene.chrome.settings_button.rect;
     click_rt_point(rt, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
@@ -1537,7 +1545,7 @@ fn test_client_runtime_hot_reloads_config_and_unlocks_remote_toggle() {
         ModalAction::SelectSettingsCategory(SettingsCategory::Remote),
     );
     let scene_before = runtime
-        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .prepare_scene(host_platform_chrome(), 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
         .expect("scene before hot reload")
         .scene;
     let modal_before = scene_before
@@ -1592,7 +1600,7 @@ fn test_client_runtime_hot_reloads_config_and_unlocks_remote_toggle() {
 
     // Verify Remote Access toggle is now UNLOCKED and custom theme from config_dir/themes applied!
     let scene_after = runtime
-        .prepare_scene(PlatformChrome::MacOs, 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
+        .prepare_scene(host_platform_chrome(), 1024.0, 720.0, 2.0, 8.0, 16.0, None, 0, None, true)
         .expect("scene after hot reload")
         .scene;
     let modal_after = scene_after
@@ -8291,7 +8299,10 @@ fn test_copy_fixed_url_and_remembered_remote_url_emit_runtime_ops_off_lock() {
 #[test]
 fn test_window_command_parity_across_input_surfaces() {
     let make_view = || {
-        let mut v = WindowSessionView::new(ClientKind::LocalDesktop, english_config(), true, None);
+        let mut cfg = english_config();
+        cfg.keybindings = dorat_core::keybindings::KeybindingsConfig::platform_defaults(true);
+        let mut v = WindowSessionView::new(ClientKind::LocalDesktop, cfg, true, None);
+        v.is_macos = true;
         let _ = v
             .handle_server_frame(
                 WireFrame::server_control(&ServerControl::StateSnapshot {
@@ -10470,6 +10481,7 @@ fn test_c3_command_palette_32pt_scroll_reveal_and_layout_cache_invalidation() {
         }
     }
     let mut v_sub = WindowSessionView::new(ClientKind::LocalDesktop, cfg_sub.clone(), true, None);
+    v_sub.is_macos = true;
     let _ = v_sub.handle_server_frame(
         WireFrame::server_control(&ServerControl::StateSnapshot {
             workspaces,
@@ -10533,6 +10545,7 @@ fn test_c3_command_palette_32pt_scroll_reveal_and_layout_cache_invalidation() {
         })
         .collect();
     let mut v_ssh = WindowSessionView::new(ClientKind::LocalDesktop, cfg_sub, true, None);
+    v_ssh.is_macos = true;
     let _ = v_ssh.execute(WindowCommand::ToggleSshPopover);
     let pop = v_ssh
         .build_scene(PlatformChrome::MacOs, 900.0, 320.0, 8.0, 16.0, None)
